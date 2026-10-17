@@ -72,6 +72,35 @@ Default: ``[]``
 
 .. note:: This setting is also recognized as environment variable (since v0.14, which is also the version required to pass this setting as a string).
 
+.. _connectors-config:
+
+Connectors
+----------
+
+FLEXMEASURES_CONNECTORS
+^^^^^^^^^^^^^^^^^^^^^^^
+
+The connector daemons this server manages from its :ref:`connectors page <admin_connectors>`, as a list of dicts.
+A connector daemon, such as an S2 Connect CEM, runs as its own process next to FlexMeasures, pairs devices over its protocol,
+and exposes a small admin API through which FlexMeasures reads its health and devices, hands out pairing codes and unpairs devices.
+
+.. code-block:: python
+
+    FLEXMEASURES_CONNECTORS = [
+        {"name": "S2 Connect lab", "admin_url": "https://cem.local:8443/admin", "token": "...", "verify_tls": False},
+    ]
+
+* ``name``: the display name, which also gives the connector its URL slug (lowercase, with dashes); names must be unique.
+* ``admin_url``: the base URL of the daemon's admin API. It must use ``https``, or ``http`` on the loopback interface only, because the admin token travels with every request.
+* ``token``: the daemon's admin token (optional, for a daemon on the loopback interface which does not require one).
+* ``verify_tls``: whether to verify the daemon's TLS certificate (optional, default ``True``); set it to ``False`` for a daemon with a self-signed certificate.
+
+The setting is checked when FlexMeasures starts, which refuses to run on an entry with a problem rather than discovering it on the page.
+FlexMeasures calls the admin API server-side, so the token never reaches a browser.
+
+Default: ``[]``
+
+
 UI
 --
 

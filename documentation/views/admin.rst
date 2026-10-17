@@ -32,3 +32,25 @@ Viewing one user:
 .. image:: https://github.com/FlexMeasures/screenshots/raw/main/screenshot_user.png
     :align: center
 ..    :scale: 40%
+
+
+.. _admin_connectors:
+
+Connectors
+----------
+
+When the host configured connector daemons (see :ref:`connectors-config`), admins find a **Connectors** item in the menu.
+The list shows every connector with a health badge (*ok*, *degraded* or *unreachable*) and how many devices are paired and connected right now.
+A connector that cannot be reached is shown as such, with the reason, rather than breaking the page.
+
+A connector's own page shows what its daemon reports: the endpoint name, node ID and certificate fingerprint it presents to devices,
+its pairing URL and deployment, the paired devices (with a link to the FlexMeasures asset each device maps to, once it connected for the first time,
+whether it is connected now, when it was last seen and under which control type) and the recent pairing attempts.
+
+Pairing a new device starts with the **New pairing code** button. The page then shows the one-time code in large print,
+the QR code to scan instead of typing it, the certificate fingerprint to compare with what the device shows before confirming the pairing,
+and a countdown to the code's expiry. A daemon hands out a code at most every few seconds, so a second click within that time shows a message instead of a code.
+
+**Unpair** (after confirmation) tells the daemon to forget a device, closing its session if it has one. The device's asset in FlexMeasures is kept, with its data.
+
+Platform admins see and do all of this; admin readers see the pages but not the two buttons.
