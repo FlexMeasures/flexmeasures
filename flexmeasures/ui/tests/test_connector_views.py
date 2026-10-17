@@ -190,7 +190,7 @@ def test_connector_page_shows_daemon_facts_devices_and_attempts(
     assert '<span class="badge text-bg-success">paired</span>' in html
     assert '<span class="badge text-bg-secondary">expired</span>' in html
     assert fake.token not in html
-    assert [r.method for r in fake.requests] == ["GET", "GET", "GET"]
+    assert [r.method for r in fake.requests] == ["GET", "GET", "GET", "GET"]
 
 
 def test_admin_reader_sees_no_action_buttons(
@@ -321,4 +321,127 @@ def test_unpair_on_a_daemon_which_is_down(client, configured_connectors, as_admi
         LAB_URL + f"/devices/{DEVICE_1}/unpair", follow_redirects=True
     )
     assert response.status_code == 200
+    assert b"Could not reach" in response.data
+
+
+# --- waiting devices (pairing candidates) --------------------------------------------------------------------------
+
+CANDIDATE = "rm-33333333-aaaa-bbbb-cccc-000000000003"
+CANDIDATE_URL = LAB_URL + f"/candidates/{CANDIDATE}"
+
+
+@pytest.mark.parametrize("path", ["/pair", "/prepare", "/prepare/cancel"])
+def test_candidate_actions_are_for_admins_only(
+    client, configured_connectors, as_admin_reader, path
+):
+    assert (
+        client.post(
+            CANDIDATE_URL + path, data={"pairing_code": "rm-7Hk3Pz"}
+        ).status_code
+        == 403
+    )
+    assert configured_connectors.paired_candidates == []
+    assert configured_connectors.codes_issued == []
+
+
+def test_waiting_devices_are_listed_with_their_pairing_forms(
+    client, configured_connectors, as_admin
+):
+    html = client.get(LAB_URL).get_data(as_text=True)
+    assert "Waiting to pair" in html
+    assert (
+        "Boiler RM" in html
+        and ">Acme<" in html
+        and ">HW-200<" in html
+        and "192.168.1.51" in html
+    )
+    assert f'action="{CANDIDATE_URL}/pair"' in html
+    assert f'action="{CANDIDATE_URL}/prepare"' in html
+    assert 'name="pairing_code"' in html
+    assert "Show our code" in html
+
+
+def test_an_older_daemon_shows_no_waiting_section(
+    client, configured_connectors, as_admin
+):
+    configured_connectors.candidates_supported = False
+    html = client.get(LAB_URL).get_data(as_text=True)
+    assert "Waiting to pair" not in html
+    assert "Heat pump RM" in html
+    assert "alert-warning" not in html
+
+
+def test_admin_reader_sees_waiting_devices_without_forms(
+    client, configured_connectors, as_admin_reader
+):
+    html = client.get(LAB_URL).get_data(as_text=True)
+    assert "Boiler RM" in html
+    assert 'name="pairing_code"' not in html
+    assert "Show our code" not in html
+
+
+def test_pairing_a_waiting_device_with_its_code(
+    client, configured_connectors, as_admin
+):
+    response = client.post(
+        CANDIDATE_URL + "/pair",
+        data={"pairing_code": " rm-7Hk3Pz "},
+        follow_redirects=True,
+    )
+    assert response.status_code == 200
+    assert configured_connectors.paired_candidates == [(CANDIDATE, "rm-7Hk3Pz")]
+    html = response.get_data(as_text=True)
+    assert f"Pairing device {CANDIDATE} with S2 Connect lab" in html
+    assert "Boiler RM" not in html
+
+
+def test_a_refused_code_is_shown_inline_with_the_device(
+    client, configured_connectors, as_admin
+):
+    response = client.post(CANDIDATE_URL + "/pair", data={"pairing_code": "nope"})
+    assert response.status_code == 200
+    html = response.get_data(as_text=True)
+    assert "refused this pairing code" in html
+    row = html.split('class="candidate-row"')[1].split("</tr>")[0]
+    assert 'class="text-danger small mt-1 candidate-error"' in row
+    assert configured_connectors.paired_candidates == []
+    response = client.post(CANDIDATE_URL + "/pair", data={"pairing_code": ""})
+    assert "Type the pairing code" in response.get_data(as_text=True)
+    assert all(r.method == "GET" for r in configured_connectors.requests[-4:])
+
+
+def test_a_device_which_stopped_waiting(client, configured_connectors, as_admin):
+    configured_connectors.candidates = []
+    for path in ("/pair", "/prepare", "/prepare/cancel"):
+        response = client.post(
+            CANDIDATE_URL + path,
+            data={"pairing_code": "rm-7Hk3Pz"},
+            follow_redirects=True,
+        )
+        assert response.status_code == 200
+        assert f"Device {CANDIDATE} stopped waiting to be paired" in response.get_data(
+            as_text=True
+        )
+
+
+def test_show_our_code_and_cancel_it(client, configured_connectors, as_admin):
+    response = client.post(CANDIDATE_URL + "/prepare", follow_redirects=True)
+    assert response.status_code == 200
+    html = response.get_data(as_text=True)
+    assert 'class="fs-3 font-monospace candidate-code">flexmeasures-P0x<' in html
+    assert "Accept this code on the device" in html
+    assert f'action="{CANDIDATE_URL}/prepare/cancel"' in html
+    assert f'action="{CANDIDATE_URL}/pair"' not in html
+    response = client.post(CANDIDATE_URL + "/prepare/cancel", follow_redirects=True)
+    html = response.get_data(as_text=True)
+    assert "flexmeasures-P0x" not in html
+    assert f'action="{CANDIDATE_URL}/pair"' in html
+    assert "DELETE" in [r.method for r in configured_connectors.requests]
+
+
+def test_candidate_actions_on_a_daemon_which_is_down(
+    client, configured_connectors, as_admin
+):
+    configured_connectors.down = True
+    response = client.post(CANDIDATE_URL + "/prepare", follow_redirects=True)
     assert b"Could not reach" in response.data

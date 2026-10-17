@@ -160,6 +160,67 @@
         {% endif %}
       </div>
 
+      {% if candidates is not none %}
+      <div class="card mb-3" id="candidates">
+        <h3>Waiting to pair</h3>
+        <small>Devices which found this connector and wait to be paired. Type the code the device shows, or let the connector show a code for the device to accept.</small>
+        {% if not candidates %}
+        <div class="text-muted mt-2">No device is waiting right now.</div>
+        {% else %}
+        <div class="table-responsive mt-2">
+          <table class="table table-striped" id="candidatesTable">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Brand</th>
+                <th>Model</th>
+                <th>Address</th>
+                <th>Node ID</th>
+                {% if user_is_admin %}<th>Pairing</th>{% endif %}
+              </tr>
+            </thead>
+            <tbody>
+              {% for candidate in candidates %}
+              <tr class="candidate-row">
+                <td>{{ candidate.name or "–" }}</td>
+                <td>{{ candidate.brand or "–" }}</td>
+                <td>{{ candidate.model or "–" }}</td>
+                <td><span class="font-monospace">{{ candidate.address or "–" }}</span></td>
+                <td><span class="font-monospace">{{ candidate.node_id }}</span></td>
+                {% if user_is_admin %}
+                <td>
+                  {% if candidate.kind == "prepare" and candidate.pairing_code %}
+                  <div>Accept this code on the device:</div>
+                  <div class="fs-3 font-monospace candidate-code">{{ candidate.pairing_code }}</div>
+                  <form method="post" action="{{ url_for('ConnectorUI:cancel_prepare', slug=connector.slug, node_id=candidate.node_id) }}" class="d-inline">
+                    <button type="submit" class="btn btn-sm btn-secondary" title="Withdraw this code.">Cancel</button>
+                  </form>
+                  {% else %}
+                  <form method="post" action="{{ url_for('ConnectorUI:pair_candidate', slug=connector.slug, node_id=candidate.node_id) }}" class="d-flex gap-1 mb-1">
+                    <input type="text" name="pairing_code" class="form-control form-control-sm font-monospace" placeholder="code on the device" autocomplete="off" required>
+                    <button type="submit" class="btn btn-sm btn-success" title="Pair with the code the device shows.">Pair</button>
+                  </form>
+                  <form method="post" action="{{ url_for('ConnectorUI:prepare_candidate', slug=connector.slug, node_id=candidate.node_id) }}" class="d-inline">
+                    <button type="submit" class="btn btn-sm btn-outline-secondary" title="Let the connector issue a code, to be accepted on the device.">Show our code</button>
+                  </form>
+                  {% endif %}
+                  {% if candidate.error %}
+                  <div class="text-danger small mt-1">{{ candidate.error }}</div>
+                  {% endif %}
+                  {% if candidate.node_id in candidate_errors %}
+                  <div class="text-danger small mt-1 candidate-error">{{ candidate_errors[candidate.node_id] }}</div>
+                  {% endif %}
+                </td>
+                {% endif %}
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% endif %}
+      </div>
+      {% endif %}
+
       <div class="card mb-3">
         <h3>Recent pairing attempts</h3>
         {% if not attempts %}

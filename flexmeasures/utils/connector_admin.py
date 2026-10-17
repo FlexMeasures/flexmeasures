@@ -69,6 +69,18 @@ class ConnectorRateLimited(ConnectorUnavailable):
         )
 
 
+class ConnectorInvalidPairingCode(ConnectorUnavailable):
+    """The daemon refused the pairing code typed for a waiting device."""
+
+    def __init__(self, connector: str, node_id: str):
+        self.node_id = node_id
+        super().__init__(
+            connector,
+            "The connector refused this pairing code; check the code shown on or printed with the device.",
+            status_code=400,
+        )
+
+
 class ConnectorDeviceNotFound(ConnectorUnavailable):
     """The daemon knows no device by the given node id, which may already have been unpaired."""
 
@@ -323,8 +335,67 @@ class ConnectorAdminClient:
             if isinstance(attempt, dict)
         ]
 
+    def pairing_candidates(self) -> list[dict] | None:
+        """``GET /pairing-candidates``: the devices waiting to pair (S2 Connect long polling), or None when the daemon predates this route (404)."""
+        response = self._request("GET", "/pairing-candidates", expected=(200, 404))
+        if response.status_code == 404:
+            return None
+        data = self._json(response)
+        if not isinstance(data, list):
+            raise ConnectorUnavailable(
+                self.name, "The pairing-candidates response is not a list."
+            )
+        return [candidate for candidate in data if isinstance(candidate, dict)]
+
+    def pair_candidate(self, node_id: str, pairing_code: str) -> None:
+        """``POST /pairing-candidates/{node_id}/pair``: pair a waiting device with the code it shows.
+
+        :raises ConnectorInvalidPairingCode: When the daemon refuses the code (400).
+        :raises ConnectorDeviceNotFound:     When the device is no longer waiting (404).
+        """
+        response = self._request(
+            "POST",
+            f"/pairing-candidates/{quote(node_id, safe='')}/pair",
+            expected=(200, 202, 400, 404),
+            json={"pairing_code": pairing_code},
+        )
+        if response.status_code == 400:
+            raise ConnectorInvalidPairingCode(self.name, node_id)
+        if response.status_code == 404:
+            raise ConnectorDeviceNotFound(self.name, node_id)
+
+    def prepare_candidate(self, node_id: str) -> None:
+        """``POST /pairing-candidates/{node_id}/prepare``: let the daemon issue a code for this device, to be shown here.
+
+        :raises ConnectorDeviceNotFound: When the device is no longer waiting (404).
+        """
+        response = self._request(
+            "POST",
+            f"/pairing-candidates/{quote(node_id, safe='')}/prepare",
+            expected=(200, 202, 404),
+        )
+        if response.status_code == 404:
+            raise ConnectorDeviceNotFound(self.name, node_id)
+
+    def cancel_prepare(self, node_id: str) -> None:
+        """``DELETE /pairing-candidates/{node_id}/prepare``: withdraw the code issued for this device.
+
+        :raises ConnectorDeviceNotFound: When the device is no longer waiting (404).
+        """
+        response = self._request(
+            "DELETE",
+            f"/pairing-candidates/{quote(node_id, safe='')}/prepare",
+            expected=(200, 202, 204, 404),
+        )
+        if response.status_code == 404:
+            raise ConnectorDeviceNotFound(self.name, node_id)
+
     def _request(
-        self, method: str, path: str, expected: tuple[int, ...]
+        self,
+        method: str,
+        path: str,
+        expected: tuple[int, ...],
+        json: dict | None = None,
     ) -> requests.Response:
         """Send one request, mapping transport errors and unexpected statuses to ``ConnectorUnavailable``."""
         headers = {"Accept": "application/json"}
@@ -335,6 +406,7 @@ class ConnectorAdminClient:
                 method,
                 self.config.admin_url + path,
                 headers=headers,
+                json=json,
                 timeout=self.timeout,
                 verify=self.config.verify_tls,
             )

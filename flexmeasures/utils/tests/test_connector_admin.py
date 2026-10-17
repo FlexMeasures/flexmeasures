@@ -282,3 +282,53 @@ def test_pairing_attempts_are_optional(fake_connector_admin):
     assert attempts[0]["at"] == datetime(2026, 10, 16, 17, 40, tzinfo=timezone.utc)
     fake_connector_admin.attempts_supported = False
     assert client.pairing_attempts() == []
+
+
+# --- pairing candidates (v0.1 extension) ---------------------------------------------------------------------------
+
+CANDIDATE = "rm-33333333-aaaa-bbbb-cccc-000000000003"
+
+
+def test_pairing_candidates_are_listed_or_none_on_an_older_daemon(fake_connector_admin):
+    client = ConnectorAdminClient(make_config(fake_connector_admin))
+    candidates = client.pairing_candidates()
+    assert [c["node_id"] for c in candidates] == [CANDIDATE]
+    assert candidates[0]["kind"] == "longpolling"
+    assert candidates[0]["brand"] == "Acme"
+    fake_connector_admin.candidates_supported = False
+    assert client.pairing_candidates() is None
+
+
+def test_pair_candidate_posts_the_code_and_maps_refusals(fake_connector_admin):
+    from flexmeasures.utils.connector_admin import ConnectorInvalidPairingCode
+
+    client = ConnectorAdminClient(make_config(fake_connector_admin))
+    with pytest.raises(ConnectorInvalidPairingCode, match="refused this pairing code"):
+        client.pair_candidate(CANDIDATE, "wrong")
+    assert fake_connector_admin.requests[-1].json() == {"pairing_code": "wrong"}
+    assert fake_connector_admin.paired_candidates == []
+    assert client.pair_candidate(CANDIDATE, "rm-7Hk3Pz") is None
+    assert fake_connector_admin.paired_candidates == [(CANDIDATE, "rm-7Hk3Pz")]
+    assert fake_connector_admin.requests[-1].path.endswith(
+        f"/pairing-candidates/{CANDIDATE}/pair"
+    )
+    with pytest.raises(ConnectorDeviceNotFound):
+        client.pair_candidate(CANDIDATE, "rm-7Hk3Pz")
+
+
+def test_prepare_and_cancel_a_candidate(fake_connector_admin):
+    client = ConnectorAdminClient(make_config(fake_connector_admin))
+    assert client.prepare_candidate(CANDIDATE) is None
+    candidate = client.pairing_candidates()[0]
+    assert candidate["kind"] == "prepare"
+    assert candidate["pairing_code"] == "flexmeasures-P0x"
+    assert client.cancel_prepare(CANDIDATE) is None
+    assert fake_connector_admin.requests[-1].method == "DELETE"
+    assert client.pairing_candidates()[0]["kind"] == "longpolling"
+    with pytest.raises(ConnectorDeviceNotFound):
+        client.prepare_candidate("rm-unknown")
+    with pytest.raises(ConnectorDeviceNotFound):
+        client.cancel_prepare("rm-unknown")
+    fake_connector_admin.candidates_supported = False
+    with pytest.raises(ConnectorDeviceNotFound):
+        client.prepare_candidate(CANDIDATE)

@@ -85,6 +85,24 @@ class FakeConnectorAdmin:
                 "detail": "code flexmeasures-Hh7Yy3 expired",
             },
         ]
+        # Devices waiting to pair over S2 Connect long polling; ``candidates_supported`` False models a daemon predating the route.
+        self.candidates_supported = True
+        self.candidates: list[dict] = [
+            {
+                "node_id": "rm-33333333-aaaa-bbbb-cccc-000000000003",
+                "kind": "longpolling",
+                "name": "Boiler RM",
+                "brand": "Acme",
+                "model": "HW-200",
+                "address": "192.168.1.51",
+                "prepared": False,
+                "error": None,
+            },
+        ]
+        self.candidate_codes: dict[str, str] = {
+            "rm-33333333-aaaa-bbbb-cccc-000000000003": "rm-7Hk3Pz"
+        }
+        self.paired_candidates: list[tuple[str, str]] = []
         self.codes_issued: list[str] = []
         self.unpaired: list[str] = []
         self.last_code_at: float | None = None
@@ -102,6 +120,14 @@ class FakeConnectorAdmin:
             requests_mock_any_device(self.base_url),
             json=self._unpair,
         )
+        mocker.get(self.base_url + "/pairing-candidates", json=self._candidates)
+        candidate_action = re.compile(
+            "^"
+            + re.escape(self.base_url + "/pairing-candidates/")
+            + "[^/?]+/(pair|prepare)$"
+        )
+        mocker.register_uri("POST", candidate_action, json=self._candidate_action)
+        mocker.register_uri("DELETE", candidate_action, json=self._candidate_action)
 
     def _guard(self, request, context) -> dict | None:
         """Record the request, fail when down, and check the token; a dict is the error body to answer with."""
@@ -181,6 +207,48 @@ class FakeConnectorAdmin:
         self.unpaired.append(node_id)
         context.status_code = 204
         return None
+
+    def _find_candidate(self, node_id: str) -> dict | None:
+        return next((c for c in self.candidates if c["node_id"] == node_id), None)
+
+    def _candidates(self, request, context):
+        error = self._guard(request, context)
+        if error is not None:
+            return error
+        if not self.candidates_supported:
+            context.status_code = 404
+            return {"error": "not_found"}
+        return [dict(candidate) for candidate in self.candidates]
+
+    def _candidate_action(self, request, context):
+        error = self._guard(request, context)
+        if error is not None:
+            return error
+        if not self.candidates_supported:
+            context.status_code = 404
+            return {"error": "not_found"}
+        node_id, action = request.path.rsplit("/", 2)[-2:]
+        node_id = unquote(node_id)
+        candidate = self._find_candidate(node_id)
+        if candidate is None:
+            context.status_code = 404
+            return {"error": "not_found"}
+        if action == "pair":
+            code = (request.json() or {}).get("pairing_code")
+            if code != self.candidate_codes.get(node_id):
+                context.status_code = 400
+                return {"error": "invalid_pairing_code"}
+            self.candidates.remove(candidate)
+            self.paired_candidates.append((node_id, code))
+        elif request.method == "POST":
+            code = f"flexmeasures-P{len(self.codes_issued)}x"
+            self.codes_issued.append(code)
+            candidate.update(kind="prepare", prepared=True, pairing_code=code)
+        else:
+            candidate.update(kind="longpolling", prepared=False)
+            candidate.pop("pairing_code", None)
+        context.status_code = 202
+        return {}
 
     def _pairing_attempts(self, request, context):
         error = self._guard(request, context)

@@ -8,7 +8,7 @@ and a daemon which cannot be reached shows as unreachable rather than failing th
 
 from __future__ import annotations
 
-from flask import current_app, flash, redirect, url_for
+from flask import current_app, flash, redirect, request, url_for
 from flask_classful import FlaskView, route
 from flask_security import login_required, roles_accepted, roles_required
 from werkzeug.exceptions import NotFound
@@ -19,6 +19,7 @@ from flexmeasures.utils.connector_admin import (
     ConnectorAdminClient,
     ConnectorConfig,
     ConnectorDeviceNotFound,
+    ConnectorInvalidPairingCode,
     ConnectorUnavailable,
     configured_connectors,
     get_connector,
@@ -89,13 +90,18 @@ def _render_connector(
     connector: ConnectorConfig,
     pairing: dict | None = None,
     error: str | None = None,
+    candidate_errors: dict[str, str] | None = None,
 ):
-    """Render a connector's page from what its daemon tells us, listing what the daemon would not tell us as problems."""
+    """Render a connector's page from what its daemon tells us, listing what the daemon would not tell us as problems.
+
+    :param candidate_errors: Messages to show inline with a waiting device, by node id.
+    """
     client = _client(connector)
     problems: list[str] = []
     health: dict | None = None
     devices: list[dict] = []
     attempts: list[dict] = []
+    candidates: list[dict] | None = None
     try:
         health = client.health()
     except ConnectorUnavailable as exc:
@@ -113,6 +119,11 @@ def _render_connector(
         except ConnectorUnavailable as exc:
             current_app.logger.warning(str(exc))
             problems.append(exc.message)
+        try:
+            candidates = client.pairing_candidates()
+        except ConnectorUnavailable as exc:
+            current_app.logger.warning(str(exc))
+            problems.append(exc.message)
     status = _status(health)
     return render_flexmeasures_template(
         "connectors/connector.html",
@@ -123,6 +134,8 @@ def _render_connector(
         kind=_kind_label(health),
         devices=devices,
         attempts=attempts,
+        candidates=candidates,
+        candidate_errors=candidate_errors or {},
         problems=problems,
         pairing=pairing,
         error=error,
@@ -184,4 +197,62 @@ class ConnectorUI(FlaskView):
                 f"Device {node_id} is unpaired from {connector.name}. Its asset in FlexMeasures is kept.",
                 "success",
             )
+        return redirect(url_for("ConnectorUI:get", slug=slug))
+
+    @route("/<slug>/candidates/<node_id>/pair", methods=["POST"])
+    @login_required
+    @roles_required(ADMIN_ROLE)
+    def pair_candidate(self, slug: str, node_id: str):
+        """POST /connectors/<slug>/candidates/<node_id>/pair: pair a waiting device with the code typed from it.
+
+        A refused code is shown inline with the device, since the admin will want to retype it right there.
+        """
+        connector = _connector_or_404(slug)
+        pairing_code = (request.form.get("pairing_code") or "").strip()
+        if not pairing_code:
+            return _render_connector(
+                connector,
+                candidate_errors={node_id: "Type the pairing code the device shows."},
+            )
+        try:
+            _client(connector).pair_candidate(node_id, pairing_code)
+        except ConnectorInvalidPairingCode as exc:
+            return _render_connector(connector, candidate_errors={node_id: exc.message})
+        except ConnectorDeviceNotFound:
+            flash(f"Device {node_id} stopped waiting to be paired.", "warning")
+        except ConnectorUnavailable as exc:
+            current_app.logger.warning(str(exc))
+            flash(exc.message, "danger")
+        else:
+            flash(f"Pairing device {node_id} with {connector.name}.", "success")
+        return redirect(url_for("ConnectorUI:get", slug=slug))
+
+    @route("/<slug>/candidates/<node_id>/prepare", methods=["POST"])
+    @login_required
+    @roles_required(ADMIN_ROLE)
+    def prepare_candidate(self, slug: str, node_id: str):
+        """POST /connectors/<slug>/candidates/<node_id>/prepare: have the daemon issue a code for a waiting device, shown in its row."""
+        connector = _connector_or_404(slug)
+        try:
+            _client(connector).prepare_candidate(node_id)
+        except ConnectorDeviceNotFound:
+            flash(f"Device {node_id} stopped waiting to be paired.", "warning")
+        except ConnectorUnavailable as exc:
+            current_app.logger.warning(str(exc))
+            flash(exc.message, "danger")
+        return redirect(url_for("ConnectorUI:get", slug=slug))
+
+    @route("/<slug>/candidates/<node_id>/prepare/cancel", methods=["POST"])
+    @login_required
+    @roles_required(ADMIN_ROLE)
+    def cancel_prepare(self, slug: str, node_id: str):
+        """POST /connectors/<slug>/candidates/<node_id>/prepare/cancel: withdraw the code issued for a waiting device."""
+        connector = _connector_or_404(slug)
+        try:
+            _client(connector).cancel_prepare(node_id)
+        except ConnectorDeviceNotFound:
+            flash(f"Device {node_id} stopped waiting to be paired.", "warning")
+        except ConnectorUnavailable as exc:
+            current_app.logger.warning(str(exc))
+            flash(exc.message, "danger")
         return redirect(url_for("ConnectorUI:get", slug=slug))
