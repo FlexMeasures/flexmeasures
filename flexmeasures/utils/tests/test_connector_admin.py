@@ -1,0 +1,284 @@
+from datetime import datetime, timezone
+
+import pytest
+import requests
+
+from flexmeasures.tests.fake_connector_admin import SAMPLE_QR_SVG
+from flexmeasures.utils.connector_admin import (
+    ConnectorAdminClient,
+    ConnectorConfig,
+    ConnectorDeviceNotFound,
+    ConnectorRateLimited,
+    ConnectorUnavailable,
+    normalize_connectors,
+    parse_timestamp,
+    safe_qr_svg,
+    slugify,
+)
+
+
+def make_config(fake, **overrides) -> ConnectorConfig:
+    settings = dict(
+        name="S2 Connect lab",
+        slug="s2-connect-lab",
+        admin_url=fake.base_url,
+        token=fake.token,
+        verify_tls=False,
+    )
+    settings.update(overrides)
+    return ConnectorConfig(**settings)
+
+
+# --- configuration -------------------------------------------------------------------------------------------------
+
+
+def test_normalize_connectors_fills_defaults_and_derives_slugs():
+    connectors = normalize_connectors(
+        [
+            {"name": " S2 Connect lab ", "admin_url": "https://cem.local:8443/admin/"},
+            {
+                "name": "OCPP (test)",
+                "admin_url": "http://127.0.0.1:9100/admin",
+                "token": "t",
+                "verify_tls": False,
+            },
+        ]
+    )
+    assert [c.slug for c in connectors] == ["s2-connect-lab", "ocpp-test"]
+    assert connectors[0].name == "S2 Connect lab"
+    assert connectors[0].admin_url == "https://cem.local:8443/admin"
+    assert connectors[0].token is None
+    assert connectors[0].verify_tls is True
+    assert connectors[1].token == "t"
+    assert connectors[1].verify_tls is False
+    assert normalize_connectors(None) == []
+    assert normalize_connectors([]) == []
+
+
+@pytest.mark.parametrize(
+    "raw, problem",
+    [
+        ({"name": "x", "admin_url": "https://a/admin"}, "must be a list"),
+        (["x"], "must be a dict"),
+        ([{"admin_url": "https://a/admin"}], "non-empty 'name'"),
+        ([{"name": "x"}], "needs an 'admin_url'"),
+        ([{"name": "x", "admin_url": "http://cem.local/admin"}], "must use https"),
+        ([{"name": "x", "admin_url": "ftp://cem.local/admin"}], "must use https"),
+        ([{"name": "x", "admin_url": "https:///admin"}], "has no host"),
+        (
+            [{"name": "x", "admin_url": "https://cem.local/admin?x=1"}],
+            "query string",
+        ),
+        (
+            [
+                {"name": "Lab", "admin_url": "https://a/admin"},
+                {"name": "lab", "admin_url": "https://b/admin"},
+            ],
+            "must be unique",
+        ),
+        ([{"name": "x", "admin_url": "https://a/admin", "token": ""}], "'token'"),
+        (
+            [{"name": "x", "admin_url": "https://a/admin", "verify_tls": "no"}],
+            "'verify_tls'",
+        ),
+        (
+            [{"name": "x", "admin_url": "https://a/admin", "verify-tls": False}],
+            "unknown keys",
+        ),
+        ([{"name": "***", "admin_url": "https://a/admin"}], "URL slug"),
+    ],
+)
+def test_normalize_connectors_refuses_bad_settings(raw, problem):
+    with pytest.raises(ValueError, match=problem):
+        normalize_connectors(raw)
+
+
+@pytest.mark.parametrize(
+    "admin_url",
+    ["http://localhost:8443/admin", "http://127.0.0.1/admin", "http://[::1]:9/admin"],
+)
+def test_plain_http_is_allowed_on_loopback_only(admin_url):
+    assert normalize_connectors([{"name": "x", "admin_url": admin_url}])[
+        0
+    ].admin_url == admin_url.rstrip("/")
+
+
+def test_slugify():
+    assert slugify("S2 Connect lab") == "s2-connect-lab"
+    assert slugify("--Ocpp__2.0.1--") == "ocpp-2-0-1"
+
+
+def test_parse_timestamp():
+    assert parse_timestamp("2026-10-17T08:00:00Z") == datetime(
+        2026, 10, 17, 8, tzinfo=timezone.utc
+    )
+    assert parse_timestamp("2026-10-17T10:00:00+02:00") == datetime(
+        2026, 10, 17, 8, tzinfo=timezone.utc
+    )
+    # A missing offset is read as UTC rather than as a naive datetime.
+    assert parse_timestamp("2026-10-17T08:00:00").tzinfo is timezone.utc
+    assert parse_timestamp("yesterday") is None
+    assert parse_timestamp(None) is None
+
+
+def test_safe_qr_svg_keeps_plain_svg_and_drops_active_content():
+    assert safe_qr_svg(SAMPLE_QR_SVG) == SAMPLE_QR_SVG
+    assert safe_qr_svg(None) is None
+    assert safe_qr_svg("<div>not svg</div>") is None
+    assert safe_qr_svg("<svg><script>alert(1)</script></svg>") is None
+    assert safe_qr_svg('<svg onload="alert(1)"></svg>') is None
+    assert safe_qr_svg('<svg><a href="javascript:x"></a></svg>') is None
+
+
+# --- client --------------------------------------------------------------------------------------------------------
+
+
+def test_health_carries_the_token_and_parses_timestamps(fake_connector_admin):
+    client = ConnectorAdminClient(make_config(fake_connector_admin))
+    health = client.health()
+    assert health["status"] == "ok"
+    assert health["connector"] == "s2connect"
+    assert health["devices_paired"] == 2
+    assert health["devices_connected"] == 1
+    assert health["started_at"] == fake_connector_admin.started_at
+    request = fake_connector_admin.requests[-1]
+    assert request.headers["Authorization"] == "Bearer secret-admin-token"
+    assert request.verify is False
+
+
+def test_wrong_token_is_reported_as_unavailable(fake_connector_admin):
+    client = ConnectorAdminClient(make_config(fake_connector_admin, token="wrong"))
+    with pytest.raises(ConnectorUnavailable, match="refused the admin token") as info:
+        client.health()
+    assert info.value.status_code == 401
+    assert info.value.connector == "S2 Connect lab"
+
+
+def test_a_daemon_which_is_down_is_unavailable(fake_connector_admin):
+    fake_connector_admin.down = True
+    client = ConnectorAdminClient(make_config(fake_connector_admin))
+    with pytest.raises(ConnectorUnavailable, match="Could not reach"):
+        client.devices()
+
+
+def test_a_timeout_is_unavailable(requests_mock):
+    requests_mock.get(
+        "https://slow.test/admin/health", exc=requests.exceptions.ConnectTimeout
+    )
+    client = ConnectorAdminClient(
+        ConnectorConfig(name="Slow", slug="slow", admin_url="https://slow.test/admin")
+    )
+    with pytest.raises(ConnectorUnavailable, match="in time"):
+        client.health()
+    assert requests_mock.last_request.timeout == (3.05, 10)
+    assert "Authorization" not in requests_mock.last_request.headers
+
+
+def test_non_json_and_unexpected_status_are_unavailable(requests_mock):
+    requests_mock.get("https://odd.test/admin/health", text="<html>proxy</html>")
+    requests_mock.get(
+        "https://odd.test/admin/devices", status_code=502, text="bad gateway"
+    )
+    client = ConnectorAdminClient(
+        ConnectorConfig(name="Odd", slug="odd", admin_url="https://odd.test/admin")
+    )
+    with pytest.raises(ConnectorUnavailable, match="did not answer with JSON"):
+        client.health()
+    with pytest.raises(ConnectorUnavailable, match="answered 502") as info:
+        client.devices()
+    assert info.value.status_code == 502
+
+
+def test_devices_are_listed_with_parsed_timestamps(fake_connector_admin):
+    client = ConnectorAdminClient(make_config(fake_connector_admin))
+    devices = client.devices()
+    assert [d["node_id"] for d in devices] == [
+        "rm-11111111-aaaa-bbbb-cccc-000000000001",
+        "rm-22222222-aaaa-bbbb-cccc-000000000002",
+    ]
+    assert devices[0]["paired_at"] == datetime(2026, 10, 10, 9, 15, tzinfo=timezone.utc)
+    assert devices[0]["last_seen"].tzinfo is not None
+    assert devices[1]["name"] is None
+    assert devices[1]["asset_id"] is None
+
+
+def test_pairing_code_is_created_once_per_interval(fake_connector_admin):
+    client = ConnectorAdminClient(make_config(fake_connector_admin))
+    pairing = client.create_pairing_code()
+    assert pairing["code"] == "flexmeasures-A7k2Q0"
+    assert pairing["ttl"] == 300
+    assert pairing["fingerprint"] == fake_connector_admin.fingerprint
+    assert pairing["qr_svg"] == SAMPLE_QR_SVG
+    assert pairing["expires_at"] > datetime.now(timezone.utc)
+    assert fake_connector_admin.requests[-1].method == "POST"
+    with pytest.raises(ConnectorRateLimited, match="try again in 5 seconds") as info:
+        client.create_pairing_code()
+    assert info.value.retry_after == 5
+    assert info.value.status_code == 429
+    assert fake_connector_admin.codes_issued == ["flexmeasures-A7k2Q0"]
+
+
+def test_pairing_code_without_qr_or_with_an_unsafe_qr(
+    fake_connector_admin, requests_mock
+):
+    requests_mock.post(
+        fake_connector_admin.base_url + "/pairing-code",
+        status_code=201,
+        json={
+            "code": "flexmeasures-X",
+            "expires_at": "2026-10-17T09:00:00Z",
+            "ttl": 300,
+            "qr_svg": None,
+        },
+    )
+    client = ConnectorAdminClient(make_config(fake_connector_admin))
+    assert client.create_pairing_code()["qr_svg"] is None
+    requests_mock.post(
+        fake_connector_admin.base_url + "/pairing-code",
+        status_code=201,
+        json={
+            "code": "flexmeasures-X",
+            "expires_at": "2026-10-17T09:00:00Z",
+            "qr_svg": "<svg onload='x'/>",
+        },
+    )
+    assert client.create_pairing_code()["qr_svg"] is None
+    requests_mock.post(
+        fake_connector_admin.base_url + "/pairing-code", status_code=201, json={}
+    )
+    with pytest.raises(ConnectorUnavailable, match="carries no code"):
+        client.create_pairing_code()
+
+
+def test_unpair_sends_delete_and_knows_unknown_devices(fake_connector_admin):
+    client = ConnectorAdminClient(make_config(fake_connector_admin))
+    node_id = "rm-11111111-aaaa-bbbb-cccc-000000000001"
+    assert client.unpair(node_id) is None
+    assert fake_connector_admin.unpaired == [node_id]
+    assert fake_connector_admin.requests[-1].method == "DELETE"
+    assert fake_connector_admin.requests[-1].path.endswith("/devices/" + node_id)
+    with pytest.raises(ConnectorDeviceNotFound, match="knows no device") as info:
+        client.unpair(node_id)
+    assert info.value.node_id == node_id
+    assert len(client.devices()) == 1
+
+
+def test_unpair_quotes_the_node_id(fake_connector_admin):
+    fake_connector_admin.devices[0]["node_id"] = "rm/odd id"
+    client = ConnectorAdminClient(make_config(fake_connector_admin))
+    client.unpair("rm/odd id")
+    assert (
+        fake_connector_admin.requests[-1]
+        .path.lower()
+        .endswith("/devices/rm%2fodd%20id")
+    )
+    assert fake_connector_admin.unpaired == ["rm/odd id"]
+
+
+def test_pairing_attempts_are_optional(fake_connector_admin):
+    client = ConnectorAdminClient(make_config(fake_connector_admin))
+    attempts = client.pairing_attempts()
+    assert [a["outcome"] for a in attempts] == ["paired", "expired"]
+    assert attempts[0]["at"] == datetime(2026, 10, 16, 17, 40, tzinfo=timezone.utc)
+    fake_connector_admin.attempts_supported = False
+    assert client.pairing_attempts() == []

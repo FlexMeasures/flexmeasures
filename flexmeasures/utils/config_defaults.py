@@ -171,6 +171,8 @@ class Config(object):
     FLEXMEASURES_CRITICAL_AUTOMATION_FAILURE_HOOKS: list[str] | str = (
         []
     )  # str will be checked for commas
+    # Connector daemons the UI manages through their admin API, see flexmeasures.utils.connector_admin
+    FLEXMEASURES_CONNECTORS: list[dict] = []
     FLEXMEASURES_PROFILE_REQUESTS: bool = False
     FLEXMEASURES_PROFILER_CONFIG: dict = dict(
         async_mode="disabled",

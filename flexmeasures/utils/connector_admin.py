@@ -1,0 +1,397 @@
+"""
+Client for the admin API which a connector daemon exposes.
+
+A connector daemon (an S2 Connect CEM, an OCPP central system, ...) runs as its own process,
+and FlexMeasures manages it through a small HTTP API the daemon exposes:
+health, the paired devices, pairing codes, unpairing and recent pairing attempts.
+FlexMeasures calls this API server-side, so the daemon's admin token never reaches a browser.
+
+The daemons are configured in ``FLEXMEASURES_CONNECTORS``, a list of dicts::
+
+    FLEXMEASURES_CONNECTORS = [
+        {"name": "S2 Connect lab", "admin_url": "https://cem.local:8443/admin", "token": "...", "verify_tls": False},
+    ]
+
+``name`` is the display name and the source of the URL slug (lowercase, dashes), ``admin_url`` must use https,
+or http when it points at the loopback interface, ``token`` is optional and ``verify_tls`` defaults to True.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import re
+from typing import Any
+from urllib.parse import quote, urlsplit
+
+from flask import Flask, current_app
+import isodate
+import requests
+
+#: Seconds to wait for a connection and for a response, respectively. Pages wait for these in the request, so they are short.
+DEFAULT_TIMEOUT: tuple[float, float] = (3.05, 10)
+
+LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+ALLOWED_CONFIG_KEYS = {"name", "admin_url", "token", "verify_tls"}
+
+# Timestamp fields per route, which are parsed into timezone-aware datetimes.
+TIMESTAMP_FIELDS = {
+    "health": ("started_at",),
+    "devices": ("paired_at", "last_seen"),
+    "pairing-code": ("expires_at",),
+    "pairing-attempts": ("at",),
+}
+
+
+class ConnectorUnavailable(Exception):
+    """The connector daemon could not be reached, refused the request or answered in a way the UI cannot work with.
+
+    The UI shows the message and renders the page without the daemon's facts, rather than failing.
+    """
+
+    def __init__(self, connector: str, message: str, status_code: int | None = None):
+        self.connector = connector
+        self.message = message
+        self.status_code = status_code
+        super().__init__(f"{connector}: {message}")
+
+
+class ConnectorRateLimited(ConnectorUnavailable):
+    """The daemon refused to hand out another pairing code so soon after the last one."""
+
+    def __init__(self, connector: str, retry_after: int):
+        self.retry_after = retry_after
+        super().__init__(
+            connector,
+            f"A pairing code was requested too soon after the last one, try again in {retry_after} seconds.",
+            status_code=429,
+        )
+
+
+class ConnectorDeviceNotFound(ConnectorUnavailable):
+    """The daemon knows no device by the given node id, which may already have been unpaired."""
+
+    def __init__(self, connector: str, node_id: str):
+        self.node_id = node_id
+        super().__init__(
+            connector, f"The connector knows no device {node_id}.", status_code=404
+        )
+
+
+@dataclass(frozen=True)
+class ConnectorConfig:
+    """One entry of ``FLEXMEASURES_CONNECTORS``, validated and with its slug derived."""
+
+    name: str
+    slug: str
+    admin_url: str
+    token: str | None = None
+    verify_tls: bool = True
+
+
+def slugify(name: str) -> str:
+    """Derive the URL slug of a connector from its name: lowercase, with runs of anything but letters and digits as one dash.
+
+    >>> slugify("S2 Connect lab")
+    's2-connect-lab'
+    >>> slugify("  OCPP (test) ")
+    'ocpp-test'
+    """
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+
+
+def normalize_connectors(raw: Any) -> list[ConnectorConfig]:
+    """Validate the ``FLEXMEASURES_CONNECTORS`` setting and return one ``ConnectorConfig`` per entry.
+
+    :param raw:         The setting as configured: a list of dicts.
+    :raises ValueError: When the setting is not a list of dicts, an entry misses or misspells a key,
+                        a name or its slug is not unique, or an admin URL is neither https nor http on the loopback interface.
+    """
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError("FLEXMEASURES_CONNECTORS must be a list of dicts.")
+    connectors: list[ConnectorConfig] = []
+    names: set[str] = set()
+    slugs: set[str] = set()
+    for position, entry in enumerate(raw):
+        where = f"FLEXMEASURES_CONNECTORS[{position}]"
+        if not isinstance(entry, dict):
+            raise ValueError(f"{where} must be a dict.")
+        unknown = set(entry) - ALLOWED_CONFIG_KEYS
+        if unknown:
+            raise ValueError(
+                f"{where} has unknown keys {sorted(unknown)}; allowed are {sorted(ALLOWED_CONFIG_KEYS)}."
+            )
+        name = entry.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"{where} needs a non-empty 'name'.")
+        name = name.strip()
+        slug = slugify(name)
+        if not slug:
+            raise ValueError(
+                f"{where}: the name {name!r} has no letters or digits to make a URL slug from."
+            )
+        if name in names or slug in slugs:
+            raise ValueError(
+                f"{where}: the name {name!r} (slug {slug!r}) is used by another connector; names must be unique."
+            )
+        admin_url = _validate_admin_url(entry.get("admin_url"), where)
+        token = entry.get("token")
+        if token is not None and (not isinstance(token, str) or not token):
+            raise ValueError(f"{where}: 'token' must be a non-empty string, or absent.")
+        verify_tls = entry.get("verify_tls", True)
+        if not isinstance(verify_tls, bool):
+            raise ValueError(f"{where}: 'verify_tls' must be a boolean.")
+        names.add(name)
+        slugs.add(slug)
+        connectors.append(
+            ConnectorConfig(
+                name=name,
+                slug=slug,
+                admin_url=admin_url,
+                token=token,
+                verify_tls=verify_tls,
+            )
+        )
+    return connectors
+
+
+def _validate_admin_url(admin_url: Any, where: str) -> str:
+    """Accept an https URL, or an http URL on the loopback interface, and return it without a trailing slash."""
+    if not isinstance(admin_url, str) or not admin_url.strip():
+        raise ValueError(f"{where} needs an 'admin_url'.")
+    admin_url = admin_url.strip()
+    parts = urlsplit(admin_url)
+    if not parts.hostname:
+        raise ValueError(f"{where}: 'admin_url' {admin_url!r} has no host.")
+    if parts.query or parts.fragment:
+        raise ValueError(
+            f"{where}: 'admin_url' {admin_url!r} must not carry a query string or fragment."
+        )
+    if parts.scheme == "https":
+        pass
+    elif parts.scheme == "http" and parts.hostname in LOOPBACK_HOSTS:
+        pass
+    else:
+        raise ValueError(
+            f"{where}: 'admin_url' {admin_url!r} must use https, or http on the loopback interface only, as the admin token travels with every request."
+        )
+    return admin_url.rstrip("/")
+
+
+def validate_connectors(app: Flask) -> None:
+    """Check the app's ``FLEXMEASURES_CONNECTORS`` setting, raising ``ValueError`` on the first problem."""
+    normalize_connectors(app.config.get("FLEXMEASURES_CONNECTORS"))
+
+
+def configured_connectors() -> list[ConnectorConfig]:
+    """The connectors configured on the current app, in configuration order."""
+    return normalize_connectors(current_app.config.get("FLEXMEASURES_CONNECTORS"))
+
+
+def get_connector(slug: str) -> ConnectorConfig | None:
+    """The configured connector with this slug, or None."""
+    for connector in configured_connectors():
+        if connector.slug == slug:
+            return connector
+    return None
+
+
+def parse_timestamp(value: Any) -> datetime | None:
+    """Parse an RFC 3339 timestamp into a timezone-aware datetime, taking a missing offset as UTC; None when it cannot be parsed."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = isodate.parse_datetime(value)
+    except (isodate.ISO8601Error, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+_SVG_START = re.compile(r"^\s*<svg[\s>]", re.IGNORECASE)
+_SVG_FORBIDDEN = re.compile(
+    r"<script|<foreignObject|\son[a-z]+\s*=|javascript:|<iframe|<object|<embed",
+    re.IGNORECASE,
+)
+
+
+def safe_qr_svg(value: Any) -> str | None:
+    """Return the daemon's QR code SVG only when it is a plain SVG document, as the page renders it unescaped.
+
+    Scripts, event handlers and embedded documents have no place in a QR code, so an SVG carrying any of them is dropped.
+    """
+    if not isinstance(value, str) or not _SVG_START.match(value):
+        return None
+    if _SVG_FORBIDDEN.search(value):
+        return None
+    return value
+
+
+class ConnectorAdminClient:
+    """Talk to one connector daemon's admin API.
+
+    Every method raises ``ConnectorUnavailable`` (or one of its subclasses) when the daemon cannot be used,
+    so a caller has one exception to catch.
+    """
+
+    def __init__(
+        self,
+        config: ConnectorConfig,
+        timeout: tuple[float, float] = DEFAULT_TIMEOUT,
+        session: requests.Session | None = None,
+    ):
+        self.config = config
+        self.timeout = timeout
+        self.session = session or requests.Session()
+
+    @property
+    def name(self) -> str:
+        return self.config.name
+
+    def health(self) -> dict:
+        """``GET /health``: the daemon's status and facts, with ``started_at`` parsed."""
+        data = self._json(self._request("GET", "/health", expected=(200,)))
+        if not isinstance(data, dict):
+            raise ConnectorUnavailable(
+                self.name, "The health response is not a JSON object."
+            )
+        return self._with_timestamps(data, TIMESTAMP_FIELDS["health"])
+
+    def devices(self) -> list[dict]:
+        """``GET /devices``: the paired devices, with ``paired_at`` and ``last_seen`` parsed."""
+        data = self._json(self._request("GET", "/devices", expected=(200,)))
+        if not isinstance(data, list):
+            raise ConnectorUnavailable(self.name, "The devices response is not a list.")
+        return [
+            self._with_timestamps(device, TIMESTAMP_FIELDS["devices"])
+            for device in data
+            if isinstance(device, dict)
+        ]
+
+    def create_pairing_code(self) -> dict:
+        """``POST /pairing-code``: a fresh pairing code, with ``expires_at`` parsed and ``qr_svg`` checked.
+
+        :raises ConnectorRateLimited: When codes are requested faster than the daemon allows.
+        """
+        response = self._request("POST", "/pairing-code", expected=(200, 201, 429))
+        if response.status_code == 429:
+            retry_after = self._json_or_none(response).get("retry_after", 5)
+            try:
+                retry_after = int(retry_after)
+            except (TypeError, ValueError):
+                retry_after = 5
+            raise ConnectorRateLimited(self.name, retry_after)
+        data = self._json(response)
+        if not isinstance(data, dict) or not data.get("code"):
+            raise ConnectorUnavailable(
+                self.name, "The pairing-code response carries no code."
+            )
+        data = self._with_timestamps(data, TIMESTAMP_FIELDS["pairing-code"])
+        data["qr_svg"] = safe_qr_svg(data.get("qr_svg"))
+        return data
+
+    def unpair(self, node_id: str) -> None:
+        """``DELETE /devices/{node_id}``: unpair the device, keeping its FlexMeasures asset.
+
+        :raises ConnectorDeviceNotFound: When the daemon knows no such device.
+        """
+        response = self._request(
+            "DELETE",
+            f"/devices/{quote(node_id, safe='')}",
+            expected=(200, 202, 204, 404),
+        )
+        if response.status_code == 404:
+            raise ConnectorDeviceNotFound(self.name, node_id)
+
+    def pairing_attempts(self) -> list[dict]:
+        """``GET /pairing-attempts``: recent attempts with ``at`` parsed; an empty list when the daemon does not keep them (404)."""
+        response = self._request("GET", "/pairing-attempts", expected=(200, 404))
+        if response.status_code == 404:
+            return []
+        data = self._json(response)
+        if not isinstance(data, list):
+            raise ConnectorUnavailable(
+                self.name, "The pairing-attempts response is not a list."
+            )
+        return [
+            self._with_timestamps(attempt, TIMESTAMP_FIELDS["pairing-attempts"])
+            for attempt in data
+            if isinstance(attempt, dict)
+        ]
+
+    def _request(
+        self, method: str, path: str, expected: tuple[int, ...]
+    ) -> requests.Response:
+        """Send one request, mapping transport errors and unexpected statuses to ``ConnectorUnavailable``."""
+        headers = {"Accept": "application/json"}
+        if self.config.token:
+            headers["Authorization"] = f"Bearer {self.config.token}"
+        try:
+            response = self.session.request(
+                method,
+                self.config.admin_url + path,
+                headers=headers,
+                timeout=self.timeout,
+                verify=self.config.verify_tls,
+            )
+        except requests.exceptions.SSLError as exc:
+            raise ConnectorUnavailable(
+                self.name,
+                f"The TLS connection to {self.config.admin_url} failed: {exc}",
+            ) from exc
+        except requests.exceptions.Timeout as exc:
+            raise ConnectorUnavailable(
+                self.name, f"No answer from {self.config.admin_url} in time."
+            ) from exc
+        except requests.exceptions.RequestException as exc:
+            raise ConnectorUnavailable(
+                self.name, f"Could not reach {self.config.admin_url}: {exc}"
+            ) from exc
+        if response.status_code in expected:
+            return response
+        if response.status_code == 401:
+            raise ConnectorUnavailable(
+                self.name,
+                "The connector refused the admin token; check the 'token' in FLEXMEASURES_CONNECTORS.",
+                status_code=401,
+            )
+        if response.status_code == 403:
+            raise ConnectorUnavailable(
+                self.name,
+                "The connector allows admin requests from the loopback interface only, as it has no admin token configured.",
+                status_code=403,
+            )
+        detail = self._json_or_none(response).get("error") or response.reason
+        raise ConnectorUnavailable(
+            self.name,
+            f"{method} {path} answered {response.status_code} ({detail}).",
+            status_code=response.status_code,
+        )
+
+    def _json(self, response: requests.Response) -> Any:
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise ConnectorUnavailable(
+                self.name, f"{response.url} did not answer with JSON."
+            ) from exc
+
+    @staticmethod
+    def _json_or_none(response: requests.Response) -> dict:
+        try:
+            data = response.json()
+        except ValueError:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    @staticmethod
+    def _with_timestamps(data: dict, fields: tuple[str, ...]) -> dict:
+        parsed = dict(data)
+        for field_name in fields:
+            if field_name in parsed:
+                parsed[field_name] = parse_timestamp(parsed[field_name])
+        return parsed
