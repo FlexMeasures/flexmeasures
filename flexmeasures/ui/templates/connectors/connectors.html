@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% set active_page = "connectors" %}
+{% block title %} Connectors {% endblock %}
+{% block divs %}
+
+<div class="container-fluid px-0">
+  <div class="row gx-0">
+    <div class="col-md-2"></div>
+    <div class="col-md-8">
+      <div class="card">
+        <h3>Connectors</h3>
+        <small>
+          The connector daemons configured on this server, which pair devices over a protocol such as S2 and relay FlexMeasures' limits to them.
+        </small>
+        {% if not connectors %}
+        <div class="alert alert-info mt-3">
+          No connectors are configured. A host adds them to the <code>FLEXMEASURES_CONNECTORS</code> setting.
+        </div>
+        {% else %}
+        <div class="table-responsive">
+          <table class="table table-striped" id="connectorsTable">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Kind</th>
+                <th>Status</th>
+                <th>Paired devices</th>
+                <th>Connected now</th>
+                <th>Endpoint</th>
+                <th>Admin API</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for row in connectors %}
+              <tr>
+                <td><a href="{{ url_for('ConnectorUI:get', slug=row.connector.slug) }}" title="Manage this connector">{{ row.connector.name }}</a></td>
+                <td>{{ row.kind }}</td>
+                <td>
+                  <span class="badge {{ row.badge }}">{{ row.status }}</span>
+                  {% if row.problem %}
+                  <div><small class="text-muted">{{ row.problem }}</small></div>
+                  {% elif row.health and row.health.detail %}
+                  <div><small class="text-muted">{{ row.health.detail }}</small></div>
+                  {% endif %}
+                </td>
+                <td>{{ row.health.devices_paired if row.health else "–" }}</td>
+                <td>{{ row.health.devices_connected if row.health else "–" }}</td>
+                <td>{{ row.health.endpoint_name if row.health else "–" }}</td>
+                <td><span class="font-monospace">{{ row.connector.admin_url }}</span></td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% endif %}
+      </div>
+    </div>
+    <div class="col-md-2"></div>
+  </div>
+</div>
+
+{% endblock %}

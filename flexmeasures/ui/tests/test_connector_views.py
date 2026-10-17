@@ -1,0 +1,324 @@
+"""
+The connectors pages, tested against the fake connector daemon.
+
+Access control, what the pages show, and that the two actions reach the daemon as the contract says.
+"""
+
+import re
+
+import pytest
+import requests
+from flask import url_for
+from requests_mock import ANY
+
+from flexmeasures.ui.tests.utils import login, logout
+
+LAB_URL = "/connectors/s2-connect-lab"
+DEVICE_1 = "rm-11111111-aaaa-bbbb-cccc-000000000001"
+
+
+@pytest.fixture
+def configured_connectors(app, requests_mock, fake_connector_admin):
+    """Configure the fake daemon as connector 'S2 Connect lab', plus a second connector nothing listens on."""
+    requests_mock.register_uri(
+        ANY,
+        re.compile(r"^https://nothing-listens\.test/"),
+        exc=requests.exceptions.ConnectionError("connection refused"),
+    )
+    previous = app.config.get("FLEXMEASURES_CONNECTORS")
+    app.config["FLEXMEASURES_CONNECTORS"] = [
+        {
+            "name": "S2 Connect lab",
+            "admin_url": fake_connector_admin.base_url,
+            "token": fake_connector_admin.token,
+            "verify_tls": False,
+        },
+        {"name": "OCPP (unused)", "admin_url": "https://nothing-listens.test/admin"},
+    ]
+    yield fake_connector_admin
+    app.config["FLEXMEASURES_CONNECTORS"] = previous
+
+
+@pytest.fixture
+def as_admin_reader(client):
+    """Login the platform admin reader and log them out afterwards."""
+    login(client, "test_admin_reader_user@seita.nl", "testtest")
+    yield
+    logout(client)
+
+
+# --- access control ------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "method, path",
+    [
+        ("get", "/connectors"),
+        ("get", LAB_URL),
+        ("post", LAB_URL + "/pairing-code"),
+        ("post", LAB_URL + f"/devices/{DEVICE_1}/unpair"),
+    ],
+)
+def test_anonymous_users_are_asked_to_log_in(
+    client, configured_connectors, method, path
+):
+    """As on every other UI page, an anonymous visitor is redirected to the login page rather than served a 401."""
+    response = getattr(client, method)(path)
+    assert response.status_code == 302
+    assert "/login" in response.headers["Location"]
+    assert b"Please log in" in getattr(client, method)(path, follow_redirects=True).data
+    assert len(configured_connectors.requests) == 0
+
+
+@pytest.mark.parametrize(
+    "method, path",
+    [
+        ("get", "/connectors"),
+        ("get", LAB_URL),
+        ("post", LAB_URL + "/pairing-code"),
+        ("post", LAB_URL + f"/devices/{DEVICE_1}/unpair"),
+    ],
+)
+def test_non_admins_are_refused(
+    client, configured_connectors, as_prosumer_account_admin, method, path
+):
+    response = getattr(client, method)(path)
+    assert response.status_code == 403
+    assert len(configured_connectors.requests) == 0
+
+
+@pytest.mark.parametrize(
+    "path",
+    [LAB_URL + "/pairing-code", LAB_URL + f"/devices/{DEVICE_1}/unpair"],
+)
+def test_admin_readers_may_look_but_not_act(
+    client, configured_connectors, as_admin_reader, path
+):
+    assert client.get("/connectors").status_code == 200
+    assert client.get(LAB_URL).status_code == 200
+    response = client.post(path)
+    assert response.status_code == 403
+    assert configured_connectors.codes_issued == []
+    assert configured_connectors.unpaired == []
+
+
+def test_the_menu_hides_connectors_from_non_admins(
+    client, configured_connectors, as_prosumer_user1
+):
+    page = client.get("/", follow_redirects=True)
+    assert page.status_code == 200
+    assert b'href="/connectors"' not in page.data
+
+
+def test_the_menu_lists_connectors_for_admins_when_some_are_configured(
+    client, app, configured_connectors, as_admin
+):
+    page = client.get("/", follow_redirects=True)
+    assert page.status_code == 200
+    assert b'href="/connectors"' in page.data
+    app.config["FLEXMEASURES_CONNECTORS"] = []
+    page = client.get("/", follow_redirects=True)
+    assert b'href="/connectors"' not in page.data
+
+
+# --- pages ---------------------------------------------------------------------------------------------------------
+
+
+def test_connector_list_shows_health_badges_and_counts(
+    client, configured_connectors, as_admin
+):
+    page = client.get("/connectors")
+    assert page.status_code == 200
+    html = page.get_data(as_text=True)
+    assert 'href="/connectors/s2-connect-lab"' in html
+    assert 'href="/connectors/ocpp-unused"' in html
+    assert '<span class="badge text-bg-success">ok</span>' in html
+    assert '<span class="badge text-bg-danger">unreachable</span>' in html
+    assert "FlexMeasures CEM" in html
+    assert "S2 Connect" in html
+    row = html.split('href="/connectors/s2-connect-lab"')[1].split("</tr>")[0]
+    assert "<td>2</td>" in row and "<td>1</td>" in row
+    assert configured_connectors.token not in html
+
+
+def test_connector_list_shows_a_degraded_daemon(
+    client, configured_connectors, as_admin
+):
+    configured_connectors.status = "degraded"
+    configured_connectors.detail = "certificate expires in 2 days"
+    html = client.get("/connectors").get_data(as_text=True)
+    assert '<span class="badge text-bg-warning">degraded</span>' in html
+    assert "certificate expires in 2 days" in html
+
+
+def test_connector_list_without_connectors(client, app, as_admin):
+    previous = app.config.get("FLEXMEASURES_CONNECTORS")
+    app.config["FLEXMEASURES_CONNECTORS"] = []
+    try:
+        page = client.get("/connectors")
+    finally:
+        app.config["FLEXMEASURES_CONNECTORS"] = previous
+    assert page.status_code == 200
+    assert b"No connectors are configured" in page.data
+
+
+def test_connector_page_shows_daemon_facts_devices_and_attempts(
+    client, configured_connectors, as_admin
+):
+    page = client.get(LAB_URL)
+    assert page.status_code == 200
+    html = page.get_data(as_text=True)
+    fake = configured_connectors
+    assert fake.endpoint_name in html
+    assert fake.node_id in html
+    assert fake.fingerprint in html
+    assert fake.pairing_url in html
+    assert ">LAN<" in html
+    assert "2 paired, 1 connected now" in html
+    # devices
+    assert "Heat pump RM" in html
+    assert 'href="/assets/42"' in html
+    assert DEVICE_1 in html
+    assert ">PEBC<" in html and ">FRBC<" in html
+    assert '<span class="badge text-bg-success">connected</span>' in html
+    assert '<span class="badge text-bg-secondary">offline</span>' in html
+    assert ">not yet<" in html  # the second device has no asset yet
+    assert html.count("Unpair</button>") == 2
+    assert "New pairing code" in html
+    # attempts
+    assert "code flexmeasures-Qq1Zz9" in html
+    assert '<span class="badge text-bg-success">paired</span>' in html
+    assert '<span class="badge text-bg-secondary">expired</span>' in html
+    assert fake.token not in html
+    assert [r.method for r in fake.requests] == ["GET", "GET", "GET"]
+
+
+def test_admin_reader_sees_no_action_buttons(
+    client, configured_connectors, as_admin_reader
+):
+    html = client.get(LAB_URL).get_data(as_text=True)
+    assert "Heat pump RM" in html
+    assert "Unpair</button>" not in html
+    assert "New pairing code" not in html
+
+
+def test_unknown_connector_is_404(client, configured_connectors, as_admin):
+    assert client.get("/connectors/no-such-connector").status_code == 404
+    assert client.post("/connectors/no-such-connector/pairing-code").status_code == 404
+
+
+def test_unreachable_daemon_renders_the_page_in_the_unavailable_state(
+    client, configured_connectors, as_admin
+):
+    configured_connectors.down = True
+    page = client.get(LAB_URL)
+    assert page.status_code == 200
+    html = page.get_data(as_text=True)
+    assert 'id="connectorStatus">unreachable<' in html
+    assert "Could not reach" in html
+    assert "cannot be reached right now" in html
+    assert "Heat pump RM" not in html
+    assert "New pairing code" not in html
+    # The daemon was asked once; nothing waits for its devices or attempts when its health check already failed.
+    assert len(configured_connectors.requests) == 1
+
+
+def test_wrong_token_is_explained_on_the_page(
+    client, app, configured_connectors, as_admin
+):
+    app.config["FLEXMEASURES_CONNECTORS"][0]["token"] = "wrong"
+    html = client.get(LAB_URL).get_data(as_text=True)
+    assert "refused the admin token" in html
+    assert "unreachable" in html
+
+
+def test_a_daemon_without_pairing_attempts_is_fine(
+    client, configured_connectors, as_admin
+):
+    configured_connectors.attempts_supported = False
+    html = client.get(LAB_URL).get_data(as_text=True)
+    assert "Heat pump RM" in html
+    assert "No recent pairing attempts" in html
+    assert "alert-warning" not in html
+
+
+# --- actions -------------------------------------------------------------------------------------------------------
+
+
+def test_new_pairing_code_is_proxied_and_rendered(
+    client, configured_connectors, as_admin
+):
+    response = client.post(url_for("ConnectorUI:pairing_code", slug="s2-connect-lab"))
+    assert response.status_code == 200
+    html = response.get_data(as_text=True)
+    fake = configured_connectors
+    assert fake.codes_issued == ["flexmeasures-A7k2Q0"]
+    assert fake.requests[0].method == "POST"
+    assert fake.requests[0].headers["Authorization"] == f"Bearer {fake.token}"
+    assert 'id="pairingCodeValue">flexmeasures-A7k2Q0<' in html
+    assert (
+        html.count(fake.fingerprint) >= 2
+    )  # with the code, and among the daemon's facts
+    assert '<div id="pairingQr"' in html
+    assert '<svg xmlns="http://www.w3.org/2000/svg"' in html
+    assert 'id="pairingCountdown" data-expires-at="20' in html
+    assert "Heat pump RM" in html  # the rest of the page is still there
+
+
+def test_pairing_code_rate_limit_shows_as_a_message(
+    client, configured_connectors, as_admin
+):
+    assert client.post(LAB_URL + "/pairing-code").status_code == 200
+    response = client.post(LAB_URL + "/pairing-code")
+    assert response.status_code == 200
+    html = response.get_data(as_text=True)
+    assert "try again in 5 seconds" in html
+    assert 'id="pairingCodeValue"' not in html
+    assert configured_connectors.codes_issued == ["flexmeasures-A7k2Q0"]
+
+
+def test_pairing_code_on_a_daemon_which_is_down(
+    client, configured_connectors, as_admin
+):
+    configured_connectors.down = True
+    response = client.post(LAB_URL + "/pairing-code")
+    assert response.status_code == 200
+    html = response.get_data(as_text=True)
+    assert "Could not reach" in html
+    assert 'id="pairingCodeValue"' not in html
+
+
+def test_unpair_sends_delete_and_reports_back(client, configured_connectors, as_admin):
+    response = client.post(
+        url_for("ConnectorUI:unpair", slug="s2-connect-lab", node_id=DEVICE_1)
+    )
+    assert response.status_code == 302
+    assert response.headers["Location"].endswith(LAB_URL)
+    fake = configured_connectors
+    assert fake.unpaired == [DEVICE_1]
+    assert fake.requests[0].method == "DELETE"
+    page = client.get(LAB_URL)
+    html = page.get_data(as_text=True)
+    assert f"Device {DEVICE_1} is unpaired from S2 Connect lab" in html
+    assert "Heat pump RM" not in html
+    assert html.count("Unpair</button>") == 1
+
+
+def test_unpair_of_an_unknown_device_is_explained(
+    client, configured_connectors, as_admin
+):
+    response = client.post(
+        LAB_URL + "/devices/rm-unknown/unpair", follow_redirects=True
+    )
+    assert response.status_code == 200
+    assert b"knows no device rm-unknown" in response.data
+    assert configured_connectors.unpaired == []
+
+
+def test_unpair_on_a_daemon_which_is_down(client, configured_connectors, as_admin):
+    configured_connectors.down = True
+    response = client.post(
+        LAB_URL + f"/devices/{DEVICE_1}/unpair", follow_redirects=True
+    )
+    assert response.status_code == 200
+    assert b"Could not reach" in response.data
