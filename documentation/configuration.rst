@@ -94,6 +94,8 @@ and exposes a small admin API through which FlexMeasures reads its health and de
 * ``admin_url``: the base URL of the daemon's admin API. It must use ``https``, or ``http`` on the loopback interface only, because the admin token travels with every request.
 * ``token``: the daemon's admin token (optional, for a daemon on the loopback interface which does not require one).
 * ``verify_tls``: whether to verify the daemon's TLS certificate (optional, default ``True``); set it to ``False`` for a daemon with a self-signed certificate.
+* ``allow_http``: whether to accept a plain ``http`` ``admin_url`` on an address other than the loopback interface (optional, default ``False``).
+  Set it to ``True`` only for a daemon on a network you trust, as the admin token then travels unencrypted. FlexMeasures logs a warning at startup for each connector which uses it.
 
 The setting is checked when FlexMeasures starts, which refuses to run on an entry with a problem rather than discovering it on the page.
 FlexMeasures calls the admin API server-side, so the token never reaches a browser.

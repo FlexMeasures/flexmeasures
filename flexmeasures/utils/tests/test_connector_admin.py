@@ -11,6 +11,7 @@ from flexmeasures.utils.connector_admin import (
     ConnectorRateLimited,
     ConnectorUnavailable,
     normalize_connectors,
+    validate_connectors,
     parse_timestamp,
     safe_qr_svg,
     slugify,
@@ -101,6 +102,53 @@ def test_plain_http_is_allowed_on_loopback_only(admin_url):
     assert normalize_connectors([{"name": "x", "admin_url": admin_url}])[
         0
     ].admin_url == admin_url.rstrip("/")
+
+
+def test_plain_http_elsewhere_needs_an_explicit_opt_in():
+    entry = {"name": "x", "admin_url": "http://10.0.0.5:8080/admin"}
+    with pytest.raises(ValueError, match="allow_http"):
+        normalize_connectors([entry])
+    with pytest.raises(ValueError, match="must be a boolean"):
+        normalize_connectors([{**entry, "allow_http": "yes"}])
+    connector = normalize_connectors([{**entry, "allow_http": True}])[0]
+    assert connector.admin_url == "http://10.0.0.5:8080/admin"
+    assert connector.allow_http is True
+    # The flag is off by default.
+    assert (
+        normalize_connectors([{"name": "x", "admin_url": "https://a/admin"}])[
+            0
+        ].allow_http
+        is False
+    )
+
+
+def test_allow_http_does_not_weaken_other_schemes():
+    with pytest.raises(ValueError, match="must use https"):
+        normalize_connectors(
+            [{"name": "x", "admin_url": "ftp://a/admin", "allow_http": True}]
+        )
+
+
+def test_startup_warns_about_allow_http_off_loopback(app, mocker):
+    warning = mocker.patch("flexmeasures.utils.connector_admin.logger.warning")
+
+    def warned(entries) -> bool:
+        warning.reset_mock()
+        app.config["FLEXMEASURES_CONNECTORS"] = entries
+        validate_connectors(app)
+        return warning.called
+
+    try:
+        assert warned(
+            [{"name": "x", "admin_url": "http://10.0.0.5/admin", "allow_http": True}]
+        )
+        assert "allow_http" in warning.call_args[0][0]
+        assert not warned(
+            [{"name": "x", "admin_url": "http://localhost/admin", "allow_http": True}]
+        )
+        assert not warned([{"name": "x", "admin_url": "https://a/admin"}])
+    finally:
+        app.config["FLEXMEASURES_CONNECTORS"] = []
 
 
 def test_slugify():

@@ -14,11 +14,14 @@ The daemons are configured in ``FLEXMEASURES_CONNECTORS``, a list of dicts::
 
 ``name`` is the display name and the source of the URL slug (lowercase, dashes), ``admin_url`` must use https,
 or http when it points at the loopback interface, ``token`` is optional and ``verify_tls`` defaults to True.
+``allow_http`` (default False) is an explicit opt-in to plain http for a daemon on a trusted network other than loopback,
+at the risk that the admin token travels unencrypted; FlexMeasures logs a warning at startup for each connector using it.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from datetime import datetime, timezone
 import re
 from typing import Any
@@ -33,7 +36,9 @@ DEFAULT_TIMEOUT: tuple[float, float] = (3.05, 10)
 
 LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
 
-ALLOWED_CONFIG_KEYS = {"name", "admin_url", "token", "verify_tls"}
+ALLOWED_CONFIG_KEYS = {"name", "admin_url", "token", "verify_tls", "allow_http"}
+
+logger = logging.getLogger(__name__)
 
 # Timestamp fields per route, which are parsed into timezone-aware datetimes.
 TIMESTAMP_FIELDS = {
@@ -100,6 +105,7 @@ class ConnectorConfig:
     admin_url: str
     token: str | None = None
     verify_tls: bool = True
+    allow_http: bool = False
 
 
 def slugify(name: str) -> str:
@@ -118,7 +124,7 @@ def normalize_connectors(raw: Any) -> list[ConnectorConfig]:
 
     :param raw:         The setting as configured: a list of dicts.
     :raises ValueError: When the setting is not a list of dicts, an entry misses or misspells a key,
-                        a name or its slug is not unique, or an admin URL is neither https nor http on the loopback interface.
+                        a name or its slug is not unique, or an admin URL is neither https nor http on the loopback interface (nor http with ``allow_http`` set).
     """
     if raw is None:
         return []
@@ -149,7 +155,10 @@ def normalize_connectors(raw: Any) -> list[ConnectorConfig]:
             raise ValueError(
                 f"{where}: the name {name!r} (slug {slug!r}) is used by another connector; names must be unique."
             )
-        admin_url = _validate_admin_url(entry.get("admin_url"), where)
+        allow_http = entry.get("allow_http", False)
+        if not isinstance(allow_http, bool):
+            raise ValueError(f"{where}: 'allow_http' must be a boolean.")
+        admin_url = _validate_admin_url(entry.get("admin_url"), where, allow_http)
         token = entry.get("token")
         if token is not None and (not isinstance(token, str) or not token):
             raise ValueError(f"{where}: 'token' must be a non-empty string, or absent.")
@@ -165,13 +174,14 @@ def normalize_connectors(raw: Any) -> list[ConnectorConfig]:
                 admin_url=admin_url,
                 token=token,
                 verify_tls=verify_tls,
+                allow_http=allow_http,
             )
         )
     return connectors
 
 
-def _validate_admin_url(admin_url: Any, where: str) -> str:
-    """Accept an https URL, or an http URL on the loopback interface, and return it without a trailing slash."""
+def _validate_admin_url(admin_url: Any, where: str, allow_http: bool = False) -> str:
+    """Accept an https URL, or an http URL on the loopback interface (or anywhere, if ``allow_http``), and return it without a trailing slash."""
     if not isinstance(admin_url, str) or not admin_url.strip():
         raise ValueError(f"{where} needs an 'admin_url'.")
     admin_url = admin_url.strip()
@@ -186,16 +196,27 @@ def _validate_admin_url(admin_url: Any, where: str) -> str:
         pass
     elif parts.scheme == "http" and parts.hostname in LOOPBACK_HOSTS:
         pass
+    elif parts.scheme == "http" and allow_http:
+        pass
     else:
         raise ValueError(
-            f"{where}: 'admin_url' {admin_url!r} must use https, or http on the loopback interface only, as the admin token travels with every request."
+            f"{where}: 'admin_url' {admin_url!r} must use https, or http on the loopback interface only, as the admin token travels with every request;"
+            " set 'allow_http': True on this connector to use http on a trusted network anyway."
         )
     return admin_url.rstrip("/")
 
 
 def validate_connectors(app: Flask) -> None:
     """Check the app's ``FLEXMEASURES_CONNECTORS`` setting, raising ``ValueError`` on the first problem."""
-    normalize_connectors(app.config.get("FLEXMEASURES_CONNECTORS"))
+    connectors = normalize_connectors(app.config.get("FLEXMEASURES_CONNECTORS"))
+    for connector in connectors:
+        if connector.allow_http and urlsplit(connector.admin_url).scheme == "http":
+            if urlsplit(connector.admin_url).hostname in LOOPBACK_HOSTS:
+                continue
+            logger.warning(
+                f"Connector {connector.name!r} is configured with allow_http: its admin token travels unencrypted to {connector.admin_url}."
+                " Only use this on a trusted network."
+            )
 
 
 def configured_connectors() -> list[ConnectorConfig]:
