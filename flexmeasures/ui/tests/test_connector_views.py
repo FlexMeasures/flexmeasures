@@ -8,7 +8,8 @@ import re
 
 import pytest
 import requests
-from flask import url_for
+from flask import current_app, session as flask_session, url_for
+from flask_wtf.csrf import generate_csrf
 from requests_mock import ANY
 
 from flexmeasures.ui.tests.utils import login, logout
@@ -45,6 +46,26 @@ def as_admin_reader(client):
     login(client, "test_admin_reader_user@seita.nl", "testtest")
     yield
     logout(client)
+
+
+def csrf_token(client) -> str:
+    """A CSRF token for the client's session, as the connector page would render it into its forms.
+
+    The token is made in a request context which shares the client's session, so that the raw token lands in that session.
+    """
+    with client.session_transaction() as client_session:
+        with current_app.test_request_context():
+            flask_session.update(client_session)
+            token = generate_csrf()
+            client_session.update(flask_session)
+    return token
+
+
+def post_form(client, path, data=None, **kwargs):
+    """Post a form with the CSRF token the page puts in it."""
+    return client.post(
+        path, data={**(data or {}), "csrf_token": csrf_token(client)}, **kwargs
+    )
 
 
 # --- access control ------------------------------------------------------------------------------------------------
@@ -204,7 +225,10 @@ def test_admin_reader_sees_no_action_buttons(
 
 def test_unknown_connector_is_404(client, configured_connectors, as_admin):
     assert client.get("/connectors/no-such-connector").status_code == 404
-    assert client.post("/connectors/no-such-connector/pairing-code").status_code == 404
+    assert (
+        post_form(client, "/connectors/no-such-connector/pairing-code").status_code
+        == 404
+    )
 
 
 def test_unreachable_daemon_renders_the_page_in_the_unavailable_state(
@@ -248,7 +272,9 @@ def test_a_daemon_without_pairing_attempts_is_fine(
 def test_new_pairing_code_is_proxied_and_rendered(
     client, configured_connectors, as_admin
 ):
-    response = client.post(url_for("ConnectorUI:pairing_code", slug="s2-connect-lab"))
+    response = post_form(
+        client, url_for("ConnectorUI:pairing_code", slug="s2-connect-lab")
+    )
     assert response.status_code == 200
     html = response.get_data(as_text=True)
     fake = configured_connectors
@@ -268,8 +294,8 @@ def test_new_pairing_code_is_proxied_and_rendered(
 def test_pairing_code_rate_limit_shows_as_a_message(
     client, configured_connectors, as_admin
 ):
-    assert client.post(LAB_URL + "/pairing-code").status_code == 200
-    response = client.post(LAB_URL + "/pairing-code")
+    assert post_form(client, LAB_URL + "/pairing-code").status_code == 200
+    response = post_form(client, LAB_URL + "/pairing-code")
     assert response.status_code == 200
     html = response.get_data(as_text=True)
     assert "try again in 5 seconds" in html
@@ -281,7 +307,7 @@ def test_pairing_code_on_a_daemon_which_is_down(
     client, configured_connectors, as_admin
 ):
     configured_connectors.down = True
-    response = client.post(LAB_URL + "/pairing-code")
+    response = post_form(client, LAB_URL + "/pairing-code")
     assert response.status_code == 200
     html = response.get_data(as_text=True)
     assert "Could not reach" in html
@@ -289,8 +315,8 @@ def test_pairing_code_on_a_daemon_which_is_down(
 
 
 def test_unpair_sends_delete_and_reports_back(client, configured_connectors, as_admin):
-    response = client.post(
-        url_for("ConnectorUI:unpair", slug="s2-connect-lab", node_id=DEVICE_1)
+    response = post_form(
+        client, url_for("ConnectorUI:unpair", slug="s2-connect-lab", node_id=DEVICE_1)
     )
     assert response.status_code == 302
     assert response.headers["Location"].endswith(LAB_URL)
@@ -307,8 +333,8 @@ def test_unpair_sends_delete_and_reports_back(client, configured_connectors, as_
 def test_unpair_of_an_unknown_device_is_explained(
     client, configured_connectors, as_admin
 ):
-    response = client.post(
-        LAB_URL + "/devices/rm-unknown/unpair", follow_redirects=True
+    response = post_form(
+        client, LAB_URL + "/devices/rm-unknown/unpair", follow_redirects=True
     )
     assert response.status_code == 200
     assert b"knows no device rm-unknown" in response.data
@@ -317,8 +343,8 @@ def test_unpair_of_an_unknown_device_is_explained(
 
 def test_unpair_on_a_daemon_which_is_down(client, configured_connectors, as_admin):
     configured_connectors.down = True
-    response = client.post(
-        LAB_URL + f"/devices/{DEVICE_1}/unpair", follow_redirects=True
+    response = post_form(
+        client, LAB_URL + f"/devices/{DEVICE_1}/unpair", follow_redirects=True
     )
     assert response.status_code == 200
     assert b"Could not reach" in response.data
@@ -383,7 +409,8 @@ def test_admin_reader_sees_waiting_devices_without_forms(
 def test_pairing_a_waiting_device_with_its_code(
     client, configured_connectors, as_admin
 ):
-    response = client.post(
+    response = post_form(
+        client,
         CANDIDATE_URL + "/pair",
         data={"pairing_code": " rm-7Hk3Pz "},
         follow_redirects=True,
@@ -398,14 +425,14 @@ def test_pairing_a_waiting_device_with_its_code(
 def test_a_refused_code_is_shown_inline_with_the_device(
     client, configured_connectors, as_admin
 ):
-    response = client.post(CANDIDATE_URL + "/pair", data={"pairing_code": "nope"})
+    response = post_form(client, CANDIDATE_URL + "/pair", data={"pairing_code": "nope"})
     assert response.status_code == 200
     html = response.get_data(as_text=True)
     assert "refused this pairing code" in html
     row = html.split('class="candidate-row"')[1].split("</tr>")[0]
     assert 'class="text-danger small mt-1 candidate-error"' in row
     assert configured_connectors.paired_candidates == []
-    response = client.post(CANDIDATE_URL + "/pair", data={"pairing_code": ""})
+    response = post_form(client, CANDIDATE_URL + "/pair", data={"pairing_code": ""})
     assert "Type the pairing code" in response.get_data(as_text=True)
     assert all(r.method == "GET" for r in configured_connectors.requests[-4:])
 
@@ -413,7 +440,8 @@ def test_a_refused_code_is_shown_inline_with_the_device(
 def test_a_device_which_stopped_waiting(client, configured_connectors, as_admin):
     configured_connectors.candidates = []
     for path in ("/pair", "/prepare", "/prepare/cancel"):
-        response = client.post(
+        response = post_form(
+            client,
             CANDIDATE_URL + path,
             data={"pairing_code": "rm-7Hk3Pz"},
             follow_redirects=True,
@@ -425,14 +453,16 @@ def test_a_device_which_stopped_waiting(client, configured_connectors, as_admin)
 
 
 def test_show_our_code_and_cancel_it(client, configured_connectors, as_admin):
-    response = client.post(CANDIDATE_URL + "/prepare", follow_redirects=True)
+    response = post_form(client, CANDIDATE_URL + "/prepare", follow_redirects=True)
     assert response.status_code == 200
     html = response.get_data(as_text=True)
     assert 'class="fs-3 font-monospace candidate-code">flexmeasures-P0x<' in html
     assert "Accept this code on the device" in html
     assert f'action="{CANDIDATE_URL}/prepare/cancel"' in html
     assert f'action="{CANDIDATE_URL}/pair"' not in html
-    response = client.post(CANDIDATE_URL + "/prepare/cancel", follow_redirects=True)
+    response = post_form(
+        client, CANDIDATE_URL + "/prepare/cancel", follow_redirects=True
+    )
     html = response.get_data(as_text=True)
     assert "flexmeasures-P0x" not in html
     assert f'action="{CANDIDATE_URL}/pair"' in html
@@ -443,5 +473,47 @@ def test_candidate_actions_on_a_daemon_which_is_down(
     client, configured_connectors, as_admin
 ):
     configured_connectors.down = True
-    response = client.post(CANDIDATE_URL + "/prepare", follow_redirects=True)
+    response = post_form(client, CANDIDATE_URL + "/prepare", follow_redirects=True)
     assert b"Could not reach" in response.data
+
+
+# --- CSRF ----------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "path, data",
+    [
+        (LAB_URL + "/pairing-code", {}),
+        (LAB_URL + f"/devices/{DEVICE_1}/unpair", {}),
+        (CANDIDATE_URL + "/pair", {"pairing_code": "rm-7Hk3Pz"}),
+        (CANDIDATE_URL + "/prepare", {}),
+        (CANDIDATE_URL + "/prepare/cancel", {}),
+    ],
+)
+@pytest.mark.parametrize("token", [None, "forged"])
+def test_actions_without_a_valid_csrf_token_are_refused(
+    client, configured_connectors, as_admin, path, data, token
+):
+    """A page elsewhere which makes the admin's browser post to these routes gets a 400, and the daemon is never asked."""
+    if token is not None:
+        data = {**data, "csrf_token": token}
+    response = client.post(path, data=data)
+    assert response.status_code == 400
+    assert "Reload the page and try again" in response.data.decode()
+    assert [r for r in configured_connectors.requests if r.method != "GET"] == []
+
+
+def test_the_forms_on_the_page_carry_a_token_the_actions_accept(
+    client, configured_connectors, as_admin
+):
+    html = client.get(LAB_URL).data.decode()
+    tokens = re.findall(r'name="csrf_token" value="([^"]+)"', html)
+    forms = html.count('<form method="post"')
+    assert (
+        forms >= 4 and len(tokens) == forms
+    ), "every form on the page carries the token"
+    response = client.post(
+        LAB_URL + f"/devices/{DEVICE_1}/unpair", data={"csrf_token": tokens[0]}
+    )
+    assert response.status_code == 302
+    assert configured_connectors.unpaired == [DEVICE_1]

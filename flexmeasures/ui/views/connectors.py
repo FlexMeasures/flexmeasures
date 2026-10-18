@@ -4,13 +4,18 @@ Connector pages: manage the connector daemons configured in ``FLEXMEASURES_CONNE
 The pages are for platform admins. An admin reader can look, only an admin can hand out pairing codes and unpair devices.
 Every call to a daemon happens here, server-side, so its admin token never reaches the browser,
 and a daemon which cannot be reached shows as unreachable rather than failing the page.
+Every form on these pages carries a CSRF token, which each action checks before it calls the daemon.
 """
 
 from __future__ import annotations
 
+from functools import wraps
+
 from flask import current_app, flash, redirect, request, url_for
 from flask_classful import FlaskView, route
 from flask_security import login_required, roles_accepted, roles_required
+from flask_wtf.csrf import CSRFError, generate_csrf, validate_csrf
+from wtforms import ValidationError
 from werkzeug.exceptions import NotFound
 
 from flexmeasures.auth.policy import ADMIN_ROLE, ADMIN_READER_ROLE
@@ -40,6 +45,30 @@ CONNECTOR_KIND_LABELS = {
     "matter": "Matter",
     "eebus": "EEBUS",
 }
+
+
+def csrf_protected(view):
+    """Refuse a form POST without a valid CSRF token, as a 400.
+
+    FlexMeasures has no platform-wide ``CSRFProtect``, so these routes check the token themselves;
+    the check runs whatever ``WTF_CSRF_ENABLED`` says, since these actions pair and unpair devices.
+    Put it below the login and role decorators, so that a visitor without access is refused for that reason first.
+    """
+
+    @wraps(view)
+    def wrapper(*args, **kwargs):
+        try:
+            validate_csrf(request.form.get("csrf_token"))
+        except ValidationError as exc:
+            current_app.logger.warning(
+                f"Refused a connector action without a valid CSRF token: {exc}"
+            )
+            raise CSRFError(
+                "This form has expired or did not come from FlexMeasures. Reload the page and try again."
+            )
+        return view(*args, **kwargs)
+
+    return wrapper
 
 
 def _connector_or_404(slug: str) -> ConnectorConfig:
@@ -139,6 +168,7 @@ def _render_connector(
         problems=problems,
         pairing=pairing,
         error=error,
+        csrf_token=generate_csrf(),
     )
 
 
@@ -166,6 +196,7 @@ class ConnectorUI(FlaskView):
     @route("/<slug>/pairing-code", methods=["POST"])
     @login_required
     @roles_required(ADMIN_ROLE)
+    @csrf_protected
     def pairing_code(self, slug: str):
         """POST /connectors/<slug>/pairing-code: ask the daemon for a pairing code and show it.
 
@@ -182,6 +213,7 @@ class ConnectorUI(FlaskView):
     @route("/<slug>/devices/<node_id>/unpair", methods=["POST"])
     @login_required
     @roles_required(ADMIN_ROLE)
+    @csrf_protected
     def unpair(self, slug: str, node_id: str):
         """POST /connectors/<slug>/devices/<node_id>/unpair: unpair the device at the daemon, keeping its asset."""
         connector = _connector_or_404(slug)
@@ -202,6 +234,7 @@ class ConnectorUI(FlaskView):
     @route("/<slug>/candidates/<node_id>/pair", methods=["POST"])
     @login_required
     @roles_required(ADMIN_ROLE)
+    @csrf_protected
     def pair_candidate(self, slug: str, node_id: str):
         """POST /connectors/<slug>/candidates/<node_id>/pair: pair a waiting device with the code typed from it.
 
@@ -230,6 +263,7 @@ class ConnectorUI(FlaskView):
     @route("/<slug>/candidates/<node_id>/prepare", methods=["POST"])
     @login_required
     @roles_required(ADMIN_ROLE)
+    @csrf_protected
     def prepare_candidate(self, slug: str, node_id: str):
         """POST /connectors/<slug>/candidates/<node_id>/prepare: have the daemon issue a code for a waiting device, shown in its row."""
         connector = _connector_or_404(slug)
@@ -245,6 +279,7 @@ class ConnectorUI(FlaskView):
     @route("/<slug>/candidates/<node_id>/prepare/cancel", methods=["POST"])
     @login_required
     @roles_required(ADMIN_ROLE)
+    @csrf_protected
     def cancel_prepare(self, slug: str, node_id: str):
         """POST /connectors/<slug>/candidates/<node_id>/prepare/cancel: withdraw the code issued for a waiting device."""
         connector = _connector_or_404(slug)

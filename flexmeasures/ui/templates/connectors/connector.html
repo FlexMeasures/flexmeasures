@@ -14,6 +14,7 @@
         {% if user_is_admin and health %}
         <div>
           <form method="post" action="{{ url_for('ConnectorUI:pairing_code', slug=connector.slug) }}" class="action-button-form" id="newPairingCodeForm">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <button type="submit" class="btn btn-sm btn-responsive btn-success nav-button" title="Ask the connector for a one-time code to pair a new device with.">New pairing code</button>
           </form>
         </div>
@@ -148,6 +149,7 @@
                 {% if user_is_admin %}
                 <td>
                   <form method="post" action="{{ url_for('ConnectorUI:unpair', slug=connector.slug, node_id=device.node_id) }}" class="unpair-form" data-device-label="{{ device.name or device.node_id }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <button type="submit" class="btn btn-sm btn-danger" title="Unpair this device from the connector. Its asset in FlexMeasures is kept.">Unpair</button>
                   </form>
                 </td>
@@ -193,14 +195,17 @@
                   <div>Accept this code on the device:</div>
                   <div class="fs-3 font-monospace candidate-code">{{ candidate.pairing_code }}</div>
                   <form method="post" action="{{ url_for('ConnectorUI:cancel_prepare', slug=connector.slug, node_id=candidate.node_id) }}" class="d-inline">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <button type="submit" class="btn btn-sm btn-secondary" title="Withdraw this code.">Cancel</button>
                   </form>
                   {% else %}
                   <form method="post" action="{{ url_for('ConnectorUI:pair_candidate', slug=connector.slug, node_id=candidate.node_id) }}" class="d-flex gap-1 mb-1">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <input type="text" name="pairing_code" class="form-control form-control-sm font-monospace" placeholder="code on the device" autocomplete="off" required>
                     <button type="submit" class="btn btn-sm btn-success" title="Pair with the code the device shows.">Pair</button>
                   </form>
                   <form method="post" action="{{ url_for('ConnectorUI:prepare_candidate', slug=connector.slug, node_id=candidate.node_id) }}" class="d-inline">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <button type="submit" class="btn btn-sm btn-outline-secondary" title="Let the connector issue a code, to be accepted on the device.">Show our code</button>
                   </form>
                   {% endif %}

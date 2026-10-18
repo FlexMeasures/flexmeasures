@@ -54,3 +54,5 @@ and a countdown to the code's expiry. A daemon hands out a code at most every fe
 **Unpair** (after confirmation) tells the daemon to forget a device, closing its session if it has one. The device's asset in FlexMeasures is kept, with its data.
 
 Platform admins see and do all of this; admin readers see the pages but not the two buttons.
+Each form on the page carries a CSRF token, so a page elsewhere cannot make an admin's browser pair or unpair devices;
+a form left open for over an hour (Flask-WTF's ``WTF_CSRF_TIME_LIMIT``) is refused with a request to reload the page.
