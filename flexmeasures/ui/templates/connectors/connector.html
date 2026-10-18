@@ -57,9 +57,9 @@
             </table>
           </div>
           <div class="col-md-5 text-center">
-            {% if pairing.qr_svg %}
-            {# The SVG was checked by the client module to be a plain SVG document without scripts or handlers, before it is rendered unescaped here. #}
-            <div id="pairingQr" style="max-width: 260px; margin: 0 auto">{{ pairing.qr_svg | safe }}</div>
+            {% if pairing.qr_src %}
+            {# The daemon's SVG comes as a data URI and is shown as an image, so its markup never becomes part of this page. #}
+            <img id="pairingQr" src="{{ pairing.qr_src }}" alt="QR code to pair a device with {{ connector.name }}" style="max-width: 260px; width: 100%; margin: 0 auto; display: block">
             {% else %}
             <div class="text-muted">No QR code available.</div>
             {% endif %}

@@ -285,10 +285,33 @@ def test_new_pairing_code_is_proxied_and_rendered(
     assert (
         html.count(fake.fingerprint) >= 2
     )  # with the code, and among the daemon's facts
-    assert '<div id="pairingQr"' in html
-    assert '<svg xmlns="http://www.w3.org/2000/svg"' in html
+    assert '<img id="pairingQr" src="data:image/svg+xml;base64,' in html
+    assert "<svg" not in html, "the daemon's SVG is shown as an image, never as markup"
     assert 'id="pairingCountdown" data-expires-at="20' in html
     assert "Heat pump RM" in html  # the rest of the page is still there
+
+
+@pytest.mark.parametrize(
+    "hostile_svg",
+    [
+        # The two which passed the earlier regex filter, and a plain script for good measure.
+        "<svg><image/onerror=alert(1) href=x></svg>",
+        '<svg><a href="jav&#x61;script:alert(1)"><rect width="9" height="9"/></a></svg>',
+        "<svg><script>alert(1)</script></svg>",
+    ],
+)
+def test_a_hostile_qr_svg_never_becomes_markup_on_the_page(
+    client, configured_connectors, as_admin, hostile_svg
+):
+    configured_connectors.qr_svg = hostile_svg
+    html = post_form(client, LAB_URL + "/pairing-code").get_data(as_text=True)
+    assert 'id="pairingCodeValue">flexmeasures-A7k2Q0<' in html
+    assert "alert(1)" not in html
+    assert "<svg" not in html
+    match = re.search(r'<img id="pairingQr" src="([^"]+)"', html)
+    assert match and re.fullmatch(
+        r"data:image/svg\+xml;base64,[A-Za-z0-9+/=]+", match.group(1)
+    )
 
 
 def test_pairing_code_rate_limit_shows_as_a_message(

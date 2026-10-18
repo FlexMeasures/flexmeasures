@@ -559,5 +559,5 @@ A daemon which answers these routes shows up on the page without any further cod
 
 Timestamps are RFC 3339 with an offset. A wrong or missing token answers ``401 {"error": "unauthorized"}``;
 a daemon without a token configured should serve loopback peers only and answer ``403`` to others.
-The QR code SVG is rendered as is on the page, after FlexMeasures checked that it is a plain SVG document without scripts or event handlers,
-so keep it to shapes.
+The page shows the QR code SVG as an image (a ``data:`` URI in an ``<img>``), so it runs no scripts and loads no other resources;
+keep it a self-contained SVG document of at most 64 kB, with the SVG namespace (``xmlns="http://www.w3.org/2000/svg"``), without which browsers do not draw an SVG as an image.

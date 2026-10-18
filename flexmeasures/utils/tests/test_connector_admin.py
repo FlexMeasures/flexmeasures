@@ -1,3 +1,5 @@
+import base64
+import re
 from datetime import datetime, timezone
 
 import pytest
@@ -13,7 +15,7 @@ from flexmeasures.utils.connector_admin import (
     normalize_connectors,
     validate_connectors,
     parse_timestamp,
-    safe_qr_svg,
+    qr_svg_data_uri,
     slugify,
 )
 
@@ -169,13 +171,25 @@ def test_parse_timestamp():
     assert parse_timestamp(None) is None
 
 
-def test_safe_qr_svg_keeps_plain_svg_and_drops_active_content():
-    assert safe_qr_svg(SAMPLE_QR_SVG) == SAMPLE_QR_SVG
-    assert safe_qr_svg(None) is None
-    assert safe_qr_svg("<div>not svg</div>") is None
-    assert safe_qr_svg("<svg><script>alert(1)</script></svg>") is None
-    assert safe_qr_svg('<svg onload="alert(1)"></svg>') is None
-    assert safe_qr_svg('<svg><a href="javascript:x"></a></svg>') is None
+def test_qr_svg_becomes_an_image_uri_and_never_markup():
+    uri = qr_svg_data_uri(SAMPLE_QR_SVG)
+    assert uri.startswith("data:image/svg+xml;base64,")
+    assert base64.b64decode(uri.split(",", 1)[1]).decode() == SAMPLE_QR_SVG
+    assert qr_svg_data_uri('<?xml version="1.0"?><svg/>').startswith(
+        "data:image/svg+xml;base64,"
+    )
+    assert qr_svg_data_uri(None) is None
+    assert qr_svg_data_uri("<div>not svg</div>") is None
+    assert qr_svg_data_uri("<svg>" + "x" * 70_000 + "</svg>") is None
+    # Whatever the SVG holds, what comes back is base64 only, so it cannot close an attribute or open a tag.
+    for hostile in [
+        "<svg><script>alert(1)</script></svg>",
+        '"><script>alert(1)</script><svg>',
+    ]:
+        uri = qr_svg_data_uri(hostile)
+        assert uri is None or re.fullmatch(
+            r"data:image/svg\+xml;base64,[A-Za-z0-9+/=]+", uri
+        )
 
 
 # --- client --------------------------------------------------------------------------------------------------------
@@ -256,7 +270,10 @@ def test_pairing_code_is_created_once_per_interval(fake_connector_admin):
     assert pairing["code"] == "flexmeasures-A7k2Q0"
     assert pairing["ttl"] == 300
     assert pairing["fingerprint"] == fake_connector_admin.fingerprint
-    assert pairing["qr_svg"] == SAMPLE_QR_SVG
+    assert (
+        base64.b64decode(pairing["qr_src"].split(",", 1)[1]).decode() == SAMPLE_QR_SVG
+    )
+    assert "qr_svg" not in pairing, "the daemon's markup is not passed on"
     assert pairing["expires_at"] > datetime.now(timezone.utc)
     assert fake_connector_admin.requests[-1].method == "POST"
     with pytest.raises(ConnectorRateLimited, match="try again in 5 seconds") as info:
@@ -266,7 +283,7 @@ def test_pairing_code_is_created_once_per_interval(fake_connector_admin):
     assert fake_connector_admin.codes_issued == ["flexmeasures-A7k2Q0"]
 
 
-def test_pairing_code_without_qr_or_with_an_unsafe_qr(
+def test_pairing_code_without_qr_or_with_something_else(
     fake_connector_admin, requests_mock
 ):
     requests_mock.post(
@@ -280,17 +297,17 @@ def test_pairing_code_without_qr_or_with_an_unsafe_qr(
         },
     )
     client = ConnectorAdminClient(make_config(fake_connector_admin))
-    assert client.create_pairing_code()["qr_svg"] is None
+    assert client.create_pairing_code()["qr_src"] is None
     requests_mock.post(
         fake_connector_admin.base_url + "/pairing-code",
         status_code=201,
         json={
             "code": "flexmeasures-X",
             "expires_at": "2026-10-17T09:00:00Z",
-            "qr_svg": "<svg onload='x'/>",
+            "qr_svg": "<div>no svg</div>",
         },
     )
-    assert client.create_pairing_code()["qr_svg"] is None
+    assert client.create_pairing_code()["qr_src"] is None
     requests_mock.post(
         fake_connector_admin.base_url + "/pairing-code", status_code=201, json={}
     )

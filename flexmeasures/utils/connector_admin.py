@@ -20,6 +20,8 @@ at the risk that the admin token travels unencrypted; FlexMeasures logs a warnin
 
 from __future__ import annotations
 
+import base64
+
 from dataclasses import dataclass
 import logging
 from datetime import datetime, timezone
@@ -245,23 +247,28 @@ def parse_timestamp(value: Any) -> datetime | None:
     return parsed
 
 
-_SVG_START = re.compile(r"^\s*<svg[\s>]", re.IGNORECASE)
-_SVG_FORBIDDEN = re.compile(
-    r"<script|<foreignObject|\son[a-z]+\s*=|javascript:|<iframe|<object|<embed",
-    re.IGNORECASE,
-)
+_SVG_START = re.compile(r"^\s*(<\?xml[^>]*>\s*)?<svg[\s/>]", re.IGNORECASE)
+
+#: The largest QR code SVG FlexMeasures passes on to the page; a QR code needs a few kilobytes at most.
+MAX_QR_SVG_BYTES = 64 * 1024
 
 
-def safe_qr_svg(value: Any) -> str | None:
-    """Return the daemon's QR code SVG only when it is a plain SVG document, as the page renders it unescaped.
+def qr_svg_data_uri(value: Any) -> str | None:
+    """Turn the daemon's QR code SVG into a ``data:`` URI, for the page to show as an ``<img>``.
 
-    Scripts, event handlers and embedded documents have no place in a QR code, so an SVG carrying any of them is dropped.
+    The daemon's markup never becomes part of the page:
+    an SVG shown as an image runs no scripts, handlers or links and loads nothing else,
+    so the page needs no trust in the daemon's markup, rather than a filter which tries to recognise every dangerous construct.
+
+    :param value: The ``qr_svg`` field of the daemon's answer.
+    :returns:     A base64 ``data:image/svg+xml`` URI, or None when the value is no SVG document or is too large.
     """
     if not isinstance(value, str) or not _SVG_START.match(value):
         return None
-    if _SVG_FORBIDDEN.search(value):
+    encoded = value.encode("utf-8")
+    if len(encoded) > MAX_QR_SVG_BYTES:
         return None
-    return value
+    return "data:image/svg+xml;base64," + base64.b64encode(encoded).decode("ascii")
 
 
 class ConnectorAdminClient:
@@ -306,7 +313,7 @@ class ConnectorAdminClient:
         ]
 
     def create_pairing_code(self) -> dict:
-        """``POST /pairing-code``: a fresh pairing code, with ``expires_at`` parsed and ``qr_svg`` checked.
+        """``POST /pairing-code``: a fresh pairing code, with ``expires_at`` parsed and ``qr_svg`` turned into an image URI, ``qr_src``.
 
         :raises ConnectorRateLimited: When codes are requested faster than the daemon allows.
         """
@@ -324,7 +331,7 @@ class ConnectorAdminClient:
                 self.name, "The pairing-code response carries no code."
             )
         data = self._with_timestamps(data, TIMESTAMP_FIELDS["pairing-code"])
-        data["qr_svg"] = safe_qr_svg(data.get("qr_svg"))
+        data["qr_src"] = qr_svg_data_uri(data.pop("qr_svg", None))
         return data
 
     def unpair(self, node_id: str) -> None:

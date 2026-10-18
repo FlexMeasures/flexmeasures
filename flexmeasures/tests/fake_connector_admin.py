@@ -104,6 +104,7 @@ class FakeConnectorAdmin:
         }
         self.paired_candidates: list[tuple[str, str]] = []
         self.codes_issued: list[str] = []
+        self.qr_svg: str | None = SAMPLE_QR_SVG
         self.unpaired: list[str] = []
         self.last_code_at: float | None = None
         self.clock = time.monotonic
@@ -191,7 +192,7 @@ class FakeConnectorAdmin:
             "ttl": 300,
             "fingerprint": self.fingerprint,
             "pairing_url": self.pairing_url,
-            "qr_svg": SAMPLE_QR_SVG,
+            "qr_svg": self.qr_svg,
         }
 
     def _unpair(self, request, context):
