@@ -87,13 +87,19 @@ and exposes a small admin API through which FlexMeasures reads its health and de
 .. code-block:: python
 
     FLEXMEASURES_CONNECTORS = [
-        {"name": "S2 Connect lab", "admin_url": "https://cem.local:8443/admin", "token": "...", "verify_tls": False},
+        {"name": "S2 Connect lab", "admin_url": "https://cem.local:8443/admin", "token": "...", "tls_fingerprint": "SHA256:3F:A1:...:9C"},
     ]
 
 * ``name``: the display name, which also gives the connector its URL slug (lowercase, with dashes); names must be unique.
 * ``admin_url``: the base URL of the daemon's admin API. It must use ``https``, or ``http`` on the loopback interface only, because the admin token travels with every request.
 * ``token``: the daemon's admin token (optional, for a daemon on the loopback interface which does not require one).
-* ``verify_tls``: whether to verify the daemon's TLS certificate (optional, default ``True``); set it to ``False`` for a daemon with a self-signed certificate.
+* ``tls_fingerprint``: the SHA-256 fingerprint of the daemon's certificate (optional), as the daemon shows it on its connector page or in its logs (``SHA256:AB:CD:...``), or as plain hex.
+  FlexMeasures then trusts that one certificate and no other, which is the way to talk to a daemon with a self-signed certificate.
+  When the daemon gets a new certificate, update the fingerprint here.
+* ``ca_bundle``: the path of a PEM file (or a directory of them) with the CA certificates to verify the daemon's certificate against, instead of the system's (optional),
+  for a daemon whose certificate an in-house CA signed. Set either ``tls_fingerprint`` or ``ca_bundle``, not both; each needs an ``https`` ``admin_url``.
+* ``verify_tls``: whether to verify the daemon's TLS certificate (optional, default ``True``).
+  Setting it to ``False`` lets anyone between FlexMeasures and the daemon read the admin token, so FlexMeasures logs a warning at startup; pin the certificate with ``tls_fingerprint`` instead.
 * ``allow_http``: whether to accept a plain ``http`` ``admin_url`` on an address other than the loopback interface (optional, default ``False``).
   Set it to ``True`` only for a daemon on a network you trust, as the admin token then travels unencrypted. FlexMeasures logs a warning at startup for each connector which uses it.
 

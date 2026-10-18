@@ -1,6 +1,13 @@
 import base64
+import http.server
+import ipaddress
+import json
+import os
 import re
-from datetime import datetime, timezone
+import ssl
+import threading
+import warnings
+from datetime import datetime, timedelta, timezone
 
 import pytest
 import requests
@@ -397,3 +404,173 @@ def test_prepare_and_cancel_a_candidate(fake_connector_admin):
     fake_connector_admin.candidates_supported = False
     with pytest.raises(ConnectorDeviceNotFound):
         client.prepare_candidate(CANDIDATE)
+
+
+# --- TLS: pinning the daemon's certificate, or a CA bundle --------------------------------------------------------
+
+
+def _self_signed_certificate(directory) -> tuple[str, str, str]:
+    """Write a self-signed certificate for 127.0.0.1 and its key, and return their paths and the certificate's fingerprint as a daemon shows it."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test daemon")])
+    now = datetime.now(timezone.utc)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(days=1))
+        .add_extension(
+            x509.SubjectAlternativeName(
+                [x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
+            ),
+            critical=False,
+        )
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    cert_path = os.path.join(directory, "daemon.pem")
+    key_path = os.path.join(directory, "daemon.key")
+    with open(cert_path, "wb") as f:
+        f.write(certificate.public_bytes(serialization.Encoding.PEM))
+    with open(key_path, "wb") as f:
+        f.write(
+            key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
+        )
+    digest = certificate.fingerprint(hashes.SHA256()).hex().upper()
+    fingerprint = "SHA256:" + ":".join(digest[i : i + 2] for i in range(0, 64, 2))
+    return cert_path, key_path, fingerprint
+
+
+@pytest.fixture
+def tls_daemon(tmp_path):
+    """A real HTTPS server on 127.0.0.1 with a self-signed certificate, answering ``GET /admin/health``."""
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = json.dumps({"status": "ok", "connector": "s2connect"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    cert_path, key_path, fingerprint = _self_signed_certificate(tmp_path)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert_path, key_path)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield dict(
+        admin_url=f"https://127.0.0.1:{server.server_address[1]}/admin",
+        fingerprint=fingerprint,
+        cert_path=cert_path,
+    )
+    server.shutdown()
+    server.server_close()
+
+
+def _tls_client(tls_daemon, **settings) -> ConnectorAdminClient:
+    (config,) = normalize_connectors(
+        [{"name": "TLS lab", "admin_url": tls_daemon["admin_url"], **settings}]
+    )
+    return ConnectorAdminClient(config)
+
+
+def test_a_self_signed_daemon_is_refused_without_a_pin(tls_daemon):
+    with pytest.raises(ConnectorUnavailable, match="TLS connection"):
+        _tls_client(tls_daemon).health()
+
+
+def test_a_pinned_daemon_certificate_is_trusted(tls_daemon):
+    with warnings.catch_warnings():
+        warnings.simplefilter(
+            "error"
+        )  # no InsecureRequestWarning: the connection counts as verified
+        assert (
+            _tls_client(tls_daemon, tls_fingerprint=tls_daemon["fingerprint"]).health()[
+                "status"
+            ]
+            == "ok"
+        )
+
+
+def test_a_certificate_with_another_fingerprint_is_refused(tls_daemon):
+    other = "SHA256:" + ":".join(["AB"] * 32)
+    with pytest.raises(ConnectorUnavailable, match="TLS connection"):
+        _tls_client(tls_daemon, tls_fingerprint=other).health()
+
+
+def test_a_ca_bundle_verifies_the_daemon_certificate(tls_daemon):
+    assert (
+        _tls_client(tls_daemon, ca_bundle=tls_daemon["cert_path"]).health()["status"]
+        == "ok"
+    )
+
+
+@pytest.mark.parametrize(
+    "settings, problem",
+    [
+        ({"tls_fingerprint": "SHA256:AB:CD"}, "SHA-256 fingerprint"),
+        ({"tls_fingerprint": 42}, "must be a string"),
+        ({"ca_bundle": "/no/such/bundle.pem"}, "existing PEM file"),
+        ({"tls_fingerprint": "ab" * 32, "verify_tls": False}, "switches off the check"),
+    ],
+)
+def test_tls_settings_are_validated(settings, problem):
+    with pytest.raises(ValueError, match=problem):
+        normalize_connectors(
+            [{"name": "x", "admin_url": "https://cem.local/admin", **settings}]
+        )
+
+
+def test_tls_settings_need_https_and_exclude_each_other(tmp_path):
+    bundle = tmp_path / "ca.pem"
+    bundle.write_text("")
+    with pytest.raises(ValueError, match="need an https"):
+        normalize_connectors(
+            [
+                {
+                    "name": "x",
+                    "admin_url": "http://127.0.0.1/admin",
+                    "tls_fingerprint": "ab" * 32,
+                }
+            ]
+        )
+    with pytest.raises(ValueError, match="not both"):
+        normalize_connectors(
+            [
+                {
+                    "name": "x",
+                    "admin_url": "https://cem.local/admin",
+                    "tls_fingerprint": "ab" * 32,
+                    "ca_bundle": str(bundle),
+                }
+            ]
+        )
+    (config,) = normalize_connectors(
+        [
+            {
+                "name": "x",
+                "admin_url": "https://cem.local/admin",
+                "tls_fingerprint": "SHA256:" + ":".join(["AB"] * 32),
+            }
+        ]
+    )
+    assert config.tls_fingerprint == "ab" * 32
+    assert config.requests_verify is False

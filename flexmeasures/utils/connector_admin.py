@@ -24,6 +24,7 @@ import base64
 
 from dataclasses import dataclass
 import logging
+import os
 from datetime import datetime, timezone
 import re
 from typing import Any
@@ -32,13 +33,22 @@ from urllib.parse import quote, urlsplit
 from flask import Flask, current_app
 import isodate
 import requests
+from requests.adapters import HTTPAdapter
 
 #: Seconds to wait for a connection and for a response, respectively. Pages wait for these in the request, so they are short.
 DEFAULT_TIMEOUT: tuple[float, float] = (3.05, 10)
 
 LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
 
-ALLOWED_CONFIG_KEYS = {"name", "admin_url", "token", "verify_tls", "allow_http"}
+ALLOWED_CONFIG_KEYS = {
+    "name",
+    "admin_url",
+    "token",
+    "verify_tls",
+    "allow_http",
+    "tls_fingerprint",
+    "ca_bundle",
+}
 
 logger = logging.getLogger(__name__)
 
@@ -108,6 +118,19 @@ class ConnectorConfig:
     token: str | None = None
     verify_tls: bool = True
     allow_http: bool = False
+    #: The SHA-256 fingerprint of the daemon's certificate, as lowercase hex without colons; when set, FlexMeasures trusts that certificate only.
+    tls_fingerprint: str | None = None
+    #: A CA bundle (a PEM file or a directory) to verify the daemon's certificate against, instead of the system's.
+    ca_bundle: str | None = None
+
+    @property
+    def requests_verify(self) -> bool | str:
+        """What to pass as ``verify`` to requests: a pinned certificate is checked by its fingerprint instead of against a CA."""
+        if self.tls_fingerprint:
+            return False
+        if self.ca_bundle:
+            return self.ca_bundle
+        return self.verify_tls
 
 
 def slugify(name: str) -> str:
@@ -167,6 +190,9 @@ def normalize_connectors(raw: Any) -> list[ConnectorConfig]:
         verify_tls = entry.get("verify_tls", True)
         if not isinstance(verify_tls, bool):
             raise ValueError(f"{where}: 'verify_tls' must be a boolean.")
+        tls_fingerprint, ca_bundle = _validate_tls_settings(
+            entry, where, admin_url, verify_tls
+        )
         names.add(name)
         slugs.add(slug)
         connectors.append(
@@ -177,9 +203,56 @@ def normalize_connectors(raw: Any) -> list[ConnectorConfig]:
                 token=token,
                 verify_tls=verify_tls,
                 allow_http=allow_http,
+                tls_fingerprint=tls_fingerprint,
+                ca_bundle=ca_bundle,
             )
         )
     return connectors
+
+
+def _validate_tls_settings(
+    entry: dict, where: str, admin_url: str, verify_tls: bool
+) -> tuple[str | None, str | None]:
+    """Validate an entry's ``tls_fingerprint`` and ``ca_bundle``, and return the fingerprint as lowercase hex and the bundle path."""
+    tls_fingerprint = _normalize_fingerprint(entry.get("tls_fingerprint"), where)
+    ca_bundle = entry.get("ca_bundle")
+    if ca_bundle is not None:
+        if not isinstance(ca_bundle, str) or not os.path.exists(ca_bundle):
+            raise ValueError(
+                f"{where}: 'ca_bundle' must be the path of an existing PEM file or directory."
+            )
+    if tls_fingerprint and ca_bundle:
+        raise ValueError(
+            f"{where}: set 'tls_fingerprint' or 'ca_bundle', not both; a pinned certificate needs no CA."
+        )
+    if (tls_fingerprint or ca_bundle) and urlsplit(admin_url).scheme != "https":
+        raise ValueError(
+            f"{where}: 'tls_fingerprint' and 'ca_bundle' need an https 'admin_url'."
+        )
+    if (tls_fingerprint or ca_bundle) and not verify_tls:
+        raise ValueError(
+            f"{where}: 'verify_tls': False switches off the check which 'tls_fingerprint' or 'ca_bundle' configures; leave it out."
+        )
+    return tls_fingerprint, ca_bundle
+
+
+def _normalize_fingerprint(value: Any, where: str) -> str | None:
+    """Accept a SHA-256 certificate fingerprint as the daemon shows it (``SHA256:AB:CD:...``), or as plain hex, and return it as lowercase hex.
+
+    >>> _normalize_fingerprint("SHA256:" + ":".join(["AB"] * 32), "here")[:8]
+    'abababab'
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{where}: 'tls_fingerprint' must be a string.")
+    digits = re.sub(r"^sha-?256:", "", value.strip(), flags=re.IGNORECASE)
+    digits = digits.replace(":", "").lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", digits):
+        raise ValueError(
+            f"{where}: 'tls_fingerprint' must be the SHA-256 fingerprint of the daemon's certificate, such as 'SHA256:AB:CD:...' (32 bytes in hex)."
+        )
+    return digits
 
 
 def _validate_admin_url(admin_url: Any, where: str, allow_http: bool = False) -> str:
@@ -218,6 +291,11 @@ def validate_connectors(app: Flask) -> None:
             logger.warning(
                 f"Connector {connector.name!r} is configured with allow_http: its admin token travels unencrypted to {connector.admin_url}."
                 " Only use this on a trusted network."
+            )
+        elif not connector.verify_tls:
+            logger.warning(
+                f"Connector {connector.name!r} is configured with verify_tls: False, so anyone between FlexMeasures and {connector.admin_url} can read its admin token."
+                " Pin the daemon's certificate with 'tls_fingerprint' instead."
             )
 
 
@@ -271,6 +349,22 @@ def qr_svg_data_uri(value: Any) -> str | None:
     return "data:image/svg+xml;base64," + base64.b64encode(encoded).decode("ascii")
 
 
+class FingerprintPinningAdapter(HTTPAdapter):
+    """A transport adapter which accepts the one certificate whose SHA-256 fingerprint is given, and no other.
+
+    urllib3 compares the fingerprint of the certificate the server presents, after the TLS handshake and before any request is sent,
+    so a self-signed daemon certificate can be trusted without switching verification off.
+    """
+
+    def __init__(self, fingerprint: str, **kwargs: Any):
+        self.fingerprint = fingerprint
+        super().__init__(**kwargs)
+
+    def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
+        kwargs["assert_fingerprint"] = self.fingerprint
+        super().init_poolmanager(*args, **kwargs)
+
+
 class ConnectorAdminClient:
     """Talk to one connector daemon's admin API.
 
@@ -287,6 +381,12 @@ class ConnectorAdminClient:
         self.config = config
         self.timeout = timeout
         self.session = session or requests.Session()
+        if config.tls_fingerprint:
+            parts = urlsplit(config.admin_url)
+            self.session.mount(
+                f"{parts.scheme}://{parts.netloc}/",
+                FingerprintPinningAdapter(config.tls_fingerprint),
+            )
 
     @property
     def name(self) -> str:
@@ -436,7 +536,7 @@ class ConnectorAdminClient:
                 headers=headers,
                 json=json,
                 timeout=self.timeout,
-                verify=self.config.verify_tls,
+                verify=self.config.requests_verify,
             )
         except requests.exceptions.SSLError as exc:
             raise ConnectorUnavailable(
