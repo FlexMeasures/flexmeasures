@@ -22,6 +22,7 @@ Infrastructure / Support
 * Correct the security and hosting documentation, which still said that FlexMeasures forces HTTPS in production mode and uses two-factor authentication (both opt-in settings since v0.20 and v0.27 respectively), described outdated password hashing and token internals, and showed Docker commands that the shell splits apart [see `PR #2842 <https://www.github.com/FlexMeasures/flexmeasures/pull/2842>`_]
 * Show a complete, tested example of a plugin automation type in the plugin docs, including how to enable it and try out one run, and correct which rules plugin schemas need to follow [see `PR #2705 <https://www.github.com/FlexMeasures/flexmeasures/pull/2705>`_]
 * The ``latest`` tag of the FlexMeasures Docker image always points to the newest release, also when a patch release for an older version is published at the same time [see `PR #2895 <https://www.github.com/FlexMeasures/flexmeasures/pull/2895>`_]
+* Old automation runs are deleted from the database once an hour, after a time-to-live per automation type (by default 14 days for ingestion, 90 for scheduling and 60 for others), set with the new ``FLEXMEASURES_AUTOMATION_DBLOGS_TTL`` setting; each automation's latest run and failures that monitoring has not reported yet are kept [see `PR #2908 <https://www.github.com/FlexMeasures/flexmeasures/pull/2908>`_]
 
 Bugfixes
 -----------
