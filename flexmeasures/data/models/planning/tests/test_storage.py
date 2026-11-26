@@ -3310,6 +3310,58 @@ def test_list_flex_context_takes_precedence_over_stored_flex_context(
     assert sum(charged) == pytest.approx(expected_charged, abs=1e-3)
 
 
+@pytest.mark.parametrize("form", ["commodities", "list"])
+def test_stored_deprecated_price_sensor_is_rejected_next_to_a_listed_electricity_context(
+    db, charge_point, form
+):
+    """A deprecated price sensor stored at the top level is rejected once the passed flex-context lists an electricity context.
+
+    The top-level fields then count for that electricity context, which does not support the deprecated price sensors.
+    Leaving the stored price sensor unused instead would silently price electricity at the smart-default price of zero.
+    """
+    resolution = timedelta(hours=1)
+    start = pd.Timestamp("2020-01-01T00:00:00", tz="Europe/Amsterdam")
+    price_sensor = Sensor(
+        name=f"deprecated price sensor ({form} form)",
+        generic_asset=charge_point,
+        event_resolution=resolution,
+        unit="EUR/MWh",
+    )
+    db.session.add(price_sensor)
+    db.session.flush()
+    connector = _evse_power_sensor(
+        db, charge_point, resolution, name=f"EV (deprecated price sensor, {form} form)"
+    )
+    stored_flex_context = charge_point.flex_context
+    charge_point.flex_context = {
+        **stored_flex_context,
+        "consumption-price-sensor": price_sensor.id,
+    }
+    try:
+        scheduler = StorageScheduler(
+            asset_or_sensor=charge_point,
+            start=start,
+            end=start + 4 * resolution,
+            resolution=resolution,
+            flex_model=[
+                {
+                    "sensor": connector.id,
+                    "soc-at-start": "0 kWh",
+                    "soc-max": "100 kWh",
+                    "power-capacity": "1 kW",
+                }
+            ],
+            flex_context=_in_form(form, {"site-power-capacity": "1.25 kW"}),
+            return_multiple=True,
+        )
+        with pytest.raises(
+            ValidationError, match="deprecated `consumption-price-sensor`"
+        ):
+            scheduler.deserialize_flex_config()
+    finally:
+        charge_point.flex_context = stored_flex_context
+
+
 # Two EVs on a site with 1.25 kW each need 3 kWh within 4 hours, so they fall short by 1 kWh together.
 TIGHT_SITE = {
     "consumption-price": "100 EUR/MWh",

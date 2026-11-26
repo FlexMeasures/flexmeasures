@@ -9,6 +9,9 @@ v3.0-37 | December xx, 2026
 """"""""""""""""""""""""""""
 
 - Added the ``priorities`` field to the flex-context and the ``priority`` field to the storage flex-model (see :ref:`flex_context` and :ref:`flex_models_and_schedulers`). A device naming a priority gets its state-of-charge constraints priced with the ``soc-minima-breach-price`` and ``soc-maxima-breach-price`` set for that priority, falling back to those of the context listing it. In a multi-commodity flex-context, each commodity context lists its own ``priorities``. Naming a priority that the context of the device's commodity does not list is rejected.
+- In a flex-context with commodity contexts (see :ref:`flex_context`), each commodity context now relaxes the constraints of its own devices and site, at its own breach prices or the default ones, following its own relax flags. Breach prices and relax flags at the top level no longer apply to devices of other commodities than electricity. A device whose commodity has no context relaxes its constraints as a commodity context does by default.
+- Fields at the top level of a flex-context, including the one stored on the asset, now count for a listed electricity context, rather than being ignored. A top-level consumption price without a production price keeps serving as the production price there, while a deprecated ``consumption-price-sensor`` or ``production-price-sensor`` there is rejected (``422``), naming its replacement.
+- A flex-context passed as a list now overrides the fields stored on the asset, like a flex-context passed as a dict does, rather than the other way round.
 
 v3.0-36 | November 23, 2026
 """"""""""""""""""""""""""""
