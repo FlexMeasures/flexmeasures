@@ -713,6 +713,9 @@ class CommodityFlexContextSchema(SharedSchema):
 
         Only a top-level flex-context still accepts `consumption-price-sensor` and `production-price-sensor`,
         for backwards compatibility, and only while the top level serves as the electricity context.
+        Once an electricity context is listed, the top-level fields are folded into it (see merge_flex_contexts),
+        so a deprecated price sensor at the top level, e.g. in the flex-context stored on an asset, is rejected here, too,
+        rather than being left unused, which would price electricity at the smart-default price of zero.
         A commodity context takes `consumption-price` and `production-price` instead, which also accept a sensor.
         This is deliberately not documented for users, who should not be using the deprecated fields anyway.
         """
@@ -722,7 +725,8 @@ class CommodityFlexContextSchema(SharedSchema):
         ):
             if field in data:
                 raise ValidationError(
-                    f"A commodity context does not support the deprecated `{field}` field. Use `{replacement}` instead.",
+                    f"A commodity context does not support the deprecated `{field}` field, which is what a top-level one becomes once an electricity context is listed. "
+                    f'Use `{replacement}` instead, e.g. `"{replacement}": {{"sensor": <id>}}`, also in the flex-context stored on the asset.',
                     field_name=field,
                 )
         return data

@@ -50,16 +50,10 @@ def _json_safe(value: Any) -> Any:
 
 
 # The fields of a serialized flex-context that stay at its top level, rather than counting for its electricity context.
-# The top-level commitments stay there, too, as each of them names its own commodity,
-# and so do the deprecated price sensors, which get no support beyond the top level.
-TOP_LEVEL_FLEX_CONTEXT_KEYS = frozenset(
-    (
-        "aggregate-power",
-        "commitments",
-        "consumption-price-sensor",
-        "production-price-sensor",
-    )
-)
+# The top-level commitments stay there, too, as each of them names its own commodity.
+# The deprecated price sensors do not stay there: like the other fields describing electricity, they are folded into a listed electricity context,
+# which rejects them (see CommodityFlexContextSchema.forbid_deprecated_price_sensors), rather than leaving them unused at the top level.
+TOP_LEVEL_FLEX_CONTEXT_KEYS = frozenset(("aggregate-power", "commitments"))
 
 
 def _commodity_of(context: dict) -> str:
