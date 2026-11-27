@@ -70,6 +70,8 @@ from flexmeasures.utils.time_utils import apply_offset_chain, get_timezone, serv
 AUTOMATION_RUN_CLAIM_LEASE = timedelta(minutes=10)
 # The error type recorded on a waiting run canceled as its automation was deactivated (see `_cancel_waiting_scheduled_runs`).
 AUTOMATION_DEACTIVATED = "AutomationDeactivated"
+# The error type recorded on a run skipped as an upstream run it waits for did not succeed (see `_skip_automation_run`).
+UPSTREAM_RUN_FAILED = "UpstreamRunFailed"
 # What a runner's tick did beyond claiming runs, while it collects that (see `get_dispatchable_automation_runs`).
 _tick_report: ContextVar[list[dict[str, Any]] | None] = ContextVar(
     "automation_tick_report", default=None
@@ -862,7 +864,7 @@ def _skip_automation_run(
     """End a run without queueing any jobs, as an upstream run it waits for did not succeed."""
     # Only the upstream runs whose failure is not allowed for are why the run is skipped.
     reason = f"Skipped: {_describe_upstream_runs([upstream for upstream in found if not upstream['allow-failure']], ('failed', 'passed-over'))}"
-    run = _end_skipped_run(claimed_run, "UpstreamRunFailed", reason)
+    run = _end_skipped_run(claimed_run, UPSTREAM_RUN_FAILED, reason)
     return {
         "run_id": run.id,
         "job_id": None,
