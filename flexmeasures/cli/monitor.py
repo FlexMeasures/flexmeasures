@@ -4,6 +4,7 @@ CLI commands for monitoring functionality.
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 import click
@@ -21,15 +22,21 @@ from tabulate import tabulate
 
 from flexmeasures.data import db
 from flexmeasures.data.models.task_runs import LatestTaskRun
+from flexmeasures.auth.policy import user_has_scoped_permission
+from flexmeasures.data.services.automations import UPSTREAM_RUN_FAILED
 from flexmeasures.data.services.automation_monitoring import (
     AutomationFailures,
+    AutomationSkips,
     get_unalerted_failed_automation_runs,
+    get_unreported_cross_organisation_skips,
     get_users_to_notify,
     group_failed_runs_by_automation,
+    group_skipped_runs_by_automation,
 )
 from flexmeasures.data.models.user import Account, User
 from flexmeasures.data.schemas.account import AccountIdField
 from flexmeasures.api.common.schemas.users import UserIdField
+from flexmeasures.utils.flexmeasures_inflection import pluralize
 from flexmeasures.utils.time_utils import exact_duration_str, server_now
 from flexmeasures.cli.utils import LoggedClickExceptionGroup, MsgStyle
 
@@ -531,14 +538,24 @@ def automation_page_url(automation) -> str | None:
     return f"{base_url.rstrip('/')}/assets/{automation.asset_id}/automations?automation={automation.id}"
 
 
+def _describe_where(automation) -> str:
+    """Say which asset an automation is on, and which organisation that belongs to, if any."""
+    asset = automation.asset
+    if asset.owner is None:
+        return f"public asset {asset.id} '{asset.name}'"
+    return f"asset {asset.id} '{asset.name}' of organisation '{asset.owner.name}'"
+
+
+def _shorten_error(error: str) -> str:
+    if len(error) > MAX_ERROR_LENGTH_IN_DIGEST:
+        return error[:MAX_ERROR_LENGTH_IN_DIGEST] + " ..."
+    return error
+
+
 def describe_automation_failures(failures: AutomationFailures) -> str:
     """Describe the failed runs of one automation in a few lines, for the monitoring digest."""
     automation = failures.automation
-    asset = automation.asset
-    if asset.owner is None:
-        where = f"public asset {asset.id} '{asset.name}'"
-    else:
-        where = f"asset {asset.id} '{asset.name}' of organisation '{asset.owner.name}'"
+    where = _describe_where(automation)
     reasons = ", ".join(
         f"{reason}: {count}" for reason, count in failures.reason_counts.items()
     )
@@ -562,9 +579,78 @@ def describe_automation_failures(failures: AutomationFailures) -> str:
         )
     last_error = failures.last_error
     if last_error:
-        if len(last_error) > MAX_ERROR_LENGTH_IN_DIGEST:
-            last_error = last_error[:MAX_ERROR_LENGTH_IN_DIGEST] + " ..."
-        lines.append(f"  last error: {last_error}")
+        lines.append(f"  last error: {_shorten_error(last_error)}")
+    url = automation_page_url(automation)
+    if url:
+        lines.append(f"  runs and jobs: {url}")
+    return "\n".join(lines)
+
+
+def describe_automation_skips(
+    skips: AutomationSkips, reader: User | None = None
+) -> str:
+    """Describe the runs of one automation skipped because of another organisation's automation, in a few lines, for the monitoring digest.
+
+    Each run comes with the runs of its organisation skipped because of it, and the error of the upstream run it was skipped for.
+
+    :param reader:  The user the digest goes to, who only gets to see what they may read, or None for the host, who sees everything.
+    """
+
+    def may_read(automation) -> bool:
+        return reader is None or user_has_scoped_permission(
+            reader, "read", automation.__acl__()["read"]
+        )
+
+    automation = skips.automation
+    last = skips.last_skipped_run
+    count = len(skips.skipped_runs)
+    first_at = (
+        f" first at {_format_utc(skips.first_run.scheduled_at)}," if count > 1 else ""
+    )
+    lines = [
+        f"Automation {automation.id} '{automation.name}' ({automation.type}) on {_describe_where(automation)}:",
+        f"  skipped {_times(count)},{first_at} last at {_format_utc(last.run.scheduled_at)} (run {last.run.id})",
+    ]
+    if last.run.last_error_message:
+        lines.append(
+            f"  because: {last.run.last_error_message.removeprefix('Skipped: ')}"
+        )
+    for upstream_run in last.upstream_runs:
+        upstream = upstream_run.automation
+        if not may_read(upstream):
+            continue
+        upstream_label = (
+            f"automation {upstream.id} '{upstream.name}' on {_describe_where(upstream)}"
+        )
+        if upstream_run.last_error_type == UPSTREAM_RUN_FAILED:
+            # Skipped in turn, so it tells what failed further up.
+            lines.append(
+                f"  {upstream_label} was skipped, because: {(upstream_run.last_error_message or '').removeprefix('Skipped: ')}"
+            )
+            continue
+        error = ": ".join(
+            part
+            for part in (upstream_run.last_error_type, upstream_run.last_error_message)
+            if part
+        )
+        if error:
+            lines.append(f"  error of {upstream_label}: {_shorten_error(error)}")
+    skipped_after = Counter(
+        run.automation
+        for skipped_run in skips.skipped_runs
+        for run in skipped_run.skipped_after
+        if may_read(run.automation)
+    )
+    if skipped_after:
+        lines.append(
+            "  skipped as a result: "
+            + ", ".join(
+                f"automation {downstream.id} '{downstream.name}' ({_times(n)})"
+                for downstream, n in sorted(
+                    skipped_after.items(), key=lambda item: item[0].id
+                )
+            )
+        )
     url = automation_page_url(automation)
     if url:
         lines.append(f"  runs and jobs: {url}")
@@ -572,13 +658,27 @@ def describe_automation_failures(failures: AutomationFailures) -> str:
 
 
 def compose_automation_digest(
-    failures: list[AutomationFailures], stuck_after: timedelta, for_host: bool = True
+    failures: list[AutomationFailures],
+    stuck_after: timedelta,
+    for_host: bool = True,
+    skips: list[AutomationSkips] = (),
+    reader: User | None = None,
 ) -> tuple[str, str]:
-    """Return the subject and body of a digest about these failed automations.
+    """Return the subject and body of a digest about these failed and skipped automations.
 
     :param for_host:    Whether the digest goes to the host, who can check the logs, rather than to a user of the assets' organisations.
+    :param skips:       The runs skipped because of another organisation's automation, collapsed per automation.
+    :param reader:      The user the digest goes to, if not the host (see `describe_automation_skips`).
     """
-    subject = f"Failed runs of {len(failures)} automation(s)"
+    subjects = []
+    if failures:
+        subjects.append(f"Failed runs of {len(failures)} automation(s)")
+    if skips:
+        subjects.append(
+            f"skipped runs of {pluralize('automation', len(skips), include_count=True)}"
+        )
+    subject = ", and ".join(subjects)
+    subject = subject[0].upper() + subject[1:]
     automations = (
         "These automations"
         if for_host
@@ -592,27 +692,37 @@ def compose_automation_digest(
         )
     if for_host:
         closing_lines.append("We suggest to check the logs.")
-    body = (
-        f"{automations} have runs that failed, or that have been executing for longer than {exact_duration_str(stuck_after)}, which were not reported before:\n\n"
-        + "\n\n".join(describe_automation_failures(f) for f in failures)
-    )
+    sections = []
+    if failures:
+        sections.append(
+            f"{automations} have runs that failed, or that have been executing for longer than {exact_duration_str(stuck_after)}, which were not reported before:\n\n"
+            + "\n\n".join(describe_automation_failures(f) for f in failures)
+        )
+    if skips:
+        sections.append(
+            f"{automations} have runs that were skipped, as an automation they wait for failed in another organisation, or on a public asset:\n\n"
+            + "\n\n".join(describe_automation_skips(s, reader) for s in skips)
+        )
+    body = "\n\n".join(sections)
     if closing_lines:
         body += "\n\n" + "\n".join(closing_lines)
     return subject, body
 
 
 def send_automation_digests_to_users(
-    failures: list[AutomationFailures], stuck_after: timedelta
+    failures: list[AutomationFailures],
+    stuck_after: timedelta,
+    skips: list[AutomationSkips] = (),
 ):
-    """Email each account admin and consultant a digest of the failed automations they may read.
+    """Email each account admin and consultant a digest of the failed and skipped automations they may read.
 
     The runs are already marked as reported, so a digest that cannot be sent is logged rather than tried again.
     """
-    users_to_notify = get_users_to_notify(failures)
+    users_to_notify = get_users_to_notify(failures, skips)
     undelivered = []
-    for user, user_failures in users_to_notify:
+    for user, user_failures, user_skips in users_to_notify:
         subject, body = compose_automation_digest(
-            user_failures, stuck_after, for_host=False
+            user_failures, stuck_after, for_host=False, skips=user_skips, reader=user
         )
         email = Message(subject=subject, recipients=[user.email])
         email.body = body
@@ -653,7 +763,8 @@ def send_automation_digests_to_users(
     "--notify-users",
     is_flag=True,
     default=False,
-    help="Also email the account admins and consultants of each asset's organisation a digest of the failed automations they may read.",
+    help="Also email the account admins and consultants of each asset's organisation a digest of the failed automations they may read,"
+    " and of the automations skipped because an automation they wait for failed in another organisation, or on a public asset.",
 )
 def monitor_automations(
     stuck_after_minutes: int | None = None,
@@ -666,7 +777,10 @@ def monitor_automations(
     A run is reported when its execution failed, when it has been executing for too long (see --stuck-after-minutes),
     or when its dispatch failed and will not be attempted again.
     Each run is reported once, so a monitoring run that was missed is made up for by the next one.
-    Repeated failures are collapsed per automation, and no email is sent when nothing failed.
+    A run skipped because an automation it waits for failed in another organisation, or on a public asset, is reported, too,
+    as that failure is reported to the other organisation (or, on a public asset, the host) only.
+    Only the first run skipped along a chain within an organisation is reported, listing the runs skipped because of it.
+    Repeated failures and skips are collapsed per automation, and no email is sent when nothing failed or was skipped.
 
     With --notify-users, the admins of each asset's organisation and its consultants also receive a digest,
     listing only the automations they may read.
@@ -687,15 +801,17 @@ def monitor_automations(
 
     now = server_now()
     failed_runs = get_unalerted_failed_automation_runs(stuck_after, now=now)
-    if not failed_runs:
+    skipped_runs = get_unreported_cross_organisation_skips()
+    if not failed_runs and not skipped_runs:
         click.secho(
             "All good ― no automation runs failed since the last check.",
             **MsgStyle.SUCCESS,
         )
         return
     failures = group_failed_runs_by_automation(failed_runs)
+    skips = group_skipped_runs_by_automation(skipped_runs)
 
-    subject, body = compose_automation_digest(failures, stuck_after)
+    subject, body = compose_automation_digest(failures, stuck_after, skips=skips)
     capture_message_for_sentry(subject)
     email = Message(subject=subject, bcc=email_recipients)
     email.body = body
@@ -705,13 +821,25 @@ def monitor_automations(
     # Only once the digest is out, so that a failure to send it leaves the runs to the next monitoring run.
     for failed_run in failed_runs:
         failed_run.run.alerted_at = now
+    for skip in skips:
+        for run in skip.runs:
+            run.alerted_at = now
     db.session.commit()
+    reported = []
+    if failed_runs:
+        reported.append(
+            f"{len(failed_runs)} failed run(s) of {len(failures)} automation(s)"
+        )
+    if skipped_runs:
+        reported.append(
+            f"{pluralize('skipped run', len(skipped_runs), include_count=True)} of {pluralize('automation', len(skips), include_count=True)}"
+        )
     click.secho(
-        f"Reported {len(failed_runs)} failed run(s) of {len(failures)} automation(s) to {', '.join(email_recipients)}.",
+        f"Reported {', and '.join(reported)} to {', '.join(email_recipients)}.",
         **MsgStyle.WARN,
     )
     if notify_users:
-        send_automation_digests_to_users(failures, stuck_after)
+        send_automation_digests_to_users(failures, stuck_after, skips)
 
 
 app.cli.add_command(fm_monitor)
