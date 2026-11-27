@@ -442,7 +442,12 @@ The six hours are set by :ref:`monitor_automations_stuck_after`, and ``--stuck-a
 
 Each run is reported once, so if one monitoring run is missed, the next one still reports what failed in the meantime.
 Repeated failures of an automation are collapsed into one entry, saying how often it failed, when it first and last did, and with which error.
-No email is sent when nothing failed.
+No email is sent when nothing failed or was skipped.
+
+A run skipped because a run it waits for failed (see :ref:`automation_dependencies`) is not reported when both automations belong to the same organisation, as the failed run is reported to the same people.
+When the failed run belongs to another organisation, or to a public asset, the skipped run is reported, too, as that failure only reaches the other organisation, or you.
+Its entry says which run it was skipped for, with that run's error, and lists the runs of its own organisation that were skipped because of it, which are not reported on their own.
+For example, when a battery schedule waits for a price check on a public asset, and the price check fails, the digest reports the battery schedule as skipped, and lists the battery report waiting for it under it.
 
 Every automation is monitored, unless it opts out, for instance an experiment whose failures nobody needs to hear about.
 Untick *Monitored* on the Automations page, create it with ``flexmeasures add automation --unmonitored``, switch it with ``flexmeasures edit automation --monitored/--unmonitored``, or send ``"monitored": false`` to the API.
@@ -458,6 +463,7 @@ The command stays out of ``flexmeasures jobs run-automations``, so that a proble
 The people responsible for the assets can receive a digest of their own, once you add ``--notify-users`` to the command.
 Each user with the ``account-admin`` role in an asset's organisation, and each user with the ``consultant`` role in its consultancy organisation, then receives one email per monitoring run,
 listing only the automations they can see.
+For a skipped run, they only see the error of the run it was skipped for if they can see that automation, too.
 Inactive users and users without an email address are skipped.
 Automations on public assets belong to no organisation, so they only appear in your digest, which keeps listing every failed run.
 A run counts as reported once your digest is sent, so a user digest that cannot be delivered is logged, and not sent again.
