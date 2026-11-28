@@ -62,6 +62,22 @@ def test_trigger_report_worker_stores_report_data(
     # Adding the two hourly 0-9 input series yields 0, 2, ..., 18; two-hour mean resampling yields 1, 5, 9, 13, 17.
     assert stored_report.values.T.tolist() == [[1, 5, 9, 13, 17]]
 
+    # The job's result, as the API hands it out, lists the report's output with what it computed and what it saved.
+    with app.test_client() as client:
+        job_response = client.get(
+            url_for("JobAPI:get_job_status", uuid=response.json["job"])
+        )
+    assert job_response.status_code == 200
+    result = job_response.json["result"]
+    assert set(result.keys()) == {"outputs"}
+    assert result["outputs"] == [
+        {
+            "sensor": sensors["output"].id,
+            "num-computed-beliefs": 5,
+            "num-recorded-beliefs": 5,
+        }
+    ]
+
 
 @pytest.mark.parametrize(
     "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
@@ -126,13 +142,17 @@ def test_trigger_report_worker_reports_nothing_saved_for_misaligned_inputs(
 
     job = app.queues["reporting"].fetch_job(response.json["job"])
     assert job.get_status() == "finished"
-    # The count must exclude computed rows that persistence drops as NaN.
-    assert job.return_value() == [
-        {
-            "sensor_id": hourly_output.id,
-            "n_rows": 0,
-        }
-    ]
+    # The saved count must exclude computed rows that persistence drops as NaN, while the computed count includes them:
+    # the two inputs do not align on source, so adding them gives a NaN for each of their 2 x 10 rows.
+    assert job.return_value() == {
+        "outputs": [
+            {
+                "sensor": hourly_output.id,
+                "num-computed-beliefs": 20,
+                "num-recorded-beliefs": 0,
+            }
+        ]
+    }
     assert any(
         "produced no persistable values" in record.message for record in caplog.records
     ), "an empty report should be warned about"
@@ -170,3 +190,41 @@ def test_trigger_report_worker_fails_for_incompatible_units(
     assert status_response.status_code == 422
     assert status_response.json["status"] == "FAILED"
     assert "Unit conversion from EUR to kW" in status_response.json["exc-info"]
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_trigger_report_worker_rechecks_the_triggering_users_access(
+    app, fresh_db, setup_report_sensors_fresh_db, clean_redis, requesting_user
+):
+    """The worker checks the triggering user's access again, against the sensors the report resolves when it runs.
+
+    Here, an input sensor moves to another account between the trigger and the job.
+    The same check covers a report that resolves other sensors in the worker than at the trigger,
+    such as an AggregatorReporter reading its group's members from a flex-config that changed in between.
+    """
+    sensors = setup_report_sensors_fresh_db
+    with app.test_client() as client:
+        response = client.post(
+            url_for("AssetAPI:trigger_report", id=sensors["asset"].id),
+            json=report_message(
+                sensors["input_1"], sensors["input_2"], sensors["output"]
+            ),
+        )
+    assert response.status_code == 202
+
+    # Before the job runs, the user loses read access to one of its inputs.
+    sensors["input_2"].generic_asset = sensors["foreign_input"].generic_asset
+    fresh_db.session.commit()
+
+    work_on_rq(app.queues["reporting"])
+
+    job = app.queues["reporting"].fetch_job(response.json["job"])
+    assert job.get_status() == JobStatus.FAILED
+    assert (
+        f"cannot read data from sensor {sensors['input_2'].id}"
+        in job.latest_result().exc_string
+    )
+    assert sensors["output"].search_beliefs().empty
+    assert job.meta["trigger"]["user_id"] == requesting_user.id

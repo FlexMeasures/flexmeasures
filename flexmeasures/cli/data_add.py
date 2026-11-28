@@ -30,6 +30,8 @@ import click
 # whose stubs shadow the inline types that click ships itself, and predate both of these (added in click 8.0).
 from click.core import ParameterSource  # type: ignore[attr-defined]
 import getpass
+
+from flask_security.utils import password_length_validator
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy import func, select
 from timely_beliefs.sensors.func_store.knowledge_horizons import x_days_ago_at_y_oclock
@@ -74,6 +76,7 @@ from flexmeasures.data.services.reporting import (
 from flexmeasures.data.services.scheduling import make_schedule, create_scheduling_job
 from flexmeasures.data.services.accounts import create_account
 from flexmeasures.data.services.users import create_user
+from flexmeasures.data.services.generic_assets import cross_account_parent_warning
 from flexmeasures.data.models.user import (
     Account,
     AccountRole,
@@ -449,6 +452,11 @@ def new_user(
     if pwd1 != pwd2:
         click.secho("Passwords do not match!", **MsgStyle.ERROR)
         raise click.Abort()
+    # Hold the password to the same policy as the password forms (SECURITY_PASSWORD_LENGTH_MIN)
+    password_problems = password_length_validator(pwd1)
+    if password_problems:
+        click.secho(" ".join(password_problems), **MsgStyle.ERROR)
+        raise click.Abort()
     created_user = create_user(
         username=username,
         email=email,
@@ -605,6 +613,11 @@ def add_asset(**args):
         )
     db.session.add(generic_asset)
     db.session.flush()
+    warning = cross_account_parent_warning(
+        generic_asset, generic_asset.parent_asset, generic_asset.account_id
+    )
+    if warning:
+        click.secho(warning, **MsgStyle.WARN)
     AssetAuditLog.add_record(
         generic_asset,
         f"Created asset '{generic_asset.name}' ({generic_asset.id}) via CLI.",
@@ -1814,6 +1827,21 @@ def add_forecast(  # noqa: C901
     help="Add this flag to create the automation in deactivated state.",
 )
 @click.option(
+    "--critical",
+    "critical",
+    is_flag=True,
+    help="Add this flag to mark the automation as critical to your organisation."
+    " It changes nothing about how the automation runs or how its failures are retried:"
+    " it decides whether a failed run is handed to the critical-automation-failure hooks,"
+    " where your own business logic can act on it, for instance by paging the engineer on duty.",
+)
+@click.option(
+    "--unmonitored",
+    "unmonitored",
+    is_flag=True,
+    help="Add this flag to keep the automation's failed runs out of `flexmeasures monitor automations`.",
+)
+@click.option(
     "--data-generator",
     "--forecaster",
     "--scheduler",
@@ -1889,6 +1917,8 @@ def add_automation(  # noqa: C901
     timezone: str,
     automation_type: str,
     inactive: bool = False,
+    critical: bool = False,
+    unmonitored: bool = False,
     generator_class: str | None = None,
     source: DataSource | None = None,
     config_file: TextIOBase | None = None,
@@ -1987,6 +2017,8 @@ def add_automation(  # noqa: C901
             timezone=timezone,
             automation_type=automation_type,
             active=not inactive,
+            critical=critical,
+            monitored=not unmonitored,
             parameters=parameters,
             generator_class=generator_class,
             config=config,
@@ -2013,7 +2045,8 @@ def add_automation(  # noqa: C901
         click.secho(f"Warning: {warning}", **MsgStyle.WARN)
     db.session.commit()
     click.secho(
-        f"Successfully created {'inactive ' if inactive else ''}automation '{name}' (ID: {automation.id})"
+        f"Successfully created {'inactive ' if inactive else ''}"
+        f"{'critical ' if critical else ''}automation '{name}' (ID: {automation.id})"
         f" for {automation_type} on asset {asset.id}, recurring per cron string '{cronstr}' in timezone '{automation.timezone}'.",
         **MsgStyle.SUCCESS,
     )
@@ -2199,16 +2232,31 @@ def add_schedule(  # noqa C901
                 **MsgStyle.SUCCESS,
             )
     else:
-        make_schedule(
+        scheduling_result = make_schedule(
             asset_or_sensor=get_asset_or_sensor_ref(asset_or_sensor),
             dry_run=dry_run,
             **scheduling_kwargs,
         )
-        if not dry_run:
-            click.secho("New schedule is stored.", **MsgStyle.SUCCESS)
-        else:
+        n_computed = sum(
+            output["num-computed-beliefs"] for output in scheduling_result["outputs"]
+        )
+        n_recorded = sum(
+            output["num-recorded-beliefs"] for output in scheduling_result["outputs"]
+        )
+        if n_computed == 0:
             click.secho(
-                "The schedule above was computed but not stored (because of --dry-run).",
+                "The scheduler computed no beliefs, so no new schedule was stored.",
+                **MsgStyle.WARN,
+            )
+        else:
+            if dry_run:
+                reason = ", as this was a dry run"
+            elif n_recorded < n_computed:
+                reason = ", as the rest was already on record"
+            else:
+                reason = ""
+            click.secho(
+                f"Scheduling done: computed {n_computed}, recorded {n_recorded}{reason}.",
                 **MsgStyle.SUCCESS,
             )
 
@@ -2504,19 +2552,26 @@ def add_report(  # noqa: C901
         # The report was saved above, unless running in dry mode, so say what that save stored.
         if not dry_run:
             n_saved = saved[i]["n_rows"]
-            if n_saved:
+            n_computed = saved[i]["n_computed"]
+            if n_saved and n_saved == n_computed:
                 click.secho(
-                    f"Success. Saved {pluralize('belief', n_saved, include_count=True)} of the report for sensor `{sensor}` to the database.",
+                    f"Success. Recorded {pluralize('belief', n_saved, include_count=True)} of the report for sensor `{sensor}` in the database.",
+                    **MsgStyle.SUCCESS,
+                )
+            elif n_saved:
+                click.secho(
+                    f"Success. Recorded {n_saved} of the {pluralize('belief', n_computed, include_count=True)} computed for the report for sensor `{sensor}` in the database:"
+                    " the rest was already on record or had no value.",
                     **MsgStyle.SUCCESS,
                 )
             elif count_persistable_values(data):
                 click.secho(
-                    f"The report for sensor `{sensor}` repeats beliefs already on record, so nothing new was saved.",
+                    f"The report for sensor `{sensor}` repeats beliefs already on record, so nothing new was recorded (computed {n_computed}, recorded 0).",
                     **MsgStyle.SUCCESS,
                 )
             else:
                 click.secho(
-                    f"Nothing was saved for sensor `{sensor}`, as the report holds no values to save."
+                    f"Nothing was recorded for sensor `{sensor}`, as the report holds no values to record (computed {n_computed}, recorded 0)."
                     " This can happen when its inputs do not align on source and belief time.",
                     **MsgStyle.WARN,
                 )
@@ -2917,15 +2972,17 @@ def add_toy_account(kind: str, name: str, client_version: str | None, shell_vars
                 **MsgStyle.SUCCESS,
             )
 
-            start_year = server_now().replace(
-                month=1, day=1, hour=0, minute=0, second=0, microsecond=0
+            local_timezone = pytz.timezone(grid_connection_capacity.timezone)
+            tomorrow = server_now().astimezone(local_timezone).date() + timedelta(
+                days=1
             )
+            start_year = local_timezone.localize(datetime(tomorrow.year, 1, 1))
 
             belief = TimedBelief(
                 event_start=start_year,
                 belief_time=server_now(),
                 event_value=500,
-                source=db.session.get(DataSource, 1),
+                source=get_or_create_source(user),
                 sensor=grid_connection_capacity,
             )
 

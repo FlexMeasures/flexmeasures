@@ -1386,6 +1386,15 @@ _UI_FLEX_MODEL_PRESENTATION: Dict[str, Dict[str, Any]] = {
         },
         "example-units": EXAMPLE_UNIT_TYPES["boolean"],
     },
+    "react": {
+        "default": False,
+        "description": rst_to_openapi(metadata.REACT.description),
+        "types": {
+            "backend": "typeOne",
+            "ui": "Boolean option only.",
+        },
+        "example-units": EXAMPLE_UNIT_TYPES["boolean"],
+    },
     "prefer-curtailing-later": {
         "default": None,
         "description": rst_to_openapi(metadata.PREFER_CURTAILING_LATER.description),
@@ -1753,19 +1762,20 @@ class MultiSensorFlexModelSchema(Schema):
 
 class AssetTriggerSchema(Schema):
     """
-    {
-        "start": "2025-01-21T15:00+01",
-        "flex-model": [
-            {
-                "sensor": 1,
-                "soc-at-start": "10 kWh"
-            },
-            {
-                "sensor": 2,
-                "soc-at-start": "20 kWh"
-            },
-        ]
-    }
+    Example:
+        {
+            "start": "2025-01-21T15:00+01",
+            "flex-model": [
+                {
+                    "sensor": 1,
+                    "soc-at-start": "10 kWh"
+                },
+                {
+                    "sensor": 2,
+                    "soc-at-start": "20 kWh"
+                },
+            ]
+        }
 
     This schema is also used outside of the (versioned) API, e.g. by the CLI,
     so it stays canonical (no legacy field-name aliasing here). API-version-
