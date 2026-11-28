@@ -618,6 +618,14 @@ class StockDeltaSlackSpec:
     cost: np.ndarray
 
 
+#: Relative discount on the stock delta slack's price, growing linearly from 0 at the first time step to this value at the last.
+#: Leaving out the same energy at different times would otherwise cost the same, so the solver would pick the timing arbitrarily,
+#: for instance leaving usage unserved while the stock is still full.
+#: The discount makes the plan draw on its stock first, and leave the forecast out as late as possible,
+#: which is also the best hedge in case the forecast turns out too high.
+STOCK_DELTA_SLACK_TIE_BREAK = 1e-4
+
+
 def stock_delta_slack_specs(
     device_constraints: list[pd.DataFrame], resolution
 ) -> dict[int, StockDeltaSlackSpec]:
@@ -626,6 +634,7 @@ def stock_delta_slack_specs(
     The breach price is per MWh, and the stock delta is in MW (per time step),
     so leaving out a slack of ``s`` costs the price times ``s`` times the resolution in hours.
     Where the breach price is missing (NaN), the slack is fixed at zero, so the stock delta applies in full.
+    The price is discounted slightly over the horizon (see :data:`STOCK_DELTA_SLACK_TIE_BREAK`).
     """
     hours = resolution / timedelta(hours=1)
     specs = {}
@@ -642,6 +651,9 @@ def stock_delta_slack_specs(
         # A positive slack leaves out usage (negative delta), a negative slack leaves out gain (positive delta);
         # either way, the cost is the price times the energy left out.
         cost = np.where(priced, price * hours * np.sign(-delta), 0.0)
+        cost = cost * (
+            1 - STOCK_DELTA_SLACK_TIE_BREAK * np.arange(len(cost)) / max(len(cost), 1)
+        )
         specs[d] = StockDeltaSlackSpec(lower=lower, upper=upper, cost=cost)
     return specs
 
