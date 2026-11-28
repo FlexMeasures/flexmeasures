@@ -1086,10 +1086,12 @@ class FlexContextSchema(SharedSchema):
             )
             # Leaving forecast soc-usage or soc-gain unapplied is a last resort,
             # so its default sits well above the default SoC breach price.
+            # A SoC breach is also priced per hour of breach (1000 per kWh per hour),
+            # so at 50000 per kWh, leaving the forecast out only wins over a breach lasting more than about two days.
             self.set_default_breach_prices(
                 data,
                 fields=["soc_delta_breach_price"],
-                price=10000 * shared_currency / ur.Quantity("kWh"),
+                price=50000 * shared_currency / ur.Quantity("kWh"),
             )
 
         # Fill in default capacity breach prices when asked to relax capacity constraints, unless the caller already priced a breach themselves.

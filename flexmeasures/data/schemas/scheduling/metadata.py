@@ -200,10 +200,11 @@ The state-of-charge schedule then shows the stock the plan expects, and the sche
 It must use the same currency as the other price settings and cannot be negative.
 Like the other breach prices, it is an internal nudge rather than a real-life cost.
 It is meant as a last resort, so it should be well above the ``soc-minima-breach-price`` and ``soc-maxima-breach-price``.
-Even so, those breaches are also priced per hour of breach, so a long enough breach can cost more than leaving some usage or gain out.
+Note that those breaches are also priced per hour of breach, so a breach lasting long enough costs more than leaving the same energy out.
+With the default prices, that only happens for breaches lasting more than about two days.
 Without this value, the forecast ``soc-usage`` and ``soc-gain`` are applied in full. [#penalty_field]_
 """,
-    example="10000 EUR/kWh",
+    example="50000 EUR/kWh",
 )
 CONSUMPTION_BREACH_PRICE = MetaData(
     description="""This **penalty value** is used to discourage the violation of the ``consumption-capacity`` constraint in the flex-model.
@@ -224,7 +225,7 @@ It must use the same currency as the other price settings and cannot be negative
 RELAX_CONSTRAINTS = MetaData(
     description="""If True (the default), several constraints are relaxed by setting default breach prices within the optimization problem, leading to the default priority:
 
-1. Avoid leaving forecast SoC usage/gain unapplied.
+1. Avoid leaving forecast SoC usage/gain unapplied (over a SoC minima/maxima breach lasting up to about two days).
 2. Avoid breaching the site consumption/production capacity.
 3. Avoid not meeting SoC minima/maxima.
 

@@ -628,15 +628,15 @@ def test_flex_context_schema_relaxes_soc_constraints_by_default():
 @pytest.mark.parametrize(
     "flex_context, expected_price",
     [
-        # Relaxed by default, at ten times the default SoC breach price, so leaving forecast usage or gain out is a last resort.
-        ({}, 10_000_000),
+        # Relaxed by default, at fifty times the default SoC breach price, so leaving forecast usage or gain out is a last resort.
+        ({}, 50_000_000),
         # An explicit price is kept.
         ({"soc-delta-breach-price": "50 EUR/kWh"}, 50_000),
         # Opting out of SoC relaxation, or of relaxation altogether, applies forecast usage and gain in full.
         ({"relax-soc-constraints": False}, None),
         ({"relax-constraints": False}, None),
         # Opting back in to SoC relaxation brings the default back.
-        ({"relax-constraints": False, "relax-soc-constraints": True}, 10_000_000),
+        ({"relax-constraints": False, "relax-soc-constraints": True}, 50_000_000),
     ],
 )
 def test_flex_context_schema_prices_leaving_soc_delta_out(flex_context, expected_price):
