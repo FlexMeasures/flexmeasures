@@ -1607,6 +1607,24 @@ class MetaStorageScheduler(Scheduler):
                 device_constraints[d]["stock delta"] = all_stock_delta.sum(1)
                 device_constraints[d]["stock delta"] *= timedelta(hours=1) / resolution
 
+            # Let the scheduler leave part of a forecast soc-usage or soc-gain unapplied, at a price,
+            # rather than fail when the forecast outruns what the device can deliver.
+            if (
+                self.flex_context.get("soc_delta_breach_price") is not None
+                and (soc_gain[d] is not None or soc_usage[d] is not None)
+                and self._soc_relaxation_applies_to(device_stock_key.get(d), sensor_d)
+            ):
+                device_constraints[d]["stock delta breach price"] = (
+                    get_continuous_series_sensor_or_quantity(
+                        variable_quantity=self.flex_context["soc_delta_breach_price"],
+                        unit=self.flex_context["shared_currency_unit"] + "/MWh",
+                        query_window=(start, end),
+                        resolution=resolution,
+                        beliefs_before=belief_time,
+                        fill_sides=True,
+                    )
+                )
+
             device_constraints[d]["derivative down efficiency"] = (
                 discharging_efficiency[d]
             )
@@ -1714,10 +1732,23 @@ class MetaStorageScheduler(Scheduler):
                 )
                 device_constraints[d0]["stock delta"] = combined_delta
 
+                # The combined stock delta can be left partly unapplied if any of its contributions could be, at the highest of their prices.
+                breach_prices = [
+                    device_constraints[d]["stock delta breach price"]
+                    for d in devices
+                    if "stock delta breach price" in device_constraints[d].columns
+                ]
+                if breach_prices:
+                    device_constraints[d0]["stock delta breach price"] = pd.concat(
+                        breach_prices, axis=1
+                    ).max(axis=1)
+
                 # Secondary devices: zero out stock_delta (it's now in primary) but keep power contribution
                 for d in devices[1:]:
                     # Zero out stock_delta since it's now in primary device's combined_delta
                     device_constraints[d]["stock delta"] = 0
+                    if "stock delta breach price" in device_constraints[d].columns:
+                        device_constraints[d]["stock delta breach price"] = np.nan
 
                     # disable stock bounds for secondary devices
                     device_constraints[d]["equals"] = np.nan
@@ -2772,6 +2803,46 @@ class MetaStorageScheduler(Scheduler):
 class StorageScheduler(MetaStorageScheduler):
     __version__ = "9"
     __author__ = "Seita"
+
+    @staticmethod
+    def _apply_stock_delta_slack(
+        device_constraints: list[pd.DataFrame],
+        model,
+        sensors: list,
+        resolution: timedelta,
+    ) -> list[pd.DataFrame]:
+        """Take the part of each device's stock delta that the plan leaves unapplied out of its stock delta.
+
+        The state-of-charge schedule is then built from the stock delta the plan actually applies,
+        so it shows the stock the plan expects, rather than a stock that crosses ``soc-min`` or ``soc-max``.
+        The device constraints are copied where they change, so the originals are left as they were.
+        A warning states how much forecast usage and gain the plan left out, per device.
+        """
+        slack_devices = list(getattr(model, "sd", []))
+        if not slack_devices:
+            return device_constraints
+        device_constraints = list(device_constraints)
+        for d in slack_devices:
+            slack = pd.Series(
+                [model.stock_delta_slack[d, j].value or 0 for j in model.j],
+                index=device_constraints[d].index,
+            )
+            # The slack is in MW per time step, like the stock delta, so its energy is the slack times the resolution.
+            energy = slack * (resolution / timedelta(hours=1))
+            usage_left_out = energy[energy > 0].sum()
+            gain_left_out = -energy[energy < 0].sum()
+            if usage_left_out <= 0 and gain_left_out <= 0:
+                continue
+            device_constraints[d] = device_constraints[d].copy()
+            device_constraints[d]["stock delta"] = (
+                device_constraints[d]["stock delta"] + slack
+            )
+            device = sensors[d] if d < len(sensors) and sensors[d] is not None else d
+            current_app.logger.warning(
+                f"The forecast soc-usage and soc-gain of device {device} outrun what it can deliver, so the schedule leaves {usage_left_out:.6g} MWh of forecast usage unserved and {gain_left_out:.6g} MWh of forecast gain unabsorbed."
+                " The state-of-charge schedule reflects this."
+            )
+        return device_constraints
 
     @staticmethod
     def _build_soc_schedule(  # noqa: C901
@@ -4146,6 +4217,9 @@ class StorageScheduler(MetaStorageScheduler):
         )
         if "infeasible" in (tc := scheduler_results.solver.termination_condition):
             raise InfeasibleProblemException(tc)
+        device_constraints = self._apply_stock_delta_slack(
+            device_constraints, model, sensors, resolution
+        )
 
         # Obtain the storage schedule from all device schedules within the EMS
         storage_schedule = dict()

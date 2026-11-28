@@ -625,6 +625,32 @@ def test_flex_context_schema_relaxes_soc_constraints_by_default():
     ).magnitude == pytest.approx(1_000_000)
 
 
+@pytest.mark.parametrize(
+    "flex_context, expected_price",
+    [
+        # Relaxed by default, at ten times the default SoC breach price, so leaving forecast usage or gain out is a last resort.
+        ({}, 10_000_000),
+        # An explicit price is kept.
+        ({"soc-delta-breach-price": "50 EUR/kWh"}, 50_000),
+        # Opting out of SoC relaxation, or of relaxation altogether, applies forecast usage and gain in full.
+        ({"relax-soc-constraints": False}, None),
+        ({"relax-constraints": False}, None),
+        # Opting back in to SoC relaxation brings the default back.
+        ({"relax-constraints": False, "relax-soc-constraints": True}, 10_000_000),
+    ],
+)
+def test_flex_context_schema_prices_leaving_soc_delta_out(flex_context, expected_price):
+    loaded_flex_context = FlexContextSchema().load(
+        {"consumption-price": "1 EUR/MWh", **flex_context}
+    )
+
+    price = loaded_flex_context.get("soc_delta_breach_price")
+    if expected_price is None:
+        assert price is None
+    else:
+        assert price.to("EUR/MWh").magnitude == pytest.approx(expected_price)
+
+
 def test_flex_context_schema_preserves_explicit_soc_breach_prices():
     loaded_flex_context = FlexContextSchema().load(
         {
