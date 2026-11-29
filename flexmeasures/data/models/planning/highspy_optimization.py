@@ -106,6 +106,7 @@ class HighspyModel:
     - ``d`` and ``j``: the device and datetime index ranges
     - ``ems_power``, ``device_power_up``, ``device_power_down``, ``device_power_sign``:
       indexed variable views supporting ``var[d, j].value`` and ``var.extract_values()``
+    - ``sd`` and ``stock_delta_slack``: the devices with a stock delta slack, and the slack itself (an indexed variable view, too)
     """
 
     def __init__(self):
@@ -118,6 +119,8 @@ class HighspyModel:
         self.device_power_up = _IndexedVarView({})
         self.device_power_down = _IndexedVarView({})
         self.device_power_sign = _IndexedVarView({})
+        self.sd: list = []
+        self.stock_delta_slack = _IndexedVarView({})
 
 
 def _column(df: pd.DataFrame, name: str) -> np.ndarray:
@@ -277,6 +280,7 @@ def device_scheduler_highspy(  # noqa C901
     band_lookup = problem.band_lookup
     coupling_device_specs = problem.coupling_device_specs
     balance_group_specs = problem.balance_group_specs
+    stock_delta_slack_specs = problem.stock_delta_slack_specs
     _initial_stock_of = problem.initial_stock_of
 
     # ---------------------------------------------------------------
@@ -360,6 +364,14 @@ def device_scheduler_highspy(  # noqa C901
     col_alpha = ncol
     ncol += n_coupling_groups * T
 
+    # stock_delta_slack[d, j]: the part of device d's stock delta left unapplied (only for devices with a stock delta breach price).
+    slack_devices = sorted(stock_delta_slack_specs)
+    slack_col = {}  # d -> first column of its T slack variables
+    col_slack = ncol
+    for i, d in enumerate(slack_devices):
+        slack_col[d] = col_slack + i * T
+    ncol += len(slack_devices) * T
+
     lower = np.full(ncol, -infinity)
     upper = np.full(ncol, infinity)
     cost = np.zeros(ncol)
@@ -383,6 +395,11 @@ def device_scheduler_highspy(  # noqa C901
     if band_pairs:
         lower[col_band:col_alpha] = 0
         upper[col_band:col_alpha] = 1
+    for d in slack_devices:
+        spec = stock_delta_slack_specs[d]
+        lower[slack_col[d] : slack_col[d] + T] = spec.lower
+        upper[slack_col[d] : slack_col[d] + T] = spec.upper
+        cost[slack_col[d] : slack_col[d] + T] = spec.cost
 
     # Per-subcommitment data: prices (objective), quantities and bounds
     down_price = np.zeros(C)
@@ -417,6 +434,9 @@ def device_scheduler_highspy(  # noqa C901
         for dev in devs:
             idx0 += [col_down + dev * T, col_up + dev * T]
             val0 += [-b[0] / down_eff[dev, 0], -b[0] * up_eff[dev, 0]]
+            if dev in slack_col:
+                idx0.append(slack_col[dev])
+                val0.append(-b[0])
         rhs0 = b[0] * delta_sum[0] + a[0] * init
         rows.add_row(rhs0, rhs0, idx0, val0)
 
@@ -428,6 +448,9 @@ def device_scheduler_highspy(  # noqa C901
             for dev in devs:
                 idx_cols += [col_down + dev * T + js, col_up + dev * T + js]
                 val_cols += [-b[js] / down_eff[dev, js], -b[js] * up_eff[dev, js]]
+                if dev in slack_col:
+                    idx_cols.append(slack_col[dev] + js)
+                    val_cols.append(-b[js])
             rhs = b[js] * delta_sum[js]
             rows.add_uniform_rows(
                 rhs, rhs, np.column_stack(idx_cols), np.column_stack(val_cols)
@@ -739,6 +762,11 @@ def device_scheduler_highspy(  # noqa C901
     planned_costs = 0
     for c in range(C):
         planned_costs += subcommitment_costs[c]
+    slack_values = {
+        d: col_value[slack_col[d] : slack_col[d] + T] for d in slack_devices
+    }
+    for d in slack_devices:
+        planned_costs += float(np.dot(stock_delta_slack_specs[d].cost, slack_values[d]))
 
     planned_power = planned_power_per_device(ems_values, start, end, resolution)
 
@@ -766,6 +794,10 @@ def device_scheduler_highspy(  # noqa C901
     )
     model.device_power_sign = _IndexedVarView(
         {(d, j): float(sign_values[d, j]) for d in range(D) for j in range(T)}
+    )
+    model.sd = slack_devices
+    model.stock_delta_slack = _IndexedVarView(
+        {(d, j): float(slack_values[d][j]) for d in slack_devices for j in range(T)}
     )
 
     return planned_power, planned_costs, results, model

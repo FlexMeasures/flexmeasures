@@ -4,6 +4,14 @@ FlexMeasures Changelog
 **********************
 
 
+v1.1.3 | November xx, 2026
+============================
+
+Bugfixes
+-----------
+* A ``soc-usage`` or ``soc-gain`` forecast that outruns what a device can deliver no longer makes the whole schedule fail: by default, the scheduler leaves the excess out as a last resort, at the new flex-context field ``soc-delta-breach-price``, and warns how much it left out [see `PR #2920 <https://www.github.com/FlexMeasures/flexmeasures/pull/2920>`_ and `issue #2919 <https://www.github.com/FlexMeasures/flexmeasures/issues/2919>`_]
+
+
 
 v1.1.2 | November 23, 2026
 ============================

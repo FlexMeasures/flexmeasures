@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass, field
+from datetime import timedelta
 from functools import cached_property
 
 import numpy as np
@@ -309,6 +310,64 @@ def loss_coefficients(efficiency: float) -> tuple[float, float]:
 
 
 @dataclass
+class StockDeltaSlackSpec:
+    """The stock delta slack of one device: how much of its stock delta it may leave out, and at what cost.
+
+    The slack is added to the device's stock change, next to its stock delta.
+    It can move the stock delta towards zero, but never past it:
+    it can leave forecast usage unserved (a negative stock delta) or forecast gain unabsorbed (a positive one),
+    but it can never create energy.
+    So, per time step, the slack lies between ``lower`` and ``upper``,
+    which are ``0`` and ``-stock delta``, in whichever order makes ``lower <= upper``.
+    Its cost is ``cost`` times the slack, which is the breach price times the energy left out.
+    """
+
+    lower: np.ndarray
+    upper: np.ndarray
+    cost: np.ndarray
+
+
+#: Relative discount on the stock delta slack's price, growing linearly from 0 at the first time step to this value at the last.
+#: Leaving out the same energy at different times would otherwise cost the same, so the solver would pick the timing arbitrarily,
+#: for instance leaving usage unserved while the stock is still full.
+#: The discount makes the plan draw on its stock first, and leave the forecast out as late as possible,
+#: which is also the best hedge in case the forecast turns out too high.
+STOCK_DELTA_SLACK_TIE_BREAK = 1e-4
+
+
+def stock_delta_slack_specs(
+    device_constraints: list[pd.DataFrame], resolution
+) -> dict[int, StockDeltaSlackSpec]:
+    """Specify the stock delta slack of each device with a "stock delta breach price".
+
+    The breach price is per MWh, and the stock delta is in MW (per time step),
+    so leaving out a slack of ``s`` costs the price times ``s`` times the resolution in hours.
+    Where the breach price is missing (NaN), the slack is fixed at zero, so the stock delta applies in full.
+    The price is discounted slightly over the horizon (see :data:`STOCK_DELTA_SLACK_TIE_BREAK`).
+    """
+    hours = resolution / timedelta(hours=1)
+    specs = {}
+    for d, dc in enumerate(device_constraints):
+        if "stock delta breach price" not in dc.columns:
+            continue
+        price = dc["stock delta breach price"].to_numpy(dtype=float)
+        if np.isnan(price).all():
+            continue
+        delta = dc["stock delta"].to_numpy(dtype=float)
+        priced = ~np.isnan(price)
+        lower = np.where(priced, np.minimum(0, -delta), 0.0)
+        upper = np.where(priced, np.maximum(0, -delta), 0.0)
+        # A positive slack leaves out usage (negative delta), a negative slack leaves out gain (positive delta);
+        # either way, the cost is the price times the energy left out.
+        cost = np.where(priced, price * hours * np.sign(-delta), 0.0)
+        cost = cost * (
+            1 - STOCK_DELTA_SLACK_TIE_BREAK * np.arange(len(cost)) / max(len(cost), 1)
+        )
+        specs[d] = StockDeltaSlackSpec(lower=lower, upper=upper, cost=cost)
+    return specs
+
+
+@dataclass
 class SchedulingProblem:
     """Everything both scheduler backends need before building their model.
 
@@ -363,6 +422,12 @@ class SchedulingProblem:
     balance_group_specs: list[list[int]]
 
     initial_stock: float | list[float]
+
+    #: device index -> the bounds and objective coefficients of its stock delta slack, per time step.
+    #: Only devices with a "stock delta breach price" are listed (see :func:`stock_delta_slack_specs`).
+    stock_delta_slack_specs: dict[int, StockDeltaSlackSpec] = field(
+        default_factory=dict
+    )
 
     #: The commitments as passed in, before the sub-commitment split.
     #: Only kept to derive :attr:`commodity_devices` lazily.
@@ -727,6 +792,7 @@ def prepare_scheduling_problem(  # noqa C901
         coupling_device_specs=coupling_device_specs,
         balance_group_specs=balance_group_specs,
         initial_stock=initial_stock,
+        stock_delta_slack_specs=stock_delta_slack_specs(device_constraints, resolution),
         original_commitments=original_commitments,
     )
     _validate_commitments_are_enforceable(problem)
