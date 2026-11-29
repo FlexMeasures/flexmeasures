@@ -18,6 +18,10 @@ from flexmeasures.data import db
 from flexmeasures.data.models.legacy_migration_utils import upgrade_value
 from flexmeasures.data.models.annotations import Annotation, to_annotation_frame
 from flexmeasures.data.models.charts import chart_type_to_chart_specs
+from flexmeasures.data.models.charts.belief_charts import (
+    CHARGE_POINT_SESSIONS_TITLE,
+    charge_point_chart_sensors,
+)
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.parsing_utils import parse_source_arg
 from flexmeasures.data.models.user import User
@@ -568,6 +572,20 @@ class GenericAsset(db.Model, AuthModelMixin):
             )
         }
 
+    def _may_show_flex_config_of_asset(self, asset_id) -> bool:
+        """Whether a plot may show flex-config values of the given asset: one in this asset's account, or a public one."""
+        if current_app.config.get("FLEXMEASURES_MODE") == "play":
+            return True
+        try:
+            referenced_asset = db.session.get(GenericAsset, int(asset_id))
+        except (TypeError, ValueError):
+            return True  # not an asset id; left to the schema to refuse
+        if referenced_asset is None:
+            return True  # nothing to show; left to the schema to report
+        return referenced_asset.account_id is None or (
+            referenced_asset.account_id == self.account_id
+        )
+
     def _process_plot_entry(
         self, plot, sensors_list, asset_refs_list, extract_utils, SensorClass
     ):
@@ -579,6 +597,13 @@ class GenericAsset(db.Model, AuthModelMixin):
         if "sensors" in plot:
             sensors_list.extend(plot["sensors"])
         if "asset" in plot:
+            if not self._may_show_flex_config_of_asset(plot.get("asset")):
+                # Like sensors (see _get_accessible_sensor_map), flex-config values may only come from
+                # assets of this asset's own account, or public ones; others would leak another account's values
+                current_app.logger.warning(
+                    f"Cannot include the flex-config of asset {plot.get('asset')} in sensors_to_show on asset {self.id}, as it belongs to another account."
+                )
+                return
             try:
                 extracted_sensors, refs = extract_utils(plot)
             except ValidationError as err:
@@ -987,6 +1012,36 @@ class GenericAsset(db.Model, AuthModelMixin):
             annotation_type=annotation_type,
         )
         return db.session.scalar(select(func.count()).select_from(query.subquery()))
+
+    def chart_sensors(
+        self, chart_type: str | None = None
+    ) -> list["Sensor"]:  # noqa F821
+        """The sensors in this asset's sensors_to_show whose data the given chart type draws.
+
+        The default chart leaves the graph of charging-session timestamps to the Charge Points chart,
+        and the Charge Points chart draws only those timestamps and its two companion graphs;
+        loading the rest would be loading data that is thrown away.
+        Any other chart type, or none, gets all sensors.
+
+        :param chart_type: "chart_for_multiple_sensors", "chart_for_chargepoint_sessions" or None.
+        :returns: a unique list of sensors, in the order of sensors_to_show (for the Charge Points chart, its session sensors first).
+        """
+        from flexmeasures.data.schemas.generic_assets import SensorsToShowSchema
+
+        sensors_to_show = self.validate_sensors_to_show()
+
+        if chart_type == "chart_for_multiple_sensors":
+            # A sensor that is also in another graph is still drawn, so it stays.
+            return SensorsToShowSchema.flatten(
+                [
+                    entry
+                    for entry in sensors_to_show
+                    if entry.get("title") != CHARGE_POINT_SESSIONS_TITLE
+                ]
+            )
+        if chart_type == "chart_for_chargepoint_sessions":
+            return charge_point_chart_sensors(sensors_to_show)
+        return SensorsToShowSchema.flatten(sensors_to_show)
 
     def chart(
         self,
@@ -1481,11 +1536,12 @@ class GenericAsset(db.Model, AuthModelMixin):
     def timerange(self) -> dict[str, datetime]:
         """Time range for which sensor data exists.
 
-        :returns: dictionary with start and end, for example:
-                  {
-                      'start': datetime.datetime(2020, 12, 3, 14, 0, tzinfo=pytz.utc),
-                      'end': datetime.datetime(2020, 12, 3, 14, 30, tzinfo=pytz.utc)
-                  }
+        :returns: dictionary with start and end,
+            for example:
+                {
+                    'start': datetime.datetime(2020, 12, 3, 14, 0, tzinfo=pytz.utc),
+                    'end': datetime.datetime(2020, 12, 3, 14, 30, tzinfo=pytz.utc)
+                }
         """
         return self.get_timerange(self.sensors)
 
@@ -1493,11 +1549,12 @@ class GenericAsset(db.Model, AuthModelMixin):
     def timerange_of_sensors_to_show(self) -> dict[str, datetime]:
         """Time range for which sensor data exists, for sensors to show.
 
-        :returns: dictionary with start and end, for example:
-                  {
-                      'start': datetime.datetime(2020, 12, 3, 14, 0, tzinfo=pytz.utc),
-                      'end': datetime.datetime(2020, 12, 3, 14, 30, tzinfo=pytz.utc)
-                  }
+        :returns: dictionary with start and end,
+            for example:
+                {
+                    'start': datetime.datetime(2020, 12, 3, 14, 0, tzinfo=pytz.utc),
+                    'end': datetime.datetime(2020, 12, 3, 14, 30, tzinfo=pytz.utc)
+                }
         """
         return self.get_timerange(self.validate_sensors_to_show())
 
@@ -1506,11 +1563,12 @@ class GenericAsset(db.Model, AuthModelMixin):
         """Time range for which sensor data exists.
 
         :param sensors: sensors to check
-        :returns: dictionary with start and end, for example:
-                  {
-                      'start': datetime.datetime(2020, 12, 3, 14, 0, tzinfo=pytz.utc),
-                      'end': datetime.datetime(2020, 12, 3, 14, 30, tzinfo=pytz.utc)
-                  }
+        :returns: dictionary with start and end,
+            for example:
+                {
+                    'start': datetime.datetime(2020, 12, 3, 14, 0, tzinfo=pytz.utc),
+                    'end': datetime.datetime(2020, 12, 3, 14, 30, tzinfo=pytz.utc)
+                }
         """
         from flexmeasures.data.schemas.generic_assets import SensorsToShowSchema
 

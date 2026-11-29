@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from http import HTTPStatus
 
 from flask import abort, request, current_app
-from werkzeug.exceptions import Forbidden
+from werkzeug.exceptions import Forbidden, Unauthorized
 from flask_classful import FlaskView, route
 from flask_login import current_user
 from flask_security import auth_required
@@ -28,6 +28,7 @@ from flexmeasures.data.services.generic_assets import (
     asset_contains_data,
 )
 from flexmeasures.data.services.sensors import (
+    ASSET_JOB_QUEUES,
     build_asset_jobs_data,
 )
 from flexmeasures.api.common.schemas.scheduling import (
@@ -48,6 +49,7 @@ from flexmeasures.data.services.job_map import NoRedisConfigured
 from flexmeasures.auth.decorators import permission_required_for_context
 from flexmeasures.data import db
 from flexmeasures.data.models.annotations import Annotation, get_or_create_annotation
+from flexmeasures.data.automations import RunsRefused
 from flexmeasures.data.models.automations import Automation
 from flexmeasures.data.models.user import Account
 from flexmeasures.data.models.audit_log import AssetAuditLog
@@ -58,16 +60,21 @@ from flexmeasures.data.schemas.automations import (
 )
 from flexmeasures.data.services.automations import (
     AutomationSensorsUnknown,
+    RunUserLacksAccess,
     create_automation,
     delete_automation as remove_automation,
     describe_cronstr,
     get_asset_automations_job_stats,
     get_automation_job_stats,
     get_automation_run_stats,
+    automation_min_interval,
+    refuse_too_frequent_cron,
     resolve_automation_sensors,
     run_automation,
     update_automation,
+    user_may_change_monitoring,
 )
+from flexmeasures.data.models.charts import ASSET_CHART_BUILDERS
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
 from flexmeasures.data.models.reporting import Reporter
 from flexmeasures.data.queries.generic_assets import (
@@ -89,7 +96,6 @@ from flexmeasures.data.schemas.generic_assets import (
     GenericAssetSchema as AssetSchema,
     GenericAssetIdField as AssetIdField,
     GenericAssetTypeSchema as AssetTypeSchema,
-    SensorsToShowSchema,
 )
 from flexmeasures.data.schemas.scheduling import AssetTriggerSchema
 from flexmeasures.data.schemas.utils import SupportsLegacyFieldAliases
@@ -100,9 +106,11 @@ from flexmeasures.data.services.scheduling import (
 from flexmeasures.api.common.utils.api_utils import (
     get_accessible_accounts,
     copy_asset,
+    json_text_response,
 )
 from flexmeasures.api.v3_0.utils import use_legacy_job_responses
 from flexmeasures.api.common.responses import (
+    invalid_sender,
     unprocessable_entity,
     request_accepted_for_processing,
 )
@@ -112,7 +120,12 @@ from flexmeasures.api.common.schemas.assets import default_response_fields
 from flexmeasures.ui.utils.view_utils import set_session_variables
 from flexmeasures.auth.policy import check_access, user_has_admin_access
 from flexmeasures.cli import is_running as running_as_cli
-from flexmeasures.auth.loaders import flex_context_loader, flex_model_loader
+from flexmeasures.auth.loaders import (
+    flex_context_loader,
+    flex_context_output_loader,
+    flex_model_loader,
+    flex_model_output_loader,
+)
 from flexmeasures.data.schemas.sensors import (
     SensorSchema,
 )
@@ -125,7 +138,6 @@ annotation_schema = AnnotationSchema()
 automation_schema = AutomationSchema()
 # creating this once to avoid recreating it on every request
 default_list_assets_schema = AssetSchema(many=True, only=default_response_fields)
-patch_asset_schema = AssetSchema(partial=True, exclude=["account_id"])
 sensor_schema = SensorSchema()
 sensors_schema = SensorSchema(many=True)
 
@@ -179,6 +191,12 @@ class AssetTriggerOpenAPISchema(AssetTriggerSchema):
             description="Flex-model per device (identified by `sensor`). The flex-model may (partly) also be defined on the asset, and sending it here overrides those settings for the schedule at hand. The flex-model validation is handled by the scheduler. What follows is the schema used by the `StorageScheduler`.",
         ),
     )
+
+
+def validate_asset_chart_type(chart_type: str):
+    """Refuse a chart type an asset cannot be drawn as."""
+    if chart_type not in ASSET_CHART_BUILDERS:
+        raise ValidationError(f"Unknown chart type '{chart_type}'.")
 
 
 class AssetChartKwargsSchema(EventWindowSchema, BeliefTimeFilterSchema):
@@ -244,8 +262,10 @@ class AssetChartKwargsSchema(EventWindowSchema, BeliefTimeFilterSchema):
     chart_type = fields.Str(
         data_key="chart-type",
         required=False,
+        # Checked without OneOf, which would list the current names in the API docs: public chart type names replace them in v1.2.0 (#2795).
+        validate=validate_asset_chart_type,
         metadata=dict(
-            description="Chart type, e.g. 'bar_chart' or 'daily_heatmap'.",
+            description="The chart to draw; leave it out for the asset's default chart.",
         ),
     )
 
@@ -281,6 +301,16 @@ class AssetChartDataKwargsSchema(EventWindowSchema, BeliefTimeFilterSchema):
             description="If true, compress the JSON response.",
         ),
     )
+    # For the asset page only, so left out of the API docs (see AssetChartDataOpenAPISchema):
+    # its values are the names of the chart functions, which public chart type names replace in v1.2.0 (see issue #2795).
+    chart_type = fields.Str(
+        data_key="chart-type",
+        required=False,
+        metadata=dict(
+            description="Return only the data that this chart type draws, e.g. 'chart_for_multiple_sensors' or 'chart_for_chargepoint_sessions'; without it, return the data of every sensor in the asset's sensors_to_show.",
+            example="chart_for_multiple_sensors",
+        ),
+    )
 
 
 class AssetChartAnnotationsKwargsSchema(EventWindowSchema, BeliefTimeFilterSchema):
@@ -310,10 +340,16 @@ class AssetChartOpenAPISchema(AssetChartKwargsSchema):
 
 
 class AssetChartDataOpenAPISchema(AssetChartDataKwargsSchema):
-    """Doc-only variant of `AssetChartDataKwargsSchema`; see `AssetChartOpenAPISchema`."""
+    """Doc-only variant of `AssetChartDataKwargsSchema`; see `AssetChartOpenAPISchema`.
+
+    It also hides `chart_type`, which only the asset page uses for now.
+    """
 
     def __init__(self, *args, **kwargs):
-        kwargs["exclude"] = list(kwargs.get("exclude", [])) + ["beliefs_after"]
+        kwargs["exclude"] = list(kwargs.get("exclude", [])) + [
+            "beliefs_after",
+            "chart_type",
+        ]
         super().__init__(*args, **kwargs)
 
 
@@ -349,6 +385,14 @@ class AssetJobsQuerySchema(Schema):
         load_default=True,
         metadata={
             "description": "Whether to also list the jobs of the assets below this one, at any depth, as far as you may read them.",
+        },
+    )
+    queue = fields.Str(
+        required=False,
+        load_default=None,
+        validate=validate.OneOf(ASSET_JOB_QUEUES),
+        metadata={
+            "description": "Only list the jobs of this queue: forecasting, scheduling or reporting.",
         },
     )
 
@@ -482,6 +526,75 @@ def _eager_load_asset_relations_dumped_by(
         return query
 
 
+def _may_read(sensor: Sensor) -> bool:
+    """Whether the user making the request may read the given sensor."""
+    try:
+        check_access(sensor, "read")
+    except (Forbidden, Unauthorized):
+        return False
+    return True
+
+
+def _refuse_too_frequent_automation(
+    automation_data: dict, automation_type: str
+) -> None:
+    """Refuse a cron expression that runs more often than FLEXMEASURES_AUTOMATION_MIN_INTERVAL allows for this type of automation,
+    unless an admin sets it.
+
+    :raises ValidationError: under the "cron" key.
+    """
+    cronstr = automation_data.get("cronstr")
+    if cronstr is None or user_has_admin_access(current_user, "update"):
+        return
+    refuse_too_frequent_cron(
+        cronstr, automation_min_interval(automation_type), automation_type
+    )
+
+
+def _check_copy_target_access(
+    asset: GenericAsset,
+    account: Account | None,
+    parent_asset: GenericAsset | None,
+) -> None:
+    """Check that the current user may create the copy of an asset where copy_asset will put it.
+
+    The target account and parent are resolved as in copy_asset:
+    if neither is given, the copy goes into the source's account, under the source's parent.
+    """
+    resolved_parent = (
+        parent_asset if account is not None else (parent_asset or asset.parent_asset)
+    )
+    if account is not None:
+        target_account = account
+    elif parent_asset is not None:
+        target_account = parent_asset.owner
+    else:
+        target_account = asset.owner
+
+    # When placing the copy under a parent asset, the parent's edit-assets
+    # permission is sufficient (any account member may add children to an asset),
+    # as long as the copy lands in the parent's account.
+    # Otherwise (a top-level copy, or a copy in another account than its parent's), we check the
+    # target account, which requires account-admin or consultant.
+    # Special case: public copies (no account) require site admin.
+    if resolved_parent is not None:
+        check_access(resolved_parent, "edit-assets")
+        if resolved_parent.account_id == (
+            target_account.id if target_account is not None else None
+        ):
+            return
+    if target_account is not None:
+        check_access(target_account, "edit-assets")
+    elif not running_as_cli() and not user_has_admin_access(current_user, "update"):
+        raise Forbidden("Only site admins may create public assets (account_id=None).")
+
+
+# Switching monitoring off silences the digest for whoever receives it, so it is not up to everyone who manages automations.
+MONITORING_IS_FOR_ADMINS = (
+    "Only admins may switch the monitoring of an automation on or off."
+)
+
+
 class AssetAPI(FlaskView):
     """
     This API view exposes generic assets.
@@ -527,7 +640,7 @@ class AssetAPI(FlaskView):
             The endpoint supports pagination of the asset list using the `page` and `per-page` (legacy alias: `per_page`) query parameters.
               - If the `page` parameter is not provided, all assets are returned, without pagination information. The result will be a list of assets.
               - If a `page` parameter is provided, the response will be paginated, showing a specific number of assets per page as defined by `per-page` (default is 10).
-              - If a search 'filter' such as 'solar "ACME corp"' is provided, the response will return only assets where each search term is either present in their name or account name, or is a prefix of their ID.
+              - If a search 'filter' such as 'solar "ACME corp"' is provided, the response will return only assets where each search term is either present in their name, asset type or account name, or is a prefix of their ID.
               The response schema for pagination is inspired by [DataTables](https://datatables.net/manual/server-side#Returned-data)
 
             Per default, the response only includes a limited set of asset fields (id, name, account_id, generic_asset_type).
@@ -841,6 +954,7 @@ class AssetAPI(FlaskView):
             This endpoint creates a new asset.
 
             To establish a hierarchical relationship, you can optionally include the **parent_asset_id** in the request body to make the new asset a child of an existing asset.
+            The parent asset may belong to another organisation than the new asset, if you may add assets under the parent asset and create assets in the new asset's organisation.
 
           security:
             - ApiKeyAuth: []
@@ -928,7 +1042,11 @@ class AssetAPI(FlaskView):
                     "Only site admins may create public assets (account_id=None)."
                 )
 
-        asset = create_asset(asset_data)
+        try:
+            asset = create_asset(asset_data)
+        except ValidationError as e:
+            db.session.rollback()
+            return unprocessable_entity(e.messages)
         db.session.commit()
 
         return asset_schema.dump(asset), 201
@@ -1010,7 +1128,8 @@ class AssetAPI(FlaskView):
 
             The following fields are not allowed to be updated:
             - id
-            - account_id
+
+            The optional `account_id` field is deprecated. If supplied, it must match the asset's current account; it cannot change ownership.
           security:
             - ApiKeyAuth: []
           parameters:
@@ -1063,7 +1182,7 @@ class AssetAPI(FlaskView):
         if {"flex_context", "flex_model"} & asset_data.keys():
             check_access(db_asset, "edit-flex-config")
 
-        asset_schema = AssetSchema(partial=True, exclude=["account_id"])
+        asset_schema = AssetSchema(partial=True)
         asset_schema.context = {
             "asset": db_asset
         }  # context for validating fields like parent_asset_id
@@ -1072,6 +1191,12 @@ class AssetAPI(FlaskView):
             validated_data = asset_schema.load(asset_data)
         except ValidationError as e:
             return unprocessable_entity(e.messages)
+
+        if "account_id" in validated_data:
+            if validated_data.pop("account_id") != db_asset.account_id:
+                return unprocessable_entity(
+                    {"account_id": ["Cannot change the account of an asset."]}
+                )
 
         try:
             db_asset = patch_asset(db_asset, validated_data)
@@ -1099,7 +1224,9 @@ class AssetAPI(FlaskView):
         ---
         delete:
           summary: Delete an asset.
-          description: This endpoint deletes an existing asset, as well as all sensors and measurements recorded for it.
+          description: |
+            This endpoint deletes an existing asset, as well as its child assets, and all sensors and measurements recorded for them.
+            A child asset may belong to another organisation: deleting it then needs permission to delete assets there, too.
           security:
             - ApiKeyAuth: []
           parameters:
@@ -1122,6 +1249,8 @@ class AssetAPI(FlaskView):
           tags:
             - Assets
         """
+        # Deleting an asset deletes its offspring, too, which may belong to other organisations:
+        # the user needs to be allowed to delete each of them (and any data in the subtree, checked on the asset itself).
         for descendant in asset.offspring:
             check_access(descendant, "edit-assets")
         if asset_contains_data(asset):
@@ -1184,7 +1313,7 @@ class AssetAPI(FlaskView):
             "event_ends_before",
             aliases={"event_starts_after": "start", "event_ends_before": "end"},
         )
-        return json.dumps(asset.chart(**kwargs))
+        return json_text_response(json.dumps(asset.chart(**kwargs)))
 
     @route(
         "/<id>/chart_data", strict_slashes=False
@@ -1234,8 +1363,8 @@ class AssetAPI(FlaskView):
           tags:
             - Assets
         """
-        sensors = SensorsToShowSchema.flatten(asset.validate_sensors_to_show())
-        return asset.chart_data_json(sensors=sensors, **kwargs)
+        sensors = asset.chart_sensors(kwargs.pop("chart_type", None))
+        return json_text_response(asset.chart_data_json(sensors=sensors, **kwargs))
 
     @route("/<id>/chart_annotations", strict_slashes=False)
     @use_kwargs(
@@ -1334,7 +1463,7 @@ class AssetAPI(FlaskView):
         # Return JSON records
         df = df.reset_index()
         df["source"] = df["source"].astype(str)
-        return df.to_json(orient="records")
+        return json_text_response(df.to_json(orient="records"))
 
     @route("/<id>/auditlog")
     @use_kwargs(
@@ -1475,7 +1604,7 @@ class AssetAPI(FlaskView):
           description: |
             The response will be a list of automations: recurring forecasting, scheduling, reporting or plugin-defined tasks
             defined on the asset. Each entry shows the automation's ID, when it was created,
-            its type, name, activation status, and its recurrence, both as a cron string
+            its type, name, activation status, whether it is monitored, and its recurrence, both as a cron string
             and described in natural language. Each entry also shows the IANA timezone in which its cron expression is interpreted,
             and both its cursor and its next scheduled run as clock times in that same timezone (the next run is null while inactive).
             The next run excludes pending catch-up work.
@@ -1520,8 +1649,12 @@ class AssetAPI(FlaskView):
                             cursor: "2026-07-11T06:00:00+02:00"
                             next-run: "2026-07-12T06:00:00+02:00"
                             recurrence-description: "At 06:00"
-                            schedule-revision: 1
+                            revision: 1
                             active: true
+                            monitored: true
+                            runs-as:
+                              id: 2
+                              name: toy-user
                             job-stats:
                               finished: 3
                         redis-connection-err: null
@@ -1597,6 +1730,8 @@ class AssetAPI(FlaskView):
             the data source it records under, as its `source` (null for schedule automations), including the configuration its data generator was set up with,
             the sensors it reads from and writes to,
             durable run status, and counts of recently created jobs, per job status.
+            Anyone who may read the asset sees its automations, also where they involve sensors that this user may not read:
+            such a sensor is listed with its ID only, its name null and `readable` false.
             Note that jobs in Redis have a limited TTL, so not all past jobs will be counted, while durable run status records queueing attempts and outcomes even after those jobs expire.
             The cursor is the time of the most recent run the automation committed to, in the automation's own timezone; runs at or before it are never queued again.
             It advances just before queueing, so it does not indicate that queueing or the forecast itself succeeded.
@@ -1634,8 +1769,12 @@ class AssetAPI(FlaskView):
                         cursor: "2026-07-11T06:00:00+02:00"
                         next-run: "2026-07-12T06:00:00+02:00"
                         recurrence-description: "At 06:00"
-                        schedule-revision: 1
+                        revision: 1
                         active: true
+                        monitored: true
+                        runs-as:
+                          id: 2
+                          name: toy-user
                         parameters:
                           sensor: 2092
                         source:
@@ -1647,11 +1786,14 @@ class AssetAPI(FlaskView):
                         input-sensors:
                           - id: 2092
                             name: power
+                            readable: true
                           - id: 2093
-                            name: irradiance
+                            name: null
+                            readable: false
                         output-sensors:
                           - id: 2092
                             name: power
+                            readable: true
                         job-stats:
                           finished: 3
                           failed: 1
@@ -1664,7 +1806,7 @@ class AssetAPI(FlaskView):
                           latest-run:
                             id: 12
                             scheduled-at: "2026-07-11T04:00:00+00:00"
-                            schedule-revision: 1
+                            revision: 1
                             dispatch-state: queued
                             execution-state: succeeded
                             attempt-count: 1
@@ -1708,20 +1850,18 @@ class AssetAPI(FlaskView):
         try:
             automation_sensors = resolve_automation_sensors(automation)
         except AutomationSensorsUnknown as e:
-            # One broken automation should not keep this response from rendering,
-            # and there are no sensors to check access on in this case.
+            # One broken automation should not keep this response from rendering.
             current_app.logger.warning(str(e))
             automation_sensors = {"input_sensors": [], "output_sensors": []}
-        else:
-            for sensor in {
-                sensor
-                for key in ("input_sensors", "output_sensors")
-                for sensor in automation_sensors[key]
-            }:
-                check_access(sensor, "read")
+        # Whoever may read the asset may see what runs on it, as they may also manage it, or rely on what it computes.
+        # A sensor they may not read is named by its ID alone, which its parameters or config show anyway.
         for key in ("input_sensors", "output_sensors"):
             automation_data[key.replace("_", "-")] = [
-                {"id": sensor.id, "name": sensor.name}
+                (
+                    {"id": sensor.id, "name": sensor.name, "readable": True}
+                    if _may_read(sensor)
+                    else {"id": sensor.id, "name": None, "readable": False}
+                )
                 for sensor in automation_sensors[key]
             ]
         redis_connection_err = None
@@ -1744,6 +1884,8 @@ class AssetAPI(FlaskView):
         return automation_data, 200
 
     @route("/<id>/automations", methods=["POST"])
+    # An automation sets off computation on its own, again and again, so creating one draws on the trigger budget.
+    @limit_triggers()
     @use_kwargs(
         {"asset": AssetIdField(data_key="id")},
         location="path",
@@ -1781,6 +1923,11 @@ class AssetAPI(FlaskView):
             The automation can only involve sensors that you have access to yourself:
             read access to the sensors it reads data from,
             and permission to record data on the sensors it writes to.
+
+            Unless you are an admin, the cron expression may not run more often than the minimum interval for the automation's type:
+            by default once every 15 minutes, and once an hour for forecasting automations
+            (a host can change this with the `FLEXMEASURES_AUTOMATION_MIN_INTERVAL` setting).
+            Creating an automation counts against the trigger rate limit.
           security:
             - ApiKeyAuth: []
           parameters:
@@ -1842,7 +1989,15 @@ class AssetAPI(FlaskView):
           tags:
             - Assets
         """
+        if automation_data.get("monitored") is False and not user_may_change_monitoring(
+            current_user, asset
+        ):
+            return invalid_sender(message=MONITORING_IS_FOR_ADMINS)
         try:
+            _refuse_too_frequent_automation(
+                automation_data,
+                automation_data.get("automation_type", "forecasting"),
+            )
             automation, warnings = create_automation(
                 asset, origin="API", check_permissions=True, **automation_data
             )
@@ -1878,16 +2033,37 @@ class AssetAPI(FlaskView):
         self, automation_data: dict, id: int, automation_id: int, asset: GenericAsset
     ):
         """
-        .. :quickref: Assets; Update an automation's name, cron string, timezone or activation status.
+        .. :quickref: Assets; Update an automation.
 
         ---
         patch:
-          summary: Update an automation's name, cron string, timezone or activation status.
+          summary: Update an automation.
           description: |
-            Any subset of the fields `name`, `cronstr`, `timezone` and `active` can be sent.
+            Any subset of the fields can be sent.
+
             Changing the recurrence or the timezone, or reactivating the automation, resets its cursor to just before the minute of the change,
             so runs from before it are not caught up on, while a run due in that very minute still is.
-            Other automation fields cannot be updated; instead, create a new automation.
+            Flagging an automation as critical, or no longer critical, leaves its cursor as it is, as it does not change which runs are due.
+            Unless you are an admin, a new cron expression may not run more often than the minimum interval for the automation's type:
+            by default once every 15 minutes, and once an hour for forecasting automations
+            (a host can change this with the `FLEXMEASURES_AUTOMATION_MIN_INTERVAL` setting).
+
+            New `parameters`, a new `data-generator` or `config`, or another `source` are validated as on creation, including the access checks on the sensors involved.
+            Every run of the automation checks the access of the user it runs as (`runs-as`: its creator, at first), who stays the same,
+            so the sensors involved are checked against the access of both the user making the change and that user.
+            When that user's access falls short, the 403 response carries `reason: run-user-lacks-access`.
+            Set `run-as-me` to have the automation run as the user making the change from then on, instead;
+            the sensors are then checked against that user's access only, and the switch is written to the asset's audit log.
+            Use this to take over an automation whose runs are refused, for instance because that user's account was deactivated, or they no longer have access to one of its sensors.
+            An automation set up through the CLI runs as nobody, as the CLI is trusted:
+            an edit of it is checked against the access of the user making the change only, and its runs stay unchecked.
+            A new `config` replaces the current one as a whole, so it has to repeat any setting to keep.
+            It moves the automation to the data source storing that config, and the old data source is left as it is,
+            because other automations may share it, and what was computed under it was computed with its config.
+            Sending a `data-generator` without a `config`, or the other way round, keeps the one left out.
+            Runs before and after such a change are kept apart, while which runs are due stays the same.
+            A schedule automation's data source follows from the asset, so it accepts new `parameters` only.
+
             Requires permission to add data under the asset.
           security:
             - ApiKeyAuth: []
@@ -1913,6 +2089,28 @@ class AssetAPI(FlaskView):
                     summary: Deactivate the automation
                     value:
                       active: false
+                  new_parameters:
+                    summary: Forecast another sensor
+                    value:
+                      parameters:
+                        sensor: 2093
+                  new_config:
+                    summary: Train the forecaster on more history
+                    description: >-
+                      Moves the automation to the data source storing this config, keeping its forecaster.
+                    value:
+                      config:
+                        train-period: P60D
+                  run_as_me:
+                    summary: Take over the automation's runs
+                    description: >-
+                      Every run checks your access from now on, for example because the runs of the user it ran as are refused.
+                    value:
+                      run-as-me: true
+                  stop-monitoring:
+                    summary: Stop reporting the automation's failed runs
+                    value:
+                      monitored: false
           responses:
             200:
               description: PROCESSED
@@ -1932,7 +2130,42 @@ class AssetAPI(FlaskView):
             return {
                 "message": f"Asset {asset.id} has no automation with id {automation_id}."
             }, 404
-        update_automation(automation, origin="API", **automation_data)
+        monitored = automation_data.get("monitored")
+        if (
+            monitored is not None
+            and monitored != automation.monitored
+            and not user_may_change_monitoring(current_user, asset)
+        ):
+            return invalid_sender(message=MONITORING_IS_FOR_ADMINS)
+        try:
+            _refuse_too_frequent_automation(automation_data, automation.type)
+            if automation_data.get("active") and not automation.active:
+                # Activating an automation (e.g. a copy, which starts inactive) holds its cron expression to the same rule
+                _refuse_too_frequent_automation(
+                    {"cronstr": automation_data.get("cronstr", automation.cronstr)},
+                    automation.type,
+                )
+            update_automation(
+                automation,
+                origin="API",
+                check_permissions=True,
+                run_as_editor=automation_data.pop("run_as_me", False),
+                **automation_data,
+            )
+        except RunUserLacksAccess as e:
+            return {
+                "message": e.api_message,
+                "status": "INVALID_SENDER",
+                # The refusal without how to take over, and a code to recognise it by, for clients with their own way to take over.
+                "reason": "run-user-lacks-access",
+                "refusal": e.refusal,
+            }, 403
+        except ValidationError as e:
+            return unprocessable_entity(e.messages)
+        except AutomationSensorsUnknown as e:
+            return unprocessable_entity(str(e))
+        except ValueError as e:
+            return unprocessable_entity(str(e))
         db.session.commit()
         response = automation_schema.dump(automation)
         response["recurrence-description"] = describe_cronstr(automation.cronstr)
@@ -2055,7 +2288,7 @@ class AssetAPI(FlaskView):
                       description: |
                         The automation queued its jobs, which will be picked up by a worker.
                         The `job` field holds the Universally Unique Identifier (UUID) of the job to follow,
-                        and `n_jobs` says how many jobs the run queued in total.
+                        and `n-jobs` says how many jobs the run queued in total.
                       value:
                         status: ACCEPTED
                         job: "364bfd06-c1fa-430b-8d25-8f5a547651fb"
@@ -2065,7 +2298,10 @@ class AssetAPI(FlaskView):
             401:
               description: UNAUTHORIZED
             403:
-              description: INVALID_SENDER
+              description: |
+                INVALID_SENDER.
+                When the user the automation runs as (`runs-as`) may not run it, the response carries `reason: run-user-lacks-access`,
+                and `refusal` says why, without how to take over (with `run-as-me`, see the PATCH endpoint).
             404:
               description: NOT_FOUND
             422:
@@ -2080,6 +2316,15 @@ class AssetAPI(FlaskView):
             }, 404
         try:
             returns = run_automation(automation)
+        except RunsRefused as e:
+            db.session.rollback()
+            return {
+                "message": f"{e.refusal} Send run-as-me in a PATCH of this automation to have it run as you instead.",
+                "status": "INVALID_SENDER",
+                # As for a refused edit: the refusal without how to take over, and a code to recognise it by.
+                "reason": "run-user-lacks-access",
+                "refusal": e.refusal,
+            }, 403
         except (
             NotImplementedError,
             ValueError,
@@ -2130,6 +2375,7 @@ class AssetAPI(FlaskView):
         per_page: int = 10,
         sort_by: str = "enqueued_at",
         sort_dir: str = "desc",
+        queue: str | None = None,
     ):
         """
         .. :quickref: Assets; Get all background jobs related to an asset.
@@ -2144,6 +2390,9 @@ class AssetAPI(FlaskView):
             Pass `include-child-assets=false` to list only the jobs of the asset itself and of its own sensors.
             Only the assets below it which you may read are included.
             Each job names the asset it happened on, in `asset_id` and `asset_name`.
+
+            Pass `queue` to only list the jobs of one queue: `forecasting`, `scheduling` or `reporting`.
+            On a paginated response, `num-records` still counts all jobs, and `filtered-records` counts the jobs of that queue.
           security:
             - ApiKeyAuth: []
           parameters:
@@ -2187,6 +2436,13 @@ class AssetAPI(FlaskView):
               schema:
                 type: string
                 enum: [asc, desc]
+            - in: query
+              name: queue
+              required: false
+              description: Only list the jobs of this queue (default all queues).
+              schema:
+                type: string
+                enum: [forecasting, scheduling, reporting]
           responses:
             200:
               description: PROCESSED
@@ -2230,6 +2486,7 @@ class AssetAPI(FlaskView):
                 per_page=per_page,
                 sort_by=sort_by,
                 sort_dir=sort_dir,
+                queue=queue,
             )
         except NoRedisConfigured as e:
             redis_connection_err = e.args[0]
@@ -2237,16 +2494,18 @@ class AssetAPI(FlaskView):
             if page is None:
                 all_jobs_data = jobs_data
             else:
-                all_jobs_data, total_jobs = jobs_data
+                all_jobs_data, total_jobs, filtered_jobs = jobs_data
 
         response = {
             "jobs": all_jobs_data,
             "redis-connection-err": redis_connection_err,
         }
         if page is not None:
-            response["num-records"] = response["filtered-records"] = (
-                total_jobs if redis_connection_err is None else 0
-            )
+            if redis_connection_err is None:
+                response["num-records"] = total_jobs
+                response["filtered-records"] = filtered_jobs
+            else:
+                response["num-records"] = response["filtered-records"] = 0
         return response, 200
 
     @route("/<id>/reports/trigger", methods=["POST"])
@@ -2358,7 +2617,8 @@ class AssetAPI(FlaskView):
                         f"Report output sensor {output_sensor.id} must belong to asset"
                         f" {asset.id} or one of its descendants."
                     )
-            reporter.set_job_trigger("API")
+            # the worker checks the user's access again, against the sensors the report then resolves
+            reporter.set_job_trigger("API", user_id=current_user.id)
             result = reporter.compute(as_job=True, parameters=parameters)
         except ValidationError as exc:
             db.session.rollback()
@@ -2388,6 +2648,19 @@ class AssetAPI(FlaskView):
         "read",
         ctx_arg_name="flex_context",
         ctx_loader=flex_context_loader,
+        pass_ctx_to_loader=True,
+    )
+    # The scheduler records results on output sensors, which takes more than read access.
+    @permission_required_for_context(
+        "create-children",
+        ctx_arg_name="flex_model",
+        ctx_loader=flex_model_output_loader,
+        pass_ctx_to_loader=True,
+    )
+    @permission_required_for_context(
+        "create-children",
+        ctx_arg_name="flex_context",
+        ctx_loader=flex_context_output_loader,
         pass_ctx_to_loader=True,
     )
     def trigger_schedule(
@@ -2687,8 +2960,24 @@ class AssetAPI(FlaskView):
         check_access(asset, "read")
         asset_kpis = asset.sensors_to_show_as_kpis
         kpis = []
-        for kpi in asset_kpis:
-            sensor = Sensor.query.get(kpi["sensor"])
+        for kpi in asset_kpis if isinstance(asset_kpis, list) else []:
+            # The JSONB configuration stores sensor IDs; skip malformed saved entries.
+            if (
+                not isinstance(kpi, dict)
+                or type(kpi.get("sensor")) is not int
+                or not isinstance(kpi.get("title"), str)
+                or kpi.get("function") not in (None, "sum", "min", "max", "mean")
+            ):
+                continue
+            sensor = db.session.get(Sensor, kpi["sensor"])
+            if sensor is None:
+                # A deleted sensor must not break the other KPIs.
+                continue
+            try:
+                check_access(sensor, "read")
+            except (Forbidden, Unauthorized):
+                # Access can change after a KPI is saved; hide this sensor's data.
+                continue
             # One value per event, which is what a KPI reduces.
             # Aggregating belief rows instead would count a revision on top of the belief it revised,
             # and would count each source separately when several report the same event,
@@ -2858,36 +3147,17 @@ class AssetAPI(FlaskView):
           tags:
             - Assets
         """
-        # Resolve effective targets for permission checks and fallback behavior.
-        # If neither target is given, use the source asset's account/parent.
-        resolved_account = account or asset.owner
-        resolved_parent = (
-            parent_asset
-            if account is not None
-            else (parent_asset or asset.parent_asset)
-        )
-
-        # When placing the copy under a parent asset, the parent's create-children
-        # permission is sufficient (any account member may add children to an asset).
-        # When creating a top-level asset (no parent), we fall back to the account-level
-        # create-children check, which requires account-admin or consultant.
-        # Special case: public-to-public copies (both None) require site admin.
-        if resolved_parent is not None:
-            check_access(resolved_parent, "edit-assets")
-        elif resolved_account is not None:
-            check_access(resolved_account, "edit-assets")
-        else:
-            # Public asset copy (account_id=None, parent_asset_id=None).
-            # Only site admins may create public assets.
-            if not running_as_cli() and not user_has_admin_access(
-                current_user, "update"
-            ):
-                raise Forbidden(
-                    "Only site admins may create public assets (account_id=None)."
-                )
+        _check_copy_target_access(asset, account, parent_asset)
 
         try:
-            asset_copy = copy_asset(asset, account=account, parent_asset=parent_asset)
+            asset_copy = copy_asset(
+                asset,
+                account=account,
+                parent_asset=parent_asset,
+                # The copied automations run as the user who copied them,
+                # so their access is checked again before each run.
+                execution_user_id=current_user.id,
+            )
         except ValueError as err:
             return unprocessable_entity(str(err))
         new_asset = asset_copy.asset
