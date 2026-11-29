@@ -5,8 +5,8 @@ API change log
 
 .. note:: The FlexMeasures API follows its own versioning scheme. This is also reflected in the URL (e.g. `/api/v3_0`), allowing developers to upgrade at their own pace.
 
-v3.0-36 (FlexMeasures v1.1.3) | November xx, 2026
-""""""""""""""""""""""""""""""""""""""""""""""""""
+v3.0-37 | November 29, 2026
+""""""""""""""""""""""""""""
 
 - New flex-context field ``soc-delta-breach-price``: the price per unit of energy at which the scheduler may leave part of the forecast ``soc-usage`` or ``soc-gain`` unapplied, rather than fail when it would push the state of charge past ``soc-min`` or ``soc-max``. It defaults to 50000 EUR/kWh (in the flex-context's currency) when SoC constraints are relaxed, which they are by default; setting ``relax-soc-constraints`` (or ``relax-constraints``) to ``false`` applies the forecasts in full, as before.
 

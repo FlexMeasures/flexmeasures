@@ -4,8 +4,12 @@ FlexMeasures Changelog
 **********************
 
 
-v1.1.3 | November xx, 2026
+v1.1.3 | November 29, 2026
 ============================
+
+Infrastructure / Support
+-------------------------
+* The ``latest`` tag of the FlexMeasures Docker image always points to the newest release, also when a patch release for an older version is published at the same time [see `PR #2895 <https://www.github.com/FlexMeasures/flexmeasures/pull/2895>`_]
 
 Bugfixes
 -----------
@@ -14,7 +18,6 @@ Bugfixes
 * Running a forecast no longer mutes all warnings for the rest of the process (for instance, in a worker); only warnings raised while fitting the model are muted [see `PR #2890 <https://www.github.com/FlexMeasures/flexmeasures/pull/2890>`_]
 * ``PandasReporter`` configurations may again use ``reindex_like`` and ``nearest``, which the allow-list of v1.1.2 refused, so automations running such configurations failed every run [see `PR #2917 <https://www.github.com/FlexMeasures/flexmeasures/pull/2917>`_ and `issue #2916 <https://www.github.com/FlexMeasures/flexmeasures/issues/2916>`_]
 * Cleaning up an abandoned scheduling job no longer stops the worker [see `PR #2900 <https://www.github.com/FlexMeasures/flexmeasures/pull/2900>`_]
-
 
 
 v1.1.2 | November 23, 2026
