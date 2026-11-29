@@ -11,6 +11,7 @@ Bugfixes
 -----------
 * A ``soc-usage`` or ``soc-gain`` forecast that outruns what a device can deliver no longer makes the whole schedule fail: by default, the scheduler leaves the excess out as a last resort, at the new flex-context field ``soc-delta-breach-price``, and warns how much it left out [see `PR #2920 <https://www.github.com/FlexMeasures/flexmeasures/pull/2920>`_ and `issue #2919 <https://www.github.com/FlexMeasures/flexmeasures/issues/2919>`_]
 * Saving beliefs that overlap stored ones in the hour that an autumn clock change repeats no longer fails with "Categorical categories must be unique" or keeps unchanged beliefs as new, when the new beliefs are in local time [see `PR #2869 <https://www.github.com/FlexMeasures/flexmeasures/pull/2869>`_]
+* Running a forecast no longer mutes all warnings for the rest of the process (for instance, in a worker); only warnings raised while fitting the model are muted [see `PR #2890 <https://www.github.com/FlexMeasures/flexmeasures/pull/2890>`_]
 
 
 
