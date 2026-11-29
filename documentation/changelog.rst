@@ -37,6 +37,14 @@ Bugfixes
 * Saving from the UI's flex-context editor no longer deletes the fields it does not edit, such as ``relax-constraints`` set through the API; in a commodity tab, such fields are now also shown as uneditable [see `PR #2892 <https://www.github.com/FlexMeasures/flexmeasures/pull/2892>`_]
 
 
+v1.1.3 | November xx, 2026
+============================
+
+Bugfixes
+-----------
+* ``PandasReporter`` configurations may again use ``reindex_like`` and ``nearest``, which the allow-list of v1.1.2 refused, so automations running such configurations failed every run [see `PR #2917 <https://www.github.com/FlexMeasures/flexmeasures/pull/2917>`_ and `issue #2916 <https://www.github.com/FlexMeasures/flexmeasures/issues/2916>`_]
+
+
 v1.1.2 | November 23, 2026
 ============================
 
