@@ -954,6 +954,33 @@
                       "type": "string",
                       "description": "Unit of the schedule's values."
                     },
+                    "reaction": {
+                      "type": "array",
+                      "description": "Per-slot reaction rules, only present when the device's flex-model set <code>react</code> to true.\nEach object corresponds to one schedule value and describes how the device should react locally to a deviation at the connection.\nThe price kink is the bend in the cost of the connection as a function of its net power, at 0 kW where importing costs the consumption price and exporting earns only the lower production price, or at a capacity that binds; the plan sits there, so a deviation there is best absorbed by the device.\nThe client evaluates <code>setpoint = clip(p - react * (m_uncontrolled - reference), band)</code>, with <code>p</code> the scheduled value and <code>m_uncontrolled = meter - sum of the reacting devices' power</code>;\n<code>m_uncontrolled - reference</code> is the deviation from the balance point.\nAbsorbing a deviation costs the device energy that nothing in the rules makes up for, so a controller following the rules must trigger a new schedule after absorbing, once the state of charge has drifted by a set amount from the plan, and in any case before a target.\nOn a sensor coarser than the scheduling resolution, a slot whose sub-slot rules disagree, or whose value lies outside their band, gets react 0, the mean of the sub-slot references, and the value as its band.\nValues share the schedule's unit and sign convention, and every value is a finite number.\n",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "reference": {
+                            "type": "number",
+                            "description": "The uncontrolled power the plan is balanced against. Usually the uncontrolled forecast the plan assumed; where a device's operation modes make the plan miss the price kink, the balance point, being the forecast shifted by the plan's miss (the negative of the planned device power where the plan holds the connection at zero, the capacity minus the planned device power where a capacity binds)."
+                          },
+                          "react": {
+                            "type": "number",
+                            "description": "The share of the deviation from the balance point the device absorbs, from 0 (follow the plan) to 1 (absorb it one to one); 1 where the price kink is within the device's reach and its band is more than a single point. In a slot where the operation modes shape the plan, the deviation is non-zero even for a house exactly as forecast, and rounding the setpoint into the band brings it back to the plan. This version emits 0 or 1, shares in between are reserved for a later version."
+                          },
+                          "band": {
+                            "type": "array",
+                            "description": "The power ranges the device may move within during this slot, as [min, max] pairs, being every range the plan leaves feasible, narrowed by the device's state-of-charge limits, hard and soft alike.\nWhether and when the device changes mode is the controller's policy; a reacting device rounds a value in a hole between two ranges to the edge on the side of its current mode.\nOff the kink (the plan's connection power is not at the kink, the plan's miss is not shaped by operation modes, and no capacity binds), the band only extends from the plan to the side that absorbs deviations towards the kink,\nso the device absorbs deviations that would push the connection across the kink, and follows the plan against deviations that push it further away.\nA deviation away from the kink then leaves a residual outside the band, which a controller may treat as a reason to re-plan (an expected band exit, not a failed rule).\nA band of a single point gives react 0, and a device with react 0 gets the single range [p, p].\n",
+                            "items": {
+                              "type": "array",
+                              "items": {
+                                "type": "number"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
                     "status": {
                       "type": "string",
                       "enum": [
@@ -4574,7 +4601,7 @@
     "/api/v3_0/assets": {
       "get": {
         "summary": "List assets accessible by the user.",
-        "description": "This endpoint returns all assets that are accessible by the user after applying optional filters.\n\n  - The `account` query parameter (legacy alias: `account_id`) can be used to list assets from any account (if the user is allowed to read them). Per default, the user's account is used.\n  - Alternatively, the `all_accessible` query parameter can be used to list assets from all accounts the current_user has read-access to, plus all public assets. Defaults to `false`.\n  - The `include_public` query parameter decides whether public assets are included in the response. It defaults to `true` when `all_accessible` or `root` is used, and to `false` otherwise, so pass `false` explicitly to leave public assets out of a listing across accounts.\n  - The `asset_type` query parameter can be used to filter by generic asset type ID.\n  - The `root` query parameter can be used to list only descendants of a given root asset (including the root itself).\n  - The `depth` query parameter can be used to search only a max number of descendant generations from the root.\n\nThe endpoint supports pagination of the asset list using the `page` and `per-page` (legacy alias: `per_page`) query parameters.\n  - If the `page` parameter is not provided, all assets are returned, without pagination information. The result will be a list of assets.\n  - If a `page` parameter is provided, the response will be paginated, showing a specific number of assets per page as defined by `per-page` (default is 10).\n  - If a search 'filter' such as 'solar \"ACME corp\"' is provided, the response will return only assets where each search term is either present in their name or account name, or is a prefix of their ID.\n  The response schema for pagination is inspired by [DataTables](https://datatables.net/manual/server-side#Returned-data)\n\nPer default, the response only includes a limited set of asset fields (id, name, account_id, generic_asset_type).\nYou can use the `fields` query parameter to specify a custom set of fields to include in the response.\n",
+        "description": "This endpoint returns all assets that are accessible by the user after applying optional filters.\n\n  - The `account` query parameter (legacy alias: `account_id`) can be used to list assets from any account (if the user is allowed to read them). Per default, the user's account is used.\n  - Alternatively, the `all_accessible` query parameter can be used to list assets from all accounts the current_user has read-access to, plus all public assets. Defaults to `false`.\n  - The `include_public` query parameter decides whether public assets are included in the response. It defaults to `true` when `all_accessible` or `root` is used, and to `false` otherwise, so pass `false` explicitly to leave public assets out of a listing across accounts.\n  - The `asset_type` query parameter can be used to filter by generic asset type ID.\n  - The `root` query parameter can be used to list only descendants of a given root asset (including the root itself).\n  - The `depth` query parameter can be used to search only a max number of descendant generations from the root.\n\nThe endpoint supports pagination of the asset list using the `page` and `per-page` (legacy alias: `per_page`) query parameters.\n  - If the `page` parameter is not provided, all assets are returned, without pagination information. The result will be a list of assets.\n  - If a `page` parameter is provided, the response will be paginated, showing a specific number of assets per page as defined by `per-page` (default is 10).\n  - If a search 'filter' such as 'solar \"ACME corp\"' is provided, the response will return only assets where each search term is either present in their name, asset type or account name, or is a prefix of their ID.\n  The response schema for pagination is inspired by [DataTables](https://datatables.net/manual/server-side#Returned-data)\n\nPer default, the response only includes a limited set of asset fields (id, name, account_id, generic_asset_type).\nYou can use the `fields` query parameter to specify a custom set of fields to include in the response.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -4618,7 +4645,8 @@
               "enum": [
                 "id",
                 "name",
-                "owner"
+                "owner",
+                "asset_type"
               ]
             },
             "required": false
@@ -6179,10 +6207,15 @@
             "example": "120 EUR/kWh",
             "$ref": "#/components/schemas/VariableQuantityOpenAPI"
           },
+          "soc-delta-breach-price": {
+            "description": "This <strong>penalty value</strong> lets the scheduler leave part of the forecast <code>soc-usage</code> or <code>soc-gain</code> in the flex-model unapplied, priced per unit of energy left out.\nSuch forecasts can outrun what a device is able to deliver, for example when a heat demand forecast exceeds what a heat pump can supply.\nApplying them in full would then push the state of charge past <code>soc-min</code> or <code>soc-max</code>, which are hard constraints, so no schedule could be computed at all.\nWith this price, the scheduler can instead leave forecast usage unserved, or forecast gain unabsorbed, but never more than was forecast, so it cannot create energy.\nThe state-of-charge schedule then shows the stock the plan expects, and the scheduler logs a warning stating how much it left out.\nIt must use the same currency as the other price settings and cannot be negative.\nLike the other breach prices, it is an internal nudge rather than a real-life cost.\nIt is meant as a last resort, so it should be well above the <code>soc-minima-breach-price</code> and <code>soc-maxima-breach-price</code>.\nNote that those breaches are also priced per hour of breach, so a breach lasting long enough costs more than leaving the same energy out.\nWith the default prices, that only happens for breaches lasting more than about two days.\nWithout this value, the forecast <code>soc-usage</code> and <code>soc-gain</code> are applied in full.\n",
+            "example": "50000 EUR/kWh",
+            "$ref": "#/components/schemas/VariableQuantityOpenAPI"
+          },
           "relax-constraints": {
             "type": "boolean",
             "default": true,
-            "description": "If True (the default), several constraints are relaxed by setting default breach prices within the optimization problem, leading to the default priority:\n\n1. Avoid breaching the site consumption/production capacity.\n2. Avoid not meeting SoC minima/maxima.\n\nThe specific <code>relax-soc-constraints</code> and <code>relax-site-capacity-constraints</code> flags follow this flag unless they are set explicitly, in which case they take precedence.\nThe device <code>consumption-capacity</code> and <code>production-capacity</code> are deliberately not covered; see <code>relax-capacity-constraints</code>.\n\nFor tighter control over prices and priorities, the breach prices can also be set explicitly (the relevant fields have <code>breach-price</code> in their name).\n",
+            "description": "If True (the default), several constraints are relaxed by setting default breach prices within the optimization problem, leading to the default priority:\n\n1. Avoid leaving forecast SoC usage/gain unapplied (over a SoC minima/maxima breach lasting up to about two days).\n2. Avoid breaching the site consumption/production capacity.\n3. Avoid not meeting SoC minima/maxima.\n\nThe specific <code>relax-soc-constraints</code> and <code>relax-site-capacity-constraints</code> flags follow this flag unless they are set explicitly, in which case they take precedence.\nThe device <code>consumption-capacity</code> and <code>production-capacity</code> are deliberately not covered; see <code>relax-capacity-constraints</code>.\n\nFor tighter control over prices and priorities, the breach prices can also be set explicitly (the relevant fields have <code>breach-price</code> in their name).\n",
             "example": true
           },
           "relax-soc-constraints": {
@@ -6191,7 +6224,7 @@
               "null"
             ],
             "default": null,
-            "description": "Whether to soften SoC minima/maxima with default breach prices. If not set, <code>relax-constraints</code> decides (so they are relaxed by default); an explicit value here takes precedence.",
+            "description": "Whether to soften SoC minima/maxima with default breach prices, and to let the scheduler leave forecast SoC usage/gain unapplied at a default breach price. If not set, <code>relax-constraints</code> decides (so they are relaxed by default); an explicit value here takes precedence.",
             "example": true
           },
           "relax-capacity-constraints": {
@@ -6595,7 +6628,8 @@
             "enum": [
               "id",
               "name",
-              "owner"
+              "owner",
+              "asset_type"
             ],
             "description": "Sort results by this field."
           },
@@ -8129,6 +8163,12 @@
             "description": "Tie-breaking policy to apply if conditions are stable, which signals a preference to charge sooner rather than later (defaults to True).\nIt also signals a preference to discharge later.\nBoolean option only.\n",
             "example": true
           },
+          "react": {
+            "type": "boolean",
+            "default": false,
+            "description": "Whether this device reacts to deviations at the connection between two schedule triggers (defaults to false).\nSetting it to true opts in to the reaction rules: the device's schedule then comes with a per-slot <code>reaction</code>, see <a href=\"/ui/static/documentation/html/search.html?q=reaction_rules\" target=\"_blank\" rel=\"noopener noreferrer\">the docs</a>.\nDevices react in series, in the order of the flex-model.\n",
+            "example": true
+          },
           "soc-maxima": {
             "description": "Set points that form upper boundaries at certain times, e.g. to target an empty heat buffer before a maintenance window.\nSoft constraints by default (see <code>relax-soc-constraints</code>).",
             "example": [
@@ -8206,7 +8246,7 @@
           "soc-gain": {
             "type": "array",
             "minItems": 1,
-            "description": "SoC gain per time step, e.g. from a secondary energy source. Useful if energy is inserted by an external process (in-flow).\nThis field allows setting multiple components, either fixed or dynamic, which add up to an aggregated gain.\nThis field represents an energy flow (for instance, in kW) rather than saying something about an (allowed) energy state (for instance, in kWh).\nThe SoC gain is unaffected by the charging efficiency.\n",
+            "description": "SoC gain per time step, e.g. from a secondary energy source. Useful if energy is inserted by an external process (in-flow).\nThis field allows setting multiple components, either fixed or dynamic, which add up to an aggregated gain.\nThis field represents an energy flow (for instance, in kW) rather than saying something about an (allowed) energy state (for instance, in kWh).\nThe SoC gain is unaffected by the charging efficiency.\nIf the scheduler cannot apply it in full without crossing <code>soc-min</code> or <code>soc-max</code>, it may leave part of it out, at the <code>soc-delta-breach-price</code> in the flex-context.\n",
             "example": [
               "100 Wh/h",
               {
@@ -8218,7 +8258,7 @@
           "soc-usage": {
             "type": "array",
             "minItems": 1,
-            "description": "SoC drain per time step, e.g. from a load or heat sink.\nUseful if energy is extracted by an external process or there are dissipating losses (out-flow).\nThis field allows setting multiple components, either fixed or dynamic, which add up to an aggregated usage.\nThis field represents an energy flow (for instance, in kW) rather than saying something about an (allowed) energy state (for instance, in kWh).\nThe SoC drain is unaffected by the discharging efficiency.\n",
+            "description": "SoC drain per time step, e.g. from a load or heat sink.\nUseful if energy is extracted by an external process or there are dissipating losses (out-flow).\nThis field allows setting multiple components, either fixed or dynamic, which add up to an aggregated usage.\nThis field represents an energy flow (for instance, in kW) rather than saying something about an (allowed) energy state (for instance, in kWh).\nThe SoC drain is unaffected by the discharging efficiency.\nIf the scheduler cannot apply it in full without crossing <code>soc-min</code> or <code>soc-max</code>, it may leave part of it out, at the <code>soc-delta-breach-price</code> in the flex-context.\n",
             "example": [
               "100 Wh/h",
               {
