@@ -285,6 +285,9 @@ And if the asset belongs to a larger system (a hierarchy of assets), the schedul
    * - ``soc-maxima-breach-price``
      - |SOC_MAXIMA_BREACH_PRICE.example|
      - .. include:: ../_autodoc/SOC_MAXIMA_BREACH_PRICE.rst
+   * - ``soc-delta-breach-price``
+     - |SOC_DELTA_BREACH_PRICE.example|
+     - .. include:: ../_autodoc/SOC_DELTA_BREACH_PRICE.rst
    * - ``consumption-breach-price``
      - |CONSUMPTION_BREACH_PRICE.example|
      - .. include:: ../_autodoc/CONSUMPTION_BREACH_PRICE.rst

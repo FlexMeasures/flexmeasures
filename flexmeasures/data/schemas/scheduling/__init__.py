@@ -338,6 +338,13 @@ class SharedSchema(Schema):
         value_validator=validate.Range(min=0),
         metadata=metadata.SOC_MAXIMA_BREACH_PRICE.to_dict(),
     )
+    soc_delta_breach_price = PriceField(
+        "/MWh",
+        data_key="soc-delta-breach-price",
+        required=False,
+        value_validator=validate.Range(min=0),
+        metadata=metadata.SOC_DELTA_BREACH_PRICE.to_dict(),
+    )
 
     # Relaxation fields
     relax_constraints = fields.Bool(
@@ -984,6 +991,7 @@ class FlexContextSchema(SharedSchema):
             for field in (
                 "soc-minima-breach-price",
                 "soc-maxima-breach-price",
+                "soc-delta-breach-price",
                 "site-consumption-breach-price",
                 "site-production-breach-price",
                 "site-peak-consumption-price",
@@ -1076,6 +1084,15 @@ class FlexContextSchema(SharedSchema):
                 fields=["soc_minima_breach_price", "soc_maxima_breach_price"],
                 price=1000 * shared_currency / ur.Quantity("kWh"),
             )
+            # Leaving forecast soc-usage or soc-gain unapplied is a last resort,
+            # so its default sits well above the default SoC breach price.
+            # A SoC breach is also priced per hour of breach (1000 per kWh per hour),
+            # so at 50000 per kWh, leaving the forecast out only wins over a breach lasting more than about two days.
+            self.set_default_breach_prices(
+                data,
+                fields=["soc_delta_breach_price"],
+                price=50000 * shared_currency / ur.Quantity("kWh"),
+            )
 
         # Fill in default capacity breach prices when asked to relax capacity constraints, unless the caller already priced a breach themselves.
         # Note that the blanket 'relax-constraints' does not cover device capacities.
@@ -1163,6 +1180,11 @@ UI_FLEX_CONTEXT_SCHEMA: Dict[str, Dict[str, Any]] = {
     "soc-maxima-breach-price": {
         "default": None,
         "description": rst_to_openapi(metadata.SOC_MAXIMA_BREACH_PRICE.description),
+        "example-units": EXAMPLE_UNIT_TYPES["energy-price"],
+    },
+    "soc-delta-breach-price": {
+        "default": None,
+        "description": rst_to_openapi(metadata.SOC_DELTA_BREACH_PRICE.description),
         "example-units": EXAMPLE_UNIT_TYPES["energy-price"],
     },
     "consumption-breach-price": {
@@ -1555,6 +1577,7 @@ class DBFlexContextSchema(FlexContextSchema, NoTimeSeriesSpecs):
             "production_price",
             "soc_minima_breach_price",
             "soc_maxima_breach_price",
+            "soc_delta_breach_price",
         ]
         capacity_price_fields = [
             "consumption_breach_price",
