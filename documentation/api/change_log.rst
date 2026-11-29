@@ -5,8 +5,10 @@ API change log
 
 .. note:: The FlexMeasures API follows its own versioning scheme. This is also reflected in the URL (e.g. `/api/v3_0`), allowing developers to upgrade at their own pace.
 
-v3.0-37 | December xx, 2026
+v3.0-38 | December xx, 2026
 """"""""""""""""""""""""""""
+
+- ``GET /api/v3_0/assets/<id>/jobs`` accepts ``queue``, to list only the jobs of one queue: ``forecasting``, ``scheduling`` or ``reporting``. On a paginated response, ``num-records`` still counts all jobs, and ``filtered-records`` counts the jobs of that queue.
 
 **Automations**
 
@@ -20,6 +22,11 @@ v3.0-37 | December xx, 2026
 - `POST /assets/(id)/automations/(id)/trigger <../api/v3_0.html#post--api-v3_0-assets-id-automations-automation-id-trigger>`_ answers ``403`` with the same ``reason`` and ``refusal`` when the user the automation runs as may not run it.
 - Automation responses include ``runs-as``, the user whose access every run checks (null for an automation set up through the CLI).
 - `GET /assets/(id)/automations/(id) <../api/v3_0.html#get--api-v3_0-assets-id-automations-automation-id>`_ answers anyone who may read the asset, also where the automation involves a sensor they may not read; such a sensor is listed with its ID only, with ``readable`` false.
+
+v3.0-37 | November 29, 2026
+""""""""""""""""""""""""""""
+
+- New flex-context field ``soc-delta-breach-price``: the price per unit of energy at which the scheduler may leave part of the forecast ``soc-usage`` or ``soc-gain`` unapplied, rather than fail when it would push the state of charge past ``soc-min`` or ``soc-max``. It defaults to 50000 EUR/kWh (in the flex-context's currency) when SoC constraints are relaxed, which they are by default; setting ``relax-soc-constraints`` (or ``relax-constraints``) to ``false`` applies the forecasts in full, as before.
 
 v3.0-36 | November 23, 2026
 """"""""""""""""""""""""""""

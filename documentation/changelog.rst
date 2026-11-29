@@ -11,12 +11,14 @@ v1.2.0 | December xx, 2026
 
 New features
 -------------
+* The asset listing shows asset types and supports searching and sorting by type [see `PR #2888 <https://www.github.com/FlexMeasures/flexmeasures/pull/2888>`_]
 * Flag an automation as critical, and implement a hook, from a plugin or by dotted path in the new ``FLEXMEASURES_CRITICAL_AUTOMATION_FAILURE_HOOKS`` setting, that acts on its failed runs, such as paging the engineer on duty [see `PR #2856 <https://www.github.com/FlexMeasures/flexmeasures/pull/2856>`_ and `issue #2844 <https://www.github.com/FlexMeasures/flexmeasures/issues/2844>`_]
 * Hosts can be emailed a digest of the automation runs that failed, got stuck or could not be queued, with ``flexmeasures monitor automations``, run from cron; each run is reported once, repeated failures are collapsed per automation, with the new ``FLEXMEASURES_BASE_URL`` setting each automation links to its *Automations* page, hosts can have the admins and consultants of each organisation emailed, too, and admins can switch an automation's monitoring off [see `PR #2671 <https://www.github.com/FlexMeasures/flexmeasures/pull/2671>`_, `PR #2702 <https://www.github.com/FlexMeasures/flexmeasures/pull/2702>`_ and `PR #2703 <https://www.github.com/FlexMeasures/flexmeasures/pull/2703>`_]
 * An automation's parameters and data generator config can be edited after creation, from the CLI, the API and the UI; a new config moves the automation to the data source storing it, and the user the automation runs as is shown and can be taken over [see `PR #2779 <https://www.github.com/FlexMeasures/flexmeasures/pull/2779>`_]
 * Replay data more smoothly on the asset graph and sensor pages: the ruler now moves continuously at a steady speed, the graphs update as soon as new data becomes known, the replay speed can be set, the ``n`` and ``b`` keys step ahead and back by a step of your choice, and the ``r`` key rewinds [see `PR #2882 <https://www.github.com/FlexMeasures/flexmeasures/pull/2882>`_]
 * ``flexmeasures show beliefs`` labels the time axis of its plot in local time: the timezone given with ``--timezone``, or else that of the first sensor with data, instead of UTC [see `PR #2893 <https://www.github.com/FlexMeasures/flexmeasures/pull/2893>`_]
 * An automation can wait for the automations whose results it uses: each of its runs waits for their latest runs due at or before its own scheduled time, also on another schedule, and is skipped if one of them failed, from the CLI (``--depends-on``), the API (``depends-on``) and the *Automations* page, and a chain can be re-run on demand from an automation (``--with-downstream``) or up to it (``--with-upstream``), which the *Automations* page also draws [see `PR #2706 <https://www.github.com/FlexMeasures/flexmeasures/pull/2706>`_]
+* Filter the jobs on an asset's status page by type (forecasts, schedules or reports), from a dropdown on the Jobs tab [see `PR #2879 <https://www.github.com/FlexMeasures/flexmeasures/pull/2879>`_]
 * Schedules can come with per-slot reaction rules that tell a device how to react locally to a deviation at the connection, as the uncontrolled power the plan is balanced against, a react share (1 where the price kink, the bend in the cost of the connection at which the plan sits, is within the device's reach) and every power range the plan leaves feasible (off the kink, only the side that absorbs deviations towards the kink, so the device follows the plan against deviations that push the connection further away, and such a deviation leaves a residual outside the band that a controller may treat as a reason to re-plan); opt in per device with the new flex-model field ``react`` [see `PR #2905 <https://github.com/FlexMeasures/flexmeasures/pull/2905>`_]
 
 Infrastructure / Support
@@ -26,13 +28,26 @@ Infrastructure / Support
 * Speed up preparing a schedule for a flex-model with many devices, such as one device per charging session, by reading each commitment's constant values once instead of off each of its thousands of one-row sub-commitments [see `PR #2516 <https://www.github.com/FlexMeasures/flexmeasures/pull/2516>`_]
 * Correct the security and hosting documentation, which still said that FlexMeasures forces HTTPS in production mode and uses two-factor authentication (both opt-in settings since v0.20 and v0.27 respectively), described outdated password hashing and token internals, and showed Docker commands that the shell splits apart [see `PR #2842 <https://www.github.com/FlexMeasures/flexmeasures/pull/2842>`_]
 * Show a complete, tested example of a plugin automation type in the plugin docs, including how to enable it and try out one run, and correct which rules plugin schemas need to follow [see `PR #2705 <https://www.github.com/FlexMeasures/flexmeasures/pull/2705>`_]
+
+Bugfixes
+-----------
+* Saving from the UI's flex-context editor no longer deletes the fields it does not edit, such as ``relax-constraints`` set through the API; in a commodity tab, such fields are now also shown as uneditable [see `PR #2892 <https://www.github.com/FlexMeasures/flexmeasures/pull/2892>`_]
+
+
+v1.1.3 | November 29, 2026
+============================
+
+Infrastructure / Support
+-------------------------
 * The ``latest`` tag of the FlexMeasures Docker image always points to the newest release, also when a patch release for an older version is published at the same time [see `PR #2895 <https://www.github.com/FlexMeasures/flexmeasures/pull/2895>`_]
 
 Bugfixes
 -----------
+* A ``soc-usage`` or ``soc-gain`` forecast that outruns what a device can deliver no longer makes the whole schedule fail: by default, the scheduler leaves the excess out as a last resort, at the new flex-context field ``soc-delta-breach-price``, and warns how much it left out [see `PR #2920 <https://www.github.com/FlexMeasures/flexmeasures/pull/2920>`_ and `issue #2919 <https://www.github.com/FlexMeasures/flexmeasures/issues/2919>`_]
 * Saving beliefs that overlap stored ones in the hour that an autumn clock change repeats no longer fails with "Categorical categories must be unique" or keeps unchanged beliefs as new, when the new beliefs are in local time [see `PR #2869 <https://www.github.com/FlexMeasures/flexmeasures/pull/2869>`_]
 * Running a forecast no longer mutes all warnings for the rest of the process (for instance, in a worker); only warnings raised while fitting the model are muted [see `PR #2890 <https://www.github.com/FlexMeasures/flexmeasures/pull/2890>`_]
-* Saving from the UI's flex-context editor no longer deletes the fields it does not edit, such as ``relax-constraints`` set through the API; in a commodity tab, such fields are now also shown as uneditable [see `PR #2892 <https://www.github.com/FlexMeasures/flexmeasures/pull/2892>`_]
+* ``PandasReporter`` configurations may again use ``reindex_like`` and ``nearest``, which the allow-list of v1.1.2 refused, so automations running such configurations failed every run [see `PR #2917 <https://www.github.com/FlexMeasures/flexmeasures/pull/2917>`_ and `issue #2916 <https://www.github.com/FlexMeasures/flexmeasures/issues/2916>`_]
+* Cleaning up an abandoned scheduling job no longer stops the worker [see `PR #2900 <https://www.github.com/FlexMeasures/flexmeasures/pull/2900>`_]
 
 
 v1.1.2 | November 23, 2026
