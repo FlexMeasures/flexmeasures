@@ -23,6 +23,7 @@ from flexmeasures.data.services.automations import (
     get_chain_automations,
     plan_automation_chain,
     run_automation_chain,
+    skip_stale_automation_runs,
     update_automation,
 )
 from flexmeasures.data.tests.plugins.mock_ingestion import (
@@ -870,6 +871,30 @@ def test_deactivating_an_automation_cancels_its_waiting_runs(
     totals_run = _run_of(fresh_db, totals)
     assert totals_run.dispatch_state == "queued"
     assert totals_run.plan["upstream-runs"][0]["state"] == "not-scheduled"
+
+
+def test_a_run_skipped_by_the_catch_up_bound_does_not_stop_what_waits_for_it(
+    fresh_db, app, make_automation
+):
+    """After a restart with a catch-up bound, a run waiting for an upstream run that the bound skipped goes ahead.
+
+    The operator chose not to catch up on the upstream run, so the waiting run uses the results the upstream automation already has,
+    as for an upstream automation that was deactivated, rather than being skipped as for one that failed.
+    """
+    prices = make_automation("Morning price check", cronstr="0 6 * * *")
+    battery = make_automation("Battery schedule", depends_on=[prices])
+    restart = datetime(2026, 8, 5, 8, 30, 30, tzinfo=timezone.utc)
+
+    skipped = skip_stale_automation_runs(timedelta(minutes=60), restart)
+    assert [run.automation_id for run in skipped] == [prices.id]
+    _tick(restart)
+
+    battery_run = _run_of(fresh_db, battery)
+    assert battery_run.scheduled_at == datetime(2026, 8, 5, 8, tzinfo=timezone.utc)
+    assert battery_run.dispatch_state == "queued"
+    upstream = battery_run.plan["upstream-runs"][0]
+    assert upstream["state"] == "not-scheduled"
+    assert "catch-up bound" in upstream["summary"]
 
 
 def test_a_chain_run_leaves_out_what_may_not_be_read(fresh_db, make_automation):
