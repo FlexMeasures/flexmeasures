@@ -58,6 +58,37 @@ from flexmeasures.utils.coding_utils import OrderByIdMixin
 from flexmeasures.utils.geo_utils import parse_lat_lng
 
 
+def resolve_event_window_aliases(
+    event_starts_after: datetime_type | None,
+    event_ends_before: datetime_type | None,
+    events_occurring_after: datetime_type | None,
+    events_occurring_before: datetime_type | None,
+) -> tuple[datetime_type | None, datetime_type | None]:
+    """Take ``events_occurring_after`` and ``events_occurring_before`` as clearer names for ``event_starts_after`` and ``event_ends_before``.
+
+    Despite their names, the old parameters select events that *end* after and *start* before the given times
+    (a workaround for https://github.com/FlexMeasures/flexmeasures/issues/484), so that, for instance, an hourly event
+    that started at 09:00 still counts at 09:10 when asking for events after 09:00 minus an hour.
+    The new names say what they do: events that occur, at least in part, after (or before) the given time.
+    They have exactly the same meaning as the old ones, which keep working.
+
+    :raises ValueError: if both names are given for the same bound
+    """
+    if events_occurring_after is not None:
+        if event_starts_after is not None:
+            raise ValueError(
+                "Pass either events_occurring_after or event_starts_after, not both."
+            )
+        event_starts_after = events_occurring_after
+    if events_occurring_before is not None:
+        if event_ends_before is not None:
+            raise ValueError(
+                "Pass either events_occurring_before or event_ends_before, not both."
+            )
+        event_ends_before = events_occurring_before
+    return event_starts_after, event_ends_before
+
+
 class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
     """A sensor measures events."""
 
@@ -433,6 +464,8 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
         as_json: bool = False,
         compress_json: bool = False,
         resolution: str | timedelta | None = None,
+        events_occurring_after: datetime_type | None = None,
+        events_occurring_before: datetime_type | None = None,
     ) -> tb.BeliefsDataFrame | str:
         """Search all beliefs about events for this sensor.
 
@@ -440,6 +473,8 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
 
         :param event_starts_after: only return beliefs about events that start after this datetime (inclusive)
         :param event_ends_before: only return beliefs about events that end before this datetime (inclusive)
+        :param events_occurring_after: only return beliefs about events that occur, at least in part, after this datetime; a clearer name for ``event_starts_after``, which has this same meaning (see https://github.com/FlexMeasures/flexmeasures/issues/484)
+        :param events_occurring_before: only return beliefs about events that occur, at least in part, before this datetime; a clearer name for ``event_ends_before``, which has this same meaning
         :param beliefs_after: only return beliefs formed after this datetime (inclusive)
         :param beliefs_before: only return beliefs formed before this datetime (inclusive)
         :param horizons_at_least: only return beliefs with a belief horizon equal or greater than this timedelta (for example, use timedelta(0) to get ante knowledge time beliefs)
@@ -460,6 +495,12 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
         :param resolution: optionally set the resolution of data being displayed
         :returns: BeliefsDataFrame or JSON string (if as_json is True)
         """
+        event_starts_after, event_ends_before = resolve_event_window_aliases(
+            event_starts_after,
+            event_ends_before,
+            events_occurring_after,
+            events_occurring_before,
+        )
         bdf = TimedBelief.search(
             sensors=self,
             event_starts_after=event_starts_after,
@@ -1132,6 +1173,8 @@ class TimedBelief(db.Model, tb.TimedBeliefDBMixin):
         one_deterministic_belief_per_event_per_source: bool = False,
         resolution: str | timedelta = None,
         sum_multiple: bool = True,
+        events_occurring_after: datetime_type | None = None,
+        events_occurring_before: datetime_type | None = None,
     ) -> tb.BeliefsDataFrame | dict[str, tb.BeliefsDataFrame]:
         """Search all beliefs about events for the given sensors.
 
@@ -1140,6 +1183,8 @@ class TimedBelief(db.Model, tb.TimedBeliefDBMixin):
         :param sensors: search only these sensors, identified by their instance or id (both unique) or name (non-unique)
         :param event_starts_after: only return beliefs about events that start after this datetime (inclusive)
         :param event_ends_before: only return beliefs about events that end before this datetime (inclusive)
+        :param events_occurring_after: only return beliefs about events that occur, at least in part, after this datetime; a clearer name for ``event_starts_after``, which has this same meaning (see https://github.com/FlexMeasures/flexmeasures/issues/484)
+        :param events_occurring_before: only return beliefs about events that occur, at least in part, before this datetime; a clearer name for ``event_ends_before``, which has this same meaning
         :param beliefs_after: only return beliefs formed after this datetime (inclusive)
         :param beliefs_before: only return beliefs formed before this datetime (inclusive)
         :param horizons_at_least: only return beliefs with a belief horizon equal or greater than this timedelta (for example, use timedelta(0) to get ante knowledge time beliefs)
@@ -1166,6 +1211,12 @@ class TimedBelief(db.Model, tb.TimedBeliefDBMixin):
         - for sensors recording non-instantaneous data: updates both the event frequency and the event resolution
         - for sensors recording instantaneous data: updates only the event frequency (and event resolution remains 0)
         """
+        event_starts_after, event_ends_before = resolve_event_window_aliases(
+            event_starts_after,
+            event_ends_before,
+            events_occurring_after,
+            events_occurring_before,
+        )
         # todo: deprecate the 'sensor' argument in favor of 'sensors' (announced v0.8.0)
         sensors = tb_utils.replace_deprecated_argument(
             "sensor",

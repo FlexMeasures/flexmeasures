@@ -582,3 +582,48 @@ def test_search_with_belief_timing_filters_does_not_look_up_the_materialized_vie
         )
     assert recorder.count > 0, "the search should have queried the database"
     assert not [s for s in recorder.statements if "pg_matviews" in s]
+
+
+def test_events_occurring_after_and_before_mean_what_the_old_names_do(
+    setup_beliefs, db
+):
+    """``events_occurring_after`` and ``events_occurring_before`` select the same events as ``event_starts_after`` and ``event_ends_before``.
+
+    That is, the events that occur, at least in part, after or before the given time
+    (see https://github.com/FlexMeasures/flexmeasures/issues/484):
+    at 17:10, the hourly event that started at 17:00 is still going on, so it occurs after 17:10.
+    """
+    sensor = db.session.execute(
+        select(Sensor).filter(Sensor.name == "epex_da")
+    ).scalar_one()
+    at = pd.Timestamp("2021-03-28 17:10+01")
+
+    def event_starts(bdf):
+        return sorted(set(bdf.event_starts))
+
+    # Other tests in this module may add later beliefs to this sensor, so only these two events are checked.
+    started_at_16, started_at_17 = pd.Timestamp("2021-03-28 16:00+01"), at.floor("h")
+    after = sensor.search_beliefs(events_occurring_after=at)
+    assert started_at_17 in event_starts(after)
+    assert started_at_16 not in event_starts(after)
+    assert event_starts(after) == event_starts(
+        sensor.search_beliefs(event_starts_after=at)
+    )
+
+    before = sensor.search_beliefs(events_occurring_before=at)
+    assert {started_at_16, started_at_17} <= set(event_starts(before))
+    assert event_starts(before) == event_starts(
+        sensor.search_beliefs(event_ends_before=at)
+    )
+
+    # TimedBelief.search and GenericAsset.search_beliefs take the new names too
+    assert event_starts(
+        TimedBelief.search(sensor, events_occurring_after=at)
+    ) == event_starts(after)
+    asset_bdfs = sensor.generic_asset.search_beliefs(
+        sensors=[sensor], events_occurring_after=at
+    )
+    assert event_starts(asset_bdfs[sensor]) == event_starts(after)
+
+    with pytest.raises(ValueError, match="not both"):
+        sensor.search_beliefs(events_occurring_after=at, event_starts_after=at)

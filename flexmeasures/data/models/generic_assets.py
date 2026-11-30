@@ -1259,6 +1259,8 @@ class GenericAsset(db.Model, AuthModelMixin):
         as_json: bool = False,
         compress_json: bool = False,
         resolution: timedelta | None = None,
+        events_occurring_after: datetime | None = None,
+        events_occurring_before: datetime | None = None,
     ) -> BeliefsDataFrame | str:
         """Search all beliefs about events for all sensors of this asset
 
@@ -1267,6 +1269,8 @@ class GenericAsset(db.Model, AuthModelMixin):
         :param sensors: only return beliefs about events registered by these sensors
         :param event_starts_after: only return beliefs about events that start after this datetime (inclusive)
         :param event_ends_before: only return beliefs about events that end before this datetime (inclusive)
+        :param events_occurring_after: only return beliefs about events that occur, at least in part, after this datetime; a clearer name for ``event_starts_after``, which has this same meaning (see https://github.com/FlexMeasures/flexmeasures/issues/484)
+        :param events_occurring_before: only return beliefs about events that occur, at least in part, before this datetime; a clearer name for ``event_ends_before``, which has this same meaning
         :param beliefs_after: only return beliefs formed after this datetime (inclusive)
         :param beliefs_before: only return beliefs formed before this datetime (inclusive)
         :param horizons_at_least: only return beliefs with a belief horizon equal or greater than this timedelta (for example, use timedelta(0) to get ante knowledge time beliefs)
@@ -1280,7 +1284,17 @@ class GenericAsset(db.Model, AuthModelMixin):
         :param resolution: optionally set the resolution of data being displayed
         :returns: dictionary of BeliefsDataFrames or JSON string (if as_json is True)
         """
-        from flexmeasures.data.models.time_series import TimedBelief
+        from flexmeasures.data.models.time_series import (
+            TimedBelief,
+            resolve_event_window_aliases,
+        )
+
+        event_starts_after, event_ends_before = resolve_event_window_aliases(
+            event_starts_after,
+            event_ends_before,
+            events_occurring_after,
+            events_occurring_before,
+        )
 
         if sensors is None:
             sensors = self.sensors
