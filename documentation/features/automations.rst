@@ -343,7 +343,8 @@ Rather than staggering their cron strings and hoping the first one finishes in t
 
 Each run of the waiting automation then waits for the latest run of automation 7 that is due at or before its own scheduled time.
 It queues its jobs as soon as that run has ended successfully, and is *skipped* if it failed, so that it never computes on input that was never produced.
-A skipped run says which upstream run it was skipped for, and anything waiting for a skipped run is skipped, too.
+A skipped run says which upstream run it was skipped for, and anything waiting for a skipped run is skipped, too,
+unless a runner's catch-up bound skipped it (see below).
 A job that gets killed cannot report how it ended, so the runner looks that up in Redis on each tick: its run counts as failed, rather than leaving what waits for it waiting forever.
 To have a run go ahead even when the run it waits for failed, also pass ``--allow-failure-of 7``.
 
@@ -423,6 +424,8 @@ To bound how old a missed run may be to still be caught up, pass ``--max-catchup
 A missed run scheduled longer ago than that is skipped: it is recorded as a skipped run, saying why, without queueing any jobs, and the automation resumes on its next scheduled run.
 The same goes for an older run which a runner left before it queued any of its jobs, such as a forecast or schedule run whose runner went down after claiming it.
 A run which already queued some of its jobs is left to queue the rest, so that it does not stay half done.
+A run waiting for a run skipped this way goes ahead on the results the skipped automation already has, as for one that was deactivated:
+not catching up was a choice, so it is no reason to skip what waits for it.
 The bound counts real minutes, so a 02:30 run is 75 minutes old at 02:45 on the night the clock goes back.
 
 .. code-block:: bash

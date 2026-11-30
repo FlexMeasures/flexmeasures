@@ -546,8 +546,11 @@ def _upstream_run_state(run: AutomationRun) -> str:
     A run that was skipped, or canceled, did not deliver what the runs waiting for it need, so it counts as failed.
     So does a run whose dispatch was given up, as it will never end otherwise.
     A run canceled as its automation was deactivated counts as 'not-scheduled', as if the automation had been inactive at that time.
+    So does a run skipped for being older than a runner's catch-up bound (see `skip_stale_automation_runs`):
+    the operator chose not to catch up on it, which is no reason to stop what waits for it,
+    so a run waiting for it goes ahead on the results the upstream automation already has.
     """
-    if run.last_error_type == AUTOMATION_DEACTIVATED:
+    if run.last_error_type in (AUTOMATION_DEACTIVATED, MISSED_RUN_TOO_OLD):
         return "not-scheduled"
     if run.execution_completed_at is not None:
         return "succeeded" if run.execution_state == "succeeded" else "failed"
@@ -709,6 +712,8 @@ def _summarize_upstream_run(
     if state == "pending":
         return f"{label} has yet to end."
     if state == "not-scheduled":
+        if upstream_run.last_error_type == MISSED_RUN_TOO_OLD:
+            return f"{label} was skipped as older than a runner's catch-up bound, so it is not waited for."
         return f"{label} was deactivated while its run waited."
     # The run ended without delivering what the waiting run needs (see `_upstream_run_state`).
     return f"{label} {_describe_unsuccessful_run(upstream_run)}."
