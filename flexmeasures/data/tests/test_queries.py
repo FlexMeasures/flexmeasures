@@ -627,3 +627,58 @@ def test_events_occurring_after_and_before_mean_what_the_old_names_do(
 
     with pytest.raises(ValueError, match="not both"):
         sensor.search_beliefs(events_occurring_after=at, event_starts_after=at)
+
+
+@pytest.mark.parametrize(
+    "resolution, slot_start",
+    [
+        # At 17:10, the half-hour from 17:00 is still going on: it overlaps the window, so it stays.
+        (timedelta(minutes=30), "2021-03-28 17:00+01"),
+        # Two-hour slots are aligned to UTC: the one from 16:00 UTC (17:00+01) overlaps the window too,
+        # rather than leaving nothing.
+        (timedelta(hours=2), "2021-03-28 16:00+00"),
+    ],
+)
+def test_resampled_search_keeps_slots_that_overlap_the_window(
+    setup_beliefs, db, resolution, slot_start
+):
+    """With ``resolution``, every resampled slot that occurs at least in part within the window is kept, as without it.
+
+    Before, only the slots wholly within the window were kept, so a slot still going on at the start of the window was dropped.
+    """
+    sensor = db.session.execute(
+        select(Sensor).filter(Sensor.name == "epex_da")
+    ).scalar_one()
+    after, before = pd.Timestamp("2021-03-28 17:10+01"), pd.Timestamp(
+        "2021-03-28 18:00+01"
+    )
+
+    for names in (
+        dict(events_occurring_after=after, events_occurring_before=before),
+        dict(event_starts_after=after, event_ends_before=before),
+    ):
+        bdf = sensor.search_beliefs(**names, resolution=resolution)
+        starts = set(bdf.event_starts)
+        assert pd.Timestamp(slot_start) in starts
+        # each slot kept overlaps the window
+        assert all(bdf.event_ends > after) and all(bdf.event_starts < before)
+
+
+def test_resampled_search_with_one_bound(setup_beliefs, db):
+    """With ``resolution`` and only one bound given, the other side is simply left open (before, this raised a TypeError)."""
+    sensor = db.session.execute(
+        select(Sensor).filter(Sensor.name == "epex_da")
+    ).scalar_one()
+    after = pd.Timestamp("2021-03-28 17:10+01")
+
+    bdf = sensor.search_beliefs(
+        events_occurring_after=after, resolution=timedelta(minutes=30)
+    )
+    assert pd.Timestamp("2021-03-28 17:00+01") in set(bdf.event_starts)
+    assert all(bdf.event_ends > after)
+
+    bdf = sensor.search_beliefs(
+        events_occurring_before=after, resolution=timedelta(minutes=30)
+    )
+    assert pd.Timestamp("2021-03-28 16:00+01") in set(bdf.event_starts)
+    assert all(bdf.event_starts < after)

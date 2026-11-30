@@ -58,7 +58,7 @@ from flexmeasures.utils.coding_utils import OrderByIdMixin
 from flexmeasures.utils.geo_utils import parse_lat_lng
 
 
-def resolve_event_window_aliases(
+def _resolve_event_window_aliases(
     event_starts_after: datetime_type | None,
     event_ends_before: datetime_type | None,
     events_occurring_after: datetime_type | None,
@@ -471,8 +471,8 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
 
         If you don't set any filters, you get the most recent beliefs about all events.
 
-        :param event_starts_after: only return beliefs about events that start after this datetime (inclusive)
-        :param event_ends_before: only return beliefs about events that end before this datetime (inclusive)
+        :param event_starts_after: only return beliefs about events that occur, at least in part, after this datetime: despite the name, the events that end after it (see https://github.com/FlexMeasures/flexmeasures/issues/484); ``events_occurring_after`` is a clearer name for it
+        :param event_ends_before: only return beliefs about events that occur, at least in part, before this datetime: despite the name, the events that start before it; ``events_occurring_before`` is a clearer name for it
         :param events_occurring_after: only return beliefs about events that occur, at least in part, after this datetime; a clearer name for ``event_starts_after``, which has this same meaning (see https://github.com/FlexMeasures/flexmeasures/issues/484)
         :param events_occurring_before: only return beliefs about events that occur, at least in part, before this datetime; a clearer name for ``event_ends_before``, which has this same meaning
         :param beliefs_after: only return beliefs formed after this datetime (inclusive)
@@ -495,7 +495,7 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
         :param resolution: optionally set the resolution of data being displayed
         :returns: BeliefsDataFrame or JSON string (if as_json is True)
         """
-        event_starts_after, event_ends_before = resolve_event_window_aliases(
+        event_starts_after, event_ends_before = _resolve_event_window_aliases(
             event_starts_after,
             event_ends_before,
             events_occurring_after,
@@ -577,13 +577,17 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
         include_account_annotations: bool = False,
         dataset_name: str | None = None,
         resolution: str | timedelta | None = None,
+        events_occurring_after: datetime_type | None = None,
+        events_occurring_before: datetime_type | None = None,
         **kwargs,
     ) -> dict:
         """Create a vega-lite chart showing sensor data.
 
         :param chart_type: one of the SENSOR_CHART_TYPES (see flexmeasures.data.models.charts), such as "bar_chart"
-        :param event_starts_after: only return beliefs about events that start after this datetime (inclusive)
-        :param event_ends_before: only return beliefs about events that end before this datetime (inclusive)
+        :param event_starts_after: only return beliefs about events that occur, at least in part, after this datetime: despite the name, the events that end after it (see https://github.com/FlexMeasures/flexmeasures/issues/484); ``events_occurring_after`` is a clearer name for it
+        :param event_ends_before: only return beliefs about events that occur, at least in part, before this datetime: despite the name, the events that start before it; ``events_occurring_before`` is a clearer name for it
+        :param events_occurring_after: only return beliefs about events that occur, at least in part, after this datetime; a clearer name for ``event_starts_after``, which has this same meaning (see https://github.com/FlexMeasures/flexmeasures/issues/484)
+        :param events_occurring_before: only return beliefs about events that occur, at least in part, before this datetime; a clearer name for ``event_ends_before``, which has this same meaning
         :param beliefs_after: only return beliefs formed after this datetime (inclusive)
         :param beliefs_before: only return beliefs formed before this datetime (inclusive)
         :param source: search only beliefs by this source (pass the DataSource, or its name or id) or list of sources
@@ -596,6 +600,13 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
         :param resolution: optionally set the resolution of data being displayed
         :returns: JSON string defining vega-lite chart specs
         """
+
+        event_starts_after, event_ends_before = _resolve_event_window_aliases(
+            event_starts_after,
+            event_ends_before,
+            events_occurring_after,
+            events_occurring_before,
+        )
 
         # Set up chart specification
         if dataset_name is None:
@@ -1148,7 +1159,7 @@ class TimedBelief(db.Model, tb.TimedBeliefDBMixin):
         db.Model.__init__(self, **kwargs)
 
     @classmethod
-    def search(
+    def search(  # noqa: C901
         cls,
         sensors: Sensor | int | str | list[Sensor | int | str],
         sensor: Sensor = None,  # deprecated
@@ -1181,8 +1192,8 @@ class TimedBelief(db.Model, tb.TimedBeliefDBMixin):
         If you don't set any filters, you get the most recent beliefs about all events.
 
         :param sensors: search only these sensors, identified by their instance or id (both unique) or name (non-unique)
-        :param event_starts_after: only return beliefs about events that start after this datetime (inclusive)
-        :param event_ends_before: only return beliefs about events that end before this datetime (inclusive)
+        :param event_starts_after: only return beliefs about events that occur, at least in part, after this datetime: despite the name, the events that end after it (see https://github.com/FlexMeasures/flexmeasures/issues/484); ``events_occurring_after`` is a clearer name for it
+        :param event_ends_before: only return beliefs about events that occur, at least in part, before this datetime: despite the name, the events that start before it; ``events_occurring_before`` is a clearer name for it
         :param events_occurring_after: only return beliefs about events that occur, at least in part, after this datetime; a clearer name for ``event_starts_after``, which has this same meaning (see https://github.com/FlexMeasures/flexmeasures/issues/484)
         :param events_occurring_before: only return beliefs about events that occur, at least in part, before this datetime; a clearer name for ``event_ends_before``, which has this same meaning
         :param beliefs_after: only return beliefs formed after this datetime (inclusive)
@@ -1211,7 +1222,7 @@ class TimedBelief(db.Model, tb.TimedBeliefDBMixin):
         - for sensors recording non-instantaneous data: updates both the event frequency and the event resolution
         - for sensors recording instantaneous data: updates only the event frequency (and event resolution remains 0)
         """
-        event_starts_after, event_ends_before = resolve_event_window_aliases(
+        event_starts_after, event_ends_before = _resolve_event_window_aliases(
             event_starts_after,
             event_ends_before,
             events_occurring_after,
@@ -1333,9 +1344,13 @@ class TimedBelief(db.Model, tb.TimedBeliefDBMixin):
                 bdf = bdf.resample_events(
                     resolution, keep_only_most_recent_belief=most_recent_beliefs_only
                 )
-                # Workaround (2nd half) for https://github.com/FlexMeasures/flexmeasures/issues/484
-                bdf = bdf[bdf.event_starts >= event_starts_after]
-                bdf = bdf[bdf.event_ends <= event_ends_before]
+                # Workaround (2nd half) for https://github.com/FlexMeasures/flexmeasures/issues/484:
+                # keep every resampled slot that overlaps the window, as the query above keeps every event that does
+                # (one that ends after its start and starts before its end), and skip a bound that was not given.
+                if event_starts_after is not None:
+                    bdf = bdf[bdf.event_ends > event_starts_after]
+                if event_ends_before is not None:
+                    bdf = bdf[bdf.event_starts < event_ends_before]
             bdf_dict[bdf.sensor] = bdf
 
         if sum_multiple:

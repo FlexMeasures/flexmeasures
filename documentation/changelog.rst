@@ -23,10 +23,10 @@ New features
 * Operators can bound catch-up with ``flexmeasures jobs run-automations --max-catchup <minutes>``, for instance when restarting a runner after an outage: missed runs older than that, and older runs a runner left before queueing any job, are recorded as skipped, except for critical automations, and each automation resumes on its next scheduled run, while what waits for them goes ahead on the results it has [see `PR #2663 <https://www.github.com/FlexMeasures/flexmeasures/pull/2663>`_]
 * Create automations of the types that installed plugins add from the *New automation* form on an asset's Automations page, not only from the CLI or the API [see `PR #2871 <https://www.github.com/FlexMeasures/flexmeasures/pull/2871>`_]
 * An asset's *Automations* page only shows a tab for a plugin's automation type when the asset (or, if included, one of its sub-assets) has an automation of that type, instead of a tab for every installed plugin on every asset [see `PR #2903 <https://www.github.com/FlexMeasures/flexmeasures/pull/2903>`_]
+* ``search_beliefs`` (on sensors and assets), ``TimedBelief.search`` and the ``chart`` methods of sensors and assets accept ``events_occurring_after`` and ``events_occurring_before``, clearer names for ``event_starts_after`` and ``event_ends_before`` with the same meaning: events that occur, at least in part, after or before the given time [see `PR #2925 <https://www.github.com/FlexMeasures/flexmeasures/pull/2925>`_ and `issue #484 <https://www.github.com/FlexMeasures/flexmeasures/issues/484>`_]
 
 Infrastructure / Support
 -------------------------
-* ``search_beliefs`` (on sensors and assets) and ``TimedBelief.search`` accept ``events_occurring_after`` and ``events_occurring_before``, clearer names for ``event_starts_after`` and ``event_ends_before`` with the same meaning: events that occur, at least in part, after or before the given time [see `PR #2925 <https://www.github.com/FlexMeasures/flexmeasures/pull/2925>`_ and `issue #484 <https://www.github.com/FlexMeasures/flexmeasures/issues/484>`_]
 * A plugin which registers no Blueprint is no longer dropped before its other registrations run, so a plugin can exist only to register automation types, data generators or critical-automation-failure hooks [see `PR #2856 <https://www.github.com/FlexMeasures/flexmeasures/pull/2856>`_]
 * ``StorageScheduler`` now also stores a ``commodity_costs`` breakdown in the job's ``scheduler_info``, for schedules with several commodities or a commodity other than electricity [see `PR #2448 <https://www.github.com/FlexMeasures/flexmeasures/pull/2448>`_]
 * Speed up preparing a schedule for a flex-model with many devices, such as one device per charging session, by reading each commitment's constant values once instead of off each of its thousands of one-row sub-commitments [see `PR #2516 <https://www.github.com/FlexMeasures/flexmeasures/pull/2516>`_]
@@ -36,6 +36,7 @@ Infrastructure / Support
 Bugfixes
 -----------
 * Saving from the UI's flex-context editor no longer deletes the fields it does not edit, such as ``relax-constraints`` set through the API; in a commodity tab, such fields are now also shown as uneditable [see `PR #2892 <https://www.github.com/FlexMeasures/flexmeasures/pull/2892>`_]
+* Getting sensor data at another resolution than the sensor's (``GET /api/v3_0/sensors/data`` with ``resolution``, which is also picked automatically for an instantaneous sensor, or a chart data request with ``resolution``) keeps the resampled slots at the edges of the window that overlap it, rather than only those wholly within it, and searching beliefs with a ``resolution`` no longer fails when only one end of the window is given [see `PR #2925 <https://www.github.com/FlexMeasures/flexmeasures/pull/2925>`_ and `issue #484 <https://www.github.com/FlexMeasures/flexmeasures/issues/484>`_]
 
 
 v1.1.3 | November 29, 2026
