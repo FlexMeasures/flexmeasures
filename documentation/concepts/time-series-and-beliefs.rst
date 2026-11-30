@@ -257,6 +257,7 @@ Specifying a frequency and resolution is redundant for POST requests that contai
 
 When POSTing data, FlexMeasures checks this inferred resolution against the required resolution of the sensors that are posted to.
 If these can't be matched through upsampling or downsampling, an error will occur.
+
 .. _cell_method:
 
 Values are first converted to the sensor's unit, and then resampled, depending on how each value relates to its interval.
