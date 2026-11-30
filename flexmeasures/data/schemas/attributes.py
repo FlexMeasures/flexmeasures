@@ -26,7 +26,8 @@ class JSON(fields.Field):
 
 
 # How each of a sensor's values relates to its interval (the sensor attribute ``cell-method``),
-# following the cell methods of the CF conventions (https://cfconventions.org/), such as ``time: sum``:
+# following the cell methods of the CF Conventions (section 7.3, with the method names in Appendix E), such as ``time: sum``:
+# https://cfconventions.org/Data/cf-conventions/cf-conventions-1.11/cf-conventions.html#cell-methods
 # - ``sum``: a change over the interval, such as a meter's kWh per quarter-hour: split when upsampled, summed when downsampled;
 # - ``mean``: a level or a flow, such as state-of-charge targets in kWh or power in kW: repeated and averaged;
 # - ``maximum`` and ``minimum``: bounds over the interval;

@@ -258,7 +258,7 @@ Specifying a frequency and resolution is redundant for POST requests that contai
 When POSTing data, FlexMeasures checks this inferred resolution against the required resolution of the sensors that are posted to.
 If these can't be matched through upsampling or downsampling, an error will occur.
 Values are first converted to the sensor's unit, and then resampled, depending on how each value relates to its interval.
-The sensor attribute ``cell-method`` says so, following the `cell methods of the CF conventions <https://cfconventions.org/Data/cf-conventions/cf-conventions-1.11/cf-conventions.html#cell-methods>`_:
+The sensor attribute ``cell-method`` says so. Its values are the method names for the time axis of the CF Conventions (the NetCDF Climate and Forecast metadata conventions), section `7.3 Cell Methods <https://cfconventions.org/Data/cf-conventions/cf-conventions-1.11/cf-conventions.html#cell-methods>`_, which lists all method names in `Appendix E <https://cfconventions.org/Data/cf-conventions/cf-conventions-1.11/cf-conventions.html#appendix-cell-methods>`_ (CF writes them as ``time: sum``, ``time: mean`` and so on):
 
 - ``sum``: a change over the interval, such as a meter's consumption per quarter-hour in kWh (or m³), a ramp in kW, a price change in EUR/MWh or a temperature change in °C. Split when upsampled (4 kWh posted for an hour is 1 kWh in each quarter-hour) and summed when downsampled (1 kWh in each quarter-hour is 4 kWh in the hour).
 - ``mean`` (the default): a level, such as state-of-charge targets in kWh or a price in EUR/MWh, or a flow, such as power in kW or a gas flow in m³/h. Repeated when upsampled and averaged when downsampled.
