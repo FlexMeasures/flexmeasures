@@ -25,42 +25,32 @@ class JSON(fields.Field):
         return json.dumps(value)
 
 
-# What a sensor's values are (the sensor attribute ``quantity-type``), which says how they are resampled and converted:
-# - a flow, such as power in kW: repeated when upsampled, averaged when downsampled;
-# - a stock change, such as energy per interval in kWh: split when upsampled, summed when downsampled;
-# - a stock (a level), such as a state of charge in kWh: repeated when upsampled, averaged when downsampled,
-#   and never converted from a flow.
-QUANTITY_TYPES = ("flow", "stock-change", "stock")
-# How a sensor's values are aggregated when downsampled (the sensor attribute ``resampling-method``),
-# overriding what its quantity type implies; when upsampled, ``sum`` splits values and anything else repeats them.
-RESAMPLING_METHODS = ("mean", "sum", "min", "max", "first", "last")
+# How each of a sensor's values relates to its interval (the sensor attribute ``cell-method``),
+# following the cell methods of the CF conventions (https://cfconventions.org/), such as ``time: sum``:
+# - ``sum``: a change over the interval, such as a meter's kWh per quarter-hour: split when upsampled, summed when downsampled;
+# - ``mean``: a level or a flow, such as state-of-charge targets in kWh or power in kW: repeated and averaged;
+# - ``maximum`` and ``minimum``: bounds over the interval;
+# - ``point``: an instant.
+CELL_METHODS = ("sum", "mean", "maximum", "minimum", "point")
 
 
-def _get_attribute(sensor, key: str):
+def get_cell_method(sensor) -> str | None:
+    """The sensor's cell method (see ``CELL_METHODS``), or None if it does not say.
+
+    :raises ValidationError: if the sensor's ``cell-method`` attribute has an unknown value, so a typo is not mistaken for the default
+    """
     get_attribute = getattr(sensor, "get_attribute", None)
-    return get_attribute(key) if get_attribute is not None else None
-
-
-def get_quantity_type(sensor) -> str | None:
-    """The sensor's quantity type (see ``QUANTITY_TYPES``), or None if it does not say."""
-    return _get_attribute(sensor, "quantity-type")
-
-
-def get_resampling_method(sensor) -> str | None:
-    """The sensor's resampling method (see ``RESAMPLING_METHODS``), or None if it does not say."""
-    return _get_attribute(sensor, "resampling-method")
+    cell_method = get_attribute("cell-method") if get_attribute is not None else None
+    if cell_method is not None and cell_method not in CELL_METHODS:
+        raise ValidationError(
+            f"Sensor {getattr(sensor, 'id', '')} has an unknown value for its attribute 'cell-method' ('{cell_method}'):"
+            f" use one of {', '.join(CELL_METHODS)}."
+        )
+    return cell_method
 
 
 def validate_special_attributes(key: str, value: Any):
     """Validate attributes with a special meaning in FlexMeasures."""
-    if key == "quantity-type" and value not in QUANTITY_TYPES:
-        raise ValidationError(
-            f"Unknown quantity-type '{value}': use one of {', '.join(QUANTITY_TYPES)}."
-        )
-    if key == "resampling-method" and value not in RESAMPLING_METHODS:
-        raise ValidationError(
-            f"Unknown resampling-method '{value}': use one of {', '.join(RESAMPLING_METHODS)}."
-        )
     if key == "interpolate":
         # Deferred, because altair is only needed here,
         # so we keep it out of FlexMeasures' eager app-boot import chain.

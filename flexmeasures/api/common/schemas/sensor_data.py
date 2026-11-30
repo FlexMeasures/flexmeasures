@@ -41,13 +41,11 @@ from flexmeasures.utils.time_utils import (
     duration_isoformat,
     server_now,
 )
-from flexmeasures.data.schemas.attributes import (
-    get_quantity_type,
-    get_resampling_method,
-)
+from flexmeasures.data.schemas.attributes import get_cell_method
 from flexmeasures.utils.unit_utils import (
     convert_units,
     converts_flow_to_stock,
+    is_energy_unit,
     units_are_convertible,
     is_energy_price_unit,
 )
@@ -347,50 +345,27 @@ class GetSensorDataQuerySchema(
     """Document the actual query parameters for GET /sensors/<id>/data."""
 
 
-def splits_when_upsampled(sensor) -> bool:
-    """Whether a sensor's values are split over the new events when upsampled (rather than repeated).
+def sums_values(sensor, posted_unit: str) -> bool:
+    """Whether values posted in this unit to this sensor are changes over the interval: split when upsampled, summed when downsampled.
 
-    That is so for stock changes, such as energy per interval (``quantity-type: stock-change``), or when the sensor's
-    ``resampling-method`` is ``sum``. Anything else, such as a flow, a price or a level (a state of charge, or the
-    ``soc-minima`` of a device), is repeated, which is also what happens when a sensor says nothing (see #2924).
+    That is so for values in an energy unit on a sensor saying so with the attribute ``cell-method: sum`` (such as a meter's kWh
+    per quarter-hour), and for a flow (such as kW) posted to a sensor in an energy unit (such as kWh), as only energy per interval
+    can be converted from a flow. Otherwise, values are repeated and averaged, which is right for levels (such as state-of-charge
+    targets in kWh), flows (such as kW) and prices.
+
+    :raises ValidationError: if the sensor's ``cell-method`` is unknown, or if a flow is posted to a sensor whose values are not
+                             changes over the interval (such as a state of charge in kWh, ``cell-method: mean``)
     """
-    method = get_resampling_method(sensor)
-    if method is not None:
-        return method == "sum"
-    return get_quantity_type(sensor) == "stock-change"
-
-
-def downsampling_method(sensor) -> str:
-    """How a sensor's values are aggregated when downsampled: its ``resampling-method``, if it has one,
-    else summed for stock changes (``quantity-type: stock-change``) and averaged for anything else (see #2924).
-    """
-    method = get_resampling_method(sensor)
-    if method is not None:
-        return method
-    return "sum" if get_quantity_type(sensor) == "stock-change" else "mean"
-
-
-def _aggregate_events(
-    bdf: BeliefsDataFrame, resolution: timedelta, method: str
-) -> BeliefsDataFrame:
-    """Downsample by taking the minimum, maximum, first or last value of each new event, which timely-beliefs cannot do yet.
-
-    Keeps the most recent belief time of the values aggregated, per source and cumulative probability.
-    New events start at multiples of the resolution (in UTC).
-    """
-    if "belief_horizon" in bdf.index.names:
-        bdf = bdf.convert_index_from_belief_horizon_to_time()
-    # A plain DataFrame: a BeliefsDataFrame passes its own constructor arguments on to pandas when given another one.
-    df = pd.DataFrame(bdf.reset_index().to_dict(orient="list")).sort_values(
-        "event_start"
-    )
-    df["event_start"] = df["event_start"].dt.floor(resolution)
-    df = (
-        df.groupby(["event_start", "source", "cumulative_probability"], sort=True)
-        .agg(belief_time=("belief_time", "max"), event_value=("event_value", method))
-        .reset_index()
-    )
-    return BeliefsDataFrame(df, sensor=bdf.sensor, event_resolution=resolution)
+    cell_method = get_cell_method(sensor)
+    if converts_flow_to_stock(posted_unit, sensor.unit):
+        if cell_method not in (None, "sum"):
+            raise ValidationError(
+                f"Sensor {getattr(sensor, 'id', '')} records values in {sensor.unit} with 'cell-method: {cell_method}'"
+                f" (such as a level), which values in {posted_unit} (a flow) cannot be converted to."
+                " Only a sensor recording changes over the interval ('cell-method: sum') takes them."
+            )
+        return True
+    return cell_method == "sum" and is_energy_unit(sensor.unit)
 
 
 class PostSensorDataSchema(SensorDataDescriptionSchema):
@@ -469,6 +444,14 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
             )
 
     @validates_schema
+    def check_cell_method_of_sensor(self, data, **kwargs):
+        """Refuse data whose resampling or conversion the sensor's ``cell-method`` doesn't allow (see `sums_values`).
+
+        Checked when the request comes in, so the client hears about it (422) also when the data is ingested later by a worker.
+        """
+        sums_values(data["sensor"], data["unit"])
+
+    @validates_schema
     def check_resolution_compatibility_of_sensor_data(self, data, **kwargs):
         """Ensure event frequency is compatible with the sensor's event resolution.
 
@@ -513,10 +496,11 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
         then deserialize to a BeliefsDataFrame, and downsample if needed (summing stock changes, see `possibly_downsample_bdf`).
         Returns a dict with the BDF in it, as that is expected by webargs when used with as_kwargs=True.
         """
+        sum_values = sums_values(data["sensor"], data["unit"])
         data = self.possibly_convert_and_upsample_values(data)
         bdf = self.load_bdf(data)
         bdf = self.possibly_downsample_bdf(
-            bdf, data["sensor"].event_resolution, sensor=data["sensor"]
+            bdf, data["sensor"].event_resolution, sum_values=sum_values
         )
 
         # Post-load validation against message type
@@ -537,21 +521,15 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
 
         A flow (say kW posted to a kWh sensor) is repeated first, and each value is then converted over the sensor's resolution.
         Anything else (say kWh posted to a kW sensor) is converted over the posted resolution first, and then upsampled
-        (see `splits_when_upsampled` for when values are repeated and when they are split).
+        (see `sums_values` for when values are repeated and when they are split).
         """
+        split = sums_values(data["sensor"], data["unit"])
         if converts_flow_to_stock(data["unit"], data["sensor"].unit):
-            if get_quantity_type(data["sensor"]) == "stock":
-                raise ValidationError(
-                    f"Sensor {getattr(data['sensor'], 'id', '')} records a level (quantity-type: stock) in {data['sensor'].unit},"
-                    f" which values in {data['unit']} (a flow) cannot be converted to."
-                )
-            # Still a flow while upsampled, so repeated, whatever the sensor records.
+            # Repeated while still a flow; converting each value over the sensor's resolution then amounts to a split.
             data = PostSensorDataSchema.possibly_upsample_values(data, split=False)
             return PostSensorDataSchema.possibly_convert_units(data)
         data = PostSensorDataSchema.possibly_convert_units(data)
-        return PostSensorDataSchema.possibly_upsample_values(
-            data, split=splits_when_upsampled(data["sensor"])
-        )
+        return PostSensorDataSchema.possibly_upsample_values(data, split=split)
 
     @staticmethod
     def possibly_convert_units(data):
@@ -573,8 +551,8 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
         Upsample the data if needed, to fit to the sensor's resolution.
         Marshmallow runs this after validation.
 
-        :param split: whether to split the values over the new events (for stock changes: 4 kWh in one hour becomes 1 kWh in
-                      each quarter-hour), rather than repeat them (for flows, prices and levels; see `splits_when_upsampled`).
+        :param split: whether to split each value over the new events, for changes over the interval (4 kWh in one hour is 1 kWh
+                      in each quarter-hour), rather than repeat it, for levels, flows and prices (see `sums_values`)
         """
         required_resolution = data["sensor"].event_resolution
         if required_resolution == timedelta(hours=0):
@@ -603,34 +581,31 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
     def possibly_downsample_bdf(
         bdf: BeliefsDataFrame,
         required_resolution: timedelta,
-        sensor=None,
+        sum_values: bool = False,
     ) -> BeliefsDataFrame:
         """
         Downsample the data if needed, to fit the sensor's resolution.
         Marshmallow runs this after validation.
 
-        The values are in the sensor's unit by now, and are aggregated as the sensor says (see `downsampling_method`):
-        summed for stock changes (1 kWh in each quarter-hour is 4 kWh in the hour), averaged for flows, prices and levels,
-        or by the sensor's own ``resampling-method``, such as ``max`` for wind gusts.
-
-        :param sensor: the sensor the values are for
+        :param sum_values: whether to sum the values, for changes over the interval (1 kWh in each quarter-hour is 4 kWh in the hour),
+                           rather than average them, for levels, flows and prices (see `sums_values`)
         """
         if required_resolution == timedelta(hours=0):
             return bdf
 
         if bdf.event_resolution < required_resolution:
-            method = downsampling_method(sensor)
-            if method == "mean":
-                bdf = bdf.resample_events(required_resolution)
-            elif method == "sum":
-                # Summing needs belief times, and one belief per event: posted with a horizon, each value has its own belief time.
-                if "belief_horizon" in bdf.index.names:
-                    bdf = bdf.convert_index_from_belief_horizon_to_time()
+            from_horizon = "belief_horizon" in bdf.index.names
+            if from_horizon:
+                # Posted with a horizon, each value has its own belief time; aggregating them needs one belief per event.
+                bdf = bdf.convert_index_from_belief_horizon_to_time()
+            if sum_values:
                 bdf = bdf.resample_events(
                     required_resolution, method="sum", keep_only_most_recent_belief=True
                 )
             else:
-                bdf = _aggregate_events(bdf, required_resolution, method)
+                bdf = bdf.resample_events(
+                    required_resolution, keep_only_most_recent_belief=from_horizon
+                )
         return bdf
 
     def load_bdf(self, sensor_data: dict) -> BeliefsDataFrame:

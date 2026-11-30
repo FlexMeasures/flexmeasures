@@ -257,18 +257,17 @@ Specifying a frequency and resolution is redundant for POST requests that contai
 
 When POSTing data, FlexMeasures checks this inferred resolution against the required resolution of the sensors that are posted to.
 If these can't be matched through upsampling or downsampling, an error will occur.
-Values are first converted to the sensor's unit, and then resampled, as the sensor attribute ``quantity-type`` says what its values are:
+Values are first converted to the sensor's unit, and then resampled, depending on how each value relates to its interval.
+The sensor attribute ``cell-method`` says so, following the `cell methods of the CF conventions <https://cfconventions.org/Data/cf-conventions/cf-conventions-1.11/cf-conventions.html#cell-methods>`_:
 
-- ``flow``, such as power in kW: repeated when upsampled, averaged when downsampled;
-- ``stock-change``, such as a meter's consumption per quarter-hour in kWh (or m³): split when upsampled (4 kWh posted for an hour is 1 kWh in each quarter-hour) and summed when downsampled;
-- ``stock``, a level, such as a state of charge or state-of-charge targets in kWh: repeated when upsampled and averaged when downsampled. A level can't be converted from a flow, so posting kW to such a sensor in kWh is refused.
+- ``sum``: a change over the interval, such as a meter's consumption per quarter-hour in kWh. Split when upsampled (4 kWh posted for an hour is 1 kWh in each quarter-hour) and summed when downsampled (1 kWh in each quarter-hour is 4 kWh in the hour). For now, only values in an energy unit are split and summed.
+- ``mean`` (the default): a level, such as state-of-charge targets in kWh, a flow, such as power in kW, or a price, such as EUR/MWh. Repeated when upsampled and averaged when downsampled.
+- ``maximum``, ``minimum`` (bounds over the interval, such as the highest wind gust in m/s) and ``point`` (an instant, such as a temperature reading in °C) are recognised, and resampled like ``mean`` for now.
 
-Without ``quantity-type``, values are repeated and averaged, which is right for flows, prices and levels; set ``quantity-type`` to ``stock-change`` on sensors that record energy (or any other amount) per interval.
-The sensor attribute ``resampling-method`` (``mean``, ``sum``, ``min``, ``max``, ``first`` or ``last``) overrides how values are aggregated when downsampled, such as ``max`` for wind gusts or ``last`` for a state of charge at the end of each interval; when upsampling, ``sum`` splits values and anything else repeats them.
-Values posted in kWh to a sensor in kW are always converted over the posted resolution before they are repeated (4 kWh in an hour is 4 kW in each quarter-hour).
-Off-clock event starts for non-instantaneous sensors are floored to the sensor's resolution by default.
-The sensor attribute ``floor_datetimes_to_resolution`` can be set to ``false`` to keep incoming datetimes unchanged.
-This flooring behaviour is distinct from the existing ``frequency`` sensor attribute, which rounds incoming instantaneous measurements to a configured Pandas frequency.
+Values in a power unit (such as kW) posted to a sensor in an energy unit (such as kWh) are a change over each interval: each is converted over the posted resolution, and then split or summed (4 kW posted per quarter-hour to an hourly sensor is 4 kWh in the hour).
+That is refused for a sensor whose values are not changes over the interval (such as a state of charge in kWh, ``cell-method: mean``).
+Values in an energy unit (such as kWh) posted to a sensor in a power unit (such as kW) are converted over the posted resolution before they are repeated (4 kWh in an hour is 4 kW in each quarter-hour).
+An unknown value of ``cell-method`` is refused when data is posted to the sensor.
 
 GET requests (such as */sensors/data*) return data with a frequency either equal to the resolution that the sensor is configured for (for non-instantaneous sensors), or a default frequency befitting (in our opinion) the requested time interval.
 A "resolution" may be specified explicitly to obtain the data in downsampled form, which can be very beneficial for download speed.

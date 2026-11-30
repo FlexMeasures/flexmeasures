@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from flexmeasures.api.common.schemas.sensor_data import (
+    sums_values,
     SingleValueField,
     PostSensorDataSchema,
     GetSensorDataSchema,
@@ -27,7 +28,6 @@ from flexmeasures.data.services.sensors import (
 )
 from flexmeasures.data.schemas.reporting import StatusSchema
 from flexmeasures.utils.time_utils import as_server_time
-from flexmeasures.utils.unit_utils import is_energy_unit
 
 
 @pytest.mark.parametrize(
@@ -690,60 +690,49 @@ def test_build_asset_jobs_data_reports_current_status(
     app.queues["scheduling"].empty()
 
 
-def _sensor(
-    unit: str,
-    resolution: timedelta,
-    quantity_type: str | None,
-    resampling_method: str | None = None,
-):
-    """A sensor stand-in, with the attributes `quantity-type` and `resampling-method` only if given."""
-    attributes = {
-        "quantity-type": quantity_type,
-        "resampling-method": resampling_method,
-    }
+def _sensor(unit: str, resolution: timedelta, cell_method: str | None):
+    """A sensor stand-in, with the attribute `cell-method` only if given."""
     return SimpleNamespace(
+        id=1,
         unit=unit,
         event_resolution=resolution,
-        get_attribute=lambda key, default=None: attributes.get(key) or default,
+        get_attribute=lambda key, default=None: (
+            cell_method if key == "cell-method" and cell_method else default
+        ),
     )
 
 
 @pytest.mark.parametrize(
-    "posted_unit, sensor_unit, stock_change, level",
+    "posted_unit, sensor_unit, as_sum, otherwise",
     [
-        # a stock change to a flow: 4 kWh in 1 hour is 4 kW, whatever the sensor says
+        # kWh to a kW sensor: converted over the posted hour (4 kW), then repeated
         ("kWh", "kW", 4, 4),
-        # a flow to a stock change: 4 kW for 15 minutes is 1 kWh
+        # kW to a kWh sensor: repeated, then converted per quarter-hour (1 kWh each), whatever the sensor says
         ("kW", "kWh", 1, 1),
-        ("kW", "kW", 4, 4),  # a flow to a flow: repeated as it is
-        # energy to energy: split only on a sensor holding stock changes; a level is repeated
+        ("kW", "kW", 4, 4),  # a flow is repeated
+        # kWh to a kWh sensor: split only if the sensor records changes over the interval (a meter); a level is repeated
         ("kWh", "kWh", 1, 4),
         ("MWh", "kWh", 1000, 4000),  # converted first (4000 kWh)
-        ("EUR/MWh", "EUR/MWh", 4, 4),  # a price is repeated, not split
+        ("EUR/MWh", "EUR/MWh", 4, 4),  # a price is repeated
     ],
 )
-@pytest.mark.parametrize("quantity_type", ["stock-change", None])
+@pytest.mark.parametrize("cell_method", ["sum", None])
 def test_convert_and_upsample_one_hourly_value(
-    posted_unit, sensor_unit, stock_change, level, quantity_type
+    posted_unit, sensor_unit, as_sum, otherwise, cell_method
 ):
     """One value of 4, posted for 1 hour to a sensor with a 15-minute resolution.
 
-    Without `quantity-type: stock-change`, energy values are taken to be levels (such as state-of-charge targets),
-    as before #2841: they are repeated, not split.
+    Without `cell-method: sum`, energy values are taken to be levels (such as state-of-charge targets), as before #2841:
+    they are repeated, not split. Only energy values are split here, so a kW or price sensor saying `sum` makes no difference.
     """
     data = dict(
         values=[4.0],
         unit=posted_unit,
         duration=timedelta(hours=1),
-        # Only an energy sensor records stock changes here; a kW or price sensor saying so would be misconfigured.
-        sensor=_sensor(
-            sensor_unit,
-            timedelta(minutes=15),
-            quantity_type if is_energy_unit(sensor_unit) else None,
-        ),
+        sensor=_sensor(sensor_unit, timedelta(minutes=15), cell_method),
     )
     data = PostSensorDataSchema.possibly_convert_and_upsample_values(data)
-    expected = stock_change if quantity_type == "stock-change" else level
+    expected = as_sum if cell_method == "sum" else otherwise
     assert list(data["values"]) == pytest.approx([expected] * 4)
 
 
@@ -775,142 +764,70 @@ def _quarter_hourly_bdf(
     )
 
 
+def _post_finer(values, posted_unit, sensor, horizon=False):
+    """Run the conversion and downsampling steps of a POST of quarter-hourly values to an hourly sensor."""
+    data = dict(
+        values=list(values),
+        unit=posted_unit,
+        duration=timedelta(hours=1),
+        sensor=sensor,
+    )
+    sum_values = sums_values(sensor, posted_unit)
+    data = PostSensorDataSchema.possibly_convert_and_upsample_values(data)
+    return PostSensorDataSchema.possibly_downsample_bdf(
+        _quarter_hourly_bdf(list(data["values"]), horizon=horizon),
+        timedelta(hours=1),
+        sum_values=sum_values,
+    )
+
+
 @pytest.mark.parametrize(
-    "posted_unit, sensor_unit, stock_change, level",
+    "posted_unit, sensor_unit, as_sum, otherwise",
     [
-        # energy to energy: summed only on a sensor holding stock changes; a level is averaged
+        # kWh to a kWh sensor: summed only if the sensor records changes over the interval (a meter); a level is averaged
         ("kWh", "kWh", 4, 1),
-        # converted per quarter-hour first (1 kW for 15 minutes is 0.25 kWh)
-        ("kW", "kWh", 1, 0.25),
+        # kW to a kWh sensor: converted per quarter-hour (1 kW for 15 minutes is 0.25 kWh), then summed, whatever the sensor says
+        ("kW", "kWh", 1, 1),
         ("MWh", "kWh", 4000, 1000),  # converted first (1000 kWh each)
         ("kW", "kW", 1, 1),  # a flow is averaged
         ("EUR/MWh", "EUR/MWh", 1, 1),  # a price is averaged
     ],
 )
-@pytest.mark.parametrize("quantity_type", ["stock-change", None])
+@pytest.mark.parametrize("cell_method", ["sum", None])
 def test_convert_and_downsample_four_quarter_hourly_values(
-    posted_unit, sensor_unit, stock_change, level, quantity_type
+    posted_unit, sensor_unit, as_sum, otherwise, cell_method
 ):
     """Four values of 1, posted for the quarter-hours of one hour to a sensor with an hourly resolution."""
-    sensor = _sensor(
-        sensor_unit,
-        timedelta(hours=1),
-        quantity_type if is_energy_unit(sensor_unit) else None,
+    bdf = _post_finer(
+        [1.0] * 4, posted_unit, _sensor(sensor_unit, timedelta(hours=1), cell_method)
     )
-    data = dict(
-        values=[1.0] * 4, unit=posted_unit, duration=timedelta(hours=1), sensor=sensor
-    )
-    data = PostSensorDataSchema.possibly_convert_and_upsample_values(data)
-    bdf = PostSensorDataSchema.possibly_downsample_bdf(
-        _quarter_hourly_bdf(list(data["values"])),
-        timedelta(hours=1),
-        sensor=sensor,
-    )
-    expected = stock_change if quantity_type == "stock-change" else level
+    expected = as_sum if cell_method == "sum" else otherwise
     assert list(bdf["event_value"]) == pytest.approx([expected])
 
 
-def test_stock_changes_posted_with_a_horizon_are_summed():
-    """Posted with a horizon, each value has its own belief time; summing them still works (it raised NotImplementedError)."""
-    bdf = PostSensorDataSchema.possibly_downsample_bdf(
-        _quarter_hourly_bdf([1.0] * 4, horizon=True),
-        timedelta(hours=1),
-        sensor=_sensor("kWh", timedelta(hours=1), "stock-change"),
-    )
-    assert list(bdf["event_value"]) == pytest.approx([4])
+@pytest.mark.parametrize("cell_method, expected", [("sum", 4), ("mean", 1), (None, 1)])
+def test_values_posted_with_a_horizon_are_aggregated(cell_method, expected):
+    """Posted with a horizon, each value has its own belief time; they are still aggregated into one value per hour.
 
-
-@pytest.mark.parametrize(
-    "quantity_type, posted, expected",
-    [
-        # a level (such as a state-of-charge target) is repeated when upsampled ...
-        ("stock", dict(values=[50.0], duration=timedelta(hours=1)), [50.0] * 4),
-        # ... as when the sensor says nothing
-        (None, dict(values=[50.0], duration=timedelta(hours=1)), [50.0] * 4),
-        # a meter's consumption per interval is split
-        ("stock-change", dict(values=[50.0], duration=timedelta(hours=1)), [12.5] * 4),
-        # also in a unit that is not energy, such as m³ per interval
-        (
-            "stock-change",
-            dict(values=[8.0], duration=timedelta(hours=1), unit="m³"),
-            [2.0] * 4,
-        ),
-    ],
-)
-def test_quantity_type_decides_whether_values_are_split(
-    quantity_type, posted, expected
-):
-    unit = posted.pop("unit", "kWh")
-    data = dict(
-        unit=unit,
-        sensor=_sensor(unit, timedelta(minutes=15), quantity_type),
-        **posted,
-    )
-    data = PostSensorDataSchema.possibly_convert_and_upsample_values(data)
-    assert list(data["values"]) == pytest.approx(expected)
-
-
-@pytest.mark.parametrize(
-    "quantity_type, resampling_method, expected",
-    [
-        ("stock", None, 3.0),  # a level is averaged
-        ("stock-change", None, 12.0),  # a stock change is summed
-        ("flow", None, 3.0),  # a flow is averaged
-        ("stock", "last", 4.0),  # such as the state of charge at the end of the hour
-        ("stock", "first", 1.0),
-        (None, "max", 6.0),  # such as the highest wind gust in the hour
-        (None, "min", 1.0),
-    ],
-)
-def test_downsampling_follows_the_sensor(quantity_type, resampling_method, expected):
-    """Four quarter-hourly values posted to an hourly sensor: aggregated as the sensor says."""
-    sensor = _sensor("kWh", timedelta(hours=1), quantity_type, resampling_method)
-    bdf = PostSensorDataSchema.possibly_downsample_bdf(
-        _quarter_hourly_bdf([1.0, 6.0, 1.0, 4.0]), timedelta(hours=1), sensor=sensor
+    Summing them raised NotImplementedError, and averaging them left four quarter-hourly values on the hourly sensor.
+    """
+    bdf = _post_finer(
+        [1.0] * 4, "kWh", _sensor("kWh", timedelta(hours=1), cell_method), horizon=True
     )
     assert list(bdf["event_value"]) == pytest.approx([expected])
-    assert bdf.event_resolution == timedelta(hours=1)
 
 
-def test_a_resampling_method_of_sum_splits_when_upsampling():
-    data = dict(
-        values=[8.0],
-        unit="m³",
-        duration=timedelta(hours=1),
-        sensor=_sensor("m³", timedelta(minutes=15), None, "sum"),
-    )
-    data = PostSensorDataSchema.possibly_convert_and_upsample_values(data)
-    assert list(data["values"]) == pytest.approx([2.0] * 4)
+@pytest.mark.parametrize("resolution", [timedelta(minutes=15), timedelta(hours=1)])
+@pytest.mark.parametrize("cell_method", ["mean", "point", "maximum"])
+def test_a_flow_cannot_be_posted_to_a_level(resolution, cell_method):
+    """kW posted to a kWh sensor whose values are not changes over the interval (such as a state of charge) is refused."""
+    sensor = _sensor("kWh", resolution, cell_method)
+    with pytest.raises(ValidationError, match="cannot be converted"):
+        sums_values(sensor, "kW")
 
 
-def test_a_level_cannot_be_converted_from_a_flow():
-    """kW posted to a kWh sensor that records a level (such as a state of charge) is refused, rather than integrated."""
-    data = dict(
-        values=[4.0],
-        unit="kW",
-        duration=timedelta(hours=1),
-        sensor=_sensor("kWh", timedelta(minutes=15), "stock"),
-    )
-    with pytest.raises(ValidationError, match="quantity-type: stock"):
-        PostSensorDataSchema.possibly_convert_and_upsample_values(data)
-
-
-@pytest.mark.parametrize(
-    "key, value, valid",
-    [
-        ("quantity-type", "stock", True),
-        ("quantity-type", "stock-change", True),
-        ("quantity-type", "flow", True),
-        ("quantity-type", "level", False),
-        ("resampling-method", "max", True),
-        ("resampling-method", "median", False),
-    ],
-)
-def test_quantity_type_and_resampling_method_are_validated(key, value, valid):
-    from flexmeasures.data.schemas.attributes import validate_special_attributes
-
-    if valid:
-        validate_special_attributes(key, value)
-    else:
-        with pytest.raises(ValidationError):
-            validate_special_attributes(key, value)
+def test_an_unknown_cell_method_is_refused():
+    """A typo is not taken as the default: posting to the sensor is refused, naming the attribute and its values."""
+    sensor = _sensor("kWh", timedelta(minutes=15), "stock_change")
+    with pytest.raises(ValidationError, match="'cell-method'.*sum, mean, maximum"):
+        sums_values(sensor, "kWh")
