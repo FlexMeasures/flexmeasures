@@ -8,6 +8,15 @@ API change log
 v3.0-38 | December xx, 2026
 """"""""""""""""""""""""""""
 
+- ``POST /api/v3_0/sensors/data`` records values in an energy unit in the right amounts when they are posted at another resolution than the sensor's:
+
+  - posted at a coarser resolution, they are no longer recorded several times too high: values posted in kWh to a kW sensor are converted over the posted resolution before they are repeated (4 kWh in an hour is 4 kW in each quarter-hour),
+    and values posted in kWh to a kWh sensor are split over the sensor's resolution rather than repeated (4 kWh in an hour is 1 kWh in each quarter-hour);
+  - posted at a finer resolution, they are no longer recorded several times too low: values in kWh (after conversion, so also kW posted to a kWh sensor) are summed rather than averaged (1 kWh in each quarter-hour is 4 kWh in the hour).
+
+  An energy value on a sensor with a non-zero resolution is taken to be a change in stock, so a sensor that records a level in kWh at a non-zero resolution
+  (such as 15-minute state-of-charge targets, or the ``soc-minima`` and ``soc-maxima`` of a device) also gets split values when data is posted to it at a coarser resolution, and summed values when posted at a finer one.
+  That is a known wrong interpretation for levels, until a sensor can say what its values are (`issue #2924 <https://www.github.com/FlexMeasures/flexmeasures/issues/2924>`_); until then, post such levels at the sensor's own resolution.
 - ``GET /api/v3_0/sources`` accepts ``model``, to list only the sources of one model, such as the data generator class of a plugin automation type, as several plugin types can record under the same source ``type``.
 - ``GET /api/v3_0/assets/<id>/jobs`` accepts ``queue``, to list only the jobs of one queue: ``forecasting``, ``scheduling`` or ``reporting``. On a paginated response, ``num-records`` still counts all jobs, and ``filtered-records`` counts the jobs of that queue.
 
