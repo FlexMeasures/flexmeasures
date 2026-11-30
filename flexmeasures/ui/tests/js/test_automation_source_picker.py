@@ -40,6 +40,9 @@ def test_source_search_asks_for_the_sources_of_the_automations_own_type(assert_j
 
         const pluginUrl = new URL(page.sourceSearchUrl("mock-ingestion", ""), "http://x");
         eq("a plugin automation searches the sources its generator records under", pluginUrl.searchParams.get("type"), "ingestor");
+        eq("and only those of its own generator class, as other plugin types may record under the same base",
+           pluginUrl.searchParams.get("model"), "MockIngestionGenerator");
+        eq("a built-in type has no generator class to narrow by", forecastUrl.searchParams.get("model"), null);
     """)
 
 

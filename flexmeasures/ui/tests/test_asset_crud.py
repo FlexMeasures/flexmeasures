@@ -240,7 +240,7 @@ def test_automations_page_manager_can_set_timezones(client, setup_assets, as_adm
 def test_automations_page_offers_installed_plugin_types_for_creation(
     app, client, setup_assets, as_admin, monkeypatch
 ):
-    """An installed plugin type can be created from the form, and its source picker searches the sources its generator records under."""
+    """An installed plugin type can be created from the form, and its source picker searches the sources of its own generator class."""
     from flexmeasures.data.automations import register_automation_handler
     from flexmeasures.data.tests.plugins.mock_ingestion import __automation_types__
 
@@ -256,7 +256,7 @@ def test_automations_page_offers_installed_plugin_types_for_creation(
     assert b'<optgroup label="Plugin types">' in response.data
     assert b'<option value="mock-ingestion">Mock ingestion</option>' in response.data
     assert (
-        b'"display_name": "Mock ingestion", "parameters_example": "{\\"value\\": 42.0}", "source_type": "ingestor", "type_id": "mock-ingestion"}'
+        b'"display_name": "Mock ingestion", "parameters_example": "{\\"value\\": 42.0}", "source_model": "MockIngestionGenerator", "source_type": "ingestor", "type_id": "mock-ingestion"}'
         in response.data
     )
 

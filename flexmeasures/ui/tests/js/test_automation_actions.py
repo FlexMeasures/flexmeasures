@@ -21,6 +21,7 @@ PLUGIN_AUTOMATION_TYPES = [
         "source_type": "ingestor",
         "config_example": '{"sensor": "...", "input-sensor": "..."}',
         "parameters_example": '{"value": 42.0}',
+        "source_model": "MockIngestionGenerator",
     }
 ]
 
@@ -58,6 +59,7 @@ def automation_script(
         always_shown_automation_types=["forecasting", "scheduling"],
         plugin_automation_types=PLUGIN_AUTOMATION_TYPES,
         config={"FLEXMEASURES_JOB_TTL": timedelta(days=7)},
+        current_user={"id": 2},
     )
     # An unrendered value would reach the browser as a syntax error, which reads as every check failing at once.
     assert (
