@@ -689,46 +689,73 @@ def test_build_asset_jobs_data_reports_current_status(
     app.queues["scheduling"].empty()
 
 
+def _sensor(unit: str, resolution: timedelta, quantity_type: str | None):
+    """A sensor stand-in, which says it holds stock changes only if asked to (`quantity-type`)."""
+    return SimpleNamespace(
+        unit=unit,
+        event_resolution=resolution,
+        get_attribute=lambda key, default=None: (
+            quantity_type if key == "quantity-type" and quantity_type else default
+        ),
+    )
+
+
 @pytest.mark.parametrize(
-    "posted_unit, sensor_unit, expected_value",
+    "posted_unit, sensor_unit, stock_change, level",
     [
-        ("kWh", "kW", 4),  # a stock change to a flow: 4 kWh in 1 hour is 4 kW
-        ("kW", "kWh", 1),  # a flow to a stock change: 4 kW for 15 minutes is 1 kWh
-        ("kW", "kW", 4),  # a flow to a flow: repeated as it is
-        # a stock change to a stock change: 4 kWh in 1 hour is 1 kWh per 15 minutes
-        ("kWh", "kWh", 1),
-        ("MWh", "kWh", 1000),  # converted first (4000 kWh), then split
-        ("EUR/MWh", "EUR/MWh", 4),  # a price is repeated, not split
+        # a stock change to a flow: 4 kWh in 1 hour is 4 kW, whatever the sensor says
+        ("kWh", "kW", 4, 4),
+        # a flow to a stock change: 4 kW for 15 minutes is 1 kWh
+        ("kW", "kWh", 1, 1),
+        ("kW", "kW", 4, 4),  # a flow to a flow: repeated as it is
+        # energy to energy: split only on a sensor holding stock changes; a level is repeated
+        ("kWh", "kWh", 1, 4),
+        ("MWh", "kWh", 1000, 4000),  # converted first (4000 kWh)
+        ("EUR/MWh", "EUR/MWh", 4, 4),  # a price is repeated, not split
     ],
 )
+@pytest.mark.parametrize("quantity_type", ["stock-change", None])
 def test_convert_and_upsample_one_hourly_value(
-    posted_unit, sensor_unit, expected_value
+    posted_unit, sensor_unit, stock_change, level, quantity_type
 ):
-    """One value of 4, posted for 1 hour to a sensor with a 15-minute resolution."""
+    """One value of 4, posted for 1 hour to a sensor with a 15-minute resolution.
+
+    Without `quantity-type: stock-change`, energy values are taken to be levels (such as state-of-charge targets),
+    as before #2841: they are repeated, not split.
+    """
     data = dict(
         values=[4.0],
         unit=posted_unit,
         duration=timedelta(hours=1),
-        sensor=SimpleNamespace(
-            unit=sensor_unit, event_resolution=timedelta(minutes=15)
-        ),
+        sensor=_sensor(sensor_unit, timedelta(minutes=15), quantity_type),
     )
     data = PostSensorDataSchema.possibly_convert_and_upsample_values(data)
-    assert list(data["values"]) == pytest.approx([expected_value] * 4)
+    expected = stock_change if quantity_type == "stock-change" else level
+    assert list(data["values"]) == pytest.approx([expected] * 4)
 
 
-def _quarter_hourly_bdf(values: list[float]) -> tb.BeliefsDataFrame:
-    """Four values for the quarter-hours of one hour, recorded by one source at one belief time, as a POST without a horizon gives."""
+def _quarter_hourly_bdf(
+    values: list[float], horizon: bool = False
+) -> tb.BeliefsDataFrame:
+    """Four values for the quarter-hours of one hour, recorded by one source.
+
+    At one belief time, as a POST with a prior (or neither prior nor horizon) gives, or with a belief horizon of 0.
+    """
+    timing = (
+        dict(belief_horizon=timedelta(0))
+        if horizon
+        else dict(belief_time=pd.Timestamp("2026-01-02 00:00", tz="UTC"))
+    )
     return tb.BeliefsDataFrame(
         pd.DataFrame(
             dict(
                 event_start=pd.date_range(
                     "2026-01-01 00:00", periods=len(values), freq="15min", tz="UTC"
                 ),
-                belief_time=pd.Timestamp("2026-01-02 00:00", tz="UTC"),
                 source=tb.BeliefSource(name="test source"),
                 cumulative_probability=0.5,
                 event_value=values,
+                **timing,
             )
         ),
         sensor=tb.Sensor(name="posted", event_resolution=timedelta(minutes=15)),
@@ -736,31 +763,43 @@ def _quarter_hourly_bdf(values: list[float]) -> tb.BeliefsDataFrame:
 
 
 @pytest.mark.parametrize(
-    "posted_unit, sensor_unit, expected_value",
+    "posted_unit, sensor_unit, stock_change, level",
     [
-        # stock changes are summed: 1 kWh in each quarter-hour is 4 kWh in the hour
-        ("kWh", "kWh", 4),
-        # converted per quarter-hour first (1 kW for 15 minutes is 0.25 kWh), then summed
-        ("kW", "kWh", 1),
-        ("MWh", "kWh", 4000),  # converted first (1000 kWh each), then summed
-        ("kW", "kW", 1),  # a flow is averaged
-        ("EUR/MWh", "EUR/MWh", 1),  # a price is averaged
+        # energy to energy: summed only on a sensor holding stock changes; a level is averaged
+        ("kWh", "kWh", 4, 1),
+        # converted per quarter-hour first (1 kW for 15 minutes is 0.25 kWh)
+        ("kW", "kWh", 1, 0.25),
+        ("MWh", "kWh", 4000, 1000),  # converted first (1000 kWh each)
+        ("kW", "kW", 1, 1),  # a flow is averaged
+        ("EUR/MWh", "EUR/MWh", 1, 1),  # a price is averaged
     ],
 )
+@pytest.mark.parametrize("quantity_type", ["stock-change", None])
 def test_convert_and_downsample_four_quarter_hourly_values(
-    posted_unit, sensor_unit, expected_value
+    posted_unit, sensor_unit, stock_change, level, quantity_type
 ):
     """Four values of 1, posted for the quarter-hours of one hour to a sensor with an hourly resolution."""
+    sensor = _sensor(sensor_unit, timedelta(hours=1), quantity_type)
     data = dict(
-        values=[1.0] * 4,
-        unit=posted_unit,
-        duration=timedelta(hours=1),
-        sensor=SimpleNamespace(unit=sensor_unit, event_resolution=timedelta(hours=1)),
+        values=[1.0] * 4, unit=posted_unit, duration=timedelta(hours=1), sensor=sensor
     )
     data = PostSensorDataSchema.possibly_convert_and_upsample_values(data)
     bdf = PostSensorDataSchema.possibly_downsample_bdf(
         _quarter_hourly_bdf(list(data["values"])),
         timedelta(hours=1),
         unit=sensor_unit,
+        sensor=sensor,
     )
-    assert list(bdf["event_value"]) == pytest.approx([expected_value])
+    expected = stock_change if quantity_type == "stock-change" else level
+    assert list(bdf["event_value"]) == pytest.approx([expected])
+
+
+def test_stock_changes_posted_with_a_horizon_are_summed():
+    """Posted with a horizon, each value has its own belief time; summing them still works (it raised NotImplementedError)."""
+    bdf = PostSensorDataSchema.possibly_downsample_bdf(
+        _quarter_hourly_bdf([1.0] * 4, horizon=True),
+        timedelta(hours=1),
+        unit="kWh",
+        sensor=_sensor("kWh", timedelta(hours=1), "stock-change"),
+    )
+    assert list(bdf["event_value"]) == pytest.approx([4])

@@ -344,6 +344,19 @@ class GetSensorDataQuerySchema(
     """Document the actual query parameters for GET /sensors/<id>/data."""
 
 
+def holds_stock_changes(sensor) -> bool:
+    """Whether a sensor's values in an energy unit are changes in stock (energy per interval), rather than levels.
+
+    Only then are they split when upsampled and summed when downsampled; otherwise they are repeated and averaged,
+    which is right for levels such as state-of-charge targets (``soc-minima``, ``soc-maxima``).
+    A sensor says so with the attribute ``quantity-type`` set to ``stock-change`` (see #2924); by default it does not.
+    """
+    get_attribute = getattr(sensor, "get_attribute", None)
+    return (
+        get_attribute is not None and get_attribute("quantity-type") == "stock-change"
+    )
+
+
 class PostSensorDataSchema(SensorDataDescriptionSchema):
     """
     This schema includes data (values) and still describes it.
@@ -467,7 +480,10 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
         data = self.possibly_convert_and_upsample_values(data)
         bdf = self.load_bdf(data)
         bdf = self.possibly_downsample_bdf(
-            bdf, data["sensor"].event_resolution, unit=data["sensor"].unit
+            bdf,
+            data["sensor"].event_resolution,
+            unit=data["sensor"].unit,
+            sensor=data["sensor"],
         )
 
         # Post-load validation against message type
@@ -543,7 +559,9 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
                 from_resolution=inferred_resolution,
                 to_resolution=required_resolution,
             )
-            if is_energy_unit(unit or data["unit"]):
+            if is_energy_unit(unit or data["unit"]) and holds_stock_changes(
+                data["sensor"]
+            ):
                 n = inferred_resolution // required_resolution
                 values = [value / n if value is not None else None for value in values]
             data["values"] = values
@@ -554,26 +572,37 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
         bdf: BeliefsDataFrame,
         required_resolution: timedelta,
         unit: str | None = None,
+        sensor=None,
     ) -> BeliefsDataFrame:
         """
         Downsample the data if needed, to fit the sensor's resolution.
         Marshmallow runs this after validation.
 
-        Values in an energy unit (such as kWh) are taken to be stock changes, as only a sensor with a non-zero resolution
-        is downsampled, so they are summed: 1 kWh in each quarter-hour is 4 kWh in the hour.
-        Anything else, such as a flow (kW) or a price, is averaged.
+        Values in an energy unit (such as kWh) on a sensor that holds stock changes (see `holds_stock_changes`) are summed:
+        1 kWh in each quarter-hour is 4 kWh in the hour.
+        Anything else is averaged, which is right for flows (kW), prices and levels (such as state-of-charge targets).
         This mirrors how `possibly_upsample_values` splits stock changes and repeats anything else.
 
-        :param unit: the unit the values are in at this point (they were converted to the sensor's unit before); by default, they are averaged.
+        :param unit: the unit the values are in at this point (they were converted to the sensor's unit before)
+        :param sensor: the sensor the values are for, which says whether its energy values are stock changes
         """
         if required_resolution == timedelta(hours=0):
             return bdf
 
         if bdf.event_resolution < required_resolution:
-            bdf = bdf.resample_events(
-                required_resolution,
-                method="sum" if unit is not None and is_energy_unit(unit) else "mean",
-            )
+            if (
+                unit is not None
+                and is_energy_unit(unit)
+                and holds_stock_changes(sensor)
+            ):
+                # Summing needs belief times, and one belief per event: posted with a horizon, each value has its own belief time.
+                if "belief_horizon" in bdf.index.names:
+                    bdf = bdf.convert_index_from_belief_horizon_to_time()
+                bdf = bdf.resample_events(
+                    required_resolution, method="sum", keep_only_most_recent_belief=True
+                )
+            else:
+                bdf = bdf.resample_events(required_resolution)
         return bdf
 
     def load_bdf(self, sensor_data: dict) -> BeliefsDataFrame:
