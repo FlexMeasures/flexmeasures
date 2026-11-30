@@ -306,6 +306,8 @@ class AssetCrudUI(FlaskView):
                     type_id=type_id,
                     display_name=handler.display_name,
                     source_type=handler.generator_class.__data_generator_base__,
+                    # Plugin types can share a generator base, and only a source of the type's own generator class can be reused.
+                    source_model=handler.generator_class.__name__,
                 )
                 for type_id, handler in registered_types.items()
                 if handler.generator_class is not None

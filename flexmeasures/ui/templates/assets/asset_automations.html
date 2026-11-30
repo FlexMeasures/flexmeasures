@@ -585,8 +585,11 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     forecasting: "forecaster",
     reporting: "reporter",
   };
+  // A plugin type only accepts a source of its own generator class, and several plugin types can share a source type.
+  const SOURCE_MODEL_PER_AUTOMATION_TYPE = {};
   for (const pluginType of {{ plugin_automation_types | tojson }}) {
     SOURCE_TYPE_PER_AUTOMATION_TYPE[pluginType.type_id] = pluginType.source_type;
+    SOURCE_MODEL_PER_AUTOMATION_TYPE[pluginType.type_id] = pluginType.source_model;
   }
 
   // The types FlexMeasures itself defines; any other type comes from a plugin, which declares its own data generator.
@@ -605,6 +608,10 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     const sourceType = SOURCE_TYPE_PER_AUTOMATION_TYPE[automationType];
     if (sourceType) {
       parameters.append("type", sourceType);
+    }
+    const sourceModel = SOURCE_MODEL_PER_AUTOMATION_TYPE[automationType];
+    if (sourceModel) {
+      parameters.append("model", sourceModel);
     }
     if (searchTerm) {
       parameters.append("filter", searchTerm);

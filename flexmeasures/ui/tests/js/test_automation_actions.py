@@ -19,6 +19,7 @@ PLUGIN_AUTOMATION_TYPES = [
         "type_id": "mock-ingestion",
         "display_name": "Mock ingestion",
         "source_type": "ingestor",
+        "source_model": "MockIngestionGenerator",
     }
 ]
 
