@@ -625,6 +625,32 @@ def test_flex_context_schema_relaxes_soc_constraints_by_default():
     ).magnitude == pytest.approx(1_000_000)
 
 
+@pytest.mark.parametrize(
+    "flex_context, expected_price",
+    [
+        # Relaxed by default, at fifty times the default SoC breach price, so leaving forecast usage or gain out is a last resort.
+        ({}, 50_000_000),
+        # An explicit price is kept.
+        ({"soc-delta-breach-price": "50 EUR/kWh"}, 50_000),
+        # Opting out of SoC relaxation, or of relaxation altogether, applies forecast usage and gain in full.
+        ({"relax-soc-constraints": False}, None),
+        ({"relax-constraints": False}, None),
+        # Opting back in to SoC relaxation brings the default back.
+        ({"relax-constraints": False, "relax-soc-constraints": True}, 50_000_000),
+    ],
+)
+def test_flex_context_schema_prices_leaving_soc_delta_out(flex_context, expected_price):
+    loaded_flex_context = FlexContextSchema().load(
+        {"consumption-price": "1 EUR/MWh", **flex_context}
+    )
+
+    price = loaded_flex_context.get("soc_delta_breach_price")
+    if expected_price is None:
+        assert price is None
+    else:
+        assert price.to("EUR/MWh").magnitude == pytest.approx(expected_price)
+
+
 def test_flex_context_schema_preserves_explicit_soc_breach_prices():
     loaded_flex_context = FlexContextSchema().load(
         {
@@ -2203,3 +2229,24 @@ def test_explicit_device_breach_price_is_not_overwritten():
     # The opposite direction is left alone too:
     # pricing one direction explicitly puts the caller in charge of both, rather than mixing their price with our default.
     assert loaded.get("production_breach_price") is None
+
+
+def test_flex_context_schema_has_no_reaction_fields(db, app):
+    """The reaction rules are opted in per device, in the flex-model, not in the flex-context."""
+    with pytest.raises(ValidationError):
+        FlexContextSchema().load({"response-order": [{"sensor": 1}]})
+
+
+@pytest.mark.parametrize("react", [True, False, None])
+def test_storage_flex_model_react_field(db, app, react):
+    """A device opts in to the reaction rules with the boolean ``react``, which defaults to false, in both flex-model schemas."""
+    flex_model = {"soc-min": "1 MWh"}
+    if react is not None:
+        flex_model["react"] = react
+    for schema in (
+        StorageFlexModelSchema(
+            start=datetime(2026, 6, 1, tzinfo=pytz.utc), sensor=None
+        ),
+        DBStorageFlexModelSchema(),
+    ):
+        assert schema.load(flex_model)["react"] is bool(react)
