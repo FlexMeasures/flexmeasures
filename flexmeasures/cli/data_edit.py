@@ -767,19 +767,27 @@ def resample_sensor_data(
             f"Resampled sensor data for sensor '{sensor.name}': {sensor.id} to {event_resolution} from {sensor.event_resolution}",
         )
 
+        # Update sensor data
+        query = delete(TimedBelief).filter_by(sensor=sensor)
+        if sensor.event_resolution == timedelta(0):
+            if not pd.isnull(event_starts_after):
+                query = query.filter(TimedBelief.event_start >= event_starts_after)
+            if not pd.isnull(event_ends_before):
+                query = query.filter(TimedBelief.event_start <= event_ends_before)
+        else:
+            if not pd.isnull(event_starts_after):
+                query = query.filter(
+                    TimedBelief.event_start
+                    > event_starts_after - sensor.event_resolution
+                )
+            if not pd.isnull(event_ends_before):
+                query = query.filter(TimedBelief.event_start < event_ends_before)
+        db.session.execute(query)
+
         # Update sensor
         sensor.event_resolution = event_resolution
         db.session.add(sensor)
 
-        # Update sensor data
-        query = delete(TimedBelief).filter_by(sensor=sensor)
-        if not pd.isnull(event_starts_after):
-            query = query.filter(TimedBelief.event_start >= event_starts_after)
-        if not pd.isnull(event_ends_before):
-            query = query.filter(
-                TimedBelief.event_start + sensor.event_resolution <= event_ends_before
-            )
-        db.session.execute(query)
         save_to_db(df_resampled, bulk_save_objects=True)
     db.session.commit()
     click.secho("Successfully resampled sensor data.", **MsgStyle.SUCCESS)
