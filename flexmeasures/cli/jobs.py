@@ -105,7 +105,8 @@ def fm_jobs():
     default=None,
     help="Only catch up on a missed run scheduled at most this many minutes ago, counted in real minutes (at most a year)."
     " Older missed runs, and older runs a runner left before queueing any job, are skipped and recorded as such,"
-    " and their automations resume on their next scheduled run. By default, missed runs are caught up however old they are.",
+    " and their automations resume on their next scheduled run. Critical automations are always caught up."
+    " By default, missed runs are caught up however old they are.",
 )
 def run_automations(max_catchup: int | None):
     """
@@ -131,7 +132,7 @@ def run_automations(max_catchup: int | None):
         for skipped in skip_stale_automation_runs(timedelta(minutes=max_catchup), now):
             automation = skipped.automation
             click.secho(
-                f"Automation {automation.id} ('{automation.name}') run {skipped.id}, scheduled for {format_automation_time(automation, skipped.scheduled_at)}, is skipped, as it is more than {max_catchup} minute(s) old.",
+                f"Automation {automation.id} ('{automation.name}') run {skipped.id}, scheduled for {format_automation_time(automation, skipped.scheduled_at)}, is skipped, as it is more than {pluralize('minute', max_catchup, include_count=True)} old.",
                 **MsgStyle.WARN,
             )
     report: list[dict] = []

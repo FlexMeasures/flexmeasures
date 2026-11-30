@@ -223,6 +223,56 @@ def test_stale_unfinished_runs_are_skipped(
         assert run.dispatch_completed_at is None
 
 
+@pytest.mark.parametrize("critical", (False, True))
+def test_critical_automations_are_always_caught_up(
+    fresh_db, automation_factory, critical
+):
+    """The bound skips neither the missed run nor a run left unfinished of a critical automation, as an organisation counts on it."""
+    missed = automation_factory(
+        name="Missed",
+        cronstr="0 8 * * *",
+        timezone_name="UTC",
+        cursor=datetime(2026, 1, 31, 8, 0, tzinfo=timezone.utc),
+    )
+    left_behind = automation_factory(
+        name="Left behind",
+        cronstr="0 9 * * *",
+        timezone_name="UTC",
+        cursor=datetime(2026, 1, 31, 9, 0, tzinfo=timezone.utc),
+    )
+    missed.critical = left_behind.critical = critical
+    # A runner died after claiming the run due at 09:00, before it queued anything.
+    run = claim_due_automation_run(
+        DueAutomation(
+            automation=left_behind,
+            scheduled_at=datetime(2026, 2, 1, 9, 0, tzinfo=timezone.utc),
+            expected_cursor=left_behind.cursor,
+            expected_cronstr=left_behind.cronstr,
+            expected_timezone=left_behind.timezone,
+        )
+    ).run
+    run.claim_expires_at = datetime(2026, 2, 1, 9, 5, tzinfo=timezone.utc)
+    fresh_db.session.commit()
+    # The runner restarts at 11:00 with a bound of an hour, so both runs are older than that.
+    now = datetime(2026, 2, 1, 11, 0, tzinfo=timezone.utc)
+
+    skipped = skip_stale_automation_runs(timedelta(minutes=60), now)
+
+    if critical:
+        assert skipped == []
+        assert [
+            (item.automation.id, item.scheduled_at) for item in get_due_automations(now)
+        ] == [(missed.id, datetime(2026, 2, 1, 8, 0, tzinfo=timezone.utc))]
+        fresh_db.session.refresh(run)
+        assert run.execution_state == "pending"
+    else:
+        assert sorted(skipped_run.automation_id for skipped_run in skipped) == [
+            missed.id,
+            left_behind.id,
+        ]
+        assert "more than 60 minutes old" in skipped[0].last_error_message
+
+
 def test_zero_catchup_keeps_the_run_due_this_minute(fresh_db, automation_factory):
     automation = automation_factory(
         name="On time",

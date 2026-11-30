@@ -64,6 +64,7 @@ from flexmeasures.data.services.data_generators import (
     check_sensor_access,
     resolve_data_generator_sensors,
 )
+from flexmeasures.utils.flexmeasures_inflection import pluralize
 from flexmeasures.utils.time_utils import apply_offset_chain, get_timezone, server_now
 
 AUTOMATION_RUN_CLAIM_LEASE = timedelta(minutes=10)
@@ -378,6 +379,8 @@ def skip_stale_automation_runs(
 
     A run that already queued some of its jobs is left to queue the rest, so that it does not stay half done.
     Runs on demand are asked for, so they are never skipped.
+    Neither are the runs of a critical automation, which are caught up however old they are,
+    as an organisation counts on what it produces.
 
     :returns: The runs that were skipped.
     """
@@ -385,10 +388,16 @@ def skip_stale_automation_runs(
         now = _now_utc()
     now = floor_to_minute(now)
     oldest_allowed = now - max_catchup
-    reason = f"Skipped: it was missed, and is more than {max_catchup // timedelta(minutes=1)} minute(s) old, the most a runner catches up (--max-catchup)."
+    minutes = pluralize(
+        "minute", max_catchup // timedelta(minutes=1), include_count=True
+    )
+    reason = f"Skipped: it was missed, and is more than {minutes} old, the most a runner catches up (--max-catchup)."
     skipped = []
     for due_automation in get_due_automations(now):
-        if due_automation.scheduled_at >= oldest_allowed:
+        if (
+            due_automation.scheduled_at >= oldest_allowed
+            or due_automation.automation.critical
+        ):
             continue
         claimed = claim_due_automation_run(due_automation, owner=owner)
         if claimed is not None:
@@ -399,6 +408,7 @@ def skip_stale_automation_runs(
         .join(Automation)
         .where(
             Automation.active.is_(True),
+            Automation.critical.is_(False),
             AutomationRun.trigger == "schedule",
             AutomationRun.automation_type.in_(AUTOMATION_RUN_RETRIED_TYPES),
             AutomationRun.dispatch_state.in_(AUTOMATION_RUN_RESUMABLE_DISPATCH_STATES),
