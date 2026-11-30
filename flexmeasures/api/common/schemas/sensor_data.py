@@ -367,7 +367,7 @@ def sums_values(sensor, posted_unit: str) -> bool:
     return cell_method == "sum"
 
 
-# How values are aggregated when downsampled, per cell method: an instant (``point``) is taken at the end of each interval.
+# How values are aggregated when downsampled, per cell method: an instant (``point``) keeps the value of the last event in each interval (labelled by its start, such as :45 for an hour of quarter-hours).
 DOWNSAMPLING_METHODS = dict(
     sum="sum", mean="mean", maximum="max", minimum="min", point="last"
 )
