@@ -257,6 +257,11 @@ Specifying a frequency and resolution is redundant for POST requests that contai
 
 When POSTing data, FlexMeasures checks this inferred resolution against the required resolution of the sensors that are posted to.
 If these can't be matched through upsampling or downsampling, an error will occur.
+Values are first converted to the sensor's unit, and then resampled: upsampled values are repeated, and downsampled values are averaged.
+That is right for flows (such as power in kW), prices and levels (such as a state of charge, or state-of-charge targets in kWh).
+For a sensor that records energy per interval (such as a meter's consumption per quarter-hour), set the sensor attribute ``quantity-type`` to ``stock-change``:
+its values in an energy unit are then split when upsampled (4 kWh posted for an hour is 1 kWh in each quarter-hour) and summed when downsampled.
+Values posted in kWh to a sensor in kW are always converted over the posted resolution before they are repeated (4 kWh in an hour is 4 kW in each quarter-hour).
 Off-clock event starts for non-instantaneous sensors are floored to the sensor's resolution by default.
 The sensor attribute ``floor_datetimes_to_resolution`` can be set to ``false`` to keep incoming datetimes unchanged.
 This flooring behaviour is distinct from the existing ``frequency`` sensor attribute, which rounds incoming instantaneous measurements to a configured Pandas frequency.
