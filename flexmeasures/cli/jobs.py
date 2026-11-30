@@ -9,6 +9,7 @@ import random
 import string
 import sys
 from datetime import datetime, timedelta
+from traceback import StackSummary
 from types import TracebackType
 from typing import Callable, Type
 
@@ -40,6 +41,7 @@ from flexmeasures.data.schemas import AssetIdField, SensorIdField
 from flexmeasures.data.schemas.automations import AutomationIdField
 from werkzeug.exceptions import Forbidden
 
+from flexmeasures.data.automations import RunsRefused
 from flexmeasures.data.services.automations import (
     AutomationSensorsUnknown,
     AutomationRunClaimLost,
@@ -47,7 +49,6 @@ from flexmeasures.data.services.automations import (
     floor_to_minute,
     format_automation_time,
     get_dispatchable_automation_runs,
-    run_automation,
     run_automation_chain,
     skip_stale_automation_runs,
 )
@@ -59,7 +60,10 @@ from flexmeasures.data.services.scheduling import handle_scheduling_exception
 from flexmeasures.data.services.forecasting import handle_forecasting_exception
 from flexmeasures.utils.job_utils import work_on_rq
 from flexmeasures.cli.utils import LoggedClickExceptionGroup, MsgStyle
-from flexmeasures.utils.flexmeasures_inflection import join_words_into_a_list
+from flexmeasures.utils.flexmeasures_inflection import (
+    join_words_into_a_list,
+    pluralize,
+)
 from flexmeasures.utils.time_utils import server_now
 from flexmeasures.data.services.utils import (
     failed_job_exc_info,
@@ -181,14 +185,24 @@ def run_automations(max_catchup: int | None):
             click.secho(str(e), **MsgStyle.WARN)
         except Exception as e:
             db.session.rollback()
+            # The run records the refusal as it is; only this terminal hears how to take the runs over.
+            reason = _with_run_as_hint(e) if isinstance(e, RunsRefused) else e
             click.secho(
-                f"Automation {automation.id} ('{automation.name}') run {claimed_run.run.id} failed while dispatching attempt {claimed_run.attempt.attempt_no}: {e}",
+                f"Automation {automation.id} ('{automation.name}') run {claimed_run.run.id} failed while dispatching attempt {claimed_run.attempt.attempt_no}: {reason}",
                 **MsgStyle.ERROR,
             )
             n_failed += 1
     if n_failed:
         click.secho(f"{n_run} automation(s) ran, {n_failed} failed.", **MsgStyle.ERROR)
         raise click.exceptions.Exit(1)
+
+
+def _with_run_as_hint(refused: RunsRefused) -> str:
+    """Add to a refused run how to take the runs over from the CLI, which only a terminal needs to hear."""
+    return (
+        f"{refused.refusal} Run it as someone who may with"
+        f" `flexmeasures edit automation --id {refused.automation_id} --run-as <user id>`."
+    )
 
 
 @fm_jobs.command("run-automation")
@@ -266,7 +280,15 @@ def run_one_automation(
         )
         return
     try:
-        returns = run_automation(automation)
+        # Recorded as a run on demand, so that it shows in the run history and counts for when the automation last succeeded.
+        _, returns, _ = run_automation_chain(automation, None)
+    except RunsRefused as e:
+        db.session.rollback()
+        click.secho(
+            f"Automation {automation.id} ('{automation.name}') failed to queue jobs: {_with_run_as_hint(e)}",
+            **MsgStyle.ERROR,
+        )
+        raise click.Abort()
     except (
         NotImplementedError,
         ValueError,
@@ -306,6 +328,13 @@ def _run_automation_chain(
     """Run an automation along with what is upstream or downstream of it, and say what each of them does."""
     try:
         runs, returns, excluded = run_automation_chain(automation, include, exclude)
+    except RunsRefused as e:
+        db.session.rollback()
+        click.secho(
+            f"Automation {automation.id} ('{automation.name}') failed to queue jobs, so the automations waiting for it are skipped: {_with_run_as_hint(e)}",
+            **MsgStyle.ERROR,
+        )
+        raise click.Abort()
     except (
         NotImplementedError,
         ValueError,
@@ -332,7 +361,7 @@ def _run_automation_chain(
     for run in runs:
         db.session.refresh(run)
         n_jobs = (
-            f", with {len(run.job_intents)} job(s)"
+            f", with {pluralize('job', len(run.job_intents), include_count=True)}"
             if run.dispatch_state != "waiting"
             else ""
         )
@@ -1173,7 +1202,7 @@ def handle_exception_by_queue(
     job: Job,
     exc_type: Type[Exception],
     exc_value: Exception,
-    traceback: TracebackType,
+    traceback: TracebackType | StackSummary | None,
 ) -> bool | None:
     """Handle a failed job with the exception handler of the queue the job came from.
 
