@@ -81,6 +81,67 @@ def test_energy_costs_template_validates(app, fresh_db, setup_dummy_asset_fresh_
     reporter_class._parameters_schema.load(prepared_parameters)
 
 
+def test_energy_costs_template_computes_the_costs_of_a_kw_sensor(
+    app, fresh_db, setup_dummy_asset_fresh_db
+):
+    """With a price per kWh, as the template asks for a sensor in kW, the costs come out right."""
+    from flexmeasures.data.models.reporting.profit import ProfitOrLossReporter
+
+    template = get_report_template("energy-costs")
+    asset = fresh_db.session.get(GenericAsset, setup_dummy_asset_fresh_db)
+    price_sensor = Sensor(
+        "price per kWh",
+        generic_asset=asset,
+        event_resolution=timedelta(hours=1),
+        unit="EUR/kWh",
+    )
+    power_sensor = Sensor(
+        "consumption",
+        generic_asset=asset,
+        event_resolution=timedelta(hours=1),
+        unit="kW",
+    )
+    cost_sensor = Sensor(
+        "daily costs",
+        generic_asset=asset,
+        event_resolution=timedelta(days=1),
+        unit="EUR",
+    )
+    source = DataSource("meter and market")
+    fresh_db.session.add_all([price_sensor, power_sensor, cost_sensor, source])
+    fresh_db.session.flush()
+    day = datetime(2023, 4, 10, tzinfo=timezone.utc)
+    fresh_db.session.add_all(
+        [
+            TimedBelief(
+                event_start=day + timedelta(hours=t),
+                belief_time=day - timedelta(days=1),
+                event_value=value,
+                sensor=sensor,
+                source=source,
+            )
+            for t in range(24)
+            # 2 kW of consumption (negative by default) at 0.25 EUR/kWh
+            for sensor, value in ((power_sensor, -2), (price_sensor, 0.25))
+        ]
+    )
+    fresh_db.session.commit()
+
+    config = dict(template["config"], consumption_price_sensor=price_sensor.id)
+    report = ProfitOrLossReporter(config=config).compute(
+        parameters={
+            "input": [{"sensor": power_sensor.id}],
+            "output": [{"sensor": cost_sensor.id}],
+            "start": day.isoformat(),
+            "end": (day + timedelta(days=1)).isoformat(),
+        }
+    )[0]["data"]
+
+    # 48 kWh at 0.25 EUR/kWh, as a positive cost
+    assert len(report) == 1
+    assert report.values[0, 0] == pytest.approx(12)
+
+
 def test_self_consumption_template_validates(app, fresh_db, setup_dummy_data_fresh_db):
     """The self-consumption template validates against the PandasReporter schemas, once sensors are filled in."""
     template = get_report_template("self-consumption")
@@ -777,3 +838,89 @@ def test_self_consumption_is_undefined_without_production(
     assert len(report) == 2
     assert pd.isna(report.values[0, 0])
     assert report.values[1, 0] == pytest.approx(1)
+
+
+def test_daily_templates_record_one_value_per_day_on_meter_data(
+    app, fresh_db, setup_dummy_asset_fresh_db
+):
+    """Meter data has a belief time per value, as each is known at the end of its interval.
+
+    The daily templates then still record one value per day, over the whole day,
+    rather than failing (a summing resample) or recording a partial-day value per belief time (an averaging one).
+    """
+    asset = fresh_db.session.get(GenericAsset, setup_dummy_asset_fresh_db)
+    quarter_hour = timedelta(minutes=15)
+    production = Sensor(
+        "PV meter", generic_asset=asset, event_resolution=quarter_hour, unit="kW"
+    )
+    consumption = Sensor(
+        "consumption meter",
+        generic_asset=asset,
+        event_resolution=quarter_hour,
+        unit="kW",
+    )
+    daily_energy = Sensor(
+        "daily consumption",
+        generic_asset=asset,
+        event_resolution=timedelta(days=1),
+        unit="kWh",
+    )
+    daily_share = Sensor(
+        "daily self-consumption",
+        generic_asset=asset,
+        event_resolution=timedelta(days=1),
+        unit="",
+    )
+    source = DataSource("meter")
+    fresh_db.session.add_all(
+        [production, consumption, daily_energy, daily_share, source]
+    )
+    fresh_db.session.flush()
+    day = datetime(2023, 4, 10, tzinfo=timezone.utc)
+    beliefs = []
+    for t in range(96):
+        event_start = day + t * quarter_hour
+        # 2 kW of PV from 08:00 to 16:00, and 1 kW of consumption all day
+        for sensor, value in (
+            (production, 2 if 32 <= t < 64 else 0),
+            (consumption, 1),
+        ):
+            beliefs.append(
+                TimedBelief(
+                    event_start=event_start,
+                    belief_time=event_start + quarter_hour,
+                    event_value=value,
+                    sensor=sensor,
+                    source=source,
+                )
+            )
+    fresh_db.session.add_all(beliefs)
+    fresh_db.session.commit()
+    window = {"start": day.isoformat(), "end": (day + timedelta(days=1)).isoformat()}
+
+    template = get_report_template("daily-energy")
+    report = PandasReporter(config=template["config"]).compute(
+        parameters={
+            "input": [{"name": "energy", "sensor": consumption.id}],
+            "output": [{"name": "daily-energy", "sensor": daily_energy.id}],
+            **window,
+        }
+    )[0]["data"]
+    # 1 kW for 24 hours
+    assert len(report) == 1
+    assert report.values[0, 0] == pytest.approx(24)
+
+    template = get_report_template("self-consumption")
+    report = PandasReporter(config=template["config"]).compute(
+        parameters={
+            "input": [
+                {"name": "production", "sensor": production.id},
+                {"name": "consumption", "sensor": consumption.id},
+            ],
+            "output": [{"name": "self-consumption", "sensor": daily_share.id}],
+            **window,
+        }
+    )[0]["data"]
+    # Of the 16 kWh produced, 8 kWh is consumed on-site
+    assert len(report) == 1
+    assert report.values[0, 0] == pytest.approx(0.5)
