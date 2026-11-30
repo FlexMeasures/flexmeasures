@@ -65,7 +65,7 @@ from flexmeasures.utils.unit_utils import (
     is_currency_unit,
     is_energy_unit,
 )
-from flexmeasures.data.schemas.attributes import JSON
+from flexmeasures.data.schemas.attributes import JSON, validate_special_attributes
 from flexmeasures.data.schemas.times import (
     DurationField,
     AwareDateTimeField,
@@ -268,7 +268,13 @@ class SensorSchemaMixin(Schema):
                 "which controls whether off-clock datetimes are floored to a "
                 "non-instantaneous sensor's resolution, and `frequency`, which "
                 "rounds incoming instantaneous measurements to a configured "
-                "Pandas frequency."
+                "Pandas frequency. `quantity-type` (`flow`, `stock-change` or `stock`) "
+                "says what the sensor's values are, which decides how data posted at "
+                "another resolution is resampled: stock changes (such as energy per "
+                "interval) are split and summed, flows and stocks (levels, such as a "
+                "state of charge) are repeated and averaged. `resampling-method` (`mean`, "
+                "`sum`, `min`, `max`, `first` or `last`) overrides how values are "
+                "aggregated when downsampled."
             ),
             example='{"consumption_is_positive": true, "floor_datetimes_to_resolution": true}',
         ),
@@ -278,6 +284,13 @@ class SensorSchemaMixin(Schema):
     def validate_unit(self, unit: str, **kwargs):
         if not is_valid_unit(unit):
             raise ValidationError(f"Unit '{unit}' cannot be handled.")
+
+    @validates("attributes")
+    def validate_attributes(self, attributes, **kwargs):
+        """Validate the attributes with a special meaning, such as `quantity-type` and `resampling-method`."""
+        if isinstance(attributes, dict):
+            for key, value in attributes.items():
+                validate_special_attributes(key, value)
 
     @pre_load
     def set_default_timezone(self, data, **kwargs):

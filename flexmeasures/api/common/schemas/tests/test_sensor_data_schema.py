@@ -27,6 +27,7 @@ from flexmeasures.data.services.sensors import (
 )
 from flexmeasures.data.schemas.reporting import StatusSchema
 from flexmeasures.utils.time_utils import as_server_time
+from flexmeasures.utils.unit_utils import is_energy_unit
 
 
 @pytest.mark.parametrize(
@@ -689,14 +690,21 @@ def test_build_asset_jobs_data_reports_current_status(
     app.queues["scheduling"].empty()
 
 
-def _sensor(unit: str, resolution: timedelta, quantity_type: str | None):
-    """A sensor stand-in, which says it holds stock changes only if asked to (`quantity-type`)."""
+def _sensor(
+    unit: str,
+    resolution: timedelta,
+    quantity_type: str | None,
+    resampling_method: str | None = None,
+):
+    """A sensor stand-in, with the attributes `quantity-type` and `resampling-method` only if given."""
+    attributes = {
+        "quantity-type": quantity_type,
+        "resampling-method": resampling_method,
+    }
     return SimpleNamespace(
         unit=unit,
         event_resolution=resolution,
-        get_attribute=lambda key, default=None: (
-            quantity_type if key == "quantity-type" and quantity_type else default
-        ),
+        get_attribute=lambda key, default=None: attributes.get(key) or default,
     )
 
 
@@ -727,7 +735,12 @@ def test_convert_and_upsample_one_hourly_value(
         values=[4.0],
         unit=posted_unit,
         duration=timedelta(hours=1),
-        sensor=_sensor(sensor_unit, timedelta(minutes=15), quantity_type),
+        # Only an energy sensor records stock changes here; a kW or price sensor saying so would be misconfigured.
+        sensor=_sensor(
+            sensor_unit,
+            timedelta(minutes=15),
+            quantity_type if is_energy_unit(sensor_unit) else None,
+        ),
     )
     data = PostSensorDataSchema.possibly_convert_and_upsample_values(data)
     expected = stock_change if quantity_type == "stock-change" else level
@@ -779,7 +792,11 @@ def test_convert_and_downsample_four_quarter_hourly_values(
     posted_unit, sensor_unit, stock_change, level, quantity_type
 ):
     """Four values of 1, posted for the quarter-hours of one hour to a sensor with an hourly resolution."""
-    sensor = _sensor(sensor_unit, timedelta(hours=1), quantity_type)
+    sensor = _sensor(
+        sensor_unit,
+        timedelta(hours=1),
+        quantity_type if is_energy_unit(sensor_unit) else None,
+    )
     data = dict(
         values=[1.0] * 4, unit=posted_unit, duration=timedelta(hours=1), sensor=sensor
     )
@@ -787,7 +804,6 @@ def test_convert_and_downsample_four_quarter_hourly_values(
     bdf = PostSensorDataSchema.possibly_downsample_bdf(
         _quarter_hourly_bdf(list(data["values"])),
         timedelta(hours=1),
-        unit=sensor_unit,
         sensor=sensor,
     )
     expected = stock_change if quantity_type == "stock-change" else level
@@ -799,7 +815,102 @@ def test_stock_changes_posted_with_a_horizon_are_summed():
     bdf = PostSensorDataSchema.possibly_downsample_bdf(
         _quarter_hourly_bdf([1.0] * 4, horizon=True),
         timedelta(hours=1),
-        unit="kWh",
         sensor=_sensor("kWh", timedelta(hours=1), "stock-change"),
     )
     assert list(bdf["event_value"]) == pytest.approx([4])
+
+
+@pytest.mark.parametrize(
+    "quantity_type, posted, expected",
+    [
+        # a level (such as a state-of-charge target) is repeated when upsampled ...
+        ("stock", dict(values=[50.0], duration=timedelta(hours=1)), [50.0] * 4),
+        # ... as when the sensor says nothing
+        (None, dict(values=[50.0], duration=timedelta(hours=1)), [50.0] * 4),
+        # a meter's consumption per interval is split
+        ("stock-change", dict(values=[50.0], duration=timedelta(hours=1)), [12.5] * 4),
+        # also in a unit that is not energy, such as m³ per interval
+        (
+            "stock-change",
+            dict(values=[8.0], duration=timedelta(hours=1), unit="m³"),
+            [2.0] * 4,
+        ),
+    ],
+)
+def test_quantity_type_decides_whether_values_are_split(
+    quantity_type, posted, expected
+):
+    unit = posted.pop("unit", "kWh")
+    data = dict(
+        unit=unit,
+        sensor=_sensor(unit, timedelta(minutes=15), quantity_type),
+        **posted,
+    )
+    data = PostSensorDataSchema.possibly_convert_and_upsample_values(data)
+    assert list(data["values"]) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    "quantity_type, resampling_method, expected",
+    [
+        ("stock", None, 3.0),  # a level is averaged
+        ("stock-change", None, 12.0),  # a stock change is summed
+        ("flow", None, 3.0),  # a flow is averaged
+        ("stock", "last", 4.0),  # such as the state of charge at the end of the hour
+        ("stock", "first", 1.0),
+        (None, "max", 6.0),  # such as the highest wind gust in the hour
+        (None, "min", 1.0),
+    ],
+)
+def test_downsampling_follows_the_sensor(quantity_type, resampling_method, expected):
+    """Four quarter-hourly values posted to an hourly sensor: aggregated as the sensor says."""
+    sensor = _sensor("kWh", timedelta(hours=1), quantity_type, resampling_method)
+    bdf = PostSensorDataSchema.possibly_downsample_bdf(
+        _quarter_hourly_bdf([1.0, 6.0, 1.0, 4.0]), timedelta(hours=1), sensor=sensor
+    )
+    assert list(bdf["event_value"]) == pytest.approx([expected])
+    assert bdf.event_resolution == timedelta(hours=1)
+
+
+def test_a_resampling_method_of_sum_splits_when_upsampling():
+    data = dict(
+        values=[8.0],
+        unit="m³",
+        duration=timedelta(hours=1),
+        sensor=_sensor("m³", timedelta(minutes=15), None, "sum"),
+    )
+    data = PostSensorDataSchema.possibly_convert_and_upsample_values(data)
+    assert list(data["values"]) == pytest.approx([2.0] * 4)
+
+
+def test_a_level_cannot_be_converted_from_a_flow():
+    """kW posted to a kWh sensor that records a level (such as a state of charge) is refused, rather than integrated."""
+    data = dict(
+        values=[4.0],
+        unit="kW",
+        duration=timedelta(hours=1),
+        sensor=_sensor("kWh", timedelta(minutes=15), "stock"),
+    )
+    with pytest.raises(ValidationError, match="quantity-type: stock"):
+        PostSensorDataSchema.possibly_convert_and_upsample_values(data)
+
+
+@pytest.mark.parametrize(
+    "key, value, valid",
+    [
+        ("quantity-type", "stock", True),
+        ("quantity-type", "stock-change", True),
+        ("quantity-type", "flow", True),
+        ("quantity-type", "level", False),
+        ("resampling-method", "max", True),
+        ("resampling-method", "median", False),
+    ],
+)
+def test_quantity_type_and_resampling_method_are_validated(key, value, valid):
+    from flexmeasures.data.schemas.attributes import validate_special_attributes
+
+    if valid:
+        validate_special_attributes(key, value)
+    else:
+        with pytest.raises(ValidationError):
+            validate_special_attributes(key, value)
