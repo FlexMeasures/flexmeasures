@@ -8,6 +8,11 @@ API change log
 v3.0-38 | December xx, 2026
 """"""""""""""""""""""""""""
 
+- ``POST /api/v3_0/sensors/data`` with values in an energy unit at a coarser resolution than the sensor's no longer records them several times too high:
+  values posted in kWh to a kW sensor are converted over the posted resolution before they are repeated (4 kWh in an hour is 4 kW in each quarter-hour),
+  and values posted in kWh to a kWh sensor are split over the sensor's resolution rather than repeated (4 kWh in an hour is 1 kWh in each quarter-hour).
+  An energy value on a sensor with a non-zero resolution is taken to be a change in stock, so a sensor that records a level in kWh at a non-zero resolution
+  (such as 15-minute state-of-charge targets) also gets split values when data is posted to it at a coarser resolution; post such levels at the sensor's own resolution.
 - ``GET /api/v3_0/sources`` accepts ``model``, to list only the sources of one model, such as the data generator class of a plugin automation type, as several plugin types can record under the same source ``type``.
 - ``GET /api/v3_0/assets/<id>/jobs`` accepts ``queue``, to list only the jobs of one queue: ``forecasting``, ``scheduling`` or ``reporting``. On a paginated response, ``num-records`` still counts all jobs, and ``filtered-records`` counts the jobs of that queue.
 
