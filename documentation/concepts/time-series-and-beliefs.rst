@@ -260,9 +260,10 @@ If these can't be matched through upsampling or downsampling, an error will occu
 Values are first converted to the sensor's unit, and then resampled, depending on how each value relates to its interval.
 The sensor attribute ``cell-method`` says so, following the `cell methods of the CF conventions <https://cfconventions.org/Data/cf-conventions/cf-conventions-1.11/cf-conventions.html#cell-methods>`_:
 
-- ``sum``: a change over the interval, such as a meter's consumption per quarter-hour in kWh. Split when upsampled (4 kWh posted for an hour is 1 kWh in each quarter-hour) and summed when downsampled (1 kWh in each quarter-hour is 4 kWh in the hour). For now, only values in an energy unit are split and summed.
-- ``mean`` (the default): a level, such as state-of-charge targets in kWh, a flow, such as power in kW, or a price, such as EUR/MWh. Repeated when upsampled and averaged when downsampled.
-- ``maximum``, ``minimum`` (bounds over the interval, such as the highest wind gust in m/s) and ``point`` (an instant, such as a temperature reading in °C) are recognised, and resampled like ``mean`` for now.
+- ``sum``: a change over the interval, such as a meter's consumption per quarter-hour in kWh (or m³), a ramp in kW, a price change in EUR/MWh or a temperature change in °C. Split when upsampled (4 kWh posted for an hour is 1 kWh in each quarter-hour) and summed when downsampled (1 kWh in each quarter-hour is 4 kWh in the hour).
+- ``mean`` (the default): a level, such as state-of-charge targets in kWh or a price in EUR/MWh, or a flow, such as power in kW or a gas flow in m³/h. Repeated when upsampled and averaged when downsampled.
+- ``maximum`` and ``minimum``: bounds over the interval, such as the highest wind gust in m/s or the lowest temperature in °C. Repeated when upsampled (as bounds for each shorter interval), and the maximum or minimum when downsampled.
+- ``point``: an instant, such as a temperature reading in °C. Repeated when upsampled (interpolating between instants may be offered later), and the last value in each interval when downsampled.
 
 Values in a power unit (such as kW) posted to a sensor in an energy unit (such as kWh) are a change over each interval: each is converted over the posted resolution, and then split or summed (4 kW posted per quarter-hour to an hourly sensor is 4 kWh in the hour).
 That is refused for a sensor whose values are not changes over the interval (such as a state of charge in kWh, ``cell-method: mean``).

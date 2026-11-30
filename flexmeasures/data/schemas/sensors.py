@@ -268,13 +268,14 @@ class SensorSchemaMixin(Schema):
                 "which controls whether off-clock datetimes are floored to a "
                 "non-instantaneous sensor's resolution, and `frequency`, which "
                 "rounds incoming instantaneous measurements to a configured "
-                "Pandas frequency. `quantity-type` (`flow`, `stock-change` or `stock`) "
-                "says what the sensor's values are, which decides how data posted at "
-                "another resolution is resampled: stock changes (such as energy per "
-                "interval) are split and summed, flows and stocks (levels, such as a "
-                "state of charge) are repeated and averaged. `resampling-method` (`mean`, "
-                "`sum`, `min`, `max`, `first` or `last`) overrides how values are "
-                "aggregated when downsampled."
+                "Pandas frequency. `cell-method` (`sum`, `mean`, `maximum`, "
+                "`minimum` or `point`, after the cell methods of the CF conventions) "
+                "says how each value relates to its interval, which decides how data "
+                "posted at another resolution is resampled: changes over the interval "
+                "(`sum`) are split and summed, levels, flows and prices (`mean`, the "
+                "default) are repeated and averaged, bounds (`maximum`, `minimum`) are "
+                "repeated and aggregated by maximum or minimum, and instants (`point`) "
+                "are repeated and the last value per interval is kept."
             ),
             example='{"consumption_is_positive": true, "floor_datetimes_to_resolution": true}',
         ),
@@ -287,7 +288,7 @@ class SensorSchemaMixin(Schema):
 
     @validates("attributes")
     def validate_attributes(self, attributes, **kwargs):
-        """Validate the attributes with a special meaning, such as `quantity-type` and `resampling-method`."""
+        """Validate the attributes with a special meaning, such as `cell-method`."""
         if isinstance(attributes, dict):
             for key, value in attributes.items():
                 validate_special_attributes(key, value)

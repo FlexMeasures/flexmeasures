@@ -49,8 +49,21 @@ def get_cell_method(sensor) -> str | None:
     return cell_method
 
 
+# Sensor attributes with a special meaning whose names are kebab-case, so a snake_case (or otherwise cased) spelling is refused.
+KEBAB_CASE_SPECIAL_ATTRIBUTES = ("cell-method",)
+
+
 def validate_special_attributes(key: str, value: Any):
     """Validate attributes with a special meaning in FlexMeasures."""
+    for special in KEBAB_CASE_SPECIAL_ATTRIBUTES:
+        if key != special and key.replace("_", "-").lower() == special:
+            raise ValidationError(
+                f"Unknown attribute '{key}': did you mean '{special}'? Attributes with a special meaning would otherwise be ignored."
+            )
+    if key == "cell-method" and value not in CELL_METHODS:
+        raise ValidationError(
+            f"Unknown value for 'cell-method' ('{value}'): use one of {', '.join(CELL_METHODS)}."
+        )
     if key == "interpolate":
         # Deferred, because altair is only needed here,
         # so we keep it out of FlexMeasures' eager app-boot import chain.
