@@ -8,6 +8,7 @@ API change log
 v3.0-38 | December xx, 2026
 """"""""""""""""""""""""""""
 
+- ``GET /api/v3_0/sources`` accepts ``model``, to list only the sources of one model, such as the data generator class of a plugin automation type, as several plugin types can record under the same source ``type``.
 - ``GET /api/v3_0/assets/<id>/jobs`` accepts ``queue``, to list only the jobs of one queue: ``forecasting``, ``scheduling`` or ``reporting``. On a paginated response, ``num-records`` still counts all jobs, and ``filtered-records`` counts the jobs of that queue.
 
 **Automations**
