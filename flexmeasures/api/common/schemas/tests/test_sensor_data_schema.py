@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from flexmeasures.api.common.schemas.sensor_data import (
+    downsampling_method,
     sums_values,
     SingleValueField,
     PostSensorDataSchema,
@@ -705,15 +706,20 @@ def _sensor(unit: str, resolution: timedelta, cell_method: str | None):
 @pytest.mark.parametrize(
     "posted_unit, sensor_unit, as_sum, otherwise",
     [
-        # kWh to a kW sensor: converted over the posted hour (4 kW), then repeated
-        ("kWh", "kW", 4, 4),
+        # kWh to a kW sensor: converted over the posted hour (4 kW), then repeated (or split, if the kW are a ramp)
+        ("kWh", "kW", 1, 4),
         # kW to a kWh sensor: repeated, then converted per quarter-hour (1 kWh each), whatever the sensor says
         ("kW", "kWh", 1, 1),
-        ("kW", "kW", 4, 4),  # a flow is repeated
+        ("kW", "kW", 1, 4),  # a flow is repeated; a ramp (sum) is split
         # kWh to a kWh sensor: split only if the sensor records changes over the interval (a meter); a level is repeated
         ("kWh", "kWh", 1, 4),
         ("MWh", "kWh", 1000, 4000),  # converted first (4000 kWh)
-        ("EUR/MWh", "EUR/MWh", 4, 4),  # a price is repeated
+        (
+            "EUR/MWh",
+            "EUR/MWh",
+            1,
+            4,
+        ),  # a price is repeated; a price change (sum) is split
     ],
 )
 @pytest.mark.parametrize("cell_method", ["sum", None])
@@ -722,8 +728,8 @@ def test_convert_and_upsample_one_hourly_value(
 ):
     """One value of 4, posted for 1 hour to a sensor with a 15-minute resolution.
 
-    Without `cell-method: sum`, energy values are taken to be levels (such as state-of-charge targets), as before #2841:
-    they are repeated, not split. Only energy values are split here, so a kW or price sensor saying `sum` makes no difference.
+    Without `cell-method: sum`, values are taken to be levels, flows or prices (such as state-of-charge targets), as before #2841:
+    they are repeated, not split. With it, they are split, in any unit.
     """
     data = dict(
         values=[4.0],
@@ -772,12 +778,12 @@ def _post_finer(values, posted_unit, sensor, horizon=False):
         duration=timedelta(hours=1),
         sensor=sensor,
     )
-    sum_values = sums_values(sensor, posted_unit)
+    method = downsampling_method(sensor, posted_unit)
     data = PostSensorDataSchema.possibly_convert_and_upsample_values(data)
     return PostSensorDataSchema.possibly_downsample_bdf(
         _quarter_hourly_bdf(list(data["values"]), horizon=horizon),
         timedelta(hours=1),
-        sum_values=sum_values,
+        method=method,
     )
 
 
@@ -789,8 +795,13 @@ def _post_finer(values, posted_unit, sensor, horizon=False):
         # kW to a kWh sensor: converted per quarter-hour (1 kW for 15 minutes is 0.25 kWh), then summed, whatever the sensor says
         ("kW", "kWh", 1, 1),
         ("MWh", "kWh", 4000, 1000),  # converted first (1000 kWh each)
-        ("kW", "kW", 1, 1),  # a flow is averaged
-        ("EUR/MWh", "EUR/MWh", 1, 1),  # a price is averaged
+        ("kW", "kW", 4, 1),  # a flow is averaged; a ramp (sum) is summed
+        (
+            "EUR/MWh",
+            "EUR/MWh",
+            4,
+            1,
+        ),  # a price is averaged; a price change (sum) is summed
     ],
 )
 @pytest.mark.parametrize("cell_method", ["sum", None])
@@ -831,3 +842,79 @@ def test_an_unknown_cell_method_is_refused():
     sensor = _sensor("kWh", timedelta(minutes=15), "stock_change")
     with pytest.raises(ValidationError, match="'cell-method'.*sum, mean, maximum"):
         sums_values(sensor, "kWh")
+
+
+@pytest.mark.parametrize(
+    "unit, cell_method, coarser, finer",
+    [
+        # a change over the interval (sum): split when posted coarser, summed when posted finer, in any unit
+        ("kWh", "sum", 1, 12),  # a meter
+        ("m³", "sum", 1, 12),
+        ("kW", "sum", 1, 12),  # a ramp
+        ("EUR/MWh", "sum", 1, 12),  # a price change
+        ("°C", "sum", 1, 12),  # a temperature change
+        # a level (mean): repeated and averaged
+        ("kWh", "mean", 4, 3),  # state-of-charge targets
+        ("EUR/MWh", "mean", 4, 3),  # a price
+        # a flow (mean): repeated and averaged
+        ("kW", "mean", 4, 3),
+        ("m³/h", "mean", 4, 3),
+        # bounds over the interval: repeated, and the maximum or minimum
+        ("m/s", "maximum", 4, 6),  # wind gusts
+        ("°C", "minimum", 4, 1),
+        # an instant: repeated, and the last value in each interval
+        ("°C", "point", 4, 4),
+    ],
+)
+def test_cell_method_examples(unit, cell_method, coarser, finer):
+    """Each example, posted coarser (one value of 4 for an hour, to a 15-minute sensor) and finer (1, 6, 1 and 4 per quarter-hour,
+    to an hourly sensor), in the same unit as the sensor's."""
+    data = dict(
+        values=[4.0],
+        unit=unit,
+        duration=timedelta(hours=1),
+        sensor=_sensor(unit, timedelta(minutes=15), cell_method),
+    )
+    data = PostSensorDataSchema.possibly_convert_and_upsample_values(data)
+    assert list(data["values"]) == pytest.approx([coarser] * 4)
+
+    bdf = _post_finer(
+        [1.0, 6.0, 1.0, 4.0], unit, _sensor(unit, timedelta(hours=1), cell_method)
+    )
+    assert list(bdf["event_value"]) == pytest.approx([finer])
+    assert bdf.event_resolution == timedelta(hours=1)
+
+
+def test_bounds_posted_with_a_horizon_are_aggregated():
+    bdf = _post_finer(
+        [1.0, 6.0, 1.0, 4.0],
+        "m/s",
+        _sensor("m/s", timedelta(hours=1), "maximum"),
+        horizon=True,
+    )
+    assert list(bdf["event_value"]) == pytest.approx([6.0])
+
+
+@pytest.mark.parametrize(
+    "key, value, error",
+    [
+        ("cell-method", "sum", None),
+        ("cell-method", "point", None),
+        ("cell-method", "stock-change", "Unknown value for 'cell-method'"),
+        (
+            "cell_method",
+            "sum",
+            "did you mean 'cell-method'",
+        ),  # a typo in the key is not silently ignored
+        ("Cell-Method", "sum", "did you mean 'cell-method'"),
+        ("consumption_is_positive", True, None),
+    ],
+)
+def test_cell_method_is_validated_as_a_sensor_attribute(key, value, error):
+    from flexmeasures.data.schemas.attributes import validate_special_attributes
+
+    if error is None:
+        validate_special_attributes(key, value)
+    else:
+        with pytest.raises(ValidationError, match=error):
+            validate_special_attributes(key, value)
