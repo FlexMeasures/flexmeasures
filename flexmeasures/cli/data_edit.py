@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from io import TextIOBase
 
 import click
 import pandas as pd
 from flask import current_app as app
 from flask.cli import with_appcontext
+from marshmallow import ValidationError
 import json
-from flexmeasures.data.models.user import Account, Plan
+from flexmeasures.api.common.schemas.users import UserIdField
+from flexmeasures.data.models.user import Account, Plan, User
 from flexmeasures.data.schemas.account import AccountIdField
 from sqlalchemy import delete, select
 
@@ -26,7 +29,14 @@ from flexmeasures.data.schemas.automations import (
     CronField,
 )
 from flexmeasures.data.schemas.times import TimezoneField
-from flexmeasures.data.services.automations import update_automation
+from flexmeasures.data.models.data_sources import DataSource
+from flexmeasures.data.schemas.sources import DataSourceIdField
+from flexmeasures.data.services.automations import (
+    AutomationSensorsUnknown,
+    run_user_problem,
+    update_automation,
+)
+from flexmeasures.data.services.generic_assets import cross_account_parent_warning
 from flexmeasures.data.models.time_series import TimedBelief
 from flexmeasures.data.utils import save_to_db
 from flexmeasures.cli.utils import (
@@ -35,6 +45,7 @@ from flexmeasures.cli.utils import (
     DeprecatedOption,
     DeprecatedOptionsCommand,
     abort,
+    assemble_automation_dependencies,
     validate_rate_limit_cli,
 )
 from flexmeasures.utils.flexmeasures_inflection import pluralize
@@ -98,30 +109,188 @@ def fm_edit_data():
     default=None,
     help="Activate or deactivate the automation.",
 )
+@click.option(
+    "--depends-on",
+    "depends_on",
+    multiple=True,
+    type=AutomationIdField(),
+    help="ID of an automation whose runs each run of this one waits for: its latest run due at or before the run's own time."
+    " Replaces the automations it waited for. Repeat to wait for several automations.",
+)
+@click.option(
+    "--allow-failure-of",
+    "allow_failure_of",
+    multiple=True,
+    type=AutomationIdField(),
+    help="ID of an automation given with --depends-on whose failed (or missed) run should not stop this automation's run."
+    " Repeat for several.",
+)
+@click.option(
+    "--no-dependencies",
+    "no_dependencies",
+    is_flag=True,
+    help="Stop waiting for other automations.",
+)
+@click.option(
+    "--parameters",
+    "parameters_file",
+    required=False,
+    type=click.File("r"),
+    help="Path to a JSON or YAML file with new parameters, replacing the current ones as a whole.",
+)
+@click.option(
+    "--data-generator",
+    "generator_class",
+    required=False,
+    type=click.STRING,
+    help="Class of a new data generator. Leaving out --config keeps the current configuration.",
+)
+@click.option(
+    "--config",
+    "config_file",
+    required=False,
+    type=click.File("r"),
+    help="Path to a JSON or YAML file with a new configuration for the data generator, replacing the current one as a whole."
+    " The automation moves to the data source storing it, and the old data source is left as it is.",
+)
+@click.option(
+    "--source",
+    "source",
+    required=False,
+    type=DataSourceIdField(),
+    help="ID of an existing data source to move the automation to."
+    " Its class and configuration are read from the source, so --data-generator and --config cannot be combined with it.",
+)
+@click.option(
+    "--run-as",
+    "run_as",
+    required=False,
+    type=UserIdField(),
+    help="ID of the user to run the automation as from now on: every run checks that user's access to the asset and its sensors."
+    " See `flexmeasures show automations` for whom it runs as now.",
+)
+@click.option(
+    "--critical/--not-critical",
+    "critical",
+    default=None,
+    help="Mark the automation as critical to your organisation, or no longer critical."
+    " A failed run of a critical automation is handed to the critical-automation-failure hooks.",
+)
+@click.option(
+    "--monitored/--unmonitored",
+    "monitored",
+    default=None,
+    help="Whether `flexmeasures monitor automations` reports the automation's failed runs.",
+)
 def edit_automation(
     automation: Automation,
     name: str | None = None,
     cronstr: str | None = None,
     timezone: str | None = None,
     active: bool | None = None,
+    depends_on: tuple[Automation, ...] = (),
+    allow_failure_of: tuple[Automation, ...] = (),
+    no_dependencies: bool = False,
+    parameters_file: TextIOBase | None = None,
+    generator_class: str | None = None,
+    config_file: TextIOBase | None = None,
+    source: DataSource | None = None,
+    run_as: User | None = None,
+    critical: bool | None = None,
+    monitored: bool | None = None,
 ):
-    """Edit the name, recurrence, timezone or activation status of an automation."""
-    changes = update_automation(
-        automation,
-        name=name,
-        cronstr=cronstr,
-        timezone=timezone,
-        active=active,
-        origin="CLI",
-    )
+    """Edit an automation.
+
+    \b
+    Examples
+      flexmeasures edit automation --id 4 --cron "0 7 * * *"
+      flexmeasures edit automation --id 4 --parameters forecast-parameters.yml
+      flexmeasures edit automation --id 4 --config forecaster-config.yml
+      flexmeasures edit automation --id 4 --run-as 2
+      flexmeasures edit automation --id 4 --depends-on 3
+
+    New parameters, a new data generator or config, or another data source are validated as on creation.
+    A new configuration moves the automation to the data source storing it,
+    because other automations may share the old one, and what was computed under it was computed with its configuration.
+    A schedule automation's data source follows from the asset, so it accepts new --parameters only.
+    The CLI is trusted, so an edit is not checked against anyone's access.
+    Still, an edit of what the automation computes, or of whom it runs as, is refused when that user could not run it,
+    as every run would then be refused; pass --run-as in the same command to run it as someone who may.
+    Other edits only warn about this.
+    """
+    from flexmeasures.cli.data_add import _load_yaml_mapping
+
+    if no_dependencies and (depends_on or allow_failure_of):
+        raise click.UsageError(
+            "--no-dependencies cannot be combined with --depends-on or --allow-failure-of."
+        )
+    if allow_failure_of and not depends_on:
+        raise click.UsageError(
+            "--allow-failure-of needs --depends-on, as it replaces all the automations this one waits for."
+        )
+    if no_dependencies:
+        dependencies: list[dict] | None = []
+    elif depends_on:
+        dependencies = assemble_automation_dependencies(depends_on, allow_failure_of)
+    else:
+        dependencies = None
+    try:
+        changes = update_automation(
+            automation,
+            name=name,
+            cronstr=cronstr,
+            timezone=timezone,
+            active=active,
+            critical=critical,
+            monitored=monitored,
+            parameters=(
+                _load_yaml_mapping(parameters_file, "--parameters")
+                if parameters_file
+                else None
+            ),
+            generator_class=generator_class,
+            config=_load_yaml_mapping(config_file, "--config") if config_file else None,
+            source=source,
+            origin="CLI",
+            run_as_user_id=run_as.id if run_as is not None else None,
+            dependencies=dependencies,
+        )
+    except ValidationError as e:
+        # The messages name the part of the definition at fault, which is not always the parameters.
+        db.session.rollback()
+        abort(f"Invalid automation: {e.messages}")
+    except (AutomationSensorsUnknown, ValueError) as e:
+        db.session.rollback()
+        abort(str(e))
     if not changes:
         click.secho("Nothing to change.", **MsgStyle.WARN)
         return
+    problem = run_user_problem(automation)
+    run_as_hint = f"Run it as someone who may with `flexmeasures edit automation --id {automation.id} --run-as <user id>`."
+    changes_what_runs = run_as is not None or any(
+        given is not None
+        for given in (parameters_file, generator_class, config_file, source)
+    )
+    if problem is not None and changes_what_runs:
+        db.session.rollback()
+        if run_as is not None:
+            abort(
+                f"Automation {automation.id} was not changed, as the user named with --run-as could not run it: {problem}"
+            )
+        abort(
+            f"Automation {automation.id} was not changed, as every run would be refused: {problem}"
+            f" Pass --run-as <user id> in the same command to run it as someone who may."
+        )
     db.session.commit()
     click.secho(
         f"Successfully updated automation '{automation.name}' (ID: {automation.id}): {'; '.join(changes)}.",
         **MsgStyle.SUCCESS,
     )
+    if problem is not None:
+        click.secho(
+            f"Warning: the runs of this automation will be refused: {problem} {run_as_hint}",
+            **MsgStyle.WARN,
+        )
 
 
 # Plan fields which may be cleared back to NULL (meaning: server-wide behaviour applies)
@@ -652,6 +821,10 @@ def transfer_ownership(asset: Asset, new_owner: Account):
             transfer_ownership_recursive(child, account)
 
     transfer_ownership_recursive(asset, new_owner)
+    # Its children move along, but its parent stays where it is.
+    warning = cross_account_parent_warning(asset, asset.parent_asset, new_owner.id)
+    if warning:
+        click.secho(warning, **MsgStyle.WARN)
     click.secho(
         f"Success! Asset `{asset}` ownership was transferred to account `{new_owner}`.",
         **MsgStyle.SUCCESS,
@@ -750,6 +923,9 @@ def transfer_parenthood(
             asset.parent_asset_id = new_parent.id
         AssetAuditLog.add_record(asset, audit_log_message)
         click.secho(success_message, **MsgStyle.SUCCESS)
+        warning = cross_account_parent_warning(asset, new_parent, asset.account_id)
+        if warning:
+            click.secho(warning, **MsgStyle.WARN)
         changed += 1
     if changed == 0:
         click.secho("No assets were updated.", **MsgStyle.WARN)

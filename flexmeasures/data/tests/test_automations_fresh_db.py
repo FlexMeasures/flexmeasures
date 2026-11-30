@@ -15,6 +15,9 @@ from flexmeasures.data.services.automations import resolve_schedule_generator
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
 from flexmeasures.data.models.time_series import Sensor
+from flexmeasures.data.services.automation_failure_hooks import (
+    register_automation_failure_hook,
+)
 from flexmeasures.data.services.automations import (
     get_automations_feeding_sensor,
     get_automation_job_stats,
@@ -198,7 +201,7 @@ def test_a_durable_run_schedules_what_it_was_planned_with(
     run = AutomationRun(
         automation=automation,
         scheduled_at=datetime(2026, 8, 5, 1, 0, tzinfo=timezone.utc),
-        schedule_revision=automation.schedule_revision,
+        revision=automation.revision,
         automation_type=automation.type,
         generator_id=automation.generator_id,
         dispatch_state="claimed",
@@ -242,7 +245,7 @@ def _planned_schedule_run(fresh_db, battery, sequential: bool):
     run = AutomationRun(
         automation=automation,
         scheduled_at=datetime(2026, 8, 5, 1, 0, tzinfo=timezone.utc),
-        schedule_revision=automation.schedule_revision,
+        revision=automation.revision,
         automation_type=automation.type,
         generator_id=automation.generator_id,
         dispatch_state="claimed",
@@ -366,6 +369,9 @@ def test_a_sequential_schedule_run_records_the_devices_it_could_not_schedule(
             "consumption-price": {"sensor": price_sensor_id},
             "production-price": {"sensor": price_sensor_id},
             "site-power-capacity": "1 TW",
+            # Since PR #2920, a soc-usage beyond what the device can deliver is left out at a price, while SoC relaxation is on,
+            # so it is switched off here, to keep this device unschedulable.
+            "relax-soc-constraints": False,
         },
         "flex-model": [
             {
@@ -389,7 +395,7 @@ def test_a_sequential_schedule_run_records_the_devices_it_could_not_schedule(
     run = AutomationRun(
         automation=automation,
         scheduled_at=datetime(2026, 8, 5, 1, 0, tzinfo=timezone.utc),
-        schedule_revision=automation.schedule_revision,
+        revision=automation.revision,
         automation_type=automation.type,
         generator_id=automation.generator_id,
         dispatch_state="claimed",
@@ -1110,7 +1116,7 @@ def _schedule_run(db, automation, parameters) -> AutomationRun:
     run = AutomationRun(
         automation=automation,
         scheduled_at=datetime(2026, 8, 5, 1, 0, tzinfo=timezone.utc),
-        schedule_revision=automation.schedule_revision,
+        revision=automation.revision,
         automation_type=automation.type,
         generator_id=automation.generator_id,
         dispatch_state="claimed",
@@ -1476,3 +1482,113 @@ def test_a_forecast_automation_refuses_a_qualified_sensor_to_forecast(
             parameters=parameters,
         )
     assert '"auto"' in str(refusal.value.messages["parameters"]["sensor"])
+
+
+@pytest.fixture()
+def collected_pages(app):
+    pages = []
+    register_automation_failure_hook(app, pages.append)
+    yield pages
+    app.automation_failure_hooks.remove(pages.append)
+
+
+def test_a_critical_sequential_schedule_run_pages_once_with_the_device_error(
+    collected_pages,
+    fresh_db,
+    app,
+    add_charging_station_assets_fresh_db,
+    add_market_prices_fresh_db,
+    clean_scheduling_redis,
+):
+    """A sequential schedule run with an infeasible device records every job of its chain as failed, and ends.
+
+    The devices after the infeasible one are never scheduled, so their jobs never run to record their own outcome.
+    The run should record them as failed all the same, rather than leave them queued for good,
+    and keep the infeasible device's error as its own.
+    """
+    from flexmeasures.data.services.scheduling import handle_scheduling_exception
+    from flexmeasures.utils.job_utils import work_on_rq
+
+    # A usage above the station's power capacity cannot be met, with SoC relaxation (and so the soc-usage relaxation of PR #2920) off
+    charging_station = add_charging_station_assets_fresh_db["Test charging station"]
+    infeasible_sensor = charging_station.sensors[0]
+    next_sensor = add_charging_station_assets_fresh_db[
+        "Test charging station (bidirectional)"
+    ].sensors[0]
+    price_sensor_id = add_market_prices_fresh_db["epex_da"].id
+    parameters = {
+        "start": "2015-01-02T00:00:00+01:00",
+        "duration": "PT24H",
+        "sequential": True,
+        "flex-context": {
+            "consumption-price": {"sensor": price_sensor_id},
+            "production-price": {"sensor": price_sensor_id},
+            "site-power-capacity": "1 TW",
+            # Since PR #2920, a soc-usage beyond what the device can deliver is left out at a price, while SoC relaxation is on,
+            # so it is switched off here, to keep this device unschedulable.
+            "relax-soc-constraints": False,
+        },
+        "flex-model": [
+            {
+                "sensor": infeasible_sensor.id,
+                "soc-min": 0,
+                "soc-max": 40,
+                "power-capacity": "1 MW",
+                "soc-usage": ["10 MW"],
+            },
+            {"sensor": next_sensor.id, "soc-min": 0, "soc-max": 40},
+        ],
+    }
+    automation = build_schedule_automation(
+        charging_station.parent_asset,
+        name="Nightly charging schedules",
+        cronstr="0 0 * * *",
+        parameters=parameters,
+    )
+    automation.critical = True
+    fresh_db.session.add(automation)
+    fresh_db.session.flush()
+    run = AutomationRun(
+        automation=automation,
+        scheduled_at=datetime(2026, 8, 5, 1, 0, tzinfo=timezone.utc),
+        revision=automation.revision,
+        automation_type=automation.type,
+        generator_id=automation.generator_id,
+        dispatch_state="claimed",
+        execution_state="pending",
+        parameters=parameters,
+        plan={},
+    )
+    fresh_db.session.add(run)
+    fresh_db.session.commit()
+    run_id = run.id
+    run_automation(automation, automation_run=run)
+
+    work_on_rq(app.queues["scheduling"], exc_handler=handle_scheduling_exception)
+
+    fresh_db.session.expire_all()
+    run = fresh_db.session.get(AutomationRun, run_id)
+    intents = {intent.logical_job_key: intent for intent in run.job_intents}
+    assert {key: intent.status for key, intent in intents.items()} == {
+        f"device-{infeasible_sensor.id}": "failed",
+        f"device-{next_sensor.id}": "failed",
+        "wrap-up": "failed",
+    }
+    assert intents[f"device-{infeasible_sensor.id}"].last_error_type == (
+        "InfeasibleProblemException"
+    )
+    # The next device was never scheduled, because of the infeasible one
+    never_scheduled = intents[f"device-{next_sensor.id}"]
+    assert never_scheduled.last_error_type == "UpstreamSchedulingFailure"
+    assert f"sensor {infeasible_sensor.id}" in never_scheduled.last_error_message
+    assert never_scheduled.finished_at is not None
+
+    assert run.execution_state == "failed"
+    assert run.execution_completed_at is not None
+    assert run.last_error_type == "InfeasibleProblemException"
+
+    # The hooks were called once for the run, with the infeasible device's error, not the wrap-up job's report
+    assert len(collected_pages) == 1, [p.error_type for p in collected_pages]
+    page = collected_pages[0]
+    assert page.stage == "execution"
+    assert page.error_type == "InfeasibleProblemException"
