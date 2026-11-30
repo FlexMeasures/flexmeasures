@@ -5,13 +5,39 @@ API change log
 
 .. note:: The FlexMeasures API follows its own versioning scheme. This is also reflected in the URL (e.g. `/api/v3_0`), allowing developers to upgrade at their own pace.
 
-v3.0-37 | December xx, 2026
+v3.0-38 | December xx, 2026
 """"""""""""""""""""""""""""
 
+- Fixed: when a sequential schedule (triggered with ``"sequential": true`` on `/assets/(id)/schedules/trigger <../api/v3_0.html#post--api-v3_0-assets-id-schedules-trigger>`_ (POST)) cannot schedule one of its devices, and the scheduler defines no fallback scheduler, the job whose id was returned now reaches a terminal failed state, rather than staying deferred indefinitely. ``GET /api/v3_0/jobs/<uuid>`` answers such a job with ``422 Unprocessable Entity``, a ``FAILED`` status and a ``message`` naming the device that could not be scheduled, the devices that were consequently not scheduled either, and the devices that were scheduled before it; ``GET /sensors/<id>/schedules/<uuid>`` answers with ``UNKNOWN_SCHEDULE`` and the same reason.
+- ``POST /api/v3_0/sensors/data`` records values in an energy unit in the right amounts when they are posted at another resolution than the sensor's:
+
+  - posted at a coarser resolution, they are no longer recorded several times too high: values posted in kWh to a kW sensor are converted over the posted resolution before they are repeated (4 kWh in an hour is 4 kW in each quarter-hour),
+    and values posted in kWh to a kWh sensor are split over the sensor's resolution rather than repeated (4 kWh in an hour is 1 kWh in each quarter-hour);
+  - posted at a finer resolution, they are no longer recorded several times too low: values in kWh (after conversion, so also kW posted to a kWh sensor) are summed rather than averaged (1 kWh in each quarter-hour is 4 kWh in the hour).
+
+  An energy value on a sensor with a non-zero resolution is taken to be a change in stock, so a sensor that records a level in kWh at a non-zero resolution
+  (such as 15-minute state-of-charge targets, or the ``soc-minima`` and ``soc-maxima`` of a device) also gets split values when data is posted to it at a coarser resolution, and summed values when posted at a finer one.
+  That is a known wrong interpretation for levels, until a sensor can say what its values are (`issue #2924 <https://www.github.com/FlexMeasures/flexmeasures/issues/2924>`_); until then, post such levels at the sensor's own resolution.
+- ``GET /api/v3_0/sources`` accepts ``model``, to list only the sources of one model, such as the data generator class of a plugin automation type, as several plugin types can record under the same source ``type``.
+- ``GET /api/v3_0/assets/<id>/jobs`` accepts ``queue``, to list only the jobs of one queue: ``forecasting``, ``scheduling`` or ``reporting``. On a paginated response, ``num-records`` still counts all jobs, and ``filtered-records`` counts the jobs of that queue.
+
+**Automations**
+
+- ``POST /api/v3_0/assets/<id>/automations`` and ``PATCH /api/v3_0/assets/<id>/automations/<automation-id>`` accept ``depends-on``, a list like ``[{"automation": 7, "allow-failure": false}]``, to have an automation's runs wait for the latest runs of other automations due at or before their own scheduled time, and automation responses report it, each upstream automation the caller may read coming with its ``name``, ``asset`` and ``asset-name``.
+- ``POST /api/v3_0/assets/<id>/automations/<automation-id>/trigger`` records the run it starts, as a run on demand, so it shows in the automation's run history.
+- ``POST /api/v3_0/assets/<id>/automations/<automation-id>/trigger`` accepts ``with-upstream=true``, to first run the active automations this one waits for, or ``with-downstream=true``, to also run the active automations that wait for this one, in chain order, and ``exclude`` to exclude some of them; the response lists the runs under ``runs`` and the automations that do not run under ``excluded``, each with the reason.
+- Added ``GET /api/v3_0/assets/<id>/automations/<automation-id>/run-plan?include=upstream|downstream``, to see what running an automation along with what is upstream or downstream of it comes down to.
+- Added ``GET /api/v3_0/assets/automations``, to list the automations on public assets (``scope=public``) or every automation the caller may read (``scope=all``), all at once, or one page at a time with ``page`` and ``per-page``.
+- ``GET /api/v3_0/assets/<id>/automations/<automation-id>?include=waited-for-by`` reports ``waited-for-by``, the automations that wait for this one, each with its ``name``, ``asset`` and ``asset-name`` if you may read it.
 - `PATCH /assets/(id)/automations/(id) <../api/v3_0.html#patch--api-v3_0-assets-id-automations-automation-id>`_ also takes ``parameters``, ``data-generator``, ``config`` and ``source``, checked as on creation, against the access of both the user making the change and the user the automation runs as; ``run-as-me`` makes the user making the change the one it runs as instead. A refusal for the user it runs as carries ``reason: run-user-lacks-access``.
 - `POST /assets/(id)/automations/(id)/trigger <../api/v3_0.html#post--api-v3_0-assets-id-automations-automation-id-trigger>`_ answers ``403`` with the same ``reason`` and ``refusal`` when the user the automation runs as may not run it.
 - Automation responses include ``runs-as``, the user whose access every run checks (null for an automation set up through the CLI).
 - `GET /assets/(id)/automations/(id) <../api/v3_0.html#get--api-v3_0-assets-id-automations-automation-id>`_ answers anyone who may read the asset, also where the automation involves a sensor they may not read; such a sensor is listed with its ID only, with ``readable`` false.
+
+v3.0-37 | November 29, 2026
+""""""""""""""""""""""""""""
+
+- New flex-context field ``soc-delta-breach-price``: the price per unit of energy at which the scheduler may leave part of the forecast ``soc-usage`` or ``soc-gain`` unapplied, rather than fail when it would push the state of charge past ``soc-min`` or ``soc-max``. It defaults to 50000 EUR/kWh (in the flex-context's currency) when SoC constraints are relaxed, which they are by default; setting ``relax-soc-constraints`` (or ``relax-constraints``) to ``false`` applies the forecasts in full, as before.
 
 v3.0-36 | November 23, 2026
 """"""""""""""""""""""""""""
