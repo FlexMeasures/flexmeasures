@@ -12,7 +12,8 @@ from importlib.abc import Loader
 from typing import Callable, Type
 import inspect
 from copy import deepcopy
-from traceback import print_tb
+from traceback import StackSummary, print_tb
+from types import TracebackType
 
 
 import click
@@ -1104,6 +1105,7 @@ def make_schedule(  # noqa: C901
     to_save = []
     # On a dry run, nothing is saved, so the outputs say what was computed, and that none of it was saved.
     dry_run_outputs = []
+    reaction_rules: dict = {}
     for result in consumption_schedule:
         if result.get("name") == SCHEDULING_RESULT_KEY:
             scheduling_result_dict = result["data"].to_dict()
@@ -1118,6 +1120,26 @@ def make_schedule(  # noqa: C901
         if rq_job and result.get("name") == "commodity_costs":
             rq_job.meta["scheduler_info"]["commodity_costs"] = result["data"]
             rq_job.save_meta()
+            continue
+        if result.get("name") == "reaction_rule":
+            # Reaction rules are not stored as sensor data;
+            # they are kept in the job meta, so the schedule-serving API can include them in its response.
+            df = result["data"]
+            reaction_rules[result["sensor"].id] = {
+                "start": df.index[0].isoformat(),
+                "resolution": duration_isoformat(pd.to_timedelta(df.index.freq)),
+                "unit": result.get("unit", "MW"),
+                "retrigger-on-band-exit": result.get("retrigger_on_band_exit", True),
+                "react": df["react"].tolist(),
+                "reference": df["reference"].tolist(),
+                "band": [
+                    [
+                        [float(side) for side in power_range]
+                        for power_range in power_ranges
+                    ]
+                    for power_ranges in df["band"]
+                ],
+            }
             continue
         if "sensor" not in result:
             continue
@@ -1179,6 +1201,10 @@ def make_schedule(  # noqa: C901
         output["num-computed-beliefs"] for output in outputs
     )
 
+    if rq_job and reaction_rules:
+        rq_job.meta["reaction_rules"] = reaction_rules
+        rq_job.save_meta()
+
     if not dry_run:
         scheduler.persist_flex_model()
         db.session.commit()
@@ -1218,7 +1244,9 @@ def find_scheduler_class(asset_or_sensor: Asset | Sensor) -> type:
     return scheduler_class
 
 
-def handle_scheduling_exception(job, exc_type, exc_value, traceback):
+def handle_scheduling_exception(
+    job, exc_type, exc_value, traceback: TracebackType | StackSummary | None
+):
     """
     Store exception as job meta data.
     """
@@ -1226,7 +1254,8 @@ def handle_scheduling_exception(job, exc_type, exc_value, traceback):
         "HANDLING RQ SCHEDULING WORKER EXCEPTION: %s:%s\n" % (exc_type, exc_value)
     )
 
-    print_tb(traceback)
+    if isinstance(traceback, TracebackType):
+        print_tb(traceback)
     store_job_exception(job, exc_type, exc_value)
 
 

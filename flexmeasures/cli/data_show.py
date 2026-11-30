@@ -41,6 +41,7 @@ from flexmeasures.data.schemas.times import (
 from flexmeasures.data.services.automations import (
     AutomationSensorsUnknown,
     describe_cronstr,
+    get_automations_waiting_for,
     resolve_automation_sensors,
 )
 from flexmeasures.data.services.time_series import simplify_index
@@ -535,9 +536,11 @@ def list_automations(
                         else f"{automation.type} (plugin unavailable)"
                     ),
                     "yes" if automation.active else "no",
+                    "yes" if automation.critical else "no",
                     "yes" if automation.monitored else "no",
                     automation.cronstr,
                     automation.timezone,
+                    _runs_as(automation),
                 )
                 for automation in automations
             ],
@@ -547,16 +550,28 @@ def list_automations(
                 "Name",
                 "Type",
                 "Active",
+                "Critical",
                 "Monitored",
                 "Cron",
                 "Timezone",
+                "Runs as",
             ],
         )
     )
 
 
+def _runs_as(automation: Automation) -> str:
+    """Name the user whose access every run of the automation checks."""
+    from flexmeasures.data.services.automations import describe_run_user
+
+    if automation.execution_user_id is None:
+        # Set up through the CLI, which is trusted, so its runs check nobody's access.
+        return "nobody (CLI)"
+    return describe_run_user(automation.execution_user_id)
+
+
 def _show_automation(automation: Automation):
-    """Show one automation in detail, including the sensors it reads from and writes to."""
+    """Show one automation in detail, including the automations it waits for and that wait for it, and the sensors it reads and writes."""
     title = f"Automation {automation.id}: {automation.name}"
     click.echo("=" * len(title))
     click.echo(title)
@@ -569,12 +584,14 @@ def _show_automation(automation: Automation):
                 ("Asset", f"{automation.asset.name} (ID: {automation.asset_id})"),
                 ("Type", automation.type),
                 ("Active", "yes" if automation.active else "no"),
+                ("Critical", "yes" if automation.critical else "no"),
                 ("Monitored", "yes" if automation.monitored else "no"),
                 (
                     "Recurrence",
                     f"{automation.cronstr} ({describe_cronstr(automation.cronstr)})",
                 ),
                 ("Timezone", automation.timezone),
+                ("Runs as", _runs_as(automation)),
                 ("Created at", automation.created_at.isoformat()),
                 ("Cursor", automation.cursor.isoformat()),
                 (
@@ -586,6 +603,24 @@ def _show_automation(automation: Automation):
                     ),
                 ),
                 ("Parameters", json.dumps(automation.parameters, indent=4)),
+                (
+                    "Waits for",
+                    # Their recurrence says which of their runs this automation's runs wait for.
+                    "\n".join(
+                        f"{dependency.upstream.name} (ID: {dependency.upstream_id}, {dependency.upstream.cronstr} in {dependency.upstream.timezone})"
+                        + (", also when it fails" if dependency.allow_failure else "")
+                        for dependency in automation.dependencies
+                    )
+                    or "none",
+                ),
+                (
+                    "Waited for by",
+                    "\n".join(
+                        f"{waiting.name} (ID: {waiting.id})"
+                        for waiting in get_automations_waiting_for(automation)
+                    )
+                    or "none",
+                ),
             ],
             headers=["Field", "Value"],
         )
@@ -609,8 +644,8 @@ def _show_automation(automation: Automation):
         )
         return
     for role, header in (
-        ("input_sensors", "Reads from"),
-        ("output_sensors", "Writes to"),
+        ("input_sensors", "Sensors it reads"),
+        ("output_sensors", "Sensors it writes"),
     ):
         click.echo(f"\n{header}:\n")
         if not sensors[role]:
