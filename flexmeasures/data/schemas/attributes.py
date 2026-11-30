@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from typing import Any
 import json
 
@@ -21,6 +23,31 @@ class JSON(fields.Field):
 
     def _serialize(self, value, attr, obj, **kwargs) -> str:
         return json.dumps(value)
+
+
+# How each of a sensor's values relates to its interval (the sensor attribute ``cell-method``),
+# following the cell methods of the CF Conventions (section 7.3, with the method names in Appendix E), such as ``time: sum``:
+# https://cfconventions.org/Data/cf-conventions/cf-conventions-1.11/cf-conventions.html#cell-methods
+# - ``sum``: a change over the interval, such as a meter's kWh per quarter-hour: split when upsampled, summed when downsampled;
+# - ``mean``: a level or a flow, such as state-of-charge targets in kWh or power in kW: repeated and averaged;
+# - ``maximum`` and ``minimum``: bounds over the interval;
+# - ``point``: an instant.
+CELL_METHODS = ("sum", "mean", "maximum", "minimum", "point")
+
+
+def get_cell_method(sensor) -> str | None:
+    """The sensor's cell method (see ``CELL_METHODS``), or None if it does not say.
+
+    :raises ValidationError: if the sensor's ``cell-method`` attribute has an unknown value, so a typo is not mistaken for the default
+    """
+    get_attribute = getattr(sensor, "get_attribute", None)
+    cell_method = get_attribute("cell-method") if get_attribute is not None else None
+    if cell_method is not None and cell_method not in CELL_METHODS:
+        raise ValidationError(
+            f"Sensor {getattr(sensor, 'id', '')} has an unknown value for its attribute 'cell-method' ('{cell_method}'):"
+            f" use one of {', '.join(CELL_METHODS)}."
+        )
+    return cell_method
 
 
 def validate_special_attributes(key: str, value: Any):

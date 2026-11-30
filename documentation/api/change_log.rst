@@ -9,15 +9,15 @@ v3.0-38 | December xx, 2026
 """"""""""""""""""""""""""""
 
 - Fixed: when a sequential schedule (triggered with ``"sequential": true`` on `/assets/(id)/schedules/trigger <../api/v3_0.html#post--api-v3_0-assets-id-schedules-trigger>`_ (POST)) cannot schedule one of its devices, and the scheduler defines no fallback scheduler, the job whose id was returned now reaches a terminal failed state, rather than staying deferred indefinitely. ``GET /api/v3_0/jobs/<uuid>`` answers such a job with ``422 Unprocessable Entity``, a ``FAILED`` status and a ``message`` naming the device that could not be scheduled, the devices that were consequently not scheduled either, and the devices that were scheduled before it; ``GET /sensors/<id>/schedules/<uuid>`` answers with ``UNKNOWN_SCHEDULE`` and the same reason.
-- ``POST /api/v3_0/sensors/data`` records values in an energy unit in the right amounts when they are posted at another resolution than the sensor's:
+- ``POST /api/v3_0/sensors/data`` records values posted at another resolution than the sensor's in the right amounts, depending on the sensor attribute ``cell-method`` (following the CF conventions' cell methods):
 
-  - posted at a coarser resolution, they are no longer recorded several times too high: values posted in kWh to a kW sensor are converted over the posted resolution before they are repeated (4 kWh in an hour is 4 kW in each quarter-hour),
-    and values posted in kWh to a kWh sensor are split over the sensor's resolution rather than repeated (4 kWh in an hour is 1 kWh in each quarter-hour);
-  - posted at a finer resolution, they are no longer recorded several times too low: values in kWh (after conversion, so also kW posted to a kWh sensor) are summed rather than averaged (1 kWh in each quarter-hour is 4 kWh in the hour).
-
-  An energy value on a sensor with a non-zero resolution is taken to be a change in stock, so a sensor that records a level in kWh at a non-zero resolution
-  (such as 15-minute state-of-charge targets, or the ``soc-minima`` and ``soc-maxima`` of a device) also gets split values when data is posted to it at a coarser resolution, and summed values when posted at a finer one.
-  That is a known wrong interpretation for levels, until a sensor can say what its values are (`issue #2924 <https://www.github.com/FlexMeasures/flexmeasures/issues/2924>`_); until then, post such levels at the sensor's own resolution.
+  - ``sum``, for a change over the interval (such as a meter's consumption per quarter-hour in kWh): values in an energy unit are split when posted at a coarser resolution (4 kWh in an hour is 1 kWh in each quarter-hour) and summed when posted at a finer one (1 kWh in each quarter-hour is 4 kWh in the hour);
+  - ``mean`` (the default), for levels (such as state-of-charge targets in kWh), flows (such as kW) and prices: values are repeated and averaged, as before;
+  - ``maximum``, ``minimum`` and ``point`` are recognised, and resampled like ``mean`` for now;
+  - values in a power unit posted to a sensor in an energy unit are converted over the posted resolution and then split or summed (4 kW per quarter-hour to an hourly kWh sensor is 4 kWh), unless the sensor's ``cell-method`` is not ``sum``, in which case they are refused with ``422``;
+  - values in kWh posted to a kW sensor at a coarser resolution are converted over the posted resolution before they are repeated (4 kWh in an hour is 4 kW in each quarter-hour, not 16 kW);
+  - values posted with a ``horizon`` at a finer resolution are aggregated into one value per sensor interval (summing them raised an error, and averaging them left them unaggregated);
+  - an unknown ``cell-method`` on the sensor is refused with ``422``, naming the attribute and its allowed values.
 - ``GET /api/v3_0/sources`` accepts ``model``, to list only the sources of one model, such as the data generator class of a plugin automation type, as several plugin types can record under the same source ``type``.
 - ``GET /api/v3_0/assets/<id>/jobs`` accepts ``queue``, to list only the jobs of one queue: ``forecasting``, ``scheduling`` or ``reporting``. On a paginated response, ``num-records`` still counts all jobs, and ``filtered-records`` counts the jobs of that queue.
 - In a flex-context with commodity contexts (see :ref:`flex_context`), each commodity context now relaxes the constraints of its own devices and site, at its own breach prices (including ``soc-delta-breach-price``) or the default ones, following its own relax flags. Breach prices and relax flags at the top level no longer apply to devices of other commodities than electricity. A device whose commodity has no context relaxes its constraints as a commodity context does by default.
