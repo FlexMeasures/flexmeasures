@@ -6,6 +6,8 @@ from rq.job import JobStatus
 
 from marshmallow import ValidationError
 import pandas as pd
+import timely_beliefs as tb
+from types import SimpleNamespace
 from unittest import mock
 
 from flexmeasures.api.common.schemas.sensor_data import (
@@ -685,3 +687,80 @@ def test_build_asset_jobs_data_reports_current_status(
     assert page[0]["status"] == JobStatus.FAILED
 
     app.queues["scheduling"].empty()
+
+
+@pytest.mark.parametrize(
+    "posted_unit, sensor_unit, expected_value",
+    [
+        ("kWh", "kW", 4),  # a stock change to a flow: 4 kWh in 1 hour is 4 kW
+        ("kW", "kWh", 1),  # a flow to a stock change: 4 kW for 15 minutes is 1 kWh
+        ("kW", "kW", 4),  # a flow to a flow: repeated as it is
+        # a stock change to a stock change: 4 kWh in 1 hour is 1 kWh per 15 minutes
+        ("kWh", "kWh", 1),
+        ("MWh", "kWh", 1000),  # converted first (4000 kWh), then split
+        ("EUR/MWh", "EUR/MWh", 4),  # a price is repeated, not split
+    ],
+)
+def test_convert_and_upsample_one_hourly_value(
+    posted_unit, sensor_unit, expected_value
+):
+    """One value of 4, posted for 1 hour to a sensor with a 15-minute resolution."""
+    data = dict(
+        values=[4.0],
+        unit=posted_unit,
+        duration=timedelta(hours=1),
+        sensor=SimpleNamespace(
+            unit=sensor_unit, event_resolution=timedelta(minutes=15)
+        ),
+    )
+    data = PostSensorDataSchema.possibly_convert_and_upsample_values(data)
+    assert list(data["values"]) == pytest.approx([expected_value] * 4)
+
+
+def _quarter_hourly_bdf(values: list[float]) -> tb.BeliefsDataFrame:
+    """Four values for the quarter-hours of one hour, recorded by one source at one belief time, as a POST without a horizon gives."""
+    return tb.BeliefsDataFrame(
+        pd.DataFrame(
+            dict(
+                event_start=pd.date_range(
+                    "2026-01-01 00:00", periods=len(values), freq="15min", tz="UTC"
+                ),
+                belief_time=pd.Timestamp("2026-01-02 00:00", tz="UTC"),
+                source=tb.BeliefSource(name="test source"),
+                cumulative_probability=0.5,
+                event_value=values,
+            )
+        ),
+        sensor=tb.Sensor(name="posted", event_resolution=timedelta(minutes=15)),
+    )
+
+
+@pytest.mark.parametrize(
+    "posted_unit, sensor_unit, expected_value",
+    [
+        # stock changes are summed: 1 kWh in each quarter-hour is 4 kWh in the hour
+        ("kWh", "kWh", 4),
+        # converted per quarter-hour first (1 kW for 15 minutes is 0.25 kWh), then summed
+        ("kW", "kWh", 1),
+        ("MWh", "kWh", 4000),  # converted first (1000 kWh each), then summed
+        ("kW", "kW", 1),  # a flow is averaged
+        ("EUR/MWh", "EUR/MWh", 1),  # a price is averaged
+    ],
+)
+def test_convert_and_downsample_four_quarter_hourly_values(
+    posted_unit, sensor_unit, expected_value
+):
+    """Four values of 1, posted for the quarter-hours of one hour to a sensor with an hourly resolution."""
+    data = dict(
+        values=[1.0] * 4,
+        unit=posted_unit,
+        duration=timedelta(hours=1),
+        sensor=SimpleNamespace(unit=sensor_unit, event_resolution=timedelta(hours=1)),
+    )
+    data = PostSensorDataSchema.possibly_convert_and_upsample_values(data)
+    bdf = PostSensorDataSchema.possibly_downsample_bdf(
+        _quarter_hourly_bdf(list(data["values"])),
+        timedelta(hours=1),
+        unit=sensor_unit,
+    )
+    assert list(bdf["event_value"]) == pytest.approx([expected_value])
