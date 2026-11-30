@@ -1345,12 +1345,19 @@ class TimedBelief(db.Model, tb.TimedBeliefDBMixin):
                     resolution, keep_only_most_recent_belief=most_recent_beliefs_only
                 )
                 # Workaround (2nd half) for https://github.com/FlexMeasures/flexmeasures/issues/484:
-                # keep every resampled slot that overlaps the window, as the query above keeps every event that does
-                # (one that ends after its start and starts before its end), and skip a bound that was not given.
-                if event_starts_after is not None:
-                    bdf = bdf[bdf.event_ends > event_starts_after]
-                if event_ends_before is not None:
-                    bdf = bdf[bdf.event_starts < event_ends_before]
+                # keep the resampled slots by the same rules the query above keeps events by, skipping a bound that was not given:
+                # a slot with a duration if it overlaps the window (it ends after its start and starts before its end),
+                # an instant (instantaneous data stays instantaneous when resampled) if it is within the window, bounds included.
+                if bdf.event_resolution == timedelta(0):
+                    if event_starts_after is not None:
+                        bdf = bdf[bdf.event_starts >= event_starts_after]
+                    if event_ends_before is not None:
+                        bdf = bdf[bdf.event_starts <= event_ends_before]
+                else:
+                    if event_starts_after is not None:
+                        bdf = bdf[bdf.event_ends > event_starts_after]
+                    if event_ends_before is not None:
+                        bdf = bdf[bdf.event_starts < event_ends_before]
             bdf_dict[bdf.sensor] = bdf
 
         if sum_multiple:
