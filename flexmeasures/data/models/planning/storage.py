@@ -1649,14 +1649,19 @@ class MetaStorageScheduler(Scheduler):
 
             # Let the scheduler leave part of a forecast soc-usage or soc-gain unapplied, at a price,
             # rather than fail when the forecast outruns what the device can deliver.
+            soc_delta_breach_price = self._soc_breach_price(
+                commodity_contexts,
+                inventory.by_index(d).commodity,
+                "soc_delta_breach_price",
+            )
             if (
-                self.flex_context.get("soc_delta_breach_price") is not None
+                soc_delta_breach_price is not None
                 and (soc_gain[d] is not None or soc_usage[d] is not None)
                 and self._soc_relaxation_applies_to(device_stock_key.get(d), sensor_d)
             ):
                 device_constraints[d]["stock delta breach price"] = (
                     get_continuous_series_sensor_or_quantity(
-                        variable_quantity=self.flex_context["soc_delta_breach_price"],
+                        variable_quantity=soc_delta_breach_price,
                         unit=self.flex_context["shared_currency_unit"] + "/MWh",
                         query_window=(start, end),
                         resolution=resolution,
@@ -2260,7 +2265,7 @@ class MetaStorageScheduler(Scheduler):
 
         :param commodity_contexts:  The commodity contexts, as returned by `_get_commodity_contexts`.
         :param commodity:           The commodity of the device.
-        :param field:               Either "soc_minima_breach_price" or "soc_maxima_breach_price".
+        :param field:               One of "soc_minima_breach_price", "soc_maxima_breach_price" and "soc_delta_breach_price".
         :returns:                   The breach price, or None if the SoC constraints stay hard.
         """
         return commodity_contexts.get(commodity, self.flex_context).get(field)
