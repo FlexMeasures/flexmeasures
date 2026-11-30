@@ -43,6 +43,8 @@ from flexmeasures.utils.time_utils import (
 )
 from flexmeasures.utils.unit_utils import (
     convert_units,
+    converts_flow_to_stock,
+    is_energy_unit,
     units_are_convertible,
     is_energy_price_unit,
 )
@@ -458,13 +460,15 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
     @post_load()
     def post_load_sequence(self, data: dict, **kwargs) -> dict[str, BeliefsDataFrame]:
         """
-        If needed, upsample and convert units, then deserialize to a BeliefsDataFrame.
+        If needed, convert units and upsample (in the order that keeps the amounts right, see `possibly_convert_and_upsample_values`),
+        then deserialize to a BeliefsDataFrame, and downsample if needed (summing stock changes, see `possibly_downsample_bdf`).
         Returns a dict with the BDF in it, as that is expected by webargs when used with as_kwargs=True.
         """
-        data = self.possibly_upsample_values(data)
-        data = self.possibly_convert_units(data)
+        data = self.possibly_convert_and_upsample_values(data)
         bdf = self.load_bdf(data)
-        bdf = self.possibly_downsample_bdf(bdf, data["sensor"].event_resolution)
+        bdf = self.possibly_downsample_bdf(
+            bdf, data["sensor"].event_resolution, unit=data["sensor"].unit
+        )
 
         # Post-load validation against message type
         _type = data.get("type", None)
@@ -476,6 +480,25 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
                 raise ValidationError("Prognoses must lie in the future.")
 
         return dict(bdf=bdf)
+
+    @staticmethod
+    def possibly_convert_and_upsample_values(data):
+        """
+        Convert to the sensor's unit and upsample to the sensor's resolution, in the order that keeps the amounts right.
+
+        A flow (say kW posted to a kWh sensor) is repeated first, and each value is then converted over the sensor's resolution.
+        Anything else (say kWh posted to a kW sensor) is converted over the posted resolution first, and then upsampled
+        (see `possibly_upsample_values` for when values are repeated and when they are split).
+        """
+        if converts_flow_to_stock(data["unit"], data["sensor"].unit):
+            data = PostSensorDataSchema.possibly_upsample_values(
+                data, unit=data["unit"]
+            )
+            return PostSensorDataSchema.possibly_convert_units(data)
+        data = PostSensorDataSchema.possibly_convert_units(data)
+        return PostSensorDataSchema.possibly_upsample_values(
+            data, unit=data["sensor"].unit
+        )
 
     @staticmethod
     def possibly_convert_units(data):
@@ -492,10 +515,16 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
         return data
 
     @staticmethod
-    def possibly_upsample_values(data):
+    def possibly_upsample_values(data, unit: str | None = None):
         """
         Upsample the data if needed, to fit to the sensor's resolution.
         Marshmallow runs this after validation.
+
+        Values in an energy unit (such as kWh) at this point are taken to be stock changes, as only a sensor with a non-zero resolution
+        is upsampled (an instantaneous sensor, whose energy values would be stocks, is not), so they are split over the new events:
+        4 kWh in one hour becomes 1 kWh in each quarter-hour. Anything else, such as a flow (kW) or a price, is repeated.
+
+        :param unit: the unit the values are in at this point; by default the posted unit.
         """
         required_resolution = data["sensor"].event_resolution
         if required_resolution == timedelta(hours=0):
@@ -507,27 +536,44 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
         inferred_resolution = data["duration"] / len(data["values"])
 
         # we already know resolutions are compatible (see validation)
-        if inferred_resolution != required_resolution:
-            data["values"] = upsample_values(
+        # Only values posted at a coarser resolution are upsampled; finer ones are downsampled later (see `possibly_downsample_bdf`).
+        if inferred_resolution > required_resolution:
+            values = upsample_values(
                 data["values"],
                 from_resolution=inferred_resolution,
                 to_resolution=required_resolution,
             )
+            if is_energy_unit(unit or data["unit"]):
+                n = inferred_resolution // required_resolution
+                values = [value / n if value is not None else None for value in values]
+            data["values"] = values
         return data
 
     @staticmethod
     def possibly_downsample_bdf(
-        bdf: BeliefsDataFrame, required_resolution: timedelta
+        bdf: BeliefsDataFrame,
+        required_resolution: timedelta,
+        unit: str | None = None,
     ) -> BeliefsDataFrame:
         """
         Downsample the data if needed, to fit the sensor's resolution.
         Marshmallow runs this after validation.
+
+        Values in an energy unit (such as kWh) are taken to be stock changes, as only a sensor with a non-zero resolution
+        is downsampled, so they are summed: 1 kWh in each quarter-hour is 4 kWh in the hour.
+        Anything else, such as a flow (kW) or a price, is averaged.
+        This mirrors how `possibly_upsample_values` splits stock changes and repeats anything else.
+
+        :param unit: the unit the values are in at this point (they were converted to the sensor's unit before); by default, they are averaged.
         """
         if required_resolution == timedelta(hours=0):
             return bdf
 
         if bdf.event_resolution < required_resolution:
-            bdf = bdf.resample_events(required_resolution)
+            bdf = bdf.resample_events(
+                required_resolution,
+                method="sum" if unit is not None and is_energy_unit(unit) else "mean",
+            )
         return bdf
 
     def load_bdf(self, sensor_data: dict) -> BeliefsDataFrame:

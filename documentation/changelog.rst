@@ -37,6 +37,7 @@ Bugfixes
 -----------
 * Saving from the UI's flex-context editor no longer deletes the fields it does not edit, such as ``relax-constraints`` set through the API; in a commodity tab, such fields are now also shown as uneditable [see `PR #2892 <https://www.github.com/FlexMeasures/flexmeasures/pull/2892>`_]
 * Correct the toy tutorial's data source IDs, so that the solar forecast is stored under the forecaster and the reports are computed by the ProfitOrLossReporter, rather than under or by whichever data source happens to have the ID the tutorial named [see `PR #2886 <https://www.github.com/FlexMeasures/flexmeasures/pull/2886>`_]
+* Sensor data in an energy unit posted at another resolution than the sensor's is now recorded in the right amounts: posted coarser, kWh to a kW sensor is converted before it is repeated, and kWh to a kWh sensor is split over the sensor's resolution rather than repeated (it was recorded several times too high); posted finer, kWh (or kW to a kWh sensor) is summed rather than averaged (it was recorded several times too low) [see `PR #2841 <https://www.github.com/FlexMeasures/flexmeasures/pull/2841>`_]
 
 
 v1.1.3 | November 29, 2026
