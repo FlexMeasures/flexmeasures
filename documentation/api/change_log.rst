@@ -8,6 +8,7 @@ API change log
 v3.0-38 | December xx, 2026
 """"""""""""""""""""""""""""
 
+- Fixed: when a sequential schedule (triggered with ``"sequential": true`` on `/assets/(id)/schedules/trigger <../api/v3_0.html#post--api-v3_0-assets-id-schedules-trigger>`_ (POST)) cannot schedule one of its devices, and the scheduler defines no fallback scheduler, the job whose id was returned now reaches a terminal failed state, rather than staying deferred indefinitely. ``GET /api/v3_0/jobs/<uuid>`` answers such a job with ``422 Unprocessable Entity``, a ``FAILED`` status and a ``message`` naming the device that could not be scheduled, the devices that were consequently not scheduled either, and the devices that were scheduled before it; ``GET /sensors/<id>/schedules/<uuid>`` answers with ``UNKNOWN_SCHEDULE`` and the same reason.
 - ``POST /api/v3_0/sensors/data`` records values in an energy unit in the right amounts when they are posted at another resolution than the sensor's:
 
   - posted at a coarser resolution, they are no longer recorded several times too high: values posted in kWh to a kW sensor are converted over the posted resolution before they are repeated (4 kWh in an hour is 4 kW in each quarter-hour),
