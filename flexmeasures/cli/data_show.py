@@ -41,6 +41,7 @@ from flexmeasures.data.schemas.times import (
 from flexmeasures.data.services.automations import (
     AutomationSensorsUnknown,
     describe_cronstr,
+    get_automations_waiting_for,
     resolve_automation_sensors,
 )
 from flexmeasures.data.services.time_series import simplify_index
@@ -535,8 +536,11 @@ def list_automations(
                         else f"{automation.type} (plugin unavailable)"
                     ),
                     "yes" if automation.active else "no",
+                    "yes" if automation.critical else "no",
+                    "yes" if automation.monitored else "no",
                     automation.cronstr,
                     automation.timezone,
+                    _runs_as(automation),
                 )
                 for automation in automations
             ],
@@ -546,15 +550,28 @@ def list_automations(
                 "Name",
                 "Type",
                 "Active",
+                "Critical",
+                "Monitored",
                 "Cron",
                 "Timezone",
+                "Runs as",
             ],
         )
     )
 
 
+def _runs_as(automation: Automation) -> str:
+    """Name the user whose access every run of the automation checks."""
+    from flexmeasures.data.services.automations import describe_run_user
+
+    if automation.execution_user_id is None:
+        # Set up through the CLI, which is trusted, so its runs check nobody's access.
+        return "nobody (CLI)"
+    return describe_run_user(automation.execution_user_id)
+
+
 def _show_automation(automation: Automation):
-    """Show one automation in detail, including the sensors it reads from and writes to."""
+    """Show one automation in detail, including the automations it waits for and that wait for it, and the sensors it reads and writes."""
     title = f"Automation {automation.id}: {automation.name}"
     click.echo("=" * len(title))
     click.echo(title)
@@ -567,11 +584,14 @@ def _show_automation(automation: Automation):
                 ("Asset", f"{automation.asset.name} (ID: {automation.asset_id})"),
                 ("Type", automation.type),
                 ("Active", "yes" if automation.active else "no"),
+                ("Critical", "yes" if automation.critical else "no"),
+                ("Monitored", "yes" if automation.monitored else "no"),
                 (
                     "Recurrence",
                     f"{automation.cronstr} ({describe_cronstr(automation.cronstr)})",
                 ),
                 ("Timezone", automation.timezone),
+                ("Runs as", _runs_as(automation)),
                 ("Created at", automation.created_at.isoformat()),
                 ("Cursor", automation.cursor.isoformat()),
                 (
@@ -583,6 +603,24 @@ def _show_automation(automation: Automation):
                     ),
                 ),
                 ("Parameters", json.dumps(automation.parameters, indent=4)),
+                (
+                    "Waits for",
+                    # Their recurrence says which of their runs this automation's runs wait for.
+                    "\n".join(
+                        f"{dependency.upstream.name} (ID: {dependency.upstream_id}, {dependency.upstream.cronstr} in {dependency.upstream.timezone})"
+                        + (", also when it fails" if dependency.allow_failure else "")
+                        for dependency in automation.dependencies
+                    )
+                    or "none",
+                ),
+                (
+                    "Waited for by",
+                    "\n".join(
+                        f"{waiting.name} (ID: {waiting.id})"
+                        for waiting in get_automations_waiting_for(automation)
+                    )
+                    or "none",
+                ),
             ],
             headers=["Field", "Value"],
         )
@@ -606,8 +644,8 @@ def _show_automation(automation: Automation):
         )
         return
     for role, header in (
-        ("input_sensors", "Reads from"),
-        ("output_sensors", "Writes to"),
+        ("input_sensors", "Sensors it reads"),
+        ("output_sensors", "Sensors it writes"),
     ):
         click.echo(f"\n{header}:\n")
         if not sensors[role]:
@@ -978,7 +1016,7 @@ def chart(
     "timezone",
     type=TimezoneField(),
     required=False,
-    help="Timezone of the data, when exported with --to-file (the terminal plot shows UTC). If not set, defaults to the timezone of the first non-empty sensor.",
+    help="Timezone of the plot, and of the data exported with --to-file. If not set, defaults to the timezone of the first non-empty sensor.",
 )
 @click.option(
     "--to-file",
@@ -1082,7 +1120,7 @@ def plot_beliefs(
         df.columns = [sensor_aliases.get(s.id, s.name) for s in sensors]
 
     # Convert to the requested or default timezone
-    df.index = df.index.tz_convert(get_export_timezone(timezone, filepath, sensors))
+    df.index = df.index.tz_convert(timezone or sensors[0].timezone)
 
     # Build title
     if len(sensors) == 1:
@@ -1098,8 +1136,8 @@ def plot_beliefs(
 
     uniplot.plot(
         ys=[df[col] for col in df.columns],
-        # uniplot shows UTC whatever the timezone, and warns about a timezone-aware index, so it gets UTC without one.
-        xs=[df.index.tz_convert(None) for _ in df.columns],
+        # uniplot labels the axis in the timezone of the index.
+        xs=[df.index for _ in df.columns],
         title=title,
         color=True,
         lines=True,
@@ -1114,26 +1152,6 @@ def plot_beliefs(
         )
         df.to_csv(filepath)
         click.secho("Data saved to file.", **MsgStyle.SUCCESS)
-
-
-def get_export_timezone(
-    timezone: str | None, filepath: str | None, sensors: list[Sensor]
-) -> str:
-    """Find the timezone to export beliefs in, warning when one was given without a file to export to.
-
-    :param timezone:    The timezone given with --timezone, if any.
-    :param filepath:    The file given with --to-file, if any.
-    :param sensors:     The sensors with data, the first of which gives the default timezone.
-    :returns:           The given timezone, or else the timezone of the first sensor.
-    """
-    if timezone is not None and filepath is None:
-        click.secho(
-            "--timezone only applies to the file written with --to-file, as the plot shows UTC.",
-            **MsgStyle.WARN,
-        )
-    if timezone is None:
-        return sensors[0].timezone
-    return timezone
 
 
 def find_duplicates(_list: list, attr: str | None = None) -> list:

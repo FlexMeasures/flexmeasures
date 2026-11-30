@@ -14,12 +14,15 @@
       let icon = asset_icon_map[asset_type.toLowerCase()];
       if (icon === undefined)
         icon = `icon-${asset_type}`
+      // Asset types and names are user-defined, and DataTables inserts these cells as HTML.
+      icon = escapeHtml(icon);
 
       this.name = `
-        <i class="${ icon } left-icon">${ name }</i>
+        <i class="${ icon } left-icon">${ escapeHtml(name) }</i>
       `;
 
       this.id = id;
+      this.asset_type = asset_type;
       this.location = "";
       this.url = `/assets/${id}`
       this.status = `
@@ -31,7 +34,7 @@
       if (account == null) this.owner = "PUBLIC";
       else
         this.owner = `
-          <a href="/accounts/${ account['id'] }" title="View this account">${ account["name"] }</a>
+          <a href="/accounts/${ account['id'] }" title="View this account">${ escapeHtml(account["name"]) }</a>
         `
 
       this.num_sensors = sensors.length;
@@ -48,6 +51,7 @@
       columns: [
         {data: "id", title: "ID", orderable: true},
         {data: "name", title: "Name", orderable: true},
+        {data: "asset_type", title: "Type", orderable: true, render: $.fn.dataTable.render.text()},
         {data: "owner", title: "Account", orderable: true},
         {data: "location", title: "Location", orderable: false},
         {data: "num_sensors", title: "Sensors", orderable: false},

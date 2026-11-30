@@ -30,6 +30,8 @@ import click
 # whose stubs shadow the inline types that click ships itself, and predate both of these (added in click 8.0).
 from click.core import ParameterSource  # type: ignore[attr-defined]
 import getpass
+
+from flask_security.utils import password_length_validator
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy import func, select
 from timely_beliefs.sensors.func_store.knowledge_horizons import x_days_ago_at_y_oclock
@@ -45,10 +47,12 @@ from flexmeasures.cli.utils import (
     DeprecatedOptionsCommand,
     LoggedClickExceptionGroup,
     add_cli_options_from_schema,
+    assemble_automation_dependencies,
     split_commas,
 )
 from flexmeasures.data import db
 from flexmeasures.data.automations import get_automation_handler, get_automation_types
+from flexmeasures.data.models.automations import Automation
 from flexmeasures.data.scripts.data_gen import (
     add_transmission_zone_asset,
     populate_initial_structure,
@@ -74,6 +78,7 @@ from flexmeasures.data.services.reporting import (
 from flexmeasures.data.services.scheduling import make_schedule, create_scheduling_job
 from flexmeasures.data.services.accounts import create_account
 from flexmeasures.data.services.users import create_user
+from flexmeasures.data.services.generic_assets import cross_account_parent_warning
 from flexmeasures.data.models.user import (
     Account,
     AccountRole,
@@ -86,7 +91,7 @@ from flexmeasures.data.models.time_series import (
 )
 from flexmeasures.data.models.data_sources import DataSource, DEFAULT_DATASOURCE_TYPES
 from flexmeasures.data.models.annotations import Annotation, get_or_create_annotation
-from flexmeasures.data.schemas.automations import CronField
+from flexmeasures.data.schemas.automations import AutomationIdField, CronField
 from flexmeasures.data.schemas import (
     AccountIdField,
     AwareDateTimeField,
@@ -449,6 +454,11 @@ def new_user(
     if pwd1 != pwd2:
         click.secho("Passwords do not match!", **MsgStyle.ERROR)
         raise click.Abort()
+    # Hold the password to the same policy as the password forms (SECURITY_PASSWORD_LENGTH_MIN)
+    password_problems = password_length_validator(pwd1)
+    if password_problems:
+        click.secho(" ".join(password_problems), **MsgStyle.ERROR)
+        raise click.Abort()
     created_user = create_user(
         username=username,
         email=email,
@@ -605,6 +615,11 @@ def add_asset(**args):
         )
     db.session.add(generic_asset)
     db.session.flush()
+    warning = cross_account_parent_warning(
+        generic_asset, generic_asset.parent_asset, generic_asset.account_id
+    )
+    if warning:
+        click.secho(warning, **MsgStyle.WARN)
     AssetAuditLog.add_record(
         generic_asset,
         f"Created asset '{generic_asset.name}' ({generic_asset.id}) via CLI.",
@@ -1814,6 +1829,21 @@ def add_forecast(  # noqa: C901
     help="Add this flag to create the automation in deactivated state.",
 )
 @click.option(
+    "--critical",
+    "critical",
+    is_flag=True,
+    help="Add this flag to mark the automation as critical to your organisation."
+    " It changes nothing about how the automation runs or how its failures are retried:"
+    " it decides whether a failed run is handed to the critical-automation-failure hooks,"
+    " where your own business logic can act on it, for instance by paging the engineer on duty.",
+)
+@click.option(
+    "--unmonitored",
+    "unmonitored",
+    is_flag=True,
+    help="Add this flag to keep the automation's failed runs out of `flexmeasures monitor automations`.",
+)
+@click.option(
     "--data-generator",
     "--forecaster",
     "--scheduler",
@@ -1872,6 +1902,24 @@ def add_forecast(  # noqa: C901
     help="How long the period each run covers lasts, as an ISO 8601 duration, such as P1D."
     " For a forecast or schedule automation, the period then starts at the run time, unless --start-offset or --end-offset says otherwise.",
 )
+@click.option(
+    "--depends-on",
+    "depends_on",
+    multiple=True,
+    type=AutomationIdField(),
+    help="ID of an automation whose runs each run of this one waits for: its latest run due at or before the run's own time."
+    " A run queues its jobs once the runs it waits for ended, and is skipped if one of them failed (but see --allow-failure-of)."
+    " The automation waited for may recur on another schedule."
+    " Repeat to wait for several automations.",
+)
+@click.option(
+    "--allow-failure-of",
+    "allow_failure_of",
+    multiple=True,
+    type=AutomationIdField(),
+    help="ID of an automation given with --depends-on whose failed (or missed) run should not stop this automation's run."
+    " Repeat for several.",
+)
 @add_cli_options_from_schema(
     ForecasterParametersSchema(),
     hidden=True,
@@ -1889,10 +1937,14 @@ def add_automation(  # noqa: C901
     timezone: str,
     automation_type: str,
     inactive: bool = False,
+    critical: bool = False,
+    unmonitored: bool = False,
     generator_class: str | None = None,
     source: DataSource | None = None,
     config_file: TextIOBase | None = None,
     parameters_file: TextIOBase | None = None,
+    depends_on: tuple[Automation, ...] = (),
+    allow_failure_of: tuple[Automation, ...] = (),
     **kwargs,
 ):
     """
@@ -1921,6 +1973,9 @@ def add_automation(  # noqa: C901
     Alternatively, pass an existing data source (--source) to reuse the forecaster
     and configuration stored on it.
 
+    An automation that consumes what another automation produces can wait for it (--depends-on),
+    so that each of its runs queues its jobs only once the other automation's latest run due at or before that time ended.
+
     Every forecaster and pipeline option that `flexmeasures add forecast` accepts is accepted here, too,
     but is left out of the help text above to keep it focused on the automation itself;
     run `flexmeasures add forecast --help` to see them.
@@ -1933,6 +1988,7 @@ def add_automation(  # noqa: C901
     except (ValueError, NotImplementedError) as e:
         available = ", ".join(get_automation_types())
         raise click.UsageError(f"{e} Available types: {available}.")
+    dependencies = assemble_automation_dependencies(depends_on, allow_failure_of)
 
     # Only a forecast automation has a default generator:
     # a report automation has to name its reporter, and the service says so, while a schedule automation resolves its own.
@@ -1987,11 +2043,14 @@ def add_automation(  # noqa: C901
             timezone=timezone,
             automation_type=automation_type,
             active=not inactive,
+            critical=critical,
+            monitored=not unmonitored,
             parameters=parameters,
             generator_class=generator_class,
             config=config,
             source=source,
             origin="CLI",
+            dependencies=dependencies,
         )
     except ValidationError as e:
         # The messages name the part of the request at fault, which is not always the parameters.
@@ -2013,7 +2072,8 @@ def add_automation(  # noqa: C901
         click.secho(f"Warning: {warning}", **MsgStyle.WARN)
     db.session.commit()
     click.secho(
-        f"Successfully created {'inactive ' if inactive else ''}automation '{name}' (ID: {automation.id})"
+        f"Successfully created {'inactive ' if inactive else ''}"
+        f"{'critical ' if critical else ''}automation '{name}' (ID: {automation.id})"
         f" for {automation_type} on asset {asset.id}, recurring per cron string '{cronstr}' in timezone '{automation.timezone}'.",
         **MsgStyle.SUCCESS,
     )
