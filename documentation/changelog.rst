@@ -9,6 +9,10 @@ v1.2.0 | December xx, 2026
 
 .. warning:: Python 3.10 is no longer supported. Upgrade to Python 3.11 or 3.12 before upgrading FlexMeasures.
 
+.. warning:: Upgrading to this version requires running ``flexmeasures db upgrade`` (you can create a backup first with ``flexmeasures db-ops dump``).
+             The migrations add automation dependencies, rename the automation's ``schedule_revision`` to ``revision``, flag automations as critical or not monitored,
+             and record runs started on demand, when each automation's recurrence started, and when a failed run was reported by ``flexmeasures monitor automations``.
+
 New features
 -------------
 * The asset listing shows asset types and supports searching and sorting by type [see `PR #2888 <https://www.github.com/FlexMeasures/flexmeasures/pull/2888>`_]
@@ -41,6 +45,7 @@ Bugfixes
 * Sensor data in an energy unit posted at another resolution than the sensor's is now recorded in the right amounts: posted coarser, kWh to a kW sensor is converted before it is repeated, and kWh to a kWh sensor is split over the sensor's resolution rather than repeated (it was recorded several times too high); posted finer, kWh (or kW to a kWh sensor) is summed rather than averaged (it was recorded several times too low) [see `PR #2841 <https://www.github.com/FlexMeasures/flexmeasures/pull/2841>`_]
 * Getting data of a sensor with a non-zero resolution at another resolution (``GET /api/v3_0/sensors/data`` or a chart data request, with ``resolution``) keeps the resampled slots at the edges of the window that overlap it, rather than only those wholly within it, and searching beliefs with a ``resolution`` no longer fails when only one end of the window is given [see `PR #2925 <https://www.github.com/FlexMeasures/flexmeasures/pull/2925>`_ and `issue #484 <https://www.github.com/FlexMeasures/flexmeasures/issues/484>`_]
 * A sequential schedule with a device that cannot be scheduled, by a scheduler without a fallback, now fails with a reason naming that device, the devices it left unscheduled and the ones it did schedule, rather than leaving the job the client polls deferred forever; an automation run of such a schedule records each of those jobs as failed [see `PR #2409 <https://www.github.com/FlexMeasures/flexmeasures/pull/2409>`_]
+* In a flex-context with several commodity contexts, each commodity context now relaxes the constraints of its own devices and site, at its own breach prices or the default ones: SoC breach prices (including ``soc-delta-breach-price``) and device capacity breach prices set in a commodity context are no longer replaced by top-level ones, or ignored in a flex-context passed as a list (as ``flexmeasures add schedule --flex-context`` does), and SoC and site capacities are now relaxed by default there, too; conversely, breach prices set at the top level no longer apply to devices of other commodities than electricity, which now only follow their own commodity context (or, if the flex-context lists none for their commodity, relax their constraints as a commodity context does by default); also, fields at the top level of such a flex-context, including those stored on the asset, now count for its electricity context (where a top-level consumption price without a production price keeps serving as the production price, and a deprecated price sensor is rejected), rather than being ignored when an electricity context is listed, and fields passed for electricity now override those stored on the asset, rather than the other way round [see `PR #2891 <https://www.github.com/FlexMeasures/flexmeasures/pull/2891>`_]
 
 
 v1.1.3 | November 29, 2026
