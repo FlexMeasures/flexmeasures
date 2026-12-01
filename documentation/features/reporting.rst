@@ -282,8 +282,8 @@ the community's forecast above is saved under a ``forecaster``-type source by an
 To list the sources a data generator computed under, whatever their type, use the ``data-generator`` filter of ``GET /api/v3_0/sources``,
 which matches the class name case-insensitively and includes its subclasses.
 For instance, ``data-generator=AggregatorReporter`` lists only the sums, and ``data-generator=Reporter`` every report.
-A reporter can also be set up again from such a source, for instance with ``flexmeasures add report --source <id>``,
-while the forecasting CLI, API and automations refuse it.
+Such a source stores a reporter, not a forecaster, so use it to set up a report, for instance with ``flexmeasures add report --source <id>``;
+the forecasting CLI, API and automations don't accept it.
 
 
 Example: Profits & losses
