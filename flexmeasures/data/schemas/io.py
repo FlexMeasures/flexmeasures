@@ -12,6 +12,7 @@ from flexmeasures.data.schemas.sensors import SensorIdField
 from flexmeasures.data.schemas import AwareDateTimeField, DurationField
 from flexmeasures.data.schemas.sources import DataSourceIdField
 from flexmeasures.data.schemas.account import AccountIdOrListField
+from flexmeasures.data.schemas.utils import SupportsLegacyFieldAliases
 from flexmeasures.utils.bound_utils import bound_validation_errors
 from flask import current_app
 
@@ -21,13 +22,19 @@ class RequiredInput(Schema):
     unit = fields.Str(required=False)
 
 
-class Input(Schema):
+class Input(SupportsLegacyFieldAliases, Schema):
     """
     This schema implements the required fields to perform a TimedBeliefs search
     using the method flexmeasures.data.models.time_series:TimedBelief.search_beliefs.
 
     It includes the field `name`, which is not part of the search query, for later reference of the belief.
+
+    Multiword fields are spelled in kebab-case, such as `source-types`.
+    Their snake_case spelling, such as `source_types`, is still accepted, so that existing reports keep working,
+    but a field given in both spellings is refused.
     """
+
+    refuse_both_spellings = True
 
     name = fields.Str(required=False)
 
@@ -35,28 +42,34 @@ class Input(Schema):
     source = DataSourceIdField()
     sources = fields.List(DataSourceIdField())
 
-    event_starts_after = AwareDateTimeField()
-    event_ends_before = AwareDateTimeField()
+    event_starts_after = AwareDateTimeField(data_key="event-starts-after")
+    event_ends_before = AwareDateTimeField(data_key="event-ends-before")
 
-    belief_time = AwareDateTimeField()
-    beliefs_after = AwareDateTimeField()
+    belief_time = AwareDateTimeField(data_key="belief-time")
+    beliefs_after = AwareDateTimeField(data_key="beliefs-after")
 
-    horizons_at_least = DurationField()
-    horizons_at_most = DurationField()
+    horizons_at_least = DurationField(data_key="horizons-at-least")
+    horizons_at_most = DurationField(data_key="horizons-at-most")
 
-    user_source_ids = fields.List(DataSourceIdField())
-    source_account_ids = AccountIdOrListField()
-    source_types = fields.List(fields.Str())
-    exclude_source_types = fields.List(fields.Str())
-    most_recent_beliefs_only = fields.Boolean()
-    most_recent_events_only = fields.Boolean()
+    user_source_ids = fields.List(DataSourceIdField(), data_key="user-source-ids")
+    source_account_ids = AccountIdOrListField(data_key="source-account-ids")
+    source_types = fields.List(fields.Str(), data_key="source-types")
+    exclude_source_types = fields.List(fields.Str(), data_key="exclude-source-types")
+    most_recent_beliefs_only = fields.Boolean(data_key="most-recent-beliefs-only")
+    most_recent_events_only = fields.Boolean(data_key="most-recent-events-only")
 
-    use_latest_version_per_event = fields.Boolean()
-    one_deterministic_belief_per_event = fields.Boolean()
-    one_deterministic_belief_per_event_per_source = fields.Boolean()
-    most_recent_only = fields.Boolean()
+    use_latest_version_per_event = fields.Boolean(
+        data_key="use-latest-version-per-event"
+    )
+    one_deterministic_belief_per_event = fields.Boolean(
+        data_key="one-deterministic-belief-per-event"
+    )
+    one_deterministic_belief_per_event_per_source = fields.Boolean(
+        data_key="one-deterministic-belief-per-event-per-source"
+    )
+    most_recent_only = fields.Boolean(data_key="most-recent-only")
     resolution = DurationField()
-    sum_multiple = fields.Boolean()
+    sum_multiple = fields.Boolean(data_key="sum-multiple")
 
     lower = fields.Raw(
         required=False,
@@ -121,6 +134,14 @@ class Input(Schema):
     def post_dump_deprecation_warning_source(self, data: dict, **kwargs) -> dict:
         self.print_source_deprecation_warning(data)
         return data
+
+
+# Accept the snake_case spelling of each multiword field, which was the only one up to v1.1.
+Input.legacy_field_aliases = {
+    attribute: field.data_key
+    for attribute, field in Input._declared_fields.items()
+    if field.data_key not in (None, attribute)
+}
 
 
 class Output(Schema):
