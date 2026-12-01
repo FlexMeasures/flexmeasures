@@ -1055,12 +1055,17 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     }
     const name = `${prefix}-${number}`;
     const inputIndex = template.parameters.input.push({ name: name, sensor: "FILL_IN" }) - 1;
+    // An added input takes the sensors the template's own inputs take, which the template states for any input.
+    const firstInput = template.placeholders.find(other => other.section === "parameters" && other.location[0] === "input");
+    const fitting = Object.fromEntries(["unit", "dimension", "same-unit", "compatible-units"]
+      .filter(field => firstInput && field in firstInput).map(field => [field, firstInput[field]]));
     const placeholder = {
       section: "parameters",
       path: `input[${inputIndex}].sensor`,
       location: ["input", inputIndex, "sensor"],
       kind: "sensor",
       label: `Input sensor: ${name}`,
+      ...fitting,
       added: true,
     };
     const index = template.placeholders.push(placeholder) - 1;
@@ -1172,8 +1177,57 @@ An active automation follows its cron recurrence in the timezone shown below. Th
   // How many sensors each sensor search lists at once.
   const MAX_SENSOR_RESULTS = 10;
 
-  function sensorSearchUrl(searchTerm, onThisAsset) {
-    const parameters = new URLSearchParams({ page: "1", "per-page": String(MAX_SENSOR_RESULTS) });
+  // The unit of the sensor picked for a template field, or undefined while none is picked; a sensor without a unit gives "".
+  function pickedSensorUnit(index) {
+    return document.getElementById(`automationTemplatePlaceholder-${index}`)?.dataset.sensorUnit;
+  }
+
+  /* Which sensors the search of a template field offers, as the filters to add to its query.
+     A field whose sensor shares a unit with other fields follows the sensor picked for one of them:
+     in the same unit, for a reporter that takes values as they are, or in a unit converting to it, for one that converts.
+     Until one is picked, and for any other field, it follows the unit or dimension the template says the field takes. */
+  function sensorUnitFilter(template, index) {
+    const placeholder = template.placeholders[index];
+    for (const group of ["same-unit", "compatible-units"]) {
+      if (!placeholder[group]) {
+        continue;
+      }
+      const pickedUnit = template.placeholders
+        .map((other, otherIndex) => (otherIndex !== index && other[group] ? pickedSensorUnit(otherIndex) : undefined))
+        .find(unit => unit !== undefined);
+      if (pickedUnit !== undefined) {
+        // A sensor without a unit cannot be searched for by its unit, so it is matched as dimensionless.
+        return group === "same-unit" && pickedUnit ? { unit: pickedUnit } : { "compatible-unit": pickedUnit || "dimensionless" };
+      }
+    }
+    const unitFilter = {};
+    if (placeholder.unit) {
+      unitFilter["compatible-unit"] = placeholder.unit;
+    }
+    if (placeholder.dimension) {
+      unitFilter["unit-dimension"] = placeholder.dimension;
+    }
+    return unitFilter;
+  }
+
+  // How a sensor search is narrowed, in words, for when it finds nothing, such as "in a unit like kW".
+  function unitFilterText(unitFilter) {
+    const parts = [];
+    if (unitFilter.unit) {
+      parts.push(`in ${unitFilter.unit}`);
+    }
+    if (unitFilter["compatible-unit"]) {
+      parts.push(`in a unit like ${unitFilter["compatible-unit"]}`);
+    }
+    if (unitFilter["unit-dimension"]) {
+      parts.push(`in a unit of ${unitFilter["unit-dimension"]}`);
+    }
+    return parts.join(" and ");
+  }
+
+  // The filters narrowing a sensor search to the sensors whose unit fits, such as {"compatible-unit": "kW"}, are added to its query as they are.
+  function sensorSearchUrl(searchTerm, onThisAsset, unitFilter = {}) {
+    const parameters = new URLSearchParams({ page: "1", "per-page": String(MAX_SENSOR_RESULTS), ...unitFilter });
     if (onThisAsset) {
       parameters.append("asset", assetId);
     } else {
@@ -1191,17 +1245,18 @@ An active automation follows its cron recurrence in the timezone shown below. Th
 
   /* The sensors on this asset and below come first, as a report mostly reads and writes those,
      followed by the others the user may read, such as a public price sensor. */
-  function sensorResultsHtml(onThisAsset, elsewhere) {
+  function sensorResultsHtml(onThisAsset, elsewhere, unitFilter = {}) {
     const seen = new Set(onThisAsset.map(sensor => sensor.id));
     const sensors = onThisAsset.map(sensor => [sensor, true])
       .concat(elsewhere.filter(sensor => !seen.has(sensor.id)).map(sensor => [sensor, false]))
       .slice(0, MAX_SENSOR_RESULTS);
     if (!sensors.length) {
-      return '<div class="list-group-item text-muted">No matching sensors.</div>';
+      const fit = unitFilterText(unitFilter);
+      return `<div class="list-group-item text-muted">No matching sensors${fit ? ` ${esc(fit)}` : ""}.</div>`;
     }
     return sensors.map(([sensor, isOnThisAsset]) =>
       `<button type="button" class="list-group-item list-group-item-action template-sensor-option"
-               data-sensor-id="${sensor.id}" data-label="${esc(sensorLabel(sensor))}">
+               data-sensor-id="${sensor.id}" data-label="${esc(sensorLabel(sensor))}" data-unit="${esc(sensor.unit ?? "")}">
         ${esc(sensorLabel(sensor))}${isOnThisAsset ? ' <small class="text-muted">on this asset</small>' : ""}
       </button>`
     ).join("");
@@ -2495,12 +2550,14 @@ An active automation follows its cron recurrence in the timezone shown below. Th
       window.clearTimeout(sensorSearchTimer);
       sensorSearchTimer = window.setTimeout(function () {
         const searchTerm = input.value.trim();
-        const results = $(input).closest(".template-placeholder").find(".template-sensor-results");
+        const field = $(input).closest(".template-placeholder");
+        const results = field.find(".template-sensor-results");
+        const unitFilter = sensorUnitFilter(selectedReportTemplate(), Number(field.data("index")));
         $.when(
-          $.ajax({ url: sensorSearchUrl(searchTerm, true), method: "GET" }),
-          $.ajax({ url: sensorSearchUrl(searchTerm, false), method: "GET" }),
+          $.ajax({ url: sensorSearchUrl(searchTerm, true, unitFilter), method: "GET" }),
+          $.ajax({ url: sensorSearchUrl(searchTerm, false, unitFilter), method: "GET" }),
         ).then(
-          (onThisAsset, elsewhere) => results.html(sensorResultsHtml(onThisAsset[0].data, elsewhere[0].data)).removeClass("d-none"),
+          (onThisAsset, elsewhere) => results.html(sensorResultsHtml(onThisAsset[0].data, elsewhere[0].data, unitFilter)).removeClass("d-none"),
           (xhr) => results
             .html(`<div class="list-group-item text-danger">Could not search sensors: ${esc(automationAjaxErrorMessage(xhr))}.</div>`)
             .removeClass("d-none"),
@@ -2511,6 +2568,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     $(document).on("input", ".template-sensor-search", function () {
       // Typing over a picked sensor starts a new search, so the field holds no sensor until one is picked again.
       delete this.dataset.sensorId;
+      delete this.dataset.sensorUnit;
       searchSensors(this, 250);
     });
 
@@ -2525,6 +2583,8 @@ An active automation follows its cron recurrence in the timezone shown below. Th
       const input = $(this).closest(".template-placeholder").find(".template-sensor-search")[0];
       input.value = $(this).data("label");
       input.dataset.sensorId = $(this).data("sensor-id");
+      // The unit as it is, not as jQuery would read it, so that a field sharing a unit with this one can search by it.
+      input.dataset.sensorUnit = this.dataset.unit;
       $(this).closest(".template-sensor-results").addClass("d-none").empty();
       // Picking a sensor fills a field as much as typing does, so it makes the form a draft.
       setNewAutomationDraft(true);

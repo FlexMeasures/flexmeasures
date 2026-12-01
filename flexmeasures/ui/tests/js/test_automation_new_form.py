@@ -282,6 +282,92 @@ def test_inputs_can_be_added_to_a_sum_and_weighed(assert_js):
     )
 
 
+# A template as the API describes it whose sensor placeholders say which sensors fit them.
+SELF_CONSUMPTION = {
+    "name": "self-consumption",
+    "description": "Share of produced energy consumed on-site.",
+    "reporter": "PandasReporter",
+    "config": {},
+    "parameters": {
+        "input": [
+            {"name": "production", "sensor": "FILL_IN"},
+            {"name": "consumption", "sensor": "FILL_IN"},
+        ],
+        "output": [{"name": "self-consumption", "sensor": "FILL_IN"}],
+        "start-offset": "-1D,DB",
+        "end-offset": "DB",
+    },
+    "placeholders": [
+        {
+            "section": "parameters",
+            "location": ["input", 0, "sensor"],
+            "kind": "sensor",
+            "label": "Input sensor: production",
+            "unit": "kW",
+            "same-unit": True,
+        },
+        {
+            "section": "parameters",
+            "location": ["input", 1, "sensor"],
+            "kind": "sensor",
+            "label": "Input sensor: consumption",
+            "unit": "kW",
+            "same-unit": True,
+        },
+        {
+            "section": "parameters",
+            "location": ["output", 0, "sensor"],
+            "kind": "sensor",
+            "label": "Output sensor: self-consumption",
+            "dimension": "percentage",
+        },
+    ],
+}
+
+
+def test_sensor_searches_offer_only_sensors_in_a_fitting_unit(assert_js):
+    """Each sensor search asks for the unit or dimension its field takes, and once a sensor is picked, the fields sharing its unit follow it."""
+    assert_js(
+        page_js(
+            "startNewAutomation, showTemplateFields, addTemplateInput, sensorUnitFilter, sensorSearchUrl, sensorResultsHtml, selectedReportTemplate, reportTemplatesByName"
+        )
+        + f"""
+        const choose = (loaded) => {{
+            page.reportTemplatesByName.set(loaded.name, loaded);
+            page.startNewAutomation();
+            const option = document.createElement("option");
+            option.value = loaded.name;
+            field("automationTemplate").appendChild(option);
+            field("automationTemplate").value = loaded.name;
+            page.showTemplateFields();
+            return page.selectedReportTemplate();
+        }};
+        let template = choose({json.dumps(SELF_CONSUMPTION)});
+        eq("a field asks for a unit it converts to", page.sensorUnitFilter(template, 0), {{"compatible-unit": "kW"}});
+        eq("or for a dimension", page.sensorUnitFilter(template, 2), {{"unit-dimension": "percentage"}});
+        check("which the search sends along",
+              new URL(page.sensorSearchUrl("pv", true, page.sensorUnitFilter(template, 0)), "http://x").searchParams.get("compatible-unit") === "kW",
+              page.sensorSearchUrl("pv", true, page.sensorUnitFilter(template, 0)));
+
+        field("automationTemplatePlaceholder-0").dataset.sensorUnit = "MW";
+        eq("a field sharing a unit with a picked sensor asks for that very unit", page.sensorUnitFilter(template, 1), {{unit: "MW"}});
+        eq("the picked field itself still asks for what it takes", page.sensorUnitFilter(template, 0), {{"compatible-unit": "kW"}});
+        field("automationTemplatePlaceholder-0").dataset.sensorUnit = "";
+        eq("a picked sensor without a unit is followed as dimensionless", page.sensorUnitFilter(template, 1), {{"compatible-unit": "dimensionless"}});
+        check("a search that finds nothing says how it was narrowed",
+              page.sensorResultsHtml([], [], {{"compatible-unit": "kW"}}).includes("in a unit like kW"), page.sensorResultsHtml([], [], {{"compatible-unit": "kW"}}));
+
+        const aggregate = {json.dumps(AGGREGATE_SENSORS)};
+        aggregate.placeholders.forEach(placeholder => {{ placeholder["compatible-units"] = true; }});
+        template = choose(aggregate);
+        page.addTemplateInput();
+        eq("an added input takes what the other inputs take", template.placeholders[3]["compatible-units"], true);
+        field("automationTemplatePlaceholder-2").dataset.sensorUnit = "kWh";
+        eq("and follows a picked sensor in a unit converting to its unit", page.sensorUnitFilter(template, 3), {{"compatible-unit": "kWh"}});
+    """
+    )
+
+
 def test_the_template_list_reads_as_words_with_a_summary_on_hover(assert_js):
     """A template is listed by its name without hyphens, with its short summary as the hover text."""
     assert_js(
