@@ -5,13 +5,43 @@ API change log
 
 .. note:: The FlexMeasures API follows its own versioning scheme. This is also reflected in the URL (e.g. `/api/v3_0`), allowing developers to upgrade at their own pace.
 
-v3.0-37 | December xx, 2026
+v3.0-38 | December xx, 2026
 """"""""""""""""""""""""""""
 
+- Fixed: when a sequential schedule (triggered with ``"sequential": true`` on `/assets/(id)/schedules/trigger <../api/v3_0.html#post--api-v3_0-assets-id-schedules-trigger>`_ (POST)) cannot schedule one of its devices, and the scheduler defines no fallback scheduler, the job whose id was returned now reaches a terminal failed state, rather than staying deferred indefinitely. ``GET /api/v3_0/jobs/<uuid>`` answers such a job with ``422 Unprocessable Entity``, a ``FAILED`` status and a ``message`` naming the device that could not be scheduled, the devices that were consequently not scheduled either, and the devices that were scheduled before it; ``GET /sensors/<id>/schedules/<uuid>`` answers with ``UNKNOWN_SCHEDULE`` and the same reason.
+- ``POST /api/v3_0/sensors`` and ``PATCH /api/v3_0/sensors/<id>`` validate the sensor attribute ``cell-method`` (``sum``, ``mean``, ``maximum``, ``minimum`` or ``point``), and refuse misspellings of its name such as ``cell_method``. ``POST /api/v3_0/sensors/data`` resamples by ``cell-method`` in any unit: ``sum`` is split and summed, ``mean`` repeated and averaged, ``maximum`` and ``minimum`` repeated and aggregated by maximum or minimum, and ``point`` repeated, keeping the last value per interval.
+- ``POST /api/v3_0/sensors/data`` records values posted at another resolution than the sensor's in the right amounts, depending on the sensor attribute ``cell-method`` (following the CF conventions' cell methods):
+
+  - ``sum``, for a change over the interval (such as a meter's consumption per quarter-hour in kWh): values in an energy unit are split when posted at a coarser resolution (4 kWh in an hour is 1 kWh in each quarter-hour) and summed when posted at a finer one (1 kWh in each quarter-hour is 4 kWh in the hour);
+  - ``mean`` (the default), for levels (such as state-of-charge targets in kWh), flows (such as kW) and prices: values are repeated and averaged, as before;
+  - ``maximum``, ``minimum`` and ``point`` are recognised, and resampled like ``mean`` for now;
+  - values in a power unit posted to a sensor in an energy unit are converted over the posted resolution and then split or summed (4 kW per quarter-hour to an hourly kWh sensor is 4 kWh), unless the sensor's ``cell-method`` is not ``sum``, in which case they are refused with ``422``;
+  - values in kWh posted to a kW sensor at a coarser resolution are converted over the posted resolution before they are repeated (4 kWh in an hour is 4 kW in each quarter-hour, not 16 kW);
+  - values posted with a ``horizon`` at a finer resolution are aggregated into one value per sensor interval (summing them raised an error, and averaging them left them unaggregated);
+  - an unknown ``cell-method`` on the sensor is refused with ``422``, naming the attribute and its allowed values.
+- ``GET /api/v3_0/sources`` accepts ``model``, to list only the sources of one model, such as the data generator class of a plugin automation type, as several plugin types can record under the same source ``type``.
+- ``GET /api/v3_0/assets/<id>/jobs`` accepts ``queue``, to list only the jobs of one queue: ``forecasting``, ``scheduling`` or ``reporting``. On a paginated response, ``num-records`` still counts all jobs, and ``filtered-records`` counts the jobs of that queue.
+- In a flex-context with commodity contexts (see :ref:`flex_context`), each commodity context now relaxes the constraints of its own devices and site, at its own breach prices (including ``soc-delta-breach-price``) or the default ones, following its own relax flags. Breach prices and relax flags at the top level no longer apply to devices of other commodities than electricity. A device whose commodity has no context relaxes its constraints as a commodity context does by default.
+- Fields at the top level of a flex-context, including the one stored on the asset, now count for a listed electricity context, rather than being ignored. A top-level consumption price without a production price keeps serving as the production price there, while a deprecated ``consumption-price-sensor`` or ``production-price-sensor`` there is rejected (``422``), naming its replacement.
+- A flex-context passed as a list now overrides the fields stored on the asset, like a flex-context passed as a dict does, rather than the other way round.
+
+**Automations**
+
+- ``POST /api/v3_0/assets/<id>/automations`` and ``PATCH /api/v3_0/assets/<id>/automations/<automation-id>`` accept ``depends-on``, a list like ``[{"automation": 7, "allow-failure": false}]``, to have an automation's runs wait for the latest runs of other automations due at or before their own scheduled time, and automation responses report it, each upstream automation the caller may read coming with its ``name``, ``asset`` and ``asset-name``.
+- ``POST /api/v3_0/assets/<id>/automations/<automation-id>/trigger`` records the run it starts, as a run on demand, so it shows in the automation's run history.
+- ``POST /api/v3_0/assets/<id>/automations/<automation-id>/trigger`` accepts ``with-upstream=true``, to first run the active automations this one waits for, or ``with-downstream=true``, to also run the active automations that wait for this one, in chain order, and ``exclude`` to exclude some of them; the response lists the runs under ``runs`` and the automations that do not run under ``excluded``, each with the reason.
+- Added ``GET /api/v3_0/assets/<id>/automations/<automation-id>/run-plan?include=upstream|downstream``, to see what running an automation along with what is upstream or downstream of it comes down to.
+- Added ``GET /api/v3_0/assets/automations``, to list the automations on public assets (``scope=public``) or every automation the caller may read (``scope=all``), all at once, or one page at a time with ``page`` and ``per-page``.
+- ``GET /api/v3_0/assets/<id>/automations/<automation-id>?include=waited-for-by`` reports ``waited-for-by``, the automations that wait for this one, each with its ``name``, ``asset`` and ``asset-name`` if you may read it.
 - `PATCH /assets/(id)/automations/(id) <../api/v3_0.html#patch--api-v3_0-assets-id-automations-automation-id>`_ also takes ``parameters``, ``data-generator``, ``config`` and ``source``, checked as on creation, against the access of both the user making the change and the user the automation runs as; ``run-as-me`` makes the user making the change the one it runs as instead. A refusal for the user it runs as carries ``reason: run-user-lacks-access``.
 - `POST /assets/(id)/automations/(id)/trigger <../api/v3_0.html#post--api-v3_0-assets-id-automations-automation-id-trigger>`_ answers ``403`` with the same ``reason`` and ``refusal`` when the user the automation runs as may not run it.
 - Automation responses include ``runs-as``, the user whose access every run checks (null for an automation set up through the CLI).
 - `GET /assets/(id)/automations/(id) <../api/v3_0.html#get--api-v3_0-assets-id-automations-automation-id>`_ answers anyone who may read the asset, also where the automation involves a sensor they may not read; such a sensor is listed with its ID only, with ``readable`` false.
+
+v3.0-37 | November 29, 2026
+""""""""""""""""""""""""""""
+
+- New flex-context field ``soc-delta-breach-price``: the price per unit of energy at which the scheduler may leave part of the forecast ``soc-usage`` or ``soc-gain`` unapplied, rather than fail when it would push the state of charge past ``soc-min`` or ``soc-max``. It defaults to 50000 EUR/kWh (in the flex-context's currency) when SoC constraints are relaxed, which they are by default; setting ``relax-soc-constraints`` (or ``relax-constraints``) to ``false`` applies the forecasts in full, as before.
 
 v3.0-36 | November 23, 2026
 """"""""""""""""""""""""""""

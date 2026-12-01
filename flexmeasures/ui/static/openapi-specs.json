@@ -3569,7 +3569,7 @@
       },
       "get": {
         "summary": "Get details of one automation defined on an asset.",
-        "description": "In addition to the fields shown when listing automations, the response shows\nthe automation's parameters (forecast parameters or a schedule trigger message),\nthe data source it records under, as its `source` (null for schedule automations), including the configuration its data generator was set up with,\nthe sensors it reads from and writes to,\ndurable run status, and counts of recently created jobs, per job status.\nAnyone who may read the asset sees its automations, also where they involve sensors that this user may not read:\nsuch a sensor is listed with its ID only, its name null and `readable` false.\nNote that jobs in Redis have a limited TTL, so not all past jobs will be counted, while durable run status records queueing attempts and outcomes even after those jobs expire.\nThe cursor is the time of the most recent run the automation committed to, in the automation's own timezone; runs at or before it are never queued again.\nIt advances just before queueing, so it does not indicate that queueing or the forecast itself succeeded.\n",
+        "description": "In addition to the fields shown when listing automations, the response shows\nthe automation's parameters (forecast parameters or a schedule trigger message),\nthe data source it records under, as its `source` (null for schedule automations), including the configuration its data generator was set up with,\nthe sensors it reads from and writes to,\ndurable run status, and counts of recently created jobs, per job status.\nAnyone who may read the asset sees its automations, also where they involve sensors that this user may not read:\nsuch a sensor is listed with its ID only, its name null and `readable` false.\nNote that jobs in Redis have a limited TTL, so not all past jobs will be counted, while durable run status records queueing attempts and outcomes even after those jobs expire.\nThe cursor is the time of the most recent run the automation committed to, in the automation's own timezone; runs at or before it are never queued again.\nIt advances just before queueing, so it does not indicate that queueing or the forecast itself succeeded.\n\nPass `include=waited-for-by` to also list the automations that wait for this one, such as before deleting it.\nThey are looked up across all automations, and one you may not read is listed as a bare ID.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -3592,6 +3592,21 @@
             "description": "ID of the automation.",
             "schema": {
               "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include",
+            "required": false,
+            "description": "Extra fields to include, namely `waited-for-by`.",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "waited-for-by"
+                ]
+              }
             }
           }
         ],
@@ -3705,7 +3720,7 @@
       },
       "patch": {
         "summary": "Update an automation.",
-        "description": "Any subset of the fields can be sent.\n\nChanging the recurrence or the timezone, or reactivating the automation, resets its cursor to just before the minute of the change,\nso runs from before it are not caught up on, while a run due in that very minute still is.\nFlagging an automation as critical, or no longer critical, leaves its cursor as it is, as it does not change which runs are due.\nUnless you are an admin, a new cron expression may not run more often than the minimum interval for the automation's type:\nby default once every 15 minutes, and once an hour for forecasting automations\n(a host can change this with the `FLEXMEASURES_AUTOMATION_MIN_INTERVAL` setting).\n\nNew `parameters`, a new `data-generator` or `config`, or another `source` are validated as on creation, including the access checks on the sensors involved.\nEvery run of the automation checks the access of the user it runs as (`runs-as`: its creator, at first), who stays the same,\nso the sensors involved are checked against the access of both the user making the change and that user.\nWhen that user's access falls short, the 403 response carries `reason: run-user-lacks-access`.\nSet `run-as-me` to have the automation run as the user making the change from then on, instead;\nthe sensors are then checked against that user's access only, and the switch is written to the asset's audit log.\nUse this to take over an automation whose runs are refused, for instance because that user's account was deactivated, or they no longer have access to one of its sensors.\nAn automation set up through the CLI runs as nobody, as the CLI is trusted:\nan edit of it is checked against the access of the user making the change only, and its runs stay unchecked.\nA new `config` replaces the current one as a whole, so it has to repeat any setting to keep.\nIt moves the automation to the data source storing that config, and the old data source is left as it is,\nbecause other automations may share it, and what was computed under it was computed with its config.\nSending a `data-generator` without a `config`, or the other way round, keeps the one left out.\nRuns before and after such a change are kept apart, while which runs are due stays the same.\nA schedule automation's data source follows from the asset, so it accepts new `parameters` only.\n\nRequires permission to add data under the asset.\n",
+        "description": "Any subset of the fields can be sent.\n\nChanging the recurrence or the timezone, or reactivating the automation, resets its cursor to just before the minute of the change,\nso runs from before it are not caught up on, while a run due in that very minute still is.\nAn automation's runs wait for the latest runs of the automations in `depends-on` that are due at or before their own scheduled time,\nso either side of a dependency can change its recurrence or timezone.\nFlagging an automation as critical, or no longer critical, leaves its cursor as it is, as it does not change which runs are due.\nUnless you are an admin, a new cron expression may not run more often than the minimum interval for the automation's type:\nby default once every 15 minutes, and once an hour for forecasting automations\n(a host can change this with the `FLEXMEASURES_AUTOMATION_MIN_INTERVAL` setting).\n\nNew `parameters`, a new `data-generator` or `config`, or another `source` are validated as on creation, including the access checks on the sensors involved.\nEvery run of the automation checks the access of the user it runs as (`runs-as`: its creator, at first), who stays the same,\nso the sensors involved are checked against the access of both the user making the change and that user.\nWhen that user's access falls short, the 403 response carries `reason: run-user-lacks-access`.\nSet `run-as-me` to have the automation run as the user making the change from then on, instead;\nthe sensors are then checked against that user's access only, and the switch is written to the asset's audit log.\nUse this to take over an automation whose runs are refused, for instance because that user's account was deactivated, or they no longer have access to one of its sensors.\nAn automation set up through the CLI runs as nobody, as the CLI is trusted:\nan edit of it is checked against the access of the user making the change only, and its runs stay unchecked.\nA new `config` replaces the current one as a whole, so it has to repeat any setting to keep.\nIt moves the automation to the data source storing that config, and the old data source is left as it is,\nbecause other automations may share it, and what was computed under it was computed with its config.\nSending a `data-generator` without a `config`, or the other way round, keeps the one left out.\nRuns before and after such a change are kept apart, while which runs are due stays the same.\nA schedule automation's data source follows from the asset, so it accepts new `parameters` only.\n\nRequires permission to add data under the asset.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -3742,6 +3757,17 @@
                   "summary": "Deactivate the automation",
                   "value": {
                     "active": false
+                  }
+                },
+                "wait_for_another_automation": {
+                  "summary": "Wait for the runs of automation 4",
+                  "description": "Each run waits for the latest run of automation 4 due at or before its own time, and is skipped if that one failed.",
+                  "value": {
+                    "depends-on": [
+                      {
+                        "automation": 4
+                      }
+                    ]
                   }
                 },
                 "new_parameters": {
@@ -3781,6 +3807,120 @@
         "responses": {
           "200": {
             "description": "PROCESSED"
+          },
+          "401": {
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "description": "INVALID_SENDER"
+          },
+          "404": {
+            "description": "NOT_FOUND"
+          },
+          "422": {
+            "description": "UNPROCESSABLE_ENTITY"
+          },
+          "429": {
+            "description": "TOO_MANY_REQUESTS - You called the API more often than your rate limit allows. Wait for as long as the Retry-After header says, then try again."
+          }
+        },
+        "tags": [
+          "Assets"
+        ]
+      }
+    },
+    "/api/v3_0/assets/{id}/automations/{automation-id}/run-plan": {
+      "get": {
+        "summary": "See what running an automation along with what is upstream or downstream of it comes down to.",
+        "description": "Nothing is run.\nRuns always flow downstream; `include` says which part of the chain is included.\nThe automations that will run are listed under `steps`, in chain order,\neach saying what it waits for among these steps and among the automations that will not run.\nThe automations that will not run are listed under `excluded`, each with the reason,\nwhich of the steps wait for it, and when it last succeeded (null if it never did).\nThey include what does not run along with an automation that does not run, as it can only be reached through it.\nThey still run on their own schedule, just not because of this request,\nand the steps that wait for them go by the results they last produced.\nAn automation you may not read is left out.\n",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "description": "ID of the asset the automation is defined on.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "automation-id",
+            "required": true,
+            "description": "ID of the automation.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include",
+            "required": true,
+            "description": "Which part of the chain to include, upstream or downstream of this automation.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "upstream",
+                "downstream"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "exclude",
+            "required": false,
+            "description": "IDs of automations not to run.",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              }
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "PROCESSED",
+            "content": {
+              "application/json": {
+                "examples": {
+                  "run-plan": {
+                    "summary": "One automation does not run",
+                    "value": {
+                      "steps": [
+                        {
+                          "automation": 7,
+                          "waits-for": [
+                            5
+                          ],
+                          "name": "Forecast",
+                          "asset": 3,
+                          "asset-name": "Site"
+                        }
+                      ],
+                      "excluded": [
+                        {
+                          "automation": 5,
+                          "reason": "You may not run this automation.",
+                          "waited-for-by": [
+                            7
+                          ],
+                          "name": "Day-ahead prices",
+                          "asset": 2,
+                          "asset-name": "Market",
+                          "last-succeeded-at": null
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
           },
           "401": {
             "description": "UNAUTHORIZED"
@@ -3892,7 +4032,7 @@
       },
       "post": {
         "summary": "Create an automation on an asset.",
-        "description": "Create a recurring forecasting, scheduling, reporting or plugin-defined task on the asset.\nThe parameters are validated by the schema matching the automation type:\nforecast parameters for type `forecasting`,\na schedule trigger message (without the asset id) for type `scheduling`,\nreport parameters for type `reporting`, or the registered plugin schema.\nRequires permission to add data under the asset.\n\nAn automation runs again and again, so its parameters cannot fix a moment in time:\na `start`, `end` or `prior` among them is refused.\nSay instead how the period each run covers relates to that run,\nwith two of `start-offset`, `end-offset` and `duration`.\nThe offsets are chains of comma-separated Pandas offsets, plus `DB` (day begin) and `HB` (hour begin),\napplied to the time the run was due, on the automation's own clock.\nLeave the timing out to start at the time of each run,\nor, for a report, to cover the period since the last successful report.\n\nThe automation can only involve sensors that you have access to yourself:\nread access to the sensors it reads data from,\nand permission to record data on the sensors it writes to.\n\nUnless you are an admin, the cron expression may not run more often than the minimum interval for the automation's type:\nby default once every 15 minutes, and once an hour for forecasting automations\n(a host can change this with the `FLEXMEASURES_AUTOMATION_MIN_INTERVAL` setting).\nCreating an automation counts against the trigger rate limit.\n",
+        "description": "Create a recurring forecasting, scheduling, reporting or plugin-defined task on the asset.\nThe parameters are validated by the schema matching the automation type:\nforecast parameters for type `forecasting`,\na schedule trigger message (without the asset id) for type `scheduling`,\nreport parameters for type `reporting`, or the registered plugin schema.\nRequires permission to add data under the asset.\n\nAn automation runs again and again, so its parameters cannot fix a moment in time:\na `start`, `end` or `prior` among them is refused.\nSay instead how the period each run covers relates to that run,\nwith two of `start-offset`, `end-offset` and `duration`.\nThe offsets are chains of comma-separated Pandas offsets, plus `DB` (day begin) and `HB` (hour begin),\napplied to the time the run was due, on the automation's own clock.\nLeave the timing out to start at the time of each run,\nor, for a report, to cover the period since the last successful report.\n\nThe automation can only involve sensors that you have access to yourself:\nread access to the sensors it reads data from,\nand permission to record data on the sensors it writes to.\n\nAn automation can wait for other automations that it consumes the results of, listed in `depends-on`.\nEach of its runs then waits for their latest runs due at or before its own scheduled time, and queues its jobs once those ended,\nor is skipped if one of them failed, unless that dependency has `allow-failure` set.\nThe automations it waits for can be on any asset you can read, and may recur on another schedule.\n\nUnless you are an admin, the cron expression may not run more often than the minimum interval for the automation's type:\nby default once every 15 minutes, and once an hour for forecasting automations\n(a host can change this with the `FLEXMEASURES_AUTOMATION_MIN_INTERVAL` setting).\nCreating an automation counts against the trigger rate limit.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -3974,6 +4114,68 @@
           },
           "429": {
             "description": "TOO_MANY_REQUESTS - You called the API, or triggered computation, more often than your rate limits allow. Triggering endpoints share a stricter limit than the rest of the API. Wait for as long as the Retry-After header says, then try again."
+          }
+        },
+        "tags": [
+          "Assets"
+        ]
+      }
+    },
+    "/api/v3_0/assets/automations": {
+      "get": {
+        "summary": "List automations across assets.",
+        "description": "List the automations on public assets, or every automation you may read, such as to pick one to wait for.\nJob counts are left out, as those are looked up per asset.\nThe automations are listed by ID.\nWithout `page`, all of them are listed.\nPass `page`, and optionally `per-page` (default 10), to list one page of them, along with `num-records`, how many there are in all.\n",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "query",
+            "name": "scope",
+            "required": true,
+            "description": "`public` for the automations on public assets, or `all` for every automation you may read.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "public",
+                "all"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "description": "The page to list, starting at 1.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "per-page",
+            "required": false,
+            "description": "How many automations to list per page.",
+            "schema": {
+              "type": "integer",
+              "default": 10
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "PROCESSED"
+          },
+          "401": {
+            "description": "UNAUTHORIZED"
+          },
+          "422": {
+            "description": "UNPROCESSABLE_ENTITY"
+          },
+          "429": {
+            "description": "TOO_MANY_REQUESTS - You called the API more often than your rate limit allows. Wait for as long as the Retry-After header says, then try again."
           }
         },
         "tags": [
@@ -4369,7 +4571,7 @@
     "/api/v3_0/assets/{id}/jobs": {
       "get": {
         "summary": "Get all background jobs related to an asset.",
-        "description": "The response will be a list of jobs. Pass `page` and optionally `per-page` (default 10) to paginate the list, newest first. Use `sort-by=enqueued_at` or `sort-by=queue` with `sort-dir=asc` or `sort-dir=desc` to order paginated results. Paginated responses also contain `num-records` and `filtered-records`. Without `page`, the existing complete list and response format are preserved.\nNote that jobs in Redis have a limited TTL, so not all past jobs will be listed.\n\nBy default, the jobs of the assets below it are included as well, at any depth, so that a site asset reports everything that happened below it.\nPass `include-child-assets=false` to list only the jobs of the asset itself and of its own sensors.\nOnly the assets below it which you may read are included.\nEach job names the asset it happened on, in `asset_id` and `asset_name`.\n",
+        "description": "The response will be a list of jobs. Pass `page` and optionally `per-page` (default 10) to paginate the list, newest first. Use `sort-by=enqueued_at` or `sort-by=queue` with `sort-dir=asc` or `sort-dir=desc` to order paginated results. Paginated responses also contain `num-records` and `filtered-records`. Without `page`, the existing complete list and response format are preserved.\nNote that jobs in Redis have a limited TTL, so not all past jobs will be listed.\n\nBy default, the jobs of the assets below it are included as well, at any depth, so that a site asset reports everything that happened below it.\nPass `include-child-assets=false` to list only the jobs of the asset itself and of its own sensors.\nOnly the assets below it which you may read are included.\nEach job names the asset it happened on, in `asset_id` and `asset_name`.\n\nPass `queue` to only list the jobs of one queue: `forecasting`, `scheduling` or `reporting`.\nOn a paginated response, `num-records` still counts all jobs, and `filtered-records` counts the jobs of that queue.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -4437,6 +4639,20 @@
               "enum": [
                 "asc",
                 "desc"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "queue",
+            "required": false,
+            "description": "Only list the jobs of this queue (default all queues).",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "forecasting",
+                "scheduling",
+                "reporting"
               ]
             }
           }
@@ -4587,7 +4803,7 @@
     "/api/v3_0/assets": {
       "get": {
         "summary": "List assets accessible by the user.",
-        "description": "This endpoint returns all assets that are accessible by the user after applying optional filters.\n\n  - The `account` query parameter (legacy alias: `account_id`) can be used to list assets from any account (if the user is allowed to read them). Per default, the user's account is used.\n  - Alternatively, the `all_accessible` query parameter can be used to list assets from all accounts the current_user has read-access to, plus all public assets. Defaults to `false`.\n  - The `include_public` query parameter decides whether public assets are included in the response. It defaults to `true` when `all_accessible` or `root` is used, and to `false` otherwise, so pass `false` explicitly to leave public assets out of a listing across accounts.\n  - The `asset_type` query parameter can be used to filter by generic asset type ID.\n  - The `root` query parameter can be used to list only descendants of a given root asset (including the root itself).\n  - The `depth` query parameter can be used to search only a max number of descendant generations from the root.\n\nThe endpoint supports pagination of the asset list using the `page` and `per-page` (legacy alias: `per_page`) query parameters.\n  - If the `page` parameter is not provided, all assets are returned, without pagination information. The result will be a list of assets.\n  - If a `page` parameter is provided, the response will be paginated, showing a specific number of assets per page as defined by `per-page` (default is 10).\n  - If a search 'filter' such as 'solar \"ACME corp\"' is provided, the response will return only assets where each search term is either present in their name or account name, or is a prefix of their ID.\n  The response schema for pagination is inspired by [DataTables](https://datatables.net/manual/server-side#Returned-data)\n\nPer default, the response only includes a limited set of asset fields (id, name, account_id, generic_asset_type).\nYou can use the `fields` query parameter to specify a custom set of fields to include in the response.\n",
+        "description": "This endpoint returns all assets that are accessible by the user after applying optional filters.\n\n  - The `account` query parameter (legacy alias: `account_id`) can be used to list assets from any account (if the user is allowed to read them). Per default, the user's account is used.\n  - Alternatively, the `all_accessible` query parameter can be used to list assets from all accounts the current_user has read-access to, plus all public assets. Defaults to `false`.\n  - The `include_public` query parameter decides whether public assets are included in the response. It defaults to `true` when `all_accessible` or `root` is used, and to `false` otherwise, so pass `false` explicitly to leave public assets out of a listing across accounts.\n  - The `asset_type` query parameter can be used to filter by generic asset type ID.\n  - The `root` query parameter can be used to list only descendants of a given root asset (including the root itself).\n  - The `depth` query parameter can be used to search only a max number of descendant generations from the root.\n\nThe endpoint supports pagination of the asset list using the `page` and `per-page` (legacy alias: `per_page`) query parameters.\n  - If the `page` parameter is not provided, all assets are returned, without pagination information. The result will be a list of assets.\n  - If a `page` parameter is provided, the response will be paginated, showing a specific number of assets per page as defined by `per-page` (default is 10).\n  - If a search 'filter' such as 'solar \"ACME corp\"' is provided, the response will return only assets where each search term is either present in their name, asset type or account name, or is a prefix of their ID.\n  The response schema for pagination is inspired by [DataTables](https://datatables.net/manual/server-side#Returned-data)\n\nPer default, the response only includes a limited set of asset fields (id, name, account_id, generic_asset_type).\nYou can use the `fields` query parameter to specify a custom set of fields to include in the response.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -4631,7 +4847,8 @@
               "enum": [
                 "id",
                 "name",
-                "owner"
+                "owner",
+                "asset_type"
               ]
             },
             "required": false
@@ -4993,7 +5210,7 @@
     "/api/v3_0/assets/{id}/automations/{automation-id}/trigger": {
       "post": {
         "summary": "Trigger a single run of an automation.",
-        "description": "Run one automation now, once, in addition to its recurring runs.\nThis is useful to try out a new automation, to re-run one after fixing what made it fail,\nor to refresh its results after late input data arrived.\n\nThe automation runs with the parameters it was created with,\nand the jobs it queues are recorded as its jobs, just like the jobs of a recurring run.\n\nAn on-demand run does not affect the automation's recurrence: its cursor stays where it was,\nso the next recurring run still happens as scheduled, and a missed run is still caught up.\nInactive automations can be triggered, too, which is how you can try one out before activating it.\n",
+        "description": "Run one automation now, once, in addition to its recurring runs.\nThis is useful to try out a new automation, to re-run one after fixing what made it fail,\nor to refresh its results after late input data arrived.\n\nThe automation runs with the parameters it was created with,\nand the jobs it queues are recorded as its jobs, just like the jobs of a recurring run.\nThe run itself is recorded as a run on demand, so it shows in the automation's run history,\nand counts for when the automation last succeeded (see the run plan).\n\nAn on-demand run does not affect the automation's recurrence: its cursor stays where it was,\nso the next recurring run still happens as scheduled, and a missed run is still caught up.\nInactive automations can be triggered, too, which is how you can try one out before activating it.\n\nPass `with-upstream=true` to first run the active automations upstream of this one, which it waits for, directly or through others, and then this one,\nfor instance to bring it up to date with what its results are based on.\nPass `with-downstream=true` to also run the active automations downstream of this one, which wait for it, directly or through others,\nfor instance to re-run a chain of automations once the data at its start was backfilled.\nThe included automations run in chain order: each waits for the runs triggered along with it,\nand is skipped if one of those failed, unless its dependency allows for failure.\nAn automation that is inactive, or that you may not run, is excluded, along with what can only be reached through it.\nPass `exclude` to exclude automations yourself, such as one of several branches.\nSee the `run-plan` endpoint for what this would come down to.\nThe response lists the runs under `runs`, in chain order, and the excluded automations under `excluded`, each with the reason,\nincluding what does not run along with them, and leaving out those you may not read;\nits `job` is that of this automation's own run, if that started right away.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -5017,6 +5234,38 @@
             "schema": {
               "type": "integer"
             }
+          },
+          {
+            "in": "query",
+            "name": "with-upstream",
+            "required": false,
+            "description": "First run the active automations upstream of this one, which it waits for, directly or through others. Cannot be combined with `with-downstream`.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "in": "query",
+            "name": "with-downstream",
+            "required": false,
+            "description": "Also run the active automations downstream of this one, which wait for it, directly or through others.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "in": "query",
+            "name": "exclude",
+            "required": false,
+            "description": "With `with-upstream` or `with-downstream`, IDs of automations not to run.",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              }
+            }
           }
         ],
         "responses": {
@@ -5034,6 +5283,56 @@
                       "job-url": "/api/v3_0/jobs/364bfd06-c1fa-430b-8d25-8f5a547651fb",
                       "n-jobs": 2,
                       "message": "Request has been accepted for processing."
+                    }
+                  },
+                  "triggered-with-downstream": {
+                    "summary": "Automation run accepted, along with the automations downstream of it",
+                    "value": {
+                      "status": "ACCEPTED",
+                      "job": "364bfd06-c1fa-430b-8d25-8f5a547651fb",
+                      "job-url": "/api/v3_0/jobs/364bfd06-c1fa-430b-8d25-8f5a547651fb",
+                      "n-jobs": 1,
+                      "message": "Started 1 run, and 1 run waits for it.",
+                      "runs": [
+                        {
+                          "automation": 7,
+                          "run": 411,
+                          "dispatch-state": "queued"
+                        },
+                        {
+                          "automation": 8,
+                          "run": 412,
+                          "dispatch-state": "waiting"
+                        }
+                      ],
+                      "excluded": []
+                    }
+                  },
+                  "triggered-with-upstream": {
+                    "summary": "Automation run accepted, after the automations upstream of it",
+                    "value": {
+                      "status": "ACCEPTED",
+                      "job": null,
+                      "n-jobs": 1,
+                      "message": "Started 1 run, and 1 run waits for it.",
+                      "runs": [
+                        {
+                          "automation": 7,
+                          "run": 411,
+                          "dispatch-state": "queued"
+                        },
+                        {
+                          "automation": 8,
+                          "run": 412,
+                          "dispatch-state": "waiting"
+                        }
+                      ],
+                      "excluded": [
+                        {
+                          "automation": 5,
+                          "reason": "You may not run this automation."
+                        }
+                      ]
                     }
                   }
                 }
@@ -5734,6 +6033,16 @@
           },
           {
             "in": "query",
+            "name": "model",
+            "description": "Only return sources of this model, such as the data generator class a plugin automation type runs.",
+            "schema": {
+              "type": "string",
+              "example": "TrainPredictPipeline"
+            },
+            "required": false
+          },
+          {
+            "in": "query",
             "name": "limit",
             "description": "Maximum number of sources to return, the most recently created ones first. Without it, every accessible source is returned. Note that `only_latest` collapses the sources which this limit let through, so the response can hold fewer sources than the limit allows.",
             "schema": {
@@ -6192,10 +6501,15 @@
             "example": "120 EUR/kWh",
             "$ref": "#/components/schemas/VariableQuantityOpenAPI"
           },
+          "soc-delta-breach-price": {
+            "description": "This <strong>penalty value</strong> lets the scheduler leave part of the forecast <code>soc-usage</code> or <code>soc-gain</code> in the flex-model unapplied, priced per unit of energy left out.\nSuch forecasts can outrun what a device is able to deliver, for example when a heat demand forecast exceeds what a heat pump can supply.\nApplying them in full would then push the state of charge past <code>soc-min</code> or <code>soc-max</code>, which are hard constraints, so no schedule could be computed at all.\nWith this price, the scheduler can instead leave forecast usage unserved, or forecast gain unabsorbed, but never more than was forecast, so it cannot create energy.\nThe state-of-charge schedule then shows the stock the plan expects, and the scheduler logs a warning stating how much it left out.\nIt must use the same currency as the other price settings and cannot be negative.\nLike the other breach prices, it is an internal nudge rather than a real-life cost.\nIt is meant as a last resort, so it should be well above the <code>soc-minima-breach-price</code> and <code>soc-maxima-breach-price</code>.\nNote that those breaches are also priced per hour of breach, so a breach lasting long enough costs more than leaving the same energy out.\nWith the default prices, that only happens for breaches lasting more than about two days.\nWithout this value, the forecast <code>soc-usage</code> and <code>soc-gain</code> are applied in full.\n",
+            "example": "50000 EUR/kWh",
+            "$ref": "#/components/schemas/VariableQuantityOpenAPI"
+          },
           "relax-constraints": {
             "type": "boolean",
             "default": true,
-            "description": "If True (the default), several constraints are relaxed by setting default breach prices within the optimization problem, leading to the default priority:\n\n1. Avoid breaching the site consumption/production capacity.\n2. Avoid not meeting SoC minima/maxima.\n\nThe specific <code>relax-soc-constraints</code> and <code>relax-site-capacity-constraints</code> flags follow this flag unless they are set explicitly, in which case they take precedence.\nThe device <code>consumption-capacity</code> and <code>production-capacity</code> are deliberately not covered; see <code>relax-capacity-constraints</code>.\n\nFor tighter control over prices and priorities, the breach prices can also be set explicitly (the relevant fields have <code>breach-price</code> in their name).\n",
+            "description": "If True (the default), several constraints are relaxed by setting default breach prices within the optimization problem, leading to the default priority:\n\n1. Avoid leaving forecast SoC usage/gain unapplied (over a SoC minima/maxima breach lasting up to about two days).\n2. Avoid breaching the site consumption/production capacity.\n3. Avoid not meeting SoC minima/maxima.\n\nThe specific <code>relax-soc-constraints</code> and <code>relax-site-capacity-constraints</code> flags follow this flag unless they are set explicitly, in which case they take precedence.\nThe device <code>consumption-capacity</code> and <code>production-capacity</code> are deliberately not covered; see <code>relax-capacity-constraints</code>.\n\nFor tighter control over prices and priorities, the breach prices can also be set explicitly (the relevant fields have <code>breach-price</code> in their name).\n",
             "example": true
           },
           "relax-soc-constraints": {
@@ -6204,7 +6518,7 @@
               "null"
             ],
             "default": null,
-            "description": "Whether to soften SoC minima/maxima with default breach prices. If not set, <code>relax-constraints</code> decides (so they are relaxed by default); an explicit value here takes precedence.",
+            "description": "Whether to soften SoC minima/maxima with default breach prices, and to let the scheduler leave forecast SoC usage/gain unapplied at a default breach price. If not set, <code>relax-constraints</code> decides (so they are relaxed by default); an explicit value here takes precedence.",
             "example": true
           },
           "relax-capacity-constraints": {
@@ -6608,7 +6922,8 @@
             "enum": [
               "id",
               "name",
-              "owner"
+              "owner",
+              "asset_type"
             ],
             "description": "Sort results by this field."
           },
@@ -6893,6 +7208,26 @@
         ],
         "additionalProperties": false
       },
+      "AutomationDependency": {
+        "type": "object",
+        "properties": {
+          "automation": {
+            "type": "integer",
+            "description": "ID of the automation to wait for. It may recur on another schedule.",
+            "example": 4
+          },
+          "allow-failure": {
+            "type": "boolean",
+            "default": false,
+            "description": "Whether a run goes ahead when the upstream run failed or did not happen, rather than being skipped.",
+            "example": false
+          }
+        },
+        "required": [
+          "automation"
+        ],
+        "additionalProperties": false
+      },
       "AutomationCreationSchema": {
         "type": "object",
         "properties": {
@@ -6959,6 +7294,19 @@
             ],
             "description": "ID of an existing data source to reuse, instead of naming a `data-generator` and its `config`.",
             "example": 6
+          },
+          "depends-on": {
+            "type": "array",
+            "description": "The automations whose runs each run of this automation waits for: their latest runs due at or before its own scheduled time. A run queues its jobs once these have ended, and is skipped if one of them failed, unless its dependency allows for failure. Upstream automations can be on any asset you can read, and may recur on another schedule. A run on demand does not wait.",
+            "example": [
+              {
+                "automation": 4,
+                "allow-failure": false
+              }
+            ],
+            "items": {
+              "$ref": "#/components/schemas/AutomationDependency"
+            }
           }
         },
         "required": [
@@ -6985,6 +7333,19 @@
           },
           "active": {
             "type": "boolean"
+          },
+          "depends-on": {
+            "type": "array",
+            "description": "The automations whose runs each run of this automation waits for: their latest runs due at or before its own scheduled time. A run queues its jobs once these have ended, and is skipped if one of them failed, unless its dependency allows for failure. Upstream automations can be on any asset you can read, and may recur on another schedule. A run on demand does not wait. Replaces the automations it depended on; send an empty list to have its runs wait for none.",
+            "example": [
+              {
+                "automation": 4,
+                "allow-failure": true
+              }
+            ],
+            "items": {
+              "$ref": "#/components/schemas/AutomationDependency"
+            }
           },
           "critical": {
             "type": "boolean"
@@ -7772,7 +8133,7 @@
             "description": "Obsolete identifier from [<abbr title='Universal Smart Energy Framework'>USEF</abbr>](https://www.usef.energy/)."
           },
           "attributes": {
-            "description": "JSON serializable attributes to store arbitrary information on the sensor. A few attributes lead to special behaviour, such as `consumption_is_positive`, which informs the platform whether consumption values should be saved (and shown in charts) as positive or negative values, `floor_datetimes_to_resolution`, which controls whether off-clock datetimes are floored to a non-instantaneous sensor's resolution, and `frequency`, which rounds incoming instantaneous measurements to a configured Pandas frequency.",
+            "description": "JSON serializable attributes to store arbitrary information on the sensor. A few attributes lead to special behaviour, such as `consumption_is_positive`, which informs the platform whether consumption values should be saved (and shown in charts) as positive or negative values, `floor_datetimes_to_resolution`, which controls whether off-clock datetimes are floored to a non-instantaneous sensor's resolution, and `frequency`, which rounds incoming instantaneous measurements to a configured Pandas frequency. `cell-method` (`sum`, `mean`, `maximum`, `minimum` or `point`, after the cell methods of the CF conventions) says how each value relates to its interval, which decides how data posted at another resolution is resampled: changes over the interval (`sum`) are split and summed, levels, flows and prices (`mean`, the default) are repeated and averaged, bounds (`maximum`, `minimum`) are repeated and aggregated by maximum or minimum, and instants (`point`) are repeated and the last value per interval is kept.",
             "example": "{\"consumption_is_positive\": true, \"floor_datetimes_to_resolution\": true}"
           },
           "generic_asset_id": {
@@ -8225,7 +8586,7 @@
           "soc-gain": {
             "type": "array",
             "minItems": 1,
-            "description": "SoC gain per time step, e.g. from a secondary energy source. Useful if energy is inserted by an external process (in-flow).\nThis field allows setting multiple components, either fixed or dynamic, which add up to an aggregated gain.\nThis field represents an energy flow (for instance, in kW) rather than saying something about an (allowed) energy state (for instance, in kWh).\nThe SoC gain is unaffected by the charging efficiency.\n",
+            "description": "SoC gain per time step, e.g. from a secondary energy source. Useful if energy is inserted by an external process (in-flow).\nThis field allows setting multiple components, either fixed or dynamic, which add up to an aggregated gain.\nThis field represents an energy flow (for instance, in kW) rather than saying something about an (allowed) energy state (for instance, in kWh).\nThe SoC gain is unaffected by the charging efficiency.\nIf the scheduler cannot apply it in full without crossing <code>soc-min</code> or <code>soc-max</code>, it may leave part of it out, at the <code>soc-delta-breach-price</code> in the flex-context.\n",
             "example": [
               "100 Wh/h",
               {
@@ -8237,7 +8598,7 @@
           "soc-usage": {
             "type": "array",
             "minItems": 1,
-            "description": "SoC drain per time step, e.g. from a load or heat sink.\nUseful if energy is extracted by an external process or there are dissipating losses (out-flow).\nThis field allows setting multiple components, either fixed or dynamic, which add up to an aggregated usage.\nThis field represents an energy flow (for instance, in kW) rather than saying something about an (allowed) energy state (for instance, in kWh).\nThe SoC drain is unaffected by the discharging efficiency.\n",
+            "description": "SoC drain per time step, e.g. from a load or heat sink.\nUseful if energy is extracted by an external process or there are dissipating losses (out-flow).\nThis field allows setting multiple components, either fixed or dynamic, which add up to an aggregated usage.\nThis field represents an energy flow (for instance, in kW) rather than saying something about an (allowed) energy state (for instance, in kWh).\nThe SoC drain is unaffected by the discharging efficiency.\nIf the scheduler cannot apply it in full without crossing <code>soc-min</code> or <code>soc-max</code>, it may leave part of it out, at the <code>soc-delta-breach-price</code> in the flex-context.\n",
             "example": [
               "100 Wh/h",
               {

@@ -57,6 +57,9 @@ from flexmeasures.utils.unit_utils import (
 )
 from flexmeasures.utils.validation_utils import validate_variable_quantity
 
+# The breach price (per kWh, in the flex-context's currency) that softens SoC constraints when relaxation is asked for, unless a breach price is set explicitly.
+DEFAULT_SOC_BREACH_PRICE_PER_KWH = 1000
+
 
 class NoTimeSeriesSpecs(Schema):
 
@@ -338,6 +341,13 @@ class SharedSchema(Schema):
         value_validator=validate.Range(min=0),
         metadata=metadata.SOC_MAXIMA_BREACH_PRICE.to_dict(),
     )
+    soc_delta_breach_price = PriceField(
+        "/MWh",
+        data_key="soc-delta-breach-price",
+        required=False,
+        value_validator=validate.Range(min=0),
+        metadata=metadata.SOC_DELTA_BREACH_PRICE.to_dict(),
+    )
 
     # Relaxation fields
     relax_constraints = fields.Bool(
@@ -482,6 +492,69 @@ class SharedSchema(Schema):
                 data["shared_currency_unit"]
                 + "/"
                 + self.declared_fields[field].to_unit.split("/")[-1]
+            )
+        return data
+
+    def set_default_breach_prices_where_relaxed(self, data: dict) -> dict:
+        """Fill in the default breach prices of the constraints that the context asks to relax.
+
+        Each context (the top level of a flex-context, or a commodity context) relaxes its constraints on its own terms,
+        so a commodity context gets these defaults, too.
+        Breach prices set explicitly are never overwritten.
+
+        :param data:    The deserialized (snake_case) context, with its shared currency unit set.
+        :returns:       The same context, for convenience.
+        """
+        shared_currency = ur.Quantity(data["shared_currency_unit"])
+
+        # Fill in default soc breach prices when asked to relax SoC constraints, for any breach price not already set explicitly.
+        # An explicit relax-soc-constraints takes precedence and otherwise the umbrella relax-constraints (which defaults to True) decides:
+        # setting either flag to False keeps SoC minima/maxima as hard constraints.
+        if self.relaxation_asked_for(data, "relax_soc_constraints"):
+            self.set_default_breach_prices(
+                data,
+                fields=["soc_minima_breach_price", "soc_maxima_breach_price"],
+                price=DEFAULT_SOC_BREACH_PRICE_PER_KWH
+                * shared_currency
+                / ur.Quantity("kWh"),
+            )
+            # Leaving forecast soc-usage or soc-gain unapplied is a last resort,
+            # so its default sits well above the default SoC breach price.
+            # A SoC breach is also priced per hour of breach (1000 per kWh per hour),
+            # so at 50000 per kWh, leaving the forecast out only wins over a breach lasting more than about two days.
+            self.set_default_breach_prices(
+                data,
+                fields=["soc_delta_breach_price"],
+                price=50000 * shared_currency / ur.Quantity("kWh"),
+            )
+
+        # Fill in default capacity breach prices when asked to relax capacity constraints, unless the caller already priced a breach themselves.
+        # Note that the blanket 'relax-constraints' does not cover device capacities.
+        # A directional capacity can state a physical impossibility (a heat pump that cannot produce),
+        # rather than an economic limit, so softening it has to name the thing being softened.
+        # That leaves 'relax-capacity-constraints', or setting the device breach prices directly.
+        # Unlike the SoC and site capacity pairs (which are relaxed by default and filled per field),
+        # pricing one direction explicitly here puts the caller in charge of both directions,
+        # rather than mixing their price with our default (see test_explicit_device_breach_price_is_not_overwritten).
+        if (
+            data.get("relax_capacity_constraints")
+            and data.get("consumption_breach_price") is None
+            and data.get("production_breach_price") is None
+        ):
+            self.set_default_breach_prices(
+                data,
+                fields=["consumption_breach_price", "production_breach_price"],
+                price=100 * shared_currency / ur.Quantity("kW"),
+            )
+
+        # Fill in default site capacity breach prices when asked to relax site capacity constraints, for any breach price not already set explicitly.
+        # An explicit relax-site-capacity-constraints takes precedence and otherwise the umbrella relax-constraints (which defaults to True) decides:
+        # setting either flag to False keeps the site capacities as hard constraints.
+        if self.relaxation_asked_for(data, "relax_site_capacity_constraints"):
+            self.set_default_breach_prices(
+                data,
+                fields=["ems_consumption_breach_price", "ems_production_breach_price"],
+                price=10000 * shared_currency / ur.Quantity("kW"),
             )
         return data
 
@@ -649,6 +722,30 @@ class CommodityFlexContextSchema(SharedSchema):
         self.fields = OrderedDict(
             [("commodity", commodity_field), *self.fields.items()]
         )
+
+    @pre_load
+    def forbid_deprecated_price_sensors(self, data: dict, **kwargs):
+        """Reject the deprecated price sensor fields, which a commodity context does not support.
+
+        Only a top-level flex-context still accepts `consumption-price-sensor` and `production-price-sensor`,
+        for backwards compatibility, and only while the top level serves as the electricity context.
+        Once an electricity context is listed, the top-level fields are folded into it (see merge_flex_contexts),
+        so a deprecated price sensor at the top level, e.g. in the flex-context stored on an asset, is rejected here, too,
+        rather than being left unused, which would price electricity at the smart-default price of zero.
+        A commodity context takes `consumption-price` and `production-price` instead, which also accept a sensor.
+        This is deliberately not documented for users, who should not be using the deprecated fields anyway.
+        """
+        for field, replacement in (
+            ("consumption-price-sensor", "consumption-price"),
+            ("production-price-sensor", "production-price"),
+        ):
+            if field in data:
+                raise ValidationError(
+                    f"A commodity context does not support the deprecated `{field}` field, which is what a top-level one becomes once the top-level fields are folded into an electricity context. "
+                    f'Use `{replacement}` instead, e.g. `"{replacement}": {{"sensor": <id>}}`, also in the flex-context stored on the asset.',
+                    field_name=field,
+                )
+        return data
 
     @post_load(pass_original=True)
     def fill_grid_connection_defaults(self, data: dict, original_data: dict, **kwargs):
@@ -926,14 +1023,11 @@ class FlexContextSchema(SharedSchema):
                     f" (found both '{shared_currency_unit}' and '{context_currency_unit}')"
                 )
 
-    # Note: we deliberately tolerate a `commodities` list combined with top-level
-    # commodity-specific (SharedSchema) fields. In the API path, a multi-commodity
-    # list is normalized to {"commodities": [...]} and collect_flex_config then
-    # dict-merges the asset's db-stored flex-context (e.g. "site-power-capacity",
-    # "consumption-price") at the top level, so rejecting this mix would 422 any
-    # asset with stored electricity flex-context fields. Semantics: top-level fields
-    # serve as the electricity context only when the commodities list has no
-    # electricity entry (see _get_commodity_contexts in storage.py).
+    # Note: we deliberately tolerate a `commodities` list combined with top-level commodity-specific (SharedSchema) fields.
+    # Such top-level fields describe electricity.
+    # When scheduling, collect_flex_config (see merge_flex_contexts) folds them into the electricity context, if one is listed;
+    # otherwise, they stay at the top level, which then serves as the electricity context (see _get_commodity_contexts in storage.py).
+    # Rejecting this mix would reject any asset that stores electricity fields at the top level next to commodity tabs.
 
     def _reconcile_commodity_context_currencies(self, data: dict) -> str:
         """Backfill price-free contexts' currency with the portfolio's real currency.
@@ -984,6 +1078,7 @@ class FlexContextSchema(SharedSchema):
             for field in (
                 "soc-minima-breach-price",
                 "soc-maxima-breach-price",
+                "soc-delta-breach-price",
                 "site-consumption-breach-price",
                 "site-production-breach-price",
                 "site-peak-consumption-price",
@@ -1029,9 +1124,7 @@ class FlexContextSchema(SharedSchema):
 
         # All prices must share the same unit
         data = self._try_to_convert_price_units(data, original_data)
-        shared_currency = ur.Quantity(
-            self._reconcile_commodity_context_currencies(data)
-        )
+        self._reconcile_commodity_context_currencies(data)
 
         # Also check that top-level prices share their currency with any per-commodity contexts
         for context in data.get("commodity_contexts", []) or []:
@@ -1053,58 +1146,31 @@ class FlexContextSchema(SharedSchema):
                     field_name="commodities",
                 )
 
-        # Skip filling default breach prices when:
-        # - this schema does not fill them at all (see fill_default_breach_prices),
+        if not self.fill_default_breach_prices:
+            # This schema does not fill them at all (see fill_default_breach_prices)
+            return data
+
+        # Skip filling the top-level default breach prices when:
         # - the deprecated price sensor fields are used (those predate relaxation support;
         #   filling defaults would silently change legacy behaviour), or
         # - the shared currency is not an actual currency (e.g. a mis-united price field slipped through _try_to_convert_price_units);
         #   filling defaults in a nonsense currency would misattribute unit errors to the breach price fields in downstream validation (e.g. DBFlexContextSchema).
+        # The commodity contexts below do not inherit this skip: a deprecated price sensor only concerns the top level.
         if (
-            not self.fill_default_breach_prices
-            or "consumption_price_sensor" in data
-            or "production_price_sensor" in data
-            or not is_currency_unit(data["shared_currency_unit"])
+            "consumption_price_sensor" not in data
+            and "production_price_sensor" not in data
+            and is_currency_unit(data["shared_currency_unit"])
         ):
-            return data
+            self.set_default_breach_prices_where_relaxed(data)
 
-        # Fill in default soc breach prices when asked to relax SoC constraints, for any breach price not already set explicitly.
-        # An explicit relax-soc-constraints takes precedence and otherwise the umbrella relax-constraints (which defaults to True) decides:
-        # setting either flag to False keeps SoC minima/maxima as hard constraints.
-        if self.relaxation_asked_for(data, "relax_soc_constraints"):
-            self.set_default_breach_prices(
-                data,
-                fields=["soc_minima_breach_price", "soc_maxima_breach_price"],
-                price=1000 * shared_currency / ur.Quantity("kWh"),
-            )
-
-        # Fill in default capacity breach prices when asked to relax capacity constraints, unless the caller already priced a breach themselves.
-        # Note that the blanket 'relax-constraints' does not cover device capacities.
-        # A directional capacity can state a physical impossibility (a heat pump that cannot produce),
-        # rather than an economic limit, so softening it has to name the thing being softened.
-        # That leaves 'relax-capacity-constraints', or setting the device breach prices directly.
-        # Unlike the SoC and site capacity pairs (which are relaxed by default and filled per field),
-        # pricing one direction explicitly here puts the caller in charge of both directions,
-        # rather than mixing their price with our default (see test_explicit_device_breach_price_is_not_overwritten).
-        if (
-            data["relax_capacity_constraints"]
-            and data.get("consumption_breach_price") is None
-            and data.get("production_breach_price") is None
-        ):
-            self.set_default_breach_prices(
-                data,
-                fields=["consumption_breach_price", "production_breach_price"],
-                price=100 * shared_currency / ur.Quantity("kW"),
-            )
-
-        # Fill in default site capacity breach prices when asked to relax site capacity constraints, for any breach price not already set explicitly.
-        # An explicit relax-site-capacity-constraints takes precedence and otherwise the umbrella relax-constraints (which defaults to True) decides:
-        # setting either flag to False keeps the site capacities as hard constraints.
-        if self.relaxation_asked_for(data, "relax_site_capacity_constraints"):
-            self.set_default_breach_prices(
-                data,
-                fields=["ems_consumption_breach_price", "ems_production_breach_price"],
-                price=10000 * shared_currency / ur.Quantity("kW"),
-            )
+        # Each commodity context gets the default breach prices of the constraints it asks to relax,
+        # as the scheduler reads the breach prices for a device (and for the site) from the context of its commodity.
+        commodity_flex_context_schema = CommodityFlexContextSchema()
+        for context in data.get("commodity_contexts", []) or []:
+            if is_currency_unit(context["shared_currency_unit"]):
+                commodity_flex_context_schema.set_default_breach_prices_where_relaxed(
+                    context
+                )
 
         return data
 
@@ -1163,6 +1229,11 @@ UI_FLEX_CONTEXT_SCHEMA: Dict[str, Dict[str, Any]] = {
     "soc-maxima-breach-price": {
         "default": None,
         "description": rst_to_openapi(metadata.SOC_MAXIMA_BREACH_PRICE.description),
+        "example-units": EXAMPLE_UNIT_TYPES["energy-price"],
+    },
+    "soc-delta-breach-price": {
+        "default": None,
+        "description": rst_to_openapi(metadata.SOC_DELTA_BREACH_PRICE.description),
         "example-units": EXAMPLE_UNIT_TYPES["energy-price"],
     },
     "consumption-breach-price": {
@@ -1541,6 +1612,32 @@ class DBFlexContextSchema(FlexContextSchema, NoTimeSeriesSpecs):
     }
 
     @validates_schema
+    def forbid_deprecated_price_sensors_next_to_an_electricity_context(
+        self, data: dict, **kwargs
+    ):
+        """Refuse to store a deprecated price sensor at the top level next to a listed electricity context.
+
+        Once an electricity context is listed, the top-level fields are folded into it (see merge_flex_contexts),
+        and a commodity context does not support the deprecated price sensor fields,
+        so scheduling would always reject such a flex-context. Refusing it here says so when it is stored.
+        """
+        if not any(
+            context.get("commodity") == "electricity"
+            for context in data.get("commodity_contexts", []) or []
+        ):
+            return
+        for field in ("consumption_price_sensor", "production_price_sensor"):
+            if field in data:
+                key = self.mapped_schema_keys[field]
+                replacement = key.removesuffix("-sensor")
+                raise ValidationError(
+                    f"The deprecated `{key}` field cannot be stored next to an electricity context in `commodities`, "
+                    "as the top-level fields are folded into that context, which does not support it. "
+                    f'Use `{replacement}` in the electricity context instead, e.g. `"{replacement}": {{"sensor": <id>}}`.',
+                    field_name=key,
+                )
+
+    @validates_schema
     def validate_fields_unit(self, data: dict, **kwargs):
         """Check that each field value has a valid unit."""
 
@@ -1555,6 +1652,7 @@ class DBFlexContextSchema(FlexContextSchema, NoTimeSeriesSpecs):
             "production_price",
             "soc_minima_breach_price",
             "soc_maxima_breach_price",
+            "soc_delta_breach_price",
         ]
         capacity_price_fields = [
             "consumption_breach_price",
