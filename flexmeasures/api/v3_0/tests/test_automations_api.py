@@ -2386,3 +2386,206 @@ def test_patch_automation_keeping_an_inaccessible_sensor(
     db.session.expire_all()
     automation = db.session.get(Automation, automation.id)
     assert automation.execution_user_id == creator_id
+
+
+@pytest.mark.parametrize(
+    "requesting_user",
+    ["test_admin_user@seita.nl", "test_prosumer_user_2@seita.nl"],
+    indirect=True,
+)
+def test_patch_automation_hands_the_runs_to_someone_else(
+    app,
+    db,
+    add_battery_assets,
+    setup_roles_users,
+    requesting_user,
+):
+    """An admin, or an account-admin of the asset's organisation, can hand an automation to another user, which the asset's audit log records with both names."""
+    from flexmeasures.data.models.audit_log import AssetAuditLog
+
+    battery = add_battery_assets["Test battery"]
+    colleague_id = setup_roles_users["Test Prosumer User"]
+    with app.test_client() as client:
+        created = _post_forecast_automation(client, battery, battery.sensors[0].id, {})
+        response = _patch_automation(
+            client, battery, created["id"], {"run-as": colleague_id}
+        )
+    assert response.status_code == 200, response.json
+    assert response.json["runs-as"] == {
+        "id": colleague_id,
+        "name": "Test Prosumer User",
+    }
+    assert db.session.get(Automation, created["id"]).execution_user_id == colleague_id
+    audit_events = db.session.scalars(
+        select(AssetAuditLog.event).filter_by(affected_asset_id=battery.id)
+    ).all()
+    assert any(
+        f"runs as: {requesting_user.username} (user {requesting_user.id}) → Test Prosumer User (user {colleague_id})"
+        in event
+        for event in audit_events
+    ), audit_events
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_patch_automation_run_as_someone_else_is_for_admins(
+    app,
+    db,
+    add_battery_assets,
+    setup_roles_users,
+    requesting_user,
+):
+    """A member who manages the automation may not hand it to someone else, but naming themselves takes it over, as run-as-me does."""
+    battery = add_battery_assets["Test battery"]
+    colleague_id = setup_roles_users["Test Another Plain Prosumer User"]
+    with app.test_client() as client:
+        created = _post_forecast_automation(client, battery, battery.sensors[0].id, {})
+        response = _patch_automation(
+            client, battery, created["id"], {"run-as": colleague_id}
+        )
+    assert response.status_code == 403, response.json
+    assert response.json["message"] == (
+        "Only admins, and the account admins of the asset's organisation, may choose someone else for an automation to run as."
+        " Send run-as-me to have it run as you."
+    )
+    automation = db.session.get(Automation, created["id"])
+    assert automation.execution_user_id == requesting_user.id
+
+    automation.execution_user_id = colleague_id
+    db.session.commit()
+    with app.test_client() as client:
+        response = _patch_automation(
+            client, battery, automation.id, {"run-as": requesting_user.id}
+        )
+    assert response.status_code == 200, response.json
+    assert automation.execution_user_id == requesting_user.id
+
+
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_patch_automation_refused_when_the_named_user_could_not_run_it(
+    app,
+    db,
+    add_battery_assets,
+    setup_roles_users,
+    requesting_user,
+):
+    """Handing the runs to a user who could not run the automation is refused, as the CLI refuses it, and leaves the whole edit undone."""
+    from flexmeasures.data.models.audit_log import AssetAuditLog
+
+    battery = add_battery_assets["Test battery"]
+    outsider_id = setup_roles_users["Test Dummy User"]
+    with app.test_client() as client:
+        created = _post_forecast_automation(client, battery, battery.sensors[0].id, {})
+        response = _patch_automation(
+            client,
+            battery,
+            created["id"],
+            {"run-as": outsider_id, "name": "Handed to an outsider"},
+        )
+    assert response.status_code == 403, response.json
+    assert response.json["message"].startswith(
+        "The automation was not changed, as the user to run it as could not run it:"
+        f" Automation {created['id']} runs as Test Dummy User (user {outsider_id}), who does not have 'read' permission on"
+    ), response.json["message"]
+    db.session.expire_all()
+    automation = db.session.get(Automation, created["id"])
+    assert automation.name == "Forecasts to edit"
+    assert automation.execution_user_id == requesting_user.id
+    audit_events = db.session.scalars(
+        select(AssetAuditLog.event).filter_by(affected_asset_id=battery.id)
+    ).all()
+    assert not any("Handed to an outsider" in event for event in audit_events)
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user_2@seita.nl"], indirect=True
+)
+def test_patch_automation_run_as_a_user_you_cannot_see_is_refused_as_missing(
+    app,
+    db,
+    add_battery_assets,
+    setup_roles_users,
+    requesting_user,
+):
+    """A user of another organisation is refused just like a missing or inactive one, so the refusal tells nothing about them."""
+    battery = add_battery_assets["Test battery"]
+    inactive_id = setup_roles_users["Test Another Plain Prosumer User"]
+    db.session.get(type(requesting_user), inactive_id).active = False
+    db.session.commit()
+    with app.test_client() as client:
+        created = _post_forecast_automation(client, battery, battery.sensors[0].id, {})
+    for user_id in (setup_roles_users["Test Dummy User"], 987654, inactive_id):
+        with app.test_client() as client:
+            response = _patch_automation(
+                client, battery, created["id"], {"run-as": user_id}
+            )
+        assert response.status_code == 422, response.json
+        assert (
+            f"User {user_id} is missing or inactive, so the automation cannot run as them."
+            in json.dumps(response.json["message"])
+        ), response.json
+    assert (
+        db.session.get(Automation, created["id"]).execution_user_id
+        == requesting_user.id
+    )
+
+
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_patch_automation_run_as_and_run_as_me_are_exclusive(
+    app,
+    db,
+    add_battery_assets,
+    setup_roles_users,
+    requesting_user,
+):
+    battery = add_battery_assets["Test battery"]
+    with app.test_client() as client:
+        created = _post_forecast_automation(client, battery, battery.sensors[0].id, {})
+        response = _patch_automation(
+            client,
+            battery,
+            created["id"],
+            {"run-as": setup_roles_users["Test Prosumer User"], "run-as-me": True},
+        )
+    assert response.status_code == 422, response.json
+    assert "run-as cannot be combined with run-as-me" in json.dumps(
+        response.json["message"]
+    )
+
+
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_patch_automation_edit_with_a_new_run_user_is_checked_against_them(
+    app,
+    db,
+    add_battery_assets,
+    setup_roles_users,
+    requesting_user,
+):
+    """An edit that also hands the runs over is checked against the new run user, not against the one it replaces."""
+    battery = add_battery_assets["Test battery"]
+    with app.test_client() as client:
+        created = _post_forecast_automation(client, battery, battery.sensors[0].id, {})
+    automation = db.session.get(Automation, created["id"])
+    automation.execution_user_id = setup_roles_users["Test Dummy User"]
+    db.session.commit()
+    new_parameters = {"sensor": battery.sensors[1].id}
+
+    with app.test_client() as client:
+        response = _patch_automation(
+            client, battery, automation.id, {"parameters": new_parameters}
+        )
+    assert response.status_code == 403, response.json
+    assert response.json["reason"] == "run-user-lacks-access"
+
+    colleague_id = setup_roles_users["Test Prosumer User"]
+    with app.test_client() as client:
+        response = _patch_automation(
+            client,
+            battery,
+            automation.id,
+            {"parameters": new_parameters, "run-as": colleague_id},
+        )
+    assert response.status_code == 200, response.json
+    assert automation.parameters == new_parameters
+    assert automation.execution_user_id == colleague_id

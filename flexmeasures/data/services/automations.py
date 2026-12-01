@@ -2208,6 +2208,17 @@ class RunUserLacksAccess(Forbidden):
         )
 
 
+class AssignedRunUserLacksAccess(Forbidden):
+    """An edit refused because the user it names for the automation to run as could not run it, as every run would then be refused.
+
+    The refusal says why (see `run_user_problem`), and leaves it to the interface to say that nothing was changed.
+    """
+
+    def __init__(self, refusal: str):
+        super().__init__(refusal)
+        self.refusal = refusal
+
+
 def describe_run_user(user_id: int | None) -> str:
     """Name the user whom an automation runs as, the way refusals and the audit log name them."""
     from flexmeasures.data.models.user import User
@@ -2676,6 +2687,27 @@ def _take_over_runs(automation: Automation) -> list[str]:
     return _set_run_user(automation, _current_user_id())
 
 
+def _change_run_user(
+    automation: Automation, run_as_editor: bool, run_as_user_id: int | None
+) -> list[str]:
+    """Make the user making a change, or the named user, the one whom the automation runs as, if either was asked for.
+
+    A named user is checked on the edited automation, so against what it computes from now on.
+
+    :returns: a list of (human-readable) changes; empty if nothing changed.
+    :raises AssignedRunUserLacksAccess: if the named user could not run the automation.
+    """
+    if run_as_editor:
+        return _take_over_runs(automation)
+    if run_as_user_id is None:
+        return []
+    changes = _set_run_user(automation, run_as_user_id)
+    problem = run_user_problem(automation)
+    if problem is not None:
+        raise AssignedRunUserLacksAccess(problem)
+    return changes
+
+
 def _set_run_user(automation: Automation, user_id: int) -> list[str]:
     """Make the given user the one whom the automation runs as.
 
@@ -2711,12 +2743,17 @@ def _validate_automation_edit(
             "Only a user making the change can have the automation run as them."
         )
     if run_as_user_id is not None:
-        if check_permissions or run_as_editor:
+        if run_as_editor:
             raise ValueError(
-                "Only the CLI, which is trusted, can have the automation run as someone else."
+                "Name either the user to run the automation as, or have it run as you, not both."
             )
         run_as_user = db.session.get(User, run_as_user_id)
-        if run_as_user is None or not run_as_user.active:
+        # A user whom the editor may not see is refused as if missing, so that the refusal tells nothing about them.
+        if (
+            run_as_user is None
+            or not run_as_user.active
+            or (check_permissions and not _current_user_may_read(run_as_user))
+        ):
             raise ValueError(
                 f"User {run_as_user_id} is missing or inactive, so the automation cannot run as them."
             )
@@ -2735,16 +2772,27 @@ def _validate_automation_edit(
         source=source,
         check_permissions=check_permissions,
     )
-    if check_permissions and not run_as_editor:
+    # A newly named run user is checked once the edit is applied (see `update_automation`), so the current one need not pass.
+    if check_permissions and not run_as_editor and run_as_user_id is None:
         _check_run_user_access(automation, prepared)
     return prepared
 
 
-def user_may_change_monitoring(user, asset) -> bool:
-    """Tell whether the user may switch the monitoring of the asset's automations on or off.
+def _current_user_may_read(user) -> bool:
+    """Tell whether the user making a change may see the given user, as the users listing would show them."""
+    from flask_security import current_user
 
-    Switching it off silences the digest for whoever receives it, so it is up to admins:
-    the host's admins, and the account-admins of the organisation owning the asset.
+    from flexmeasures.data.automations import user_has_permission
+
+    return user_has_permission(current_user, user, "read")
+
+
+def user_administers_automations(user, asset) -> bool:
+    """Tell whether the user may make the decisions about the asset's automations that are up to admins.
+
+    These are switching their monitoring on or off, which silences the digest for whoever receives it,
+    and choosing someone else for an automation to run as, whose access its runs then use without them choosing to take it over.
+    They are up to the host's admins, and the account-admins of the organisation owning the asset.
     Members and consultants may not, although they may manage the automations otherwise.
     """
     from flexmeasures.auth.policy import ACCOUNT_ADMIN_ROLE, user_has_admin_access
@@ -2793,18 +2841,26 @@ def update_automation(
     who stays the same, so that nobody's access widens without them knowing.
     Set `run_as_editor` as well to make the user making the change the one whom the automation runs as, instead;
     the sensors of the (edited) definition are then checked against that user's access only.
-    The CLI, which is trusted, can instead name the user to run as, with `run_as_user_id`;
-    whether that user may run the automation is up to the caller to check (see `run_user_problem`).
+    Or name another user to run as, with `run_as_user_id`: the CLI, which is trusted, may name anyone,
+    while a user making the change may only name a user they may see, and naming themselves is taking over;
+    whether they may choose for someone else at all is up to the caller to check (see `user_administers_automations`).
+    The edited automation is then checked against the access of the named user, as the CLI did before (see `run_user_problem`).
 
     An audit log record is added to the asset.
+    When an edit is refused, the caller rolls the session back, as some changes may already be made.
 
     :returns: a list of (human-readable) changes; empty if nothing changed.
     :raises marshmallow.ValidationError: if the new definition is invalid.
+    :raises ValueError: if the named user is missing, inactive, or not one the user making the change may see.
+    :raises AssignedRunUserLacksAccess: if the named user could not run the edited automation.
     :raises werkzeug.exceptions.Forbidden: if a sensor, or the named data source, is not accessible to the user,
                                            or a sensor is not accessible to the user whom the automation runs as.
     """
     from flexmeasures.data.models.audit_log import AssetAuditLog
 
+    # Naming yourself is taking the runs over, which needs no admin, and is checked against your own access only.
+    if check_permissions and run_as_user_id == _current_user_id():
+        run_as_editor, run_as_user_id = True, None
     # Validate a new definition before changing anything, so that a refused edit leaves the automation as it was.
     prepared = _validate_automation_edit(
         automation,
@@ -2844,10 +2900,7 @@ def update_automation(
         definition_changes = _apply_automation_edit(automation, prepared)
         changes.extend(definition_changes)
         new_revision = bool(definition_changes)
-    if run_as_editor:
-        changes.extend(_take_over_runs(automation))
-    if run_as_user_id is not None:
-        changes.extend(_set_run_user(automation, run_as_user_id))
+    changes.extend(_change_run_user(automation, run_as_editor, run_as_user_id))
     if reset_cursor or new_revision:
         # A new revision keeps the durable runs of the old and the new schedule (or definition) apart,
         # even where they fall on the same scheduled UTC time.

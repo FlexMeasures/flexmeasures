@@ -58,6 +58,7 @@ from flexmeasures.data.schemas.automations import (
     AutomationUpdateSchema,
 )
 from flexmeasures.data.services.automations import (
+    AssignedRunUserLacksAccess,
     AutomationSensorsUnknown,
     RunUserLacksAccess,
     create_automation,
@@ -71,7 +72,7 @@ from flexmeasures.data.services.automations import (
     resolve_automation_sensors,
     run_automation,
     update_automation,
-    user_may_change_monitoring,
+    user_administers_automations,
 )
 from flexmeasures.data.models.charts import ASSET_CHART_BUILDERS
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
@@ -583,6 +584,11 @@ def _check_copy_target_access(
 # Switching monitoring off silences the digest for whoever receives it, so it is not up to everyone who manages automations.
 MONITORING_IS_FOR_ADMINS = (
     "Only admins may switch the monitoring of an automation on or off."
+)
+# Every run uses the access of the user an automation runs as, without them choosing to take it over, so choosing them is up to admins too.
+CHOOSING_THE_RUN_USER_IS_FOR_ADMINS = (
+    "Only admins, and the account admins of the asset's organisation, may choose someone else for an automation to run as."
+    " Send run-as-me to have it run as you."
 )
 
 
@@ -1980,9 +1986,9 @@ class AssetAPI(FlaskView):
           tags:
             - Assets
         """
-        if automation_data.get("monitored") is False and not user_may_change_monitoring(
-            current_user, asset
-        ):
+        if automation_data.get(
+            "monitored"
+        ) is False and not user_administers_automations(current_user, asset):
             return invalid_sender(message=MONITORING_IS_FOR_ADMINS)
         try:
             _refuse_too_frequent_automation(
@@ -2046,6 +2052,9 @@ class AssetAPI(FlaskView):
             Set `run-as-me` to have the automation run as the user making the change from then on, instead;
             the sensors are then checked against that user's access only, and the switch is written to the asset's audit log.
             Use this to take over an automation whose runs are refused, for instance because that user's account was deactivated, or they no longer have access to one of its sensors.
+            Admins, and the account admins of the asset's organisation, can instead hand the automation to someone else, by sending that user's ID as `run-as` (for instance, before a colleague leaves).
+            The change is refused (403) when that user could not run the automation, as every run would then be refused,
+            and a user who is missing, inactive, or not one you may see, is refused alike (422).
             An automation set up through the CLI runs as nobody, as the CLI is trusted:
             an edit of it is checked against the access of the user making the change only, and its runs stay unchecked.
             A new `config` replaces the current one as a whole, so it has to repeat any setting to keep.
@@ -2098,6 +2107,12 @@ class AssetAPI(FlaskView):
                       Every run checks your access from now on, for example because the runs of the user it ran as are refused.
                     value:
                       run-as-me: true
+                  run_as:
+                    summary: Hand the automation's runs to someone else
+                    description: >-
+                      Every run checks the access of user 2 from now on. Only for admins and the account admins of the asset's organisation.
+                    value:
+                      run-as: 2
                   stop-monitoring:
                     summary: Stop reporting the automation's failed runs
                     value:
@@ -2125,9 +2140,16 @@ class AssetAPI(FlaskView):
         if (
             monitored is not None
             and monitored != automation.monitored
-            and not user_may_change_monitoring(current_user, asset)
+            and not user_administers_automations(current_user, asset)
         ):
             return invalid_sender(message=MONITORING_IS_FOR_ADMINS)
+        run_as = automation_data.pop("run_as", None)
+        if (
+            run_as is not None
+            and run_as != current_user.id
+            and not user_administers_automations(current_user, asset)
+        ):
+            return invalid_sender(message=CHOOSING_THE_RUN_USER_IS_FOR_ADMINS)
         try:
             _refuse_too_frequent_automation(automation_data, automation.type)
             if automation_data.get("active") and not automation.active:
@@ -2141,7 +2163,14 @@ class AssetAPI(FlaskView):
                 origin="API",
                 check_permissions=True,
                 run_as_editor=automation_data.pop("run_as_me", False),
+                run_as_user_id=run_as,
                 **automation_data,
+            )
+        except AssignedRunUserLacksAccess as e:
+            # The run user is set before they are checked, so the edit is undone as a whole.
+            db.session.rollback()
+            return invalid_sender(
+                message=f"The automation was not changed, as the user to run it as could not run it: {e.refusal}"
             )
         except RunUserLacksAccess as e:
             return {
