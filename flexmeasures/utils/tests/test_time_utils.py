@@ -8,7 +8,9 @@ import pytz
 import pytest
 
 from flexmeasures.utils.time_utils import (
+    as_utc_isoformat,
     duration_isoformat,
+    exact_duration_str,
     server_now,
     naturalized_datetime_str,
     get_most_recent_clocktime_window,
@@ -46,6 +48,28 @@ def test_duration_isoformat(td: timedelta, iso: str):
 )
 def test_original_duration_isoformat(td: timedelta, iso: str):
     assert original_duration_isoformat(td) == iso
+
+
+@pytest.mark.parametrize(
+    "dt, expected",
+    [
+        (None, None),
+        (
+            datetime(2026, 6, 12, 10, 30),
+            "2026-06-12T10:30:00+00:00",
+        ),
+        (
+            datetime(2026, 6, 12, 12, 30, tzinfo=timezone.utc),
+            "2026-06-12T12:30:00+00:00",
+        ),
+        (
+            pytz.timezone("Europe/Amsterdam").localize(datetime(2026, 6, 12, 14, 30)),
+            "2026-06-12T12:30:00+00:00",
+        ),
+    ],
+)
+def test_as_utc_isoformat(dt, expected):
+    assert as_utc_isoformat(dt) == expected
 
 
 @pytest.mark.parametrize(
@@ -206,6 +230,60 @@ def test_recent_clocktime_window_invalid_window():
             "DB",
             pd.Timestamp("2023-05-17", tz="Europe/Amsterdam"),
         ),
+        # Days are calendar days across DST transitions (in 2026, clocks go back on October 25th and forward on March 29th in Amsterdam).
+        (
+            pd.Timestamp("2026-10-24T00:12", tz="Europe/Amsterdam"),
+            "2D,DB",
+            pd.Timestamp("2026-10-26", tz="Europe/Amsterdam"),
+        ),
+        (
+            pd.Timestamp("2026-10-24T12:00", tz="Europe/Amsterdam"),
+            "1D",
+            pd.Timestamp("2026-10-25T12:00", tz="Europe/Amsterdam"),
+        ),
+        (
+            pd.Timestamp("2026-03-28T23:30", tz="Europe/Amsterdam"),
+            "1D,DB",
+            pd.Timestamp("2026-03-29", tz="Europe/Amsterdam"),
+        ),
+        # Where the same wall-clock time a day later does not exist or occurs twice, a day is exactly 24 hours.
+        (
+            pd.Timestamp("2026-03-28T02:30", tz="Europe/Amsterdam"),
+            "1D",
+            pd.Timestamp("2026-03-29T03:30", tz="Europe/Amsterdam"),
+        ),
+        (
+            pd.Timestamp("2026-03-30T02:30", tz="Europe/Amsterdam"),
+            "-1D",
+            pd.Timestamp("2026-03-29T01:30", tz="Europe/Amsterdam"),
+        ),
+        (
+            pd.Timestamp("2026-10-26T02:30", tz="Europe/Amsterdam"),
+            "-1D",
+            pd.Timestamp("2026-10-25T01:30", tz="UTC"),
+        ),
+        (
+            pd.Timestamp("2026-10-24T02:30", tz="Europe/Amsterdam"),
+            "1D",
+            pd.Timestamp("2026-10-25T00:30", tz="UTC"),
+        ),
+        # The hour begins on both occurrences of the repeated hour.
+        (
+            pd.Timestamp("2026-10-25T00:40", tz="UTC").tz_convert("Europe/Amsterdam"),
+            "HB",
+            pd.Timestamp("2026-10-25T00:00", tz="UTC"),
+        ),
+        (
+            pd.Timestamp("2026-10-25T01:40", tz="UTC").tz_convert("Europe/Amsterdam"),
+            "HB",
+            pd.Timestamp("2026-10-25T01:00", tz="UTC"),
+        ),
+        # In Santiago, clocks go forward at midnight, so that day begins at 01:00.
+        (
+            pd.Timestamp("2026-09-06T12:00", tz="America/Santiago"),
+            "DB",
+            pd.Timestamp("2026-09-06T01:00", tz="America/Santiago"),
+        ),
     ],
 )
 def test_apply_offset_chain(
@@ -232,3 +310,17 @@ def test_to_utc_timestamp(input_value, expected_output):
         assert result is None
     else:
         assert result == pytest.approx(expected_output)
+
+
+@pytest.mark.parametrize(
+    "duration, expected",
+    [
+        (timedelta(hours=6), "6 hours"),
+        (timedelta(hours=1), "1 hour"),
+        (timedelta(minutes=90), "90 minutes"),
+        (timedelta(minutes=1), "1 minute"),
+        (timedelta(days=1), "24 hours"),
+    ],
+)
+def test_exact_duration_str(duration: timedelta, expected: str):
+    assert exact_duration_str(duration) == expected

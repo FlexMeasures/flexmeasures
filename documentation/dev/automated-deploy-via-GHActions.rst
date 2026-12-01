@@ -20,7 +20,7 @@ Let's get started!
 In the following, we'll refer to GitHub Actions as our "CI environment" and our staging server as the "deployment server". 
 
 *
-  We add a GitHub Action workflow to ``deploy.yml``, which runs if the commit was on the ``main `` branch, waits for our CI test workflow, and then pushes the code to a remote repo on the deployment server.
+  We add a GitHub Action workflow to ``deploy.yml``, which runs if the commit was on the ``main`` branch, waits for our CI test workflow, and then pushes the code to a remote repo on the deployment server.
 
 *
   We explain how to make this git push to that remote repo happen.
@@ -113,7 +113,7 @@ We thus need to tell the deployment environment two things:
 
 
 Authenticate at the deployment server (with an ssh key)
-------------------------------------------------
+-------------------------------------------------------
 
 For CI environment and deployment server to interact securely, we of course need to put in place some authentication measures.  
 
@@ -130,7 +130,7 @@ Use ``ssh-keygen`` to create one, using no password.
 
 
 (Re-)start FlexMeasures on the deployment server (install Post-Receive Hook)
-------------------------------------------------
+----------------------------------------------------------------------------
 
 Only pushing the code will not actually deploy the updated FlexMeasures into a usable web app on the deployment server. For this, we need to trigger a script.
 
@@ -152,20 +152,22 @@ The last step, touching a wsgi.py file, is often used as a way to soft-restart t
    PATH_TO_WSGI=/path/to/wsgi/script/for/the/app
 
    echo "CHECKING OUT CODE TO GIT WORK TREE ($PATH_TO_GIT_WORK_TREE) ..."
-   GIT_WORK_TREE=$PATH_TO_GIT_WORK_TREE git checkout -f
+  GIT_WORK_TREE=$PATH_TO_GIT_WORK_TREE git checkout -f
 
-   cd $PATH_TO_GIT_WORK_TREE
-   PATH=$PATH_TO_VENV/bin:$PATH
+  cd $PATH_TO_GIT_WORK_TREE
+  PATH=$PATH_TO_VENV/bin:$PATH
 
-   echo "INSTALLING DEPENDENCIES ..."
-   make install-deps
+  echo "INSTALLING DEPENDENCIES ..."
+  uv sync --frozen
 
    echo "UPGRADING DATABASE STRUCTURE ..."
-   make upgrade-db
+   uv run poe upgrade-db
 
    echo "RESTARTING APPLICATION ..."
    touch $PATH_TO_WSGI
 
+
+.. note:: The ``uv`` on your server needs to be the version pinned in ``[tool.uv].required-version`` (see :ref:`dependency_management`), as ``uv`` refuses to run on any other version.
 
 A WSGI file can do various things, as well, but the simplest form is shown below.
 

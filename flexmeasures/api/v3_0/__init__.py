@@ -4,6 +4,8 @@ FlexMeasures API v3
 
 from pathlib import Path
 from typing import Any, Type
+import inspect
+import re
 
 from flask import Flask
 import json
@@ -12,26 +14,69 @@ from apispec import APISpec
 from apispec_oneofschema import MarshmallowPlugin
 from apispec_webframeworks.flask import FlaskPlugin
 from flask_swagger_ui import get_swaggerui_blueprint
-from marshmallow import Schema
+from marshmallow import Schema, fields
+
+from packaging.version import Version
 
 from flexmeasures import __version__ as fm_version
-from flexmeasures.api.v3_0.sensors import SensorAPI
+from flexmeasures.auth.policy import CONSULTANCY_ACCOUNT_ROLE
+from flexmeasures.api.v3_0.sensors import (
+    SensorAPI,
+    forecasting_trigger_schema_openAPI,
+)
 from flexmeasures.api.v3_0.accounts import AccountAPI
 from flexmeasures.api.v3_0.users import UserAPI
-from flexmeasures.api.v3_0.assets import AssetAPI, AssetTypesAPI
+from flexmeasures.api.v3_0.assets import (
+    AssetAPI,
+    AssetTriggerSchema,
+    AssetTypesAPI,
+    CopyAssetSchema,
+)
 from flexmeasures.api.v3_0.health import HealthAPI
+from flexmeasures.api.v3_0.jobs import JobAPI
 from flexmeasures.api.v3_0.public import ServicesAPI
 from flexmeasures.api.v3_0.deprecated import SensorEntityAddressAPI
+from flexmeasures.api.v3_0.sources import SourceAPI
 from flexmeasures.api.v3_0.assets import (
     flex_context_schema_openAPI,
     AssetAPIQuerySchema,
-    DefaultAssetViewJSONSchema,
+)
+from flexmeasures.data.schemas.annotations import AnnotationSchema
+from flexmeasures.data.schemas.automations import (
+    AutomationCreationSchema,
+    AutomationUpdateSchema,
 )
 from flexmeasures.data.schemas.generic_assets import GenericAssetSchema as AssetSchema
+from flexmeasures.data.schemas.reporting import ReportTriggerSchema
 from flexmeasures.data.schemas.sensors import QuantitySchema, TimeSeriesSchema
-from flexmeasures.data.schemas.account import AccountSchema
+from flexmeasures.data.schemas.account import (
+    AccountSchema,
+    AccountCreateSchema,
+    AccountPatchSchema,
+)
 from flexmeasures.api.v3_0.accounts import AccountAPIQuerySchema
 from flexmeasures.api.v3_0.users import UserAPIQuerySchema, AuthRequestSchema
+from flexmeasures.api.common.rate_limiting import (
+    EXEMPT_PATH_PREFIXES,
+    TRIGGER_LIMITED_VIEWS,
+)
+from flexmeasures.utils.doc_utils import rst_to_openapi
+
+UI_SUPPORT_PACKAGE = "flexmeasures.api.ui"
+
+OPENAPI_DOCSTRING_REPLACEMENTS = {
+    "{{CONSULTANCY_ACCOUNT_ROLE}}": CONSULTANCY_ACCOUNT_ROLE,
+}
+
+DEFAULT_RATE_LIMIT_DESCRIPTION = (
+    "TOO_MANY_REQUESTS - You called the API more often than your rate limit allows."
+    " Wait for as long as the Retry-After header says, then try again."
+)
+TRIGGER_RATE_LIMIT_DESCRIPTION = (
+    "TOO_MANY_REQUESTS - You called the API, or triggered computation, more often than your"
+    " rate limits allow. Triggering endpoints share a stricter limit than the rest of the API."
+    " Wait for as long as the Retry-After header says, then try again."
+)
 
 
 def register_at(app: Flask):
@@ -45,8 +90,10 @@ def register_at(app: Flask):
     AssetAPI.register(app, route_prefix=v3_0_api_prefix)
     AssetTypesAPI.register(app, route_prefix=v3_0_api_prefix)
     HealthAPI.register(app, route_prefix=v3_0_api_prefix)
+    JobAPI.register(app, route_prefix=v3_0_api_prefix)
     ServicesAPI.register(app)
     SensorEntityAddressAPI.register(app, route_prefix=v3_0_api_prefix)
+    SourceAPI.register(app, route_prefix=v3_0_api_prefix)
 
     register_swagger_ui(app)
 
@@ -79,14 +126,89 @@ def collapse_schema_to_field(
     return field_schema
 
 
+def flask_rule_to_openapi_path(rule: str) -> str:
+    """Turn a Flask rule like "/api/v3_0/assets/<id>/automations/<int:automation_id>" into its OpenAPI path.
+
+    Path parameters are spelled in kebab-case, like the rest of the API, as in "/api/v3_0/assets/{id}/automations/{automation-id}".
+    Flask cannot name a route variable that way, so the rule keeps the underscore, which never reaches the wire.
+    """
+    return re.sub(
+        r"<(?:[^:<>]+:)?([^<>]+)>",
+        lambda match: "{" + match.group(1).replace("_", "-") + "}",
+        rule,
+    )
+
+
+def kebab_case_path_parameters(spec_dict: dict):
+    """Spell the path parameters in the paths of the OpenAPI specs in kebab-case (see `flask_rule_to_openapi_path`)."""
+    spec_dict["paths"] = {
+        re.sub(
+            r"{([^{}]+)}",
+            lambda match: "{" + match.group(1).replace("_", "-") + "}",
+            path,
+        ): operations
+        for path, operations in spec_dict.get("paths", {}).items()
+    }
+
+
+def trigger_limited_operations_of(rule, view) -> set[tuple]:
+    """The (OpenAPI path, method) pairs of this rule, if its view is under the trigger limit."""
+    if view.__qualname__ not in TRIGGER_LIMITED_VIEWS:
+        return set()
+    openapi_path = flask_rule_to_openapi_path(rule.rule)
+    return {
+        (openapi_path, method.lower())
+        for method in rule.methods or ()
+        if method not in ("HEAD", "OPTIONS")
+    }
+
+
+def document_rate_limits(spec_dict: dict, trigger_limited_operations: set[tuple]):
+    """Document the 429 response on every endpoint the rate limiter guards.
+
+    Rate limiting is applied by the limiter rather than by the views themselves
+    (see ``flexmeasures.api.common.rate_limiting``), so no view docstring declares this
+    response. We add it here, so that the published contract keeps matching what the
+    limiter does, without every docstring having to remember to say so.
+    """
+    for path, operations in spec_dict.get("paths", {}).items():
+        if not path.startswith("/api/") or path.startswith(EXEMPT_PATH_PREFIXES):
+            continue
+        for method, operation in operations.items():
+            if method.lower() not in ("get", "post", "patch", "put", "delete"):
+                continue  # e.g. a shared "parameters" list
+            description = (
+                TRIGGER_RATE_LIMIT_DESCRIPTION
+                if (path, method.lower()) in trigger_limited_operations
+                else DEFAULT_RATE_LIMIT_DESCRIPTION
+            )
+            operation.setdefault("responses", {}).setdefault(
+                "429", {"description": description}
+            )
+
+
+def openapi_specs_path() -> Path:
+    """
+    Return where the OpenAPI specs live: the UI's static folder, from which they are served.
+
+    This is an absolute path inside the installed package,
+    so the specs land in the right place whatever the working directory is,
+    also when FlexMeasures is installed non-editable (as in our Docker image).
+    """
+    from flexmeasures.ui import flexmeasures_ui
+
+    return Path(flexmeasures_ui.static_folder) / "openapi-specs.json"
+
+
 def create_openapi_specs(app: Flask):
     """
     Create OpenAPI specs for the API and save them to a JSON file in the static folder.
     This function should be called when generating docs (and needs extra dependencies).
     """
-    version = ".".join(
-        fm_version.split(".")[:3]
-    )  # only keep major, minor and patch parts
+    # Only keep major, minor and patch: a naive dot-split mistakes a pre-release suffix
+    # glued onto the patch number (e.g. "1.1.0rc2") for part of the version itself.
+    parsed_version = Version(fm_version)
+    version = f"{parsed_version.major}.{parsed_version.minor}.{parsed_version.micro}"
     platform_name = app.config.get("FLEXMEASURES_PLATFORM_NAME", "FlexMeasures")
     token_header_name = app.config.get("SECURITY_TOKEN_AUTHENTICATION_HEADER")
 
@@ -137,11 +259,18 @@ def create_openapi_specs(app: Flask):
     # Explicitly register OpenAPI-compatible schemas
     schemas = [
         ("FlexContextOpenAPISchema", flex_context_schema_openAPI),
+        ("forecasting_trigger_schema_openAPI", forecasting_trigger_schema_openAPI),
         ("UserAPIQuerySchema", UserAPIQuerySchema),
         ("AssetAPIQuerySchema", AssetAPIQuerySchema),
         ("AssetSchema", AssetSchema),
-        ("DefaultAssetViewJSONSchema", DefaultAssetViewJSONSchema),
+        ("AnnotationSchema", AnnotationSchema),
+        ("AutomationCreationSchema", AutomationCreationSchema),
+        ("AutomationUpdateSchema", AutomationUpdateSchema),
+        ("ReportTriggerSchema", ReportTriggerSchema),
+        ("CopyAssetSchema", CopyAssetSchema),
         ("AccountSchema", AccountSchema(partial=True)),
+        ("AccountCreateSchema", AccountCreateSchema()),
+        ("AccountPatchSchema", AccountPatchSchema()),
         ("AccountAPIQuerySchema", AccountAPIQuerySchema),
         ("AuthRequestSchema", AuthRequestSchema),
     ]
@@ -149,7 +278,12 @@ def create_openapi_specs(app: Flask):
     for name, schema in schemas:
         spec.components.schema(name, schema=schema)
 
+    # Register ID fields used in paths
+    field = AssetTriggerSchema._declared_fields["asset"]
+    register_path_id_field(spec, param_name="AssetIdPath", field=field)
+
     last_exception = None
+    trigger_limited_operations: set[tuple] = set()
     with app.test_request_context():
         documented_endpoints_counter = 0
 
@@ -160,8 +294,24 @@ def create_openapi_specs(app: Flask):
 
             view_function = app.view_functions[endpoint_name]
 
-            # Document all API endpoints under /api or root /
-            if rule.rule.startswith("/api/") or rule.rule == "/":
+            # Make sure rst docstring suits OpenAPI
+            target = view_function
+            if inspect.ismethod(view_function):
+                target = view_function.__func__
+            if target.__doc__:
+                target.__doc__ = rst_to_openapi(target.__doc__)
+                for placeholder, value in OPENAPI_DOCSTRING_REPLACEMENTS.items():
+                    target.__doc__ = target.__doc__.replace(placeholder, value)
+
+            trigger_limited_operations.update(
+                trigger_limited_operations_of(rule, target)
+            )
+
+            # Document all API endpoints under /api or root /,
+            # except the endpoints supporting the UI, which are not part of the official API (see flexmeasures.api.ui).
+            if (
+                rule.rule.startswith("/api/") or rule.rule == "/"
+            ) and not view_function.__module__.startswith(UI_SUPPORT_PACKAGE):
                 try:
                     spec.path(view=view_function)
                     documented_endpoints_counter += 1
@@ -173,11 +323,24 @@ def create_openapi_specs(app: Flask):
     collapse_schema_to_field(spec, QuantitySchema, "quantity")
     collapse_schema_to_field(spec, TimeSeriesSchema, "timeseries")
 
-    output_path = Path("flexmeasures/ui/static/openapi-specs.json")
+    # An operation mode must declare at least one of its two ranges
+    # (checked by OperationModeSchema.check_ranges); express that in the
+    # published contract, which apispec cannot derive from the validator.
+    if "OperationMode" in spec.components.schemas:
+        spec.components.schemas["OperationMode"]["anyOf"] = [
+            {"required": ["consumption-range"]},
+            {"required": ["production-range"]},
+        ]
+
+    output_path = openapi_specs_path()
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
+    spec_dict = spec.to_dict()
+    kebab_case_path_parameters(spec_dict)
+    document_rate_limits(spec_dict, trigger_limited_operations)
+
     with open(output_path, "w") as f:
-        json.dump(spec.to_dict(), f, indent=2)
+        json.dump(spec_dict, f, indent=2)
 
     print(f"✅ Documented {documented_endpoints_counter} endpoints to {output_path}")
     if last_exception:
@@ -203,3 +366,23 @@ def register_swagger_ui(app: Flask):
     )
 
     app.register_blueprint(swaggerui_blueprint)
+
+
+def register_path_id_field(
+    spec: APISpec,
+    param_name: str,
+    field: fields.Field,
+    location: str = "path",
+    required: bool = True,
+):
+    """Register the field as an OpenAPI parameter"""
+    spec.components.parameter(
+        param_name,
+        location=location,
+        component={
+            "name": field.data_key or field.name,
+            "required": required,
+            "description": field.metadata.get("description"),
+            "schema": {"type": "integer"},
+        },
+    )

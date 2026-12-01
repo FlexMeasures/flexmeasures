@@ -4,6 +4,8 @@ Utils for FlexMeasures CLI
 
 from __future__ import annotations
 
+import ast
+import logging
 from typing import Any
 from datetime import datetime, timedelta
 
@@ -13,9 +15,15 @@ import click
 from tabulate import tabulate
 import pytz
 from click_default_group import DefaultGroup
+from marshmallow import fields
 
+from flexmeasures.data.schemas.utils import MarshmallowClickMixin
 from flexmeasures.utils.time_utils import get_most_recent_hour, get_timezone
-from flexmeasures.utils.validation_utils import validate_color_hex, validate_url
+from flexmeasures.utils.validation_utils import (
+    validate_color_hex,
+    validate_rate_limit,
+    validate_url,
+)
 from flexmeasures import Sensor
 
 
@@ -32,6 +40,58 @@ class MsgStyle(object):
     ERROR: dict[str, Any] = {"fg": "red"}
 
 
+class LogsClickExceptions:
+    """Mixin that logs a Click error before Click reports it on stderr.
+
+    Click writes usage errors to stderr only, so a cron job that captures just the log file records nothing about why a command failed.
+    A single line goes to the app logger instead, which reaches the handlers the host has configured.
+    The exception is re-raised untouched, so Click's own output and its exit code are unchanged.
+
+    One line, rather than the usage block Click prints, keeps a command that fails on every run from filling the log.
+    """
+
+    def _log_click_exception(self, ctx: click.Context, exc: click.ClickException):
+        # A command's error passes through its group on the way out, so each exception is logged by the first handler to see it, and skipped by the rest.
+        if getattr(exc, "_flexmeasures_logged", False):
+            return
+        exc._flexmeasures_logged = True  # type: ignore[attr-defined]
+
+        from flask import current_app, has_app_context
+
+        logger = (
+            current_app.logger if has_app_context() else logging.getLogger(__name__)
+        )
+        # An error raised while resolving a subcommand names that subcommand's context, which is the path worth reporting.
+        error_ctx = getattr(exc, "ctx", None) or ctx
+        logger.error(
+            "Click error in `%s`: %s",
+            error_ctx.command_path,
+            exc.format_message(),
+        )
+
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        try:
+            return super().parse_args(ctx, args)  # type: ignore[misc]
+        except click.ClickException as exc:
+            self._log_click_exception(ctx, exc)
+            raise
+
+    def invoke(self, ctx: click.Context):
+        try:
+            return super().invoke(ctx)  # type: ignore[misc]
+        except click.ClickException as exc:
+            self._log_click_exception(ctx, exc)
+            raise
+
+
+class LoggedClickExceptionGroup(LogsClickExceptions, click.Group):
+    """A group whose own errors, and those of every command in it, are logged before Click reports them.
+
+    A command's error passes through its group on the way out, so putting this on the group covers every command in it,
+    including the ones that pass a ``cls`` of their own, and any group nested inside it.
+    """
+
+
 class DeprecatedOption(click.Option):
     """A custom option that can be used to mark an option as deprecated.
 
@@ -42,7 +102,15 @@ class DeprecatedOption(click.Option):
     """
 
     def __init__(self, *args, **kwargs):
-        self.deprecated = kwargs.pop("deprecated", ())
+        deprecated = kwargs.pop("deprecated", ())
+        # Keep our aliases in a separate attribute to avoid colliding with Click's
+        # own `deprecated` option argument (introduced in Click 8.2+).
+        if isinstance(deprecated, (list, tuple, set)):
+            self.deprecated_options = tuple(deprecated)
+        elif isinstance(deprecated, str):
+            self.deprecated_options = (deprecated,)
+        else:
+            self.deprecated_options = ()
         self.preferred = kwargs.pop("preferred", args[0][-1])
         super(DeprecatedOption, self).__init__(*args, **kwargs)
 
@@ -74,7 +142,7 @@ class DeprecatedOptionsCommand(click.Command):
                 """Construct a closure to the parser option processor"""
 
                 orig_process = an_option.process
-                deprecated = getattr(an_option.obj, "deprecated", None)
+                deprecated = getattr(an_option.obj, "deprecated_options", None)
                 preferred = getattr(an_option.obj, "preferred", None)
                 msg = "Expected `deprecated` value for `{}`"
                 assert deprecated is not None, msg.format(an_option.obj.name)
@@ -217,6 +285,26 @@ def validate_unique(ctx, param, value):
     return value
 
 
+def assemble_automation_dependencies(
+    depends_on: tuple, allow_failure_of: tuple
+) -> list[dict[str, Any]]:
+    """Combine the automations given with --depends-on and --allow-failure-of into the dependencies an automation is given.
+
+    :raises click.UsageError: if --allow-failure-of names an automation that --depends-on does not.
+    """
+    upstream_ids = {upstream.id for upstream in depends_on}
+    stray_ids = sorted({upstream.id for upstream in allow_failure_of} - upstream_ids)
+    if stray_ids:
+        raise click.UsageError(
+            f"--allow-failure-of names {'automation' if len(stray_ids) == 1 else 'automations'} {', '.join(map(str, stray_ids))}, which --depends-on does not."
+        )
+    allowed_ids = {upstream.id for upstream in allow_failure_of}
+    return [
+        {"upstream": upstream, "allow_failure": upstream.id in allowed_ids}
+        for upstream in depends_on
+    ]
+
+
 def abort(message: str):
     click.secho(message, **MsgStyle.ERROR)
     raise click.Abort()
@@ -307,6 +395,27 @@ def get_sensor_aliases(
     return aliases
 
 
+def validate_rate_limit_cli(ctx, param, value):
+    """
+    Optional parameter validation
+
+    Validates that a given value is a rate limit Flask-Limiter can make sense of,
+    like "10 per 5 minutes", or "unlimited".
+
+    Parameters:
+    :param ctx:     Click context.
+    :param param:   Click parameter name.
+    :param value:   The rate limit to validate.
+    """
+
+    try:
+        validate_rate_limit(value)
+    except ValueError as e:
+        click.secho(str(e), **MsgStyle.ERROR)
+        raise click.Abort()
+    return value
+
+
 def validate_color_cli(ctx, param, value):
     """
     Optional parameter validation
@@ -368,16 +477,35 @@ def tabulate_account_assets(assets):
     )
 
 
+class NestedDictParamType(click.ParamType):
+    """Click parameter type that parses a JSON object or a Python-literal dict string.
+
+    Accepts both JSON double-quoted syntax (``{"key": "value"}``) and Python-literal
+    single-quoted syntax (``{'key': 'value'}``).  Used for CLI options whose Marshmallow
+    field type is ``fields.List(fields.Nested(...))``.
+    """
+
+    name = "DICT"
+
+    def convert(self, value, param, ctx):
+        if isinstance(value, dict):
+            return value
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            try:
+                return ast.literal_eval(value)
+            except (ValueError, SyntaxError):
+                self.fail(
+                    f"Cannot parse as a JSON object or Python-literal dict: {value!r}",
+                    param,
+                    ctx,
+                )
+
+
 class JSONOrFile(click.ParamType):
-    """
-    A Click parameter type that accepts either a JSON string or a file path
-    to a JSON file.
 
-    It attempts to load the input as a file first. If that fails, it assumes
-    the input is a JSON string and tries to parse it.
-    """
-
-    name = "json_or_file"
+    name = "JSON_OR_FILE"
 
     def convert(self, value, param, ctx):
         """
@@ -435,3 +563,71 @@ def split_commas(ctx, param, value):
     for v in value:
         result.extend(v.split(","))
     return list(set([x.strip() for x in result if x.strip()]))
+
+
+def add_cli_options_from_schema(
+    schema,
+    *,
+    hidden: bool = False,
+    force_optional: bool = False,
+    exclude: tuple[str, ...] = (),
+):
+    """Decorator to add CLI options based on a Marshmallow schema's fields.
+
+    Set hidden to keep the options out of the command's help text, which is useful for a command whose help should focus on its own options,
+    while still accepting the schema's options.
+    Set force_optional to let a field that the schema requires be omitted on the command line,
+    so it can be supplied by another route (such as a parameters file) and be validated by the schema itself.
+    Set exclude to leave out the fields with these names, such as a field the command declares an option for itself.
+    """
+
+    def decorator(command):
+        for field_name, field in reversed(schema.fields.items()):
+            if field_name in exclude:
+                continue
+            cli = field.metadata.get("cli")
+            if not cli:
+                continue
+
+            option_names = cli["option"]
+            option_aliases = cli.get("aliases", [])
+            options = [option_names] + option_aliases
+
+            # build help text from field description and example, and optionally extra help provided in the cli metadata
+            help_text = field.metadata.get("description", "")
+
+            extra_help = cli.get("extra_help")
+            if extra_help:
+                help_text += f"\n{extra_help}"
+
+            example = field.metadata.get("example")
+            if example is not None:
+                help_text += f"\nExample: {example}"
+
+            kwargs = {
+                "help": help_text,
+                "required": field.required and not force_optional,
+                # "default": field.load_default,
+            }
+            if hidden:
+                kwargs["hidden"] = True
+
+            if cli.get("is_flag"):
+                kwargs["is_flag"] = True
+
+            # Transfer the original field type
+            if isinstance(field, MarshmallowClickMixin):
+                kwargs["type"] = str
+            elif isinstance(field, fields.List):
+                kwargs["multiple"] = True
+                if isinstance(field.inner, fields.Nested):
+                    # Each value is a dict string; parse it at the Click level.
+                    kwargs["type"] = NestedDictParamType()
+                else:
+                    kwargs["type"] = str
+
+            command = click.option(*options, **kwargs)(command)
+
+        return command
+
+    return decorator

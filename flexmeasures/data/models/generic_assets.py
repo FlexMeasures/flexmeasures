@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 import json
 
 from flask import current_app
@@ -18,6 +18,10 @@ from flexmeasures.data import db
 from flexmeasures.data.models.legacy_migration_utils import upgrade_value
 from flexmeasures.data.models.annotations import Annotation, to_annotation_frame
 from flexmeasures.data.models.charts import chart_type_to_chart_specs
+from flexmeasures.data.models.charts.belief_charts import (
+    CHARGE_POINT_SESSIONS_TITLE,
+    charge_point_chart_sensors,
+)
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.parsing_utils import parse_source_arg
 from flexmeasures.data.models.user import User
@@ -30,9 +34,157 @@ from flexmeasures.auth.policy import (
     CONSULTANT_ROLE,
 )
 from flexmeasures.utils import geo_utils
-from flexmeasures.utils.coding_utils import flatten_unique
-from flexmeasures.utils.time_utils import determine_minimum_resampling_resolution
+from flexmeasures.utils.time_utils import (
+    determine_minimum_resampling_resolution,
+    truncated_integer_epochs,
+)
 from flexmeasures.utils.unit_utils import find_smallest_common_unit
+
+# Each fixed-value origin gets its own unique negative source ID so that
+# chart specs that key on source ID can distinguish between them.
+# Negative IDs are chosen so they never clash with real DataSource IDs (always > 0).
+_FLEX_SOURCE_IDS: dict[str, int] = {
+    "flex-model": -1,
+    "flex-context": -2,
+    "flex-config": -3,  # fallback when origin is unspecified
+}
+
+
+def _fixed_value_source_dict(
+    flex_source: Literal["flex-model", "flex-context", "flex-config"],
+) -> dict:
+    """Build the source metadata dict for a fixed-value sensor record.
+
+    :param flex_source: The config origin: ``"flex-model"``, ``"flex-context"``,
+                        or ``"flex-config"`` (unknown/fallback).  The value is
+                        stored as ``sensor.attributes["flex_source"]`` when the
+                        synthetic sensor is created.
+    :returns: A dict compatible with the ``source`` field of chart data records.
+    """
+    return dict(
+        id=_FLEX_SOURCE_IDS[flex_source],
+        name=flex_source,
+        model="",
+        version="",
+        type="other",
+        raw_type=flex_source,
+        display_type=flex_source,
+        description=f"Configured in the asset's {flex_source}",
+    )
+
+
+def _fixed_value_timestamps_ms(
+    event_starts_after: datetime,
+    event_ends_before: datetime,
+    resolution: timedelta | None,
+) -> list[int]:
+    """Return a list of epoch-millisecond timestamps for fixed-value records.
+
+    When *resolution* is positive the timestamps are evenly spaced; when it is
+    zero or None (instantaneous sensor / no real sensors in window) only the
+    boundary points are returned so that the chart can draw a horizontal line
+    without unnecessary repetition.
+    """
+    start_ms = int(event_starts_after.timestamp() * 1000)
+    end_ms = int(event_ends_before.timestamp() * 1000)
+
+    if resolution is not None and resolution > timedelta(0):
+        step_ms = int(resolution.total_seconds() * 1000)
+        timestamps_ms = list(range(start_ms, end_ms + 1, step_ms))
+        if not timestamps_ms or timestamps_ms[-1] != end_ms:
+            timestamps_ms.append(end_ms)
+    else:
+        timestamps_ms = [start_ms, end_ms]
+
+    return timestamps_ms
+
+
+def _generate_fixed_value_records(
+    sensor: "Sensor",  # noqa F821
+    event_starts_after: datetime,
+    event_ends_before: datetime,
+    resolution: timedelta | None,
+) -> list[dict]:
+    """Build chart data records for a fixed-value sensor.
+
+    Returns a list of records in the same format as
+    ``GenericAsset.search_beliefs(as_json=True, compress_json=False)``, so they
+    can be merged directly into the chart dataset without a separate Vega-Lite
+    layer.
+
+    :param sensor:             A fixed-value sensor (id < 0).
+    :param event_starts_after: Start of the chart window.
+    :param event_ends_before:  End of the chart window.
+    :param resolution:         Timestamp spacing; two-point fallback when zero or None.
+    """
+    # graph_value is always stored as a float by _create_fixed_value_sensors;
+    # the 0.0 default here is a safety fallback for unexpected missing attributes.
+    constant_value = float((sensor.attributes or {}).get("graph_value", 0.0))
+    flex_source = (sensor.attributes or {}).get("flex_source", "flex-config")
+
+    timestamps_ms = _fixed_value_timestamps_ms(
+        event_starts_after, event_ends_before, resolution
+    )
+    belief_time_ms = int(event_starts_after.timestamp() * 1000)
+    sensor_meta = sensor.as_dict  # uses _as_dict_override for fixed-value sensors
+    source_dict = _fixed_value_source_dict(flex_source)
+
+    return [
+        {
+            "event_start": ts_ms,
+            "event_value": constant_value,
+            "belief_time": belief_time_ms,
+            "sensor": sensor_meta,
+            "source": source_dict,
+            "sensor_unit": sensor.unit,
+            "scale_factor": 1.0,
+            "belief_horizon": 0,
+        }
+        for ts_ms in timestamps_ms
+    ]
+
+
+def _generate_fixed_value_records_compressed(
+    sensor: "Sensor",  # noqa F821
+    event_starts_after: datetime,
+    event_ends_before: datetime,
+    resolution: timedelta | None,
+    source_id: int = -1,
+) -> list[dict]:
+    """Build compressed chart data records for a fixed-value sensor.
+
+    Uses the compact key names (``ts``, ``sid``, ``val``, ``sf``, ``src``,
+    ``bh``) that match the ``compress_json=True`` output of
+    ``search_beliefs``.  This is the format the UI always requests via
+    ``GET …/chart_data?compress_json=true``.
+
+    :param sensor:             A fixed-value sensor (id < 0).
+    :param event_starts_after: Start of the chart window.
+    :param event_ends_before:  End of the chart window.
+    :param resolution:         Timestamp spacing; two-point fallback when zero or None.
+    :param source_id:          Source ID to embed in each record.
+    """
+    # graph_value is always stored as a float by _create_fixed_value_sensors;
+    # the 0.0 default here is a safety fallback for unexpected missing attributes.
+    constant_value = float((sensor.attributes or {}).get("graph_value", 0.0))
+
+    timestamps_ms = _fixed_value_timestamps_ms(
+        event_starts_after, event_ends_before, resolution
+    )
+    belief_time_ms = int(event_starts_after.timestamp() * 1000)
+
+    return [
+        {
+            "ts": ts_ms,
+            "sid": sensor.id,
+            "val": constant_value,
+            "bt": belief_time_ms,
+            "sf": 1.0,
+            "src": source_id,
+            "bh": 0,
+        }
+        for ts_ms in timestamps_ms
+    ]
 
 
 class GenericAssetType(db.Model):
@@ -60,10 +212,30 @@ class GenericAsset(db.Model, AuthModelMixin):
         db.CheckConstraint(
             "parent_asset_id != id", name="generic_asset_self_reference_ck"
         ),
-        db.UniqueConstraint(
+        db.Index(
+            "generic_asset_name_parent_asset_id_key",
             "name",
             "parent_asset_id",
-            name="generic_asset_name_parent_asset_id_key",
+            unique=True,
+            postgresql_where=db.text("parent_asset_id IS NOT NULL"),
+            sqlite_where=db.text("parent_asset_id IS NOT NULL"),
+        ),
+        db.Index(
+            "generic_asset_root_account_id_name_key",
+            "account_id",
+            "name",
+            unique=True,
+            postgresql_where=db.text(
+                "parent_asset_id IS NULL AND account_id IS NOT NULL"
+            ),
+            sqlite_where=db.text("parent_asset_id IS NULL AND account_id IS NOT NULL"),
+        ),
+        db.Index(
+            "generic_asset_public_root_name_key",
+            "name",
+            unique=True,
+            postgresql_where=db.text("parent_asset_id IS NULL AND account_id IS NULL"),
+            sqlite_where=db.text("parent_asset_id IS NULL AND account_id IS NULL"),
         ),
         db.UniqueConstraint(
             "account_id",
@@ -75,9 +247,11 @@ class GenericAsset(db.Model, AuthModelMixin):
     # No relationship
     id = db.Column(db.Integer, primary_key=True)
     name = db.Column(db.String(80), default="")
+    description = db.Column(db.Text, nullable=True)
     latitude = db.Column(db.Float, nullable=True)
     longitude = db.Column(db.Float, nullable=True)
     attributes = db.Column(MutableDict.as_mutable(JSONB), nullable=False, default={})
+    secrets = db.Column(MutableDict.as_mutable(JSONB), nullable=False, default={})
     sensors_to_show = db.Column(
         MutableList.as_mutable(JSONB), nullable=False, default=[]
     )
@@ -97,6 +271,7 @@ class GenericAsset(db.Model, AuthModelMixin):
             lazy=True,
             cascade="all, delete-orphan",
             passive_deletes=True,
+            order_by="GenericAsset.id",
         ),
     )
 
@@ -111,13 +286,14 @@ class GenericAsset(db.Model, AuthModelMixin):
     child_assets = db.relationship(
         "GenericAsset",
         cascade="all",
+        order_by="GenericAsset.id",
         backref=db.backref("parent_asset", remote_side="GenericAsset.id"),
     )
 
     generic_asset_type = db.relationship(
         "GenericAssetType",
         foreign_keys=[generic_asset_type_id],
-        backref=db.backref("generic_assets", lazy=True),
+        backref=db.backref("generic_assets", lazy=True, order_by="GenericAsset.id"),
     )
 
     # not a FK, but representation of this asset in an external system (e.g. IoT solution)
@@ -127,7 +303,8 @@ class GenericAsset(db.Model, AuthModelMixin):
     annotations = db.relationship(
         "Annotation",
         secondary="annotations_assets",
-        backref=db.backref("assets", lazy="dynamic"),
+        order_by="Annotation.id",
+        backref=db.backref("assets", lazy="dynamic", order_by="GenericAsset.id"),
     )
 
     def __init__(self, **kwargs):
@@ -137,6 +314,8 @@ class GenericAsset(db.Model, AuthModelMixin):
             self.flex_model = {}
         if self.attributes is None:
             self.attributes = {}
+        if self.secrets is None:
+            self.secrets = {}
 
         # For backwards compatibility, when setting attributes that served as flex-model fields,
         # move them to the flex_context (and don't store them as attributes)
@@ -168,49 +347,52 @@ class GenericAsset(db.Model, AuthModelMixin):
         """
         All logged-in users can read if the asset is public.
         For non-public assets, we allow reading to whoever can read the account.
-        Both creation of children (beliefs, child assets) as well as editing
-        is allowed for every user in the account or consultants.
-        Deletion is only allowed for account admins, as well as for consultants.
+        Creating and editing child assets, sensors and data is allowed for every user in the account or consultants.
+        Members may delete an asset only if it holds no data;
+        deleting an asset that holds data requires account-admin or consultant rights, which the endpoint checks.
         """
-        return {
-            "create-children": [
-                f"account:{self.account_id}",
+        operate_access = [
+            f"account:{self.account_id}",
+            (
                 (
-                    (
-                        f"account:{self.owner.consultancy_account_id}",
-                        f"role:{CONSULTANT_ROLE}",
-                    )
-                    if self.owner is not None
-                    else ()
-                ),
-            ],
-            "read": (
-                self.owner.__acl__()["read"]
-                if self.account_id is not None
-                else EVERY_LOGGED_IN_USER
+                    f"account:{self.owner.consultancy_account_id}",
+                    f"role:{CONSULTANT_ROLE}",
+                )
+                if self.owner is not None
+                else ()
             ),
-            "update": [
-                f"account:{self.account_id}",
+        ]
+        read_access = (
+            self.owner.__acl__()["read"]
+            if self.account_id is not None
+            else EVERY_LOGGED_IN_USER
+        )
+        delete_data_access = [
+            (f"account:{self.account_id}", f"role:{ACCOUNT_ADMIN_ROLE}"),
+            (
                 (
-                    (
-                        f"account:{self.owner.consultancy_account_id}",
-                        f"role:{CONSULTANT_ROLE}",
-                    )
-                    if self.owner is not None
-                    else ()
-                ),
-            ],
-            "delete": [
-                (f"account:{self.account_id}", f"role:{ACCOUNT_ADMIN_ROLE}"),
-                (
-                    (
-                        f"account:{self.owner.consultancy_account_id}",
-                        f"role:{CONSULTANT_ROLE}",
-                    )
-                    if self.owner is not None
-                    else ()
-                ),
-            ],
+                    f"account:{self.owner.consultancy_account_id}",
+                    f"role:{CONSULTANT_ROLE}",
+                )
+                if self.owner is not None
+                else ()
+            ),
+        ]
+        return {
+            "read": read_access,
+            "edit-assets": operate_access,
+            "edit-flex-config": operate_access,
+            # On an asset, members may create sensors and delete sensors without data.
+            "edit-sensors": operate_access,
+            "annotate": operate_access,
+            "manage-automations": operate_access,
+            "trigger-schedules": operate_access,
+            "trigger-reports": operate_access,
+            "delete-data": delete_data_access,
+            # Compatibility for callers still checking broad CRUD permissions.
+            "create-children": operate_access,
+            "update": operate_access,
+            "delete": delete_data_access,
         }
 
     def __repr__(self):
@@ -234,7 +416,7 @@ class GenericAsset(db.Model, AuthModelMixin):
         Steps:
         - The function deserializes the 'sensors_to_show' data from the database, ensuring that older formats are parsed correctly.
         - It checks if each sensor is accessible by the user and filters out any unauthorized sensors.
-        - The sensor structure is rebuilt according to the latest format, which allows for grouping sensors and adding optional titles.
+        - The sensor structure is rebuilt according to the latest format, which allows for grouping sensors and adding optional titles, all into a single 'plots' array.
 
         Details on format:
         - The 'sensors_to_show' attribute is defined as a list of sensor IDs or nested lists of sensor IDs (to indicate grouping).
@@ -247,8 +429,8 @@ class GenericAsset(db.Model, AuthModelMixin):
 
         2. List with titles and sensor groupings:
             sensors_to_show = [
-                {"title": "Title 1", "sensor": 40},
-                {"title": "Title 2", "sensors": [41, 42]},
+                {"title": "Title 1", "plots": [{"sensor": 40}]},
+                {"title": "Title 2", "plots": [{"sensors": [41, 42]}]},
                 [43, 44], 45, 46
             ]
 
@@ -275,21 +457,18 @@ class GenericAsset(db.Model, AuthModelMixin):
         """
         # If not set, use defaults (show first 2 sensors)
         if not self.sensors_to_show and suggest_default_sensors:
-            sensors_to_show = self.sensors[:2]
-            if (
-                len(sensors_to_show) == 2
-                and sensors_to_show[0].unit == sensors_to_show[1].unit
-            ):
-                # Sensors are shown together (e.g. they can share the same y-axis)
-                return [{"title": None, "sensors": sensors_to_show}]
-            # Otherwise, show separately
-            return [{"title": None, "sensors": [sensor]} for sensor in sensors_to_show]
+            return self._suggest_default_sensors_to_show()
 
         sensor_ids_to_show = self.sensors_to_show
         # Import the schema for validation
-        from flexmeasures.data.schemas.generic_assets import SensorsToShowSchema
+        from flexmeasures.data.schemas.generic_assets import (
+            SensorsToShowSchema,
+            extract_sensors_from_flex_config,
+        )
 
-        sensors_to_show_schema = SensorsToShowSchema()
+        sensors_to_show_schema = SensorsToShowSchema(
+            allow_missing_asset_flex_field=True
+        )
 
         # Deserialize the sensor_ids_to_show using SensorsToShowSchema
         standardized_sensors_to_show = sensors_to_show_schema.deserialize(
@@ -297,6 +476,84 @@ class GenericAsset(db.Model, AuthModelMixin):
         )
 
         sensor_id_allowlist = SensorsToShowSchema.flatten(standardized_sensors_to_show)
+
+        accessible_sensor_map = self._get_accessible_sensor_map(sensor_id_allowlist)
+
+        # Build list of sensor objects that are accessible
+        sensors_to_show = []
+        missed_sensor_ids = []
+
+        from flexmeasures.data.models.time_series import Sensor
+
+        # Sequential counter for fixed-value sensor IDs (-1, -2, -3, …)
+        # Negative IDs are guaranteed not to clash with real DB sensor IDs.
+        # A list is used (rather than a plain int) so that _create_fixed_value_sensors
+        # can increment it in-place across iterations without needing a return value.
+        fixed_value_id_counter = [0]
+
+        for entry in standardized_sensors_to_show:
+            title = entry.get("title")
+            sensors_for_entry: list[int] = []
+            asset_refs: list[dict] = []
+            plots = entry.get("plots", [])
+
+            for plot in plots:
+                self._process_plot_entry(
+                    plot,
+                    sensors_for_entry,
+                    asset_refs,
+                    extract_sensors_from_flex_config,
+                    Sensor,
+                )
+
+            accessible_sensors: list[Sensor] = []
+
+            if asset_refs:
+                self._create_fixed_value_sensors(
+                    asset_refs, accessible_sensors, Sensor, fixed_value_id_counter
+                )
+
+            for sid in sensors_for_entry:
+                if sid in accessible_sensor_map:
+                    accessible_sensors.append(accessible_sensor_map[sid])
+
+            inaccessible = [
+                sid for sid in sensors_for_entry if sid not in accessible_sensor_map
+            ]
+
+            missed_sensor_ids.extend(inaccessible)
+
+            if accessible_sensors:
+                new_entry = {
+                    "title": title,
+                    "plots": [{"sensors": accessible_sensors}],
+                }
+                if "y-axis" in entry:
+                    new_entry["y-axis"] = entry["y-axis"]
+                sensors_to_show.append(new_entry)
+
+        if missed_sensor_ids:
+            current_app.logger.warning(
+                f"Cannot include sensor(s) {missed_sensor_ids} in sensors_to_show on asset {self}, as it is not accessible to user {current_user}."
+            )
+
+        return sensors_to_show
+
+    def _suggest_default_sensors_to_show(self):
+        """Helper to return default sensors if none are configured."""
+        sensors_to_show = self.sensors[:2]
+        if (
+            len(sensors_to_show) == 2
+            and sensors_to_show[0].unit == sensors_to_show[1].unit
+        ):
+            # Sensors are shown together (e.g. they can share the same y-axis)
+            return [{"title": None, "sensors": sensors_to_show}]
+        # Otherwise, show separately
+        return [{"title": None, "sensors": [sensor]} for sensor in sensors_to_show]
+
+    def _get_accessible_sensor_map(self, sensor_id_allowlist: list[int]) -> dict:
+        """Helper to fetch and map accessible sensors."""
+        from flexmeasures.data.services.sensors import get_sensors
 
         # Only allow showing sensors from assets owned by the user's organization,
         # except in play mode, where any sensor may be shown
@@ -306,9 +563,7 @@ class GenericAsset(db.Model, AuthModelMixin):
 
             accounts = db.session.scalars(select(Account)).all()
 
-        from flexmeasures.data.services.sensors import get_sensors
-
-        accessible_sensor_map = {
+        return {
             sensor.id: sensor
             for sensor in get_sensors(
                 account=accounts,
@@ -317,30 +572,112 @@ class GenericAsset(db.Model, AuthModelMixin):
             )
         }
 
-        # Build list of sensor objects that are accessible
-        sensors_to_show = []
-        missed_sensor_ids = []
+    def _may_show_flex_config_of_asset(self, asset_id) -> bool:
+        """Whether a plot may show flex-config values of the given asset: one in this asset's account, or a public one."""
+        if current_app.config.get("FLEXMEASURES_MODE") == "play":
+            return True
+        try:
+            referenced_asset = db.session.get(GenericAsset, int(asset_id))
+        except (TypeError, ValueError):
+            return True  # not an asset id; left to the schema to refuse
+        if referenced_asset is None:
+            return True  # nothing to show; left to the schema to report
+        return referenced_asset.account_id is None or (
+            referenced_asset.account_id == self.account_id
+        )
 
-        for entry in standardized_sensors_to_show:
+    def _process_plot_entry(
+        self, plot, sensors_list, asset_refs_list, extract_utils, SensorClass
+    ):
+        """Helper to extract sensors and asset refs from a single plot configuration."""
+        from marshmallow import ValidationError
 
-            title = entry.get("title")
-            sensors = entry.get("sensors")
+        if "sensor" in plot:
+            sensors_list.append(plot["sensor"])
+        if "sensors" in plot:
+            sensors_list.extend(plot["sensors"])
+        if "asset" in plot:
+            if not self._may_show_flex_config_of_asset(plot.get("asset")):
+                # Like sensors (see _get_accessible_sensor_map), flex-config values may only come from
+                # assets of this asset's own account, or public ones; others would leak another account's values
+                current_app.logger.warning(
+                    f"Cannot include the flex-config of asset {plot.get('asset')} in sensors_to_show on asset {self.id}, as it belongs to another account."
+                )
+                return
+            try:
+                extracted_sensors, refs = extract_utils(plot)
+            except ValidationError as err:
+                # Keep chart rendering resilient when a previously saved flex reference
+                # is no longer configured on the referenced asset.
+                current_app.logger.warning(
+                    "Skipping invalid asset plot reference %s on asset %s: %s",
+                    plot,
+                    self.id,
+                    err,
+                )
+                return
+            for sensor_id in extracted_sensors:
+                sensor = db.session.get(SensorClass, sensor_id)
+                if sensor is None:
+                    continue
+                flex_config_key = plot.get("flex-context") or plot.get("flex-model")
+                sensor.name = f"{sensor.name} ({flex_config_key})"
+            sensors_list.extend(extracted_sensors)
+            asset_refs_list.extend(refs)
 
-            accessible_sensors = [
-                accessible_sensor_map.get(sid)
-                for sid in sensors
-                if sid in accessible_sensor_map
-            ]
-            inaccessible = [sid for sid in sensors if sid not in accessible_sensor_map]
-            missed_sensor_ids.extend(inaccessible)
-            if accessible_sensors:
-                sensors_to_show.append({"title": title, "sensors": accessible_sensors})
+    def _create_fixed_value_sensors(
+        self, asset_refs, accessible_sensors, SensorClass, id_counter: list[int]
+    ):
+        """Create fixed-value sensor objects for flex-context / flex-model references.
 
-        if missed_sensor_ids:
-            current_app.logger.warning(
-                f"Cannot include sensor(s) {missed_sensor_ids} in sensors_to_show on asset {self}, as it is not accessible to user {current_user}."
+        Each reference to a fixed quantity (e.g. ``"soc-min": "20 kWh"`` in
+        ``flex_model``) becomes a synthetic Sensor-like object. These objects
+        receive sequential negative IDs (``-1``, ``-2``, …) in the order they
+        appear in ``sensors_to_show``, so they never clash with real sensor IDs
+        (which are always positive) and are deterministic across requests.
+        """
+        for ref in asset_refs:
+            id_counter[0] += 1
+            parent_asset = db.session.get(GenericAsset, ref["id"])
+            sensor_name = f"{ref['field']} ({parent_asset.name})"
+
+            # Convert the magnitude to a float. split_into_magnitude_and_unit
+            # returns None for a dimensionless magnitude of 1, so map None → 1.0
+            # (not 0.0, because the unit-stripped value really is 1 in that case).
+            raw_value = ref["value"]
+            graph_value = float(raw_value) if raw_value is not None else 1.0
+
+            # Record whether the value originated from flex-model or flex-context
+            # so it can be surfaced in chart source metadata.
+            plot = ref.get("plot", {})
+            if "flex-model" in plot:
+                flex_source = "flex-model"
+            elif "flex-context" in plot:
+                flex_source = "flex-context"
+            else:
+                flex_source = "flex-config"
+
+            fixed_value_sensor = SensorClass(
+                name=sensor_name,
+                unit=ref["unit"],
+                generic_asset=parent_asset,
+                attributes={"graph_value": graph_value, "flex_source": flex_source},
             )
-        return sensors_to_show
+            fixed_value_sensor.id = -id_counter[0]
+
+            # Build the as_dict payload up front so as_dict never hits the DB
+            # for a sensor that has no backing row.
+            fixed_value_sensor._as_dict_override = dict(
+                id=fixed_value_sensor.id,
+                name=sensor_name,
+                sensor_unit=ref["unit"],
+                event_resolution=fixed_value_sensor.event_resolution.total_seconds(),
+                description=sensor_name,
+                asset_id=parent_asset.id,
+                asset_description=parent_asset.name,
+            )
+
+            accessible_sensors.append(fixed_value_sensor)
 
     @property
     def asset_type(self) -> GenericAssetType:
@@ -427,8 +764,52 @@ class GenericAsset(db.Model, AuthModelMixin):
         return attribute in self.attributes
 
     def set_attribute(self, attribute: str, value):
-        if self.has_attribute(attribute):
-            self.attributes[attribute] = value
+        """Sets the attribute on the GenericAsset, creating it if it does not exist yet."""
+        self.attributes[attribute] = value
+
+    def get_flex_context_with_provenance(self) -> dict[str, dict]:
+        """Reconstitutes the asset's serialized flex-context, tracking each field's origin in the asset tree.
+
+        Flex-context fields of ancestors that are nearer have priority.
+        We return once we collect all flex-context fields or reach the top asset.
+        A sensor reference whose sensor was deleted, and which has no default, does not define its field,
+        so the field is taken from a farther ancestor, if any, until a new sensor is picked for it.
+
+        :returns: Dictionary mapping each flex-context field name to a dictionary with
+                  the field's ``value`` and the ``asset`` (self or the nearest ancestor) that defines it.
+        """
+        from flexmeasures.data.schemas.scheduling import DBFlexContextSchema
+        from flexmeasures.data.schemas.sensors import is_unset_sensor_reference
+        from flexmeasures.data.models.planning.devices import INFLEXIBLE_DEVICE_KEYS
+
+        def defines_field(value) -> bool:
+            return not (is_unset_sensor_reference(value) and "default" not in value)
+
+        flex_context_field_names = set(DBFlexContextSchema.mapped_schema_keys.values())
+        flex_context = {
+            field: dict(value=value, asset=self)
+            for field, value in (self.flex_context or {}).items()
+            if defines_field(value)
+        }
+        parent_asset = self.parent_asset
+        while set(flex_context.keys()) != flex_context_field_names and parent_asset:
+            # The inflexible-device keys form one field family: once any of them is
+            # defined by a nearer asset, farther ancestors' definitions of the whole
+            # family are shadowed, so the deprecated and newer keys never mix across
+            # tree levels (mixing is rejected by FlexContextSchema.check_inflexible_devices).
+            inflexible_family_defined = any(
+                key in flex_context for key in INFLEXIBLE_DEVICE_KEYS
+            )
+            # An ancestor's flex_context may still be None (e.g. a pending asset
+            # created without one, before its column default is applied on flush).
+            for field, value in (parent_asset.flex_context or {}).items():
+                if field in flex_context or not defines_field(value):
+                    continue
+                if field in INFLEXIBLE_DEVICE_KEYS and inflexible_family_defined:
+                    continue
+                flex_context[field] = dict(value=value, asset=parent_asset)
+            parent_asset = parent_asset.parent_asset
+        return flex_context
 
     def get_flex_context(self) -> dict:
         """Reconstitutes the asset's serialized flex-context by gathering flex-contexts upwards in the asset tree.
@@ -436,18 +817,10 @@ class GenericAsset(db.Model, AuthModelMixin):
         Flex-context fields of ancestors that are nearer have priority.
         We return once we collect all flex-context fields or reach the top asset.
         """
-        from flexmeasures.data.schemas.scheduling import DBFlexContextSchema
-
-        flex_context_field_names = set(DBFlexContextSchema.mapped_schema_keys.values())
-        if self.flex_context:
-            flex_context = self.flex_context.copy()
-        else:
-            flex_context = {}
-        parent_asset = self.parent_asset
-        while set(flex_context.keys()) != flex_context_field_names and parent_asset:
-            flex_context = {**parent_asset.flex_context, **flex_context}
-            parent_asset = parent_asset.parent_asset
-        return flex_context
+        return {
+            field: entry["value"]
+            for field, entry in self.get_flex_context_with_provenance().items()
+        }
 
     def get_flex_model(self) -> dict[int, dict]:
         """Reconstitutes the asset's serialized flex-model by gathering flex-models downwards in the asset tree.
@@ -502,18 +875,29 @@ class GenericAsset(db.Model, AuthModelMixin):
 
     def get_inflexible_device_sensors(self):
         """
-        Searches for inflexible_device_sensors upwards on the asset tree
+        Searches for inflexible device sensors upwards on the asset tree, across the
+        deprecated ``inflexible-device-sensors`` key (bare sensor IDs) and the
+        ``inflexible-consumption``/``inflexible-production`` keys (sensor references),
+        both top-level and within each nested ``commodities`` entry.
         This search will stop once any sensors are found (will not aggregate towards the top of the tree)
         """
 
         from flexmeasures.data.models.time_series import Sensor
+        from flexmeasures.data.models.planning.devices import INFLEXIBLE_DEVICE_KEYS
 
         flex_context = self.get_flex_context()
-        # Need to load inflexible_device_sensors manually as generic_asset does not get to SQLAlchemy session context.
-        if flex_context.get("inflexible-device-sensors"):
-            sensors = Sensor.query.filter(
-                Sensor.id.in_(flex_context["inflexible-device-sensors"])
-            ).all()
+        contexts = [flex_context] + list(flex_context.get("commodities") or [])
+        # Need to load inflexible device sensors manually as generic_asset does not get to SQLAlchemy session context.
+        sensor_ids = list(
+            dict.fromkeys(  # dedupe, preserving order
+                entry["sensor"] if isinstance(entry, dict) else entry
+                for context in contexts
+                for key in INFLEXIBLE_DEVICE_KEYS
+                for entry in (context.get(key) or [])
+            )
+        )
+        if sensor_ids:
+            sensors = Sensor.query.filter(Sensor.id.in_(sensor_ids)).all()
             return sensors or []
         if self.parent_asset:
             return self.parent_asset.get_inflexible_device_sensors()
@@ -546,6 +930,8 @@ class GenericAsset(db.Model, AuthModelMixin):
         self,
         annotations_after: datetime | None = None,
         annotations_before: datetime | None = None,
+        beliefs_after: datetime | None = None,
+        beliefs_before: datetime | None = None,
         source: (
             DataSource | list[DataSource] | int | list[int] | str | list[str] | None
         ) = None,
@@ -559,6 +945,9 @@ class GenericAsset(db.Model, AuthModelMixin):
 
         :param annotations_after: only return annotations that end after this datetime (exclusive)
         :param annotations_before: only return annotations that start before this datetime (exclusive)
+        :param beliefs_after: only return annotations recorded after this datetime (exclusive)
+        :param beliefs_before: only return annotations recorded before this datetime (inclusive);
+                               annotations without a belief time are always returned
         """
         parsed_sources = parse_source_arg(source)
         annotations = db.session.scalars(
@@ -566,6 +955,8 @@ class GenericAsset(db.Model, AuthModelMixin):
                 asset_id=self.id,
                 annotations_after=annotations_after,
                 annotations_before=annotations_before,
+                beliefs_after=beliefs_after,
+                beliefs_before=beliefs_before,
                 sources=parsed_sources,
                 annotation_type=annotation_type,
             )
@@ -574,6 +965,8 @@ class GenericAsset(db.Model, AuthModelMixin):
             annotations += self.owner.search_annotations(
                 annotations_after=annotations_after,
                 annotations_before=annotations_before,
+                beliefs_after=beliefs_after,
+                beliefs_before=beliefs_before,
                 source=source,
             )
 
@@ -611,13 +1004,44 @@ class GenericAsset(db.Model, AuthModelMixin):
         )
 
         parsed_sources = parse_source_arg(source)
-        return query_asset_annotations(
+        query = query_asset_annotations(
             asset_id=self.id,
             annotations_after=annotations_after,
             annotations_before=annotations_before,
             sources=parsed_sources,
             annotation_type=annotation_type,
-        ).count()
+        )
+        return db.session.scalar(select(func.count()).select_from(query.subquery()))
+
+    def chart_sensors(
+        self, chart_type: str | None = None
+    ) -> list["Sensor"]:  # noqa F821
+        """The sensors in this asset's sensors_to_show whose data the given chart type draws.
+
+        The default chart leaves the graph of charging-session timestamps to the Charge Points chart,
+        and the Charge Points chart draws only those timestamps and its two companion graphs;
+        loading the rest would be loading data that is thrown away.
+        Any other chart type, or none, gets all sensors.
+
+        :param chart_type: "chart_for_multiple_sensors", "chart_for_chargepoint_sessions" or None.
+        :returns: a unique list of sensors, in the order of sensors_to_show (for the Charge Points chart, its session sensors first).
+        """
+        from flexmeasures.data.schemas.generic_assets import SensorsToShowSchema
+
+        sensors_to_show = self.validate_sensors_to_show()
+
+        if chart_type == "chart_for_multiple_sensors":
+            # A sensor that is also in another graph is still drawn, so it stays.
+            return SensorsToShowSchema.flatten(
+                [
+                    entry
+                    for entry in sensors_to_show
+                    if entry.get("title") != CHARGE_POINT_SESSIONS_TITLE
+                ]
+            )
+        if chart_type == "chart_for_chargepoint_sessions":
+            return charge_point_chart_sensors(sensors_to_show)
+        return SensorsToShowSchema.flatten(sensors_to_show)
 
     def chart(
         self,
@@ -631,26 +1055,45 @@ class GenericAsset(db.Model, AuthModelMixin):
             DataSource | list[DataSource] | int | list[int] | str | list[str] | None
         ) = None,
         include_data: bool = False,
+        include_asset_annotations: bool = False,
+        include_account_annotations: bool = False,
         dataset_name: str | None = None,
         resolution: str | timedelta | None = None,
+        events_occurring_after: datetime | None = None,
+        events_occurring_before: datetime | None = None,
         **kwargs,
     ) -> dict:
         """Create a vega-lite chart showing sensor data.
 
-        :param chart_type: currently only "bar_chart" # todo: where can we properly list the available chart types?
-        :param event_starts_after: only return beliefs about events that start after this datetime (inclusive)
-        :param event_ends_before: only return beliefs about events that end before this datetime (inclusive)
+        :param chart_type: currently only "chart_for_multiple_sensors" # todo: where can we properly list the available chart types?
+        :param event_starts_after: only return beliefs about events that occur, at least in part, after this datetime: despite the name, the events that end after it (see https://github.com/FlexMeasures/flexmeasures/issues/484); ``events_occurring_after`` is a clearer name for it
+        :param event_ends_before: only return beliefs about events that occur, at least in part, before this datetime: despite the name, the events that start before it; ``events_occurring_before`` is a clearer name for it
+        :param events_occurring_after: only return beliefs about events that occur, at least in part, after this datetime; a clearer name for ``event_starts_after``, which has this same meaning (see https://github.com/FlexMeasures/flexmeasures/issues/484)
+        :param events_occurring_before: only return beliefs about events that occur, at least in part, before this datetime; a clearer name for ``event_ends_before``, which has this same meaning
         :param beliefs_after: only return beliefs formed after this datetime (inclusive)
         :param beliefs_before: only return beliefs formed before this datetime (inclusive)
         :param combine_legend: show a combined legend of all plots below the chart
         :param source: search only beliefs by this source (pass the DataSource, or its name or id) or list of sources
         :param include_data: if True, include data in the chart, or if False, exclude data
+        :param include_asset_annotations: if True, add annotation layers (showing annotations on this asset) to each subchart
+        :param include_account_annotations: if True, the annotation layers also show annotations on the asset's account
         :param dataset_name: optionally name the dataset used in the chart (the default name is sensor_<id>)
         :param resolution: optionally set the resolution of data being displayed
         :returns: JSON string defining vega-lite chart specs
         """
+        from flexmeasures.data.schemas.generic_assets import SensorsToShowSchema
+        from flexmeasures.data.models.time_series import (
+            _resolve_event_window_aliases,
+        )
+
+        event_starts_after, event_ends_before = _resolve_event_window_aliases(
+            event_starts_after,
+            event_ends_before,
+            events_occurring_after,
+            events_occurring_before,
+        )
         processed_sensors_to_show = self.validate_sensors_to_show()
-        sensors = flatten_unique(processed_sensors_to_show)
+        sensors = SensorsToShowSchema.flatten(processed_sensors_to_show)
 
         for sensor in sensors:
             sensor.sensor_type = sensor.get_attribute("sensor_type", sensor.name)
@@ -667,14 +1110,15 @@ class GenericAsset(db.Model, AuthModelMixin):
             sensors_to_show=processed_sensors_to_show,
             dataset_name=dataset_name,
             combine_legend=combine_legend,
+            include_annotations=include_asset_annotations
+            or include_account_annotations,
             **kwargs,
         )
 
         if include_data:
             # Get data
-            data = self.search_beliefs(
+            data = self.chart_data_json(
                 sensors=sensors,
-                as_json=True,
                 event_starts_after=event_starts_after,
                 event_ends_before=event_ends_before,
                 beliefs_after=beliefs_after,
@@ -682,13 +1126,132 @@ class GenericAsset(db.Model, AuthModelMixin):
                 source=source,
                 resolution=resolution,
             )
-
             # Combine chart specs and data
             chart_specs["datasets"] = {
                 dataset_name: json.loads(data),
             }
 
         return chart_specs
+
+    def chart_data_json(
+        self,
+        sensors: list["Sensor"] | None = None,  # noqa F821
+        event_starts_after: datetime | None = None,
+        event_ends_before: datetime | None = None,
+        **kwargs,
+    ) -> str:
+        """Return chart data as a JSON string, including synthetic records for fixed-value sensors.
+
+        Fixed-value sensors (negative IDs, derived from flex_model / flex_context
+        scalar fields) are not stored in the database. Their constant values are
+        instead generated here and merged into the same dataset so the chart can
+        render them in the same layer as real sensor data, without any special
+        Vega-Lite layer gymnastics.
+
+        This method is the single place where both the ``chart()`` method (when
+        ``include_data=True``) and the ``GET …/chart_data`` API endpoint should
+        obtain chart data.
+
+        :param sensors:            Sensors to include; defaults to ``validate_sensors_to_show()``.
+        :param event_starts_after: Start of the chart window.
+        :param event_ends_before:  End of the chart window.
+        :param kwargs:             Passed through to ``search_beliefs``.
+        :returns:                  JSON string of chart data records.
+        """
+        from flexmeasures.data.schemas.generic_assets import SensorsToShowSchema
+
+        if sensors is None:
+            sensors = SensorsToShowSchema.flatten(self.validate_sensors_to_show())
+
+        real_sensors = [
+            s for s in sensors if getattr(s, "id", None) is None or s.id >= 0
+        ]
+        fixed_value_sensors = [
+            s for s in sensors if getattr(s, "id", None) is not None and s.id < 0
+        ]
+
+        data = self.search_beliefs(
+            sensors=real_sensors,
+            as_json=True,
+            event_starts_after=event_starts_after,
+            event_ends_before=event_ends_before,
+            **kwargs,
+        )
+
+        if fixed_value_sensors and event_starts_after and event_ends_before:
+            # Derive the finest resolution from real sensors. Returns timedelta(0)
+            # when there are no real sensors with a positive resolution, which
+            # _fixed_value_timestamps_ms treats as "two boundary points only".
+            resolution: timedelta | None = determine_minimum_resampling_resolution(
+                [
+                    s.event_resolution
+                    for s in real_sensors
+                    if hasattr(s, "event_resolution")
+                    and s.event_resolution > timedelta(0)
+                ]
+            )
+            parsed = json.loads(data)
+
+            if isinstance(parsed, dict):
+                # compress_json=True path: {"data": [...], "sensors": {...}, "sources": {...}}
+                # The UI always uses this path (compress_json=true in the fetch URL).
+                records_list = parsed.get("data", [])
+                sensors_meta = parsed.get("sensors", {})
+                sources_meta = parsed.get("sources", {})
+
+                for sensor in fixed_value_sensors:
+                    # Each flex_source (flex-model, flex-context, flex-config) has
+                    # its own unique negative ID so chart specs can distinguish them.
+                    flex_source = (sensor.attributes or {}).get(
+                        "flex_source", "flex-config"
+                    )
+                    source_id = _FLEX_SOURCE_IDS.get(flex_source, -3)
+                    records_list.extend(
+                        _generate_fixed_value_records_compressed(
+                            sensor,
+                            event_starts_after,
+                            event_ends_before,
+                            resolution,
+                            source_id=source_id,
+                        )
+                    )
+                    # Add sensor metadata keyed by sensor id (as string, matching
+                    # the compress_json format used for real sensors).
+                    as_dict = getattr(sensor, "_as_dict_override", {}) or {}
+                    sensors_meta[str(sensor.id)] = {
+                        "name": as_dict.get("name", sensor.name),
+                        "unit": as_dict.get("sensor_unit", sensor.unit),
+                        # Fixed-value sensors are instantaneous (0), so the chart
+                        # renders their row with linear interpolation like Vega-Lite.
+                        "event_resolution": as_dict.get(
+                            "event_resolution",
+                            sensor.event_resolution.total_seconds(),
+                        ),
+                        "description": as_dict.get("description", sensor.name),
+                        "asset_id": as_dict.get("asset_id"),
+                        "asset_description": as_dict.get("asset_description", ""),
+                    }
+                    # Register source metadata once per unique flex_source.
+                    if str(source_id) not in sources_meta:
+                        sources_meta[str(source_id)] = _fixed_value_source_dict(
+                            flex_source
+                        )
+
+                parsed["data"] = records_list
+                parsed["sensors"] = sensors_meta
+                parsed["sources"] = sources_meta
+                return json.dumps(parsed)
+            else:
+                # compress_json=False path: plain list of records
+                for sensor in fixed_value_sensors:
+                    parsed.extend(
+                        _generate_fixed_value_records(
+                            sensor, event_starts_after, event_ends_before, resolution
+                        )
+                    )
+                return json.dumps(parsed)
+
+        return data
 
     def search_beliefs(  # noqa C901
         self,
@@ -702,25 +1265,31 @@ class GenericAsset(db.Model, AuthModelMixin):
         source: (
             DataSource | list[DataSource] | int | list[int] | str | list[str] | None
         ) = None,
+        source_account_ids: int | list[int] | None = None,
         use_latest_version_per_event: bool = True,
         most_recent_beliefs_only: bool = True,
         most_recent_events_only: bool = False,
         as_json: bool = False,
         compress_json: bool = False,
         resolution: timedelta | None = None,
+        events_occurring_after: datetime | None = None,
+        events_occurring_before: datetime | None = None,
     ) -> BeliefsDataFrame | str:
         """Search all beliefs about events for all sensors of this asset
 
         If you don't set any filters, you get the most recent beliefs about all events.
 
         :param sensors: only return beliefs about events registered by these sensors
-        :param event_starts_after: only return beliefs about events that start after this datetime (inclusive)
-        :param event_ends_before: only return beliefs about events that end before this datetime (inclusive)
+        :param event_starts_after: only return beliefs about events that occur, at least in part, after this datetime: despite the name, the events that end after it (see https://github.com/FlexMeasures/flexmeasures/issues/484); ``events_occurring_after`` is a clearer name for it
+        :param event_ends_before: only return beliefs about events that occur, at least in part, before this datetime: despite the name, the events that start before it; ``events_occurring_before`` is a clearer name for it
+        :param events_occurring_after: only return beliefs about events that occur, at least in part, after this datetime; a clearer name for ``event_starts_after``, which has this same meaning (see https://github.com/FlexMeasures/flexmeasures/issues/484)
+        :param events_occurring_before: only return beliefs about events that occur, at least in part, before this datetime; a clearer name for ``event_ends_before``, which has this same meaning
         :param beliefs_after: only return beliefs formed after this datetime (inclusive)
         :param beliefs_before: only return beliefs formed before this datetime (inclusive)
         :param horizons_at_least: only return beliefs with a belief horizon equal or greater than this timedelta (for example, use timedelta(0) to get ante knowledge time beliefs)
         :param horizons_at_most: only return beliefs with a belief horizon equal or less than this timedelta (for example, use timedelta(0) to get post knowledge time beliefs)
         :param source: search only beliefs by this source (pass the DataSource, or its name or id) or list of sources
+        :param source_account_ids: Optional account ID (or list thereof) to query only sources linked to specific accounts
         :param use_latest_version_per_event: only return the belief from the latest version of a source, for each event
         :param most_recent_events_only: only return (post knowledge time) beliefs for the most recent event (maximum event start)
         :param as_json: return beliefs in JSON format (e.g. for use in charts) rather than as BeliefsDataFrame
@@ -728,7 +1297,18 @@ class GenericAsset(db.Model, AuthModelMixin):
         :param resolution: optionally set the resolution of data being displayed
         :returns: dictionary of BeliefsDataFrames or JSON string (if as_json is True)
         """
-        bdf_dict = {}
+        from flexmeasures.data.models.time_series import (
+            TimedBelief,
+            _resolve_event_window_aliases,
+        )
+
+        event_starts_after, event_ends_before = _resolve_event_window_aliases(
+            event_starts_after,
+            event_ends_before,
+            events_occurring_after,
+            events_occurring_before,
+        )
+
         if sensors is None:
             sensors = self.sensors
 
@@ -736,8 +1316,10 @@ class GenericAsset(db.Model, AuthModelMixin):
             list(set([sensor.unit for sensor in sensors]))
         )
 
-        for sensor in sensors:
-            bdf_dict[sensor] = sensor.search_beliefs(
+        # One search call for all sensors, so source criteria are parsed only once
+        bdf_dict = (
+            TimedBelief.search(
+                sensors=list(sensors),
                 event_starts_after=event_starts_after,
                 event_ends_before=event_ends_before,
                 beliefs_after=beliefs_after,
@@ -745,12 +1327,17 @@ class GenericAsset(db.Model, AuthModelMixin):
                 horizons_at_least=horizons_at_least,
                 horizons_at_most=horizons_at_most,
                 source=source,
+                source_account_ids=source_account_ids,
                 use_latest_version_per_event=use_latest_version_per_event,
                 most_recent_beliefs_only=most_recent_beliefs_only,
                 most_recent_events_only=most_recent_events_only,
                 one_deterministic_belief_per_event_per_source=True,
                 resolution=resolution,
+                sum_multiple=False,
             )
+            if sensors
+            else {}
+        )
         if as_json and not compress_json:
             from flexmeasures.data.services.time_series import simplify_index
 
@@ -848,7 +1435,12 @@ class GenericAsset(db.Model, AuthModelMixin):
                         sources_metadata[source_obj.id] = {
                             "name": source_dict.get("name", ""),
                             "model": source_dict.get("model", ""),
+                            "version": source_dict.get("version", ""),
                             "type": source_dict.get("type", "other"),
+                            "raw_type": source_dict.get("raw_type", ""),
+                            "display_type": source_dict.get(
+                                "display_type", source_dict.get("type", "other")
+                            ),
                             "description": source_dict.get("description", ""),
                         }
 
@@ -863,6 +1455,9 @@ class GenericAsset(db.Model, AuthModelMixin):
                     sensors_metadata[sensor.id] = {
                         "name": sensor_dict.get("name", ""),
                         "unit": sensor_dict.get("unit", sensor.unit),
+                        "event_resolution": sensor_dict.get(
+                            "event_resolution", sensor.event_resolution.total_seconds()
+                        ),
                         "description": sensor_dict.get("description", ""),
                         "asset_id": sensor_dict.get(
                             "asset_id", getattr(sensor, "generic_asset_id", None)
@@ -898,56 +1493,45 @@ class GenericAsset(db.Model, AuthModelMixin):
 
                     # Add source IDs if available
                     if "source" in df.columns:
-                        source_ids = (
-                            df["source"]
-                            .apply(lambda x: x.id if hasattr(x, "id") else None)
-                            .tolist()
-                        )
-                        base_records["src"] = source_ids
+                        source_codes, unique_sources = pd.factorize(df["source"])
+                        unique_source_ids = [
+                            source_obj.id if hasattr(source_obj, "id") else None
+                            for source_obj in unique_sources
+                        ]
+                        base_records["src"] = [
+                            unique_source_ids[code] if code >= 0 else None
+                            for code in source_codes
+                        ]
 
-                    # Add belief horizons if available
+                    # Add belief horizons if available (in milliseconds)
                     if "belief_horizon" in df.columns:
-                        belief_horizons_sec = (
-                            df["belief_horizon"]
-                            .apply(
-                                lambda x: (
-                                    int(x.total_seconds() * 1000)
-                                    if pd.notnull(x)
-                                    else None
-                                )
-                            )
-                            .tolist()
+                        bh_values = df["belief_horizon"]
+                        bh_mask = bh_values.notna().to_numpy()
+                        bh_ms = truncated_integer_epochs(
+                            bh_values.to_numpy().view("int64"), 1_000_000
                         )
-                        base_records["bh"] = belief_horizons_sec
+                        base_records["bh"] = [
+                            int(value) if keep else None
+                            for value, keep in zip(bh_ms, bh_mask)
+                        ]
 
-                    # Add belief times if needed
+                    # Add belief times if needed (in milliseconds)
                     if not most_recent_beliefs_only and "belief_time" in df.columns:
-                        belief_times_ms = (
-                            df["belief_time"]
-                            .apply(
-                                lambda x: (
-                                    int(x.timestamp() * 1000) if pd.notnull(x) else None
-                                )
-                            )
-                            .tolist()
+                        bt_values = df["belief_time"]
+                        bt_mask = bt_values.notna().to_numpy()
+                        bt_ms = truncated_integer_epochs(
+                            bt_values.to_numpy(dtype="datetime64[ns]").view("int64"),
+                            1_000_000,
                         )
-                        base_records["bt"] = belief_times_ms
-
-                    cleaned_records = {}
-                    for key, values in base_records.items():
-                        if isinstance(values, list):
-                            cleaned_records[key] = values
-                        else:
-                            cleaned_records[key] = (
-                                pd.Series(values).fillna(None).tolist()
-                            )
+                        base_records["bt"] = [
+                            int(value) if keep else None
+                            for value, keep in zip(bt_ms, bt_mask)
+                        ]
 
                     # Convert to list of dictionaries
-                    for i in range(len(df)):
-                        record = {
-                            key: values[i] for key, values in cleaned_records.items()
-                        }
-                        all_records.append(record)
+                    record_keys = list(base_records)
+                    for row_values in zip(*base_records.values()):
+                        all_records.append(dict(zip(record_keys, row_values)))
 
                 return json.dumps(
                     {
@@ -979,11 +1563,12 @@ class GenericAsset(db.Model, AuthModelMixin):
     def timerange(self) -> dict[str, datetime]:
         """Time range for which sensor data exists.
 
-        :returns: dictionary with start and end, for example:
-                  {
-                      'start': datetime.datetime(2020, 12, 3, 14, 0, tzinfo=pytz.utc),
-                      'end': datetime.datetime(2020, 12, 3, 14, 30, tzinfo=pytz.utc)
-                  }
+        :returns: dictionary with start and end,
+            for example:
+                {
+                    'start': datetime.datetime(2020, 12, 3, 14, 0, tzinfo=pytz.utc),
+                    'end': datetime.datetime(2020, 12, 3, 14, 30, tzinfo=pytz.utc)
+                }
         """
         return self.get_timerange(self.sensors)
 
@@ -991,11 +1576,12 @@ class GenericAsset(db.Model, AuthModelMixin):
     def timerange_of_sensors_to_show(self) -> dict[str, datetime]:
         """Time range for which sensor data exists, for sensors to show.
 
-        :returns: dictionary with start and end, for example:
-                  {
-                      'start': datetime.datetime(2020, 12, 3, 14, 0, tzinfo=pytz.utc),
-                      'end': datetime.datetime(2020, 12, 3, 14, 30, tzinfo=pytz.utc)
-                  }
+        :returns: dictionary with start and end,
+            for example:
+                {
+                    'start': datetime.datetime(2020, 12, 3, 14, 0, tzinfo=pytz.utc),
+                    'end': datetime.datetime(2020, 12, 3, 14, 30, tzinfo=pytz.utc)
+                }
         """
         return self.get_timerange(self.validate_sensors_to_show())
 
@@ -1004,13 +1590,16 @@ class GenericAsset(db.Model, AuthModelMixin):
         """Time range for which sensor data exists.
 
         :param sensors: sensors to check
-        :returns: dictionary with start and end, for example:
-                  {
-                      'start': datetime.datetime(2020, 12, 3, 14, 0, tzinfo=pytz.utc),
-                      'end': datetime.datetime(2020, 12, 3, 14, 30, tzinfo=pytz.utc)
-                  }
+        :returns: dictionary with start and end,
+            for example:
+                {
+                    'start': datetime.datetime(2020, 12, 3, 14, 0, tzinfo=pytz.utc),
+                    'end': datetime.datetime(2020, 12, 3, 14, 30, tzinfo=pytz.utc)
+                }
         """
-        sensor_ids = [s.id for s in flatten_unique(sensors)]
+        from flexmeasures.data.schemas.generic_assets import SensorsToShowSchema
+
+        sensor_ids = [s.id for s in SensorsToShowSchema.flatten(sensors)]
         start, end = get_timerange(sensor_ids)
         return dict(start=start, end=end)
 
@@ -1030,6 +1619,15 @@ class GenericAsset(db.Model, AuthModelMixin):
                 Sensor.id.in_(inflexible_sensor_ids)
             ).all()
         db.session.add(self)
+
+    def find_site_asset(self) -> GenericAsset | None:
+        """Find the site asset for this asset, if it exists.
+
+        The site asset is the highest ancestor asset without a parent.
+        """
+        if self.parent_asset is None:
+            return self
+        return self.parent_asset.find_site_asset()
 
 
 def create_generic_asset(generic_asset_type: str, **kwargs) -> GenericAsset:

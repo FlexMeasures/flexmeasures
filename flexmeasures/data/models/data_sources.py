@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import inspect
 import json
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, ClassVar
+from sqlalchemy import select, text
 from sqlalchemy.ext.mutable import MutableDict
 from sqlalchemy.dialects.postgresql import JSONB
 
+import numpy as np
 import pandas as pd
 import timely_beliefs as tb
 
@@ -18,9 +21,9 @@ import hashlib
 
 from marshmallow import Schema
 
-
 if TYPE_CHECKING:
-    from flexmeasures.data.models.user import User
+    from flexmeasures.data.models.time_series import Sensor
+    from flexmeasures.data.models.user import Account, User
 
 
 class DataGenerator:
@@ -29,6 +32,9 @@ class DataGenerator:
 
     _config: dict = None
     _parameters: dict = None
+    _job_trigger: dict | None = None
+    # The organisation this data generator computes for, which its data source belongs to. See `set_source_account`.
+    _source_account: Account | None = None
 
     _parameters_schema: Schema | None = None
     _config_schema: Schema | None = None
@@ -96,20 +102,100 @@ class DataGenerator:
         elif len(kwargs) == 0:
             self._config = self._config_schema.load({})
 
+    def set_source_account(self, account: Account | None) -> None:
+        """Say which organisation this data generator computes for, so that its data source belongs to that organisation.
+
+        Two organisations running the same data generator under the same configuration would otherwise record under one source,
+        because a source is looked up by what it is rather than by who it runs for.
+        Call this wherever the organisation is known, which is wherever the asset or the sensor is known.
+        Leaving it unset means the source belongs to no organisation, which is what a generator the host runs for everyone looks like.
+        """
+        self._source_account = account
+
+    def set_job_trigger(
+        self,
+        origin: str,
+        automation_id: int | None = None,
+        automation_run_id: int | None = None,
+        user_id: int | None = None,
+    ):
+        """Record how any queued jobs got created (e.g. via the CLI, the API or an automation).
+
+        This information is stored on the jobs themselves (as job meta data).
+        A job triggered by a user (through the API) records the user's ID,
+        so that the job can check that user's access again when it runs.
+        """
+        self._job_trigger = {"origin": origin}
+        if user_id is not None:
+            self._job_trigger["user_id"] = user_id
+        if automation_id is not None:
+            self._job_trigger["automation_id"] = automation_id
+        if automation_run_id is not None:
+            self._job_trigger["automation_run_id"] = automation_run_id
+
+    @property
+    def input_sensors(self) -> list:
+        """The sensors that this data generator reads data from.
+
+        Overwrite in your data generator, deriving the sensors from its config and
+        parameters. Together with `output_sensors`, this describes the data flowing
+        through the data generator, which is used for linking to the sensors involved
+        (and, in the future, for checking access to them).
+        """
+        return []
+
+    @property
+    def output_sensors(self) -> list:
+        """The sensors that this data generator writes data to. See `input_sensors`."""
+        return []
+
+    @staticmethod
+    def _resolve_sensors(*values) -> list[Sensor]:
+        """Turn (lists of) sensors, sensor references or sensor IDs into a list of unique sensors.
+
+        A sensor reference contributes the sensor it wraps, as the source filters only narrow down
+        which beliefs are read from that sensor, not which sensor is involved.
+        Sensor IDs that cannot be found, and None values, are skipped.
+        """
+        from flexmeasures.data.models.time_series import Sensor
+        from flexmeasures.data.schemas.sensors import SensorReference
+
+        sensors: dict[int, Sensor] = {}
+        for value in values:
+            if value is None:
+                continue
+            for item in value if isinstance(value, (list, tuple, set)) else [value]:
+                if isinstance(item, SensorReference):
+                    sensor = item.sensor
+                elif isinstance(item, Sensor):
+                    sensor = item
+                elif (isinstance(item, int) and not isinstance(item, bool)) or (
+                    isinstance(item, str) and item.isdigit()
+                ):
+                    sensor = db.session.get(Sensor, int(item))
+                else:
+                    continue
+                if sensor is not None:
+                    sensors[sensor.id] = sensor
+        return list(sensors.values())
+
     def _compute(self, **kwargs) -> list[dict[str, Any]]:
         """Overwrite with the actual computation of your data generator.
 
-        :returns list of dictionaries, for example:
-                 [
-                     {
-                         "sensor": 501,
-                         "data": <a BeliefsDataFrame>,
-                     },
-                 ]
+        :returns: list of dictionaries,
+            for example:
+                [
+                    {
+                        "sensor": 501,
+                        "data": <a BeliefsDataFrame>,
+                    },
+                ]
         """
         raise NotImplementedError()
 
-    def compute(self, parameters: dict | None = None, **kwargs) -> list[dict[str, Any]]:
+    def compute(
+        self, parameters: dict | None = None, as_job: bool = False, **kwargs
+    ) -> list[dict[str, Any]]:
         """The configuration `parameters` stores dynamic parameters, parameters that, if
         changed, DO NOT trigger the creation of a new DataSource. Static parameters, such as
         the topology of an energy system, can go into `config`.
@@ -118,6 +204,7 @@ class DataGenerator:
         of the method compute when passing the `parameters` as deserialized attributes.
 
         :param parameters:  Serialized parameters, defaults to None.
+        :param as_job:      If True, runs as a job.
         :param kwargs:      Deserialized parameters (can be used as an alternative to the `parameters` kwarg).
         """
 
@@ -131,9 +218,14 @@ class DataGenerator:
 
         self._parameters = self._parameters_schema.load(self._parameters)
 
-        results = self._compute(**self._parameters)
+        sig = inspect.signature(inspect.unwrap(self._compute))
+        accepts_as_job = "as_job" in sig.parameters
+        if accepts_as_job:
+            results = self._compute(**self._parameters, as_job=as_job)
+        else:
+            results = self._compute(**self._parameters)
 
-        if not self._parameters.get("as_job", False):
+        if not as_job:
             results = self._assign_sensors_and_source(results)
         return results
 
@@ -187,23 +279,58 @@ class DataGenerator:
         if self._data_source is None:
             data_source_info = self.get_data_source_info()
 
-            attributes = {"data_generator": {}}
+            data_source_info["attributes"] = self.get_data_source_attributes()
 
-            if self._save_config:
-                attributes["data_generator"]["config"] = self._config_schema.dump(
-                    self._config
-                )
-
-            if self._save_parameters:
-                attributes["data_generator"]["parameters"] = self._clean_parameters(
-                    self._parameters_schema.dump(self._parameters)
-                )
-
-            data_source_info["attributes"] = attributes
-
-            self._data_source = get_or_create_source(**data_source_info)
+            self._data_source = get_or_create_source(
+                **data_source_info, account=self.source_account
+            )
 
         return self._data_source
+
+    @property
+    def source_account(self) -> Account | None:
+        """The organisation this data generator's source belongs to.
+
+        It is whatever `set_source_account` was told, and otherwise the organisation of the sensors this generator writes to.
+        Sensors of several organisations, or none to go by, leave the source belonging to no organisation in particular.
+        """
+        if self._source_account is not None:
+            return self._source_account
+        # A public asset has no organisation, and writing to one does not make a generator the host's,
+        # so public outputs are passed over rather than counted as a second answer.
+        accounts = {
+            sensor.generic_asset.owner
+            for sensor in self.output_sensors
+            if sensor.generic_asset is not None
+            and sensor.generic_asset.owner is not None
+        }
+        if len(accounts) == 1:
+            return accounts.pop()
+        if len(accounts) > 1:
+            # Refusing here would fail a schedule or a report over a question of provenance, so the source is left without an organisation.
+            # It is said out loud because this is the only path on which newly computed data lands on a source belonging to none.
+            # Migration c5e1a7b94d20 applies the same rule to the sources that predate it.
+            current_app.logger.warning(
+                "%s writes to sensors of %d organisations (%s), so its data source belongs to none of them."
+                " Tell it which organisation it computes for, with `set_source_account`, to record under that organisation's own source.",
+                self.__class__.__name__,
+                len(accounts),
+                sorted(account.id for account in accounts),
+            )
+        return None
+
+    def get_data_source_attributes(self) -> dict:
+        """Describe this generator's source without creating a database record."""
+        attributes = {"data_generator": {}}
+        if self._save_config:
+            attributes["data_generator"]["config"] = self._config_schema.dump(
+                self._config
+            )
+        if self._save_parameters:
+            attributes["data_generator"]["parameters"] = self._clean_parameters(
+                self._parameters_schema.dump(self._parameters)
+            )
+        return attributes
 
     def _clean_parameters(self, parameters: dict) -> dict:
         """Use this function to clean up the parameters dictionary from the
@@ -216,15 +343,15 @@ class DataGenerator:
             to be persisted.
 
             Parameters provided to the `compute` method (input of the method `_clean_parameters`):
-            parameters = {
-                            "start" : "2023-01-01T00:00:00+02:00",
-                            "end" : "2023-01-02T00:00:00+02:00",
-                            "field1" : 1,
-                            "field2" : 2
-                        }
+                parameters = {
+                    "start" : "2023-01-01T00:00:00+02:00",
+                    "end" : "2023-01-02T00:00:00+02:00",
+                    "field1" : 1,
+                    "field2" : 2
+                }
 
             Parameters persisted to the DB (output of the method `_clean_parameters`):
-            parameters = {"field1" : 1,"field2" : 2}
+                parameters = {"field1" : 1,"field2" : 2}
         """
         _parameters = deepcopy(parameters)
         fields_to_remove = ["start", "end", "resolution", "belief_time"]
@@ -246,22 +373,112 @@ class DataGenerator:
         return _parameters
 
 
+DEFAULT_DATASOURCE_TYPES = [
+    "user",
+    "scheduler",
+    "forecaster",
+    "reporter",
+    "demo script",
+    "gateway",
+    "market",
+]
+
+
+class SensorDataSource(db.Model):
+    """Records that a data source has recorded beliefs for a sensor.
+
+    This is a summary of ``timed_belief``, not an independent fact:
+    the same information could be had with ``SELECT DISTINCT sensor_id, source_id FROM timed_belief``.
+    Keeping it separately matters because that query costs a scan of the beliefs table,
+    which is typically the largest in the database,
+    to produce a relation bounded by the number of sensors times the number of sources.
+    In practice that is a few thousand rows at most.
+
+    .. note:: This is a *superset*.
+       A pair is added when beliefs are saved, and is not removed when those beliefs are deleted,
+       because deciding whether a pair has become stale needs exactly the scan this table exists to avoid.
+       So read a row as "this source has recorded for this sensor at some point",
+       not "this source has beliefs stored for this sensor right now".
+       ``Sensor.search_data_sources`` still consults ``timed_belief`` directly whenever time filters are given,
+       so time-bounded questions stay exact.
+    """
+
+    __tablename__ = "sensor_data_source"
+
+    sensor_id = db.Column(
+        db.Integer,
+        db.ForeignKey("sensor.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    source_id = db.Column(
+        db.Integer,
+        db.ForeignKey("data_source.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+
+    def __repr__(self) -> str:
+        return f"<SensorDataSource sensor={self.sensor_id} source={self.source_id}>"
+
+
+# The unique index that refuses identical data sources.
+DATA_SOURCE_UNIQUE_INDEX = "data_source_identity_idx"
+# What identifies a data source.
+# A unique constraint on these columns would treat NULLs as distinct, and so never refuse a second identical source without a user or account.
+# PostgreSQL can be told otherwise, with NULLS NOT DISTINCT, but only from version 15, which FlexMeasures does not require.
+# Indexing expressions that replace NULLs needs no such minimum: it makes NULLs count as equal whatever the version,
+# where they also count as equal to an empty string (or to -1, or to an empty hash).
+DATA_SOURCE_IDENTITY_EXPRESSIONS = (
+    "name",
+    "coalesce(type, '')",
+    "coalesce(user_id, -1)",
+    "coalesce(account_id, -1)",
+    "coalesce(model, '')",
+    "coalesce(version, '')",
+    "coalesce(attributes_hash, '\\x'::bytea)",
+)
+
+
 class DataSource(db.Model, tb.BeliefSourceDBMixin):
     """Each data source is a data-providing entity."""
 
     __tablename__ = "data_source"
     __table_args__ = (
-        db.UniqueConstraint("name", "user_id", "model", "version", "attributes_hash"),
+        db.Index(
+            DATA_SOURCE_UNIQUE_INDEX,
+            *(text(expression) for expression in DATA_SOURCE_IDENTITY_EXPRESSIONS),
+            unique=True,
+        ),
     )
 
     # The type of data source (e.g. user, forecaster or scheduler)
+    # just a string, but preferably one of DEFAULT_DATASOURCE_TYPES
     type = db.Column(db.String(80), default="")
 
-    # The id of the user source (can link e.g. to fm_user table)
-    user_id = db.Column(
-        db.Integer, db.ForeignKey("fm_user.id"), nullable=True, unique=True
+    # The id of the user source (can link e.g. to fm_user table).
+    # No DB-level FK so that deleting a user preserves the lineage reference in this column.
+    user_id = db.Column(db.Integer, nullable=True, unique=True)
+    user = db.relationship(
+        "User",
+        primaryjoin="DataSource.user_id == User.id",
+        foreign_keys="[DataSource.user_id]",
+        backref=db.backref(
+            "data_source", lazy=True, passive_deletes="all", order_by="DataSource.id"
+        ),
+        passive_deletes="all",
     )
-    user = db.relationship("User", backref=db.backref("data_source", lazy=True))
+
+    # The account this data source belongs to (populated from user.account for user-type sources).
+    # No DB-level FK so that deleting an account preserves the lineage reference in this column.
+    account_id = db.Column(db.Integer, nullable=True)
+    account = db.relationship(
+        "Account",
+        primaryjoin="DataSource.account_id == Account.id",
+        foreign_keys="[DataSource.account_id]",
+        backref=db.backref(
+            "data_sources", lazy=True, passive_deletes="all", order_by="DataSource.id"
+        ),
+        passive_deletes="all",
+    )
 
     attributes = db.Column(MutableDict.as_mutable(JSONB), nullable=False, default={})
 
@@ -274,12 +491,28 @@ class DataSource(db.Model, tb.BeliefSourceDBMixin):
         nullable=True,
     )
 
-    sensors = db.relationship(
-        "Sensor",
-        secondary="timed_belief",
-        backref=db.backref("data_sources", lazy="select"),
-        viewonly=True,
-    )
+    @property
+    def sensors(self) -> list:
+        """Return all Sensor objects that this data source has recorded beliefs for.
+
+        Reads the ``sensor_data_source`` summary rather than ``timed_belief``.
+        Answering this from the beliefs table would mean scanning it in ``source_id`` order,
+        which no index serves, to produce a handful of rows.
+
+        See :class:`SensorDataSource` for the superset semantics:
+        a sensor stays listed after its beliefs from this source are deleted.
+        """
+        from flexmeasures.data.models.time_series import Sensor
+
+        return db.session.scalars(
+            select(Sensor).where(
+                Sensor.id.in_(
+                    select(SensorDataSource.sensor_id).where(
+                        SensorDataSource.source_id == self.id
+                    )
+                )
+            )
+        ).all()
 
     _data_generator: ClassVar[DataGenerator | None] = None
 
@@ -295,15 +528,20 @@ class DataSource(db.Model, tb.BeliefSourceDBMixin):
             name = user.username
             type = "user"
             self.user = user
+            # Prefer the FK column directly (avoids triggering a lazy load/autoflush).
+            # Fall back to the account relationship for users not yet flushed to the DB
+            # (where account_id may not be set on the column yet).
+            if user.account_id is not None:
+                self.account_id = user.account_id
+            elif user.account is not None:
+                self.account_id = user.account.id
         elif user is None and type == "user":
             raise TypeError("A data source cannot have type 'user' but no user set.")
         self.type = type
 
         if attributes is not None:
             self.attributes = attributes
-            self.attributes_hash = hashlib.sha256(
-                json.dumps(attributes).encode("utf-8")
-            ).digest()
+            self.attributes_hash = DataSource.hash_attributes(attributes)
         else:
             # Otherwise, the attributes only default to {} when flushing/committing to the db
             kwargs["attributes"] = {}
@@ -318,23 +556,19 @@ class DataSource(db.Model, tb.BeliefSourceDBMixin):
 
         data_generator = None
 
-        if self.type not in ["scheduler", "forecaster", "reporter"]:
+        # Say which of the three it is, as only the last of them is answered by installing something.
+        if self.type not in current_app.data_generators:
             raise NotImplementedError(
-                "Only the classes Scheduler, Forecaster and Reporters are DataGenerator's."
+                f"Data source {self.id} is of type '{self.type}', which is not a kind of data generator."
             )
-
         if not self.model:
             raise NotImplementedError(
-                "There's no DataGenerator class defined in this DataSource."
+                f"Data source {self.id} names no data generator to set up."
             )
-
-        types = current_app.data_generators
-
-        if all(
-            [self.model not in current_app.data_generators[_type] for _type in types]
-        ):
+        generator_class = current_app.data_generators[self.type].get(self.model)
+        if generator_class is None:
             raise NotImplementedError(
-                "DataGenerator `{self.model}` not registered in this FlexMeasures instance."
+                f"Data generator '{self.type}/{self.model}' is unavailable. Install or enable its plugin on the server and worker."
             )
 
         # fetch DataGenerator details
@@ -343,9 +577,7 @@ class DataSource(db.Model, tb.BeliefSourceDBMixin):
         parameters = data_generator_details.get("parameters", {})
 
         # create DataGenerator class and add the parameters
-        data_generator = current_app.data_generators[self.type][self.model](
-            config=config
-        )
+        data_generator = generator_class(config=config)
         data_generator._parameters = parameters
 
         # assign the current DataSource (self) as its source
@@ -354,6 +586,22 @@ class DataSource(db.Model, tb.BeliefSourceDBMixin):
         self._data_generator = data_generator
 
         return self._data_generator
+
+    @property
+    def missing_members(self) -> list[int]:
+        """The sensors that a data generator says it had to leave out of the data recorded under this source.
+
+        An `AggregatorReporter` records an event that some of its group's members did not report under a source naming them,
+        so its data can be told apart from a complete aggregate, which names none.
+
+            >>> DataSource("Seita", type="reporter", attributes={"data_generator": {"config": {"missing-members": [3]}}}).missing_members
+            [3]
+            >>> DataSource("Seita", type="reporter").missing_members
+            []
+
+        """
+        config = (self.attributes or {}).get("data_generator", {}).get("config") or {}
+        return list(config.get("missing-members") or [])
 
     @property
     def label(self):
@@ -404,20 +652,21 @@ class DataSource(db.Model, tb.BeliefSourceDBMixin):
 
     @cached_property
     def as_dict(self) -> dict:
-        model_incl_version = self.model if self.model else ""
-        if self.model and self.version:
-            model_incl_version += f" (v{self.version})"
-        if "forecast" in self.type.lower():
+        raw_type = self.type or ""
+        if "forecast" in raw_type.lower():
             _type = "forecaster"  # e.g. 'forecaster' or 'forecasting script'
-        elif "schedul" in self.type.lower():  # e.g. 'scheduler' or 'scheduling script'
+        elif "schedul" in raw_type.lower():  # e.g. 'scheduler' or 'scheduling script'
             _type = "scheduler"
         else:
             _type = "other"
         return dict(
             id=self.id,
             name=self.name,
-            model=model_incl_version,
+            model=self.model or "",
+            version=self.version or "",
             type=_type,
+            raw_type=raw_type,
+            display_type=_type if _type != "other" else raw_type or "other",
             description=self.description,
         )
 
@@ -429,7 +678,20 @@ class DataSource(db.Model, tb.BeliefSourceDBMixin):
 
     @staticmethod
     def hash_attributes(attributes: dict) -> str:
-        return hashlib.sha256(json.dumps(attributes).encode("utf-8")).digest()
+        """Hash a dict of attributes to a fixed-length byte string.
+
+        Keys are sorted before hashing so that the result is stable regardless of
+        Python insertion order.  This matters because PostgreSQL JSONB serialises
+        JSON object keys in **alphabetical** order, so a round-trip through the
+        database changes the key order of the Python dict.  Without ``sort_keys``
+        the hash computed from the freshly-loaded dict would differ from the hash
+        that was stored when the :class:`DataSource` was first created, causing
+        :func:`~flexmeasures.data.services.data_sources.get_or_create_source` to
+        silently create a duplicate row.
+        """
+        return hashlib.sha256(
+            json.dumps(attributes, sort_keys=True).encode("utf-8")
+        ).digest()
 
     def get_attribute(self, attribute: str, default: Any = None) -> Any:
         """Looks for the attribute in the DataSource's attributes column."""
@@ -442,19 +704,33 @@ class DataSource(db.Model, tb.BeliefSourceDBMixin):
         self.attributes[attribute] = value
 
 
+def source_priorities(sources) -> dict:
+    """Rank sources by version, then complete over partial, then by id, with a higher rank meaning a more recent version.
+
+    Sources without a version are assumed to have version 0.0.0.
+    A source that names no missing members outranks one that does (see `DataSource.missing_members`),
+    so a complete aggregate replaces a partial one recorded with the same belief time, as `_select_latest_version_and_belief_per_event` also has it.
+    """
+    priority_order = sorted(
+        sources,
+        key=lambda s: (
+            Version(s.version or "0.0.0"),
+            not getattr(s, "missing_members", None),
+            s.id if s.id is not None else -1,
+        ),
+    )
+    return {source: rank for rank, source in enumerate(priority_order)}
+
+
 def keep_latest_version(
     bdf: tb.BeliefsDataFrame,
     one_deterministic_belief_per_event: bool = False,
 ) -> tb.BeliefsDataFrame:
     """Filters the BeliefsDataFrame to keep the latest version of each source per event or per belief.
 
-    The function performs the following steps:
-
-    1. Adds columns for the source's name, type, model, version and id.
-    2. Sorts the rows by `source.version` and `source.id`, both in descending order.
-    3. Removes duplicates based on `source.name`, `source.type`, and `source.model`,
-       keeping the latest version for each `event_start` (and `belief_time`).
-    4. Drops the temporary columns added for source attributes.
+    Sources are grouped by (name, type, model); within each group, only data from
+    the latest version (breaking ties in favour of a source naming no missing members, and then by highest id) is kept, per event or per belief.
+    Probabilistic beliefs are kept intact.
 
     :param bdf: The input `BeliefsDataFrame` containing `event_start` and source information.
     :param one_deterministic_belief_per_event:
@@ -469,70 +745,38 @@ def keep_latest_version(
     # Sanitize BeliefsDataFrame by removing duplicate indices
     bdf = bdf.loc[~bdf.index.duplicated(keep="first"), :]
 
-    # Get the event column and belief column names
+    # Group unique sources by (name, type, model)
+    source_codes, unique_sources = pd.factorize(bdf.index.get_level_values("source"))
+    group_keys: dict = {}
+    group_per_source = np.empty(len(unique_sources), dtype=np.int64)
+    for i, source in enumerate(unique_sources):
+        key = (source.name, source.type, source.model)
+        group_per_source[i] = group_keys.setdefault(key, len(group_keys))
+    if len(group_keys) == len(unique_sources):
+        # Every source is the sole member of its group, so nothing can be dropped
+        return bdf
+
+    # Prioritize each unique source within its group by version, then by id
+    priorities = source_priorities(unique_sources)
+    priority_per_source = np.array(
+        [priorities[source] for source in unique_sources], dtype=np.int64
+    )
+
+    # Keep, per event (and belief) and source group, only the rows of the
+    # highest-priority source, retaining probabilistic rows and row order
     index_levels = bdf.index.names
-    belief_column = "belief_time"
-    if belief_column not in index_levels:
-        belief_column = "belief_horizon"
-    event_column = "event_start"
-    if event_column not in index_levels:
-        event_column = "event_end"
-
-    # Add source-related columns using vectorized operations for clarity
-    source_values = set(bdf.index.get_level_values("source").values)
-    source_to_fields = {
-        s: {
-            "source.name": s.name,
-            "source.type": s.type,
-            "source.model": s.model,
-            "source.version": Version(s.version or "0.0.0"),
-            "source.id": s.id,
-        }
-        for s in source_values
-    }
-    source_expanded = bdf.index.get_level_values("source").map(source_to_fields)
-
-    bdf[
-        ["source.name", "source.type", "source.model", "source.version", "source.id"]
-    ] = pd.DataFrame(source_expanded.tolist(), index=bdf.index)
-    bdf["_" + event_column] = bdf.index.get_level_values(event_column)
-    if not one_deterministic_belief_per_event:
-        bdf["_" + belief_column] = bdf.index.get_level_values(belief_column)
-    # Sort by event_start (belief_time), version and ID, keeping only the latest version and highest ID
-    if one_deterministic_belief_per_event:
-        sort_by = ["_" + event_column, "source.version", "source.id"]
-        ascending = [True, False, False]
-    else:
-        sort_by = [
-            "_" + event_column,
-            "_" + belief_column,
-            "source.version",
-            "source.id",
-        ]
-        ascending = [
-            True,
-            True if belief_column == "belief_time" else False,
-            False,
-            False,
-        ]
-    bdf_sorted = bdf.sort_values(by=sort_by, ascending=ascending)
-
-    # Drop duplicates based on event_start and source identifiers, keeping the latest version
-    unique_columns = [
-        "_" + event_column,
-        "source.name",
-        "source.type",
-        "source.model",
+    event_column = "event_start" if "event_start" in index_levels else "event_end"
+    group_keys_per_row = [
+        bdf.index.get_level_values(event_column).asi8,
+        group_per_source[source_codes],
     ]
     if not one_deterministic_belief_per_event:
-        unique_columns += ["_" + belief_column]
-    # Keep probabilistic beliefs intact
-    unique_keys = (
-        bdf_sorted[unique_columns].drop_duplicates().droplevel("cumulative_probability")
+        belief_column = (
+            "belief_time" if "belief_time" in index_levels else "belief_horizon"
+        )
+        group_keys_per_row.append(bdf.index.get_level_values(belief_column).asi8)
+    priority_per_row = pd.Series(priority_per_source[source_codes])
+    winning_priority = (
+        priority_per_row.groupby(group_keys_per_row).transform("max").to_numpy()
     )
-    bdf = bdf.loc[bdf.index.droplevel("cumulative_probability").isin(unique_keys.index)]
-
-    # Remove temporary columns
-    bdf = bdf.drop(columns=unique_columns + ["source.version", "source.id"])
-
-    return bdf
+    return bdf[priority_per_row.to_numpy() == winning_priority]

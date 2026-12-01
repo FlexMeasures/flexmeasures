@@ -5,32 +5,47 @@ from flexmeasures.data import db
 from webargs.flaskparser import use_kwargs, use_args
 from flask_security import current_user, auth_required
 from flask_json import as_json
+from werkzeug.exceptions import Forbidden
 from sqlalchemy import or_, select, func
 from flask_sqlalchemy.pagination import SelectPagination
 
-
-from flexmeasures.auth.policy import user_has_admin_access
+from flexmeasures.auth.policy import (
+    user_has_admin_access,
+    FlexMeasuresPlatform,
+)
 from flexmeasures.auth.decorators import permission_required_for_context
-from flexmeasures.data.models.audit_log import AuditLog
-from flexmeasures.data.models.user import Account, User
+from flexmeasures.data.models.annotations import Annotation, get_or_create_annotation
+from flexmeasures.data.models.audit_log import AuditLog, truncate_string
+from flexmeasures.data.models.user import Account, AccountRole, Plan, User
 from flexmeasures.data.models.generic_assets import GenericAsset
-from flexmeasures.data.services.accounts import get_accounts, get_audit_log_records
+from flexmeasures.data.services.accounts import (
+    create_account,
+    get_accounts,
+    get_audit_log_records,
+)
+from flexmeasures.api.common.responses import unprocessable_entity
 from flexmeasures.api.common.schemas.users import AccountIdField
-from flexmeasures.data.schemas.account import AccountSchema
+from flexmeasures.data.schemas.account import (
+    AccountSchema,
+    AccountCreateSchema,
+    AccountPatchSchema,
+)
+from flexmeasures.data.schemas.annotations import AnnotationSchema
 from flexmeasures.utils.time_utils import server_now
 from flexmeasures.api.common.schemas.users import AccountAPIQuerySchema
 
 """
 API endpoints to manage accounts.
 
-Both POST (to create) and DELETE are not accessible via the API, but as CLI functions.
-Editing (PATCH) is also not yet implemented, but might be next, e.g. for the name or roles.
+DELETE is not accessible via the API, but as a CLI function.
 """
 
 # Instantiate schemas outside of endpoint logic to minimize response time
 account_schema = AccountSchema()
 accounts_schema = AccountSchema(many=True)
-partial_account_schema = AccountSchema(partial=True)
+partial_account_schema = AccountPatchSchema()
+account_create_schema = AccountCreateSchema()
+annotation_schema = AnnotationSchema()
 
 
 class AccountAPI(FlaskView):
@@ -46,6 +61,7 @@ class AccountAPI(FlaskView):
         page: int | None = None,
         per_page: int | None = None,
         filter: list[str] | None = None,
+        role: AccountRole | None = None,
         sort_by: str | None = None,
         sort_dir: str | None = None,
     ):
@@ -58,9 +74,9 @@ class AccountAPI(FlaskView):
             This endpoint returns all accounts the current user has access to.
             Accessible accounts include the user's own account, accounts for which the user is a consultant, and all accounts if the user has admin privileges.
 
-            The endpoint supports pagination of the account list using the `page` and `per_page` query parameters.
+            The endpoint supports pagination of the account list using the `page` and `per-page` (legacy alias: `per_page`) query parameters.
               - If the `page` parameter is not provided, all accounts are returned, without pagination information. The result will be a list of accounts.
-              - If a `page` parameter is provided, the response will be paginated, showing a specific number of accounts per page as defined by `per_page` (default is 10).
+              - If a `page` parameter is provided, the response will be paginated, showing a specific number of accounts per page as defined by `per-page` (default is 10).
               - If a search 'filter' such as 'solar "ACME corp"' is provided, the response will filter out accounts where each search term is either present in their name.
               The response schema for pagination is inspired by [DataTables](https://datatables.net/manual/server-side#Returned-data)
 
@@ -118,9 +134,10 @@ class AccountAPI(FlaskView):
                 else []
             )
 
-        query = db.session.query(Account).filter(
-            Account.id.in_([a.id for a in accounts])
-        )
+        query = select(Account).filter(Account.id.in_([a.id for a in accounts]))
+
+        if role is not None:
+            query = query.filter(Account.account_roles.contains(role))
 
         if filter:
             search_terms = filter[0].split(" ")
@@ -148,7 +165,7 @@ class AccountAPI(FlaskView):
                 query, per_page=per_page, page=page
             )
 
-            accounts_reponse: list = []
+            accounts_response: list = []
             for account in select_pagination.items:
                 user_count_query = select(func.count(User.id)).where(
                     User.account_id == account.id
@@ -158,7 +175,7 @@ class AccountAPI(FlaskView):
                 )
                 user_count = db.session.execute(user_count_query).scalar()
                 asset_count = db.session.execute(asset_count_query).scalar()
-                accounts_reponse.append(
+                accounts_response.append(
                     {
                         **account_schema.dump(account),
                         "user_count": user_count,
@@ -167,14 +184,73 @@ class AccountAPI(FlaskView):
                 )
 
             response = {
-                "data": accounts_reponse,
-                "num-records": select_pagination.total,
+                "data": accounts_response,
+                "num-records": len(accounts),
                 "filtered-records": select_pagination.total,
             }
         else:
-            response = accounts_schema.dump(query.all(), many=True)
+            response = accounts_schema.dump(db.session.scalars(query).all(), many=True)
 
         return response, 200
+
+    @route("", methods=["POST"])
+    @use_args(account_create_schema, arg_name="account_data")
+    @permission_required_for_context(
+        "edit-account",
+        ctx_loader=FlexMeasuresPlatform.init,
+    )
+    @as_json
+    def post(self, account_data: dict):
+        """
+        .. :quickref: Accounts; Create an account.
+        ---
+        post:
+          summary: Create a new account.
+          description: |
+            Create a new account with a required name.
+
+            - Admin users can create accounts.
+            - Consultant users can create accounts only if their account has the
+              {{CONSULTANCY_ACCOUNT_ROLE}} account role.
+            - For consultant users, the newly created account is automatically
+              linked to their own account as consultancy account.
+
+          security:
+            - ApiKeyAuth: []
+          requestBody:
+            description: Account fields for creation.
+            required: true
+            content:
+              application/json:
+                schema: AccountCreateSchema
+                example:
+                  name: New Customer Account
+                  consultancy_account_id: 2
+          responses:
+            201:
+              description: PROCESSED
+            401:
+              description: UNAUTHORIZED
+            403:
+              description: INVALID_SENDER
+            422:
+              description: UNPROCESSABLE_ENTITY
+          tags:
+            - Accounts
+        """
+
+        context = "via API"
+        consultancy_account_id = account_data.get("consultancy_account_id")
+        if consultancy_account_id is not None:
+            consultancy_account = db.session.get(Account, consultancy_account_id)
+            context += (
+                f" as client of organisation '{consultancy_account.name}': "
+                f"{consultancy_account.id}"
+            )
+        account = create_account(context=context, **account_data)
+        db.session.commit()
+
+        return account_schema.dump(account), 201
 
     @route("/<id>", methods=["GET"])
     @use_kwargs({"account": AccountIdField(data_key="id")}, location="path")
@@ -199,7 +275,6 @@ class AccountAPI(FlaskView):
               required: true
               schema:
                 type: integer
-                format: int32
           responses:
             200:
               description: PROCESSED
@@ -227,7 +302,7 @@ class AccountAPI(FlaskView):
     @route("/<id>", methods=["PATCH"])
     @use_args(partial_account_schema)
     @use_kwargs({"account": AccountIdField(data_key="id")}, location="path")
-    @permission_required_for_context("update", ctx_arg_name="account")
+    @permission_required_for_context("edit-account", ctx_arg_name="account")
     @as_json
     def patch(self, account_data: dict, id: int, account: Account):
         """
@@ -237,12 +312,17 @@ class AccountAPI(FlaskView):
           summary: Update an existing account.
           description: |
             This endpoint updates the details for an existing account.
+            The account's account-admins, its consultants and admins may update it; its other users may only read it.
 
             In the JSON body, sent in only the fields you want to update.
 
             **Restrictions on Fields:**
             - The **id** field is read-only and cannot be updated.
-            - The **consultancy_account_id** field can only be edited if the current user has an **admin** role.
+            - The **consultancy_account_id** field can be edited by admins. Non-admin users can only set it to their
+              own account, and only if their account has the {{CONSULTANCY_ACCOUNT_ROLE}} account role and they have
+              the consultant or account-admin user role.
+            - The **plan_id** field can only be edited by admins, and cannot be set to a legacy plan.
+            - The **account_roles** field can only be changed by admins.
 
           security:
             - ApiKeyAuth: []
@@ -253,15 +333,15 @@ class AccountAPI(FlaskView):
               required: true
               schema:
                 type: integer
-                format: int32
           requestBody:
             description: Account data to be updated.
             required: true
             content:
               application/json:
-                schema: AccountSchema
+                schema: AccountPatchSchema
                 example:
                   name: Test Account Updated
+                  account_roles: [1, 3]
                   primary_color: '#1a3443'
                   secondary_color: '#f1a122'
                   logo_url: 'https://example.com/logo.png'
@@ -286,34 +366,25 @@ class AccountAPI(FlaskView):
             403:
               description: INVALID_SENDER
             422:
-              description: UNPROCESSABLE_ENTITY (e.g., trying to update 'consultancy_account_id' without admin rights)
+              description: UNPROCESSABLE_ENTITY (e.g., trying to update 'consultancy_account_id' to a non-existing account)
           tags:
             - Accounts
         """
 
-        # Get existing consultancy_account_id
-        existing_consultancy_account_id = (
-            account.consultancy_account.id if account.consultancy_account else None
-        )
-
-        if not user_has_admin_access(current_user, "update"):
-            if "consultancy_account_id" in account_data:
-                return {
-                    "errors": ["You are not allowed to update consultancy_account_id"]
-                }, 401
-        else:
-            # Check if consultancy_account_id has changed
-            new_consultancy_account_id = account_data.get("consultancy_account_id")
-            if existing_consultancy_account_id != new_consultancy_account_id:
-                new_consultant_account = db.session.query(Account).get(
-                    new_consultancy_account_id
+        # A legacy plan keeps applying to the account already on it (the account edit form
+        # resends the current plan_id, and saving unrelated fields must keep working),
+        # but is no longer handed out to any other account.
+        new_plan_id = account_data.get("plan_id")
+        if new_plan_id is not None and new_plan_id != account.plan_id:
+            new_plan = db.session.get(Plan, new_plan_id)
+            if new_plan is not None and new_plan.legacy:
+                return unprocessable_entity(
+                    {
+                        "plan_id": [
+                            f"Plan '{new_plan.name}' has been retired and can no longer be assigned."
+                        ]
+                    }
                 )
-                # Validate new consultant account
-                if (
-                    not new_consultant_account
-                    or new_consultant_account.id == account.id
-                ):
-                    return {"errors": ["Invalid consultancy_account_id"]}, 422
 
         # Track modified fields
         fields_to_check = [
@@ -322,31 +393,52 @@ class AccountAPI(FlaskView):
             "secondary_color",
             "logo_url",
             "consultancy_account_id",
+            "plan_id",
+            "attributes",
+            "account_roles",
         ]
-        modified_fields = {
-            field: getattr(account, field)
-            for field in fields_to_check
-            if account_data.get(field) != getattr(account, field)
-        }
 
-        # Compile modified fields string
-        modified_fields_str = ", ".join(modified_fields.keys())
+        modified_fields = {}
+        for field in fields_to_check:
+            if field not in account_data:
+                continue
+            old_value = getattr(account, field)
+            new_value = account_data[field]
+            if field == "account_roles":
+                old_value = sorted(role.name for role in old_value)
+                new_value = sorted(role.name for role in new_value)
+            if old_value != new_value:
+                modified_fields[field] = (old_value, new_value)
+
+        # Account roles decide what an organisation may do (e.g. the Consultancy role lets
+        # its users create client accounts), so only admins may change them.
+        # Resending the current roles (in any order) is fine.
+        if "account_roles" in modified_fields and not user_has_admin_access(
+            current_user, "update"
+        ):
+            raise Forbidden(
+                "Only platform administrators may change the roles of an organisation."
+            )
+
+        # Compile modified fields with their old and new values before updating.
+        changes = "; ".join(
+            f"{field}: {old_value!r} -> {new_value!r}"
+            for field, (old_value, new_value) in modified_fields.items()
+        )
 
         for k, v in account_data.items():
             setattr(account, k, v)
 
-        event_message = f"Account Updated, Field: {modified_fields_str}"
-
-        # Add Audit log
-        account_audit_log = AuditLog(
-            event_datetime=server_now(),
-            event=event_message,
-            active_user_id=current_user.id,
-            active_user_name=current_user.username,
-            affected_user_id=current_user.id,
-            affected_account_id=account.id,
-        )
-        db.session.add(account_audit_log)
+        # Add Audit log only when values actually changed.
+        if modified_fields:
+            account_audit_log = AuditLog(
+                event_datetime=server_now(),
+                event=truncate_string(f"Organisation updated: {changes}", 500),
+                active_user_id=current_user.id,
+                active_user_name=current_user.username,
+                affected_account_id=account.id,
+            )
+            db.session.add(account_audit_log)
         db.session.commit()
         return account_schema.dump(account), 200
 
@@ -377,7 +469,6 @@ class AccountAPI(FlaskView):
               required: true
               schema:
                 type: integer
-                format: int32
           responses:
             200:
               description: PROCESSED
@@ -425,3 +516,60 @@ class AccountAPI(FlaskView):
             for log in audit_logs
         ]
         return audit_logs, 200
+
+    @route("/<id>/annotations", methods=["POST"])
+    @use_kwargs({"account": AccountIdField(data_key="id")}, location="path")
+    @use_args(annotation_schema)
+    @permission_required_for_context("annotate", ctx_arg_name="account")
+    def post_annotation(self, annotation: Annotation, id: int, account: Account):
+        """
+        .. :quickref: Accounts; Add an annotation to an account.
+        ---
+        post:
+          summary: Creates a new account annotation.
+          description: |
+            This endpoint creates a new :ref:`annotation <annotations>` on an account.
+
+          security:
+            - ApiKeyAuth: []
+          parameters:
+            - name: id
+              in: path
+              description: The ID of the account to register the annotation on.
+              required: true
+              schema:
+                type: integer
+          requestBody:
+            content:
+              application/json:
+                schema: AnnotationSchema
+          responses:
+            200:
+              description: OK
+            201:
+              description: PROCESSED
+            400:
+              description: INVALID_REQUEST
+            401:
+              description: UNAUTHORIZED
+            403:
+              description: INVALID_SENDER
+            422:
+              description: UNPROCESSABLE_ENTITY
+          tags:
+            - Accounts
+            - Annotations
+        """
+
+        # Use get_or_create to handle duplicates gracefully
+        annotation, is_new = get_or_create_annotation(annotation)
+
+        # Link annotation to account
+        if annotation not in account.annotations:
+            account.annotations.append(annotation)
+
+        db.session.commit()
+
+        # Return appropriate status code
+        status_code = 201 if is_new else 200
+        return annotation_schema.dump(annotation), status_code

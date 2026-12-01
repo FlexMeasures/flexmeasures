@@ -1,130 +1,329 @@
-from flask import current_app
-import isodate
+from datetime import timedelta
+
 import pytest
 from flask import url_for
-from flexmeasures.data.services.scheduling import (
-    get_data_source_for_job,
-)
-from rq.job import Job
-from flexmeasures.utils.job_utils import work_on_rq
+
 from flexmeasures.api.tests.utils import get_auth_token
-from flexmeasures.data.services.forecasting import handle_forecasting_exception
-from flexmeasures.data.models.forecasting.pipelines import TrainPredictPipeline
+from flexmeasures.data import db
+from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
+from flexmeasures.data.models.time_series import Sensor
 
 
-@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
-def test_trigger_and_fetch_forecasts(
+@pytest.mark.parametrize(
+    "regressor_field",
+    ["future-regressors", "past-regressors", "regressors"],
+)
+@pytest.mark.parametrize("use_sensor_reference", [False, True])
+@pytest.mark.parametrize("id_as_string", [False, True])
+@pytest.mark.parametrize(
+    "requesting_user", ["test_supplier_user_4@seita.nl"], indirect=True
+)
+def test_trigger_forecast_with_unreadable_regressor_returns_403(
     app,
-    setup_fresh_test_forecast_data,
-    setup_roles_users_fresh_db,
+    setup_roles_users,
+    setup_accounts,
     requesting_user,
+    regressor_field,
+    use_sensor_reference,
+    id_as_string,
 ):
+    """Triggering a forecast that uses a regressor the requesting user cannot read must return 403.
+
+    The config also accepts sensor ids as strings, which must be checked just the same.
     """
-    Full test:
-    1. Trigger forecasting 2 jobs for 2 forecasting cycles via /<sensor>/forecasts
-    2. Execute forecasting queue synchronously
-    3. Fetch each job's results via /<sensor>/forecasts/<job_id>
-    4. Compare returned forecasts computed directly from the DB with those returned by the API
-    """
+
+    supplier_account = setup_accounts["Supplier"]
+    prosumer_account = setup_accounts["Prosumer"]
+
+    reference_suffix = ("reference" if use_sensor_reference else "id") + (
+        "-str" if id_as_string else ""
+    )
+    asset_type = GenericAssetType(
+        name=f"test-asset-type-regressor-perm-{regressor_field}-{reference_suffix}"
+    )
+    db.session.add(asset_type)
+
+    # Target sensor: owned by Supplier account – requesting user has create-children here
+    supplier_asset = GenericAsset(
+        name=f"supplier-target-asset-{regressor_field}-{reference_suffix}",
+        generic_asset_type=asset_type,
+        owner=supplier_account,
+    )
+    db.session.add(supplier_asset)
+    target_sensor = Sensor(
+        name=f"supplier-target-sensor-{regressor_field}-{reference_suffix}",
+        unit="kW",
+        event_resolution=timedelta(hours=1),
+        generic_asset=supplier_asset,
+    )
+    db.session.add(target_sensor)
+
+    # Regressor sensor: owned by Prosumer account – requesting user has no read access here
+    prosumer_asset = GenericAsset(
+        name=f"prosumer-private-regressor-asset-{regressor_field}-{reference_suffix}",
+        generic_asset_type=asset_type,
+        owner=prosumer_account,
+    )
+    db.session.add(prosumer_asset)
+    private_regressor = Sensor(
+        name=f"prosumer-private-regressor-sensor-{regressor_field}-{reference_suffix}",
+        unit="kW",
+        event_resolution=timedelta(hours=1),
+        generic_asset=prosumer_asset,
+    )
+    db.session.add(private_regressor)
+    db.session.commit()
+    regressor_id = str(private_regressor.id) if id_as_string else private_regressor.id
 
     client = app.test_client()
-    token = get_auth_token(client, "test_admin_user@seita.nl", "testtest")
+    token = get_auth_token(client, "test_supplier_user_4@seita.nl", "testtest")
 
-    # This sensor is used to *trigger* the forecasting jobs via the API
-    sensor_0 = setup_fresh_test_forecast_data["solar-sensor"]
-
-    # Trigger job
     payload = {
-        "start_date": "2025-01-01T00:00:00+00:00",
-        "start_predict_date": "2025-01-05T00:00:00+00:00",
-        "end_date": "2025-01-05T02:00:00+00:00",
-        "max_forecast_horizon": "PT1H",
-        "retrain_frequency": "PT1H",
+        "start": "2025-01-05T00:00:00+00:00",
+        "end": "2025-01-05T02:00:00+00:00",
+        "max-forecast-horizon": "PT1H",
+        "forecast-frequency": "PT1H",
+        "config": {
+            "train-start": "2025-01-01T00:00:00+00:00",
+            "retrain-frequency": "PT1H",
+            regressor_field: [
+                (
+                    {
+                        "sensor": regressor_id,
+                        "source-types": ["forecaster"],
+                    }
+                    if use_sensor_reference
+                    else regressor_id
+                )
+            ],
+        },
     }
 
-    trigger_url = url_for("SensorAPI:trigger_forecast", id=sensor_0.id)
+    trigger_url = url_for("SensorAPI:trigger_forecast", id=target_sensor.id)
     trigger_res = client.post(
         trigger_url, json=payload, headers={"Authorization": token}
     )
-    assert trigger_res.status_code == 200
-
-    trigger_json = trigger_res.get_json()
-    wrap_up_job = app.queues["forecasting"].fetch_job(trigger_json["forecast"])
-    job_ids = wrap_up_job.kwargs.get("cycle_job_ids", [])
-
-    # Two forecast cycles expected from payload
-    assert len(job_ids) == 2
-
-    # Ensure jobs were successfully queued
-    for job_id in job_ids:
-        job = app.queues["forecasting"].fetch_job(job_id)
-        assert job is not None, f"Job {job_id} should exist in the queue"
-
-        # Fetch queued forecasting job
-        fetch_url = url_for("SensorAPI:get_forecast", id=sensor_0.id, uuid=job_id)
-        res = client.get(fetch_url, headers={"Authorization": token})
-        assert res.status_code == 202, "expected a 202 (Accepted) status"
-        assert res.json["status"] == job.get_status().name
-
-    # Run forecasting queue
-    work_on_rq(
-        app.queues["forecasting"],
-        exc_handler=handle_forecasting_exception,
+    assert trigger_res.status_code == 403
+    assert trigger_res.json["status"] == "INVALID_SENDER"
+    # Keep the config field path in the error so API users can fix the bad reference.
+    assert (
+        f"{{'json': {{'config': '{regressor_field}'}}}}" in trigger_res.json["message"]
     )
+    # Do not leak metadata about a regressor sensor the caller cannot read.
+    assert private_regressor.name not in trigger_res.json["message"]
 
-    # This sensor is where the directly computed forecasts will be saved
-    sensor_1 = setup_fresh_test_forecast_data["solar-sensor-1"]
-    payload["sensor"] = sensor_1.id
 
-    # Run pipeline manually to compute expected forecasts
-    pipeline = TrainPredictPipeline()
-    pipeline.compute(parameters=payload)
+@pytest.mark.parametrize("path_field", ["model-save-dir", "output-path"])
+@pytest.mark.parametrize(
+    "requesting_user", ["test_supplier_user_4@seita.nl"], indirect=True
+)
+def test_trigger_forecast_refuses_server_paths(
+    app, setup_roles_users, setup_accounts, requesting_user, path_field, tmp_path
+):
+    """Server paths to write models or outputs to are for the CLI only: the API refuses them, before creating anything there."""
+    asset_type = GenericAssetType(name=f"test-asset-type-server-path-{path_field}")
+    asset = GenericAsset(
+        name=f"supplier-asset-server-path-{path_field}",
+        generic_asset_type=asset_type,
+        owner=setup_accounts["Supplier"],
+    )
+    sensor = Sensor(
+        name=f"supplier-sensor-server-path-{path_field}",
+        unit="kW",
+        event_resolution=timedelta(hours=1),
+        generic_asset=asset,
+    )
+    db.session.add_all([asset_type, asset, sensor])
+    db.session.commit()
 
-    # Fetch forecasts for each job
-    for job_id in job_ids:
+    client = app.test_client()
+    token = get_auth_token(client, "test_supplier_user_4@seita.nl", "testtest")
+    chosen_dir = tmp_path / "chosen-by-the-client"
+    payload = {
+        "start": "2025-01-05T00:00:00+00:00",
+        "end": "2025-01-05T02:00:00+00:00",
+        "max-forecast-horizon": "PT1H",
+        "forecast-frequency": "PT1H",
+        path_field: str(chosen_dir),
+        "config": {
+            "train-start": "2025-01-01T00:00:00+00:00",
+            "retrain-frequency": "PT1H",
+        },
+    }
+    response = client.post(
+        url_for("SensorAPI:trigger_forecast", id=sensor.id),
+        json=payload,
+        headers={"Authorization": token},
+    )
+    assert response.status_code == 422, response.json
+    assert path_field in str(response.json)
+    assert not chosen_dir.exists()
 
-        fetch_url = url_for("SensorAPI:get_forecast", id=sensor_0.id, uuid=job_id)
-        res = client.get(fetch_url, headers={"Authorization": token})
-        assert res.status_code == 200
 
-        data = res.get_json()
+@pytest.mark.parametrize("source_kind", ["account", "asset", "sensor"])
+@pytest.mark.parametrize(
+    "requesting_user", ["test_supplier_user_4@seita.nl"], indirect=True
+)
+def test_trigger_forecast_with_unreadable_annotation_regressor_returns_403(
+    app,
+    setup_roles_users,
+    setup_accounts,
+    requesting_user,
+    source_kind,
+):
+    """Annotations used as a regressor must come from an account, asset or sensor the caller can read."""
+    supplier_account = setup_accounts["Supplier"]
+    prosumer_account = setup_accounts["Prosumer"]
 
-        # Retrieve the job so we know which timestamps to query
-        queue = current_app.queues["forecasting"]
-        job = Job.fetch(job_id, connection=queue.connection)
+    asset_type = GenericAssetType(name=f"test-asset-type-annotations-{source_kind}")
+    db.session.add(asset_type)
+    supplier_asset = GenericAsset(
+        name=f"supplier-annotations-target-asset-{source_kind}",
+        generic_asset_type=asset_type,
+        owner=supplier_account,
+    )
+    target_sensor = Sensor(
+        name=f"supplier-annotations-target-sensor-{source_kind}",
+        unit="kW",
+        event_resolution=timedelta(hours=1),
+        generic_asset=supplier_asset,
+    )
+    prosumer_asset = GenericAsset(
+        name=f"prosumer-annotated-asset-{source_kind}",
+        generic_asset_type=asset_type,
+        owner=prosumer_account,
+    )
+    prosumer_sensor = Sensor(
+        name=f"prosumer-annotated-sensor-{source_kind}",
+        unit="kW",
+        event_resolution=timedelta(hours=1),
+        generic_asset=prosumer_asset,
+    )
+    db.session.add_all([supplier_asset, target_sensor, prosumer_asset, prosumer_sensor])
+    db.session.commit()
+    source_id = {
+        "account": prosumer_account.id,
+        "asset": prosumer_asset.id,
+        "sensor": prosumer_sensor.id,
+    }[source_kind]
 
-        # Validate structure
-        assert data["start"] == "2025-01-05T00:00:00+00:00"
-        assert "duration" in data
-        assert data["unit"] == sensor_0.unit
-        assert "values" in data
+    client = app.test_client()
+    token = get_auth_token(client, "test_supplier_user_4@seita.nl", "testtest")
+    payload = {
+        "start": "2025-01-05T00:00:00+00:00",
+        "end": "2025-01-05T02:00:00+00:00",
+        "max-forecast-horizon": "PT1H",
+        "forecast-frequency": "PT1H",
+        "config": {
+            "train-start": "2025-01-01T00:00:00+00:00",
+            "retrain-frequency": "PT1H",
+            "annotation-regressors": [{source_kind: source_id}],
+        },
+    }
+    trigger_res = client.post(
+        url_for("SensorAPI:trigger_forecast", id=target_sensor.id),
+        json=payload,
+        headers={"Authorization": token},
+    )
+    assert trigger_res.status_code == 403, trigger_res.json
+    assert f"{source_kind} {source_id}" in trigger_res.json["message"]
 
-        api_forecasts = data["values"]
-        assert isinstance(api_forecasts, list)
-        assert len(api_forecasts) > 0
+    # Annotations of the caller's own account are fine
+    payload["config"]["annotation-regressors"] = [{"account": supplier_account.id}]
+    trigger_res = client.post(
+        url_for("SensorAPI:trigger_forecast", id=target_sensor.id),
+        json=payload,
+        headers={"Authorization": token},
+    )
+    assert trigger_res.status_code in (200, 202), trigger_res.json
 
-        # Identify which data source wrote these beliefs
-        data_source = get_data_source_for_job(job, type="forecasting")
 
-        # Load only the latest belief per event_start
-        forecasts_df = sensor_1.search_beliefs(
-            event_starts_after=job.meta.get("start_predict_date"),
-            event_ends_before=job.meta.get("end_date") + sensor_1.event_resolution,
-            source=data_source,
-            most_recent_beliefs_only=True,
-            use_latest_version_per_event=True,
-        ).reset_index()
+@pytest.mark.parametrize(
+    "model_params, status_codes",
+    [
+        # distributed training: the worker would listen on a port and connect to these hosts
+        (
+            {"machines": "127.0.0.1:12400,10.0.0.1:12400", "num_machines": 2},
+            (422,),
+        ),
+        ({"num_threads": 64}, (422,)),
+        ({"forcedsplits_filename": "/etc/passwd"}, (422,)),
+        ({"n_estimators": 1_000_000}, (422,)),
+        ({"max_depth": "6"}, (422,)),
+        ({"max_depth": 6, "min_child_samples": 10}, (200, 202)),
+        # each bound
+        ({"max_depth": 9}, (422,)),
+        ({"num_leaves": 65}, (422,)),
+        ({"n_estimators": 301}, (422,)),
+        # the combined limit: n_estimators × min(num_leaves, 2 ** max_depth) <= 8000
+        ({"n_estimators": 300, "num_leaves": 64, "max_depth": 8}, (422,)),
+        ({"n_estimators": 300, "max_depth": 8}, (422,)),  # 31 leaves by default
+        ({"n_estimators": 250, "num_leaves": 32, "max_depth": 5}, (200, 202)),
+        ({"n_estimators": 300, "num_leaves": 64}, (200, 202)),  # depth 3 by default
+    ],
+    ids=[
+        "machines",
+        "threads",
+        "file",
+        "huge",
+        "string",
+        "tuning",
+        "deep",
+        "leafy",
+        "many-trees",
+        "combined",
+        "default-leaves",
+        "at-the-limit",
+        "default-depth",
+    ],
+)
+@pytest.mark.parametrize(
+    "requesting_user", ["test_supplier_user_4@seita.nl"], indirect=True
+)
+def test_trigger_forecast_accepts_only_bounded_model_params(
+    app,
+    setup_roles_users,
+    setup_accounts,
+    requesting_user,
+    model_params,
+    status_codes,
+    request,
+):
+    """Model params from the API are limited to bounded tuning knobs."""
+    case = request.node.callspec.id
+    asset_type = GenericAssetType(name=f"test-asset-type-model-params-{case}")
+    asset = GenericAsset(
+        name=f"supplier-model-params-asset-{case}",
+        generic_asset_type=asset_type,
+        owner=setup_accounts["Supplier"],
+    )
+    sensor = Sensor(
+        name="supplier-model-params-sensor",
+        unit="kW",
+        event_resolution=timedelta(hours=1),
+        generic_asset=asset,
+    )
+    db.session.add_all([asset_type, asset, sensor])
+    db.session.commit()
 
-        expected_values = forecasts_df["event_value"].tolist()
-
-        # Validate duration matches DB result
-        expected_start = forecasts_df["event_start"].min()
-        expected_last_start = forecasts_df["event_start"].max()
-        expected_duration = (
-            expected_last_start + sensor_1.event_resolution - expected_start
-        )
-
-        assert data["duration"] == isodate.duration_isoformat(expected_duration)
-
-        # API should return exactly these most-recent beliefs
-        assert api_forecasts == expected_values
+    client = app.test_client()
+    token = get_auth_token(client, "test_supplier_user_4@seita.nl", "testtest")
+    payload = {
+        "start": "2025-01-05T00:00:00+00:00",
+        "end": "2025-01-05T02:00:00+00:00",
+        "max-forecast-horizon": "PT1H",
+        "forecast-frequency": "PT1H",
+        "config": {
+            "train-start": "2025-01-01T00:00:00+00:00",
+            "retrain-frequency": "PT1H",
+            "model-params": model_params,
+        },
+    }
+    trigger_res = client.post(
+        url_for("SensorAPI:trigger_forecast", id=sensor.id),
+        json=payload,
+        headers={"Authorization": token},
+    )
+    assert trigger_res.status_code in status_codes, trigger_res.json
+    if 422 in status_codes:
+        assert "model-params" in str(trigger_res.json)

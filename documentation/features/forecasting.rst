@@ -26,7 +26,7 @@ At the same time, the design we implemented in FlexMeasures is inspired by **rol
 This is controlled by the ``forecast-frequency`` parameter, which specifies how often predictions are generated during the forecast period.
 
 How a forecasting cycle works
--------------
+-----------------------------
 
 A single forecasting cycle consists of the following steps:
 
@@ -55,12 +55,83 @@ The main CLI parameters that control this process are:
 - ``to-date``: The global cutoff point. Training and prediction cycles continue until the ``predict-end`` reaches this date.
 - ``max-forecast-horizon``: The maximum length of a forecast into the future.
 - ``forecast-frequency``: Determines the number of prediction cycles within the forecast period (e.g. daily, hourly).
-- ``start-date``: Define the start of historical data used for training.
+- ``train-period``: Define a window of historical data to use for training.
 
 Note that:
 
 ``forecast-frequency`` together with ``max-forecast-horizon`` determine how the forecasting cycles advance through time.
-``start-date`` / ``from-date`` and ``to-date`` allow precise control over the training and prediction windows in each cycle.
+``train-period``, ``from-date`` and ``to-date`` allow precise control over the training and prediction windows in each cycle.
+
+Forecast post-processing
+--------------------------------
+
+Forecaster configuration can clip and snap forecast values before they are stored.
+Use ``lower`` and ``upper`` to clip values to bounds, and ``snap`` to replace values inside a configured interval with a target value.
+Units are optional; unitless values are interpreted in the output sensor unit.
+
+For example, this configuration clips forecasts to the 0-20 kW range and snaps values in ``[0 kW, 4 kW)`` to 0 kW:
+
+.. code-block:: json
+
+    {
+      "lower": "0 kW",
+      "snap": {
+        "0 kW": ["0 kW", "4 kW"]
+      },
+      "upper": "20 kW"
+    }
+
+The snap target must lie within its interval (on a bound or inside it), so values never snap to a value outside the interval. A target inside the interval snaps the whole band to that value, for example ``{"2 kW": ["0 kW", "4 kW"]}`` snaps everything in ``[0 kW, 4 kW)`` to 2 kW.
+The first bound is inclusive and the second is exclusive, so an interval reads as ``[first, second)``.
+Listing the bounds in reverse order flips the closed side: ``["10 kW", "4 kW"]`` means ``(4 kW, 10 kW]``.
+This keeps adjacent intervals unambiguous — a value on a shared boundary belongs to the interval that opens at it.
+For instance, given ``{"0 kW": ["0 kW", "4 kW"], "10 kW": ["4 kW", "10 kW"]}``, a forecast of exactly 4 kW snaps to 10 kW.
+
+Snapping runs first and clipping runs afterwards, so ``lower``/``upper`` always take precedence: a snap target outside the bounds is clipped back into range.
+
+Pass the same object as the API ``config`` payload, or place it in a JSON or YAML file and pass it to ``flexmeasures add forecasts`` with ``--config``.
+
+.. _cleaning_forecaster_inputs:
+
+Cleaning the data a forecaster trains on
+-----------------------------------------
+
+The bounds above shape the forecast on its way out. The same ``lower``, ``upper`` and ``snap`` fields can also be set on a sensor the forecaster reads, whether a regressor or the sensor being forecast, where they clean that sensor's readings on the way *in*, before the model trains on them.
+This is for a sensor whose recorded data is not trustworthy as it stands — an occasional implausible spike, or an error sentinel such as ``-9999`` — that you would rather not have to correct upstream.
+
+Put the bounds on the sensor reference itself, in the forecaster config, alongside the regressors. A bare sensor ID keeps working, and so does a reference that only filters by source:
+
+.. code-block:: json
+
+    {
+      "past-regressors": [
+        2094,
+        {"sensor": 2095, "lower": "0 kW", "snap": {"0 kW": ["0 kW", "0.5 kW"]}},
+        {"sensor": "auto", "upper": "20 kW"}
+      ]
+    }
+
+Here sensor 2095 is cleaned as a regressor, and ``"auto"`` cleans the sensor being forecast, which the model learns from.
+Only an ``"auto"`` entry says how to read the sensor being forecast.
+An entry naming that same sensor by its ID stays an ordinary regressor, which puts its readings in the model as a column of their own:
+the training labels leave out what forecasters recorded, while a regressor column does not,
+so such an entry adds the sensor's own history including its earlier forecasts.
+
+Each sensor's bounds are read in that sensor's own unit, not the unit of the sensor being forecast, so a regressor recording watts takes its bounds in watts unless you say otherwise.
+Snapping and clipping behave exactly as they do on the output, including the ``[first, second)`` interval rule described above. The rules are the same for every data generator: see :ref:`data_cleaning_on_input`.
+
+Bounding runs after missing values are filled, so a value interpolated across a gap is bounded too. [#interpolation]_
+
+These three fields belong to the sensor reference itself, rather than to forecasting, so a flex-model or flex-context reference takes them too, and the scheduler cleans what it reads in the same way: see :ref:`cleaning_referenced_data`. How data is referenced, cleaned and bounded across forecasting, scheduling and reporting is described in :ref:`data_pipelining`.
+
+.. [#interpolation] Filling first also means that an out-of-range reading is used to interpolate its neighbours before it is itself corrected. Given readings of ``10``, ``-9999``, a gap, and ``14`` with ``lower: 0``, the gap interpolates from ``-9999`` and is then clipped to ``0``, rather than filling to roughly ``12``. Where readings are wrong rather than merely out of range, correcting them at the source is still the better fix.
+
+Forecasting via the UI
+-----------------------
+
+The quickest way to create a one-off forecast is the **Create forecast** button on the sensor page (see :ref:`view_sensors_forecast_button`). The button is available to users with permission to record data on sensors, provided at least two days of historical data exist. The forecast duration defaults to 48 hours (configured via ``FLEXMEASURES_PLANNING_HORIZON``) but can be adjusted up to 7 days in the panel. No further configuration is needed — one click queues the job and the page shows progress messages until the forecast is ready.
+
+For more control over what and how to forecast, use the API.
 
 Forecasting via the API
 -----------------------
@@ -100,6 +171,7 @@ Here are more details:
   Training and prediction can then be repeated in **cycles** until a user-specified end date is reached.  
   This cycle-based design is inspired by rolling forecasts while keeping a fixed viewpoint.  
   The ``forecast-frequency`` parameter controls how often predictions are generated during the forecast period.
+
 A use case: automating solar production prediction
 -----------------------------------------------------
 
@@ -136,3 +208,87 @@ If you want to take regressors into account, in addition to merely past measurem
 Including regressors can significantly improve forecasting accuracy, especially when they are highly correlated with the target variable. For example, using irradiation forecasts as regressors can substantially improve solar production predictions.
 In `this weather forecast plugin <https://github.com/flexmeasures/flexmeasures-weather>`_, we enable you to collect regressor data for ``["temperature", "wind speed", "cloud cover", "irradiance"]``, at a location you select.
 
+Choosing which data sources to train on
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Where several data sources record on the same sensor, you can say which of them the forecaster should read.
+Anywhere a sensor ID is accepted in the forecaster's config, you can pass a *sensor reference* instead: a small object naming the sensor plus the source filters to apply to it.
+The sensor being forecast is read as well — it is what the model learns from — so it takes filters too, named as ``"auto"`` because the config does not know which sensor a forecast will name.
+The filter keys are the same for every sensor reference: see :ref:`data_source_filters`.
+
+- ``sources``: only use beliefs from these data source IDs.
+- ``source-types``: only use beliefs from sources of these types, e.g. ``"user"``, ``"script"``, ``"forecaster"`` or ``"scheduler"``.
+- ``exclude-source-types``: leave out beliefs from sources of these types.
+- ``source-account``: only use beliefs from sources belonging to these accounts.
+
+When a reference lists multiple sources, the first listed source wins if two of them hold beliefs about the same event, recorded at the same time.
+
+.. code-block:: json
+
+    {
+      "past-regressors": [
+        {"sensor": "auto", "sources": [12]},
+        {"sensor": 43, "exclude-source-types": ["forecaster"]}
+      ]
+    }
+
+Given this config, the model is trained on the readings that source 12 recorded on the sensor being forecast, and ignores whatever else was recorded there.
+
+.. note::
+
+   Without an ``"auto"`` entry, the sensor being forecast is trained on every source recording on it, except forecasters, which are left out so that the forecaster does not learn from its own forecasts.
+   Such an entry replaces that default entirely, so add ``"exclude-source-types": ["forecaster"]`` yourself if you want forecasters kept out alongside another filter.
+
+Forecasts are always recorded on the sensor itself, never on a source-filtered view of it, so these filters only say what to train on.
+Because they live in the config, they say the same thing however a forecast is triggered, including over the API, where the sensor to forecast is named by the URL of the trigger endpoint.
+
+Annotation regressors
+~~~~~~~~~~~~~~~~~~~~~
+
+In addition to sensor-based regressors, you can use *annotation regressors* to let the forecasting model learn from binary signals derived from annotation data. Holiday flags, factory shutdowns, or any other event stored as an annotation can be passed as future covariates.
+
+Annotation regressors are configured in the ``annotation-regressors`` key of the forecasting config. Each entry is a dict with:
+
+- ``account``, ``asset``, or ``sensor`` (required): the database ID of the account, asset, or sensor whose annotations to use.
+- ``annotation-type`` (optional, default ``"holiday"``): filter to annotations of this type (``"holiday"``, ``"label"``, ``"alert"``, etc.).
+- ``name`` (optional): a human-readable column name for the regressor. Defaults to ``annotation_regressor_<index>``.
+
+The annotation data is converted to a binary 0/1 time series at the target sensor's resolution: **1** for every time step that falls within an annotation period, **0** otherwise. Since holidays and scheduled events are typically known in advance, annotation regressors are treated as *future* covariates.
+
+Example config (passed via ``--config`` file):
+
+.. code-block:: json
+
+    {
+      "annotation-regressors": [
+        {"account": 1, "annotation-type": "holiday", "name": "public_holidays"},
+        {"asset": 5, "annotation-type": "label", "name": "factory_shutdown"}
+      ]
+    }
+
+Usage:
+
+.. code-block:: bash
+
+    flexmeasures add forecasts \
+      --from-date 2024-01-01T00:00:00+00:00 \
+      --to-date 2024-12-31T00:00:00+00:00 \
+      --max-forecast-horizon PT24H \
+      --sensor 42 \
+      --annotation-regressors \
+        '{"account": 1, "annotation-type": "holiday", "name": "public_holidays"}'
+
+.. note::
+
+   Create the annotations you want to use as regressors before running the forecast.
+   For holidays, use ``flexmeasures add holidays``, which supports both ``workalendar``
+   and ``holidays``. See :ref:`annotations` for details.
+
+.. _automating_forecasts:
+
+Automating forecasts
+--------------------
+
+Instead of asking for forecasts one at a time, you can set up an *automation*: a recurring task defined on an asset, which queues forecasting jobs on a cron schedule.
+See :ref:`automations`.
+Schedules can be automated in the same way — see :ref:`automating_schedules`.

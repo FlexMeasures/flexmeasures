@@ -3,7 +3,7 @@ from werkzeug.exceptions import Forbidden, Unauthorized
 from flask_security.core import current_user
 from flask_security import login_required
 
-from flexmeasures.auth.policy import check_access
+from flexmeasures.auth.policy import check_access, user_can_reset_own_password
 
 from flexmeasures.data import db
 from flexmeasures.data.models.audit_log import AuditLog
@@ -14,6 +14,7 @@ from flexmeasures.data.services.accounts import (
     get_account_roles,
 )
 from flexmeasures.ui.utils.view_utils import render_flexmeasures_template
+from flexmeasures.ui.utils.breadcrumb_utils import get_breadcrumb_info
 
 
 @flexmeasures_ui.route("/logged-in-user", methods=["GET"])
@@ -44,9 +45,11 @@ def logged_in_user_view():
     return render_flexmeasures_template(
         "admin/logged_in_user.html",
         logged_in_user=current_user,
+        can_reset_own_password=user_can_reset_own_password(current_user),
         roles=",".join([role.name for role in current_user.roles]),
         num_assets=get_number_of_assets_in_account(current_user.account_id),
         account_role_names=account_role_names,
         can_view_account_auditlog=user_can_view_account_auditlog,
         can_view_user_auditlog=user_view_user_auditlog,
+        breadcrumb_info=get_breadcrumb_info(current_user),
     )

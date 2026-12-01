@@ -4,21 +4,21 @@
 
 {% block title %} {{asset.name}} {% endblock %}
 
-
-
 {% block divs %}
 
 {% block breadcrumbs %} {{ super() }} {% endblock %}
 
-<div class="container-fluid">
-    <div class="row">
+<div class="container-fluid px-0">
+    <div class="row gx-0">
 
-        <div class="col-md-2 on-top-md">
+        <div class="col-md-2 on-top-md col-action-left">
 
             {% if user_can_update_asset %}
-            <div class="sidepanel-container">
-                <div class="left-sidepanel-label">Edit asset</div>
-                <div class="sidepanel left-sidepanel">
+            {% from "_macros.html" import json_attributes_editor_button %}
+            <div class="sidepanel">
+            <div class="sidepanel-container" style="--sidepanel-width: 450px">
+                <div class="sidepanel-label">Edit asset</div>
+                <div class="sidepanel-content">
                     <form class="form-horizontal" method="POST" action="/assets/{{ asset.id }}">
                         {{ asset_form.csrf_token }}
                         {{ asset_form.hidden_tag() }}
@@ -30,7 +30,7 @@
                                     }})</small>
 
                                 <div class="form-group">
-                                    {{ asset_form.name.label(class="col-sm-3 control-label") }}
+                                    {{ asset_form.name.label(class="control-label") }}
                                     <div class="col-md-3">
                                         {{ asset_form.name(class_="form-control") }}
                                         {% for error in asset_form.errors.name %}
@@ -39,7 +39,17 @@
                                     </div>
                                 </div>
                                 <div class="form-group">
-                                    {{ asset_form.latitude.label(class="col-sm-6 control-label") }}
+                                    {{ asset_form.description.label(class="control-label") }}
+                                    <div class="col-md-6">
+                                        <small>{{ asset_form.description.description }}</small>
+                                        {{ asset_form.description(class_="form-control", rows="3") }}
+                                        {% for error in asset_form.errors.description %}
+                                        <span style="color: red;">[{{error}}]</span>
+                                        {% endfor %}
+                                    </div>
+                                </div>
+                                <div class="form-group">
+                                    {{ asset_form.latitude.label(class="control-label") }}
                                     <div class="col-md-6">
                                         {{ asset_form.latitude(class_="form-control") }}
                                         {% for error in asset_form.errors.latitude %}
@@ -48,7 +58,7 @@
                                     </div>
                                 </div>
                                 <div class="form-group">
-                                    {{ asset_form.longitude.label(class="col-sm-6 control-label") }}
+                                    {{ asset_form.longitude.label(class="control-label") }}
                                     <div class="col-md-6">
                                         {{ asset_form.longitude(class_="form-control") }}
                                         {% for error in asset_form.errors.longitude %}
@@ -57,33 +67,42 @@
                                     </div>
                                 </div>
                                 <div class="form-group">
-                                    <label for="assset-type" class="col-sm-6 control-label">Asset Type</label>
+                                    {{ asset_form.parent_asset_id.label(class="col-sm-6 control-label") }}
+                                    <div class="col-md-6">
+                                        <select name="parent_asset_id" id="parent_asset_id" class="form-control">
+                                            <option value="" {% if asset.parent_asset_id is none %} selected {%
+                                                endif %}>No Parent</option>
+                                            {% if other_organisation_parent %}
+                                            <option value="{{ other_organisation_parent.id }}" selected>
+                                                {{ other_organisation_parent.label }}</option>
+                                            {% endif %}
+                                            {% for account_asset in account_assets %}
+                                            {% if account_asset.id != asset.id %}
+                                            <option value="{{ account_asset.id }}" {% if
+                                                asset.parent_asset_id==account_asset.id %} selected {% endif %}>
+                                                {{ account_asset.name }} (ID: {{ account_asset.id }})</option>
+                                            {% endif %}
+                                            {% endfor %}
+                                        </select>
+
+                                    </div>
+                                </div>
+                                <div class="form-group">
+                                    <label for="assset-type" class="control-label">Asset Type</label>
                                     <div class="col-md-6">
                                         <input class="form-control" id="asset-type-id" name="asset-type" type="text"
                                             value="{{ asset.generic_asset_type.name }}" disabled></input>
                                     </div>
                                 </div>
                                 <div class="form-group">
-                                    <label for="asset-id" class="col-sm-6 control-label">Asset id</label>
+                                    <label for="asset-id" class="control-label">Asset id</label>
                                     <div class="col-md-6">
                                         <input class="form-control" id="asset-id" name="asset-id" type="text"
                                             value="{{ asset.id }}" disabled></input>
                                     </div>
-                                </div>
 
                                 <div class="form-group">
-                                    {{ asset_form.attributes.label(class="col-sm-3 control-label") }}
-                                    <div class="col-md-3">
-                                        <small>{{ asset_form.attributes.description }}</small>
-                                        {{ asset_form.attributes(class_="form-control") }}
-                                        {% for error in asset_form.errors.attributes %}
-                                        <span style="color: red;">[{{error}}]</span>
-                                        {% endfor %}
-                                    </div>
-                                </div>
-
-                                <div class="form-group">
-                                    {{ asset_form.sensors_to_show_as_kpis.label(class="col-sm-3 control-label") }}
+                                    {{ asset_form.sensors_to_show_as_kpis.label(class="control-label") }}
                                     <div class="col-md-3">
                                         <small>{{ asset_form.sensors_to_show_as_kpis.description }}</small>
                                         {{ asset_form.sensors_to_show_as_kpis(class_="form-control") }}
@@ -91,10 +110,9 @@
                                         <span style="color: red;">[{{error}}]</span>
                                         {% endfor %}
                                     </div>
-                                </div>
 
                                 <div class="form-group">
-                                    {{ asset_form.external_id.label(class="col-sm-3 control-label") }}
+                                    {{ asset_form.external_id.label(class="control-label") }}
                                     <div class="col-md-3">
                                         <small>{{ asset_form.external_id.description }}</small>
                                         {{ asset_form.external_id(class_="form-control") }}
@@ -102,45 +120,65 @@
                                         <span style="color: red;">[{{error}}]</span>
                                         {% endfor %}
                                     </div>
+
+                                    <div class="form-group">
+                                        <label class="control-label">Location</label>
+                                        <small>(Click map to edit latitude and longitude in form)</small>
+                                        <div id="mapid"></div>
+                                        <button class="btn btn-sm btn-responsive btn-success create-button"
+                                            type="submit" value="Save"
+                                            style="margin-top: 20px; float: right; border: 1px solid var(--light-gray);">
+                                            Save
+                                        </button>
+                                    </div>
                                 </div>
-                                
-                                <div class="form-group">
-                                    <label class="control-label">Location</label>
-                                    <small>(Click map to edit latitude and longitude in form)</small>
-                                    <div id="mapid"></div>
-                                    <button class="btn btn-sm btn-responsive btn-success create-button" type="submit"
-                                        value="Save"
-                                        style="margin-top: 20px; float: right; border: 1px solid var(--light-gray);">
-                                        Save
-                                    </button>
-                                </div>
+                            </fieldset>
+                        </form>
+                        <div class="form-group pt-3">
+                            <div class="col-md-12">
+                                {{ json_attributes_editor_button(label="Open editor", field_label=attributes_label,
+                                field_description=attributes_description) }}
                             </div>
-                        </fieldset>
-                    </form>
+                        </div>
+                    </div>
                 </div>
             </div>
             {% endif %}
-      
+
             <div class="header-action-button">
-                {% if user_can_delete_asset %}
+                {% if user_can_copy_as_sibling %}
                 <div>
-                    <form action="/assets/delete_with_data/{{ asset.id }}" method="get">
-                        <button id="delete-asset-button" class="btn btn-sm btn-responsive btn-danger" type="submit">Delete this
-                            asset
-                        </button>
-                    </form>
-                    <script>
-                        $("#delete-asset-button").click(function () {
-                            if (confirm("Are you sure you want to delete this asset and all time series data associated with it?")) {
-                                return true;
-                            }
-                            else {
-                                return false;
-                            }
-                        });
-                    </script>
+                    <button class="js-copy-asset-btn btn btn-sm btn-responsive create-button" type="button"
+                        data-asset-id="{{ asset.id }}"
+                        title="Copy asset and all its children{% if user_can_copy_to_own_account %} as a sibling{% endif %}. Ctrl-click to open the copy in a new tab.">
+                        Copy this asset
+                    </button>
                 </div>
                 {% endif %}
+                {% if user_can_copy_to_own_account %}
+                <div>
+                    <button class="js-copy-asset-btn btn btn-sm btn-responsive create-button" type="button"
+                        data-asset-id="{{ asset.id }}"
+                        data-target-account-id="{{ copy_target_account_id }}"
+                        title="Copy asset and all its children to {{ own_organisation_name }}. Ctrl-click to open the copy in a new tab.">
+                        Copy to {{ own_organisation_name }}
+                    </button>
+                </div>
+                {% endif %}
+                {% if user_can_delete_asset %}
+                <div>
+                    <button id="delete-asset-button" class="btn btn-sm btn-responsive delete-button"
+                        type="button" data-asset-id="{{ asset.id }}" data-parent-asset-id="{{ asset.parent_asset_id or '' }}">Delete this asset
+                    </button>
+                </div>
+                {% endif %}
+                <script type="module">
+                    import { initCopyAssetButtons, initDeleteAssetButton } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
+                    document.addEventListener("DOMContentLoaded", function () {
+                        initCopyAssetButtons();
+                        initDeleteAssetButton();
+                    });
+                </script>
             </div>
         </div>
 
@@ -150,7 +188,7 @@
                 <div class="d-flex justify-content-between align-items-center">
                     <h3>Asset Properties - {{ asset.name }}</h3>
 
-                    <a class="btn bg-primary-custom text-decoration-none text-light" data-bs-toggle="modal"
+                    <a class="btn bg-primary-custom text-decoration-none text-light nav-button" data-bs-toggle="modal"
                         data-bs-target="#flexModelModal">
                         Edit flex-model
                     </a>
@@ -180,8 +218,9 @@
                         </table>
                     </div>
                     <div class="col-md-5">
-                        {% from "_macros.html" import render_attributes %}
+                        {% from "_macros.html" import render_attributes, render_stored_secrets %}
                         {{ render_attributes(asset.attributes) }}
+                        {{ render_stored_secrets(stored_secrets) }}
                     </div>
                 </div>
             </div>
@@ -192,7 +231,7 @@
 
                     {% if user_can_create_children %}
                     <a href="/assets/{{asset.id}}/sensors/new"
-                        class="btn bg-primary-custom text-decoration-none text-light">
+                        class="btn bg-primary-custom text-decoration-none text-light nav-button">
                         Create sensor
                     </a>
                     {% endif %}
@@ -208,7 +247,7 @@
                     <h3>All child assets for {{ asset.name }} </h3>
                     {% if user_can_create_assets %}
                     <a href="/assets/new?parent_asset_id={{asset.id}}"
-                        class="btn bg-primary-custom text-decoration-none text-light" style="float:right;">
+                        class="btn bg-primary-custom text-decoration-none text-light nav-button" style="float:right;">
                         Create asset
                     </a>
                     {% endif %}
@@ -279,11 +318,8 @@
                 <div class="modal-header">
                     <h5 class="modal-title pe-2">Edit {{ asset.name }}'s flex-model</h5>
                     <div class="dropdown">
-                        <span class="fa fa-info dropdown-toggle" 
-                            role="button" 
-                            data-bs-toggle="dropdown"
-                            aria-expanded="false" 
-                            tabindex="0">
+                        <span class="fa fa-info dropdown-toggle" role="button" data-bs-toggle="dropdown"
+                            aria-expanded="false" tabindex="0">
                         </span>
 
                         <div class="dropdown-menu p-3" style="width: 400px;">
@@ -317,9 +353,10 @@
                             </div>
                         </div>
                     </div>
-                    
+
                     <div class="d-flex ms-auto align-items-center gap-2">
-                        <button type="button" id="saveChangesBtn" class="btn btn-primary ms-auto">Save</button>
+                        <button type="button" id="saveChangesBtn"
+                            class="btn btn-primary ms-auto create-button">Save</button>
                         <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
                     </div>
 
@@ -353,9 +390,26 @@
                                             </select>
                                         </div>
                                         <div class="col-2 p-0">
-                                            <button id="addModelFieldbtn" class="btn btn-secondary btn-md">Add field</button>
+                                            <button id="addModelFieldbtn" class="btn btn-secondary btn-md">Add
+                                                field</button>
                                         </div>
                                     </div>
+
+                                    {% if parent_has_power_capacity %}
+                                    <div class="alert alert-secondary py-2 px-3 mt-2 mb-0" role="alert">
+                                        <i class="fa fa-info-circle pe-1"></i>
+                                        The parent asset <b>{{ parent_asset_name }}</b> defines a
+                                        <code>power-capacity</code>. Consider setting <code>group: {"asset": {{ parent_asset_id }} }</code>
+                                        so this device counts toward the parent's limit.
+                                    </div>
+                                    {% elif own_has_power_capacity and has_child_assets %}
+                                    <div class="alert alert-secondary py-2 px-3 mt-2 mb-0" role="alert">
+                                        <i class="fa fa-info-circle pe-1"></i>
+                                        This asset defines a <code>power-capacity</code>. Child assets can
+                                        reference <code>group: {"asset": {{ asset.id }} }</code> in their own
+                                        flex-model to share this capacity limit.
+                                    </div>
+                                    {% endif %}
 
                                     <div id="flexInfoContainer" class="mt-3"></div>
                                 </div>
@@ -374,24 +428,25 @@
         </div>
     </div>
 
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/jstimezonedetect/1.0.7/jstz.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/litepicker/dist/litepicker.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/litepicker/dist/plugins/ranges.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/litepicker/dist/plugins/keyboardnav.js"></script>
+    {% import "includes/vendor.html" as vendor %}
+    {{ vendor.litepicker() }}
 
 
     <!-- Initialise the map -->
-    <script src="https://cdn.jsdelivr.net/npm/leaflet@1.7.1/dist/leaflet-src.min.js"></script>
+    {{ vendor.leaflet_js() }}
     <script src="{{ url_for('flexmeasures_ui.static', filename='js/map-init.js') }}"></script>
 
 
     <script type="module" type="text/javascript">
 
         import {
-            getFlexFieldTitle, renderFlexFieldOptions, renderSensor,
-            createReactiveState, processResourceRawJSON, getAsset,
-            getAccount, getSensor, apiBasePath, renderSensorSearchResults
+            getFlexFieldTitle, renderFlexFieldOptions, renderSensor, createReactiveState, getAsset,
+            getAccount, getSensor, apiBasePath, renderSensorSearchResults, extractApiErrorMessage, processResourceRawJSON,
+            escapeHtml, countSensorsGone, unavailableReferencesWarning, deletedSensorReferencesWarning
         } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
+        import {
+            flexConfigSensorIds, isUnsetSensorReference, unsetSensorReferencePaths, referenceWithSensor, unsetSensorReferenceNote
+        } from "{{ url_for('flexmeasures_ui.static', filename='js/flex-context-utils.js') }}?v={{ flexmeasures_version }}";
 
         const sensorsApiUrl = `${apiBasePath}/api/v3_0/sensors?page=1&per_page=100&asset_id={{ site_asset.id }}`;
         const senSearchResEle = document.getElementById("sensorsSearchResults")
@@ -405,14 +460,21 @@
         }
 
         // Parse available units
-        let availableUnitsRawJSON = "{{ available_units | safe }}";
-        availableUnitsRawJSON = availableUnitsRawJSON.replace(/'/g, '"');
-        const availableUnits = JSON.parse(availableUnitsRawJSON);
+        const availableUnits = {{ available_units | tojson }};
 
 
         // This variable is used to prevent reRenderForm from running on initial load
         let hasInitialized = false;
-                
+
+        // Info used to hint the user towards using the parent asset as the `group`
+        // for the flex-model's `group` field (and vice versa, hinting the parent
+        // that its children can join its power-capacity group).
+        const parentAssetId = {{ parent_asset_id | tojson | safe }};
+        const parentAssetName = {{ parent_asset_name | tojson | safe }};
+        const parentHasPowerCapacity = {{ parent_has_power_capacity | tojson | safe }};
+        const ownHasPowerCapacity = {{ own_has_power_capacity | tojson | safe }};
+        const hasChildAssets = {{ has_child_assets | tojson | safe }};
+
         const schemaSpecs = {{ flex_model_schema | tojson | safe  }};
         const assetFlexModelSchema = {};
         const FlexModelFieldValidTypes = {};
@@ -432,11 +494,15 @@
                 validTypes = [Array];
             } else if (type === "typeFive") {
                 validTypes = [String];
+            } else {
+                // Raise error for unsupported type
+                showToast(`Unsupported type for field "${key}" in flex model schema.`, "error");
+                console.error(`Unsupported type "${type}" for field "${key}" in flex model schema.`);
             }
             FlexModelFieldValidTypes[key] = validTypes;
         }
 
-        const [assetFlexModelRawJSON, extraFields] = processResourceRawJSON( {...assetFlexModelSchema }, '{{ asset_flexmodel | safe }}', true);
+        const [assetFlexModelRawJSON, extraFields] = processResourceRawJSON({ ...assetFlexModelSchema }, {{ asset_flexmodel | tojson }}, true);
 
         document.addEventListener('DOMContentLoaded', async function () {
             const flexOptionsContainer = document.getElementById('flexOptionsContainer');
@@ -450,7 +516,7 @@
             saveChangesBtn.onclick = async function () {
                 await updateFlexModel();
             };
-            
+
             const [getFlexModel, setFlexModel] = createReactiveState(assetFlexModelRawJSON, reRenderForm);
             const [activeCard, setActiveCard] = createReactiveState(null, () => { senSearchResEle.style.display = 'none'; });
             const [selectedIndex, setSelectedIndex] = createReactiveState(null, renderFlexInputOptions);
@@ -459,11 +525,16 @@
                 const flexCheckBox = document.getElementById('flexCheckBox');
                 const sensorSearchBar = document.getElementById('sensorSearchBar');
                 const flexUnitsSelect = document.getElementById('flexUnitsSelect');
+                const searchNow = document.getElementById('flexModelSearchNow');
 
                 const elementsToInitialize = [
-                    { element: flexCheckBox, id: 'flexCheckBox' },
+                    { element: flexCheckBox, id: 'flexCheckBox', eventType: 'change', handler: searchSensors },
                     { element: sensorSearchBar, id: 'sensorSearchBar', eventType: 'input', handler: searchSensors },
-                    { element: flexUnitsSelect, id: 'flexUnitsSelect', eventType: 'change', handler: searchSensors }
+                    { element: flexUnitsSelect, id: 'flexUnitsSelect', eventType: 'change', handler: searchSensors },
+                    { element: searchNow, id: 'flexModelSearchNow', eventType: 'click', handler: (event) => {
+                        event.preventDefault();
+                        searchSensors();
+                    } }
                 ];
 
                 elementsToInitialize.forEach(({ element, id, eventType, handler }) => {
@@ -484,8 +555,6 @@
             }
 
             function reRenderForm() {
-                // Skip on first init. This code prevents the access to teh variable 'getFlexmodel'
-                // on initial run of the script as its not available at that point
                 if (!hasInitialized) {
                     hasInitialized = true;
                 } else {
@@ -547,25 +616,52 @@
                 const card = activeCard();
                 const name = card.id.replace('-control', '');
                 const flexModel = getFlexModel()
+                const currentValue = FlexModelFieldValidTypes[name].includes(Array) ? flexModel[name][selectedIndex()] : flexModel[name];
+                const sensorReference = referenceWithSensor(currentValue, sensorId);
+                const defaultInput = document.getElementById('flexSensorDefaultInput');
+                if (defaultInput && defaultInput.value.trim()) {
+                    sensorReference.default = defaultInput.value.trim();
+                }
                 if (FlexModelFieldValidTypes[name].includes(Array)) {
                     const valueIndex = selectedIndex()
                     const fieldValues = flexModel[name];
-                    fieldValues[valueIndex] = { "sensor": sensorId };
+                    fieldValues[valueIndex] = sensorReference;
                     flexModel[name] = fieldValues;
                 } else {
-                    const value = flexModel[name];
-                    flexModel[name] = { "sensor": sensorId };
+                    flexModel[name] = sensorReference;
                 }
 
                 setFlexModel(flexModel);
                 senSearchResEle.style.display = 'none';
             }
 
+            function setCardGroupAsset(assetId) {
+                if (!assetId) {
+                    return;
+                }
+
+                const flexModel = getFlexModel();
+                flexModel["group"] = { "asset": assetId };
+                setFlexModel(flexModel);
+
+                setTimeout(() => {
+                    const card = document.getElementById('group-control');
+                    if (!card) {
+                        return;
+                    }
+                    setActiveCard(card);
+                    card.classList.add('border-on-click');
+                    renderSelectInfoCards('group');
+                    renderFlexInputOptions();
+                }, 500);
+            }
+
             async function searchSensors() {
-                const searchValue = sensorSearchBar.value.toLowerCase();
+                document.getElementById('flexModelSensorSearchPrompt').classList.add('d-none');
+                const searchValue = document.getElementById('sensorSearchBar').value.toLowerCase();
                 spinnerElement.style.display = 'flex';
                 senSearchResEle.style.display = 'none';
-                const flexUnitsSelectValue = flexUnitsSelect.value;
+                const flexUnitsSelectValue = document.getElementById('flexUnitsSelect').value;
 
                 const params = new URLSearchParams();
 
@@ -573,9 +669,7 @@
                     params.append('filter', searchValue);
                 }
 
-                if (flexCheckBox.checked) {
-                    params.append('include_public_assets', true);
-                }
+                params.set('include_public_assets', document.getElementById('flexCheckBox').checked);
 
                 if (flexUnitsSelectValue !== "null") {
                     params.append('unit', flexUnitsSelectValue);
@@ -611,7 +705,7 @@
 
                 // Clean null values
                 for (const [key, value] of Object.entries(data)) {
-                   if (
+                    if (
                         value === null ||
                         value === "" ||
                         value === "Not Set" ||
@@ -633,9 +727,15 @@
                 });
 
                 if (response.status !== 200) {
-                    const errorData = await response.json();
-                    const errorMessage = errorData?.message?.json || errorData?.error || response.statusText;
-                    showToast(`Failed to update the flex model: ${errorMessage}`, "error");
+                    let errorData = null;
+                    try {
+                        errorData = await response.json();
+                    } catch (_error) {
+                        errorData = null;
+                    }
+
+                    const errorMessage = extractApiErrorMessage(errorData, response.statusText);
+                    showToast(`Failed to update the flex model <div>${escapeHtml(errorMessage)}</div>`, "error");
                     reRenderForm();
                 } else {
                     renderFlexFieldOptions(assetFlexModelSchema, getFlexModel());
@@ -645,21 +745,78 @@
 
             async function renderSelectInfoCards(modelKey, allowedUnits = []) {
                 if (modelKey) {
+                    const storageEfficiencyWarning = modelKey === "storage-efficiency"
+                        ? `
+                            <div class="pt-2 text-danger">
+                                <span class="fw-bold">Warning:</span> If you use a sensor, ensure its resolution matches the scheduling resolution. Currently there is no resampling using sensor resolution for this field.
+                            </div>
+                        `
+                        : "";
+
+                    // Hint towards using the parent asset as the value for `group`,
+                    // especially when the parent already limits the group's power.
+                    let groupParentHint = "";
+                    if (modelKey === "group" && parentAssetId) {
+                        // Escape the (user-controlled) asset name before it goes into innerHTML.
+                        const escapeHtmlText = (s) => {
+                            const d = document.createElement("div");
+                            d.textContent = String(s);
+                            return d.innerHTML;
+                        };
+                        const parentAssetNameEsc = escapeHtmlText(parentAssetName);
+                        const powerCapacityNote = parentHasPowerCapacity
+                            ? `The parent asset <b>${parentAssetNameEsc}</b> defines a <code>power-capacity</code>. Consider joining that group so this device counts toward the parent's limit.`
+                            : `Consider using the parent asset <b>${parentAssetNameEsc}</b> as the group.`;
+                        groupParentHint = `
+                            <div class="pt-2 fw-normal">
+                                <i class="fa fa-info-circle pe-1"></i>${powerCapacityNote}
+                                <div class="pt-2">
+                                    <button type="button" id="useParentAsGroupBtn" class="btn btn-secondary btn-sm">
+                                        Use parent asset "${parentAssetNameEsc}" as group
+                                    </button>
+                                </div>
+                            </div>
+                        `;
+                    }
+
+                    // Hint towards the fact that children can reference this asset
+                    // as their `group`, when this asset itself has a power-capacity.
+                    let powerCapacityChildrenHint = "";
+                    if (modelKey === "power-capacity" && ownHasPowerCapacity && hasChildAssets) {
+                        powerCapacityChildrenHint = `
+                            <div class="pt-2 fw-normal">
+                                <i class="fa fa-info-circle pe-1"></i>
+                                This asset has child assets. They can set <code>group: {"asset": {{ asset.id }} }</code> in their own flex-model's <code>group</code> field, to share this power-capacity limit.
+                            </div>
+                        `;
+                    }
+
                     flexInfoContainer.innerHTML = `
                     <div>
                         <div class="alert alert-info" role="alert">
-                            <b> About ${getFlexFieldTitle(modelKey)}
+                            <strong>About ${getFlexFieldTitle(modelKey)}</strong>
                             <div class="pt-2 fw-normal">
                                 ${schemaSpecs[modelKey]["description"] || "No description available."}
                             </div>
 
-                             <div class="pt-2 fw-bold"> 
+                            ${storageEfficiencyWarning}
+                            ${groupParentHint}
+                            ${powerCapacityChildrenHint}
+
+                             <div class="pt-2 fw-bold">
                                 Possible types: <span class="fw-normal"> ${schemaSpecs[modelKey]["types"]["ui"] || "No types available."} </span> <br/>
                                 Example units: <span class="fw-normal"> ${schemaSpecs[modelKey]["example-units"].join(", ")} </span>
                             </div>
                         </div>
                     </div>
                 `;
+
+                    const useParentAsGroupBtn = document.getElementById('useParentAsGroupBtn');
+                    if (useParentAsGroupBtn) {
+                        useParentAsGroupBtn.onclick = function () {
+                            setCardGroupAsset(parentAssetId);
+                        };
+                    }
                 } else {
                     flexInfoContainer.innerHTML = "";
                 }
@@ -703,13 +860,15 @@
 
                     const component = document.createElement('div');
 
-                    if (isKeyValueObject) {
+                    if (isUnsetSensorReference(value)) {
+                        component.innerHTML = `<div class="text-warning-emphasis">${escapeHtml(unsetSensorReferenceNote(value))}</div>`;
+                    } else if (isKeyValueObject) {
                         const sensor = await renderSensor(value.sensor);
                         component.innerHTML = sensor;
                     } else if (isFixed) {
-                        component.innerHTML = `<p class="card-text fs-4">${value}</p>`;
+                        component.innerHTML = `<p class="card-text fs-4">${escapeHtml(value)}</p>`;
                     } else {
-                        showToast(`Invalid value type for card: ${value}`, "error");
+                        showToast(`Invalid value type for card: ${escapeHtml(value)}`, "error");
                         return;
                     }
 
@@ -741,6 +900,9 @@
                 const isExtraField = name in extraFields;
                 const card = document.createElement('div');
                 card.className = 'card m-1 mt-0';
+                if (isUnsetSensorReference(value)) {
+                    card.classList.add('border-warning');
+                }
                 card.id = `${name}-control`;
 
                 // set card element to disabled if its an extrafield
@@ -878,9 +1040,10 @@
 
                 const contentContainer = document.createElement('div');
                 contentContainer.innerHTML = `
-                    ${isKeyValueObject ? await renderSensor(value["sensor"]) : ''}
+                    ${isUnsetSensorReference(value) ? `<div class="text-warning-emphasis">${escapeHtml(unsetSensorReferenceNote(value))}</div>`
+                        : isKeyValueObject ? await renderSensor(value["sensor"]) : ''}
                     ${isBool ? `<i>${String(value).charAt(0).toUpperCase() + String(value).slice(1)} </i>` : ''}
-                    ${isNumber || isString ? `<p class="card-text fs-4">${value}</p>` : ''}
+                    ${isNumber || isString ? `<p class="card-text fs-4">${escapeHtml(value)}</p>` : ''}
                 `;
 
                 highlightCard.appendChild(contentContainer);
@@ -976,6 +1139,7 @@
                     tabContent.querySelector('.flex-input-group').appendChild(boolTabContentSaveBtn);
                 } else if (dataType == Object) { // Object/Senosr Tab =================
                     btn.textContent = 'A sensor';
+                    const supportsSensorDefault = FlexModelFieldValidTypes[name].includes(Object);
 
                     tabContent.innerHTML = `
                         <div class="flex-input-group mb-1 p-2">
@@ -1006,12 +1170,62 @@
                                 <div class="col-4 ps-0">
                                     <select id="flexUnitsSelect" class="form-select">
                                         <option value="${null}" selected>Units</option>
-                                        ${availableUnits.map(unit => '<option value="' + unit + '">' + unit + '</option>').join('')}
+                                        ${availableUnits.map(unit => '<option value="' + escapeHtml(unit) + '">' + escapeHtml(unit) + '</option>').join('')}
                                     </select>
                                 </div>
                             </div>
+                            <p id="flexModelSensorSearchPrompt" class="text-muted mt-2 mb-0">
+                                Start searching by keyword or unit. Or
+                                <a href="#" id="flexModelSearchNow">search right now</a>.
+                            </p>
+                            ${supportsSensorDefault ? `
+                                <label for="flexSensorDefaultInput" class="form-label mt-2">
+                                    Default fallback (optional)
+                                    <i class="fa fa-info-circle ps-2"
+                                        data-bs-toggle="tooltip"
+                                        data-bs-placement="bottom"
+                                        title="Use this quantity when the selected sensor has no value for a time slot."
+                                    ></i>
+                                </label>
+                                <input
+                                    type="text"
+                                    id="flexSensorDefaultInput"
+                                    class="form-control"
+                                    placeholder="For example, 0 kWh"
+                                />
+                            ` : ''}
                         </div>
                     `;
+                    if (supportsSensorDefault) {
+                        const defaultInput = tabContent.querySelector('#flexSensorDefaultInput');
+                        defaultInput.value = value && typeof value === 'object' && value.default
+                            ? value.default
+                            : '';
+
+                        const saveDefaultButton = document.createElement('button');
+                        saveDefaultButton.className = 'btn btn-secondary btn-sm me-2 mt-2';
+                        saveDefaultButton.textContent = 'Use fallback';
+                        saveDefaultButton.onclick = function () {
+                            const currentFlexModel = getFlexModel();
+                            let sensorReference = currentFlexModel[name];
+                            if (Array.isArray(sensorReference)) {
+                                sensorReference = sensorReference[selectedIndex()];
+                            }
+                            if (!sensorReference || typeof sensorReference !== 'object' || !sensorReference.sensor) {
+                                showToast("Select a sensor before setting a fallback", "info");
+                                return;
+                            }
+
+                            const fallback = defaultInput.value.trim();
+                            if (fallback) {
+                                sensorReference.default = fallback;
+                            } else {
+                                delete sensorReference.default;
+                            }
+                            setFlexModel(currentFlexModel);
+                        };
+                        tabContent.querySelector('.flex-input-group').appendChild(saveDefaultButton);
+                    }
                 } else if (dataType == String) { // String Tab =================
                     btn.textContent = 'Fixed value';
 
@@ -1051,7 +1265,7 @@
                     input.className = 'form-control';
                     input.id = 'flexStringInput';
                     input.placeholder = 'Enter a value';
-                    input.value = `${(typeof value === 'string' && value !== "Not Set")? value : ''}`;
+                    input.value = `${(typeof value === 'string' && value !== "Not Set") ? value : ''}`;
                     input.onkeydown = function (event) {
                         if (event.key === 'Enter') {
                             event.preventDefault();
@@ -1156,15 +1370,32 @@
                         }
                     }
                 }
+
+                const warning = unavailableReferencesWarning(
+                    await countSensorsGone(flexConfigSensorIds(assetFlexModel)), "sensor", "sensors"
+                );
+                if (warning !== null) {
+                    flexmodelContainer.prepend(warning);
+                }
+                const deletedWarning = deletedSensorReferencesWarning(unsetSensorReferencePaths(assetFlexModel).length);
+                if (deletedWarning !== null) {
+                    flexmodelContainer.prepend(deletedWarning);
+                }
             };
 
 
             flexModelModal.addEventListener('shown.bs.modal', function () {
+                // Forget what we remember about the sensors this flex-model refers to.
+                // A sensor can be deleted while a reference to it is cached,
+                // and the editor has to show such a reference as the dangling one it is.
+                for (const sensorId of flexConfigSensorIds(getFlexModel())) {
+                    localStorage.removeItem(`sensor_${sensorId}`);
+                }
                 // Initial renders
                 renderFlexModelForm(); // Initial render of flex model form
                 renderFlexFieldOptions(assetFlexModelSchema, getFlexModel());
             });
-            
+
             flexSelect.addEventListener('change', (event) => {
                 const selectedKey = event.target.value;
                 renderSelectInfoCards(selectedKey);
@@ -1216,26 +1447,26 @@
             this.id = id;
             this.name = name;
             this.unit = unit === '' ? '<span title="A sensor recording numbers rather than physical or economical quantities.">dimensionless</span>' : unit;
-            this.resolution = resolution
+            this.resolution = humanizeIsoDuration(resolution);
             this.url = `/sensors/${id}`;
         }
 
         $(document).ready(function () {
-        let unit = "";
-        // Initialize the DataTable
-        const table = $("#sensorsTable").dataTable({
-            order: [[0, "asc"]],
-            pageLength: 5,
-            lengthMenu: [5, 10, 25, 50, 75, 100],
-            serverSide: true,
-            // make the table row vertically aligned with header
-            columns: [
-                { data: "id", title: "ID", orderable: true },
-                { data: "name", title: "Name", orderable: true },
-                { data: "unit", title: "Unit", orderable: false },
-                { data: "resolution", title: "Resolution", orderable: true },
-                { data: "url", title: "URL", className: "d-none" },
-            ],
+            let unit = "";
+            // Initialize the DataTable
+            const table = $("#sensorsTable").dataTable({
+                order: [[0, "asc"]],
+                pageLength: 5,
+                lengthMenu: [5, 10, 25, 50, 75, 100],
+                serverSide: true,
+                // make the table row vertically aligned with header
+                columns: [
+                    { data: "id", title: "ID", orderable: true },
+                    { data: "name", title: "Name", orderable: true },
+                    { data: "unit", title: "Unit", orderable: false },
+                    { data: "resolution", title: "Resolution", orderable: true },
+                    { data: "url", title: "URL", className: "d-none" },
+                ],
 
                 ajax: function (data, callback, settings) {
                     const basePath = window.location.origin;
@@ -1261,22 +1492,22 @@
 
 
 
-                $.ajax({
-                    type: "get",
-                    url: url,
-                    success: function (response, text) {
-                        let clean_response = [];
-                        response["data"].forEach((element) =>
-                            clean_response.push(
-                                new Sensor(
-                                    element["id"],
-                                    element["name"],
-                                    element["unit"],
-                                    element["event_resolution"],
-                                    element["active"]
+                    $.ajax({
+                        type: "get",
+                        url: url,
+                        success: function (response, text) {
+                            let clean_response = [];
+                            response["data"].forEach((element) =>
+                                clean_response.push(
+                                    new Sensor(
+                                        element["id"],
+                                        element["name"],
+                                        element["unit"],
+                                        element["event_resolution"],
+                                        element["active"]
+                                    )
                                 )
-                            )
-                        );
+                            );
 
                             callback({
                                 data: clean_response,
@@ -1301,4 +1532,13 @@
     </script>
 
     {% block paginate_tables_script %} {{ super() }} {% endblock %}
+
+    {% if user_can_update_asset %}
+    {% from "_macros.html" import json_attributes_editor_modal %}
+    {{ json_attributes_editor_modal(
+    api_url="/api/v3_0/assets/" ~ asset.id,
+    initial_attributes=asset.attributes,
+    entity_name=asset.name
+    ) }}
+    {% endif %}
     {% endblock %}

@@ -46,15 +46,21 @@ export function decompressChartData(responseData) {
           name: sensor.name || "",
           sensor_unit: sensor.unit || "",
           unit: sensor.unit || "",
+          event_resolution: sensor.event_resolution,
           description: sensor.description || "",
           asset_id: sensor.asset_id,
           asset_description: sensor.asset_description || "",
         },
         source: {
+          ...source,
           id: belief.src,
           name: source.name || "",
           model: source.model || "",
+          version: source.version || "",
           type: source.type || "other",
+          raw_type: source.raw_type || "",
+          display_type:
+            source.display_type || source.raw_type || source.type || "other",
           description: source.description || "",
         },
 
@@ -90,4 +96,148 @@ export function checkSourceMasking(data, chartType) {
       "Please note that only data from the most prevalent source is shown."
     );
   }
+}
+
+/**
+ * Warn when loaded belief data falls outside a sub-chart's "Strict range…"
+ * y-axis, since that data is drawn clamped to the nearest edge rather than
+ * shown at its true value.
+ *
+ * @param {Object[]} data - Belief data, each with a `sensor.id` and `event_value`.
+ * @param {Object[]} sensorsToShow - The asset's `sensors_to_show` entries.
+ */
+// Remembers the last set of strict-range warnings shown, so calling
+// checkStrictYAxisRanges repeatedly (e.g. from both the data-load path and the
+// fast-chart render path) doesn't re-toast the same warning. Reset to "" whenever
+// nothing is out of range, so a later out-of-range state warns again.
+let lastStrictWarningKey = "";
+
+export function checkStrictYAxisRanges(data, sensorsToShow) {
+  if (!Array.isArray(sensorsToShow)) return;
+  const warnings = [];
+  for (const entry of sensorsToShow) {
+    const yAxis = entry["y-axis"];
+    const isStrict =
+      yAxis !== null &&
+      typeof yAxis === "object" &&
+      !Array.isArray(yAxis) &&
+      typeof yAxis.min === "number" &&
+      typeof yAxis.max === "number";
+    if (!isStrict) continue;
+
+    const sensorIds = new Set();
+    for (const plot of entry.plots || []) {
+      if (typeof plot.sensor === "number") sensorIds.add(plot.sensor);
+      if (Array.isArray(plot.sensors)) {
+        for (const id of plot.sensors) sensorIds.add(id);
+      }
+    }
+    if (sensorIds.size === 0) continue;
+
+    const outOfRange = data.some(
+      (datum) =>
+        sensorIds.has(datum.sensor && datum.sensor.id) &&
+        typeof datum.event_value === "number" &&
+        (datum.event_value < yAxis.min || datum.event_value > yAxis.max),
+    );
+    if (outOfRange) {
+      warnings.push(
+        `'${entry.title || "A graph"}' has data outside its strict y-axis range (${yAxis.min} to ${yAxis.max}); those values are shown clamped to the nearest edge.`,
+      );
+    }
+  }
+
+  // De-duplicate: only toast when the set of warnings changed since last time.
+  const key = warnings.join("\n");
+  if (key === lastStrictWarningKey) return;
+  lastStrictWarningKey = key;
+  for (const message of warnings) {
+    showToast(message, "warning");
+  }
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Widen a time range to whole events of a sensor, so that an annotation covers the events it was drawn over.
+ *
+ * The start is rounded down and the end up, to the event grid through the anchor (e.g. the first event shown).
+ * Daily events are rounded on the local calendar, so that their grid survives a DST transition.
+ * A range narrower than one event, even an empty one, becomes the event it lies in.
+ * Instantaneous sensors (zero resolution) keep the range as it is.
+ *
+ * @param {{start: Date, end: Date}|null} range - The range to widen.
+ * @param {number} resolutionMs - The sensor's event resolution, in milliseconds.
+ * @param {number} anchorMs - Any event start, in milliseconds since the epoch.
+ * @returns {{start: Date, end: Date}|null} The widened range.
+ */
+export function snapRangeToEvents(range, resolutionMs, anchorMs) {
+  if (!range) return null;
+  const start = range.start.getTime();
+  const end = range.end.getTime();
+  if (!(resolutionMs > 0) || !isFinite(anchorMs)) {
+    return { start: new Date(start), end: new Date(end) };
+  }
+  let snappedStart;
+  let snappedEnd;
+  if (resolutionMs === DAY_MS) {
+    const anchor = new Date(anchorMs);
+    const atAnchorTimeOfDay = (t) => {
+      const d = new Date(t);
+      d.setHours(anchor.getHours(), anchor.getMinutes(), anchor.getSeconds(), anchor.getMilliseconds());
+      return d;
+    };
+    snappedStart = atAnchorTimeOfDay(start);
+    if (snappedStart.getTime() > start) snappedStart.setDate(snappedStart.getDate() - 1);
+    snappedEnd = atAnchorTimeOfDay(end);
+    if (snappedEnd.getTime() < end) snappedEnd.setDate(snappedEnd.getDate() + 1);
+    if (snappedEnd <= snappedStart) {
+      snappedEnd = new Date(snappedStart);
+      snappedEnd.setDate(snappedEnd.getDate() + 1);
+    }
+  } else {
+    snappedStart = new Date(anchorMs + Math.floor((start - anchorMs) / resolutionMs) * resolutionMs);
+    snappedEnd = new Date(anchorMs + Math.ceil((end - anchorMs) / resolutionMs) * resolutionMs);
+    if (snappedEnd <= snappedStart) snappedEnd = new Date(snappedStart.getTime() + resolutionMs);
+  }
+  return { start: snappedStart, end: snappedEnd };
+}
+
+/**
+ * Round a time range selected for an annotation to what the annotation will cover.
+ *
+ * A range over events with a duration is widened to the whole events it touches (see snapRangeToEvents).
+ * An instant (a range whose start equals its end), and any range on an instantaneous sensor,
+ * has both of its ends rounded to the nearest step (a minute by default),
+ * so that a narrow range may become an instant.
+ *
+ * @param {{start: Date, end: Date}|null} range - The selected range.
+ * @param {number} resolutionMs - The sensor's event resolution, in milliseconds.
+ * @param {number} anchorMs - Any event start, in milliseconds since the epoch.
+ * @param {number} [stepMs=60000] - The step to round instants and instantaneous ranges to, in milliseconds.
+ * @returns {{start: Date, end: Date}|null} The range the annotation will cover.
+ */
+export function snapSelection(range, resolutionMs, anchorMs, stepMs = 60 * 1000) {
+  if (!range) return null;
+  const start = range.start.getTime();
+  const end = range.end.getTime();
+  if (resolutionMs > 0 && end > start) return snapRangeToEvents(range, resolutionMs, anchorMs);
+  const round = (t) => new Date(Math.round(t / stepMs) * stepMs);
+  return { start: round(start), end: round(end) };
+}
+
+// Zoomed in to this span or less, a selection is presumably meant to the second.
+const SECOND_PRECISION_SPAN_MS = 10 * 60 * 1000;
+
+/**
+ * The step to round instants and instantaneous selections to (see snapSelection), given the visible time span.
+ *
+ * A minute by default, but a second once zoomed in to 10 minutes or less,
+ * where a user is presumably picking a moment within a minute.
+ *
+ * @param {number} visibleSpanMs - The time span visible in the chart, in milliseconds.
+ * @returns {number} The step, in milliseconds.
+ */
+export function selectionStepMs(visibleSpanMs) {
+  return visibleSpanMs > 0 && visibleSpanMs <= SECOND_PRECISION_SPAN_MS ? 1000 : 60 * 1000;
 }

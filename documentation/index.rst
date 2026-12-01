@@ -1,13 +1,13 @@
 Welcome to the FlexMeasures documentation!
 ===================================================================
 
-*FlexMeasures* is an intelligent EMS to optimize behind-the-meter energy flexibility.
-Build your smart energy apps & services with FlexMeasures as backend for real-time orchestration! 
+*FlexMeasures* is an energy scheduling and optimization engine for powerful energy management systems.
+With FlexMeasures, you can integrate complex, multi-asset, multi-commodity optimization capabilities into your EMS.
 
 The problem FlexMeasures helps you to solve is: **What are the best times to power flexible assets, such as batteries or heat pumps?**
 
-In a nutshell, FlexMeasures turns data into optimized schedules for flexible assets.
-*Why?* Planning ahead allows flexible assets to serve the whole system with their flexibility, e.g. by shifting energy consumption to more optimal times. For the asset owners, this creates CO₂ savings but also monetary value (e.g. through self-consumption, dynamic tariffs and grid incentives).
+FlexMeasures turns data into optimized schedules for flexible assets.
+*Why?* Planning ahead allows flexible assets to serve the whole system by shifting energy consumption to more optimal times. For the asset owners, this reduces CO₂ footprints while also reducing energy costs (e.g. by increasing consumption of locally produced power, dynamic tariffs and grid incentives).
 
 
 .. image:: https://raw.githubusercontent.com/FlexMeasures/screenshots/main/architecture/simple-flexEMS.png 
@@ -53,13 +53,13 @@ The main purpose of FlexMeasures is to create optimized schedules. Let's have a 
             $ docker pull postgres; docker run --name pg-docker -e POSTGRES_PASSWORD=docker -e POSTGRES_DB=flexmeasures-db -d -p 5433:5432 postgres:latest 
             $ export SQLALCHEMY_DATABASE_URI="postgresql://postgres:docker@127.0.0.1:5433/flexmeasures-db" && export SECRET_KEY=notsecret && export SECURITY_TOTP_SECRETS={"1":"something-secret"}
             $ flexmeasures db upgrade  # create tables
-            $ flexmeasures add toy-account --kind battery  # setup account incl. a user, battery (ID 2) and market (ID 1)
-            $ flexmeasures add beliefs --sensor 2 --source toy-user prices-tomorrow.csv --timezone utc  # load prices, also possible per API
-            $ flexmeasures add schedule --sensor 2 \
+            $ eval "$(flexmeasures add toy-account --kind battery --shell-vars | grep '^FM_TOY_')"  # setup account incl. a user, battery, solar and market
+            $ flexmeasures add beliefs --sensor ${FM_TOY_PRICE_SENSOR_ID} --source toy-user prices-tomorrow.csv --timezone utc  # load prices, also possible per API
+            $ flexmeasures add schedule --sensor ${FM_TOY_BATTERY_SENSOR_ID} \
                 --start ${TOMORROW}T07:00+01:00 --duration PT12H \
-                --soc-at-start 50% --flex-context '{"consumption-price": {"sensor": 1}}' \
+                --soc-at-start 50% --flex-context '{"consumption-price": {"sensor": '"${FM_TOY_PRICE_SENSOR_ID}"'}}' \
                 --flex-model '{"roundtrip-efficiency": "90%"}' # this is also possible per API
-            $ flexmeasures show beliefs --sensor 2 --start ${TOMORROW}T07:00:00+01:00 --duration PT12H  # also visible per UI, of course
+            $ flexmeasures show beliefs --sensor ${FM_TOY_BATTERY_SENSOR_ID} --start ${TOMORROW}T07:00:00+01:00 --duration PT12H  # also visible per UI, of course
     
 
 A short explanation of the optimization shown above: This battery is optimized to buy power cheaply and sell it at expensive times - the red-dotted line is what FlexMeasures computed to be the best schedule, given all knowledge (in this case, the prices shown in blue). However, in the example in the middle tab, the battery has to store local solar power as well (orange line), which constrains how much it can do with its capacity (that's why the schedule is limited in capacity and thus cycling less energy overall than on the left).
@@ -90,7 +90,7 @@ What FlexMeasures does
     - API
         FlexMeasures runs in the cloud (although it can also run on-premise if needed, for instance as Docker container). Therefore, a well-supported REST-like API is crucial. You can add & retrieve data, trigger schedule computations and even add and edit the structure (of assets and sensors). Read more at :ref:`api_introduction`.  
     - UI
-        We built a user interface for FlexMeasures, so assets, data and schedules can be inspected by devs, hosts and analysts. You can start with :ref:`_dashboard` to get an idea. We expect that real energy flexibility services will come with their own UI, maybe as they are connecting FlexMeasures as a smart backend to an existing user-facing ESCO platform. In these cases, the API is more useful. However, FlexMeasures can provide its data plots and visualizations through the API in these cases, see :ref:`tut_building_uis`.
+        We built a user interface for FlexMeasures, so assets, data and schedules can be inspected by devs, hosts and analysts. You can start with :ref:`dashboard` to get an idea. We expect that real energy flexibility services will come with their own UI, maybe as they are connecting FlexMeasures as a smart backend to an existing user-facing ESCO platform. In these cases, the API is more useful. However, FlexMeasures can provide its data plots and visualizations through the API in these cases, see :ref:`tut_building_uis`.
     - CLI
         For the engineers hosting FlexMeasures, a command-line interface is crucial. We developed a range of :ref:`cli` based on the ``flexmeasures`` directive (see also the code example above), so that DevOps personnel can administer accounts & users, load & review data and heck on computation jobs. The CLI is also useful to automate calls to third party APIs (via CRON jobs for instance) ― this is usually done when plugins add their own ``flexmeasures`` commands. 
     - FlexMeasures Client
@@ -99,8 +99,8 @@ What FlexMeasures does
 
 .. _use_cases_and_users:
 
-Use cases & Users
-------------------
+FlexMeasures in practice
+------------------------
 
 .. tabs::
 
@@ -114,13 +114,13 @@ Use cases & Users
 
         You decide what to optimize for ― prices, CO₂, peaks.
 
-        It becomes even more interesting to use FlexMeasures in *integrated scenarios* with increased complexity. For example, in modern domestic/office settings that combine solar panels, electric heating and EV charging, in industry settings that optimize for self-consumption of local solar panels, or when consumers can engage with multiple markets simultaneously.
+        It becomes even more interesting to use FlexMeasures in *integrated scenarios* with increased complexity. For example, in modern domestic/office settings that combine solar panels, heating (with electricity or gas) and EV charging, in industry settings that optimize for self-consumption of local solar panels, or when consumers can engage with multiple markets simultaneously.
 
         In these cases, our goal is that FlexMeasures helps you to achieve *"value stacking"*, which is often required to achieve a positive business case. Multiple sources of value can combine with multiple types of assets.
 
   .. tab:: Users
 
-        As possible users, we see energy service companies (ESCOs) who want to build real-time apps & services around energy flexibility for their customers, or medium/large industrials who are looking for support in their internal digital tooling.
+        As possible users, we see IoT or energy service companies (ESCOs) who want to build real-time apps & services around energy flexibility for their customers. Also, medium/large industrials who are looking for smart decision support in their internal digital toolchain, servicing electrification.
 
         However, even small companies and hobby projects might find FlexMeasures useful! We are constantly improving the ease of use.
 
@@ -136,6 +136,16 @@ Use cases & Users
         ..    :scale: 40%
 
         This image should also make clear how to extend FlexMeasures on the edges to make it work for your exact use case ― by gateway integration, plugins and using FlexMeasures via its API.
+
+  .. tab:: Hosts
+
+        FlexMeasures is dockerized. In the cloud, FlexMeasures can be hosted on a single web server or on a scalable infrastructure.
+        We recommend that several FlexMeasures containers are run, with different main tasks, which you can scale as required.
+        See an example setup below or go to :ref:`deployment` for more information.
+
+        .. image:: https://raw.githubusercontent.com/FlexMeasures/screenshots/refs/heads/main/architecture/cloud-hosting-FlexMeasures-scalable.drawio.png
+            :align: center
+        ..    :scale: 40%
 
 
 
@@ -165,6 +175,7 @@ In :ref:`getting_started`, we have some helpful tips how to dive into this docum
     features/scheduling
     features/forecasting
     features/reporting
+    features/automations
 
 .. toctree::
     :caption: Tutorials
@@ -175,8 +186,11 @@ In :ref:`getting_started`, we have some helpful tips how to dive into this docum
     tut/toy-example-expanded
     tut/toy-example-multiasset-curtailment
     tut/flex-model-v2g
+    tut/multi-feed-storage
+    tut/multi-commodity
     tut/toy-example-process
     tut/toy-example-reporter
+    tut/toy-example-group-constraints
     tut/posting_data
     tut/forecasting_scheduling
     tut/building_uis
@@ -188,8 +202,13 @@ In :ref:`getting_started`, we have some helpful tips how to dive into this docum
 
     concepts/flexibility
     concepts/data-model
+    concepts/time-series-and-beliefs
+    concepts/data-pipelining
+    concepts/flexibility-configuration
     concepts/security_auth
+    concepts/commitments
     concepts/device_scheduler
+    concepts/annotations
 
 
 .. toctree::
@@ -209,7 +228,7 @@ In :ref:`getting_started`, we have some helpful tips how to dive into this docum
     api/introduction
     api/notation
     api/v3_0
-    api/dev
+    api/ui
     api/change_log
 
 .. toctree::
@@ -228,6 +247,8 @@ In :ref:`getting_started`, we have some helpful tips how to dive into this docum
     host/docker
     host/data
     host/deployment
+    host/multi-tenancy
+    host/plans
     configuration
     host/white-labelling
     host/queues
@@ -236,41 +257,46 @@ In :ref:`getting_started`, we have some helpful tips how to dive into this docum
 
 
 .. toctree::
-    :caption: Developing Plugins
+    :caption: Creating plugins
     :maxdepth: 1
 
     plugin/introduction
     plugin/showcase
     plugin/customisation
+    plugin/storing-platform-secrets
 
 
 .. toctree::
-    :caption: Developing on FlexMeasures
+    :caption: For developers
     :maxdepth: 1
 
     dev/why
-    dev/setup-and-guidelines
+    dev/scripting
     dev/docker-compose
+    dev/setup-and-guidelines
     dev/ci
     dev/auth
     dev/dependency-management
     dev/api
+    dev/connection-secrets
     dev/automated-deploy-via-GHActions
+    dev/release_process
 
-.. autosummary::
-   :caption: Code Documentation
-   :toctree: _autosummary/
-   :template: custom-module-template.rst
-   :recursive:
+.. code-documentation::
 
-   flexmeasures.api
-   flexmeasures.app
-   flexmeasures.auth
-   flexmeasures.cli
-   flexmeasures.data
-   flexmeasures.ui
-   flexmeasures.utils
+   .. autosummary::
+      :caption: Code Documentation
+      :toctree: _autosummary/
+      :template: custom-module-template.rst
+      :recursive:
 
+      flexmeasures.api
+      flexmeasures.app
+      flexmeasures.auth
+      flexmeasures.cli
+      flexmeasures.data
+      flexmeasures.ui
+      flexmeasures.utils
 
 .. Code documentation
 .. ------------------
@@ -285,4 +311,3 @@ In :ref:`getting_started`, we have some helpful tips how to dive into this docum
 .. * :ref:`genindex`
 .. * :ref:`modindex`
 .. * :ref:`search`
-

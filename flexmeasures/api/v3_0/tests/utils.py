@@ -1,9 +1,16 @@
+from __future__ import annotations
+
 from datetime import timedelta, datetime
 
 from sqlalchemy import select
 
 from flexmeasures import Asset, User
 from flexmeasures.data.models.audit_log import AssetAuditLog
+from flexmeasures.data.models.time_series import Sensor
+
+
+def get_sensor_by_name(asset: Asset, name: str) -> Sensor:
+    return next(sensor for sensor in asset.sensors if sensor.name == name)
 
 
 def make_sensor_data_request_for_gas_sensor(
@@ -35,6 +42,7 @@ def make_sensor_data_request_for_gas_sensor(
 def get_asset_post_data(account_id: int = 1, asset_type_id: int = 1) -> dict:
     post_data = {
         "name": "Test battery 2",
+        "description": "A test battery asset.",
         "latitude": 30.1,
         "longitude": 100.42,
         "generic_asset_type_id": asset_type_id,
@@ -61,15 +69,18 @@ def message_for_trigger_schedule(
     too_far_into_the_future_targets: bool = False,
     use_time_window: bool = False,
     use_perfect_efficiencies: bool = False,
+    resolution: str | None = None,
 ) -> dict:
     message = {
         "start": "2015-01-01T00:00:00+01:00",
         "duration": "PT24H",  # Will be extended in case of targets that would otherwise lie beyond the schedule's end
     }
+    if resolution:
+        # The sensor resolution is 15 minutes, but we can override the scheduling resolution here
+        message["resolution"] = resolution
     if unknown_prices:
-        message["start"] = (
-            "2040-01-01T00:00:00+01:00"  # We have no beliefs in our test database about 2040 prices
-        )
+        # We have no beliefs in our test database about 2040 prices
+        message["start"] = "2040-01-01T00:00:00+01:00"
 
     message["flex-model"] = {
         "soc-at-start": 12.1,  # in kWh, according to soc-unit
@@ -187,3 +198,35 @@ def generate_csv_content(
 
     # Join all rows
     return "\n".join(csv_rows)
+
+
+def report_message(sensor_1: Sensor, sensor_2: Sensor, output: Sensor) -> dict:
+    """Build a PandasReporter trigger message that adds two inputs and resamples their sum to two-hour events."""
+    return {
+        "reporter": "PandasReporter",
+        "config": {
+            "required_input": [
+                {"name": "one", "unit": "kW"},
+                {"name": "two", "unit": "kW"},
+            ],
+            "required_output": [{"name": "sum", "unit": "kW"}],
+            "transformations": [
+                {
+                    "df_input": "one",
+                    "method": "add",
+                    "args": ["@two"],
+                    "df_output": "sum",
+                },
+                {"method": "resample_events", "args": ["2h"]},
+            ],
+        },
+        "parameters": {
+            "input": [
+                {"name": "one", "sensor": sensor_1.id},
+                {"name": "two", "sensor": sensor_2.id},
+            ],
+            "output": [{"name": "sum", "sensor": output.id}],
+            "start": "2023-04-10T00:00:00+00:00",
+            "end": "2023-04-10T10:00:00+00:00",
+        },
+    }

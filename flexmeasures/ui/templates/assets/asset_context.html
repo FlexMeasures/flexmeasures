@@ -2,7 +2,7 @@
 
 {% set active_page = "assets" %}
 
-{% block title %} {{ asset.name }} - Scenario {% endblock %}
+{% block title %} {{ asset.name }} {% endblock %}
 
 {% block divs %}
 
@@ -19,22 +19,23 @@
                             Asset: {{ asset.name }}
                         </h1>
                         <div class="d-flex">
-                            <button class="btn btn-sm btn-primary me-2" onclick='openSensorsModal()'>
+                            <button class="btn btn-sm btn-primary me-2 nav-button" onclick='openSensorsModal()'>
                                 Show sensors
                             </button>
-                            <button class="btn btn-sm btn-primary me-2" data-bs-toggle="modal"
+                            <button class="btn btn-sm btn-primary me-2 nav-button" data-bs-toggle="modal"
                                 data-bs-target="#flexContextModal">
                                 Edit flex-context
                             </button>
                         </div>
                     </div>
-                    <p>Type: {{ asset.generic_asset_type.name.split('.')[-1] | title }}</p>
+                    <p>
+                        Type: {{ asset.generic_asset_type.name.split('.')[-1] | title }}
+                        {% if asset.description %}
+                        <span class="ms-3">Description: {{ asset.description }}</span>
+                        {% endif %}
+                    </p>
                 </div>
                 <div class="col-sm-3">
-                    {% if can_delete %}
-                    <button type="button" class="btn delete-button"
-                        onClick="delete_asset(event, {{ asset.id }}, '{{ asset.name }}')">Delete Scenario</button>
-                    {% endif %}
                     <!-- Tabs for toggling content -->
                     <div class="tabs-container">
                         <ul class="nav nav-tabs">
@@ -70,8 +71,8 @@
                 <!-- Structure Content -->
                 <div class="tab-pane fade {% if assets|length > 2 %}show active{% endif %}" id="structure">
                     <div class="col-sm-12">
-                        {% from "_macros.html" import show_tree %}
-                        {{ show_tree(assets, asset.name) }}
+                        {% from "_macros.html" import show_tree with context %}
+                        {{ show_tree(assets, asset.id) }}
                     </div>
                 </div>
 
@@ -81,6 +82,7 @@
                     <div id="mapid" style="height: 400px;"></div>
                 </div>
             </div>
+
         </div>
         <div class="col-sm-2"></div>
 
@@ -94,9 +96,10 @@
                     </div>
                     <div class="modal-body">
                         {% if user_can_create_children %}
-                        <button class="btn btn-sm btn-success mb-2 create-button" type="submit">
-                            <a href="/assets/{{asset.id}}/sensors/new">Create sensor</a>
-                        </button>
+                        <a href="/assets/{{asset.id}}/sensors/new"
+                            class="btn bg-primary-custom text-decoration-none text-light create-button">
+                            Create sensor
+                        </a>
                         {% endif %}
                         <table id="modalTable" class="table table-bordered">
                             <thead id="modalTableHead"></thead>
@@ -153,7 +156,7 @@
                     </div>
 
                    <div class="d-flex ms-auto align-items-center gap-2">
-                        <button type="button" id="saveChangesBtn" class="btn btn-primary ms-auto">Save</button>
+                        <button type="button" id="saveChangesBtn" class="btn btn-primary ms-auto create-button">Save</button>
                         <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
                     </div>
                 </div>
@@ -162,6 +165,7 @@
                     <div class="row">
                         <!-- Left Column -->
                         <div class="col-5">
+                            <ul class="nav nav-pills mb-2" id="commodityTabs"></ul>
                             <form id="flexContextForm">
                             </form>
                         </div>
@@ -211,8 +215,8 @@
 
 <script>
     function openSensorsModal() {
-        const sensors = {{ current_asset_sensors | safe }};
-        document.getElementById("modalTitle").innerText = "Sensors for " + '{{ asset.name }}';
+        const sensors = {{ current_asset_sensors | tojson }};
+        document.getElementById("modalTitle").innerText = "Sensors for " + {{ asset.name | tojson }};
         let tableHead = document.getElementById("modalTableHead");
         let tableBody = document.getElementById("modalTableBody");
 
@@ -250,12 +254,18 @@
                     if (key === "name") {
                         // Create an anchor element
                         let a = document.createElement("a");
-                        a.innerHTML = sensor[key] !== undefined ? sensor[key] : "N/A";
+                        // As text: a sensor name is whatever its creator typed.
+                        a.textContent = sensor[key] !== undefined ? sensor[key] : "N/A";
                         // Set the href; you can modify this as needed, for example using sensor.link if available
                         a.href = sensor.link;
                         td.appendChild(a);
+                    } else if (key === "unit" && sensor[key] === "") {
+                        const dimensionless = document.createElement("span");
+                        dimensionless.title = "A sensor recording numbers rather than physical or economical quantities.";
+                        dimensionless.textContent = "dimensionless";
+                        td.appendChild(dimensionless);
                     } else {
-                        td.innerHTML = sensor[key] !== undefined ? sensor[key] : "N/A";
+                        td.textContent = sensor[key] !== undefined ? sensor[key] : "N/A";
                     }
                     row.appendChild(td);
                 });
@@ -278,7 +288,8 @@
 </style>
 
 <!-- Initialise the map -->
-<script src="https://cdn.jsdelivr.net/npm/leaflet@1.7.1/dist/leaflet-src.min.js"></script>
+{% import "includes/vendor.html" as vendor %}
+{{ vendor.leaflet_js() }}
 <script src="{{ url_for('flexmeasures_ui.static', filename='js/map-init.js') }}"></script>
 
 <script type="text/javascript">
@@ -310,9 +321,16 @@
 
 <script type="module">
     import {
-        getFlexFieldTitle, renderSensor, getAsset, createReactiveState,
-        apiBasePath, processResourceRawJSON, convertHtmlToElement, renderSensorSearchResults
+        getFlexFieldTitle, renderSensor, getAsset, getSensor, createReactiveState,
+        apiBasePath, processResourceRawJSON, convertHtmlToElement, renderSensorSearchResults,
+        extractApiErrorMessage, escapeHtml, countSensorsGone, unavailableReferencesWarning, deletedSensorReferencesWarning
     } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
+    import * as flexContextUtils from "{{ url_for('flexmeasures_ui.static', filename='js/flex-context-utils.js') }}?v={{ flexmeasures_version }}";
+    const {
+        entrySensorId, isStructuralField, cleanFlexContext, findFlexContextCurrency, currencyInUnit,
+        parseCommitmentValue, describeCommitmentValue, flexConfigSensorIds,
+        isUnsetSensorReference, unsetSensorReferencePaths, referenceWithSensor, unsetSensorReferenceNote
+    } = flexContextUtils;
 
     let hasInitialized = false;
     const senSearchResEle = document.getElementById("sensorsSearchResults")
@@ -321,9 +339,11 @@
     const flexSelect = document.getElementById('flexSelect');
     const flexInfoContainer = document.getElementById('flexInfoContainer');
     const flexOptionsContainer = document.getElementById('flexOptionsContainer');
-    let availableUnitsRawJSON = "{{ available_units | safe }}";
-    availableUnitsRawJSON = availableUnitsRawJSON.replace(/'/g, '"');
-    const availableUnits = JSON.parse(availableUnitsRawJSON);
+    const availableUnits = {{ available_units | tojson }};
+
+    // Flex-context fields defined on ancestor assets (nearest first), which apply
+    // when scheduling this asset unless shadowed by a field set here.
+    const inheritedFlexContext = {{ inherited_flex_context | tojson | safe }};
 
     const iconMap = {
         "sensor": "fa fa-microchip",
@@ -337,7 +357,116 @@
     for (const [key, value] of Object.entries(schemaSpecs)) {
         assetFlexContextSchema[key] = value["default"];
     }
-    const [assetFlexContextRawJSON, extraFields] = processResourceRawJSON({ ...assetFlexContextSchema }, "{{ asset.flex_context | safe }}", true);
+
+    // Sensor-only fields offer no "Fixed value" tab in the editor (see flex-context-utils.js).
+    function isSensorOnlyField(fieldName) {
+        return flexContextUtils.isSensorOnlyField(schemaSpecs, fieldName);
+    }
+
+    // Multi-sensor list fields keep their card active so several sensors can be added in a row.
+    function isSensorListField(fieldName) {
+        return flexContextUtils.isSensorListField(schemaSpecs, fieldName);
+    }
+
+    // ============== Commodity scope BEGIN ============== //
+    // The editor either works on the top-level flex-context (the electricity
+    // commodity; activeCommodityIndex === null) or on one entry of the
+    // "commodities" list (activeCommodityIndex is that entry's index).
+    let activeCommodityIndex = null;
+
+    function getActiveContext(assetFlexContext) {
+        return flexContextUtils.getActiveContext(assetFlexContext, activeCommodityIndex);
+    }
+
+    function isFieldAvailableInScope(fieldName) {
+        return flexContextUtils.isFieldAvailableInScope(schemaSpecs, fieldName, activeCommodityIndex);
+    }
+
+    function switchCommodityScope(newIndex) {
+        activeCommodityIndex = newIndex;
+        setActiveCard(null);
+        localStorage.removeItem('activeCard');
+        flexOptionsContainer.innerHTML = "";
+        senSearchResEle.innerHTML = "";
+        handleFlexSelectChange(null);
+        renderFlexContextForm();
+    }
+
+    function renderCommodityTabs() {
+        const commodityTabsEle = document.getElementById("commodityTabs");
+        commodityTabsEle.innerHTML = "";
+        const assetFlexContext = getFlexContext();
+        const commodityContexts = assetFlexContext["commodities"] || [];
+
+        function addPill(label, isActive, onClick, removeHandler = null) {
+            const li = document.createElement("li");
+            li.className = "nav-item";
+            const a = document.createElement("a");
+            a.className = `nav-link py-1 px-2 ${isActive ? "active" : ""}`;
+            a.role = "button";
+            a.textContent = label;
+            a.onclick = onClick;
+            if (removeHandler) {
+                const closeIcon = document.createElement('i');
+                closeIcon.className = 'fa fa-times ps-2';
+                closeIcon.setAttribute('data-bs-toggle', 'tooltip');
+                closeIcon.setAttribute('title', 'Remove this commodity');
+                closeIcon.style.cursor = 'pointer';
+                closeIcon.onclick = (event) => {
+                    event.stopPropagation();
+                    removeHandler();
+                };
+                a.appendChild(closeIcon);
+            }
+            li.appendChild(a);
+            commodityTabsEle.appendChild(li);
+        }
+
+        // The top-level flex-context describes the electricity commodity.
+        addPill("electricity", activeCommodityIndex === null, () => switchCommodityScope(null));
+
+        commodityContexts.forEach((commodityContext, index) => {
+            addPill(
+                commodityContext["commodity"] || `commodity ${index + 1}`,
+                activeCommodityIndex === index,
+                () => switchCommodityScope(index),
+                () => {
+                    const flexContext = getFlexContext();
+                    flexContext["commodities"].splice(index, 1);
+                    if (flexContext["commodities"].length === 0) {
+                        flexContext["commodities"] = null;
+                    }
+                    switchCommodityScope(null);
+                    setFlexContext(flexContext);
+                },
+            );
+        });
+
+        addPill("+ commodity", false, () => {
+            const name = window.prompt("Name of the commodity to add (e.g. gas, heat):");
+            if (!name || !name.trim()) {
+                return;
+            }
+            const commodityName = name.trim().toLowerCase();
+            const flexContext = getFlexContext();
+            const existingContexts = flexContext["commodities"] || [];
+            if (commodityName === "electricity" || existingContexts.some(c => c["commodity"] === commodityName)) {
+                showToast(`A flex-context for '${commodityName}' already exists`, "error");
+                return;
+            }
+            flexContext["commodities"] = [...existingContexts, { "commodity": commodityName }];
+            switchCommodityScope(flexContext["commodities"].length - 1);
+            setFlexContext(flexContext);
+        });
+    }
+    // ============== Commodity scope END ============== //
+    const [assetFlexContextRawJSON] = processResourceRawJSON(
+        { ...assetFlexContextSchema },
+        // As JSON rather than as the Python representation inside a string literal,
+        // which a double quote in any value (such as a commitment's name) would end early.
+        {{ (asset.flex_context or {}) | tojson }},
+        true,
+    );
 
     const spinnerElement = document.getElementById('spinnerElement');
     const sensorsApiUrl = `${apiBasePath}/api/v3_0/sensors?page=1&per_page=100&asset_id={{ site_asset.id }}`;
@@ -373,7 +502,8 @@
             return;
         }
         const assetFlexContext = getFlexContext();
-        assetFlexContext[fieldName] = "";
+        // Commitments open with one (zero-valued) commitment ready to edit.
+        getActiveContext(assetFlexContext)[fieldName] = fieldName === "commitments" ? [await newCommitment()] : "";
         flexOptionsContainer.innerHTML = "";
         setFlexContext(assetFlexContext);
 
@@ -382,9 +512,8 @@
 
         setTimeout(() => {
             const card = document.getElementById(`${fieldName}-control`);
-            const isOnlySensorField = (fieldName === "inflexible-device-sensors" || fieldName === "consumption-price" || fieldName === "production-price");
             card.classList.add('border-on-click'); // Add border to the clicked card
-            flexOptionsContainer.appendChild(renderFlexInputOptions(fieldName, isOnlySensorField));
+            flexOptionsContainer.appendChild(renderFlexInputOptions(fieldName, isSensorOnlyField(fieldName)));
             handleFlexSelectChange(fieldName);
             setActiveCard(card);
 
@@ -395,21 +524,7 @@
 
     async function updateFlexContext() {
         const apiURL = apiBasePath + "/api/v3_0/assets/{{ asset.id }}";
-        let data = getFlexContext();
-        console.log("Updating flex context with data:", data);
-
-        // Clean null values
-        for (const [key, value] of Object.entries(data)) {
-
-            if (
-                value === null ||
-                value === "" ||
-                (Array.isArray(value) && value.length === 0)
-            ) {
-                delete data[key];
-            }
-        }
-
+        const data = cleanFlexContext(getFlexContext());
 
         const requestBody = JSON.stringify({ flex_context: JSON.stringify(data) });
 
@@ -422,9 +537,15 @@
         });
 
         if (!response.ok) {
-            const errorData = await response.json();
-            const errorMessage = errorData?.message?.json || errorData?.error || response.statusText;
-            showToast(`Failed to update the flex context: ${errorMessage}`, "error");
+            let errorData = null;
+            try {
+                errorData = await response.json();
+            } catch (_error) {
+                errorData = null;
+            }
+
+            const errorMessage = extractApiErrorMessage(errorData, response.statusText);
+            showToast(`Failed to update the flex context <div>${escapeHtml(errorMessage)}</div>`, "error");
         } else {
             showToast("Flex context updated successfully", "success");
         }
@@ -432,6 +553,7 @@
 
     /* This search function is tied to the FlexContext Form */
     async function searchSensorsFlexContextForm() {
+        document.querySelectorAll('.flex-context-sensor-search-prompt').forEach(prompt => prompt.classList.add('d-none'));
         const searchValue = document.getElementById("flexContextSensorSearch").value.toLowerCase();
         spinnerElement.style.display = 'flex';
         senSearchResEle.style.display = 'none';
@@ -444,9 +566,7 @@
             params.append('filter', searchValue);
         }
 
-        if (flexCheckBox.checked) {
-            params.append('include_public_assets', true);
-        }
+        params.set('include_public_assets', flexCheckBox.checked);
 
         if (flexUnitsSelectValue != "null") {
             params.append('unit', flexUnitsSelectValue);
@@ -478,35 +598,39 @@
 
     async function removeFlexContextField(fieldName) {
         const assetFlexContext = getFlexContext();
-        getFlexContext()[fieldName] = null;
+        getActiveContext(assetFlexContext)[fieldName] = null;
         setFlexContext(assetFlexContext);
         console.log(`Removed field ${fieldName} from flex context`);
     }
 
     async function removeFlexContextSensorValue(fieldName, sensorId) {
-        const assetFlexContext = getFlexContext();
+        const activeContext = getActiveContext(getFlexContext());
         if (sensorId) {
-            const fieldValue = assetFlexContext[fieldName];
+            const fieldValue = activeContext[fieldName];
             const isArray = Array.isArray(fieldValue);
             const isKeyValueObject = typeof fieldValue === "object" &&
                 fieldValue !== null &&
                 !Array.isArray(fieldValue) && // Exclude arrays
                 Object.keys(fieldValue).length > 0;
             if (isArray) {
-                const sensorIndex = assetFlexContext[fieldName].indexOf(sensorId);
-                assetFlexContext[fieldName].splice(sensorIndex, 1);
+                const sensorIndex = fieldValue.findIndex(
+                    (entry) => entrySensorId(entry) === sensorId
+                );
+                if (sensorIndex !== -1) {
+                    fieldValue.splice(sensorIndex, 1);
+                }
             } else if (isKeyValueObject) {
-                assetFlexContext[fieldName] = "";
+                activeContext[fieldName] = "";
             }
         } else {
-            assetFlexContext[fieldName] = null;
+            activeContext[fieldName] = null;
         }
     }
 
     async function renderFlexContextCard(fieldName) {
-        const assetFlexContext = getFlexContext();
+        const activeContext = getActiveContext(getFlexContext());
         senSearchResEle.innerHTML = "";
-        let fieldValue = assetFlexContext[fieldName]
+        let fieldValue = activeContext[fieldName]
         let newFieldValue;
         let isSensorValue = false;
         const sensorsContent = [];
@@ -532,12 +656,28 @@
             !Array.isArray(fieldValue) && // Exclude arrays
             Object.keys(fieldValue).length > 0;
 
-        if (isKeyValueObject) {
+        if (fieldName === "commitments" && isArray) {
+            // Commitments are structured entries; summarize them by name.
+            fieldValue.forEach((commitment) => {
+                const item = document.createElement('div');
+                item.className = 'pb-1 fw-light';
+                item.textContent = `${commitment["name"] || "(unnamed)"} (${commitment["commodity"] || "electricity"})`;
+                sensorsContent.push(item);
+            });
+        } else if (isUnsetSensorReference(fieldValue)) {
+            // An ancestor's value only applies to a top-level field, and only if this one has no default to use instead.
+            const inheritedFrom = activeCommodityIndex === null ? inheritedFlexContext[fieldName]?.asset_name ?? null : null;
+            const item = document.createElement('div');
+            item.className = 'text-warning-emphasis';
+            item.textContent = unsetSensorReferenceNote(fieldValue, inheritedFrom);
+            sensorsContent.push(item);
+        } else if (isKeyValueObject) {
             const item = convertHtmlToElement(await renderSensor(fieldValue["sensor"]));
             sensorsContent.push(item);
         } else if (isArray) {
-            const sensorPromises = fieldValue.map(async (sensor, sensorIndex) => {
-                const item = convertHtmlToElement(await renderSensor(sensor));
+            const sensorPromises = fieldValue.map(async (entry, sensorIndex) => {
+                const sensorId = entrySensorId(entry);
+                const item = convertHtmlToElement(await renderSensor(sensorId));
                 item.classList.add("align-items-center", "pb-2");
 
                 const closeIcon = document.createElement('i');
@@ -548,7 +688,7 @@
                 closeIcon.style.cursor = 'pointer';
                 closeIcon.onclick = async () => {
                     try {
-                        await removeFlexContextSensorValue(fieldName, sensor);
+                        await removeFlexContextSensorValue(fieldName, sensorId);
                         item.remove();
                     } catch (error) {
                         console.error("Failed to remove sensor:", error);
@@ -566,12 +706,16 @@
             return activeCard && activeCard === fieldName;
         };
 
-        const isExtraField = fieldName in extraFields;
+        // A field the editor does not know (whether at the top level or in a commodity context) is shown, but not edited.
+        const isExtraField = !Object.prototype.hasOwnProperty.call(assetFlexContextSchema, fieldName);
 
         const card = document.createElement("div");
         card.className = `card m-1 p-2 card-highlight ${isActiveCard() ? "border-on-click" : ""}`;
+        if (isUnsetSensorReference(fieldValue)) {
+            card.classList.add("border-warning");
+        }
         card.id = `${fieldName}-control`;
-        // set card element to disabled if it's an extrafield
+        // set card element to disabled if it's an extra field
         if (isExtraField) {
             card.setAttribute("data-disabled", "true");
             card.style.pointerEvents = "none";
@@ -581,7 +725,7 @@
 
         card.onclick = function () {
             if (activeCard() && activeCard().id === card.id) {
-                if (fieldName !== "inflexible-device-sensors") {
+                if (!isSensorListField(fieldName) && fieldName !== "commitments") {
                     setActiveCard(null); // Deselect if the same card is clicked again
                     // remove active card from localstorage
                     localStorage.removeItem('activeCard');
@@ -599,8 +743,7 @@
             document.querySelectorAll(".card-highlight").forEach(el => el.classList.remove("border-on-click")); // Remove border from all cards
             card.classList.add("border-on-click"); // Add border to the clicked card
             handleFlexSelectChange(fieldName);
-            const isOnlySensorField = (fieldName === "inflexible-device-sensors" || fieldName === "consumption-price" || fieldName === "production-price");
-            flexOptionsContainer.appendChild(renderFlexInputOptions(fieldName, (isOnlySensorField)));
+            flexOptionsContainer.appendChild(renderFlexInputOptions(fieldName, isSensorOnlyField(fieldName)));
             setActiveCard(card);
             // Store active card in local storage
             localStorage.setItem('activeCard', fieldName);
@@ -623,7 +766,8 @@
         closeIcon.onclick = (event) => {
             event.stopPropagation(); // prevent click from reaching the card
 
-            assetFlexContext[fieldName] = null;
+            const assetFlexContext = getFlexContext();
+            getActiveContext(assetFlexContext)[fieldName] = null;
             card.remove();
             if (activeCard() && activeCard().id === card.id) {
                 flexOptionsContainer.innerHTML = "";
@@ -664,7 +808,7 @@
 
         if (isKeyValueObject || isArray) {
             const sensorsContainer = document.createElement('div');
-            sensorsContainer.id = `inflexible-device-sensors-container`;
+            sensorsContainer.id = `${fieldName}-container`;
             sensorsContainer.className = 'pb-2';
             sensorsContent.forEach(sensorItem => {
                 sensorsContainer.appendChild(sensorItem);
@@ -693,6 +837,111 @@
         return card;
     }
 
+    async function renderInheritedFlexContextCard(fieldName) {
+        const info = inheritedFlexContext[fieldName];
+        const fieldValue = info.value;
+
+        const card = document.createElement("div");
+        card.className = "card m-1 p-2 bg-light";
+        card.id = `${fieldName}-inherited`;
+
+        const titleContainer = document.createElement('div');
+        titleContainer.className = 'd-flex justify-content-between align-items-center';
+        const title = document.createElement('label');
+        title.className = 'form-label fs-5 fw-semi-bold text-muted';
+        title.textContent = getFlexFieldTitle(fieldName);
+        const badge = document.createElement('span');
+        badge.className = 'badge bg-secondary';
+        badge.textContent = 'inherited';
+        titleContainer.appendChild(title);
+        titleContainer.appendChild(badge);
+        card.appendChild(titleContainer);
+
+        // The inherited value, read-only
+        const valueContainer = document.createElement('div');
+        valueContainer.className = 'pb-2';
+        if (info.hidden) {
+            // Set on an ancestor in another organisation, which this user may not see; scheduling still uses it.
+            const note = document.createElement('span');
+            note.className = 'fw-light text-muted';
+            note.textContent = 'Inherited, not visible to you';
+            valueContainer.appendChild(note);
+            card.appendChild(valueContainer);
+            const source = document.createElement('small');
+            source.className = 'text-muted';
+            source.textContent = `from ${info.asset_name}`;
+            card.appendChild(source);
+            return card;
+        }
+        if (Array.isArray(fieldValue)) {
+            for (const entry of fieldValue) {
+                const item = convertHtmlToElement(await renderSensor(entrySensorId(entry)));
+                item.classList.add("align-items-center", "pb-2");
+                valueContainer.appendChild(item);
+            }
+        } else if (isUnsetSensorReference(fieldValue)) {
+            // Only one with a default is inherited, as one without it defines nothing.
+            card.classList.add("border-warning");
+            const note = document.createElement('div');
+            note.className = 'text-warning-emphasis';
+            note.textContent = unsetSensorReferenceNote(fieldValue);
+            valueContainer.appendChild(note);
+        } else if (typeof fieldValue === "object" && fieldValue !== null && fieldValue["sensor"]) {
+            valueContainer.appendChild(convertHtmlToElement(await renderSensor(fieldValue["sensor"])));
+        } else {
+            const valueSpan = document.createElement('span');
+            valueSpan.className = 'fw-light fs-4 text-muted';
+            valueSpan.textContent = String(fieldValue);
+            valueContainer.appendChild(valueSpan);
+        }
+        card.appendChild(valueContainer);
+
+        // Where the field comes from, and what the user can do about it
+        const footer = document.createElement('div');
+        footer.className = 'd-flex justify-content-between align-items-center flex-wrap gap-1';
+        const source = document.createElement('small');
+        source.className = 'text-muted';
+        source.textContent = `from ${info.asset_name}`;
+        const actions = document.createElement('div');
+
+        const gotoBtn = document.createElement('a');
+        gotoBtn.className = 'btn btn-sm btn-outline-secondary me-2';
+        gotoBtn.href = `/assets/${info.asset_id}/context?flex_context_field=${encodeURIComponent(fieldName)}`;
+        gotoBtn.textContent = 'Edit there';
+        gotoBtn.setAttribute('data-bs-toggle', 'tooltip');
+        gotoBtn.setAttribute('title', `Go to the flex-context of ${info.asset_name}, where this field is set`);
+
+        const overrideBtn = document.createElement('button');
+        overrideBtn.className = 'btn btn-sm btn-outline-primary';
+        overrideBtn.textContent = 'Override here';
+        overrideBtn.setAttribute('data-bs-toggle', 'tooltip');
+        overrideBtn.setAttribute('title', 'Copy this field to this asset, so you can set a value of your own');
+        overrideBtn.onclick = () => {
+            const assetFlexContext = getFlexContext();
+            assetFlexContext[fieldName] = JSON.parse(JSON.stringify(fieldValue));
+            localStorage.setItem('activeCard', fieldName);
+            setFlexContext(assetFlexContext);
+            setTimeout(() => {
+                const localCard = document.getElementById(`${fieldName}-control`);
+                if (localCard) {
+                    localCard.classList.add('border-on-click');
+                    flexOptionsContainer.innerHTML = "";
+                    flexOptionsContainer.appendChild(renderFlexInputOptions(fieldName, isSensorOnlyField(fieldName)));
+                    handleFlexSelectChange(fieldName);
+                    setActiveCard(localCard);
+                }
+            }, 500);
+        };
+
+        actions.appendChild(gotoBtn);
+        actions.appendChild(overrideBtn);
+        footer.appendChild(source);
+        footer.appendChild(actions);
+        card.appendChild(footer);
+
+        return card;
+    }
+
     async function renderFlexContextForm() {
         flexContextFormEle.innerHTML = "";
 
@@ -700,29 +949,68 @@
         const storedActiveCard = localStorage.getItem("activeCard")
         const assetFlexContext = getFlexContext();
 
+        renderCommodityTabs();
+        const activeContext = getActiveContext(assetFlexContext);
 
-        for (const [key, value] of Object.entries(assetFlexContext)) {
-            if (value !== null) {
+        for (const [key, value] of Object.entries(activeContext)) {
+            if (value !== null && !isStructuralField(key)) {
                 const fieldCard = await renderFlexContextCard(key);
                 flexContextFormEle.appendChild(fieldCard);
             }
         }
 
+        // Ancestor-defined fields not shadowed by a local field apply when
+        // scheduling this asset, so show them here, uneditable.
+        // A local field whose sensor was deleted shadows nothing unless it has a default to use instead.
+        const inheritedToShow = Object.keys(inheritedFlexContext)
+            .filter((key) => {
+                const localValue = assetFlexContext[key];
+                return localValue === null || localValue === undefined
+                    || (isUnsetSensorReference(localValue) && !("default" in localValue));
+            })
+            .sort();
+        if (inheritedToShow.length > 0) {
+            const divider = document.createElement('div');
+            divider.className = 'text-muted small mt-3 mb-1';
+            divider.textContent = 'Inherited from parent assets (these apply when scheduling this asset):';
+            flexContextFormEle.appendChild(divider);
+            for (const key of inheritedToShow) {
+                flexContextFormEle.appendChild(await renderInheritedFlexContextCard(key));
+            }
+        }
+
+        // Count the dangling references across the whole flex-context, not just the commodity on show,
+        // as one on another tab is out of sight. Inherited fields are left out, as they are not edited here.
+        const warning = unavailableReferencesWarning(
+            await countSensorsGone(flexConfigSensorIds(assetFlexContext)), "sensor", "sensors"
+        );
+        if (warning !== null) {
+            flexContextFormEle.prepend(warning);
+        }
+        // Saving is refused while any field lacks its sensor, wherever it sits, so count them across the whole flex-context too.
+        const deletedWarning = deletedSensorReferencesWarning(unsetSensorReferencePaths(assetFlexContext).length);
+        if (deletedWarning !== null) {
+            flexContextFormEle.prepend(deletedWarning);
+        }
+
         if (storedActiveCard && activeCard()) {
             const flexId = (activeCard() ? activeCard().id : null).slice(0, -8);
-            if (assetFlexContext[storedActiveCard]) {
-                const isOnlySensorField = (flexId === "inflexible-device-sensors" || flexId === "consumption-price" || flexId === "production-price");
+            if (activeContext[storedActiveCard]) {
                 setTimeout(() => {
                     flexOptionsContainer.innerHTML = "";
-                    flexOptionsContainer.appendChild(renderFlexInputOptions(flexId, isOnlySensorField));
+                    flexOptionsContainer.appendChild(renderFlexInputOptions(flexId, isSensorOnlyField(flexId)));
                     handleFlexSelectChange(flexId);
                     activeCard().classList.add('border-on-click'); // Add border to the clicked card
                     const renderedActiveCard = document.getElementById(`${flexId}-control`);
                     renderedActiveCard.classList.add('border-on-click'); // Add border to the clicked card
                     setActiveCard(renderedActiveCard);
                 }, 300);
-
-                renderSelectInfoCards();
+            } else {
+                // The active field is gone from the context (e.g. its last
+                // commitment was removed), so clear its editor widget too.
+                flexOptionsContainer.innerHTML = "";
+                handleFlexSelectChange(null);
+                setActiveCard(null);
             }
         }
         localStorage.removeItem('activeCard');
@@ -746,6 +1034,7 @@
         // get card id and remove '-control' at the end
         const cardId = highlightedCard.id;
         const flexId = cardId.slice(0, -8);
+        const activeContext = getActiveContext(assetFlexContext);
         if (dataType === "fixedValue") {
             const powerCapacityInputValue = document.getElementById("fixed-value").value;
             // check if value is valid
@@ -753,16 +1042,26 @@
                 showToast("Please enter a value", "error");
                 return;
             }
-            assetFlexContext[flexId] = powerCapacityInputValue;
+            activeContext[flexId] = powerCapacityInputValue;
         } else if (dataType === "sensor" && sensorId) {
-            if (flexId === "inflexible-device-sensors") {
-                if (assetFlexContext[flexId]) {
-                    assetFlexContext[flexId].push(sensorId);
+            if (flexId === "commitments" && pendingCommitmentTarget) {
+                setCommitmentField(
+                    pendingCommitmentTarget.index,
+                    pendingCommitmentTarget.key,
+                    { sensor: sensorId },
+                );
+                pendingCommitmentTarget = null;
+                return;
+            }
+            if (isSensorListField(flexId)) {
+                const entry = { sensor: sensorId };
+                if (activeContext[flexId]) {
+                    activeContext[flexId].push(entry);
                 } else {
-                    assetFlexContext[flexId] = [sensorId];
+                    activeContext[flexId] = [entry];
                 }
             } else {
-                assetFlexContext[flexId] = { sensor: sensorId };
+                activeContext[flexId] = referenceWithSensor(activeContext[flexId], sensorId);
             }
         }
 
@@ -775,21 +1074,375 @@
     }
 
     function renderFlexSelectOptions() {
-        // comapare the assetFlexContext with the template and get the fields that are not set
-        const assetFlexContextTemplate = Object.assign({}, assetFlexContextSchema, getFlexContext());
+        // compare the active context with the template and get the fields that are not set
+        const assetFlexContextTemplate = Object.assign({}, assetFlexContextSchema, getActiveContext(getFlexContext()));
         flexSelect.innerHTML = `<option value="blank">Select an option</option>`;
         for (const [key, value] of Object.entries(assetFlexContextTemplate)) {
-            if (value === null || value.length === 0) {
+            if ((value === null || value.length === 0) && isFieldAvailableInScope(key)) {
                 flexSelect.innerHTML += `<option value="${key}">${getFlexFieldTitle(key)}</option>`;
             }
         }
     }
+
+    function createTooltipIcon(title) {
+        const icon = document.createElement("i");
+        icon.className = "fa fa-info-circle ps-2";
+        icon.setAttribute("data-bs-toggle", "tooltip");
+        icon.setAttribute("data-bs-placement", "bottom");
+        icon.title = title;
+        return icon;
+    }
+
+    // Build the sensor search block (search input, units filter, public-assets
+    // checkbox), labeled for the given target.
+    function createSensorSearchBlockFor(targetLabel) {
+        const group = document.createElement("div");
+        group.id = "select-sensor-input";
+        group.className = "flex-input-group p-2";
+
+        // Label
+        const label = document.createElement("label");
+        label.htmlFor = "flexContextSensorSearch";
+        label.className = "form-label";
+        label.appendChild(document.createTextNode("Look up Sensor for "));
+        const targetLabelEle = document.createElement("b");
+        targetLabelEle.textContent = targetLabel;  // may contain user-given names, so no innerHTML
+        label.appendChild(targetLabelEle);
+        label.appendChild(document.createTextNode(" "));
+        label.appendChild(createTooltipIcon(
+            `Search for sensor(s) to add here. All sensors on the same site as this asset (including parent- and sibling assets) are included by default.
+Make sure that the sensor data will be available consistently, though, so scheduling will work.`
+        ));
+        group.appendChild(label);
+
+        // Checkbox group
+        const formCheck = document.createElement("div");
+        formCheck.className = "form-check";
+
+        const checkbox = document.createElement("input");
+        checkbox.className = "form-check-input";
+        checkbox.type = "checkbox";
+        checkbox.value = "";
+        checkbox.id = "flexCheckBox";
+        checkbox.onchange = searchSensorsFlexContextForm;
+
+
+        const checkLabel = document.createElement("label");
+        checkLabel.className = "form-check-label";
+        checkLabel.htmlFor = "flexCheckBox";
+        checkLabel.textContent = "Include public assets";
+
+        formCheck.appendChild(checkbox);
+        formCheck.appendChild(checkLabel);
+        group.appendChild(formCheck);
+
+        // Row with search + units
+        const row = document.createElement("div");
+        row.className = "row";
+
+        const col8 = document.createElement("div");
+        col8.className = "col-8 pe-1";
+        const searchInput = document.createElement("input");
+        searchInput.type = "text";
+        searchInput.id = "flexContextSensorSearch";
+        searchInput.className = "form-control";
+        searchInput.placeholder = "Search sensors...";
+        searchInput.oninput = searchSensorsFlexContextForm;
+        searchInput.onkeydown = function (event) {
+            if (event.key === 'Enter') {
+                event.preventDefault(); // Prevent form submission
+                searchSensorsFlexContextForm();
+            }
+        };
+
+        col8.appendChild(searchInput);
+
+        const col4 = document.createElement("div");
+        col4.className = "col-4 ps-0";
+
+        // Units select - START
+        const select = document.createElement("select");
+        select.id = "flexUnitsSelect";
+        select.className = "form-select";
+        select.onchange = searchSensorsFlexContextForm;
+
+        const defaultOption = document.createElement("option");
+        defaultOption.value = null;
+        defaultOption.selected = true;
+        defaultOption.textContent = "Units";
+        select.appendChild(defaultOption);
+
+        availableUnits.forEach(unit => {
+            const option = document.createElement("option");
+            option.value = unit;
+            option.textContent = unit;
+            select.appendChild(option);
+        });
+        col4.appendChild(select);
+        // Units select - END
+
+
+        row.appendChild(col8);
+        row.appendChild(col4);
+        group.appendChild(row);
+
+        const prompt = document.createElement("p");
+        prompt.className = "text-muted mt-2 mb-0 flex-context-sensor-search-prompt";
+        prompt.appendChild(document.createTextNode("Start searching by keyword or unit. Or "));
+        const searchNow = document.createElement("a");
+        searchNow.href = "#";
+        searchNow.textContent = "search right now";
+        searchNow.onclick = function (event) {
+            event.preventDefault();
+            searchSensorsFlexContextForm();
+        };
+        prompt.appendChild(searchNow);
+        prompt.appendChild(document.createTextNode("."));
+        group.appendChild(prompt);
+
+        return group;
+    }
+
+    // ============== Commitments editor BEGIN ============== //
+    // When a sensor is picked while this target is set, the sensor reference is
+    // written into that commitment's field instead of replacing the whole card value.
+    let pendingCommitmentTarget = null;
+
+    // Commitments start out with (and are unset back to) zero quantities, so a
+    // freshly added commitment has no effect until edited. Note that it still
+    // needs a (non-empty) name before it can be saved.
+    // The scheduler requires all prices to share one currency, so derive the
+    // default from price fields already in the flex-context (falling back to EUR).
+    async function activeCurrency() {
+        const { currency, priceSensorIds } = findFlexContextCurrency(getFlexContext());
+        if (currency) {
+            return currency;
+        }
+        // No fixed price values found: best effort, look up the unit of
+        // sensor-referenced price fields (getSensor caches in localStorage).
+        for (const sensorId of priceSensorIds) {
+            try {
+                const sensor = await getSensor(sensorId);
+                const sensorCurrency = currencyInUnit(sensor["unit"]);
+                if (sensorCurrency) {
+                    return sensorCurrency;
+                }
+            } catch (error) {
+                // Ignore lookup failures; worst case we fall back to EUR.
+            }
+        }
+        return "EUR";
+    }
+
+    async function commitmentZeroDefault(key) {
+        return key === "baseline" ? "0 kW" : `0 ${await activeCurrency()}/MWh`;
+    }
+
+    function activeCommodityName() {
+        const assetFlexContext = getFlexContext();
+        if (activeCommodityIndex === null) {
+            return "electricity";
+        }
+        return assetFlexContext["commodities"][activeCommodityIndex]["commodity"] || "electricity";
+    }
+
+    async function newCommitment() {
+        return {
+            "name": "",
+            "commodity": activeCommodityName(),
+            "baseline": await commitmentZeroDefault("baseline"),
+            "up-price": await commitmentZeroDefault("up-price"),
+            "down-price": await commitmentZeroDefault("down-price"),
+        };
+    }
+
+    function setCommitmentField(commitmentIndex, key, value) {
+        const assetFlexContext = getFlexContext();
+        const activeContext = getActiveContext(assetFlexContext);
+        const commitments = activeContext["commitments"];
+        if (!Array.isArray(commitments) || !commitments[commitmentIndex]) {
+            // The commitment may have been removed in the meantime (e.g. while a sensor pick was pending).
+            showToast("This commitment no longer exists", "error");
+            return;
+        }
+        commitments[commitmentIndex][key] = value;
+        localStorage.setItem('activeCard', 'commitments');
+        setFlexContext(assetFlexContext);
+    }
+
+    function renderCommitmentsEditor() {
+        const container = document.createElement("div");
+        container.id = "flex-input-options";
+        container.className = "card-header";
+
+        const activeContext = getActiveContext(getFlexContext());
+        const commitments = Array.isArray(activeContext["commitments"]) ? activeContext["commitments"] : [];
+
+        const intro = document.createElement("p");
+        intro.className = "form-label";
+        intro.innerHTML = "Each commitment needs a <b>name</b> and a <b>baseline</b>, plus at least one deviation price. " +
+            "Values can be fixed quantities (e.g. '100 kW', '35 EUR/MWh'), a sensor picked below, or a sensor reference typed directly (e.g. 'sensor 536'). " +
+            "New commitments start at zero; unsetting a value also resets it to zero. Further checks happen on save.";
+        container.appendChild(intro);
+
+        commitments.forEach((commitment, index) => {
+            const group = document.createElement("div");
+            group.className = "card p-2 mb-2";
+
+            // Header row: name + commodity + remove
+            const headerRow = document.createElement("div");
+            headerRow.className = "row g-2 align-items-end pb-2";
+
+            function textInput(labelText, key, placeholder, colClass, disabled = false) {
+                const col = document.createElement("div");
+                col.className = colClass;
+                const label = document.createElement("label");
+                label.className = "form-label mb-0";
+                label.textContent = labelText;
+                const input = document.createElement("input");
+                input.type = "text";
+                input.className = "form-control form-control-sm";
+                input.placeholder = placeholder;
+                input.value = commitment[key] || "";
+                input.disabled = disabled;
+                input.onchange = () => setCommitmentField(index, key, input.value);
+                col.appendChild(label);
+                col.appendChild(input);
+                return col;
+            }
+
+            headerRow.appendChild(textInput("Name", "name", "e.g. capacity contract", "col-5"));
+            // The commodity is bound to the commodity tab being edited, not chosen per commitment.
+            commitment["commodity"] = activeCommodityName();
+            headerRow.appendChild(textInput("Commodity", "commodity", "electricity", "col-4", true));
+
+            const removeCol = document.createElement("div");
+            removeCol.className = "col-3 text-end";
+            const removeBtn = document.createElement("button");
+            removeBtn.className = "btn btn-sm btn-outline-danger";
+            removeBtn.textContent = "Remove";
+            removeBtn.onclick = () => {
+                const assetFlexContext = getFlexContext();
+                const context = getActiveContext(assetFlexContext);
+                context["commitments"].splice(index, 1);
+                if (context["commitments"].length === 0) {
+                    context["commitments"] = null;
+                }
+                localStorage.setItem('activeCard', 'commitments');
+                setFlexContext(assetFlexContext);
+            };
+            removeCol.appendChild(removeBtn);
+            headerRow.appendChild(removeCol);
+            group.appendChild(headerRow);
+
+            // Quantity fields: fixed value or sensor
+            ["baseline", "up-price", "down-price"].forEach((key) => {
+                const row = document.createElement("div");
+                row.className = "row g-2 align-items-center pb-1";
+
+                const labelCol = document.createElement("div");
+                labelCol.className = "col-3";
+                const keyLabel = document.createElement("label");
+                keyLabel.className = "form-label mb-0";
+                keyLabel.textContent = key;
+                const valueSummary = document.createElement("div");
+                valueSummary.className = "small text-black-50";
+                const description = describeCommitmentValue(commitment[key]);
+                if (description === null) {
+                    const notSet = document.createElement("i");
+                    notSet.textContent = "not set";
+                    valueSummary.appendChild(notSet);
+                } else {
+                    valueSummary.textContent = description;  // may contain user-entered text, so no innerHTML
+                }
+                labelCol.appendChild(keyLabel);
+                labelCol.appendChild(valueSummary);
+                row.appendChild(labelCol);
+
+                const inputCol = document.createElement("div");
+                inputCol.className = "col-4";
+                const input = document.createElement("input");
+                input.type = "text";
+                input.className = "form-control form-control-sm";
+                input.placeholder = key === "baseline" ? "e.g. 100 kW" : "e.g. 35 EUR/MWh";
+                // Prefill with the current value, so it can be corrected in place.
+                const currentValue = commitment[key];
+                if (typeof currentValue === "object" && currentValue !== null && currentValue["sensor"]) {
+                    input.value = `sensor ${currentValue["sensor"]}`;
+                } else if (currentValue !== undefined && currentValue !== null) {
+                    input.value = String(currentValue);
+                }
+                const commitInput = async () => {
+                    // Clearing the input unsets the value, i.e. resets it to zero.
+                    const value = input.value.trim() === "" ? await commitmentZeroDefault(key) : parseCommitmentValue(input.value);
+                    setCommitmentField(index, key, value);
+                };
+                input.onkeydown = (event) => {
+                    if (event.key === 'Enter') {
+                        event.preventDefault();
+                        commitInput();
+                    }
+                };
+                input.onchange = commitInput;
+                inputCol.appendChild(input);
+                row.appendChild(inputCol);
+
+                const buttonsCol = document.createElement("div");
+                buttonsCol.className = "col-5";
+                const unsetBtn = document.createElement("button");
+                unsetBtn.className = "btn btn-sm btn-outline-secondary me-1";
+                unsetBtn.textContent = "Unset";
+                unsetBtn.title = "Reset this value to zero";
+                unsetBtn.onclick = async () => setCommitmentField(index, key, await commitmentZeroDefault(key));
+                buttonsCol.appendChild(unsetBtn);
+                const sensorBtn = document.createElement("button");
+                sensorBtn.className = "btn btn-sm btn-outline-secondary";
+                sensorBtn.textContent = "Pick sensor";
+                sensorBtn.onclick = () => {
+                    pendingCommitmentTarget = { index: index, key: key };
+                    const existingSearch = document.getElementById("select-sensor-input");
+                    if (existingSearch) {
+                        existingSearch.remove();
+                    }
+                    container.appendChild(createSensorSearchBlockFor(`commitment '${commitment["name"] || index}' ${key}`));
+                };
+                buttonsCol.appendChild(sensorBtn);
+                row.appendChild(buttonsCol);
+
+                group.appendChild(row);
+            });
+
+            container.appendChild(group);
+        });
+
+        const addBtn = document.createElement("button");
+        addBtn.className = "btn btn-secondary btn-sm";
+        addBtn.textContent = "Add commitment";
+        addBtn.onclick = async () => {
+            const assetFlexContext = getFlexContext();
+            const context = getActiveContext(assetFlexContext);
+            const existing = Array.isArray(context["commitments"]) ? context["commitments"] : [];
+            context["commitments"] = [...existing, await newCommitment()];
+            localStorage.setItem('activeCard', 'commitments');
+            setFlexContext(assetFlexContext);
+        };
+        container.appendChild(addBtn);
+
+        return container;
+    }
+    // ============== Commitments editor END ============== //
 
     function renderFlexInputOptions(contextKey, sensorsOnly = false) {
         if (!contextKey) {
             flexInfoContainer.innerHTML = "";
             return;
         }
+
+        if (contextKey === "commitments") {
+            pendingCommitmentTarget = null;
+            return renderCommitmentsEditor();
+        }
+        pendingCommitmentTarget = null;
 
         const tabsContainer = document.createElement("div");
         tabsContainer.id = "flex-input-options"
@@ -799,15 +1452,6 @@
         ul.className = "nav nav-tabs card-header-tabs";
         ul.id = "pills-tab";
         ul.setAttribute("role", "tablist");
-
-        function createTooltipIcon(title) {
-            const icon = document.createElement("i");
-            icon.className = "fa fa-info-circle ps-2";
-            icon.setAttribute("data-bs-toggle", "tooltip");
-            icon.setAttribute("data-bs-placement", "bottom");
-            icon.title = title;
-            return icon;
-        }
 
         if (sensorsOnly) {
             // Only the dynamic value tab
@@ -870,95 +1514,9 @@
 
         tabsContainer.appendChild(ul);
 
-        // A helper function to create the sensor search block
+        // A helper function to create the sensor search block for this field
         function createSensorSearchBlock() {
-            const group = document.createElement("div");
-            group.id = "select-sensor-input";
-            group.className = "flex-input-group p-2";
-
-            // Label
-            const label = document.createElement("label");
-            label.htmlFor = "sensor";
-            label.className = "form-label";
-            label.innerHTML = `Look up Sensor for <b>${getFlexFieldTitle(contextKey)}</b> `;
-            label.appendChild(createTooltipIcon(
-                `Search for sensor(s) to add here. All sensors on the same site as this asset (including parent- and sibling assets) are included by default. 
-Make sure that the sensor data will be available consistently, though, so scheduling will work.`
-            ));
-            group.appendChild(label);
-
-            // Checkbox group
-            const formCheck = document.createElement("div");
-            formCheck.className = "form-check";
-
-            const checkbox = document.createElement("input");
-            checkbox.className = "form-check-input";
-            checkbox.type = "checkbox";
-            checkbox.value = "";
-            checkbox.id = "flexCheckBox";
-            checkbox.onchange = searchSensorsFlexContextForm;
-
-
-            const checkLabel = document.createElement("label");
-            checkLabel.className = "form-check-label";
-            checkLabel.htmlFor = "flexCheckBox";
-            checkLabel.textContent = "Include public assets";
-
-            formCheck.appendChild(checkbox);
-            formCheck.appendChild(checkLabel);
-            group.appendChild(formCheck);
-
-            // Row with search + units
-            const row = document.createElement("div");
-            row.className = "row";
-
-            const col8 = document.createElement("div");
-            col8.className = "col-8 pe-1";
-            const searchInput = document.createElement("input");
-            searchInput.type = "text";
-            searchInput.id = "flexContextSensorSearch";
-            searchInput.className = "form-control";
-            searchInput.placeholder = "Search sensors...";
-            searchInput.oninput = searchSensorsFlexContextForm;
-            searchInput.onkeydown = function (event) {
-                if (event.key === 'Enter') {
-                    event.preventDefault(); // Prevent form submission
-                    searchSensorsFlexContextForm();
-                }
-            };
-
-            col8.appendChild(searchInput);
-
-            const col4 = document.createElement("div");
-            col4.className = "col-4 ps-0";
-
-            // Units select - START
-            const select = document.createElement("select");
-            select.id = "flexUnitsSelect";
-            select.className = "form-select";
-            select.onchange = searchSensorsFlexContextForm;
-
-            const defaultOption = document.createElement("option");
-            defaultOption.value = null;
-            defaultOption.selected = true;
-            defaultOption.textContent = "Units";
-            select.appendChild(defaultOption);
-
-            availableUnits.forEach(unit => {
-                const option = document.createElement("option");
-                option.value = unit;
-                option.textContent = unit;
-                select.appendChild(option);
-            });
-            col4.appendChild(select);
-            // Units select - END
-
-
-            row.appendChild(col8);
-            row.appendChild(col4);
-            group.appendChild(row);
-
-            return group;
+            return createSensorSearchBlockFor(getFlexFieldTitle(contextKey));
         }
 
         // Create the main tab-content wrapper
@@ -1002,7 +1560,7 @@ Make sure that the sensor data will be available consistently, though, so schedu
             fixedInput.type = "text";
             fixedInput.id = "fixed-value";
             fixedInput.className = "form-control";
-            fixedInput.value = (typeof getFlexContext()[contextKey] === "string") ? getFlexContext()[contextKey] : "";
+            fixedInput.value = (typeof getActiveContext(getFlexContext())[contextKey] === "string") ? getActiveContext(getFlexContext())[contextKey] : "";
             fixedInput.placeholder = "e.g. 15000 kW";
             fixedInput.onkeydown = function (event) {
                 if (event.key === 'Enter') {
@@ -1046,13 +1604,57 @@ Make sure that the sensor data will be available consistently, though, so schedu
 
     // ============== Page Events ============== //
 
-    flexContexFormModal.addEventListener('shown.bs.modal', function () {
+    // Forget what we remember about the sensors this flex-context refers to, each time the editor opens.
+    // A sensor can be deleted while a reference to it is cached,
+    // and the editor has to show such a reference as the dangling one it is,
+    // rather than as the sensor it was when we last looked.
+    function forgetCachedSensors() {
+        // The inherited fields are kept with their provenance, so unwrap them back into a flex-context first,
+        // because a field name is what tells a bare id in the deprecated inflexible-device-sensors field apart from any other number.
+        const inheritedValues = Object.fromEntries(
+            Object.entries(inheritedFlexContext)
+                .filter(([field, info]) => !info.hidden)
+                .map(([field, info]) => [field, info["value"]])
+        );
+        const referenced = flexConfigSensorIds(getFlexContext()).concat(
+            flexConfigSensorIds(inheritedValues)
+        );
+        for (const sensorId of referenced) {
+            localStorage.removeItem(`sensor_${sensorId}`);
+        }
+    }
+
+    // Deep link (e.g. from an "Edit there" button on a child asset's inherited
+    // field): ?flex_context_field=<field> opens the editor with that field selected.
+    let preselectFieldOnOpen = new URLSearchParams(window.location.search).get('flex_context_field');
+
+    flexContexFormModal.addEventListener('shown.bs.modal', async function () {
+        forgetCachedSensors();
         // Initial renders
-        renderFlexContextForm(); // Initial render of flex context form
+        await renderFlexContextForm(); // Initial render of flex context form
+        if (preselectFieldOnOpen) {
+            const localCard = document.getElementById(`${preselectFieldOnOpen}-control`);
+            const inheritedCard = document.getElementById(`${preselectFieldOnOpen}-inherited`);
+            const card = localCard || inheritedCard;
+            if (card) {
+                card.scrollIntoView({ block: "center" });
+                if (localCard) {
+                    localCard.click();
+                } else {
+                    inheritedCard.classList.add('border-on-click');
+                }
+            }
+            preselectFieldOnOpen = null;
+        }
     });
+
+    if (preselectFieldOnOpen) {
+        new bootstrap.Modal(flexContexFormModal).show();
+    }
 
     flexContexFormModal.addEventListener('hidden.bs.modal', function () {
         localStorage.removeItem('activeCard');
+        activeCommodityIndex = null;
         flexOptionsContainer.innerHTML = "";
         handleFlexSelectChange(null);
     });

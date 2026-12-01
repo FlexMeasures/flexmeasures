@@ -1,265 +1,51 @@
-"""
-Logic around scheduling (jobs)
-"""
+"""Forecast orchestration, persistence, and job failure handling."""
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+import logging
+import os
+from datetime import timedelta
+from typing import TYPE_CHECKING
+
+from timely_beliefs import BeliefsDataFrame
 
 from flask import current_app
-import click
-from rq import get_current_job
-from rq.job import Job
-from timetomodel.forecasting import make_rolling_forecasts
-import timely_beliefs as tb
 
 from flexmeasures.data import db
-from flexmeasures.data.models.forecasting import lookup_model_specs_configurator
-from flexmeasures.data.models.forecasting.exceptions import InvalidHorizonException
-from flexmeasures.data.models.time_series import Sensor, TimedBelief
-from flexmeasures.data.models.forecasting.utils import (
-    get_query_window,
-    check_data_availability,
-)
-from flexmeasures.data.utils import get_data_source, save_to_db
-from flexmeasures.utils.time_utils import (
-    as_server_time,
-    server_now,
-    forecast_horizons_for,
-    supported_horizons,
-)
+from flexmeasures.data.services.generator_results import check_results_of_current_job
+from flexmeasures.data.utils import save_to_db_and_count
+from flexmeasures.data.services.utils import store_job_exception
+from flexmeasures.utils.flexmeasures_inflection import pluralize
 
-"""
-The life cycle of a forecasting job:
-1. A forecasting job is born in create_forecasting_jobs.
-2. It is run in make_rolling_viewpoint_forecasts or make_fixed_viewpoint_forecasts, which write results to the db.
-   This is also where model specs are configured and a possible fallback model is stored for step 3.
-3. If an error occurs (and the worker is configured accordingly), handle_forecasting_exception comes in.
-   This might re-enqueue the job or try a different model (which creates a new job).
-"""
+import click
+from rq.timeouts import JobTimeoutException
+
+if TYPE_CHECKING:
+    from flexmeasures.data.models.forecasting.pipelines.predict import PredictPipeline
+    from flexmeasures.data.models.forecasting.pipelines.train_predict import (
+        TrainPredictPipeline,
+    )
+
+
+FORECASTING_JOB_TIMEOUT_HINT = (
+    "Forecasting job timed out. "
+    "Decrease max-forecast-horizon to reduce runtime per job. "
+    "To create more forecast cycles, set forecast-frequency to a smaller timedelta. "
+    "If retrain-frequency is larger, decrease it too. "
+    "More cycles split the request into more, shorter jobs."
+)
+FORECASTING_JOB_TIMEOUT_HOST_HINT = "Alternatively, hosts can increase FLEXMEASURES_JOB_TIMEOUT for the forecasting queue."
 
 
 # TODO: we could also monitor the failed queue and re-enqueue jobs who had missing data
 #       (and maybe failed less than three times so far)
 
 
-class MisconfiguredForecastingJobException(Exception):
-    pass
-
-
-def create_forecasting_jobs(
-    sensor_id: int,
-    start_of_roll: datetime,
-    end_of_roll: datetime,
-    resolution: timedelta = None,
-    horizons: list[timedelta] = None,
-    model_search_term="linear-OLS",
-    custom_model_params: dict = None,
-    enqueue: bool = True,
-) -> list[Job]:
-    """Create forecasting jobs by rolling through a time window, for a number of given forecast horizons.
-    Start and end of the forecasting jobs are equal to the time window (start_of_roll, end_of_roll) plus the horizon.
-
-    For example (with shorthand notation):
-
-        start_of_roll = 3pm
-        end_of_roll = 5pm
-        resolution = 15min
-        horizons = [1h, 6h, 1d]
-
-        This creates the following 3 jobs:
-
-        1) forecast each quarter-hour from 4pm to 6pm, i.e. the 1h forecast
-        2) forecast each quarter-hour from 9pm to 11pm, i.e. the 6h forecast
-        3) forecast each quarter-hour from 3pm to 5pm the next day, i.e. the 1d forecast
-
-    If not given, relevant horizons are derived from the resolution of the posted data.
-
-    The job needs a model configurator, for which you can supply a model search term. If omitted, the
-    current default model configuration will be used.
-
-    It's possible to customize model parameters, but this feature is (currently) meant to only
-    be used by tests, so that model behaviour can be adapted to test conditions. If used outside
-    of testing, an exception is raised.
-
-    if enqueue is True (default), the jobs are put on the redis queue.
-
-    Returns the redis-queue forecasting jobs which were created.
-    """
-    if horizons is None:
-        if resolution is None:
-            raise MisconfiguredForecastingJobException(
-                "Cannot create forecasting jobs - set either horizons or resolution."
-            )
-        horizons = forecast_horizons_for(resolution)
-    jobs: list[Job] = []
-    for horizon in horizons:
-        job = Job.create(
-            make_rolling_viewpoint_forecasts,
-            kwargs=dict(
-                sensor_id=sensor_id,
-                horizon=horizon,
-                start=start_of_roll + horizon,
-                end=end_of_roll + horizon,
-                custom_model_params=custom_model_params,
-            ),
-            connection=current_app.queues["forecasting"].connection,
-            ttl=int(
-                current_app.config.get(
-                    "FLEXMEASURES_JOB_TTL", timedelta(-1)
-                ).total_seconds()
-            ),
-        )
-        job.meta["model_search_term"] = model_search_term
-        job.save_meta()
-        jobs.append(job)
-        if enqueue:
-            current_app.queues["forecasting"].enqueue_job(job)
-            current_app.job_cache.add(
-                sensor_id, job.id, queue="forecasting", asset_or_sensor_type="sensor"
-            )
-    return jobs
-
-
-def make_fixed_viewpoint_forecasts(
-    sensor_id: int,
-    horizon: timedelta,
-    start: datetime,
-    end: datetime,
-    custom_model_params: dict = None,
-) -> int:
-    """Build forecasting model specs, make fixed-viewpoint forecasts, and save the forecasts made.
-
-    Each individual forecast is a belief about a time interval.
-    Fixed-viewpoint forecasts share the same belief time.
-    See the timely-beliefs lib for relevant terminology.
-    """
-    # todo: implement fixed-viewpoint forecasts
-    raise NotImplementedError
-
-
-def make_rolling_viewpoint_forecasts(
-    sensor_id: int,
-    horizon: timedelta,
-    start: datetime,
-    end: datetime,
-    custom_model_params: dict = None,
-) -> int:
-    """Build forecasting model specs, make rolling-viewpoint forecasts, and save the forecasts made.
-
-    Each individual forecast is a belief about a time interval.
-    Rolling-viewpoint forecasts share the same belief horizon (the duration between belief time and knowledge time).
-    Model specs are also retrained in a rolling fashion, but with its own frequency set in custom_model_params.
-    See the timely-beliefs lib for relevant terminology.
-
-    Parameters
-    ----------
-    :param sensor_id: int
-        To identify which sensor to forecast
-    :param horizon: timedelta
-        duration between the end of each interval and the time at which the belief about that interval is formed
-    :param start: datetime
-        start of forecast period, i.e. start time of the first interval to be forecast
-    :param end: datetime
-        end of forecast period, i.e end time of the last interval to be forecast
-    :param custom_model_params: dict
-        pass in params which will be passed to the model specs configurator,
-        e.g. outcome_var_transformation, only advisable to be used for testing.
-    :returns: int
-        the number of forecasts made
-    """
-    # https://docs.sqlalchemy.org/en/13/faq/connections.html#how-do-i-use-engines-connections-sessions-with-python-multiprocessing-or-os-fork
-    db.engine.dispose()
-
-    rq_job = get_current_job()
-
-    # find out which model to run, fall back to latest recommended
-    model_search_term = rq_job.meta.get("model_search_term", "linear-OLS")
-
-    # find sensor
-    sensor = db.session.get(Sensor, sensor_id)
-
-    click.echo(
-        "Running Forecasting Job %s: %s for %s on model '%s', from %s to %s"
-        % (rq_job.id, sensor, horizon, model_search_term, start, end)
-    )
-
-    if hasattr(sensor, "market_type"):
-        ex_post_horizon = None  # Todo: until we sorted out the ex_post_horizon, use all available price data
-    else:
-        ex_post_horizon = timedelta(hours=0)
-
-    # Make model specs
-    model_configurator = lookup_model_specs_configurator(model_search_term)
-    model_specs, model_identifier, fallback_model_search_term = model_configurator(
-        sensor=sensor,
-        forecast_start=as_server_time(start),
-        forecast_end=as_server_time(end),
-        forecast_horizon=horizon,
-        ex_post_horizon=ex_post_horizon,
-        custom_model_params=custom_model_params,
-    )
-    model_specs.creation_time = server_now()
-
-    rq_job.meta["model_identifier"] = model_identifier
-    rq_job.meta["fallback_model_search_term"] = fallback_model_search_term
-    rq_job.save()
-
-    # before we run the model, check if horizon is okay and enough data is available
-    if horizon not in supported_horizons():
-        raise InvalidHorizonException(
-            "Invalid horizon on job %s: %s" % (rq_job.id, horizon)
-        )
-
-    query_window = get_query_window(
-        model_specs.start_of_training,
-        end,
-        [lag * model_specs.frequency for lag in model_specs.lags],
-    )
-    check_data_availability(
-        sensor,
-        TimedBelief,
-        start,
-        end,
-        query_window,
-        horizon,
-    )
-
-    data_source = get_data_source(
-        data_source_name="Seita (%s)"
-        % rq_job.meta.get("model_identifier", "unknown model"),
-        data_source_type="forecasting script",
-    )
-
-    forecasts, model_state = make_rolling_forecasts(
-        start=as_server_time(start),
-        end=as_server_time(end),
-        model_specs=model_specs,
-    )
-    click.echo("Job %s made %d forecasts." % (rq_job.id, len(forecasts)))
-
-    ts_value_forecasts = [
-        TimedBelief(
-            event_start=dt,
-            belief_horizon=horizon,
-            event_value=value,
-            sensor=sensor,
-            source=data_source,
-        )
-        for dt, value in forecasts.items()
-    ]
-    bdf = tb.BeliefsDataFrame(ts_value_forecasts)
-    save_to_db(bdf)
-    db.session.commit()
-
-    return len(forecasts)
-
-
 def handle_forecasting_exception(job, exc_type, exc_value, traceback):
-    """
-    Decide if we can do something about this failure:
-    * Try a different model
-    * Re-queue at a later time (using rq_scheduler)
+    """Persist forecasting job failure metadata.
+
+    Forecasting failures stay attached to the original job instead of
+    enqueueing a fallback job.
     """
     click.echo(
         "HANDLING RQ FORECASTING WORKER EXCEPTION: %s:%s\n" % (exc_type, exc_value)
@@ -271,26 +57,203 @@ def handle_forecasting_exception(job, exc_type, exc_value, traceback):
         job.meta["failures"] = job.meta["failures"] + 1
     job.save_meta()
 
-    # We might use this to decide if we want to re-queue a failed job
-    # if job.meta['failures'] < 3:
-    #     job.queue.failures.requeue(job)
+    hint = None
+    if isinstance(exc_type, type) and issubclass(exc_type, JobTimeoutException):
+        logger = logging.getLogger(__name__)
+        logger.warning(
+            "%s %s",
+            FORECASTING_JOB_TIMEOUT_HINT,
+            FORECASTING_JOB_TIMEOUT_HOST_HINT,
+        )
+        hint = FORECASTING_JOB_TIMEOUT_HINT
 
-    # TODO: use this to add more meta information?
-    # if exc_type == NotEnoughDataException:
+    store_job_exception(job, exc_type, exc_value, hint=hint)
 
-    if "fallback_model_search_term" in job.meta:
-        if job.meta["fallback_model_search_term"] is not None:
-            new_job = Job.create(
-                make_rolling_viewpoint_forecasts,
-                args=job.args,
-                kwargs=job.kwargs,
-                connection=current_app.queues["forecasting"].connection,
-            )
-            new_job.meta["model_search_term"] = job.meta["fallback_model_search_term"]
-            new_job.save_meta()
-            current_app.queues["forecasting"].enqueue_job(new_job)
+    trigger = job.meta.get("trigger", {})
+    automation_run_id = job.meta.get("automation_run_id") or trigger.get(
+        "automation_run_id"
+    )
+    logical_job_key = job.meta.get("logical_job_key")
+    if automation_run_id is not None and logical_job_key is not None:
+        from flexmeasures.data.services.automations import record_automation_job_failed
+
+        record_automation_job_failed(automation_run_id, logical_job_key, exc_value)
 
 
-def num_forecasts(start: datetime, end: datetime, resolution: timedelta) -> int:
-    """Compute how many forecasts a job needs to make, given a resolution"""
-    return (end - start) // resolution
+def save_forecast(bdf: BeliefsDataFrame, save_changed_beliefs_only: bool = True) -> int:
+    """Resolve source attribution and commit one cycle's forecast beliefs, returning how many were saved.
+
+    By default, a belief that repeats the belief right before it is not saved again, as for any other data.
+    Pass save_changed_beliefs_only=False to record every belief, for instance to evaluate forecasts per horizon.
+    """
+    from flexmeasures.data.models.forecasting.utils import refresh_data_source
+
+    if bdf.empty:
+        # Say so, because a cycle that computed nothing and a cycle that never ran look the same in a silent log.
+        # The dry run says it too, through `_log_forecast_dry_run`.
+        logging.info(
+            "Saving no predictions to DB: this cycle computed none for sensor: %s, sensor_id: %s.",
+            bdf.sensor,
+            bdf.sensor.id,
+        )
+        return 0
+    sources = [
+        refresh_data_source(source)
+        for source in bdf.index.levels[bdf.index.names.index("source")]
+    ]
+    bdf.index = bdf.index.set_levels(sources, level="source")
+    # A forecast that repeats the belief right before it adds nothing a lookup of the most recent beliefs could use,
+    # and repeating a whole run from the same viewpoint would otherwise fail on the unique constraint.
+    _, n_saved = save_to_db_and_count(
+        bdf, save_changed_beliefs_only=save_changed_beliefs_only
+    )
+    db.session.commit()
+    # Say how many were saved, because a cycle that saved nothing and one that saved everything otherwise read alike.
+    # Beliefs left out are named only when there are some, and not all of them need be repeats: a belief without a value is left out as well.
+    left_out = len(bdf) - n_saved
+    logging.info(
+        "Saved %s to DB%s, with source: %s, sensor: %s, sensor_id: %s.",
+        pluralize("prediction", n_saved, include_count=True),
+        (
+            f", leaving out {left_out} that repeat beliefs already on record or have no value"
+            if left_out
+            else ""
+        ),
+        bdf.sources[0],
+        bdf.sensor,
+        bdf.sensor.id,
+    )
+    return n_saved
+
+
+def _log_forecast_dry_run(bdf: BeliefsDataFrame) -> None:
+    logging.info(
+        "Not saving predictions to DB (because of --dry-run). Would have saved %s with sensor: %s, sensor_id: %s.",
+        pluralize("belief", len(bdf), include_count=True),
+        bdf.sensor,
+        bdf.sensor.id,
+    )
+
+
+def run_prediction(
+    pipeline: PredictPipeline, delete_model: bool = False
+) -> BeliefsDataFrame:
+    """Preserve the legacy prediction entrypoint's exports, save, and cleanup."""
+    bdf = pipeline.compute()
+    if pipeline.output_path is not None:
+        pipeline.save_results_to_CSV(bdf)
+    if pipeline.dry_run:
+        _log_forecast_dry_run(bdf)
+    else:
+        save_forecast(bdf)
+    # Only a model kept as a file can be deleted; one handed over in memory leaves nothing behind.
+    if delete_model and pipeline.model_path is not None:
+        os.remove(pipeline.model_path)
+    logging.info("Prediction pipeline completed successfully.")
+    return bdf
+
+
+def run_forecast_cycle(pipeline: TrainPredictPipeline, *args, **kwargs) -> float:
+    """Compute and persist one cycle before reporting its runtime to the caller."""
+    result = pipeline.compute_cycle(*args, **kwargs)
+    bdf = result.data
+    # Judge the cycle before anything is exported, saved or handed back.
+    check_results_of_current_job(
+        [{"sensor": pipeline._parameters["sensor_to_save"], "data": bdf}], pipeline
+    )
+    if result.output_path is not None:
+        logging.debug("Saving predictions to a CSV file.")
+        os.makedirs(os.path.dirname(result.output_path), exist_ok=True)
+        bdf.to_csv(result.output_path)
+        logging.debug("Successfully saved predictions to %s", result.output_path)
+    n_saved = None
+    if pipeline._parameters.get("dry_run", False):
+        _log_forecast_dry_run(bdf)
+    else:
+        n_saved = save_forecast(bdf)
+    # Keep DataGenerator's result attribution aligned with the source resolved by the service.
+    pipeline._data_source = bdf.sources[0] if len(bdf) else pipeline.forecast_source()
+    # Only a model kept as a file, as asked for with model-save-dir, leaves something to delete.
+    if pipeline.delete_model and result.model_path is not None:
+        os.remove(result.model_path)
+    result_entry = {"data": bdf, "sensor": pipeline._target_sensor}
+    if n_saved is not None:
+        # Callers report what was saved, which can be fewer beliefs than were computed.
+        result_entry["n_saved"] = n_saved
+    pipeline.return_values.append(result_entry)
+    return result.runtime
+
+
+def run_forecast(
+    pipeline: TrainPredictPipeline, as_job: bool = False, queue: str = "forecasting"
+) -> list[dict] | dict:
+    """Orchestrate cycles, saving each completed cycle before starting the next."""
+    # Only announce a pipeline run when actually running it here: with as_job, this
+    # method merely queues the cycles, and the workers running them log their own start.
+    log_start = logging.debug if as_job else logging.info
+    log_start(
+        f"Starting Train-Predict Pipeline to predict for {pipeline._parameters['predict_period_in_hours']} hours."
+    )
+    # Resolve before anything reads the target or the regressors, so that the cycles,
+    # the queued payloads and the data source all see the same inputs.
+    pipeline._resolved_config = pipeline._resolve_inputs()
+    connection = current_app.queues[queue].connection
+    # How much to move forward to the next cycle one prediction period later
+    cycle_frequency = max(
+        pipeline._config["retrain_frequency"],
+        pipeline._parameters["forecast_frequency"],
+    )
+
+    predict_start = pipeline._parameters["predict_start"]
+    predict_end = predict_start + cycle_frequency
+
+    # Determine training window (start, end)
+    train_start, train_end = pipeline._derive_training_period()
+
+    sensor_resolution = pipeline._parameters["sensor"].event_resolution
+    multiplier = int(
+        timedelta(hours=1) / sensor_resolution
+    )  # multiplier used to adapt n_steps_to_predict to hours from sensor resolution, e.g. 15 min sensor resolution will have 7*24*4 = 168 predictions to predict a week
+
+    # Compute number of training cycles (at least 1)
+    n_cycles = max(
+        timedelta(hours=pipeline._parameters["predict_period_in_hours"])
+        // max(
+            pipeline._config["retrain_frequency"],
+            pipeline._parameters["forecast_frequency"],
+        ),
+        1,
+    )
+
+    cumulative_cycles_runtime = 0  # To track the cumulative runtime of TrainPredictPipeline cycles when not running as a job.
+    cycles_job_params = []
+    for counter in range(n_cycles):
+        predict_end = min(predict_end, pipeline._parameters["end_date"])
+
+        train_predict_params = {
+            "train_start": train_start,
+            "train_end": train_end,
+            "predict_start": predict_start,
+            "predict_end": predict_end,
+            "counter": counter + 1,
+            "multiplier": multiplier,
+        }
+
+        if not as_job:
+            cycle_runtime = pipeline.run_cycle(**train_predict_params)
+            cumulative_cycles_runtime += cycle_runtime
+        else:
+            cycles_job_params.append(train_predict_params)
+
+        train_end += cycle_frequency
+        predict_start += cycle_frequency
+        predict_end += cycle_frequency
+    if not as_job:
+        logging.info(
+            f"Train-Predict Pipeline completed successfully in {cumulative_cycles_runtime:.2f} seconds."
+        )
+
+    if as_job:
+        return pipeline._queue_cycle_jobs(cycles_job_params, queue, connection)
+
+    return pipeline.return_values

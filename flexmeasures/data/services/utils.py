@@ -11,13 +11,16 @@ import click
 from sqlalchemy import JSON, String, cast, literal
 from flask import current_app
 from rq import Queue
-from rq.job import Job
+from redis.exceptions import LockError
+from rq.job import Job, JobStatus, NoSuchJobError
 from sqlalchemy import select
 
 from flexmeasures import Sensor, Asset
+
 from flexmeasures.data import db
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
 from flexmeasures.data.models.planning import Scheduler
+from flexmeasures.utils.flexmeasures_inflection import capitalize
 
 
 def get_scheduler_instance(
@@ -44,6 +47,123 @@ def get_asset_or_sensor_ref(asset_or_sensor: Asset | Sensor) -> dict:
     if class_name == "GenericAsset":
         class_name = "Asset"
     return {"id": asset_or_sensor.id, "class": class_name}
+
+
+def failed_job_exc_info(job: Job) -> str | None:
+    """Return traceback text for failed RQ jobs when the worker stored it."""
+    if not job.is_failed:
+        return None
+
+    latest_result = job.latest_result()
+    if latest_result is None:
+        return None
+
+    return latest_result.exc_string
+
+
+def store_job_exception(
+    job: Job,
+    exc_type: type[BaseException] | None,
+    exc_value: BaseException | None,
+    hint: str | None = None,
+) -> dict:
+    """Store a summary of a job's failure in its meta, the same way for every queue, and return that summary.
+
+    The summary is a plain dict of JSON-serializable values rather than the exception itself, for two reasons.
+    RQ pickles a job's meta, and an exception that cannot be unpickled would make RQ drop the job's whole meta.
+    The RQ dashboard's job page serializes the meta as JSON, which an exception object fails
+    (see https://github.com/Parallels/rq-dashboard/issues/510, and the fallback in ``flexmeasures.ui``).
+    It holds the exception's type and message, a hint for the user where there is one,
+    and the facts a refusal to record on an unchecked sensor carries, so that a reader need not parse them from the message.
+    """
+    from flexmeasures.data.services.generator_results import (
+        GeneratorWritesUncheckedSensor,
+    )
+
+    if exc_type is None and exc_value is not None:
+        exc_type = type(exc_value)
+    summary: dict = {
+        "type": exc_type.__name__ if exc_type is not None else None,
+        "message": str(exc_value) if exc_value is not None else "",
+    }
+    if hint:
+        summary["hint"] = hint
+    if isinstance(exc_value, GeneratorWritesUncheckedSensor):
+        summary["generator"] = exc_value.generator
+        summary["refused_sensor_ids"] = list(exc_value.refused_sensor_ids)
+        summary["permitted_sensor_ids"] = list(exc_value.permitted_sensor_ids)
+        summary["automation_id"] = exc_value.automation_id
+    job.meta["exception"] = summary
+    job.save_meta()
+    return summary
+
+
+def failed_job_reason(job: Job) -> str | None:
+    """Return a short failure reason for failed RQ jobs when available."""
+    exception = job.meta.get("exception")
+    if isinstance(exception, dict) and "type" in exception:
+        reason = f"{exception['type']}: {exception.get('message', '')}"
+        if exception.get("hint"):
+            reason = f"{reason.rstrip('.')}. {exception['hint']}"
+        return reason
+    # Jobs that failed before every queue stored a summary hold a message, or the exception itself.
+    if isinstance(exception, str):
+        return exception
+    if exception is not None:
+        return f"{type(exception).__name__}: {exception}"
+
+    exc_info = failed_job_exc_info(job)
+    if exc_info is None:
+        return None
+
+    return next(
+        (line.strip() for line in reversed(exc_info.splitlines()) if line.strip()),
+        None,
+    )
+
+
+def job_status_description(job: Job, extra_message: str | None = None):
+    """Return a matching description for the job's status."""
+
+    queue_name = job.origin  # Name of the queue that the job is in
+    job_status = job.get_status()
+    if job_status == JobStatus.QUEUED:
+        description = f"{capitalize(queue_name)} job waiting to be processed."
+    elif job_status == JobStatus.FINISHED:
+        description = f"{capitalize(queue_name)} job has finished."
+    elif job_status == JobStatus.FAILED:
+        reason = failed_job_reason(job)
+        if reason:
+            description = (
+                f"{capitalize(queue_name)} job failed with {reason.rstrip('.')}."
+            )
+        else:
+            description = (
+                f"{capitalize(queue_name)} job failed, "
+                "but no exception information was stored."
+            )
+    elif job_status == JobStatus.STARTED:
+        description = f"{capitalize(queue_name)} job in progress."
+    elif job_status == JobStatus.DEFERRED:
+        try:
+            preferred_job = job.dependency
+            description = f'{capitalize(queue_name)} job waiting for {preferred_job.status} job "{preferred_job.id}" to be processed.'
+        except NoSuchJobError:
+            description = (
+                f"{capitalize(queue_name)} job waiting for unknown job to be processed."
+            )
+    elif job_status == JobStatus.SCHEDULED:
+        description = (
+            f"{capitalize(queue_name)} job is scheduled to run at a later time."
+        )
+    elif job_status == JobStatus.STOPPED:
+        description = f"{capitalize(queue_name)} job has been stopped."
+    elif job_status == JobStatus.CANCELED:
+        description = f"{capitalize(queue_name)} job has been cancelled."
+    else:
+        description = f"{capitalize(queue_name)} job has an unknown status."
+
+    return description + f" {extra_message}" if extra_message else description
 
 
 def get_asset_or_sensor_from_ref(asset_or_sensor: dict):
@@ -118,7 +238,18 @@ def get_or_create_model(
             pass
 
     # See if the model already exists as a db row
-    model_query = select(model_class).filter_by(**filter_by_kwargs)
+    model_query = select(model_class)
+    for kw, arg in filter_by_kwargs.items():
+        model_attribute = getattr(model_class, kw)
+        if arg is None or not hasattr(model_attribute, "type"):
+            # A check for NULL, or a relationship, which filter_by knows how to handle
+            model_query = model_query.filter_by(**{kw: arg})
+        else:
+            # Bind the value as the column's own type, so the database reads it as it does when inserting,
+            # e.g. an ISO 8601 duration such as "PT1H" for an interval column, rather than comparing the column with text.
+            model_query = model_query.filter(
+                model_attribute == literal(arg, model_attribute.type)
+            )
     for kw, arg in filter_json_kwargs.items():
         model_query = model_query.filter(
             cast(getattr(model_class, kw), String) == cast(literal(arg, JSON()), String)
@@ -183,14 +314,19 @@ def hash_function_arguments(args, kwags):
     )  # concat two hashes
 
 
+# Seconds after which a job cache lock expires, in case the process holding it dies.
+JOB_CACHE_LOCK_TIMEOUT = 60
+# Seconds to wait for another call with the same arguments to finish creating its job.
+JOB_CACHE_LOCK_BLOCKING_TIMEOUT = 30
+
+
 def job_cache(queue: str):
     """
     To avoid recomputing the same task multiple times, this decorator checks if the function has already been called with the
     same arguments. Input arguments are hashed and stored as Redis keys with the values being the job IDs `input_arguments_hash:job_id`).
 
     The benefits of using redis to store the input arguments over a local cache, such as LRU Cache, are:
-    1) It will work in distributed environments (in computing clusters), where multiple workers will avoid repeating
-      work as the cache will be shared across them.
+    1) It will work in distributed environments (in computing clusters), where multiple workers will avoid repeating work as the cache will be shared across them.
     2) Cached calls are logged, which means that we can easily debug.
     3) Cache will still be there on restarts.
 
@@ -215,34 +351,60 @@ def job_cache(queue: str):
             # creating a hash from args and kwargs_for_hash
             args_hash = f"{queue}:{func.__name__}:{hash_function_arguments(args, kwargs_for_hash)}"
 
-            # check the redis connection for whether the key hash exists
-            if connection.exists(args_hash) and not force_new_job_creation:
-                current_app.logger.info(
-                    f"The function {func.__name__} has been called already with the same arguments. Skipping..."
+            # Hold a lock on this hash while checking the cache and creating the job,
+            # so that concurrent calls with the same arguments share one job, rather than each missing the cache and creating their own.
+            lock = connection.lock(
+                f"{args_hash}:lock",
+                timeout=JOB_CACHE_LOCK_TIMEOUT,
+                blocking_timeout=JOB_CACHE_LOCK_BLOCKING_TIMEOUT,
+            )
+            locked = lock.acquire()
+            if not locked:
+                current_app.logger.warning(
+                    f"Timed out waiting for another call to {func.__name__} with the same arguments; creating a job without the lock."
+                )
+            try:
+                # check the redis connection for a cached job ID (a single read, as the key can expire in between two)
+                cached_job_id = (
+                    None if force_new_job_creation else connection.get(args_hash)
+                )
+                if cached_job_id is not None:
+                    current_app.logger.info(
+                        f"The function {func.__name__} has been called already with the same arguments. Skipping..."
+                    )
+
+                    # get job id
+                    job_id = cached_job_id.decode()
+
+                    # check if the job exists and, if it doesn't, skip fetching and generate new job
+                    if Job.exists(job_id, connection=connection):
+                        job = Job.fetch(
+                            job_id, connection=connection
+                        )  # get job object from job id
+
+                        # requeue if failed and requeue flag is true
+                        if job.is_failed and requeue:
+                            job.requeue()
+
+                        return job  # returning the same job regardless of the status (SUCCESS, FAILED, ...)
+
+                # if the job description is new -> create job
+                job = func(*args, **kwargs)  # create a new job
+
+                # store function call in redis by mapping the hash of the function arguments to its job id
+                connection.set(
+                    args_hash,
+                    job.id,
+                    ex=current_app.config["FLEXMEASURES_JOB_CACHE_TTL"],
                 )
 
-                # get job id
-                job_id = connection.get(args_hash).decode()
-
-                # check if the job exists and, if it doesn't, skip fetching and generate new job
-                if Job.exists(job_id, connection=connection):
-                    job = Job.fetch(
-                        job_id, connection=connection
-                    )  # get job object from job id
-
-                    # requeue if failed and requeue flag is true
-                    if job.is_failed and requeue:
-                        job.requeue()
-
-                    return job  # returning the same job regardless of the status (SUCCESS, FAILED, ...)
-
-            # if the job description is new -> create job
-            job = func(*args, **kwargs)  # create a new job
-
-            # store function call in redis by mapping the hash of the function arguments to its job id
-            connection.set(
-                args_hash, job.id, ex=current_app.config["FLEXMEASURES_JOB_CACHE_TTL"]
-            )
+            finally:
+                if locked:
+                    try:
+                        lock.release()
+                    except LockError:
+                        # The lock expired while creating the job, so it is no longer ours to release.
+                        pass
 
             return job
 

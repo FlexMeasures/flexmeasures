@@ -17,6 +17,12 @@ We added an infrastructure that allows us to define computation pipelines and CL
 - ``flexmeasures show reporters``
 - ``flexmeasures add report``
 
+Reports can be queued for asynchronous processing with ``flexmeasures add report --as-job``.
+Run ``flexmeasures jobs run-worker --queue reporting`` to process these jobs. A one-off report
+can also be queued through ``POST /api/v3_0/assets/<id>/reports/trigger``. The caller needs read
+access to every input and configuration sensor and permission to record data on each output;
+outputs are limited to the asset in the URL and its descendants.
+
 The reporter classes we are designing are using pandas under the hood and can be sub-classed, allowing us to build new reporters from stable simpler ones, and even pipelines. Remember: re-use is developer power!
 
 We believe this infrastructure will become very powerful and enable FlexMeasures hosts and plugin developers to implement exciting new features.
@@ -69,6 +75,153 @@ This parameterizes the computation (from which sensors does data come from, whic
         "end" : "2023-01-03T00:00:00+00:00",
     }
 
+.. note::
+    In addition to filtering by specific data source IDs (``source`` / ``sources``), reporter input data can be filtered using:
+
+    - ``source_types``: list of source type names to include (e.g. ``["forecaster", "scheduler"]``)
+    - ``exclude_source_types``: list of source type names to exclude
+    - ``account_id``: list of account IDs to include only data from sources belonging to those accounts (a data source belongs to the organisation it records for, whether a user or a forecaster, scheduler or reporter recorded the data: see :ref:`data_source_filters`)
+
+    These correspond to the same filters available on ``Sensor.search_beliefs``.
+
+.. note::
+    An input entry can also clean the readings it asks for, before the report is computed, with the same ``lower``, ``upper`` and ``snap`` fields a forecaster's regressors and a flex-config sensor reference take (see :ref:`data_cleaning_on_input`).
+    This helps where a sensor records the occasional implausible value — a spike, or an error sentinel such as ``-9999`` — that would otherwise end up in the report:
+
+    .. code-block:: json
+
+        {
+            "input": [{"sensor": 1, "lower": "0 kW", "snap": {"0 kW": ["0 kW", "0.1 kW"]}}]
+        }
+
+    Snapping runs before clipping. Bounds without a unit are read in the unit of the sensor the input names, and bounds with a unit must be convertible to it, which is checked when the report is set up rather than when its data is read.
+
+
+Example: the measured aggregate of a device group
+---------------------------------------------------
+
+A site that is scheduled has already described its topology in its flex-config:
+which devices sit behind which piece of shared equipment (their ``group``), which sensor records each of them,
+which sign means consumption or production, and which sensor a group's aggregate belongs on.
+The ``AggregatorReporter`` can report the *measured* aggregate of such a group, so the report needs no topology of its own
+and cannot drift from the one the scheduler uses.
+
+Take a farm whose PV sits on two installations:
+
+.. code-block:: text
+
+    Farm (site, asset 1)
+    └── PV (asset 2)                  sensor 21 "PV production", MW, 15 min   <- the aggregate
+        ├── Roof PV (asset 3)         sensor 31 "power", kW, 15 min
+        └── Carport PV (asset 4)      sensor 41 "power", MW, 1 hour
+
+The flex-models stored on those assets are all the topology there is:
+
+.. code-block:: json
+
+    {"inflexible-production" : {"sensor" : 31}, "group" : {"asset" : 2}}
+
+.. code-block:: json
+
+    {"inflexible-production" : {"sensor" : 41}, "group" : {"asset" : 2}}
+
+.. code-block:: json
+
+    {"production" : {"sensor" : 21}}
+
+The report's configuration then names only the group:
+
+.. code-block:: json
+
+    {
+        "group" : {"asset" : 2}
+    }
+
+And its parameters only the period, with a belief horizon of zero to ask for realized values rather than forecasts:
+
+.. code-block:: json
+
+    {
+        "start" : "2026-06-01T00:00:00+02:00",
+        "end" : "2026-06-02T00:00:00+02:00",
+        "belief_horizon" : "PT0H"
+    }
+
+With the roof measuring 400 kW and the carport 0.15 MW, sensor 21 receives 0.55 MW for every quarter-hour:
+the roof's kilowatts are converted to megawatts, and the carport's hourly values are carried across each quarter of their hour.
+Adding a third installation means adding one flex-model entry with ``"group": {"asset": 2}``;
+the scheduler and this report both pick it up, with nothing to keep in sync.
+
+**Groups of groups.** A group's entry may itself join another group, which makes the groups a tree.
+A report over an outer group reaches the devices behind it, not the inner groups' own aggregate sensors:
+
+.. code-block:: text
+
+    Street (a group)                  sensor 11 "street PV", MW
+    └── House (a group of the street) sensor 21 "house total", MW
+        ├── House PV                  sensor 31 "power", kW
+        └── House heat pump           sensor 41 "power", kW
+
+.. code-block:: json
+
+    {"group" : {"asset" : <house>}}
+
+.. code-block:: json
+
+    {"group" : {"asset" : <street>}, "consumption" : {"sensor" : 21}}
+
+.. code-block:: json
+
+    {"inflexible-production" : {"sensor" : 31}, "group" : {"asset" : <house>}}
+
+.. code-block:: json
+
+    {"inflexible-consumption" : {"sensor" : 41}, "group" : {"asset" : <house>}}
+
+Reporting the street aggregates sensors 31 and 41, with the heat pump's consumption subtracted from the
+PV's production because the street records its aggregate under ``production``.
+Sensor 21 is the house's aggregate rather than a device, so it is not read, and no value is counted twice.
+
+**Narrowing a group.** A group is a piece of equipment, so it holds everything behind it.
+To report a category instead, filter its members:
+
+.. code-block:: json
+
+    {
+        "group" : {"asset" : <street>},
+        "members" : {"asset-type" : "solar"}
+    }
+
+That reports all the PV on the street, reaching into each house.
+The asset type says what a device *is*, which does not change when the way it is modelled changes,
+so a PV installation that later becomes curtailable stays in the aggregate.
+
+**Where members may sit.** A device joins a group through its flex-model entry, not through where it sits in the tree,
+so a group's members are looked for anywhere below the site, exactly as a scheduler of that site counts them.
+A PV installation hanging directly off the site, with ``"group": {"asset": <street>}``, is part of the street's aggregate.
+
+**Units and resolutions.** Values are converted to the unit of the output sensor at each sensor's *own* resolution,
+before being resampled to the output's resolution.
+That order matters for a conversion between a stock and a flow: a sensor recording 1 kWh every quarter of an hour is recording 4 kW,
+and treating its data as though it were hourly would report a quarter of the real power.
+Resampling then follows the quantity: an energy adds up over a longer event where a power averages over it,
+and a power recorded hourly holds through its hour when the output is finer.
+A sensor whose quantity the output sensor cannot express, such as a temperature onto a power sensor, is reported as an error
+rather than being added up.
+
+**Gaps.** A report aggregates whatever reported, so a meter that stops reporting does not take the whole aggregate down with it.
+In a report over a ``group``, an event that some members did not report is recorded under a data source of its own,
+whose ``missing-members`` names them, so a partial aggregate can always be told apart from a complete one.
+Once the missing data arrives, the next report that covers the event records the complete aggregate, which then takes precedence.
+So let a recurring report reach back further than its slowest member lags behind, for instance with a ``start-offset``.
+The asset's status page shows a yellow light for an aggregate that still leaves out members once it would count as stale, and links to them.
+Set ``skip-missing`` to ``false`` to report an event only when every sensor reported it.
+An event that *no* sensor reported is left out either way, and so is a gap when resampling,
+because an hour in which nothing was measured is not an hour in which nothing flowed.
+
+**A flex-config the report cannot read.** Resolving a group means reading the whole site's flex-config, so an invalid flex-model entry
+anywhere on the site stops the report, even on a device outside the group — a scheduler of that site would fail on it too.
+The error says so, and names the asset whose entry does not validate.
 
 
 Example: Profits & losses
@@ -115,3 +268,71 @@ Here, the ``ProfitOrLossReporter`` used as source (with Id 6) is the one we conf
 With the offsets, we control the timing ― we indicate that we want the new report to encompass the day of tomorrow (see Pandas offset strings).
 
 The report sensor will now store all costs which we know will be made tomorrow by the  schedule.
+
+.. _automating_reports:
+
+Automating reports
+--------------------
+
+Instead of computing reports one at a time, you can set up an *automation*: a recurring task defined on an asset, which queues reporting jobs on a cron schedule.
+See :ref:`automations`.
+
+
+.. _report_templates:
+
+Report templates
+--------------------
+
+FlexMeasures ships with prepared report templates: ready-made report definitions (a reporter class, a complete reporter config and a parameters skeleton),
+so you don't have to author a report definition from scratch. List them with:
+
+.. code-block:: bash
+
+    $ flexmeasures show report-templates
+
+    Name                    Reporter              Description
+    ----------------------  --------------------  -----------------------------------------------------------------------------------------------------------------------
+    aggregate-sensors       AggregatorReporter    Aggregate several power or energy sensors into one total, summing them, or subtracting those weighted -1.
+    clipped-values          PandasReporter        Sensor values clipped to a valid range, with out-of-range values pulled to the nearest bound.
+    daily-energy            PandasReporter        Daily energy total from a single power or energy sensor.
+    dynamic-tariff          PandasReporter        Dynamic electricity tariff, from the day-ahead price plus the energy tax and a supplier surcharge, with VAT added.
+    energy-costs            ProfitOrLossReporter  Energy costs over the reporting window, from a power/energy sensor and a consumption price sensor (costs are positive).
+    meter-readings-to-flow  PandasReporter        Flow per interval from the readings of a cumulative meter, with implausible flows left out.
+    regularise              PandasReporter        Irregular sensor readings put on a regular grid, interpolating between the readings around each grid point.
+    self-consumption        PandasReporter        Share of produced energy consumed on-site, from a production and a consumption sensor.
+    valid-range             PandasReporter        Sensor values within a valid range, with out-of-range values left out.
+
+Print a template in full (e.g. to pipe it to a file and edit it):
+
+.. code-block:: bash
+
+    $ flexmeasures show report-templates --name self-consumption > self-consumption.yml
+
+In a template's parameters skeleton, you fill in your own sensors by replacing the ``FILL_IN`` placeholders
+(a clear validation error points out any placeholders you left unfilled).
+A placeholder usually stands for one of your sensor IDs, but a template can leave another value to you as well,
+such as the bounds of the valid range in ``clipped-values``.
+The templates also recommend a rolling reporting window (``start-offset``/``end-offset`` fields, reporting on the previous day), for recurring use.
+
+You can pass a template directly to ``flexmeasures add report`` or ``flexmeasures add automation --type reporting`` with the ``--template`` option.
+The template then acts as defaults: an explicitly given ``--reporter`` and any top-level keys in your ``--config``/``--parameters`` files override it,
+and if you provide any timing fields yourself (``start``/``end``/offsets, in the parameters or as CLI options), the template's recommended timing fields are dropped.
+An automation only takes offsets, though: a fixed ``start`` or ``end`` would have every run report on the same period, so it is refused (see :ref:`automations`).
+Do not combine ``--template`` with ``--source``: an existing source already determines the reporter and its stored configuration.
+The self-consumption ratio is undefined for a reporting period without production, so the template leaves that period's value missing instead of reporting 0% or 100%.
+For example, this sets up a daily self-consumption report in which only the sensors needed to be filled in:
+
+.. code-block:: bash
+
+    $ echo "
+      input:
+        - name: production
+          sensor: 1
+        - name: consumption
+          sensor: 2
+      output:
+        - name: self-consumption
+          sensor: 3
+      " > parameters.yml
+    $ flexmeasures add automation --asset 3 --name "Daily self-consumption report" \
+        --cron "0 1 * * *" --type reporting --template self-consumption --parameters parameters.yml

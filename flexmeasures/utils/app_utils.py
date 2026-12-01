@@ -4,10 +4,6 @@ Utils for serving the FlexMeasures app
 
 from __future__ import annotations
 
-import os
-import sys
-import json
-
 import click
 from flask import Flask, current_app, redirect
 from flask.cli import FlaskGroup, with_appcontext
@@ -15,9 +11,67 @@ from flask_security import current_user
 import sentry_sdk
 from sentry_sdk.integrations.flask import FlaskIntegration
 from sentry_sdk.integrations.rq import RqIntegration
-from pkg_resources import get_distribution
 
+from flexmeasures import __version__ as fm_version
 from flexmeasures.app import create as create_app
+from flexmeasures.utils.sentry_utils import (
+    _make_sentry_daily_deduplicator,
+    _make_sentry_daily_rate_limiter,
+    _make_sentry_redis_connection,
+    _sentry_filter_notfound,
+)
+
+TEMPLATE_ASSETS_REQUIRED_MIGRATION = "4b0f2e9c1a6d"
+UNIQUE_VIOLATION = "23505"  # SQLSTATE.
+
+
+def provision_default_template_assets_on_startup(app: Flask) -> None:
+    """Provision starter template assets when startup settings and schema allow it."""
+    from flexmeasures.data import is_running_database_command
+
+    if is_running_database_command():
+        return
+
+    if (
+        not app.config.get("FLEXMEASURES_CREATE_TEMPLATE_ASSETS_ON_STARTUP", False)
+        or app.testing
+        or app.config.get("FLEXMEASURES_ENV") == "documentation"
+    ):
+        return
+
+    from flexmeasures.data.utils import database_schema_has_revision
+
+    if not database_schema_has_revision(app, TEMPLATE_ASSETS_REQUIRED_MIGRATION):
+        app.logger.info(
+            "Skipping startup template provisioning because the database schema is missing the required migration "
+            f"{TEMPLATE_ASSETS_REQUIRED_MIGRATION}."
+        )
+        return
+
+    from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
+
+    from flexmeasures.data import db
+    from flexmeasures.data.scripts.data_gen import provision_default_template_assets
+
+    try:
+        with app.app_context():
+            provision_default_template_assets(db)
+    except IntegrityError as exc:
+        # A unique violation means another process inserted the same rows first, e.g. one that does not take the provisioning lock yet.
+        # Any other integrity error is a bug in the provisioning, so we let it stop the app.
+        # psycopg2 exposes the SQLSTATE as pgcode, and psycopg 3 as sqlstate.
+        sqlstate = getattr(exc.orig, "sqlstate", None) or getattr(
+            exc.orig, "pgcode", None
+        )
+        if sqlstate != UNIQUE_VIOLATION:
+            raise
+        app.logger.info(
+            f"Skipping startup template provisioning, as another process provisioned first: {exc.orig}"
+        )
+    except (OperationalError, ProgrammingError) as exc:
+        app.logger.warning(
+            f"Skipping startup template provisioning due to an error: {exc}"
+        )
 
 
 @click.group(cls=FlaskGroup, create_app=create_app)
@@ -29,6 +83,52 @@ def flexmeasures_cli():
     # We use @app_context above, so things from the app setup are initialised
     # only once! This is crucial for Sentry, for example.
     pass
+
+
+def _sentry_attach_user_id(event, hint):
+    """Identify the user of a request by id only (no email address, username or IP address).
+
+    Also tag the event with the user's account id, and add links to the user's and the account's pages
+    on this platform. Following these links requires logging in to FlexMeasures,
+    so Sentry still holds no names or email addresses.
+    """
+    try:
+        from flask import has_request_context, url_for
+        from flask_login import current_user
+
+        if not (has_request_context() and current_user.is_authenticated):
+            return event
+        event["user"] = {"id": str(current_user.id)}
+        account_id = getattr(current_user, "account_id", None)
+        if account_id is not None:
+            event.setdefault("tags", {})["account_id"] = str(account_id)
+        links = {}
+        try:
+            links["user_page"] = url_for(
+                "UserCrudUI:get", id=current_user.id, _external=True
+            )
+            if account_id is not None:
+                links["account_page"] = url_for(
+                    "AccountCrudUI:get", account_id=account_id, _external=True
+                )
+        except Exception:  # noqa: B902 - e.g. no UI registered; the ids suffice
+            pass
+        if links:
+            event.setdefault("contexts", {})["flexmeasures"] = links
+    except Exception:  # noqa: B902 - never lose an error report over this
+        pass
+    return event
+
+
+def trust_proxies(app: Flask):
+    """Take the client address from X-Forwarded-For, as set by the number of proxies in FLEXMEASURES_TRUSTED_PROXIES."""
+    from werkzeug.middleware.proxy_fix import ProxyFix
+
+    number_of_proxies = int(app.config.get("FLEXMEASURES_TRUSTED_PROXIES") or 0)
+    if number_of_proxies > 0:
+        app.wsgi_app = ProxyFix(
+            app.wsgi_app, x_for=number_of_proxies, x_proto=0, x_host=0, x_port=0
+        )
 
 
 def init_sentry(app: Flask):
@@ -44,152 +144,59 @@ def init_sentry(app: Flask):
         )
         return
     app.logger.info("[FLEXMEASURES] Initialising Sentry ...")
+
+    # The filters run in order, so events dropped by an earlier filter do not count towards the daily rate limit.
+    filters = []
+    if app.config.get("FLEXMEASURES_DO_NOT_SEND_NOTFOUND_TO_SENTRY"):
+        filters.append(_sentry_filter_notfound)
+
+    redis_connection = _make_sentry_redis_connection(app)
+    filters.append(_make_sentry_daily_deduplicator(app, redis_connection))
+
+    daily_rate_limit = app.config.get("FLEXMEASURES_SENTRY_DAILY_RATE_LIMIT")
+    if daily_rate_limit is not None:
+        if (
+            isinstance(
+                daily_rate_limit, bool
+            )  # reject True/False explicitly (instances of int)
+            or not isinstance(daily_rate_limit, int)
+            or daily_rate_limit <= 0
+        ):
+            app.logger.warning(
+                "FLEXMEASURES_SENTRY_DAILY_RATE_LIMIT must be a positive integer "
+                "or None. Sentry events will be sent without rate limiting."
+            )
+        else:
+            filters.append(
+                _make_sentry_daily_rate_limiter(app, daily_rate_limit, redis_connection)
+            )
+
+    # Personal data (email addresses, usernames, IP addresses, cookies and headers) only goes to Sentry if the host opts in.
+    # Without it, we attach only the ids of the user and their account, and links to their pages on this platform.
+    sentry_config = dict(app.config["FLEXMEASURES_SENTRY_CONFIG"])
+    send_default_pii = bool(sentry_config.pop("send_default_pii", False))
+    if not send_default_pii:
+        filters.append(_sentry_attach_user_id)
+
+    def before_send(event, hint):
+        for event_filter in filters:
+            event = event_filter(event, hint)
+            if event is None:
+                break
+        return event
+
     sentry_sdk.init(
         dsn=sentry_dsn,
         integrations=[FlaskIntegration(), RqIntegration()],
         debug=app.debug,
-        release=f"flexmeasures@{get_distribution('flexmeasures').version}",
-        send_default_pii=True,  # user data (current user id, email address, username) is attached to the event.
+        release=f"flexmeasures@{fm_version}",
+        send_default_pii=send_default_pii,
         environment=app.config.get("FLEXMEASURES_ENV"),
-        **app.config["FLEXMEASURES_SENTRY_CONFIG"],
+        before_send=before_send if filters else None,
+        **sentry_config,
     )
     sentry_sdk.set_tag("mode", app.config.get("FLEXMEASURES_MODE"))
     sentry_sdk.set_tag("platform-name", app.config.get("FLEXMEASURES_PLATFORM_NAME"))
-
-
-def set_secret_key(app, filename="secret_key"):
-    """Set the SECRET_KEY or exit.
-
-    We first check if it is already in the config.
-
-    Then we look for it in environment var SECRET_KEY.
-
-    Finally, we look for `filename` in the app's instance directory.
-
-    If nothing is found, we print instructions
-    to create the secret and then exit.
-    """
-    secret_key = app.config.get("SECRET_KEY", None)
-    if secret_key is not None:
-        return
-    secret_key = os.environ.get("SECRET_KEY", None)
-    if secret_key is not None:
-        app.config["SECRET_KEY"] = secret_key
-        return
-    filename = os.path.join(app.instance_path, filename)
-    try:
-        app.config["SECRET_KEY"] = open(filename, "rb").read()
-    except IOError:
-        app.logger.error(
-            """
-        Error:  No secret key set.
-
-        You can add the SECRET_KEY setting to your conf file (this example works only on Unix):
-
-        echo "SECRET_KEY=\\"`python3 -c 'import secrets; print(secrets.token_hex(24))'`\\"" >> ~/.flexmeasures.cfg
-
-        OR you can add an env var:
-
-        export SECRET_KEY=xxxxxxxxxxxxxxx
-        (on windows, use "set" instead of "export")
-
-        OR you can create a secret key file (this example works only on Unix):
-
-        mkdir -p %s
-        head -c 24 /dev/urandom > %s
-
-        You can also use Python to create a good secret:
-
-        python -c "import secrets; print(secrets.token_urlsafe())"
-
-        """
-            % (os.path.dirname(filename), filename)
-        )
-
-        sys.exit(2)
-
-
-def log_totp_secrets_error_and_exit(app, filename):
-    app.logger.error(
-        """
-        ERROR: The file %s exists but does not contain a valid dictionary.
-
-        The correct format is:
-
-        {"1": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}
-
-        """
-        % (filename)
-    )
-    sys.exit(2)
-
-
-def set_totp_secrets(app, filename="totp_secrets"):
-    """Set the SECURITY_TOTP_SECRETS or exit.
-
-    We first check if it is already in the config.
-
-    Then we look for it in environment var SECURITY_TOTP_SECRETS.
-
-    Finally, we look for `filename` in the app's instance directory.
-
-    If nothing is found, we print instructions
-    to create the secret and then exit.
-    """
-    totp_secrets = app.config.get("SECURITY_TOTP_SECRETS", None)
-    if totp_secrets is not None:
-        return
-    totp_secrets = os.environ.get("SECURITY_TOTP_SECRETS", None)
-    if totp_secrets is not None:
-        try:
-            # Try to parse the string from the environment variable into a dictionary
-            app.config["SECURITY_TOTP_SECRETS"] = json.loads(totp_secrets)
-            return
-        except json.JSONDecodeError:
-            app.logger.error(
-                "Error: The environment variable SECURITY_TOTP_SECRETS is not valid JSON."
-            )
-            sys.exit(2)
-
-    filename = os.path.join(app.instance_path, filename)
-    try:
-        security_totp_secrets = open(filename, "r").read()
-        security_totp_secrets = json.loads(security_totp_secrets)
-
-        # Now check if it's a dictionary
-        if isinstance(security_totp_secrets, dict):
-            app.config["SECURITY_TOTP_SECRETS"] = security_totp_secrets
-        else:
-            log_totp_secrets_error_and_exit(app, filename)
-    except json.JSONDecodeError:
-        log_totp_secrets_error_and_exit(app, filename)
-    except (IOError, UnicodeDecodeError):
-        app.logger.error(
-            """
-        Error:  No SECURITY_TOTP_SECRETS set (required for two-factor authentication).
-
-        You can add the SECURITY_TOTP_SECRETS setting to your conf file (this example works only on Unix):
-
-        echo "SECURITY_TOTP_SECRETS={\\"1\\": \\"`python3 -c 'from passlib import totp; print(totp.generate_secret())'`\\"}" >> ~/.flexmeasures.cfg
-
-        OR you can add an env var:
-
-        export SECURITY_TOTP_SECRETS={"1": "xxxxxxxxxxxxxxx"}
-        (on windows, use "set" instead of "export")
-
-        OR you can create a secret key file (this example works only on Unix):
-
-        mkdir -p %s
-        echo "{\\"1\\": \\"$(head -c 24 /dev/urandom | base64)\\"}" > %s
-
-        You can also use Python to create a good secret:
-
-        python -c 'from passlib import totp; print(f"{{\\"1\\": \\"{totp.generate_secret()}\\"}}")'
-
-        """
-            % (os.path.dirname(filename), filename)
-        )
-        sys.exit(2)
 
 
 def root_dispatcher():

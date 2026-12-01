@@ -1,185 +1,179 @@
-{% macro show_tree(assets, current_asset_name) %}
-  <div class="container">
-    <div id="view"></div>
+{% macro show_tree(assets, current_asset_id) %}
+  <div class="container pb-4" style="position: relative;">
+    {# touch-action: none keeps the browser from scrolling/zooming the page
+       on touch gestures inside the tree, so one-finger drags pan the chart
+       and two-finger pinches zoom it. #}
+    <div id="view-scroll" style="width: 100%; height: 75vh; min-height: 500px; overflow-y: auto; overflow-x: hidden; touch-action: none; border-radius: 8px; border: 1px solid #e2e8f0; background-color: #f8fafc; box-shadow: inset 0 2px 4px 0 rgba(0,0,0,0.06);">
+      <div id="view-zoom" style="width: 100%; height: 100%; transform-origin: center center; transition: transform 0.12s ease;">
+        <div id="view" style="width: 100%; height: 100%;"></div>
+      </div>
+    </div>
+    <!-- Zoom controls (overlaid on the top-right of the tree) -->
+    <div class="btn-group btn-group-sm" role="group" aria-label="Zoom"
+         style="position: absolute; top: 12px; right: 24px; z-index: 5; box-shadow: 0 1px 4px rgba(0,0,0,0.15);">
+      <button type="button" id="treeZoomOut" class="btn btn-light border" title="Zoom out">&minus;</button>
+      <button type="button" id="treeZoomReset" class="btn btn-light border" title="Reset zoom">Reset</button>
+      <button type="button" id="treeZoomIn" class="btn btn-light border" title="Zoom in">+</button>
+    </div>
   </div>
 
+{% import "includes/vendor.html" as vendor %}
+{{ vendor.echarts() }}
+<script type="module">
+  import { buildAssetHierarchy, buildAssetTreeOption, clampZoom, ZOOM_STEP } from "{{ url_for('flexmeasures_ui.static', filename='js/asset-tree.js') }}?v={{ flexmeasures_version }}";
 
-<script type="text/javascript">
   window.onload = function(){
 
-  let assets = {{ assets | safe }};
-  let currentAssetName = '{{ current_asset_name | safe}}';
+      // tojson rather than the Python representation, so the list is valid JavaScript,
+      // and so an asset name cannot close this script element.
+      const { assetMap, rootNodes } = buildAssetHierarchy({{ assets | tojson }});
+      const currentAssetId = {{ current_asset_id | tojson }};
 
-  {# Vega Spec adapted from https://stackoverflow.com/a/76300309 #}
+      var scrollDom = document.getElementById('view-scroll');
+      var chartDom = document.getElementById('view');
+      // SVG renderer so the tree stays crisp when zoomed in.
+      var myChart = echarts.init(chartDom, null, { renderer: 'svg' });
 
+      // Current zoom level. Zoom is applied by RE-RENDERING the tree at a new
+      // scale (node sizes + layout margins) while the canvas stays a fixed size,
+      // so the tree shrinks/grows within the gray area like a map - the area
+      // itself never changes size.
+      var zoomFactor = 1;
 
-treeSpecs = {
-  "$schema": "https://vega.github.io/schema/vega/v5.json",
-  "width": 1000,
-  "height": 650,
-  "padding": 0,
-  "autosize": {"type": "fit", "resize": false},
-  "signals": [
-    {"name": "nodeWidth", "value": 240},
-    {"name": "nodeHeight", "value": 40},
-    {"name": "verticalNodeGap", "value": 10},
-    {"name": "horizontalNodeGap", "value": 60},
-    {"name": "currentAssetName", "value": currentAssetName},
-    {
-      "name": "scaledNodeHeight",
-      "update": "abs(nodeHeight/ max(span(ydom),height))*height"
-    },
-    {"name": "scaledNodeWidth", "update": "(nodeWidth / span(xdom)) * width"},
-    {"name": "xrange", "update": "[0, width]"},
-    {"name": "yrange", "update": "[0, height]"},
-    {"name": "scaledFont13", "update": "(30/ span(xdom))*width"},
-    {"name": "scaledLimit", "update": "(30/ span(xdom))*width"},
-    {
-      "name": "xdom",
-      "update": "slice(xext)",
-    },
-    {
-      "name": "ydom",
-      "update": "slice(yext)",
-    },
-  ],
-  "data": [
-    {
-      "name": "tree",
-      "values": assets,
-      "transform": [
-        {"type": "stratify", "key": "id", "parentKey": "parent"},
-        {
-          "type": "tree",
-          "method": "tidy",
-          "size": [{"signal": "nodeHeight * 0.1"},
-                   {"signal": "width"}
-          ],
-          "separation": {"signal": "true"},
-          "nodeSize" : [
-            {"signal": "nodeHeight+verticalNodeGap"},
-            {"signal": "nodeWidth+horizontalNodeGap"}
-
-        ],
-          "as": ["y", "x", "depth", "children"],
-        },
-        {"type": "extent", "field": "x", "signal": "xext"},
-        {"type": "extent", "field": "y", "signal": "yext"}
-      ]
-    },
-    {
-      "name": "links",
-      "source": "tree",
-      "transform": [
-        {"type": "treelinks", "signal": "upstream"},
-        {
-          "type": "linkpath",
-          "orient": "horizontal",
-          "shape": {"signal": "'diagonal'"},
-          "sourceY": {"expr": "scale('yscale', datum.source.y)"},
-          "sourceX": {"expr": "scale('xscale', datum.source.x)"},
-          "targetY": {"expr": "scale('yscale', datum.target.y)"},
-          "targetX": {"expr": "scale('xscale', datum.target.x)"}
-        }
-      ]
-    }
-  ],
-  "scales": [
-    {
-      "name": "xscale",
-      "zero": false,
-      "domain": {"signal": "xdom"},
-      "range": {"signal": "xrange"}
-    },
-    {
-      "name": "yscale",
-      "zero": false,
-      "domain": {"signal": "ydom"},
-      "range": {"signal": "yrange"}
-    }
-  ],
-  "marks": [
-    {
-      "type": "path",
-      "from": {"data": "links"},
-      "encode": {
-        "update": {"path": {"field": "path"}, "stroke": {"value": "#aaa"}}
+      // The layout itself lives in asset-tree.js.
+      function updateChart(animate) {
+        var viewportH = scrollDom.clientHeight;
+        // Keep the drawing canvas the SAME size as the gray container at
+        // every zoom level; zooming happens inside the canvas.
+        chartDom.style.height = viewportH + 'px';
+        myChart.resize();
+        myChart.setOption(buildAssetTreeOption(rootNodes, assetMap, {
+          width: chartDom.clientWidth || 1000,
+          viewportHeight: viewportH,
+          zoomFactor: zoomFactor,
+          currentAssetId: currentAssetId,
+          animate: animate,
+        }));
       }
-    },
-    {
-      "name": "node",
-      "description": "The Parent Node",
-      "type": "group",
-      "clip": false,
-      "from": {"data": "tree"},
-      "encode": {
-        "update": {
-          "x": {"field": "x", "scale": "xscale"},
-          "width": {
-            "signal": "datum.name === currentAssetName ? scaledNodeWidth * 1.1 : scaledNodeWidth"
-          },
-          "yc": {"field": "y", "scale": "yscale"},
-          "height": {
-            "signal": "datum.name === currentAssetName ? scaledNodeHeight * 1.1 : scaledNodeHeight"
-          },
-          "fill": {
-            "signal": "datum.name === currentAssetName ? 'gold' : datum.name === 'Add asset' ? 'green' : 'lightblue'"
-          },
-          "stroke": {
-            "signal": "datum.name === currentAssetName ? 'darkorange' : 'black'"
-          },
-          "strokeWidth": {
-            "signal": "datum.name === currentAssetName ? 4 : 1"
-          },
-          "cornerRadius": {"value": 5},
-          "href": {"signal": "datum.link"},
-          "tooltip": {"signal": "datum.tooltip"}
+
+      updateChart();
+
+      window.addEventListener('resize', function() {
+        myChart.resize();
+        updateChart();
+      });
+
+      // The tree can start out inside a hidden Bootstrap tab pane (e.g. when
+      // Location is the default tab), so it initializes against a 0x0
+      // container and lays out collapsed in the top-left corner. Re-layout
+      // once the Structure tab is actually shown and has real dimensions.
+      var structureTabEl = document.getElementById('structure-tab');
+      if (structureTabEl) {
+        structureTabEl.addEventListener('shown.bs.tab', function() {
+          myChart.resize();
+          updateChart();
+        });
+      }
+
+      myChart.on('click', function(params) {
+        if (params.data.link) {
+          window.location.href = params.data.link;
         }
-      },
-      "marks": [
-        {
-          "type": "text",
-          "interactive": false,
-          "name": "name",
-          "encode": {
-            "update": {
-              "x": {"signal": "(5/ span(xdom))*width + (scaledNodeWidth * 0.2)"},
-              "y": {"signal": "(5/ span(xdom))*width + (scaledNodeHeight * 0.15)"},
-              "fontWeight": {"value": "bold"},
-              "baseline": {"value": "line-top"},
-              "text": {"signal": "parent.name"},
-              "fontSize": {
-                "signal": "datum.name === currentAssetName ? scaledFont13 * 1.4 : scaledFont13"
-              },
-              "fill": {
-                "signal": "parent.name === currentAssetName ? 'black' : parent.name === 'Add asset' ? 'white' : 'darkblue'"
-              },
-              "limit": {"signal": "scaledNodeWidth-scaledLimit * 0.9 - (scaledNodeWidth * 0.2)"},
-              "font": {"value": "Calibri"},
-              "href": {"signal": "datum.link"},
-              "tooltip": {"signal": "parent.tooltip"}
-            }
+      });
+
+      // ===== Zoom controls =====
+      // Zoom re-renders the tree at a new scale (node sizes + layout margins)
+      // while the canvas stays a fixed size - so the tree shrinks/grows WITHIN
+      // the gray area (like a map), rather than the area itself changing size.
+      function setZoom(z, animate) {
+        zoomFactor = clampZoom(z);
+        updateChart(animate);
+      }
+      // Reset zoom AND any drag-pan offset (clear() drops the roam state).
+      function resetView() {
+        zoomFactor = 1;
+        myChart.clear();
+        updateChart();
+      }
+      document.getElementById('treeZoomIn').addEventListener('click', function() { setZoom(zoomFactor + ZOOM_STEP); });
+      document.getElementById('treeZoomOut').addEventListener('click', function() { setZoom(zoomFactor - ZOOM_STEP); });
+      document.getElementById('treeZoomReset').addEventListener('click', resetView);
+
+      // Double-click / double-tap on an empty spot resets the view as well.
+      // Implemented on zrender's 'click' (which also fires for taps) rather
+      // than 'dblclick', so it works on touch devices too. Nodes are
+      // excluded: a single click on a node already navigates away.
+      var lastBlankTap = 0;
+      myChart.getZr().on('click', function(e) {
+        if (e.target) { return; }
+        var now = Date.now();
+        if (now - lastBlankTap < 350) {
+          lastBlankTap = 0;
+          resetView();
+        } else {
+          lastBlankTap = now;
+        }
+      });
+
+      // Zoom on scroll while the cursor is inside the tree. The wheel drives
+      // the same zoomFactor as the +/- buttons; preventDefault() keeps the
+      // page itself from scrolling. Wheel deltas are coalesced per animation
+      // frame, since every zoom step re-renders the tree.
+      var pendingWheelDelta = 0, wheelRafScheduled = false;
+      scrollDom.addEventListener('wheel', function(e) {
+        e.preventDefault();
+        pendingWheelDelta += e.deltaY * (e.deltaMode === 1 ? 16 : 1);
+        if (!wheelRafScheduled) {
+          wheelRafScheduled = true;
+          requestAnimationFrame(function() {
+            var factor = Math.pow(1.0015, -pendingWheelDelta);
+            pendingWheelDelta = 0;
+            wheelRafScheduled = false;
+            setZoom(zoomFactor * factor, false);
+          });
+        }
+      }, { passive: false });
+
+      // Pinch-to-zoom on touch devices, driving the same zoomFactor as the
+      // wheel and the +/- buttons. Two-finger gestures are consumed here
+      // (together with touch-action: none on the container), so the browser
+      // doesn't zoom the page; one-finger drags stay with ECharts' roam
+      // panning.
+      var pinchStartDist = null, pinchStartZoom = null;
+      var pinchPending = null, pinchRafScheduled = false;
+      function touchDist(touches) {
+        var dx = touches[0].clientX - touches[1].clientX;
+        var dy = touches[0].clientY - touches[1].clientY;
+        return Math.sqrt(dx * dx + dy * dy) || 1;
+      }
+      scrollDom.addEventListener('touchstart', function(e) {
+        if (e.touches.length === 2) {
+          e.preventDefault();
+          pinchStartDist = touchDist(e.touches);
+          pinchStartZoom = zoomFactor;
+        }
+      }, { passive: false });
+      scrollDom.addEventListener('touchmove', function(e) {
+        if (pinchStartDist === null || e.touches.length !== 2) { return; }
+        e.preventDefault();
+        pinchPending = pinchStartZoom * (touchDist(e.touches) / pinchStartDist);
+        if (!pinchRafScheduled) {
+          pinchRafScheduled = true;
+          requestAnimationFrame(function() {
+            pinchRafScheduled = false;
+            if (pinchPending !== null) { setZoom(pinchPending, false); }
+          });
+        }
+      }, { passive: false });
+      ['touchend', 'touchcancel'].forEach(function(type) {
+        scrollDom.addEventListener(type, function(e) {
+          if (e.touches.length < 2) {
+            pinchStartDist = null;
+            pinchPending = null;
           }
-        },
-        {
-          "type": "image",
-          "encode": {
-            "update": {
-              "x": {"signal": "-(scaledNodeWidth * 0.001)"},
-              "y": {"signal": "-(scaledNodeHeight * 0.001)"},
-              "width": {"signal": "scaledNodeWidth * 0.002"},
-              "height": {"signal": "scaledNodeHeight * 0.002"},
-              "baseline": {"value": "line-top"},
-              "url": {"signal": "parent.icon"}
-            }
-          }
-        },
-      ]
-    }
-  ]
-}
-vegaEmbed("#view", treeSpecs, { renderer: "svg" })
-}
+        });
+      });
+    };
   </script>
 {% endmacro %}
 
@@ -201,5 +195,347 @@ vegaEmbed("#view", treeSpecs, { renderer: "svg" })
   {% endif %}
   {% endfor %}
   </tbody>
-</table>    
+</table>
+{% endmacro %}
+
+{% macro render_stored_secrets(stored_secrets) %}
+{% if stored_secrets %}
+{% set show_expiry = stored_secrets | selectattr("expires_at", "defined") | list %}
+<table class="table table-striped">
+  <thead>
+    <tr>
+      <th scope="col">Stored secret</th>
+      {% if show_expiry %}
+      <th scope="col">Expires</th>
+      {% endif %}
+    </tr>
+  </thead>
+  <tbody>
+    {% for secret in stored_secrets %}
+    <tr>
+      <td scope="row"><span class="font-monospace">{{ secret.path }}</span></td>
+      {% if show_expiry %}
+      <td>
+        {% if secret.expires_at is defined %}
+        <span title="{{ secret.expires_at.isoformat() }}">{{ secret.expires_at | naturalized_datetime }}</span>
+        {% endif %}
+      </td>
+      {% endif %}
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+{% endmacro %}
+
+{#
+  Render a button that opens the JSON attributes editor modal.
+  Call json_attributes_editor_modal() once on the same page to include the modal + JS.
+  Parameters:
+    modal_id:          unique HTML id for the modal (default "jsonAttributesModal")
+    label:             button label text
+    field_label:       optional form-field label rendered above the button
+    field_description: optional small description rendered below the label
+#}
+{% macro json_attributes_editor_button(modal_id="jsonAttributesModal", label="Custom attributes", field_label=None, field_description=None) %}
+{% if field_label %}
+<label class="form-label">{{ field_label }}</label>
+{% endif %}
+{% if field_description %}
+<small class="d-block mb-1" style="color: var(--gray);">{{ field_description }}</small>
+{% endif %}
+<button type="button"
+        class="btn btn-sm btn-secondary mt-2 w-100"
+        data-bs-toggle="modal"
+        data-bs-target="#{{ modal_id }}">
+  <i class="fa fa-pencil me-1"></i> {{ label }}
+</button>
+{% endmacro %}
+
+{#
+  Render the JSON attributes editor modal and its JavaScript.
+  Uses @json-editor/json-editor (https://github.com/json-editor/json-editor).
+  Parameters:
+    api_url:             full API PATCH URL for this entity
+    initial_attributes:  the current attributes dict (Jinja variable, will be tojson'd)
+    entity_name:         displayed in the modal title
+    modal_id:            must match the id passed to json_attributes_editor_button()
+
+  The modal has two tabs:
+    Form — schema-driven Bootstrap form (good for simple flat attributes)
+    JSON — raw editable textarea (type-accurate; authoritative on Save)
+
+  Active theme is read from FLEXMEASURES_JSONEDITOR_THEME config.
+  Available themes: "bootstrap5" (default), "bootstrap4", "bootstrap3",
+                    "tailwind", "spectre", "barebones", "html"
+#}
+{% macro json_attributes_editor_modal(api_url, initial_attributes, entity_name="", modal_id="jsonAttributesModal") %}
+{% set _theme = config.get("FLEXMEASURES_JSONEDITOR_THEME", "bootstrap5") %}
+<div class="modal fade fm-json-modal" id="{{ modal_id }}" tabindex="-1">
+  <div class="modal-dialog modal-xl modal-dialog-scrollable">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">
+          Edit Attributes{% if entity_name %} — {{ entity_name }}{% endif %}
+        </h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+
+      <div class="modal-body">
+        <ul class="nav nav-tabs mb-3" id="{{ modal_id }}Tabs" role="tablist">
+          <li class="nav-item" role="presentation">
+            <button class="nav-link active" data-bs-toggle="tab"
+                    data-bs-target="#{{ modal_id }}FormTab" role="tab">Form</button>
+          </li>
+          <li class="nav-item" role="presentation">
+            <button class="nav-link" data-bs-toggle="tab"
+                    data-bs-target="#{{ modal_id }}JsonTab" role="tab">JSON</button>
+          </li>
+        </ul>
+
+        <div class="tab-content">
+          {# Form tab — rendered by @json-editor/json-editor with selected theme #}
+          <div class="tab-pane fade show active" id="{{ modal_id }}FormTab" role="tabpanel">
+            <div id="{{ modal_id }}EditorContainer" class="fm-je-container"></div>
+          </div>
+
+          {# JSON tab — plain Bootstrap textarea; always type-accurate #}
+          <div class="tab-pane fade" id="{{ modal_id }}JsonTab" role="tabpanel">
+            <textarea id="{{ modal_id }}JsonTextarea"
+                      class="form-control font-monospace fm-json-textarea"
+                      rows="20"
+                      spellcheck="false"
+                      autocomplete="off"></textarea>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <small class="text-muted me-auto">
+          Save always uses the currently active tab.
+        </small>
+        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+        <button type="button" class="btn btn-success create-button" id="{{ modal_id }}SaveBtn">Save</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  var _modalId   = {{ modal_id | tojson }};
+  var _apiUrl    = {{ api_url  | tojson }};
+  var _theme     = {{ _theme   | tojson }};
+  var _startval  = {{ initial_attributes | tojson | safe }};
+  var _jeInstance = null;   /* @json-editor/json-editor instance        */
+  var _activeTab  = "form"; /* "form" | "json"                          */
+
+
+  /* ------------------------------------------------------------------ */
+  /* Initialise on first modal open                                       */
+  /* ------------------------------------------------------------------ */
+  document.getElementById(_modalId).addEventListener("shown.bs.modal", function () {
+    /* Always start on the Form tab */
+    var formTabEl = document.querySelector(
+      "#" + _modalId + "Tabs [data-bs-target='#" + _modalId + "FormTab']"
+    );
+    if (formTabEl) { bootstrap.Tab.getOrCreateInstance(formTabEl).show(); }
+    _activeTab = "form";
+    _initForm();
+    document.getElementById(_modalId + "JsonTextarea").value =
+      JSON.stringify(_startval, null, 2);
+  });
+
+  function _initForm() {
+    if (_jeInstance) {
+      _jeInstance.setValue(_startval);
+      return;
+    }
+    _jeInstance = new JSONEditor(
+      document.getElementById(_modalId + "EditorContainer"),
+      {
+        theme:    _theme,
+        iconlib:  "fontawesome4",        /* FA 4.7 is loaded in base.html    */
+        schema: {
+          type:  "object",
+          title: "\u200b",              /* zero-width space: truthy → avoids
+                                           the "root" label fallback          */
+          /*
+           * additionalProperties: {} lets @json-editor/json-editor render
+           * each existing key as a text input and provides a "+" button
+           * to add new keys.  All values are treated as strings in the
+           * form view; for non-string types use the JSON tab.
+           */
+          additionalProperties: {}
+        },
+        startval:                _startval,
+        disable_edit_json:       false,   /* also handled by the JSON tab          */
+        disable_collapse:        false,
+        no_additional_properties: false,
+        prompt_before_delete:    false,
+        enable_array_copy:       true     /* adds a Copy button per array item     */
+      }
+    );
+
+    /* Fix border-radius for lone buttons in .btn-group.
+     * @json-editor/json-editor places action buttons in a .btn-group but may
+     * leave hidden sibling elements in the DOM (e.g. collapse / edit-JSON
+     * buttons that are disabled via options).  Bootstrap's :not(:last-child)
+     * rule then flattens the wrong corners of the one visible button. */
+    var _editorEl = document.getElementById(_modalId + "EditorContainer");
+    _editorEl.querySelectorAll(".btn-group").forEach(function (grp) {
+      var visible = Array.from(grp.children).filter(function (el) {
+        return el.classList.contains("btn") &&
+               window.getComputedStyle(el).display !== "none";
+      });
+      if (visible.length === 1) {
+        visible[0].style.setProperty(
+          "border-radius", "var(--bs-btn-border-radius, 0.375rem)", "important"
+        );
+      }
+    });
+
+    /* Fix array copy: insert clone at index+1 instead of appending at end.
+     *
+     * The library's _createCopyButton handler has two bugs:
+     *   1. It appends the copy at the END of the array (e.push) instead of
+     *      inserting it after the source row.
+     *   2. It accesses schema.items.type without a null-guard, crashing when
+     *      items is undefined (arrays from additionalProperties: {}).
+     *
+     * Fix: register a capture-phase listener on the editor container.
+     * Capture fires BEFORE the button's own listener (bubble phase), so
+     * stopPropagation() here prevents the broken handler from running at all.
+     * Each editor container has data-schemapath set by json-editor; we use
+     * getEditor(path) to retrieve the array editor instance and splice. */
+    _editorEl.addEventListener("click", function (evt) {
+      var btn = evt.target.closest(".json-editor-btntype-copy");
+      if (!btn) { return; }
+      evt.preventDefault();
+      evt.stopPropagation();   /* block the library's own broken handler   */
+
+      var idx = parseInt(btn.getAttribute("data-i"), 10);
+
+      /* Walk up the DOM from the button to find the nearest ancestor whose
+       * editor returns an Array value — that is the array editor we need.
+       * btn.closest("[data-schemapath]") alone is not sufficient because the
+       * first match is the *item* editor container (e.g. root.tags.0), not
+       * the array editor container (e.g. root.tags). */
+      var arrayEditor = null;
+      var el = btn;
+      while (el && el !== _editorEl) {
+        el = el.parentElement;
+        if (!el || !el.getAttribute) { continue; }
+        var sp = el.getAttribute("data-schemapath");
+        if (!sp) { continue; }
+        var ed = _jeInstance.getEditor(sp);
+        if (ed && Array.isArray(ed.getValue())) {
+          arrayEditor = ed;
+          break;
+        }
+      }
+      if (!arrayEditor) { return; }
+
+      var vals = arrayEditor.getValue();
+
+      var copy = JSON.parse(JSON.stringify(vals[idx]));
+      vals.splice(idx + 1, 0, copy);
+      arrayEditor.setValue(vals);
+      if (arrayEditor.refreshValue) { arrayEditor.refreshValue(true); }
+      if (arrayEditor.onChange)     { arrayEditor.onChange(true); }
+    }, true /* capture phase */);
+  }  /* end _initForm */
+
+  /* ------------------------------------------------------------------ */
+  /* Tab-switch sync                                                      */
+  /* ------------------------------------------------------------------ */
+
+  /* show.bs.tab fires BEFORE Bootstrap moves focus.  Calling preventDefault()
+   * here cancels the switch entirely, keeping the user on the current tab. */
+  document.querySelectorAll(
+    "#" + _modalId + "Tabs [data-bs-toggle='tab']"
+  ).forEach(function (tab) {
+    tab.addEventListener("show.bs.tab", function (event) {
+      var target = event.target.getAttribute("data-bs-target");
+      /* Switching JSON → Form: textarea must contain valid JSON */
+      if (target === "#" + _modalId + "FormTab") {
+        try {
+          JSON.parse(document.getElementById(_modalId + "JsonTextarea").value);
+        } catch (e) {
+          event.preventDefault();
+          showToast("Invalid JSON — please fix errors before switching tabs.", "error");
+        }
+      }
+    });
+  });
+
+  /* shown.bs.tab fires AFTER Bootstrap completes the switch (only reached
+   * when show.bs.tab was not cancelled). */
+  document.querySelectorAll(
+    "#" + _modalId + "Tabs [data-bs-toggle='tab']"
+  ).forEach(function (tab) {
+    tab.addEventListener("shown.bs.tab", function (event) {
+      var target = event.target.getAttribute("data-bs-target");
+      if (target === "#" + _modalId + "JsonTab") {
+        /* Form → JSON: stringify current form values */
+        _activeTab = "json";
+        try {
+          var val = _jeInstance ? _jeInstance.getValue() : _startval;
+          document.getElementById(_modalId + "JsonTextarea").value =
+            JSON.stringify(val, null, 2);
+        } catch (e) {}
+      } else {
+        /* JSON → Form: parse textarea and push into form editor */
+        _activeTab = "form";
+        var parsed = JSON.parse(
+          document.getElementById(_modalId + "JsonTextarea").value
+        );
+        if (_jeInstance) { _jeInstance.setValue(parsed); }
+        _startval = parsed;
+      }
+    });
+  });
+
+  /* ------------------------------------------------------------------ */
+  /* Save                                                                 */
+  /* ------------------------------------------------------------------ */
+  document.getElementById(_modalId + "SaveBtn").addEventListener("click", function () {
+    var data;
+    try {
+      if (_activeTab === "json") {
+        data = JSON.parse(
+          document.getElementById(_modalId + "JsonTextarea").value
+        );
+      } else {
+        data = _jeInstance ? _jeInstance.getValue() : _startval;
+      }
+    } catch (e) {
+      showToast("Invalid JSON — please fix errors before saving.", "error");
+      return;
+    }
+
+    fetch(_apiUrl, {
+      method:  "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body:    JSON.stringify({ attributes: JSON.stringify(data) })
+    })
+    .then(function (r) { return r.json(); })
+    .then(function (resp) {
+      if (resp.id !== undefined) {
+        showToast("Attributes saved successfully!", "success");
+        bootstrap.Modal.getInstance(document.getElementById(_modalId)).hide();
+        _startval = data;
+      } else {
+        var msg =
+          (resp.message && resp.message.json &&
+           resp.message.json.attributes &&
+           resp.message.json.attributes[0])
+          || resp.message || "Save failed";
+        showToast("Error: " + msg, "error");
+      }
+    })
+    .catch(function (err) { showToast("Error: " + err, "error"); });
+  });
+}());
+</script>
 {% endmacro %}

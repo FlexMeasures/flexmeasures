@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from flask import current_app
 from flask_security.core import current_user
 from humanize import naturaldate, naturaltime
+import numpy as np
 import pandas as pd
 from pandas.tseries.frequencies import to_offset
 import pytz
@@ -62,6 +63,18 @@ def naive_utc_from(dt: datetime) -> datetime:
         return dt
     else:
         return dt.astimezone(pytz.utc).replace(tzinfo=None)
+
+
+def as_utc_isoformat(dt: datetime | None) -> str | None:
+    """Return an ISO-formatted UTC datetime string.
+
+    If dt is naive, assume it already represents UTC time.
+    """
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat()
 
 
 def tz_index_naively(
@@ -257,37 +270,6 @@ def get_first_day_of_next_month() -> datetime:
     return (datetime.now().replace(day=1) + timedelta(days=32)).replace(day=1)
 
 
-def forecast_horizons_for(resolution: str | timedelta) -> list[str] | list[timedelta]:
-    """Return a list of horizons that are supported per resolution.
-    Return values or of the same type as the input."""
-    if isinstance(resolution, timedelta):
-        resolution_str = timedelta_to_pandas_freq_str(resolution)
-    else:
-        resolution_str = resolution
-    horizons = []
-    if resolution_str in ("5T", "5min", "10T", "10min"):
-        horizons = ["1h", "6h", "24h"]
-    elif resolution_str in ("15T", "15min", "1h", "H"):
-        horizons = ["1h", "6h", "24h", "48h"]
-    elif resolution_str in ("24h", "D"):
-        horizons = ["24h", "48h"]
-    elif resolution_str in ("168h", "7D"):
-        horizons = ["168h"]
-    if isinstance(resolution, timedelta):
-        return [pd.to_timedelta(to_offset(h)) for h in horizons]
-    else:
-        return horizons
-
-
-def supported_horizons() -> list[timedelta]:
-    return [
-        timedelta(hours=1),
-        timedelta(hours=6),
-        timedelta(hours=24),
-        timedelta(hours=48),
-    ]
-
-
 def timedelta_to_pandas_freq_str(resolution: timedelta) -> str:
     return to_offset(resolution).freqstr
 
@@ -321,6 +303,19 @@ def duration_isoformat(duration: timedelta):
     # at least one component has to be there.
     repl = ret and "".join(ret) or "T0H"
     return re.sub("%P", repl, "P%P")
+
+
+def exact_duration_str(duration: timedelta) -> str:
+    """Say how long a duration is in whole hours or minutes, exactly, which a rounded duration such as humanize's would not.
+
+    For example, 6 hours is "6 hours" and 90 minutes is "90 minutes".
+    Seconds are left out.
+    """
+    minutes = int(duration.total_seconds() // 60)
+    if minutes % 60 == 0:
+        hours = minutes // 60
+        return "1 hour" if hours == 1 else f"{hours} hours"
+    return "1 minute" if minutes == 1 else f"{minutes} minutes"
 
 
 def determine_minimum_resampling_resolution(
@@ -361,6 +356,36 @@ def get_max_planning_horizon(resolution: timedelta) -> timedelta | None:
     return max_planning_horizon
 
 
+def _add_calendar_days(dt: pd.Timestamp, days: pd.offsets.Day) -> pd.Timestamp:
+    """Add days as calendar days, i.e. to the same local wall-clock time, also across a DST transition.
+
+    Where that wall-clock time is ambiguous or does not exist, add exactly 24 hours per day instead.
+    """
+    if dt.tz is None:
+        return dt + days
+    result = (dt.tz_localize(None) + days).tz_localize(
+        dt.tz, ambiguous="NaT", nonexistent="NaT"
+    )
+    if result is pd.NaT:
+        return dt + pd.Timedelta(days=days.n)
+    return result
+
+
+def _floor_on_wall_clock(dt: pd.Timestamp, freq: str) -> pd.Timestamp:
+    """Floor a timestamp on its local wall clock, e.g. to find the begin of its local day or hour.
+
+    Within the hour that occurs twice, the begin of the same occurrence is found,
+    and a day that begins in a DST gap begins when the gap ends.
+    """
+    if dt.tz is None:
+        return dt.floor(freq)
+    return (
+        dt.tz_localize(None)
+        .floor(freq)
+        .tz_localize(dt.tz, ambiguous=bool(dt.dst()), nonexistent="shift_forward")
+    )
+
+
 def apply_offset_chain(
     dt: pd.Timestamp | datetime, offset_chain: str
 ) -> pd.Timestamp | datetime:
@@ -369,6 +394,10 @@ def apply_offset_chain(
     An offset chain consist of multiple (pandas) offset strings separated by commas. Moreover,
     this function implements the offset string "DB", which stands for Day Begin, to
     get a date from a datetime, i.e. removing time details finer than a day.
+
+    Days are calendar days in the timestamp's own timezone,
+    so "1D,DB" is the start of the next local day, also across a DST transition.
+    Where the same wall-clock time a day later is ambiguous or does not exist, a day is exactly 24 hours.
 
     Args:
         dt (pd.Timestamp | datetime)
@@ -392,12 +421,18 @@ def apply_offset_chain(
     # Apply the offsets
     for offset in offset_chain.split(","):
         try:
-            _dt += to_offset(offset.strip())
+            pandas_offset = to_offset(offset.strip())
         except ValueError:
             if offset.strip().lower() == "db":  # db = day begin
-                _dt = _dt.floor("D")
+                _dt = _floor_on_wall_clock(_dt, "D")
             elif offset.strip().lower() == "hb":  # hb = hour begin
-                _dt = _dt.floor("h")
+                _dt = _floor_on_wall_clock(_dt, "h")
+            continue
+        if isinstance(pandas_offset, pd.offsets.Day):
+            # Before Pandas 3, a Day offset is a fixed 24 hours
+            _dt = _add_calendar_days(_dt, pandas_offset)
+        else:
+            _dt += pandas_offset
 
     # Return output in the same type as the input
     if isinstance(dt, datetime):
@@ -449,3 +484,16 @@ def to_utc_timestamp(value):
 
     # Return Unix timestamp (seconds since epoch)
     return value.timestamp()
+
+
+def truncated_integer_epochs(ns: np.ndarray, divisor: int) -> np.ndarray:
+    """Convert int64 nanosecond values to integer epoch units (ns / divisor),
+    truncating toward zero.
+
+    Note that floor division would round negative values with a remainder
+    (e.g. a belief horizon of -0.5s) away from zero instead, unlike
+    int(td.total_seconds()).
+    """
+    quotients, remainders = np.divmod(ns, divisor)
+    quotients[(remainders != 0) & (ns < 0)] += 1
+    return quotients

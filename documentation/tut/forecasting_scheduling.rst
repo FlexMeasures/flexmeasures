@@ -12,7 +12,7 @@ Let's take a look at how FlexMeasures users can access information from these se
 
 If you want to learn more about the actual algorithms used in the background, head over to :ref:`scheduling` and :ref:`forecasting`.
 
-.. note:: FlexMeasures comes with in-built scheduling algorithms. You can use your own algorithm, as well, see :ref:`plugin-customization`.
+.. note:: FlexMeasures comes with in-built scheduling algorithms. You can use your own algorithm, as well, see :ref:`plugin_customization`.
 
 
 Maintaining the queues
@@ -28,6 +28,7 @@ Start to run one worker for each kind of job (in a separate terminal):
 
    $ flexmeasures jobs run-worker --queue forecasting
    $ flexmeasures jobs run-worker --queue scheduling
+   $ flexmeasures jobs run-worker --queue ingestion
 
 
 You can also clear the job queues:
@@ -36,6 +37,7 @@ You can also clear the job queues:
 
    $ flexmeasures jobs clear-queue --queue forecasting
    $ flexmeasures jobs clear-queue --queue scheduling
+   $ flexmeasures jobs clear-queue --queue ingestion
 
 
 When the main FlexMeasures process runs (e.g. by ``flexmeasures run``), the queues of forecasting and scheduling jobs can be visited at ``http://localhost:5000/tasks/forecasting`` and ``http://localhost:5000/tasks/schedules``, respectively (by admins).
@@ -49,7 +51,7 @@ When forecasts and schedules have been generated, they should be visible at ``ht
 .. _how_queue_forecasting:
 
 How forecasting jobs are queued
-------------------
+-------------------------------
 
 A forecasting job is an order to create forecasts based on measurements.
 A job can be about forecasting one point in time or about forecasting a range of points.
@@ -104,9 +106,8 @@ There are two ways to queue a forecasting job:
    .. code-block:: json
 
        {
-         "start_date": "2025-01-01T00:00:00+00:00",
-         "start_predict_date": "2025-01-04T00:00:00+00:00",
-         "end_date": "2025-01-04T04:00:00+00:00"
+         "start": "2025-01-04T00:00:00+00:00",
+         "duration": "PT4H"
        }
 
    Example response:
@@ -139,7 +140,7 @@ There are two ways to queue a forecasting job:
 .. _how_queue_scheduling:
 
 How scheduling jobs are queued
-------------------
+------------------------------
 
 In FlexMeasures, a scheduling job is an order to plan optimised actions for flexible devices.
 It usually involves a linear program that combines a state of energy flexibility with forecasted data to draw up a consumption or production plan ahead of time.
@@ -147,9 +148,8 @@ It usually involves a linear program that combines a state of energy flexibility
 There are two ways to queue a scheduling job:
 
 First, we can add a scheduling job to the queue via the API.
-We already learned about the `[POST] /schedules/trigger <../api/v3_0.html#post--api-v3_0-assets-id-schedules-trigger>`_ endpoint in :ref:`posting_flex_states`, where we saw how to post a flexibility state (in this case, the state of charge of a battery at a certain point in time).
-
-Here, we extend that (storage) example with an additional target value, representing a desired future state of charge.
+The `[POST] /schedules/trigger <../api/v3_0.html#post--api-v3_0-assets-id-schedules-trigger>`_ endpoint accepts a flexibility state, such as the state of charge of a battery at a certain point in time.
+This storage example also includes a target value representing a desired future state of charge.
 
 .. code-block:: json
     :emphasize-lines: 6-11
@@ -176,6 +176,21 @@ If FlexMeasures receives this message, a scheduling job will be made and put int
 
 .. note:: Even without a target state of charge, FlexMeasures will create a scheduling job. The flexible device can then be used with more freedom to reach the system objective (e.g. buy power when it is cheap, store it, and sell back when it's expensive).
 
+.. note:: The API endpoint also accepts a ``resolution`` field to control the scheduling resolution. See :ref:`scheduling_resolution` for details on when and how to use custom resolutions. Example:
+
+    .. code-block:: json
+        :emphasize-lines: 3
+
+        {
+            "start": "2015-06-02T10:00:00+00:00",
+            "resolution": "PT1H",
+            "flex-model": {
+                "sensor": 15,
+                "soc-at-start": "12.1 kWh"
+            }
+        }
+
+
 
 A second way to add scheduling jobs is via the CLI, so this is available for people who host FlexMeasures themselves:
 
@@ -189,11 +204,64 @@ Here, the ``--as-job`` parameter makes the difference for queueing ― without i
 
 Run ``flexmeasures add schedule --help`` for more information.
 
+In the flex-context above, ``{"sensor": 2}`` is a *sensor reference*.
+A reference can also select the data of one source, name a fallback value, and clean the readings before the scheduler uses them: see :ref:`data_pipelining`.
+
+
+.. _scheduling_resolution:
+
+Scheduling resolution
+---------------------
+
+The ``--resolution`` parameter (available in both the CLI and API) controls how often the scheduler is allowed to change power setpoints in the resulting schedule. This can be useful for several scenarios:
+
+**When to use a custom resolution:**
+
+- **Reduce computational complexity**: Scheduling at a coarser resolution (e.g., hourly instead of every 15 minutes) can significantly speed up computation for long planning horizons.
+- **Match control system limitations**: Some devices or control systems can only adjust their setpoints at specific intervals (e.g., every hour), so a coarser scheduling resolution better matches operational reality.
+- **Trade off precision for speed**: When exact timing is less critical, a coarser resolution provides faster scheduling.
+
+**How it works:**
+
+When you specify a resolution, FlexMeasures computes the schedule at that granularity, but saves the results at the sensor's native ``event_resolution``. For example, if you schedule a battery with a 15-minute sensor resolution using ``--resolution PT1H``, the scheduler optimizes hourly decisions, but the resulting schedule is stored as four 15-minute values per hour (each having the same value for that hour).
+
+**Example:**
+
+.. code-block:: bash
+
+    $ flexmeasures add schedule --sensor 2 \
+        --start ${TOMORROW}T07:00+01:00 --duration PT12H \
+        --soc-at-start 50% \
+        --resolution PT2H \
+        --flex-model '{"soc-min": "50 kWh"}'
+
+This schedules the battery (sensor 2) with setpoints that can change every 2 hours, rather than every 15 minutes.
+
+**Important limitations:**
+
+.. warning::
+    The scheduling resolution must be a **multiple** of the sensor's ``event_resolution``. For example, if a sensor has a 15-minute resolution, valid scheduling resolutions include PT15M, PT30M, PT1H, PT2H, etc. Using PT20M would fail because it's not a multiple of PT15M.
+
+.. warning::
+    All data sources used in scheduling (like price sensors or inflexible device sensors) must have data available at resolutions that are **compatible** with your chosen scheduling resolution. Specifically:
+    
+    - If you schedule at PT2H resolution but price data is only available at PT1H resolution, the scheduler can aggregate the hourly prices to 2-hour blocks.
+    - However, if price data is only available at PT3H resolution, scheduling at PT2H will fail because PT3H cannot be neatly aggregated to PT2H intervals.
+    
+    In practice, this means data sources should have resolutions that are **equal to or finer than** the scheduling resolution, or at least be **exact divisors** of the scheduling resolution.
+
+**Default behavior:**
+
+If you don't specify ``--resolution``:
+
+- For **sensor scheduling** (``--sensor``): Uses the sensor's ``event_resolution``
+- For **asset scheduling** (``--asset``): Infers the resolution from the asset's device sensors (typically using the finest resolution among them)
+
 
 .. _getting_prognoses:
 
 Getting power forecasts (prognoses)
------------------
+-----------------------------------
 
 Prognoses (the USEF term used for power forecasts) are used by FlexMeasures to determine the best control signals to valorise on balancing opportunities.
 
@@ -224,9 +292,9 @@ This example requests a prognosis for 24 hours, with a rolling horizon of 6 hour
 .. _getting_schedules:
 
 Getting schedules (control signals)
------------------------
+-----------------------------------
 
-We saw above how FlexMeasures can create optimised schedules with control signals for flexible devices (see :ref:`posting_flex_states`). You can access the schedules via the `[GET] /schedules/<uuid> <../api/v3_0.html#get--api-v3_0-sensors-id-schedules-uuid>`_ endpoint. The URL then looks like this:
+After FlexMeasures creates an optimised schedule with control signals for flexible devices, you can access it via the `[GET] /schedules/<uuid> <../api/v3_0.html#get--api-v3_0-sensors-id-schedules-uuid>`_ endpoint. The URL then looks like this:
 
 .. code-block:: html
 
@@ -237,7 +305,8 @@ Schedules can be queried by their UUID for up to 1 week after they were triggere
 Afterwards, the exact schedule can still be retrieved through the `[GET] /sensors/<id>/data <../api/v3_0.html#get--api-v3_0-sensors-id-data>`_, using precise filter values for ``start``, ``prior`` and ``source``.
 Besides the UUID, the endpoint for retrieving schedules takes a sensor ID, which is the sensor ID of one of the power sensors that was referenced in the flex model.
 
-.. note:: If a ``state-of-charge`` sensor was referenced in the flex model (like in the example below), the scheduled state of charge can be retrieved using the same endpoint and UUID, but then using the state-of-charge sensor ID.
+.. note:: If a ``state-of-charge`` sensor was referenced in the flex model (like in the example below), FlexMeasures can both persist the scheduled state of charge on that sensor and, when ``soc-at-start`` is omitted, infer the starting state of charge from a recent sensor value near the schedule start. If no sufficiently recent state-of-charge value is available, the scheduling request will fail instead of silently assuming a state of charge, so stale SoC sensors are detected early.
+          The scheduled state of charge can then be retrieved using the same endpoint and UUID, but with the state-of-charge sensor ID.
 
           .. code-block:: json
               :emphasize-lines: 3

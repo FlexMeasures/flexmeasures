@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+from http import HTTPStatus
+import math
+
 import isodate
+import numpy as np
+import pandas as pd
 from datetime import datetime, timedelta
 
 from flexmeasures.data.services.sensors import (
@@ -12,99 +17,471 @@ from flask import current_app, url_for, request
 from flask_classful import FlaskView, route
 from flask_json import as_json
 from flask_security import auth_required, current_user
-from marshmallow import fields, Schema, ValidationError
+from marshmallow import fields, Schema, ValidationError, validates_schema
 import marshmallow.validate as validate
 from rq.job import Job, JobStatus, NoSuchJobError
-import timely_beliefs as tb
 from webargs.flaskparser import use_args, use_kwargs
-from sqlalchemy import delete, select, or_
+from sqlalchemy import delete, exists, select, or_
 
 from flexmeasures.api.common.responses import (
+    request_accepted_for_processing,
     request_processed,
     unrecognized_event,
+    unknown_forecast,
     unknown_schedule,
     unprocessable_entity,
     fallback_schedule_redirect,
 )
-from flexmeasures.api.common.utils.validators import (
-    optional_duration_accepted,
+from flexmeasures.api.common.schemas.utils import (
+    make_openapi_compatible,
+    SupportsLegacyFieldAliases,
 )
 from flexmeasures.api.common.schemas.sensor_data import (  # noqa F401
     SensorDataDescriptionSchema,
     GetSensorDataSchema,
+    GetSensorDataQuerySchema,
     PostSensorDataSchema,
+    PostSensorDataRequestSchema,
 )
 from flexmeasures.api.common.schemas.sensors import SensorId  # noqa F401
 from flexmeasures.api.common.schemas.users import AccountIdField
-from flexmeasures.api.common.utils.api_utils import (
-    job_status_description,
-    save_and_enqueue,
+from flexmeasures.api.common.rate_limiting import limit_triggers
+from flexmeasures.api.common.utils.api_utils import process_sensor_data_ingestion
+from flexmeasures.api.v3_0.utils import use_legacy_job_responses
+from flexmeasures.data.services.utils import job_status_description
+from flexmeasures.api.common.utils.deprecation_utils import (
+    _add_headers as add_deprecation_header,
 )
 from flexmeasures.auth.policy import check_access
+from flexmeasures.api.v3_0.jobs import check_job_read_access
 from flexmeasures.auth.decorators import permission_required_for_context
+from flexmeasures.auth.loaders import (
+    flex_context_loader,
+    flex_context_output_loader,
+    flex_model_loader,
+    flex_model_output_loader,
+)
 from flexmeasures.data import db
+from flexmeasures.data.models.annotations import (
+    AccountAnnotationRelationship,
+    Annotation,
+    GenericAssetAnnotationRelationship,
+    SensorAnnotationRelationship,
+    get_or_create_annotation,
+)
 from flexmeasures.data.models.audit_log import AssetAuditLog
 from flexmeasures.data.models.user import Account
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
-from flexmeasures.data.queries.utils import simplify_index
+from flexmeasures.data.queries.utils import id_prefix_filter, simplify_index
+from flexmeasures.data.schemas.annotations import AnnotationSchema
 from flexmeasures.data.schemas.sensors import (  # noqa F401
+    SensorReference,
     SensorSchema,
     SensorIdField,
     SensorDataFileSchema,
+    SensorDataFileRequestSchema,
 )
-from flexmeasures.data.schemas.times import AwareDateTimeField, PlanningDurationField
-from flexmeasures.data.schemas import AssetIdField
+from flexmeasures.data.schemas.times import (
+    AwareDateTimeField,
+    PlanningDurationField,
+    ResolutionField,
+)
+from flexmeasures.data.schemas import AssetIdField, SourceIdField
 from flexmeasures.api.common.schemas.search import SearchFilterField
-from flexmeasures.api.common.schemas.sensors import UnitField
+from flexmeasures.data.schemas.scheduling import (
+    GetScheduleSchema,
+    ScheduleSignConvention,
+)
+from flexmeasures.data.schemas.units import UnitField
 from flexmeasures.data.services.sensors import get_sensor_stats
+from flexmeasures.data.services.sensors import delete_sensor as delete_sensor_and_data
+from flexmeasures.data.services.sensors import sensor_contains_data
 from flexmeasures.data.services.scheduling import (
     create_scheduling_job,
     get_data_source_for_job,
 )
-from flexmeasures.utils.time_utils import duration_isoformat
+from flexmeasures.utils.time_utils import duration_isoformat, server_now
 from flexmeasures.utils.flexmeasures_inflection import join_words_into_a_list
+from flexmeasures.utils.unit_utils import convert_units
 from flexmeasures.data.models.forecasting import Forecaster
 from flexmeasures.data.services.data_sources import get_data_generator
+from flexmeasures.data.services.data_generators import (
+    annotation_sources,
+    check_annotation_source_access,
+)
 from flexmeasures.data.schemas.forecasting.pipeline import (
-    ForecasterParametersSchema,
+    ForecastingTriggerSchema,
 )
 
 # Instantiate schemes outside of endpoint logic to minimize response time
 sensors_schema = SensorSchema(many=True)
 sensor_schema = SensorSchema()
 partial_sensor_schema = SensorSchema(partial=True, exclude=["generic_asset_id"])
+annotation_schema = AnnotationSchema()
 
 
-class SensorKwargsSchema(Schema):
-    account = AccountIdField(data_key="account_id", required=False)
-    asset = AssetIdField(data_key="asset_id", required=False)
+def _build_reaction_response(
+    reaction_meta: dict,
+    values: pd.Series,
+    resolution: timedelta,
+    to_unit: str,
+    sign: int,
+    device: str,
+) -> list[dict]:
+    """Serialize the per-slot reaction rules of one device (stored in the job meta) for the schedule response.
+
+    The rules are stored at the scheduling resolution, while the values are served at the sensor's resolution.
+    Per served slot, the rules whose slots overlap it are gathered.
+    Where they all agree (the same react share, the same reference and identical bands) and the served value lies within that band,
+    that rule is served, with any band side within the rounding tolerance of the served value set to that value,
+    so the served value lies in its band exactly (a react-0 band becomes ``[v, v]``, a one-sided band starts at ``v``); otherwise the slot gets react 0, the mean of the gathered references, and the served value as its band,
+    since a mean of sub-slot plans has no single band to move within.
+    A sensor finer than the scheduling resolution gathers one rule per served slot, so only the band check applies.
+    Power values are converted from the stored unit to the unit of the served values, with their sign convention.
+    Every value is a finite number: the scheduler requires a power capacity for each device, so each band side is bounded.
+
+    :param reaction_meta:  Reaction rules of one device, as stored in the job meta.
+    :param values:         The served schedule values, indexed by slot start.
+    :param resolution:     Event resolution of the served schedule values.
+    :param to_unit:        Unit of the served schedule values.
+    :param sign:           Sign multiplier applied to power values (1 or -1).
+    :param device:         Name of the device, for the error raised on a non-finite value.
+    :returns:              One reaction object per served schedule value.
+    :raises ValueError:    When a stored rule value is not finite, or a served slot has no rule, which would be a scheduler bug.
+    """
+    rule_resolution = pd.Timedelta(isodate.parse_duration(reaction_meta["resolution"]))
+    rule_index = pd.date_range(
+        start=pd.Timestamp(reaction_meta["start"]),
+        periods=len(reaction_meta["react"]),
+        freq=rule_resolution,
+    )
+    rules = pd.DataFrame(
+        {
+            "react": reaction_meta["react"],
+            "reference": reaction_meta["reference"],
+            "band": pd.Series(reaction_meta["band"], index=rule_index, dtype=object),
+        },
+        index=rule_index,
+    )
+    from_unit = reaction_meta.get("unit", "MW")
+
+    def convert(power_values: list[float], slot: pd.Timestamp) -> list[float]:
+        """Convert a list of power values to the served unit and sign."""
+        converted = convert_units(
+            pd.Series(power_values, dtype=float),
+            from_unit=from_unit,
+            to_unit=to_unit,
+            event_resolution=resolution,
+        )
+        for value in converted:
+            if not math.isfinite(value):
+                raise ValueError(
+                    f"The reaction rule of {device} holds a non-finite value ({value}) for the slot starting at {slot}."
+                )
+        return [sign * float(value) for value in converted]
+
+    response_objects = []
+    for slot, value in values.items():
+        # The scheduler rounds the stored plan (to 6 decimals in the sensor's unit), while the rules keep full precision,
+        # so the served value may sit a rounding step off a band side that equals the plan; 1e-6 MW covers that step for power units down to kW.
+        band_tolerance = abs(convert([1e-6], slot)[0])
+        slot_start = pd.Timestamp(slot).tz_convert(rules.index.tz)
+        window = rules[
+            (rules.index < slot_start + resolution)
+            & (rules.index + rule_resolution > slot_start)
+        ]
+        if window.empty:
+            raise ValueError(
+                f"The reaction rules of {device} do not cover the slot starting at {slot}."
+            )
+        first = window.iloc[0]
+        agree = (
+            bool((window["react"] == first["react"]).all())
+            and bool(np.allclose(window["reference"], first["reference"]))
+            and all(band == first["band"] for band in window["band"])
+        )
+        if agree:
+            # A production-positive sign convention swaps the sides.
+            band = sorted(sorted(convert([lo, hi], slot)) for lo, hi in first["band"])
+            if any(
+                lo - band_tolerance <= value <= hi + band_tolerance for lo, hi in band
+            ):
+                # Snap a side within the rounding tolerance onto the served value, so the plan lies in its band exactly.
+                band = [
+                    [
+                        float(value) if abs(side - value) <= band_tolerance else side
+                        for side in power_range
+                    ]
+                    for power_range in band
+                ]
+                response_objects.append(
+                    {
+                        "reference": convert([first["reference"]], slot)[0],
+                        "react": float(first["react"]),
+                        "band": band,
+                    }
+                )
+                continue
+        response_objects.append(
+            {
+                "reference": convert([float(window["reference"].mean())], slot)[0],
+                "react": 0.0,
+                "band": [[float(value), float(value)]],
+            }
+        )
+    return response_objects
+
+
+def sensor_search_term_filter(term: str):
+    filters = [
+        Sensor.name.ilike(f"%{term}%"),
+        Account.name.ilike(f"%{term}%"),
+        GenericAsset.name.ilike(f"%{term}%"),
+    ]
+    if term.isdecimal():
+        filters.append(id_prefix_filter(Sensor.id, term))
+    return or_(*filters)
+
+
+REGRESSOR_CONFIG_FIELDS = {
+    "future-regressors": {
+        "schema_field_name": "future_regressors",
+        "label": "{'json': {'config': 'future-regressors'}}",
+    },
+    "past-regressors": {
+        "schema_field_name": "past_regressors",
+        "label": "{'json': {'config': 'past-regressors'}}",
+    },
+    "regressors": {
+        "schema_field_name": "regressors",
+        "label": "{'json': {'config': 'regressors'}}",
+    },
+}
+
+
+def _regressor_sensor(regressor: Sensor | SensorReference) -> Sensor:
+    """Return the sensor wrapped by a forecasting regressor reference."""
+    return regressor.sensor if isinstance(regressor, SensorReference) else regressor
+
+
+def _requested_sensor_id(regressor) -> int | None:
+    """Return the sensor id a regressor in the request JSON refers to, as an int.
+
+    The config schema accepts ids as ints or digit strings, alone or as ``{"sensor": <id>}``,
+    so all of these must be matched to the deserialized sensors.
+    """
+    if isinstance(regressor, dict):
+        regressor = regressor.get("sensor")
+    if isinstance(regressor, bool):
+        return None
+    if isinstance(regressor, int):
+        return regressor
+    if isinstance(regressor, str) and regressor.strip().isdigit():
+        return int(regressor.strip())
+    return None
+
+
+def regressors_loader(config: dict | None) -> dict[str, list[Sensor]]:
+    """Extract regressor sensors from the forecasting config for permission checking.
+
+    The request JSON is only used to report each sensor under the field it was named in.
+    Every sensor in the deserialized config is returned, also one that cannot be matched to the request.
+
+    :param config:  Deserialized forecasting config (output of TrainPredictPipelineConfigSchema),
+                    which already contains resolved Sensor objects for regressor fields.
+    :returns:       Mapping of request field name to referenced Sensor objects, or an empty
+                    dict if no config or no regressors are specified.
+    """
+    if not config:
+        return {}
+
+    sensors_by_id = {
+        sensor.id: sensor
+        for regressor_list in [
+            config.get("future_regressors", []),
+            config.get("past_regressors", []),
+            config.get("regressors", []),
+        ]
+        for sensor in [_regressor_sensor(regressor) for regressor in regressor_list]
+    }
+    request_config = (request.get_json(silent=True) or {}).get("config", {})
+    if not isinstance(request_config, dict):
+        request_config = {}
+
+    regressors_by_field = {}
+    for request_field_name, field_info in REGRESSOR_CONFIG_FIELDS.items():
+        if request_config:
+            requested = request_config.get(request_field_name, [])
+            if not isinstance(requested, list):
+                requested = [requested]
+            field_sensor_ids = [
+                _requested_sensor_id(regressor) for regressor in requested
+            ]
+            field_sensors = [
+                sensors_by_id[sensor_id]
+                for sensor_id in field_sensor_ids
+                if sensor_id in sensors_by_id
+            ]
+        else:
+            field_sensors = [
+                _regressor_sensor(regressor)
+                for regressor in config.get(field_info["schema_field_name"], [])
+            ]
+        if field_sensors:
+            regressors_by_field[field_info["label"]] = field_sensors
+
+    # Any deserialized regressor that was not matched to the request above is checked, too.
+    matched_ids = {
+        sensor.id for sensors in regressors_by_field.values() for sensor in sensors
+    }
+    unmatched = [
+        sensor
+        for sensor_id, sensor in sensors_by_id.items()
+        if sensor_id not in matched_ids
+    ]
+    if unmatched:
+        label = REGRESSOR_CONFIG_FIELDS["regressors"]["label"]
+        regressors_by_field[label] = regressors_by_field.get(label, []) + unmatched
+    return regressors_by_field
+
+
+# Create ForecasterParametersSchema OpenAPI compatible schema
+EXCLUDED_FORECASTING_FIELDS = [
+    # todo: hide these in the config schema instead
+    # "train_period",
+    # "max_training_period",
+    "sensor_to_save",
+]
+forecasting_trigger_schema_openAPI = make_openapi_compatible(ForecastingTriggerSchema)(
+    # partial=True,
+    exclude=EXCLUDED_FORECASTING_FIELDS
+    + ["sensor"],
+)
+
+
+class DeleteSensorAnnotationsSchema(Schema):
+    """Schema for the request body of the DELETE /sensors/<id>/annotations endpoint."""
+
+    source = SourceIdField(
+        required=False,
+        metadata=dict(
+            description="ID of the data source whose annotations to delete. If not provided, annotations from all sources are deleted.",
+        ),
+    )
+    start = AwareDateTimeField(
+        required=False,
+        metadata=dict(
+            description="Only delete annotations starting at or after this datetime (ISO 8601).",
+        ),
+    )
+    end = AwareDateTimeField(
+        required=False,
+        metadata=dict(
+            description="Only delete annotations ending at or before this datetime (ISO 8601).",
+        ),
+    )
+
+    @validates_schema
+    def validate_time_window(self, data, **kwargs):
+        """Validate that ``end`` is not before ``start``."""
+        start = data.get("start")
+        end = data.get("end")
+        if start is not None and end is not None and end < start:
+            raise ValidationError({"end": ["'end' must not be before 'start'."]})
+
+
+class DeleteSensorDataSchema(SupportsLegacyFieldAliases, Schema):
+    """Schema for the request body of the DELETE /sensors/<id>/data endpoint.
+
+    Validates that ``end`` is not before ``start``, and for non-instantaneous sensors,
+    that ``end`` is at least one sensor resolution later than ``start``.
+    The sensor must be provided via schema context (``context["sensor"]``).
+    ``until`` is still accepted in place of ``end``, as it was the name until v1.1.0.
+    """
+
+    legacy_field_aliases = {"until": "end"}
+
+    source = SourceIdField(
+        required=False,
+        metadata=dict(
+            description="ID of the data source to delete data for. If not provided, data from all sources is deleted.",
+        ),
+    )
+    start = AwareDateTimeField(
+        required=False,
+        metadata=dict(
+            description="Only delete data with event start at or after this datetime (ISO 8601).",
+        ),
+    )
+    end = AwareDateTimeField(
+        required=False,
+        metadata=dict(
+            description="Only delete data with event end at or before this datetime (ISO 8601). Formerly called `until`, which is still accepted.",
+        ),
+    )
+
+    @validates_schema
+    def validate_time_window(self, data, **kwargs):
+        """Validate start/end consistency against each other and the sensor resolution."""
+        start = data.get("start")
+        end = data.get("end")
+        if start is None or end is None:
+            return
+        if end < start:
+            raise ValidationError({"end": ["'end' must not be before 'start'."]})
+        sensor = self.context.get("sensor")
+        if sensor is not None:
+            resolution = sensor.event_resolution
+            if resolution > timedelta(0) and end < start + resolution:
+                raise ValidationError(
+                    {
+                        "end": [
+                            f"For a sensor with resolution {resolution}, 'end' must be"
+                            f" at least one resolution step ({resolution}) after 'start'."
+                        ]
+                    }
+                )
+
+
+class SensorKwargsSchema(SupportsLegacyFieldAliases, Schema):
+    legacy_field_aliases = {
+        "account_id": "account",
+        "asset_id": "asset",
+        "per_page": "per-page",
+    }
+
+    account = AccountIdField(data_key="account", required=False)
+    asset = AssetIdField(data_key="asset", required=False)
     include_consultancy_clients = fields.Boolean(required=False, load_default=False)
     include_public_assets = fields.Boolean(required=False, load_default=False)
     page = fields.Int(required=False, validate=validate.Range(min=1))
     per_page = fields.Int(
-        required=False, validate=validate.Range(min=1), load_default=10
+        data_key="per-page",
+        required=False,
+        validate=validate.Range(min=1),
+        load_default=10,
     )
-    filter = SearchFilterField(required=False)
+    filter = SearchFilterField(
+        required=False,
+        metadata=dict(
+            description="Return only sensors where a search term is present in the sensor name, account name, asset name, or is a prefix of the sensor ID.",
+        ),
+    )
     unit = UnitField(required=False)
 
 
-class TriggerScheduleKwargsSchema(Schema):
+class TriggerScheduleKwargsSchema(SupportsLegacyFieldAliases, Schema):
+    legacy_field_aliases = {
+        "force_new_job_creation": "force-new-job-creation",
+    }
+
     start_of_schedule = AwareDateTimeField(
         data_key="start",
         format="iso",
         required=True,
         metadata=dict(
             description="Start time of the schedule, in ISO 8601 datetime format.",
-            example="2026-01-15T10:00+01:00",
-        ),
-    )
-    belief_time = AwareDateTimeField(
-        format="iso",
-        data_key="prior",
-        metadata=dict(
-            description="The scheduler is only allowed to take into account sensor data that has been recorded prior to this [belief time](https://flexmeasures.readthedocs.io/latest/api/notation.html#tracking-the-recording-time-of-beliefs). "
-            "By default, the most recent sensor data is used. This field is especially useful for running simulations.",
             example="2026-01-15T10:00+01:00",
         ),
     )
@@ -115,8 +492,26 @@ class TriggerScheduleKwargsSchema(Schema):
             example="PT24H",
         ),
     )
+    resolution = ResolutionField(
+        metadata=dict(
+            description="The resolution of the requested schedule in ISO 8601 duration format. "
+            "This governs how often setpoints are allowed to change. "
+            "Note that the resulting schedule is still saved in the sensor resolution.",
+            example="PT2H",
+        )
+    )
+    belief_time = AwareDateTimeField(
+        format="iso",
+        data_key="prior",
+        metadata=dict(
+            description="The scheduler is only allowed to take into account sensor data that has been recorded prior to this [belief time](https://flexmeasures.readthedocs.io/latest/concepts/time-series-and-beliefs.html#beliefs-and-their-recording-time). "
+            "By default, the most recent sensor data is used. This field is especially useful for running simulations.",
+            example="2026-01-15T10:00+01:00",
+        ),
+    )
     flex_model = fields.Dict(
         data_key="flex-model",
+        load_default={},
         metadata=dict(
             description="The flex-model is validated according to the scheduler's `FlexModelSchema`.",
         ),
@@ -124,11 +519,13 @@ class TriggerScheduleKwargsSchema(Schema):
     flex_context = fields.Dict(
         required=False,
         data_key="flex-context",
+        load_default={},
         metadata=dict(
             description="The flex-context is validated according to the scheduler's `FlexContextSchema`.",
         ),
     )
     force_new_job_creation = fields.Boolean(
+        data_key="force-new-job-creation",
         required=False,
         metadata=dict(
             description="If True, this bypasses the cache that the server keeps for results of scheduling jobs. This cache helps prevents redundant computation when schedules with the exact same request parameters are triggered.",
@@ -176,13 +573,14 @@ class SensorAPI(FlaskView):
             Finally, you can use the `include_consultancy_clients` parameter to include sensors from accounts for which the current user account is a consultant.
             This is only possible if the user has the role of a consultant.
 
-            Only admins can use this endpoint to fetch sensors from a different account (by using the `account_id` query parameter).
+            Only admins can use this endpoint to fetch sensors from a different account (by using the `account` query parameter, legacy alias: `account_id`).
 
-            The `filter` parameter allows you to search for sensors by name or account name.
+            The `filter` parameter allows you to search for sensors by name, account name, asset name, or sensor ID prefix.
             The `unit` parameter allows you to filter by unit.
 
-            For the pagination of the sensor list, you can use the `page` and `per_page` query parameters, the `page` parameter is used to trigger
-            pagination, and the `per_page` parameter is used to specify the number of records per page. The default value for `page` is 1 and for `per_page` is 10.
+            For the pagination of the sensor list, you can use the `page` and `per-page` query parameters (legacy alias: `per_page`). If `page` is omitted,
+            all accessible sensors are returned, without pagination. If `page` is provided, the response is paginated, using `per-page` (default 10) to
+            specify the number of records per page.
 
           security:
             - ApiKeyAuth: []
@@ -315,20 +713,12 @@ class SensorAPI(FlaskView):
             .join(GenericAsset, Sensor.generic_asset_id == GenericAsset.id)
             .outerjoin(Account, GenericAsset.owner)
             .filter(filter_statement)
+            .order_by(Sensor.id)
         )
 
         if filter is not None:
             sensor_query = sensor_query.filter(
-                or_(
-                    *(
-                        or_(
-                            Sensor.name.ilike(f"%{term}%"),
-                            Account.name.ilike(f"%{term}%"),
-                            GenericAsset.name.ilike(f"%{term}%"),
-                        )
-                        for term in filter
-                    )
-                )
+                or_(*(sensor_search_term_filter(term) for term in filter))
             )
 
         if unit:
@@ -359,19 +749,22 @@ class SensorAPI(FlaskView):
 
     @route("<id>/data/upload", methods=["POST"])
     @use_args(
-        SensorDataFileSchema(), location="combined_sensor_data_upload", as_kwargs=True
+        SensorDataFileRequestSchema(),
+        location="combined_sensor_data_upload",
+        as_kwargs=True,
     )
     @permission_required_for_context(
-        "create-children",
-        ctx_arg_name="data",
-        ctx_loader=lambda data: data[0].sensor if data else None,
-        pass_ctx_to_loader=True,
+        "post-data",
+        ctx_arg_name="sensor",
     )
     def upload_data(
         self,
-        data: list[tb.BeliefsDataFrame],
+        sensor: Sensor,
+        uploaded_files: list,
         filenames: list[str],
         unit: str | None = None,
+        belief_time_measured_instantly: bool | None = None,
+        prior: datetime | None = None,
         **kwargs,
     ):
         """
@@ -384,10 +777,16 @@ class SensorAPI(FlaskView):
             The timestamp should be in ISO 8601 format.
             The value should be a numeric value.
 
+            By default, FlexMeasures records the data at the time of upload.
+            Set belief-time-measured-instantly to record each value when its event ended,
+            or set prior to record all values at that belief time (e.g. their original recording time, when moving historical data from another system).
+
             The unit has to be convertible to the sensor's unit.
             The resolution of the data has to match the sensor's required resolution, but
-            FlexMeasures will attempt to upsample lower resolutions.
+            FlexMeasures will attempt to resample compatible resolutions.
             The list of values may include null values.
+            The request body is limited by FLEXMEASURES_MAX_SENSOR_DATA_INGESTION_BYTES
+            (3 MiB by default).
 
           security:
             - ApiKeyAuth: []
@@ -404,6 +803,8 @@ class SensorAPI(FlaskView):
                   uploaded-files:
                     contentType: application/octet-stream
           responses:
+            202:
+              description: ACCEPTED
             200:
               description: PROCESSED
               content:
@@ -458,33 +859,56 @@ class SensorAPI(FlaskView):
               description: UNAUTHORIZED
             403:
               description: INVALID_SENDER
+            413:
+              description: PAYLOAD_TOO_LARGE
             422:
               description: UNPROCESSABLE_ENTITY
           tags:
             - Sensors
         """
-        sensor = data[0].sensor
-
         AssetAuditLog.add_record(
             sensor.generic_asset,
             f"Data from {join_words_into_a_list(filenames)} uploaded to sensor '{sensor.name}': {sensor.id}",
         )
-        response, code = save_and_enqueue(data)
+        files_for_job = []
+        for file in uploaded_files:
+            files_for_job.append(
+                dict(
+                    filename=file.filename,
+                    content_type=file.content_type,
+                    content=file.read(),
+                )
+            )
+        upload_data = {
+            "belief-time-measured-instantly": (
+                "on" if belief_time_measured_instantly else "off"
+            ),
+        }
+        if not belief_time_measured_instantly:
+            # Fix the belief time now, so data processed by a queued job is not believed later than its upload
+            upload_data["prior"] = (prior or server_now()).isoformat()
+        if unit is not None:
+            upload_data["unit"] = unit
+        response, code = process_sensor_data_ingestion(
+            sensor_id=sensor.id,
+            user_id=current_user.id,
+            uploaded_files=files_for_job,
+            upload_data=upload_data,
+            force_synchronous=use_legacy_job_responses(sensor.generic_asset),
+        )
         return response, code
 
     @route("/<id>/data", methods=["POST"])
     @use_args(
-        PostSensorDataSchema(),
+        PostSensorDataRequestSchema(),
         location="combined_sensor_data_description",
         as_kwargs=True,
     )
     @permission_required_for_context(
-        "create-children",
-        ctx_arg_name="bdf",
-        ctx_loader=lambda bdf: bdf.sensor,
-        pass_ctx_to_loader=True,
+        "post-data",
+        ctx_arg_name="sensor",
     )
-    def post_data(self, id: int, bdf: tb.BeliefsDataFrame):
+    def post_data(self, id: int, sensor: Sensor, sensor_data: dict):
         """
         .. :quickref: Data; Post sensor data
         ---
@@ -499,8 +923,10 @@ class SensorAPI(FlaskView):
             The sensor is the one with ID=1.
             The unit has to be convertible to the sensor's unit.
             The resolution of the data has to match the sensor's required resolution, but
-            FlexMeasures will attempt to upsample lower resolutions.
+            FlexMeasures will attempt to resample compatible resolutions.
             The list of values may include null values.
+            The request body is limited by FLEXMEASURES_MAX_SENSOR_DATA_INGESTION_BYTES
+            (3 MiB by default).
 
           security:
             - ApiAuthKey: []
@@ -522,6 +948,8 @@ class SensorAPI(FlaskView):
                       "duration": "PT1H"
                       "unit": "m³/h"
           responses:
+            202:
+              description: ACCEPTED
             200:
               description: PROCESSED
             400:
@@ -530,12 +958,19 @@ class SensorAPI(FlaskView):
               description: UNAUTHORIZED
             403:
               description: INVALID_SENDER
+            413:
+              description: PAYLOAD_TOO_LARGE
             422:
               description: UNPROCESSABLE_ENTITY
           tags:
             - Sensors
         """
-        response, code = save_and_enqueue(bdf)
+        response, code = process_sensor_data_ingestion(
+            sensor_id=sensor.id,
+            user_id=current_user.id,
+            sensor_data=sensor_data,
+            force_synchronous=use_legacy_job_responses(sensor.generic_asset),
+        )
         return response, code
 
     @route("/<id>/data", methods=["GET"])
@@ -556,10 +991,12 @@ class SensorAPI(FlaskView):
 
             Optional parameters:
 
-            - "resolution" (read [the docs about frequency and resolutions](https://flexmeasures.readthedocs.io/latest/api/notation.html#frequency-and-resolution))
-            - "horizon" (read [the docs about belief timing](https://flexmeasures.readthedocs.io/latest/api/notation.html#tracking-the-recording-time-of-beliefs))
+            - "resolution" (read [the docs about frequency and resolutions](https://flexmeasures.readthedocs.io/latest/concepts/time-series-and-beliefs.html#frequency-and-resolution))
+            - "horizon" (read [the docs about belief timing](https://flexmeasures.readthedocs.io/latest/concepts/time-series-and-beliefs.html#beliefs-and-their-recording-time))
             - "prior" (the belief timing docs also apply here)
-            - "source" (read [the docs about sources](https://flexmeasures.readthedocs.io/latest/api/notation.html#sources))
+            - "source" (filter by data source ID, read [the docs about sources](https://flexmeasures.readthedocs.io/latest/api/notation.html#sources))
+            - "source-account" (filter by the account ID linked to data sources)
+            - "source-type" (filter by data source type)
 
             An example query to fetch data for sensor with ID=1, for one hour starting June 7th 2021 at midnight, in 15 minute intervals, in m³/h:
 
@@ -576,7 +1013,7 @@ class SensorAPI(FlaskView):
               required: true
               schema: SensorId
             - in: query
-              schema: SensorDataTimingDescriptionSchema
+              schema: GetSensorDataQuerySchema
 
           responses:
             200:
@@ -599,17 +1036,44 @@ class SensorAPI(FlaskView):
         return dict(**response, **d), s
 
     @route("/<id>/schedules/trigger", methods=["POST"])
+    @limit_triggers()
     @use_kwargs(
         {"sensor": SensorIdField(data_key="id")},
         location="path",
     )
     @use_kwargs(TriggerScheduleKwargsSchema, location="json")
-    @permission_required_for_context("create-children", ctx_arg_name="sensor")
+    @permission_required_for_context("trigger-schedules", ctx_arg_name="sensor")
+    @permission_required_for_context(
+        "read",
+        ctx_arg_name="flex_model",
+        ctx_loader=flex_model_loader,
+        pass_ctx_to_loader=True,
+    )
+    @permission_required_for_context(
+        "read",
+        ctx_arg_name="flex_context",
+        ctx_loader=flex_context_loader,
+        pass_ctx_to_loader=True,
+    )
+    # The scheduler records results on output sensors, which takes more than read access.
+    @permission_required_for_context(
+        "create-children",
+        ctx_arg_name="flex_model",
+        ctx_loader=flex_model_output_loader,
+        pass_ctx_to_loader=True,
+    )
+    @permission_required_for_context(
+        "create-children",
+        ctx_arg_name="flex_context",
+        ctx_loader=flex_context_output_loader,
+        pass_ctx_to_loader=True,
+    )
     def trigger_schedule(
         self,
         sensor: Sensor,
         start_of_schedule: datetime,
         duration: timedelta,
+        resolution: timedelta | None = None,
         belief_time: datetime | None = None,
         flex_model: dict | None = None,
         flex_context: dict | None = None,
@@ -617,12 +1081,14 @@ class SensorAPI(FlaskView):
         **kwargs,
     ):
         """
-        .. :quickref: Schedules; Trigger scheduling job for one device
+        .. :quickref: Schedules; Trigger scheduling job for one device (deprecated)
         ---
         post:
-          summary: Trigger scheduling job for one device
+          summary: Trigger scheduling job for one device. Deprecated.
+
           description: |
-            Trigger FlexMeasures to create a schedule for this sensor.
+            Trigger FlexMeasures to create a schedule for this sensor. Deprecated - please use the [Assets scheduling endpoint](#/Assets/post_api_v3_0_assets__id__schedules_trigger) instead.
+
             The assumption is that this sensor is the power sensor on a flexible asset.
 
             In this request, you can describe:
@@ -644,6 +1110,9 @@ class SensorAPI(FlaskView):
             - Otherwise, it is set by the config setting `FLEXMEASURES_PLANNING_HORIZON`, which defaults to 48 hours.
             - If the flex-model contains targets that lie beyond the planning horizon, the length of the schedule is extended to accommodate them.
             - Finally, the schedule length is limited by the config setting `FLEXMEASURES_MAX_PLANNING_HORIZON`, which defaults to 2520 steps of the sensor's resolution. Targets that exceed the max planning horizon are not accepted.
+
+            The 'resolution' field governs how often setpoints are allowed to change.
+            Note that the resulting schedule is still saved in the sensor resolution.
 
             About the scheduling algorithm being used:
 
@@ -743,7 +1212,8 @@ class SensorAPI(FlaskView):
                           sensor: 9
                         production-price:
                           sensor: 10
-                        inflexible-device-sensors: [13, 14, 15]
+                        inflexible-consumption: [{sensor: 13}, {sensor: 14}]
+                        inflexible-production: [{sensor: 15}]
                         site-power-capacity: "100 kVA"
                         site-production-capacity: "80 kW"
                         site-consumption-capacity:
@@ -755,24 +1225,48 @@ class SensorAPI(FlaskView):
                         site-peak-consumption-price: "260 EUR/MW"
                         site-peak-production-price: "260 EUR/MW"
           responses:
-            200:
-              description: PROCESSED
+            202:
+              description: ACCEPTED (Scheduling job queued for processing)
               content:
                 application/json:
                   schema:
                     type: object
+                    properties:
+                      job:
+                        type: string
+                        description: UUID of the queued scheduling job (canonical field; use this).
+                      status:
+                        type: string
+                        enum: ["ACCEPTED"]
+                      message:
+                        type: string
+                      job-url:
+                        type: string
+                        format: uri
+                        description: URL to query the generic job status API.
+                      results-url:
+                        type: string
+                        format: uri
+                        description: URL to fetch the schedule results for this job once it is complete.
+                      schedule:
+                        type: string
+                        description: Legacy alias of `job`, kept for backward compatibility. Prefer `job`.
                   examples:
                     schedule_created:
                       summary: Schedule response
                       description: |
-                        This message indicates that the scheduling request has been processed without any error.
+                        This message indicates that the scheduling request has been accepted for processing (202 Accepted).
                         A scheduling job has been created with some Universally Unique Identifier (UUID),
                         which will be picked up by a worker.
+                        The given UUID is returned in the canonical `job` field.
                         The given UUID may be used to obtain the resulting schedule: see /sensors/<id>/schedules/<uuid>.
                       value:
-                        status: "PROCESSED"
+                        status: "ACCEPTED"
+                        job: "364bfd06-c1fa-430b-8d25-8f5a547651fb"
                         schedule: "364bfd06-c1fa-430b-8d25-8f5a547651fb"
-                        message: "Request has been processed."
+                        job-url: "/api/v3_0/jobs/364bfd06-c1fa-430b-8d25-8f5a547651fb"
+                        results-url: "/api/v3_0/sensors/3/schedules/364bfd06-c1fa-430b-8d25-8f5a547651fb"
+                        message: "Request has been accepted for processing."
             400:
               description: INVALID_DATA
             401:
@@ -786,12 +1280,22 @@ class SensorAPI(FlaskView):
           tags:
             - Sensors
         """
+
+        # Check if resolution is a multiple of the sensor resolution
+        if (
+            resolution is not None
+            and resolution % sensor.event_resolution != timedelta(0)
+        ):
+            raise ValidationError(
+                f"Resolution of {resolution} is incompatible with the sensor's required resolution of {sensor.event_resolution}."
+            )
+
         end_of_schedule = start_of_schedule + duration
         scheduler_kwargs = dict(
             asset_or_sensor=sensor,
             start=start_of_schedule,
             end=end_of_schedule,
-            resolution=sensor.event_resolution,
+            resolution=resolution or sensor.event_resolution,
             belief_time=belief_time,  # server time if no prior time was sent
             flex_model=flex_model,
             flex_context=flex_context,
@@ -802,6 +1306,7 @@ class SensorAPI(FlaskView):
                 **scheduler_kwargs,
                 enqueue=True,
                 force_new_job_creation=force_new_job_creation,
+                trigger={"origin": "API"},
             )
         except ValidationError as err:
             return unprocessable_entity(err.messages)
@@ -810,24 +1315,32 @@ class SensorAPI(FlaskView):
 
         db.session.commit()
 
-        response = dict(schedule=job.id)
-        d, s = request_processed()
-        return dict(**response, **d), s
+        # Keep legacy `schedule` key for backward compatibility; prefer `job`.
+        return request_accepted_for_processing(
+            job.id,
+            legacy_key="schedule",
+            job_results_url=url_for(
+                "SensorAPI:get_schedule", id=sensor.id, uuid=job.id
+            ),
+            status_code=(
+                200 if use_legacy_job_responses(sensor.generic_asset) else 202
+            ),
+        )
+
+    # mark endpoint as deprecated
+    trigger_schedule.after_request = lambda response: add_deprecation_header(response)
 
     @route("/<id>/schedules/<uuid>", methods=["GET"])
-    @use_kwargs(
-        {
-            "sensor": SensorIdField(data_key="id"),
-            "job_id": fields.Str(data_key="uuid"),
-        },
-        location="path",
-    )
-    @optional_duration_accepted(
-        timedelta(hours=6)
-    )  # todo: make this a Marshmallow field
+    @use_kwargs(GetScheduleSchema(), location="args_and_json")
     @permission_required_for_context("read", ctx_arg_name="sensor")
     def get_schedule(  # noqa: C901
-        self, sensor: Sensor, job_id: str, duration: timedelta, **kwargs
+        self,
+        sensor: Sensor,
+        job_id: str,
+        duration: timedelta,
+        unit: str | None = None,
+        sign_convention: str = ScheduleSignConvention.CONSUMPTION_POSITIVE,
+        **kwargs,
     ):
         """
         .. :quickref: Schedules; Get schedule for one device
@@ -840,6 +1353,27 @@ class SensorAPI(FlaskView):
             Optional fields:
 
             - "duration" (6 hours by default; can be increased to plan further into the future)
+            - "unit" (by default, the unit of the schedule is the sensor's unit; a compatible unit can be requested)
+            - "sign-convention" (controls how power values are signed in the response; see below)
+
+            **Sign convention**
+
+            By default (``sign-convention: consumption-positive``), the endpoint always returns schedules where
+            consumption is positive and production is negative, regardless of how the values are stored in the database.
+            This is the most common convention and matches the perspective of a consumer.
+
+            Set ``sign-convention: production-positive`` to flip the sign so that production is returned as
+            positive and consumption as negative. This matches the perspective of a producer.
+
+            Set ``sign-convention: wysiwyg`` (*what-you-see-is-what-you-get*) to return the values with the same sign
+            as database values and what is seen in UI charts. The values will indicate exactly what is stored,
+            which is itself determined by the sensor's ``consumption_is_positive`` attribute (if set)
+            or by the scheduler's default storage convention (production positive in the database).
+
+            **Constraint analysis**
+
+            For detailed constraint analysis (unmet and resolved constraints), use the
+            [GET /api/v3_0/jobs/<uuid>](#/Jobs/get_api_v3_0_jobs__uuid_) endpoint.
           security:
             - ApiKeyAuth: []
           parameters:
@@ -849,7 +1383,7 @@ class SensorAPI(FlaskView):
               description: ID of the sensor for which to retrieve the schedule.
               example: 5
               schema:
-                type: int
+                type: integer
             - in: path
               name: uuid
               required: true
@@ -871,6 +1405,31 @@ class SensorAPI(FlaskView):
               example: PT24H
               schema:
                 type: string
+            - in: query
+              name: unit
+              required: false
+              description: |
+                Unit of the schedule values to retrieve.
+                If omitted, the unit of the sensor is used.
+                The unit must be convertible from the sensor's unit.
+              example: kW
+              schema:
+                type: string
+            - in: query
+              name: sign-convention
+              required: false
+              description: |
+                Sign convention applied to power values in the response.
+                - ``consumption-positive`` (default): consumption is positive, production is negative.
+                - ``production-positive``: production is positive, consumption is negative.
+                - ``wysiwyg`` (*what-you-see-is-what-you-get*): sign of database values and as seen in UI charts.
+              example: consumption-positive
+              schema:
+                type: string
+                enum:
+                  - consumption-positive
+                  - production-positive
+                  - wysiwyg
           responses:
             200:
               description: PROCESSED
@@ -903,6 +1462,40 @@ class SensorAPI(FlaskView):
                         type: string
                         description: Unit of the schedule's values.
 
+                      reaction:
+                        type: array
+                        description: |
+                          Per-slot reaction rules, only present when the device's flex-model set ``react`` to true.
+                          Each object corresponds to one schedule value and describes how the device should react locally to a deviation at the connection.
+                          The price kink is the bend in the cost of the connection as a function of its net power, at 0 kW where importing costs the consumption price and exporting earns only the lower production price, or at a capacity that binds; the plan sits there, so a deviation there is best absorbed by the device.
+                          The client evaluates ``setpoint = clip(p - react * (m_uncontrolled - reference), band)``, with ``p`` the scheduled value and ``m_uncontrolled = meter - sum of the reacting devices' power``;
+                          ``m_uncontrolled - reference`` is the deviation from the balance point.
+                          Absorbing a deviation costs the device energy that nothing in the rules makes up for, so a controller following the rules must trigger a new schedule after absorbing, once the state of charge has drifted by a set amount from the plan, and in any case before a target.
+                          On a sensor coarser than the scheduling resolution, a slot whose sub-slot rules disagree, or whose value lies outside their band, gets react 0, the mean of the sub-slot references, and the value as its band.
+                          Values share the schedule's unit and sign convention, and every value is a finite number.
+                        items:
+                          type: object
+                          properties:
+                            reference:
+                              type: number
+                              description: The uncontrolled power the plan is balanced against. Usually the uncontrolled forecast the plan assumed; where a device's operation modes make the plan miss the price kink, the balance point, being the forecast shifted by the plan's miss (the negative of the planned device power where the plan holds the connection at zero, the capacity minus the planned device power where a capacity binds).
+                            react:
+                              type: number
+                              description: The share of the deviation from the balance point the device absorbs, from 0 (follow the plan) to 1 (absorb it one to one); 1 where the price kink is within the device's reach and its band is more than a single point. In a slot where the operation modes shape the plan, the deviation is non-zero even for a house exactly as forecast, and rounding the setpoint into the band brings it back to the plan. This version emits 0 or 1, shares in between are reserved for a later version.
+                            band:
+                              type: array
+                              description: |
+                                The power ranges the device may move within during this slot, as [min, max] pairs, being every range the plan leaves feasible, narrowed by the device's state-of-charge limits, hard and soft alike.
+                                Whether and when the device changes mode is the controller's policy; a reacting device rounds a value in a hole between two ranges to the edge on the side of its current mode.
+                                Off the kink (the plan's connection power is not at the kink, the plan's miss is not shaped by operation modes, and no capacity binds), the band only extends from the plan to the side that absorbs deviations towards the kink,
+                                so the device absorbs deviations that would push the connection across the kink, and follows the plan against deviations that push it further away.
+                                A deviation away from the kink then leaves a residual outside the band, which a controller may treat as a reason to re-plan (an expected band exit, not a failed rule).
+                                A band of a single point gives react 0, and a device with react 0 gets the single range [p, p].
+                              items:
+                                type: array
+                                items:
+                                  type: number
+
                       status:
                         type: string
                         enum: ["PROCESSED"]
@@ -922,8 +1515,29 @@ class SensorAPI(FlaskView):
                         start: "2015-06-02T10:00:00+00:00"
                         duration: "PT45M"
                         unit: "MW"
+            202:
+              description: Scheduling job status while the job is still running
+              content:
+                application/json:
+                  schema:
+                    type: object
+                    properties:
+                      status:
+                        type: string
+                        enum: ["QUEUED", "STARTED", "DEFERRED"]
+                        description: Processing status of the scheduling job.
+
+                      message:
+                        type: string
+                        description: Human-readable message about current job processing.
+                  examples:
+                    started:
+                      summary: Scheduling job is still running
+                      value:
+                        status: "STARTED"
+                        message: "The scheduling job is currently running."
             400:
-              description: INVALID_TIMEZONE, INVALID_DOMAIN, INVALID_UNIT, UNKNOWN_SCHEDULE, UNRECOGNIZED_CONNECTION_GROUP
+              description: INVALID_TIMEZONE, INVALID_DOMAIN, UNKNOWN_SCHEDULE, UNRECOGNIZED_CONNECTION_GROUP
             401:
               description: UNAUTHORIZED
             403:
@@ -947,6 +1561,8 @@ class SensorAPI(FlaskView):
             job = Job.fetch(job_id, connection=connection)
         except NoSuchJobError:
             return unrecognized_event(job_id, "job")
+        # The sensor in the URL is not enough: the job itself must concern something the user may read
+        check_job_read_access(job)
 
         if (
             not current_app.config.get("FLEXMEASURES_FALLBACK_REDIRECT")
@@ -962,7 +1578,12 @@ class SensorAPI(FlaskView):
                 return unrecognized_event(job.meta["fallback_job_id"], "fallback-job")
 
         scheduler_info = job.meta.get("scheduler_info", dict(scheduler=""))
-        scheduler_info_msg = f"{scheduler_info['scheduler']} was used."
+        # A job that never ran, such as one failed because a job earlier in its chain failed, used no scheduler to name
+        scheduler_info_msg = (
+            f"{scheduler_info['scheduler']} was used."
+            if scheduler_info["scheduler"]
+            else ""
+        )
 
         if job.is_finished:
             message = "A scheduling job has been processed with your job ID"
@@ -978,8 +1599,23 @@ class SensorAPI(FlaskView):
                     _external=True,
                 ),
             )
-        else:
+        elif job.is_failed:
             return unknown_schedule(job_status_description(job, scheduler_info_msg))
+        else:
+            job_status = job.get_status()
+            job_status_name = (
+                job_status.upper() if isinstance(job_status, str) else job_status.name
+            )
+            response = dict(
+                status=job_status_name,
+                message=job_status_description(job, scheduler_info_msg),
+            )
+            if use_legacy_job_responses(sensor.generic_asset):
+                return response, 400
+            return (
+                response,
+                202,
+            )
         schedule_start = job.kwargs["start"]
 
         data_source = get_data_source_for_job(job)
@@ -997,14 +1633,33 @@ class SensorAPI(FlaskView):
         )
 
         sign = 1
-        if sensor.measures_power and sensor.get_attribute(
-            "consumption_is_positive", True
-        ):
-            sign = -1
+        if sign_convention == ScheduleSignConvention.WYSIWYG:
+            # Return values without adjusting the sign of database values.
+            # No sign inversion: what's in the DB and what is seen in UI charts is what the caller receives.
+            pass
+        elif sensor.measures_power:
+            # Determine whether the database stores consumption as positive or negative.
+            db_consumption_is_positive = sensor.get_attribute(
+                "consumption_is_positive", False
+            )
+            if sign_convention == ScheduleSignConvention.CONSUMPTION_POSITIVE:
+                # Caller wants consumption positive. Invert if DB stores it as negative.
+                if not db_consumption_is_positive:
+                    sign = -1
+            elif sign_convention == ScheduleSignConvention.PRODUCTION_POSITIVE:
+                # Caller wants production positive. Invert if DB already stores consumption positive.
+                if db_consumption_is_positive:
+                    sign = -1
 
-        # For consumption schedules, positive values denote consumption. For the db, consumption is negative
+        # Apply sign to get the values in the requested convention
         consumption_schedule = sign * simplify_index(power_values)["event_value"]
         if consumption_schedule.empty:
+            # for not in-built schedulers, we are not sure if they would store time series in the db
+            if scheduler_info["scheduler"] not in [
+                "StorageScheduler",
+                "ProcessScheduler",
+            ]:
+                return dict(scheduler_info=scheduler_info), 200
             return unknown_schedule(
                 f"{message}, but the schedule was not found in the database. {scheduler_info_msg}"
             )
@@ -1016,18 +1671,67 @@ class SensorAPI(FlaskView):
         consumption_schedule = consumption_schedule[
             start : start + duration - resolution
         ]
+
+        # Convert to the requested unit if needed
+        if unit != sensor.unit:
+            consumption_schedule = convert_units(
+                consumption_schedule,
+                from_unit=sensor.unit,
+                to_unit=unit,
+                event_resolution=resolution,
+            )
+
         response = dict(
             values=consumption_schedule.tolist(),
             start=isodate.datetime_isoformat(start),
             duration=duration_isoformat(duration),
-            unit=sensor.unit,
+            unit=unit,
         )
 
+        # Optionally add per-slot reaction rules (opt-in via the flex-model field `react`),
+        # aligned with the served schedule values.
+        reaction_meta = (job.meta or {}).get("reaction_rules", {}).get(sensor.id)
+        if reaction_meta is not None:
+            response_sign = 1
+            if sensor.measures_power:
+                db_consumption_is_positive = sensor.get_attribute(
+                    "consumption_is_positive", False
+                )
+                # Stored rule values are consumption-positive (scheduler convention).
+                if sign_convention == ScheduleSignConvention.PRODUCTION_POSITIVE or (
+                    sign_convention == ScheduleSignConvention.WYSIWYG
+                    and not db_consumption_is_positive
+                ):
+                    response_sign = -1
+            response["reaction"] = _build_reaction_response(
+                reaction_meta,
+                values=consumption_schedule,
+                resolution=resolution,
+                to_unit=unit,
+                sign=response_sign,
+                device=str(sensor),
+            )
+
         d, s = request_processed(scheduler_info_msg)
-        return dict(scheduler_info=scheduler_info, **response, **d), s
+        response_body = dict(
+            scheduler_info=scheduler_info,
+            **response,
+            **d,
+        )
+        return (
+            response_body,
+            s,
+        )
 
     @route("/<id>", methods=["GET"])
-    @use_kwargs({"sensor": SensorIdField(data_key="id")}, location="path")
+    @use_kwargs(
+        {
+            "sensor": SensorIdField(
+                data_key="id", status_if_not_found=HTTPStatus.NOT_FOUND
+            )
+        },
+        location="path",
+    )
     @permission_required_for_context("read", ctx_arg_name="sensor")
     @as_json
     def fetch_one(self, id, sensor: Sensor):
@@ -1064,6 +1768,8 @@ class SensorAPI(FlaskView):
                         timezone: Europe/Amsterdam
                         event_resolution: PT15M
                         entity_address: ea1.2021-01.io.flexmeasures:fm1.14
+                        attributes:
+                          floor_datetimes_to_resolution: true
                         generic_asset_id: 1
                     power_sensor:
                       summary: A power sensor recording average consumption every 5 minutes.
@@ -1088,6 +1794,8 @@ class SensorAPI(FlaskView):
               description: UNAUTHORIZED
             403:
               description: INVALID_SENDER
+            404:
+              description: NOT_FOUND
             422:
               description: UNPROCESSABLE_ENTITY
           tags:
@@ -1099,7 +1807,7 @@ class SensorAPI(FlaskView):
     @route("", methods=["POST"])
     @use_args(sensor_schema)
     @permission_required_for_context(
-        "create-children",
+        "edit-sensors",
         ctx_arg_pos=1,
         ctx_arg_name="generic_asset_id",
         ctx_loader=GenericAsset,
@@ -1127,6 +1835,7 @@ class SensorAPI(FlaskView):
                       "event_resolution": "PT1H"
                       "unit": "kWh"
                       "generic_asset_id": 1
+                      "attributes": '{"floor_datetimes_to_resolution": false}'
           responses:
             201:
               description: New Sensor
@@ -1143,6 +1852,7 @@ class SensorAPI(FlaskView):
                         "entity_address": "ea1.2023-08.localhost:fm1.1"
                         "event_resolution": "PT1H"
                         "generic_asset_id": 1
+                        "attributes": '{"floor_datetimes_to_resolution": false}'
                         "timezone": "UTC"
                         "id": 2
             400:
@@ -1169,7 +1879,7 @@ class SensorAPI(FlaskView):
     @route("/<id>", methods=["PATCH"])
     @use_args(partial_sensor_schema)
     @use_kwargs({"sensor": SensorIdField(data_key="id")}, location="path")
-    @permission_required_for_context("update", ctx_arg_name="sensor")
+    @permission_required_for_context("edit-sensors", ctx_arg_name="sensor")
     @as_json
     def patch(self, sensor_data: dict, id: int, sensor: Sensor):
         """
@@ -1251,7 +1961,6 @@ class SensorAPI(FlaskView):
 
     @route("/<id>", methods=["DELETE"])
     @use_kwargs({"sensor": SensorIdField(data_key="id")}, location="path")
-    @permission_required_for_context("delete", ctx_arg_name="sensor")
     @as_json
     def delete(self, id: int, sensor: Sensor):
         """Delete a sensor given its identifier.
@@ -1282,34 +1991,33 @@ class SensorAPI(FlaskView):
             - Sensors
         """
 
-        """Delete time series data."""
-        db.session.execute(delete(TimedBelief).filter_by(sensor_id=sensor.id))
-
-        AssetAuditLog.add_record(
-            sensor.generic_asset, f"Deleted sensor '{sensor.name}': {sensor.id}"
-        )
-
+        check_access(sensor.generic_asset, "edit-sensors")
         sensor_name = sensor.name
-        AssetAuditLog.add_record(
-            sensor.generic_asset,
-            f"Deleted sensor '{sensor_name}': {id}",
-        )
-        db.session.execute(delete(Sensor).filter_by(id=sensor.id))
+        if sensor_contains_data(sensor):
+            check_access(sensor, "delete-data")
+        delete_sensor_and_data(sensor)
         db.session.commit()
         current_app.logger.info("Deleted sensor '%s'." % sensor_name)
         return {}, 204
 
     @route("/<id>/data", methods=["DELETE"])
     @use_kwargs({"sensor": SensorIdField(data_key="id")}, location="path")
-    @permission_required_for_context("delete", ctx_arg_name="sensor")
+    @permission_required_for_context("delete-data", ctx_arg_name="sensor")
     @as_json
-    def delete_data(self, id: int, sensor: Sensor):
+    def delete_data(
+        self,
+        id: int,
+        sensor: Sensor,
+    ):
         """
         .. :quickref: Sensors; Delete sensor data
         ---
         delete:
           summary: Delete sensor data
-          description: This endpoint deletes all data for a sensor.
+          description: >
+            This endpoint deletes data for a sensor.
+            Optionally, filter by source, start time and/or end time.
+            A missing source means all sources are deleted.
           security:
             - ApiKeyAuth: []
           parameters:
@@ -1318,6 +2026,11 @@ class SensorAPI(FlaskView):
               description: ID of the sensor to delete data for.
               required: true
               schema: SensorId
+          requestBody:
+            required: false
+            content:
+              application/json:
+                schema: DeleteSensorDataSchema
           responses:
             204:
               description: SENSOR_DATA_DELETED
@@ -1332,14 +2045,171 @@ class SensorAPI(FlaskView):
           tags:
             - Sensors
         """
-        db.session.execute(delete(TimedBelief).filter_by(sensor_id=sensor.id))
+        schema = DeleteSensorDataSchema()
+        schema.context = {"sensor": sensor}
+        try:
+            body = schema.load(request.get_json(silent=True) or {})
+        except ValidationError as e:
+            return unprocessable_entity(e.messages)
+
+        source = body.get("source")
+        start = body.get("start")
+        end = body.get("end")
+
+        query = delete(TimedBelief).where(TimedBelief.sensor_id == sensor.id)
+        if source is not None:
+            query = query.where(TimedBelief.source_id == source.id)
+        if start is not None:
+            query = query.where(TimedBelief.event_start >= start)
+        if end is not None:
+            # "end" means the event must end at or before this datetime.
+            # Event end = event_start + sensor.event_resolution, so the condition is:
+            #   event_start + resolution <= end  ⟺  event_start <= end - resolution
+            # For instantaneous sensors (resolution = 0) this becomes event_start <= end.
+            query = query.where(
+                TimedBelief.event_start <= end - sensor.event_resolution
+            )
+        db.session.execute(query)
+
+        audit_message = f"Deleted data for sensor '{sensor.name}': {sensor.id}"
+        if source is not None:
+            audit_message += f", source: {source.id}"
+        if start is not None:
+            audit_message += f", from: {start}"
+        if end is not None:
+            audit_message += f", until: {end}"
         AssetAuditLog.add_record(
             sensor.generic_asset,
-            f"Deleted data for sensor '{sensor.name}': {sensor.id}",
+            audit_message,
         )
         db.session.commit()
 
         return {}, 204
+
+    @route("/<id>/annotations", methods=["DELETE"])
+    @use_kwargs({"sensor": SensorIdField(data_key="id")}, location="path")
+    @permission_required_for_context("delete", ctx_arg_name="sensor")
+    @as_json
+    def delete_annotations(
+        self,
+        id: int,
+        sensor: Sensor,
+    ):
+        """
+        .. :quickref: Sensors; Delete sensor annotations
+        ---
+        delete:
+          summary: Delete sensor annotations
+          description: >
+            This endpoint deletes the annotations of a sensor.
+            Optionally, filter by source, start time and/or end time.
+            Only annotations that lie entirely between the start and end times are deleted.
+            An annotation that is also registered on another sensor, an asset or an account is only removed from this sensor.
+          security:
+            - ApiKeyAuth: []
+          parameters:
+            - name: id
+              in: path
+              description: ID of the sensor to delete annotations for.
+              required: true
+              schema: SensorId
+          requestBody:
+            required: false
+            content:
+              application/json:
+                schema: DeleteSensorAnnotationsSchema
+          responses:
+            200:
+              description: PROCESSED
+              content:
+                application/json:
+                  schema:
+                    type: object
+                    properties:
+                      message:
+                        type: string
+                      deleted:
+                        type: integer
+                        description: The number of annotations removed from the sensor.
+                  example:
+                    message: Deleted 2 annotations.
+                    deleted: 2
+            400:
+              description: INVALID_REQUEST, REQUIRED_INFO_MISSING, UNEXPECTED_PARAMS
+            401:
+              description: UNAUTHORIZED
+            403:
+              description: INVALID_SENDER
+            422:
+              description: UNPROCESSABLE_ENTITY
+          tags:
+            - Sensors
+            - Annotations
+        """
+        try:
+            body = DeleteSensorAnnotationsSchema().load(
+                request.get_json(silent=True) or {}
+            )
+        except ValidationError as e:
+            return unprocessable_entity(e.messages)
+
+        source = body.get("source")
+        start = body.get("start")
+        end = body.get("end")
+
+        query = select(Annotation.id).join(
+            SensorAnnotationRelationship,
+            SensorAnnotationRelationship.annotation_id == Annotation.id,
+        )
+        query = query.where(SensorAnnotationRelationship.sensor_id == sensor.id)
+        if source is not None:
+            query = query.where(Annotation.source_id == source.id)
+        if start is not None:
+            query = query.where(Annotation.start >= start)
+        if end is not None:
+            query = query.where(Annotation.end <= end)
+        annotation_ids = db.session.scalars(query).all()
+
+        if annotation_ids:
+            # Unlink the annotations from this sensor, then delete those no longer registered anywhere.
+            db.session.execute(
+                delete(SensorAnnotationRelationship).where(
+                    SensorAnnotationRelationship.sensor_id == sensor.id,
+                    SensorAnnotationRelationship.annotation_id.in_(annotation_ids),
+                )
+            )
+            db.session.execute(
+                delete(Annotation).where(
+                    Annotation.id.in_(annotation_ids),
+                    ~exists().where(
+                        SensorAnnotationRelationship.annotation_id == Annotation.id
+                    ),
+                    ~exists().where(
+                        GenericAssetAnnotationRelationship.annotation_id
+                        == Annotation.id
+                    ),
+                    ~exists().where(
+                        AccountAnnotationRelationship.annotation_id == Annotation.id
+                    ),
+                )
+            )
+            db.session.expire(sensor, ["annotations"])
+
+            audit_message = f"Deleted {len(annotation_ids)} annotation(s) for sensor '{sensor.name}': {sensor.id}"
+            if source is not None:
+                audit_message += f", source: {source.id}"
+            if start is not None:
+                audit_message += f", from: {start}"
+            if end is not None:
+                audit_message += f", until: {end}"
+            AssetAuditLog.add_record(sensor.generic_asset, audit_message)
+        db.session.commit()
+
+        n = len(annotation_ids)
+        return {
+            "message": f"Deleted {n} annotation{'' if n == 1 else 's'}.",
+            "deleted": n,
+        }, 200
 
     @route("/<id>/stats", methods=["GET"])
     @use_kwargs({"sensor": SensorIdField(data_key="id")}, location="path")
@@ -1348,6 +2218,7 @@ class SensorAPI(FlaskView):
             "sort_keys": fields.Boolean(data_key="sort", load_default=True),
             "event_start_time": fields.Str(load_default=None),
             "event_end_time": fields.Str(load_default=None),
+            "fresh": fields.Boolean(load_default=False),
         },
         location="query",
     )
@@ -1360,13 +2231,17 @@ class SensorAPI(FlaskView):
         event_start_time: str,
         event_end_time: str,
         sort_keys: bool,
+        fresh: bool,
     ):
         """
         .. :quickref: Sensors; Get sensor stats
         ---
         get:
           summary: Get sensor stats
-          description: This endpoint fetches sensor stats for all the historical data.
+          description: |
+            This endpoint fetches sensor stats for all the historical data.
+            Stats are reported per data source that recorded data for this sensor.
+            When more than one source recorded data, an extra "All sources" entry summarises them together.
           security:
             - ApiKeyAuth: []
           parameters:
@@ -1387,8 +2262,13 @@ class SensorAPI(FlaskView):
                 type: string
                 format: date-time
             - in: query
-              name: sort_keys
-              description: Whether to sort the stats by keys.
+              name: sort
+              description: Whether to sort the stats by keys (defaults to true).
+              schema:
+                type: boolean
+            - in: query
+              name: fresh
+              description: Whether to compute fresh data, bypassing any cached results (defaults to false).
               schema:
                 type: boolean
           responses:
@@ -1401,6 +2281,15 @@ class SensorAPI(FlaskView):
                       summary: Successful response
                       description: A successful response with sensor stats
                       value:
+                        "All sources":
+                          "First event start": "2015-06-02T10:00:00+00:00"
+                          "Last event end": "2015-10-03T10:00:00+00:00"
+                          "Last recorded": "2015-10-03T10:02:24+00:00"
+                          "Min value": 0.0
+                          "Max value": 120.0
+                          "Mean value": 55.0
+                          "Sum over values": 1100.0
+                          "Number of values": 20
                         "some data source":
                           "First event start": "2015-06-02T10:00:00+00:00"
                           "Last event end": "2015-10-02T10:00:00+00:00"
@@ -1409,6 +2298,15 @@ class SensorAPI(FlaskView):
                           "Max value": 100.0
                           "Mean value": 50.0
                           "Sum over values": 500.0
+                          "Number of values": 10
+                        "some other data source":
+                          "First event start": "2015-07-02T10:00:00+00:00"
+                          "Last event end": "2015-10-03T10:00:00+00:00"
+                          "Last recorded": "2015-10-03T10:02:24+00:00"
+                          "Min value": 10.0
+                          "Max value": 120.0
+                          "Mean value": 60.0
+                          "Sum over values": 600.0
                           "Number of values": 10
             400:
               description: INVALID_REQUEST, REQUIRED_INFO_MISSING, UNEXPECTED_PARAMS
@@ -1421,17 +2319,26 @@ class SensorAPI(FlaskView):
           tags:
             - Sensors
         """
-
         return (
-            get_sensor_stats(sensor, event_start_time, event_end_time, sort_keys),
+            get_sensor_stats(
+                sensor,
+                event_start_time,
+                event_end_time,
+                sort_keys,
+                from_cache=not fresh,
+            ),
             200,
         )
 
     @route("/<id>/status", methods=["GET"])
     @use_kwargs({"sensor": SensorIdField(data_key="id")}, location="path")
+    @use_kwargs(
+        {"asset": AssetIdField(data_key="asset", required=False, load_default=None)},
+        location="query",
+    )
     @permission_required_for_context("read", ctx_arg_name="sensor")
     @as_json
-    def get_status(self, id, sensor):
+    def get_status(self, id, sensor, asset=None):
         """
         .. :quickref: Data; Get status of sensor data
         ---
@@ -1440,6 +2347,7 @@ class SensorAPI(FlaskView):
           description: |
             This endpoint fetches the current status of data for the specified sensor.
             The status includes information about the sensor data's status, staleness and resolution.
+            Data that is not stale may still be incomplete, in which case the status says what it leaves out (see the examples).
           security:
             - ApiKeyAuth: []
           parameters:
@@ -1447,6 +2355,16 @@ class SensorAPI(FlaskView):
               name: id
               description: ID of the sensor to fetch status for.
               schema: SensorId
+            - in: query
+              name: asset
+              required: false
+              description: |
+                ID of the asset whose status page the sensor is reported on.
+                This asset is not necessarily the asset that the sensor belongs to; it can also be an asset that refers to the sensor in its flex-context or in the sensors shown on its graphs page.
+                It only affects the reported relation between the sensor and the asset.
+                Defaults to the asset that the sensor belongs to.
+              schema:
+                type: integer
           responses:
             200:
               description: PROCESSED
@@ -1457,16 +2375,38 @@ class SensorAPI(FlaskView):
                       summary: Successful response
                       description: A successful response with sensor status data
                       value:
-                        - staleness: "2 hours"
+                        - staleness: "PT2H"
                           stale: true
                           staleness_since: "2024-01-15T14:30:00+00:00"
                           reason: "data is outdated"
                           source_type: "forecast"
                           id: 64907
                           name: "temperature"
-                          resolution: "5 minutes"
+                          resolution: "PT5M"
+                          asset_id: 1
                           asset_name: "Building A"
                           relation: "sensor belongs to this asset"
+                    partial-aggregate:
+                      summary: An aggregate leaving out a member
+                      description: |
+                        The status of a device group's aggregate, recorded by an `AggregatorReporter`, whose most recent aggregate old enough to count as stale left out the heat pump's meter, because it did not report.
+                        `missing-members` lists the sensors left out, and is left out itself where no member is missing.
+                      value:
+                        - staleness: "PT6M"
+                          stale: false
+                          staleness_since: "2024-01-15T14:30:00+00:00"
+                          reason: "most recent data is 6 minutes old, which is not more than 30 minutes old; the most recent aggregate old enough to count as stale leaves out 'Heat pump' / power (88754), which did not report"
+                          source_type: "reporter"
+                          id: 88750
+                          name: "power"
+                          resolution: "PT15M"
+                          asset_id: 12
+                          asset_name: "Street"
+                          relation: "sensor belongs to this asset"
+                          missing-members:
+                            - id: 88754
+                              name: "power"
+                              asset-name: "Heat pump"
             400:
               description: INVALID_REQUEST, REQUIRED_INFO_MISSING, UNEXPECTED_PARAMS
             401:
@@ -1481,17 +2421,35 @@ class SensorAPI(FlaskView):
             - Sensors
         """
 
-        status_data = serialize_sensor_status_data(sensor=sensor)
+        if asset is not None:
+            check_access(asset, "read")
+        status_data = serialize_sensor_status_data(sensor=sensor, asset=asset)
 
         return {"sensors_data": status_data}, 200
 
     @route("/<id>/forecasts/trigger", methods=["POST"])
+    @limit_triggers()
     @use_args(
-        ForecasterParametersSchema(),
+        ForecastingTriggerSchema(
+            # partial=True,
+            # The API always queues a job, whose results only make sense when they are recorded,
+            # so dry runs are supported on the CLI only.
+            # Note that dry-run is already left out of the OpenAPI schema, being a CLI-exclusive field.
+            # Server paths to write models and outputs to are for the CLI only, too:
+            # excluded fields are refused as unknown, before the schema creates any directory.
+            exclude=EXCLUDED_FORECASTING_FIELDS
+            + ["dry_run", "model_save_dir", "output_path"],
+        ),
         location="combined_sensor_data_description",
         as_kwargs=True,
     )
-    @permission_required_for_context("create-children", ctx_arg_name="sensor_to_save")
+    @permission_required_for_context("trigger-forecasts", ctx_arg_name="sensor_to_save")
+    @permission_required_for_context(
+        "read",
+        ctx_arg_name="config",
+        ctx_loader=regressors_loader,
+        pass_ctx_to_loader=True,
+    )
     def trigger_forecast(self, id: int, **params):
         """
         .. :quickref: Forecasts; Trigger forecasting job for one sensor
@@ -1501,9 +2459,8 @@ class SensorAPI(FlaskView):
           description: |
             Trigger a forecasting job for a sensor.
 
-            This endpoint starts a forecasting job asynchronously and returns a
-            job UUID. The job will run in the background and generate forecast values
-            for the specified period.
+            This endpoint starts a forecasting job asynchronously and returns a job UUID.
+            The job will run in the background and generate forecasts for the specified period.
 
             Once triggered, the job status and results can be retrieved using the
             ``GET /api/v3_0/sensors/<id>/forecasts/<uuid>`` endpoint.
@@ -1522,45 +2479,44 @@ class SensorAPI(FlaskView):
             required: true
             content:
               application/json:
-                schema:
-                  type: object
-                  properties:
-                    start_date:
-                      type: string
-                      format: date-time
-                      description: Start date of the historical data used for training.
-                    start_predict_date:
-                      type: string
-                      format: date-time
-                      description: Start date of the forecast period.
-                    end_date:
-                      type: string
-                      format: date-time
-                      description: End date of the forecast period.
+                schema: forecasting_trigger_schema_openAPI
                 example:
-                  start_date: "2026-01-01T00:00:00+01:00"
-                  start_predict_date: "2026-01-15T00:00:00+01:00"
-                  end_date: "2026-01-17T00:00:00+01:00"
+                  start: "2026-01-15T00:00:00+01:00"
+                  duration: "P2D"
           responses:
-            200:
-              description: PROCESSED
+            202:
+              description: ACCEPTED (Forecasting job queued for processing)
               content:
                 application/json:
                   schema:
                     type: object
                     properties:
-                      forecast:
+                      job:
                         type: string
-                        description: UUID of the queued forecasting job.
+                        description: UUID of the queued forecasting job (canonical field; use this).
                       status:
                         type: string
-                        enum: ["PROCESSED"]
+                        enum: ["ACCEPTED"]
                       message:
                         type: string
+                      job-url:
+                        type: string
+                        format: uri
+                        description: URL to query the generic job status API.
+                      results-url:
+                        type: string
+                        format: uri
+                        description: URL to fetch the forecast results for this job once it is complete.
+                      forecast:
+                        type: string
+                        description: Legacy alias of `job`, kept for backward compatibility. Prefer `job`.
                   example:
-                    forecast: "b3d26a8a-7a43-4a9f-93e1-fc2a869ea97b"
-                    status: "PROCESSED"
+                    status: "ACCEPTED"
+                    job: "b3d26a8a-7a43-4a9f-93e1-fc2a869ea97b"
                     message: "Forecasting job has been queued."
+                    job-url: "/api/v3_0/jobs/b3d26a8a-7a43-4a9f-93e1-fc2a869ea97b"
+                    results-url: "/api/v3_0/sensors/3/forecasts/b3d26a8a-7a43-4a9f-93e1-fc2a869ea97b"
+                    forecast: "b3d26a8a-7a43-4a9f-93e1-fc2a869ea97b"
             401:
               description: UNAUTHORIZED
             403:
@@ -1579,9 +2535,6 @@ class SensorAPI(FlaskView):
         # Put the sensor to save in the parameters
         parameters["sensor"] = params["sensor_to_save"].id
 
-        # Ensure the forecast is run as a job on a forecasting queue
-        parameters["as_job"] = True
-
         # Set forecaster model
         model = parameters.pop("model", "TrainPredictPipeline")
 
@@ -1590,22 +2543,38 @@ class SensorAPI(FlaskView):
             forecaster = get_data_generator(
                 source=None,
                 model=model,
-                config={},
+                config=parameters.pop("config", {}),
                 save_config=True,
                 data_generator_type=Forecaster,
             )
         except ValidationError as err:
             return unprocessable_entity(err.messages)
 
+        # Annotations used as regressors must be readable by the caller, too.
+        check_annotation_source_access(annotation_sources(forecaster))
+
+        forecaster.set_job_trigger("API")
+
         # Queue forecasting job
         try:
-            job_id = forecaster.compute(parameters=parameters)
+            pipeline_returns = forecaster.compute(parameters=parameters, as_job=True)
         except Exception as e:
             current_app.logger.exception("Forecast job failed to enqueue.")
             return unprocessable_entity(str(e))
 
-        d, s = request_processed()
-        return dict(forecast=job_id, **d), s
+        # Keep legacy `forecast` key for backward compatibility; prefer `job`.
+        return request_accepted_for_processing(
+            pipeline_returns["job_id"],
+            legacy_key="forecast",
+            job_results_url=url_for(
+                "SensorAPI:get_forecast", id=id, uuid=pipeline_returns["job_id"]
+            ),
+            status_code=(
+                200
+                if use_legacy_job_responses(params["sensor_to_save"].generic_asset)
+                else 202
+            ),
+        )
 
     @route("/<id>/forecasts/<uuid>", methods=["GET"])
     @use_kwargs(
@@ -1699,6 +2668,8 @@ class SensorAPI(FlaskView):
                       summary: Started forecasting job
                       value:
                         status: "STARTED"
+            400:
+              description: UNKNOWN_FORECAST
             401:
               description: UNAUTHORIZED
             403:
@@ -1727,7 +2698,8 @@ class SensorAPI(FlaskView):
             )
         if job.dependency_ids:
             forecast_job_ids = [
-                dep.decode("utf-8").replace("rq:job:", "") for dep in job.dependency_ids
+                dep.decode("utf-8") if isinstance(dep, bytes) else dep
+                for dep in job.dependency_ids
             ]
             response = dict(
                 message="The forecasting job led to forecasts over different periods. Please query an individual period by calling this endpoint with one of the listed job IDs",
@@ -1738,10 +2710,16 @@ class SensorAPI(FlaskView):
             return dict(**response), s
 
         # Check job status
-        if not job.is_finished:
+        if job.is_finished:
+            message = "A forecasting job has been processed with your job ID"
+        else:
+            job_status = job.get_status()
+            job_status_name = (
+                job_status.upper() if isinstance(job_status, str) else job_status.name
+            )
             return (
                 dict(
-                    status=job.get_status().name,
+                    status=job_status_name,
                     message=job_status_description(job),
                 ),
                 202 if job.get_status() != JobStatus.FAILED else 422,
@@ -1753,8 +2731,8 @@ class SensorAPI(FlaskView):
             data_source = get_data_source_for_job(job, type="forecasting")
 
             forecasts = sensor.search_beliefs(
-                event_starts_after=job.meta.get("start_predict_date"),
-                event_ends_before=job.meta.get("end_date"),
+                event_starts_after=job.meta.get("start"),
+                event_ends_before=job.meta.get("end"),
                 source=data_source,
                 most_recent_beliefs_only=True,
                 use_latest_version_per_event=True,
@@ -1764,6 +2742,10 @@ class SensorAPI(FlaskView):
             current_app.logger.exception("Failed to get forecast job status.")
             return unprocessable_entity(str(e))
 
+        if forecasts.empty:
+            return unknown_forecast(
+                f"{message}, but the forecast was not found in the database."
+            )
         start = forecasts["event_start"].min()
         last_event_start = forecasts["event_start"].max()
 
@@ -1779,3 +2761,59 @@ class SensorAPI(FlaskView):
 
         d, s = request_processed()
         return dict(**response), s
+
+    @route("/<id>/annotations", methods=["POST"])
+    @use_kwargs({"sensor": SensorIdField(data_key="id")}, location="path")
+    @use_args(annotation_schema)
+    @permission_required_for_context("annotate", ctx_arg_name="sensor")
+    def post_annotation(self, annotation: Annotation, id: int, sensor: Sensor):
+        """.. :quickref: Sensors; Add an annotation to a sensor.
+        ---
+        post:
+          summary: Creates a new sensor annotation.
+          description: |
+            This endpoint creates a new :ref:`annotation <annotations>` on a sensor.
+
+          security:
+            - ApiKeyAuth: []
+          parameters:
+            - name: id
+              in: path
+              description: The ID of the sensor to register the annotation on.
+              required: true
+              schema:
+                type: integer
+          requestBody:
+            content:
+              application/json:
+                schema: AnnotationSchema
+          responses:
+            200:
+              description: OK
+            201:
+              description: PROCESSED
+            400:
+              description: INVALID_REQUEST
+            401:
+              description: UNAUTHORIZED
+            403:
+              description: INVALID_SENDER
+            422:
+              description: UNPROCESSABLE_ENTITY
+          tags:
+            - Sensors
+            - Annotations
+        """
+
+        # Use get_or_create to handle duplicates gracefully
+        annotation, is_new = get_or_create_annotation(annotation)
+
+        # Link annotation to sensor
+        if annotation not in sensor.annotations:
+            sensor.annotations.append(annotation)
+
+        db.session.commit()
+
+        # Return appropriate status code
+        status_code = 201 if is_new else 200
+        return annotation_schema.dump(annotation), status_code

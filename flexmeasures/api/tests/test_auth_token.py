@@ -1,45 +1,22 @@
-from flask_login import current_user, login_user, logout_user
+import pytest
+from flask_login import current_user, logout_user
 from flask_security.core import AnonymousUser
-from flask_security.proxies import _security
-from flask_security import decorators as fs_decorators
-from flask_principal import Identity, identity_changed
-from flask import url_for, current_app, request
+from flask import url_for
 
 from flexmeasures.api.tests.utils import UserContext
 
 
-def patched_check_token() -> bool:
-    """
-    The _check_token function in Flask-Security is successfully getting the user,
-    but it fails to stick with flask_login.
-    This happens only when testing, so our test setup might not be 100% compatible
-    with Flask >2.2 ecosystem.
-
-    See for details:
-    https://github.com/FlexMeasures/flexmeasures/pull/838#discussion_r1321692937
-    https://github.com/Flask-Middleware/flask-security/issues/834
-    """
-    user = _security.login_manager.request_callback(request)
-    if user and user.is_authenticated:
-        app = current_app._get_current_object()
-        identity_changed.send(app, identity=Identity(user.fs_uniquifier))
-
-        login_user(user)  # THIS LINE ADDED BY US
-        return True
-
-    return False
-
-
-def test_auth_token(monkeypatch, app, client, setup_api_test_data):
+def test_auth_token(app, client, setup_api_test_data):
     """Use an auth token to query an endpoint.
     (we test other endpoints using the api/conftest/requesting_user fixture,
      so they're already logged in via session)
+
+    Note: The patched_check_token is now applied globally via the patch_check_token
+    fixture in api/conftest.py, so no need to monkeypatch here.
     """
     with UserContext("test_admin_user@seita.nl") as admin:
         auth_token = admin.get_auth_token()
     assert isinstance(current_user, AnonymousUser)
-
-    monkeypatch.setattr(fs_decorators, "_check_token", patched_check_token)
 
     print("Getting assets ...")
     response = client.get(
@@ -49,3 +26,67 @@ def test_auth_token(monkeypatch, app, client, setup_api_test_data):
     assert response.status_code == 200
     logout_user()  # undo the login made by our patch during token auth
     assert response.json == []  # admin has no assets themselves
+
+
+@pytest.mark.parametrize("url", ["/api/v3_0/assets", "/assets"])
+def test_auth_token_in_url_is_refused(app, client, setup_api_test_data, url):
+    """Tokens in the URL query end up in logs, browser history and Referer headers, so they are refused, also on UI pages.
+
+    The same token in the Authorization header works (see test_auth_token).
+    """
+    with UserContext("test_admin_user@seita.nl") as admin:
+        auth_token = admin.get_auth_token()
+
+    response = client.get(url, query_string={"auth_token": auth_token})
+    logout_user()  # undo any login made by our patch during token auth
+    assert response.status_code == 400, response.status_code
+    assert auth_token not in response.get_data(as_text=True)
+
+
+def _request_token(client, email: str, password: str = "testtest"):
+    return client.post(
+        url_for("flexmeasures_api.request_auth_token"),
+        json={"email": email, "password": password},
+    )
+
+
+@pytest.mark.parametrize("two_factor", [False, True])
+def test_request_auth_token_by_password_respects_two_factor(
+    app, client, setup_api_test_data, monkeypatch, two_factor
+):
+    """With 2FA on, a password alone does not get a token (it would skip the second factor)."""
+    monkeypatch.setitem(app.config, "SECURITY_TWO_FACTOR", two_factor)
+
+    response = _request_token(client, "test_prosumer_user@seita.nl")
+
+    if two_factor:
+        assert response.status_code == 401, response.json
+        assert "auth_token" not in response.json
+        assert "two-factor" in response.json["errors"][0]
+    else:
+        assert response.status_code == 200, response.json
+        assert response.json["auth_token"]
+
+
+def test_request_auth_token_by_password_with_two_factor_can_be_allowed(
+    app, client, setup_api_test_data, monkeypatch
+):
+    monkeypatch.setitem(app.config, "SECURITY_TWO_FACTOR", True)
+    monkeypatch.setitem(app.config, "FLEXMEASURES_ALLOW_PASSWORD_TOKENS_WITH_2FA", True)
+
+    response = _request_token(client, "test_prosumer_user@seita.nl")
+
+    assert response.status_code == 200, response.json
+    assert response.json["auth_token"]
+
+
+def test_request_auth_token_with_two_factor_still_checks_the_password_first(
+    app, client, setup_api_test_data, monkeypatch
+):
+    """The 2FA answer is only given for a correct password, so it does not confirm guesses."""
+    monkeypatch.setitem(app.config, "SECURITY_TWO_FACTOR", True)
+
+    response = _request_token(client, "test_prosumer_user@seita.nl", "wrong")
+
+    assert response.status_code == 401
+    assert response.json["errors"] == ["User password does not match."]

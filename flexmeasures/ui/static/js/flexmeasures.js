@@ -19,26 +19,25 @@ var offshoreOrdered = false;
 var batteryOrdered = false;
 
 
+/**
+ * Escape text for use in HTML, as element content or as a quoted attribute value.
+ *
+ * For the inline scripts of pages that build table cells as HTML (DataTables inserts cell data as HTML):
+ * names, emails and other strings users typed must go through this.
+ * Modules can import the same function from ui-utils.js.
+ */
+function escapeHtml(value) {
+    return String(value ?? "")
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;")
+        .replaceAll("'", "&#39;");
+}
+
 function showMsg(msg) {
     $("#msgModal .modal-content").html(msg);
     $("#msgModal").modal("show");
-}
-
-function showImage(resource, action, value) {
-    //    $("#expectedValueModal .modal-dialog .modal-content img").html("static/control-mock-imgs/" + resource + "-action" + action + "-" + value + "MW.png")
-    document.getElementById('expected_value_mock').src = "ui/static/control-mock-imgs/value-" + resource + "-action" + action + "-" + value + "MW.png"
-    load_images = document.getElementsByClassName('expected_load_mock')
-    for (var i = 0; i < load_images.length; i++) {
-        load_images[i].src = "ui/static/control-mock-imgs/load-" + resource + "-action" + action + "-" + value + "MW.png"
-    }
-}
-
-
-function defaultImage(action) {
-    load_images = document.getElementsByClassName('expected_load_mock reset_default')
-    for (var i = 0; i < load_images.length; i++) {
-        load_images[i].src = "ui/static/control-mock-imgs/load-action" + action + ".png"
-    }
 }
 
 
@@ -152,89 +151,6 @@ function ready() {
     Array.prototype.forEach.call(navTables, function(t) {clickableTable(t, 'URL')});
 
 
-    // Sliders
-
-    $('#control-action-setting-offshore')
-        .ionRangeSlider({
-            skin: "big",
-            type: "single",
-            grid: true,
-            grid_snap: true,
-            min: 0,
-            max: 5,
-            from_min: 2,
-            from_max: 3,
-            from_shadow: true,
-            postfix: "MW",
-            force_edges: true,
-            onChange: function (settingData) {
-                action = 1;
-                if (offshoreOrdered) {
-                    action = 2;
-                }
-                value = settingData.from;
-                $("#control-expected-value-offshore").html(numberWithCommas(value * 35000));
-                showImage("offshore", action, value);
-            }
-        });
-
-    $('#control-action-setting-battery').ionRangeSlider({
-        skin: "big",
-        type: "single",
-        grid: true,
-        grid_snap: true,
-        min: 0,
-        max: 5,
-        from_min: 1,
-        from_max: 2,
-        from_shadow: true,
-        postfix: "MW",
-        force_edges: true,
-        onChange: function (settingData) {
-            action = 1;
-            if (offshoreOrdered) {
-                action = 2;
-            }
-            value = settingData.from;
-            $("#control-expected-value-battery").html(numberWithCommas(value * 10000));
-            showImage("battery", action, value);
-        }
-    });
-
-
-    // Hover behaviour
-
-    $("#control-tr-offshore").mouseenter(function (data) {
-        action = 1;
-        if (offshoreOrdered) {
-            action = 2;
-        }
-        var value = $("#control-action-setting-offshore").data("ionRangeSlider").old_from;
-        showImage("offshore", action, value);
-    }).mouseleave(function (data) {
-        action = 1;
-        if (offshoreOrdered) {
-            action = 2;
-        }
-        defaultImage(action);
-    });
-
-    $("#control-tr-battery").mouseenter(function (data) {
-        action = 1;
-        if (offshoreOrdered) {
-            action = 2;
-        }
-        var value = $("#control-action-setting-battery").data("ionRangeSlider").old_from;
-        showImage("battery", action, value);
-    }).mouseleave(function (data) {
-        action = 1;
-        if (offshoreOrdered) {
-            action = 2;
-        }
-        defaultImage(action);
-    });
-
-
     // Navbar behaviour
 
     $(document.body).css('padding-top', $('#topnavbar').height());
@@ -245,89 +161,16 @@ function ready() {
 
     // Table behaviour
 
-    $('table').floatThead({
+    // Skip DataTables-managed tables: floatThead's cloned header intercepts
+    // pointer events over the real (DataTables-bound) header cells, making
+    // sort clicks fail silently. DataTables tables get the "dataTable" class
+    // synchronously on init, and their own scripts run before this one.
+    $('table').not('.dataTable').floatThead({
         position: 'absolute',
         top: $('#topnavbar').height(),
         scrollContainer: true
     });
 
-
-    // Check button behaviour
-
-    $("#control-check-expected-value-offshore").click(function (data) {
-        var value = $("#control-action-setting-offshore").data("ionRangeSlider").old_from;
-        showImage("offshore", 1, value);
-        $("#expectedValueModal").modal("show");
-    });
-
-    $("#control-check-expected-value-battery").click(function (data) {
-        var value = $("#control-action-setting-battery").data("ionRangeSlider").old_from;
-        action = 1;
-        if (offshoreOrdered) {
-            action = 2;
-        }
-        showImage("battery", action, value);
-        $("#expectedValueModal").modal("show");
-    });
-
-
-    // Order button behaviour
-
-    $("#control-order-button-ev").click(function (data) {
-        showMsg("This action is not supported in this mockup.");
-    });
-
-    $("#control-order-button-onshore").click(function (data) {
-        showMsg("This action is not supported in this mockup.");
-    });
-
-    $("#control-order-button-offshore").click(function (data) {
-        if (offshoreOrdered) {
-            showMsg("This action is not supported in this mockup.");
-        }
-        var value = $("#control-action-setting-offshore").data("ionRangeSlider").old_from;
-        console.log("Offshore was ordered for " + value + "MW!");
-        if (value == 2) {
-            showMsg("Your order of " + value + "MW offshore wind curtailment will be processed!");
-            $("#control-tr-offshore").addClass("active");
-            $("#control-offshore-volume").html("Ordered: <b>2MW</b>");
-            $("#control-order-button-offshore").html('<span class="fa fa-minus" aria-hidden="true"></span> Cancel').removeClass("btn-success").addClass("btn-danger");
-            $("#control-check-expected-value-offshore").hide();
-            $("#total_load").html("4.4");
-            $("#total_value").html("230,000");
-            offshoreOrdered = true;
-        }
-        else {
-            showMsg("In this mockup, only ordering 2MW of offshore wind is supported.");
-        }
-    });
-
-    $("#control-order-button-battery").click(function (data) {
-        if (batteryOrdered) {
-            showMsg("This action is not supported in this mockup.");
-        }
-        else if (!offshoreOrdered) {
-            showMsg("In this mockup, please first order 2MW of offshore wind.");
-        } else {
-            var value = $("#control-action-setting-battery").data("ionRangeSlider").old_from;
-            console.log("Battery was ordered for " + value + "MW!");
-            showMsg("Your order of " + value + "MW battery shifting will be processed!");
-            $("#control-tr-battery").addClass("active");
-            $("#control-order-button-battery").html('<span class="fa fa-minus" aria-hidden="true"></span> Cancel').removeClass("btn-success").addClass("btn-danger");
-            $("#control-check-expected-value-battery").hide();
-            if (value == 1) {
-                $("#control-battery-volume").html("Ordered: <b>1MW</b>");
-                $("#total_load").html("5.4");
-                $("#total_value").html("240,000");
-            }
-            else {
-                $("#control-battery-volume").html("Ordered: <b>2MW</b>");
-                $("#total_load").html("6.4");
-                $("#total_value").html("250,000");
-            }
-            batteryOrdered = true;
-        }
-    });
 
     // activate tooltips
     $('[data-toggle="tooltip"]').tooltip();
@@ -339,20 +182,6 @@ const numberWithCommas = (x) => {
     return parts.join(".");
 }
 
-/** Analytics: Submit the resource selector, but reload to a clean URL,
-               without any existing resource selection (confusing)
-*/
-var empty_location = location.protocol + "//" + location.hostname + ":" + location.port + "/analytics";
-
-function submit_resource() {
-    $("#resource-form").attr("action", empty_location).submit();
-}
-function submit_market() {
-    $("#market-form").attr("action", empty_location).submit();
-}
-function submit_sensor_type() {
-    $("#sensor_type-form").attr("action", empty_location).submit();
-}
 
 /** Tooltips: Register custom formatters */
 
@@ -480,6 +309,11 @@ const dateFormatter = new Intl.DateTimeFormat(
   [], {"year": "numeric", "month": "long", "day": "numeric"}
 )
 
+// Renders a compact date in the local timezone without a time component.
+const shortDateFormatter = new Intl.DateTimeFormat(
+    [], {"year": "numeric", "month": "short", "day": "2-digit"}
+)
+
 // Renders an HH:MM time in the local timezone, including timezone info.
 // e.g. "12:17 BST"
 const timeFormatter = new Intl.DateTimeFormat(
@@ -514,16 +348,20 @@ function getHumanFriendlyDateString(iso8601_date_string) {
 }
 
 /** Given an ISO 8601 date string, render a human-friendly description
- *  of how long ago it was, if recent.
+ *  of how far off it is, if it is near.
  *
  *  Examples:
  *  - "just now"
  *  - "10 seconds ago"
  *  - "20 minutes ago"
+ *  - "in 6 minutes"
+ *  - "tomorrow"
  * 
- * If longer ago than 24 hours, let getHumanFriendlyDateString take over.
+ * If further off than 7 days, let getHumanFriendlyDateString take over,
+ * or use options.fallback, for a caller that knows a better absolute rendering than the viewer's own clock.
  */
-function getHumanFriendlyDeltaOrTimeStr(iso8601_date_string) {
+function getHumanFriendlyDeltaOrTimeStr(iso8601_date_string, options = {}) {
+    const dateOnlyForOlder = options.dateOnlyForOlder === true;
   const date = new Date(Date.parse(iso8601_date_string));
   const now = new Date();
 
@@ -532,7 +370,8 @@ function getHumanFriendlyDeltaOrTimeStr(iso8601_date_string) {
 
   // Determine if the date is in the future or past (negative means future and positive means past)
   const isFuture = deltaMilliseconds < 0;
-  let suffix = isFuture ? " from now" : " ago"; // Use " from now" for future, " ago" for past
+  // A future moment reads as "in 6 minutes", the way people say it, while a past one keeps the "6 minutes ago" form.
+  const relative = (amount, unit) => isFuture ? `in ${amount} ${unit}` : `${amount} ${unit} ago`;
 
   // Use the absolute value for all time unit calculations
   const absDeltaMilliseconds = Math.abs(deltaMilliseconds);
@@ -547,18 +386,18 @@ function getHumanFriendlyDeltaOrTimeStr(iso8601_date_string) {
   if (deltaSeconds < 5) {
     return "just now";
   } else if (deltaSeconds < 60) {
-    return deltaSeconds + " seconds" + suffix;
+    return relative(deltaSeconds, "seconds");
   } else if (deltaMinutes === 1) {
-    return "1 minute" + suffix;
+    return relative(1, "minute");
   } else if (deltaMinutes < 60) {
-    return deltaMinutes + " minutes" + suffix;
+    return relative(deltaMinutes, "minutes");
   }
 
   // --- Logic for Hours ---
   else if (deltaHours === 1) {
-    return "1 hour" + suffix;
+    return relative(1, "hour");
   } else if (deltaHours < 24) {
-    return deltaHours + " hours" + suffix;
+    return relative(deltaHours, "hours");
   }
 
   // --- Logic for Days (24+ hours) ---
@@ -583,9 +422,53 @@ function getHumanFriendlyDeltaOrTimeStr(iso8601_date_string) {
 
   // 3. Fallback: Too far in the past or future
   else {
-    // If the difference is 7 days or more, return the full date string.
-    return getHumanFriendlyDateString(iso8601_date_string);
+        // A caller whose moment belongs to another clock than the viewer's can render it itself.
+        if (options.fallback !== undefined) {
+            return options.fallback;
+        }
+
+        // For table views, optionally hide time for older moments.
+        if (dateOnlyForOlder) {
+            return shortDateFormatter.format(date);
+        }
+
+        // If the difference is 7 days or more, return the full date string.
+        return getHumanFriendlyDateString(iso8601_date_string);
   }
+}
+
+function humanizeIsoDuration(isoDuration) {
+  if (typeof isoDuration !== "string") {
+    return isoDuration;
+  }
+
+  const match = isoDuration.match(
+    /^P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$/,
+  );
+
+  if (!match) {
+    return isoDuration;
+  }
+
+  const units = [
+    { value: match[1], label: "year" },
+    { value: match[2], label: "month" },
+    { value: match[3], label: "week" },
+    { value: match[4], label: "day" },
+    { value: match[5], label: "hour" },
+    { value: match[6], label: "minute" },
+    { value: match[7], label: "second" },
+  ];
+
+  const parts = units
+    .filter((unit) => unit.value !== undefined)
+    .map((unit) => {
+      const num = Number(unit.value);
+      const suffix = num === 1 ? "" : "s";
+      return `${unit.value} ${unit.label}${suffix}`;
+    });
+
+  return parts.length > 0 ? parts.join(" ") : isoDuration;
 }
 
 // Function to return a loading row for a table
@@ -611,6 +494,10 @@ function unpackData(data) {
         })
     );
 }
+
+// The key under which the stats endpoint reports the statistics covering every source.
+// Kept in step with ALL_SOURCES_KEY in flexmeasures/data/services/sensors.py.
+const ALL_SOURCES_KEY = "All sources";
 
 function getLatestBeliefName(data) {
     return Object.keys(data).reduce((latest, name) => {
@@ -649,7 +536,72 @@ function updateStatsTable(stats, tableBody) {
     });
 }
 
-function loadSensorStats(sensor_id, event_start_time="", event_end_time="") {
+function sourceIdFromKey(sourceKey) {
+    // Source keys are shown as "<description> (ID: <id>)"
+    const idMatch = String(sourceKey).match(/\(ID:\s*(\d+)\)$/);
+    return idMatch ? idMatch[1] : null;
+}
+
+function preselectedSourceId() {
+    // The sensor page passes on the source query parameter, if given
+    const preselected = document.getElementById('sensorPageData')?.dataset.preselectedSourceId;
+    return preselected ? String(preselected) : null;
+}
+
+function setUpSourceDetailsButton(sourceKey) {
+    // Let the button next to the source selector show the details of the selected source
+    const detailsButton = document.getElementById('sourceDetailsButton');
+    if (!detailsButton) { return; }
+    const sourceId = sourceIdFromKey(sourceKey);
+    if (!sourceId) {
+        detailsButton.classList.add('d-none');
+        return;
+    }
+    detailsButton.classList.remove('d-none');
+    detailsButton.dataset.sourceId = sourceId;
+}
+
+function showSourceDetails(sourceId) {
+    const title = document.getElementById('SourceDetailsTitle');
+    const body = document.getElementById('SourceDetailsBody');
+    if (!body) { return; }
+    title.textContent = `Data source ${sourceId}`;
+    body.textContent = 'Loading ...';
+    fetch(`/api/v3_0/sources/${encodeURIComponent(sourceId)}`)
+    .then(response => {
+        if (!response.ok) { throw new Error(`status ${response.status}`); }
+        return response.json();
+    })
+    .then(source => {
+        title.textContent = `Data source ${source.id}: ${source.description}`;
+        const table = document.createElement('table');
+        table.className = 'table table-striped';
+        Object.entries(source).forEach(([field, value]) => {
+            const row = document.createElement('tr');
+            const fieldCell = document.createElement('th');
+            fieldCell.textContent = field;
+            const valueCell = document.createElement('td');
+            if (value !== null && typeof value === 'object') {
+                const pre = document.createElement('pre');
+                pre.className = 'mb-0';
+                pre.textContent = JSON.stringify(value, null, 4);
+                valueCell.appendChild(pre);
+            } else {
+                valueCell.textContent = value === null ? '—' : String(value);
+            }
+            row.appendChild(fieldCell);
+            row.appendChild(valueCell);
+            table.appendChild(row);
+        });
+        body.innerHTML = '';
+        body.appendChild(table);
+    })
+    .catch(error => {
+        body.textContent = `Could not load the details of this data source (${error.message}).`;
+    });
+}
+
+function loadSensorStats(sensor_id, event_start_time="", event_end_time="", fresh=false) {
     const spinner = document.getElementById('spinner-run-simulation');
     const dropdownContainer = document.getElementById('sourceKeyDropdownContainer');
     const tableBody = document.getElementById('statsTableBody');
@@ -658,17 +610,30 @@ function loadSensorStats(sensor_id, event_start_time="", event_end_time="") {
     const dropdownButton = document.getElementById('sourceKeyDropdown');
     const noDataWarning = document.getElementById('noDataWarning');
     const fetchError = document.getElementById('fetchError');
+    const allTimeStatsWarning = document.getElementById('allTimeStatsWarning');
     let queryParams = '?sort=false';
     // Show the spinner
     spinner.classList.remove('d-none');
     if (toggleStatsCheckbox.checked) {
         queryParams = `?sort=false&event_start_time=${event_start_time}&event_end_time=${event_end_time}`
     }
-    
+    //add a cache buster to ensure we get the latest data after an upload
+    if (fresh === true) {
+        queryParams += `&fresh=true`;
+    }
+
     // Enable all the default behaviors on every API call.
     dropdownMenu.innerHTML = '';
     noDataWarning.classList.add('d-none');
     fetchError.classList.add('d-none');
+    // Show all-time warning when the checkbox is unchecked (showing all-time stats)
+    if (allTimeStatsWarning) {
+        if (!toggleStatsCheckbox.checked) {
+            allTimeStatsWarning.classList.remove('d-none');
+        } else {
+            allTimeStatsWarning.classList.add('d-none');
+        }
+    }
     tableBody.innerHTML = '';
     
     fetch('/api/v3_0/sensors/' + sensor_id + '/stats' + queryParams)
@@ -678,11 +643,20 @@ function loadSensorStats(sensor_id, event_start_time="", event_end_time="") {
         delete data['status'];
         data = unpackData(data);
 
+        // Preset forecastStart to latest "Last event end"
+        presetForecastStartToLatest(data);
+
         if (Object.keys(data).length > 0) {
             // Show the header and dropdown container
             dropdownContainer.classList.remove('d-none');
-            // Populate the dropdown menu with sourceKeys
-            Object.keys(data).forEach(sourceKey => {
+            // Populate the dropdown menu with sourceKeys, the combined entry first.
+            // The response arrives with its keys sorted, which does not put it there.
+            const sourceKeys = Object.keys(data);
+            if (sourceKeys.includes(ALL_SOURCES_KEY)) {
+                sourceKeys.splice(sourceKeys.indexOf(ALL_SOURCES_KEY), 1);
+                sourceKeys.unshift(ALL_SOURCES_KEY);
+            }
+            sourceKeys.forEach(sourceKey => {
                 const dropdownItem = document.createElement('li');
                 const dropdownLink = document.createElement('a');
                 dropdownLink.className = 'dropdown-item';
@@ -695,16 +669,61 @@ function loadSensorStats(sensor_id, event_start_time="", event_end_time="") {
                     const selectedSourceKey = event.target.dataset.sourceKey;
                     dropdownButton.textContent = selectedSourceKey;
                     updateStatsTable(data[selectedSourceKey], tableBody);
+                    setUpSourceDetailsButton(selectedSourceKey);
                 });
 
                 dropdownItem.appendChild(dropdownLink);
                 dropdownMenu.appendChild(dropdownItem);
             });
 
-            // Update the table with the first sourceKey's data by default
-            const firstSourceKey = getLatestBeliefName(data);
+            // Show the source pre-selected via the source query parameter (e.g. when
+            // arriving here from an automation), or else every source at once, as the graph does.
+            // A sensor recorded by a single source gets no combined entry, so fall back to that source.
+            const preselectedSourceKey = Object.keys(data).find(
+                sourceKey => sourceIdFromKey(sourceKey) === preselectedSourceId()
+            );
+            const firstSourceKey = preselectedSourceKey
+                || (ALL_SOURCES_KEY in data ? ALL_SOURCES_KEY : getLatestBeliefName(data));
             dropdownButton.textContent = firstSourceKey;
             updateStatsTable(data[firstSourceKey], tableBody);
+            setUpSourceDetailsButton(firstSourceKey);
+
+            // Populate the "Delete data" source dropdown if it exists on the page,
+            // re-using the stats data already fetched to avoid a duplicate API call.
+            const deleteSourceSelect = document.getElementById('deleteDataSource');
+            if (deleteSourceSelect) {
+                // Keep only the "All sources" placeholder option, then add sources from stats
+                deleteSourceSelect.innerHTML = '<option value="">All sources</option>';
+                Object.keys(data).forEach(sourceKey => {
+                    const idMatch = sourceKey.match(/\(ID:\s*(\d+)\)$/);
+                    if (!idMatch) { return; }
+                    const option = document.createElement('option');
+                    option.value = idMatch[1];
+                    option.textContent = sourceKey;
+                    deleteSourceSelect.appendChild(option);
+                });
+            }
+
+            // Notify the "Delete data" panel only when the stats cover all sensor data.
+            // The selected-duration stats should not redefine "all sensor data".
+            const firstEventDates = Object.values(data)
+                .map(d => new Date(d["First event start"]))
+                .filter(d => !isNaN(d.getTime()));
+            const lastEventDates = Object.values(data)
+                .map(d => new Date(d["Last event end"]))
+                .filter(d => !isNaN(d.getTime()));
+            if (
+                !toggleStatsCheckbox.checked
+                && firstEventDates.length > 0
+                && lastEventDates.length > 0
+            ) {
+                document.dispatchEvent(new CustomEvent('sensorDataRangeAvailable', {
+                    detail: {
+                        firstEventStart: new Date(Math.min(...firstEventDates)),
+                        lastEventEnd: new Date(Math.max(...lastEventDates))
+                    }
+                }));
+            }
         } else {
             // If the stats table is empty, make the properties table full width
             noDataWarning.classList.remove('d-none');
@@ -726,4 +745,37 @@ function loadSensorStats(sensor_id, event_start_time="", event_end_time="") {
         spinner.classList.add('d-none');
     });
 
+}
+
+function presetForecastStartToLatest(data) {
+    const forecastStartInput = document.getElementById("forecastStart");
+    if (!forecastStartInput) return; // panel not rendered (user has no permission)
+
+    // Extract all "Last event end" values as Date objects
+    const lastEventDates = Object.values(data)
+        .map(d => new Date(d["Last event end"]))
+        .filter(d => !isNaN(d)); // remove any invalid dates just in case
+
+    if (lastEventDates.length === 0) return;
+
+    // Find the latest date
+    const latestDate = new Date(Math.max(...lastEventDates));
+
+    // Format as yyyy-MM-ddTHH:mm for datetime-local input
+    const pad = n => String(n).padStart(2, "0");
+    const localDatetimeValue = `${latestDate.getFullYear()}-${pad(latestDate.getMonth()+1)}-${pad(latestDate.getDate())}T${pad(latestDate.getHours())}:${pad(latestDate.getMinutes())}`;
+
+    // Set the input value
+    forecastStartInput.value = localDatetimeValue;
+
+    // If the forecast panel was in the "no data" state, switch it to the enabled state.
+    // This handles the case where a user uploads data after the page has loaded.
+    const forecastStartContainer = document.getElementById("forecastStartContainer");
+    const forecastNoDataMessage = document.getElementById("forecastNoDataMessage");
+    const triggerForecastButton = document.getElementById("triggerForecastButton");
+    const forecastButtonDisabled = document.getElementById("forecastButtonDisabled");
+    if (forecastStartContainer) forecastStartContainer.classList.remove("d-none");
+    if (forecastNoDataMessage) forecastNoDataMessage.classList.add("d-none");
+    if (triggerForecastButton) triggerForecastButton.classList.remove("d-none");
+    if (forecastButtonDisabled) forecastButtonDisabled.classList.add("d-none");
 }

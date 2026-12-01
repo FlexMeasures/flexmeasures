@@ -4,7 +4,14 @@ from datetime import timedelta
 
 from flask_login import current_user
 from isodate import datetime_isoformat
-from marshmallow import fields, post_load, validates_schema, ValidationError
+from marshmallow import (
+    fields,
+    post_load,
+    pre_load,
+    validates,
+    validates_schema,
+    ValidationError,
+)
 from marshmallow.validate import OneOf, Length
 from marshmallow_polyfield import PolyField
 from timely_beliefs import BeliefsDataFrame
@@ -12,13 +19,21 @@ import pandas as pd
 
 from flexmeasures.data import ma
 from flexmeasures.data.models.time_series import Sensor
+from flexmeasures.data.models.user import User
 from flexmeasures.api.common.schemas.sensors import (
     SensorEntityAddressField,
     SensorIdField,
 )
+from flexmeasures.api.common.schemas.users import AccountIdField
 from flexmeasures.api.common.utils.api_utils import upsample_values
 from flexmeasures.data.models.planning.utils import initialize_index
-from flexmeasures.data.schemas import AwareDateTimeField, DurationField, SourceIdField
+from flexmeasures.data.schemas import (
+    AwareDateTimeField,
+    DurationField,
+    ResolutionField,
+    SourceIdField,
+)
+from flexmeasures.data.schemas.times import validate_storable_belief_time
 from flexmeasures.data.services.data_sources import get_or_create_source
 from flexmeasures.data.services.time_series import simplify_index
 from flexmeasures.utils.time_utils import (
@@ -26,8 +41,10 @@ from flexmeasures.utils.time_utils import (
     duration_isoformat,
     server_now,
 )
+from flexmeasures.data.schemas.attributes import get_cell_method
 from flexmeasures.utils.unit_utils import (
     convert_units,
+    converts_flow_to_stock,
     units_are_convertible,
     is_energy_price_unit,
 )
@@ -36,10 +53,10 @@ from flexmeasures.utils.unit_utils import (
 class SingleValueField(fields.Float):
     """Field that both de-serializes and serializes a single value to a list of floats (length 1)."""
 
-    def _deserialize(self, value, attr, obj, **kwargs) -> list[float]:
+    def _deserialize(self, value, attr, data, **kwargs) -> list[float]:
         return [self._validated(value)]
 
-    def _serialize(self, value, attr, data, **kwargs) -> list[float]:
+    def _serialize(self, value, attr, obj, **kwargs) -> list[float]:
         return [self._validated(value)]
 
 
@@ -102,7 +119,7 @@ class SensorDataTimingDescriptionSchema(ma.Schema):
         required=False,
         format="iso",
         metadata=dict(
-            description="All sensor data has been recorded prior to this [belief time](https://flexmeasures.readthedocs.io/latest/api/notation.html#tracking-the-recording-time-of-beliefs).",
+            description="All sensor data has been recorded prior to this [belief time](https://flexmeasures.readthedocs.io/latest/concepts/time-series-and-beliefs.html#beliefs-and-their-recording-time).",
             example="2026-01-14T20:00+01:00",
         ),
     )
@@ -149,9 +166,48 @@ class SensorDataDescriptionSchema(SensorDataTimingDescriptionSchema):
             )
 
 
-class GetSensorDataSchema(SensorDataDescriptionSchema):
-    resolution = DurationField(required=False)
-    source = SourceIdField(required=False)
+class GetSensorDataFilterSchemaMixin:
+    """Shared filters for GET sensor data request parsing and docs."""
+
+    resolution = ResolutionField(
+        required=False,
+        metadata=dict(
+            description="Resolution of the returned sensor data in ISO 8601 duration format.",
+            example="PT15M",
+        ),
+    )
+    source = SourceIdField(
+        required=False,
+        metadata=dict(
+            description="Filter by a specific data source ID.",
+            example=42,
+        ),
+    )
+    source_account = AccountIdField(
+        data_key="source-account",
+        required=False,
+        metadata=dict(
+            description="Filter by the account linked to data sources.",
+            example=3,
+        ),
+    )
+    source_type = fields.Str(
+        data_key="source-type",
+        required=False,
+        validate=Length(min=1),
+        metadata=dict(
+            description="Filter by a specific data source type.",
+            example="forecaster",
+        ),
+    )
+
+    @pre_load
+    def support_legacy_field_name(self, data, **kwargs):
+        """Accept old snake_case input for backwards compatibility."""
+        return {key.replace("_", "-"): value for key, value in data.items()}
+
+
+class GetSensorDataSchema(GetSensorDataFilterSchemaMixin, SensorDataDescriptionSchema):
 
     # Optional field that can be used for extra validation
     type = fields.Str(
@@ -184,6 +240,20 @@ class GetSensorDataSchema(SensorDataDescriptionSchema):
                 f"The unit requested for this message type should be convertible from an energy price unit, got incompatible unit: {requested_unit}"
             )
 
+    @validates_schema
+    def source_type_must_exist_on_sensor(self, data, **kwargs):
+        source_type = data.get("source_type")
+        if not source_type:
+            return
+        sensor: Sensor = data["sensor"]
+        if not sensor.search_data_sources(
+            source_types=[source_type], check_exists=True
+        ):
+            raise ValidationError(
+                f"No data source with source-type '{source_type}' has recorded any data on this sensor.",
+                field_name="source_type",
+            )
+
     @staticmethod
     def load_data_and_make_response(sensor_data_description: dict) -> dict:
         """Turn the de-serialized and validated data description into a response.
@@ -202,6 +272,8 @@ class GetSensorDataSchema(SensorDataDescriptionSchema):
         unit = sensor_data_description["unit"]
         resolution = sensor_data_description.get("resolution")
         source = sensor_data_description.get("source")
+        source_account = sensor_data_description.get("source_account")
+        source_type = sensor_data_description.get("source_type")
 
         # Post-load configuration of event frequency
         if resolution is None:
@@ -231,6 +303,8 @@ class GetSensorDataSchema(SensorDataDescriptionSchema):
                 horizons_at_least=horizons_at_least,
                 horizons_at_most=horizons_at_most,
                 source=source,
+                source_account_ids=source_account.id if source_account else None,
+                source_types=[source_type] if source_type else None,
                 beliefs_before=sensor_data_description.get("prior", None),
                 one_deterministic_belief_per_event=True,
                 resolution=resolution,
@@ -264,10 +338,87 @@ class GetSensorDataSchema(SensorDataDescriptionSchema):
         return response
 
 
+class GetSensorDataQuerySchema(
+    GetSensorDataFilterSchemaMixin, SensorDataTimingDescriptionSchema
+):
+    """Document the actual query parameters for GET /sensors/<id>/data."""
+
+
+def sums_values(sensor, posted_unit: str) -> bool:
+    """Whether values posted in this unit to this sensor are changes over the interval: split when upsampled, summed when downsampled.
+
+    That is so for a sensor saying so with the attribute ``cell-method: sum`` (in any unit: a meter's kWh or m³ per quarter-hour,
+    a ramp in kW, a price change in EUR/MWh, a temperature change in °C), and for a flow (such as kW) posted to a sensor in an
+    energy unit (such as kWh), as only energy per interval can be converted from a flow.
+    Values on a sensor without a ``cell-method`` are repeated and averaged, which is right for levels, flows and prices.
+
+    :raises ValidationError: if the sensor's ``cell-method`` is unknown, or if a flow is posted to a sensor whose values are not
+                             changes over the interval (such as a state of charge in kWh, ``cell-method: mean``)
+    """
+    cell_method = get_cell_method(sensor)
+    if converts_flow_to_stock(posted_unit, sensor.unit):
+        if cell_method not in (None, "sum"):
+            raise ValidationError(
+                f"Sensor {getattr(sensor, 'id', '')} records values in {sensor.unit} with 'cell-method: {cell_method}'"
+                f" (such as a level), which values in {posted_unit} (a flow) cannot be converted to."
+                " Only a sensor recording changes over the interval ('cell-method: sum') takes them."
+            )
+        return True
+    return cell_method == "sum"
+
+
+# How values are aggregated when downsampled, per cell method: an instant (``point``) keeps the value of the last event in each interval (labelled by its start, such as :45 for an hour of quarter-hours).
+DOWNSAMPLING_METHODS = dict(
+    sum="sum", mean="mean", maximum="max", minimum="min", point="last"
+)
+
+
+def downsampling_method(sensor, posted_unit: str) -> str:
+    """How values posted in this unit to this sensor are aggregated when downsampled: ``sum``, ``mean``, ``max``, ``min`` or ``last``.
+
+    Changes over the interval are summed (see `sums_values`); otherwise, the sensor's ``cell-method`` decides
+    (``maximum`` and ``minimum`` bounds take the maximum and minimum, a ``point`` takes the last value), and values are averaged
+    if it doesn't say.
+    """
+    if sums_values(sensor, posted_unit):
+        return "sum"
+    return DOWNSAMPLING_METHODS.get(get_cell_method(sensor), "mean")
+
+
+def _aggregate_events(
+    bdf: BeliefsDataFrame, resolution: timedelta, method: str
+) -> BeliefsDataFrame:
+    """Downsample by taking the maximum, minimum or last value of each new event, which timely-beliefs cannot do yet.
+
+    Expects one belief time per value (see `possibly_downsample_bdf`), and keeps the most recent one of the values aggregated,
+    per source and cumulative probability. New events start at multiples of the resolution (in UTC).
+    """
+    # A plain DataFrame: a BeliefsDataFrame passes its own constructor arguments on to pandas when given another one.
+    df = pd.DataFrame(bdf.reset_index().to_dict(orient="list")).sort_values(
+        "event_start"
+    )
+    df["event_start"] = df["event_start"].dt.floor(resolution)
+    df = (
+        df.groupby(["event_start", "source", "cumulative_probability"], sort=True)
+        .agg(belief_time=("belief_time", "max"), event_value=("event_value", method))
+        .reset_index()
+    )
+    return BeliefsDataFrame(df, sensor=bdf.sensor, event_resolution=resolution)
+
+
 class PostSensorDataSchema(SensorDataDescriptionSchema):
     """
     This schema includes data (values) and still describes it.
     """
+
+    def __init__(self, *args, source_user: User | None = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.source_user = source_user
+
+    @validates("prior")
+    def validate_prior_is_storable(self, value, **kwargs):
+        """Refuse a prior that cannot be stored as a belief time, which a GET may still filter on."""
+        validate_storable_belief_time(value)
 
     values = PolyField(
         deserialization_schema_selector=select_schema_to_ensure_list_of_floats,
@@ -313,12 +464,39 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
             )
 
     @validates_schema
+    def check_single_value_zero_duration_for_non_instantaneous_sensor(
+        self, data, **kwargs
+    ):
+        """Reject inputs where a non-instantaneous sensor cannot infer any resolution."""
+
+        required_resolution = data["sensor"].event_resolution
+        inferred_resolution = data["duration"] / len(data["values"])
+
+        if (
+            required_resolution != timedelta(hours=0)
+            and len(data["values"]) == 1
+            and inferred_resolution == timedelta(hours=0)
+        ):
+            raise ValidationError(
+                f"Cannot infer a non-zero resolution from one value over zero duration. This sensor requires a resolution of {required_resolution}."
+            )
+
+    @validates_schema
+    def check_cell_method_of_sensor(self, data, **kwargs):
+        """Refuse data whose resampling or conversion the sensor's ``cell-method`` doesn't allow (see `sums_values`).
+
+        Checked when the request comes in, so the client hears about it (422) also when the data is ingested later by a worker.
+        """
+        sums_values(data["sensor"], data["unit"])
+
+    @validates_schema
     def check_resolution_compatibility_of_sensor_data(self, data, **kwargs):
         """Ensure event frequency is compatible with the sensor's event resolution.
 
         For a sensor recording instantaneous values, any event frequency is compatible.
         For a sensor recording non-instantaneous values, the event frequency must fit the sensor's event resolution.
-        Currently, only upsampling is supported (e.g. converting hourly events to 15-minute events).
+        Upsampling and downsampling are supported when the inferred resolution and
+        the sensor resolution are multiples of each other.
         """
         required_resolution = data["sensor"].event_resolution
 
@@ -329,7 +507,9 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
         # The event frequency is inferred by assuming sequential, equidistant values within a time interval.
         # The event resolution is assumed to be equal to the event frequency.
         inferred_resolution = data["duration"] / len(data["values"])
-        if inferred_resolution % required_resolution != timedelta(hours=0):
+        if inferred_resolution % required_resolution != timedelta(
+            hours=0
+        ) and required_resolution % inferred_resolution != timedelta(hours=0):
             raise ValidationError(
                 f"Resolution of {inferred_resolution} is incompatible with the sensor's required resolution of {required_resolution}."
             )
@@ -348,14 +528,18 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
             )
 
     @post_load()
-    def post_load_sequence(self, data: dict, **kwargs) -> BeliefsDataFrame:
+    def post_load_sequence(self, data: dict, **kwargs) -> dict[str, BeliefsDataFrame]:
         """
-        If needed, upsample and convert units, then deserialize to a BeliefsDataFrame.
+        If needed, convert units and upsample (in the order that keeps the amounts right, see `possibly_convert_and_upsample_values`),
+        then deserialize to a BeliefsDataFrame, and downsample if needed (summing stock changes, see `possibly_downsample_bdf`).
         Returns a dict with the BDF in it, as that is expected by webargs when used with as_kwargs=True.
         """
-        data = self.possibly_upsample_values(data)
-        data = self.possibly_convert_units(data)
+        method = downsampling_method(data["sensor"], data["unit"])
+        data = self.possibly_convert_and_upsample_values(data)
         bdf = self.load_bdf(data)
+        bdf = self.possibly_downsample_bdf(
+            bdf, data["sensor"].event_resolution, method=method
+        )
 
         # Post-load validation against message type
         _type = data.get("type", None)
@@ -369,6 +553,23 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
         return dict(bdf=bdf)
 
     @staticmethod
+    def possibly_convert_and_upsample_values(data):
+        """
+        Convert to the sensor's unit and upsample to the sensor's resolution, in the order that keeps the amounts right.
+
+        A flow (say kW posted to a kWh sensor) is repeated first, and each value is then converted over the sensor's resolution.
+        Anything else (say kWh posted to a kW sensor) is converted over the posted resolution first, and then upsampled
+        (see `sums_values` for when values are repeated and when they are split).
+        """
+        split = sums_values(data["sensor"], data["unit"])
+        if converts_flow_to_stock(data["unit"], data["sensor"].unit):
+            # Repeated while still a flow; converting each value over the sensor's resolution then amounts to a split.
+            data = PostSensorDataSchema.possibly_upsample_values(data, split=False)
+            return PostSensorDataSchema.possibly_convert_units(data)
+        data = PostSensorDataSchema.possibly_convert_units(data)
+        return PostSensorDataSchema.possibly_upsample_values(data, split=split)
+
+    @staticmethod
     def possibly_convert_units(data):
         """
         Convert values if needed, to fit the sensor's unit.
@@ -378,15 +579,18 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
             data["values"],
             from_unit=data["unit"],
             to_unit=data["sensor"].unit,
-            event_resolution=data["sensor"].event_resolution,
+            event_resolution=data["duration"] / len(data["values"]),
         )
         return data
 
     @staticmethod
-    def possibly_upsample_values(data):
+    def possibly_upsample_values(data, split: bool = False):
         """
         Upsample the data if needed, to fit to the sensor's resolution.
         Marshmallow runs this after validation.
+
+        :param split: whether to split each value over the new events, for changes over the interval (4 kWh in one hour is 1 kWh
+                      in each quarter-hour), rather than repeat it, for levels, flows and prices (see `sums_values`)
         """
         required_resolution = data["sensor"].event_resolution
         if required_resolution == timedelta(hours=0):
@@ -398,26 +602,68 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
         inferred_resolution = data["duration"] / len(data["values"])
 
         # we already know resolutions are compatible (see validation)
-        if inferred_resolution != required_resolution:
-            data["values"] = upsample_values(
+        # Only values posted at a coarser resolution are upsampled; finer ones are downsampled later (see `possibly_downsample_bdf`).
+        if inferred_resolution > required_resolution:
+            values = upsample_values(
                 data["values"],
                 from_resolution=inferred_resolution,
                 to_resolution=required_resolution,
             )
+            if split:
+                n = inferred_resolution // required_resolution
+                values = [value / n if value is not None else None for value in values]
+            data["values"] = values
         return data
 
     @staticmethod
-    def load_bdf(sensor_data: dict) -> BeliefsDataFrame:
+    def possibly_downsample_bdf(
+        bdf: BeliefsDataFrame,
+        required_resolution: timedelta,
+        method: str = "mean",
+    ) -> BeliefsDataFrame:
+        """
+        Downsample the data if needed, to fit the sensor's resolution.
+        Marshmallow runs this after validation.
+
+        :param method: how to aggregate the values (see `downsampling_method`): ``sum`` for changes over the interval
+                       (1 kWh in each quarter-hour is 4 kWh in the hour), ``mean`` for levels, flows and prices,
+                       ``max`` or ``min`` for bounds, or ``last`` for instants
+        """
+        if required_resolution == timedelta(hours=0):
+            return bdf
+
+        if bdf.event_resolution < required_resolution:
+            from_horizon = "belief_horizon" in bdf.index.names
+            if from_horizon:
+                # Posted with a horizon, each value has its own belief time; aggregating them needs one belief per event.
+                bdf = bdf.convert_index_from_belief_horizon_to_time()
+            if method == "sum":
+                bdf = bdf.resample_events(
+                    required_resolution, method="sum", keep_only_most_recent_belief=True
+                )
+            elif method == "mean":
+                bdf = bdf.resample_events(
+                    required_resolution, keep_only_most_recent_belief=from_horizon
+                )
+            else:
+                bdf = _aggregate_events(bdf, required_resolution, method)
+        return bdf
+
+    def load_bdf(self, sensor_data: dict) -> BeliefsDataFrame:
         """
         Turn the de-serialized and validated data into a BeliefsDataFrame.
         """
-        source = get_or_create_source(current_user)
+        source = get_or_create_source(self.source_user or current_user)
         num_values = len(sensor_data["values"])
         event_resolution = sensor_data["duration"] / num_values
         start = sensor_data["start"]
         sensor = sensor_data["sensor"]
 
-        if frequency := sensor.get_attribute("frequency"):
+        if sensor.event_resolution != timedelta(0) and sensor.get_attribute(
+            "floor_datetimes_to_resolution", True
+        ):
+            start = pd.Timestamp(start).floor(sensor.event_resolution)
+        elif frequency := sensor.get_attribute("frequency"):
             start = pd.Timestamp(start).round(frequency)
 
         if event_resolution == timedelta(hours=0):
@@ -445,8 +691,32 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
             s,
             source=source,
             sensor=sensor_data["sensor"],
+            event_resolution=event_resolution,
             **belief_timing,
         )
+
+
+class PostSensorDataRequestSchema(PostSensorDataSchema):
+    """Validate posted sensor data without building a BeliefsDataFrame."""
+
+    @post_load()
+    def post_load_sequence(self, data: dict, **kwargs) -> dict:
+        sensor_data = {
+            "values": data["values"],
+            "start": datetime_isoformat(data["start"]),
+            "duration": duration_isoformat(data["duration"]),
+            "unit": data["unit"],
+        }
+        if "prior" in data:
+            sensor_data["prior"] = datetime_isoformat(data["prior"])
+        elif "horizon" in data:
+            sensor_data["horizon"] = duration_isoformat(data["horizon"])
+        else:
+            # Preserve request-time semantics when processing happens later in a worker.
+            sensor_data["prior"] = datetime_isoformat(server_now())
+        if "type" in data:
+            sensor_data["type"] = data["type"]
+        return dict(sensor=data["sensor"], sensor_data=sensor_data)
 
 
 class GetSensorDataSchemaEntityAddress(GetSensorDataSchema):

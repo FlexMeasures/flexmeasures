@@ -12,7 +12,6 @@ Create Date: 2021-12-27 15:01:38.967237
 from alembic import op
 import sqlalchemy as sa
 
-
 # revision identifiers, used by Alembic.
 revision = "e690d373a3d9"
 down_revision = "830e72a8b218"
@@ -118,7 +117,7 @@ def copy_time_series_data(
     # Copy in batches and report on progress
     for i in range(len(results) // batch_size + 1):
         if i > 0:
-            print(f"  - done copying {i*batch_size} rows...")
+            print(f"  - done copying {i * batch_size} rows...")
 
         insert_values = []
         for values in results[i * batch_size : (i + 1) * batch_size]:

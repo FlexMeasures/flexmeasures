@@ -3,8 +3,39 @@ from __future__ import annotations
 from typing import Callable
 import re
 
+import limits
+
 from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.utils.unit_utils import ur
+
+UNLIMITED_RATE_LIMIT = "unlimited"
+
+
+def validate_rate_limit(value: str | None) -> None:
+    """Validate that a value is a rate limit which Flask-Limiter can make sense of.
+
+    Accepts limits like "500 per minute", the special value "unlimited", and None
+    (which callers use to mean: fall back to the server-wide config setting).
+    Flask-Limiter would also take several limits in one string (separated by semicolons),
+    but we accept one, so that each budget is one number, and a reset clears the whole of it.
+
+    :param value:        The rate limit to validate.
+    :raises ValueError:  When the value is not a parseable rate limit, or holds more than one.
+    """
+    if value is None or value == UNLIMITED_RATE_LIMIT:
+        return
+    try:
+        items = limits.parse_many(value)
+    except ValueError as exc:
+        raise ValueError(
+            f"'{value}' is not a valid rate limit."
+            f" Use a limit like '10 per 5 minutes', or '{UNLIMITED_RATE_LIMIT}'."
+        ) from exc
+    if len(items) > 1:
+        raise ValueError(
+            f"'{value}' holds {len(items)} rate limits, but a rate limit is one limit."
+            f" Use a limit like '10 per 5 minutes', or '{UNLIMITED_RATE_LIMIT}'."
+        )
 
 
 def validate_color_hex(value):
@@ -73,10 +104,12 @@ def validate_variable_quantity(
     :param data_key:            User-facing data-key of the field that is being validated.
     """
 
+    from flexmeasures.data.schemas.sensors import SensorReference
+
     if isinstance(variable_quantity, ur.Quantity):
         if not unit_validator(str(variable_quantity.units)):
             return False
-    elif isinstance(variable_quantity, Sensor):
+    elif isinstance(variable_quantity, (Sensor, SensorReference)):
         if not unit_validator(variable_quantity.unit):
             return False
     elif isinstance(variable_quantity, list):

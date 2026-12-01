@@ -25,13 +25,13 @@ class QuantityField(MarshmallowClickMixin, fields.Str):
 
     For example:
         >>> percentage_field = QuantityField("%", validate=validate.Range(min=0, max=1))
-        >>> percentage_field.deserialize("2.5%")
-        <Quantity(2.5, 'percent')>
-        >>> percentage_field.deserialize(0.025)
-        <Quantity(2.5, 'percent')>
+        >>> print(percentage_field.deserialize("2.5%"))
+        2.5 %
+        >>> print(percentage_field.deserialize(0.025))
+        2.5 %
         >>> power_field = QuantityField("kW", validate=validate.Range(max=ur.Quantity("1 kW")))
-        >>> power_field.deserialize("120 W")
-        <Quantity(0.12, 'kilowatt')>
+        >>> print(power_field.deserialize("120 W"))
+        0.12 kW
     """
 
     def __init__(
@@ -58,7 +58,7 @@ class QuantityField(MarshmallowClickMixin, fields.Str):
         self,
         value,
         attr,
-        obj,
+        data,
         return_magnitude: bool | None = None,
         **kwargs,
     ) -> ur.Quantity:
@@ -71,18 +71,30 @@ class QuantityField(MarshmallowClickMixin, fields.Str):
             q = self._deserialize(
                 f"{value} {self.default_src_unit}",
                 attr,
-                obj,
+                data,
                 **kwargs,
                 return_magnitude=False,
             )
         else:
             q = self._deserialize(
-                f"{value}", attr, obj, **kwargs, return_magnitude=False
+                f"{value}", attr, data, **kwargs, return_magnitude=False
             )
         if return_magnitude:
             return q.magnitude
         return q
 
-    def _serialize(self, value, attr, data, **kwargs):
+    def _serialize(self, value, attr, obj, **kwargs):
         """Turn a Quantity into a string in scientific format."""
         return "{:~P}".format(value.to(ur.Quantity(self.to_unit)))
+
+
+class UnitField(fields.Str):
+    """Field that represents a unit."""
+
+    def _deserialize(self, value, attr, data, **kwargs) -> str:
+        if not is_valid_unit(value):
+            raise ValidationError(f"Invalid unit: {value}", field="unit")
+        return value
+
+    def _serialize(self, value: str, attr, obj, **kwargs) -> str:
+        return value

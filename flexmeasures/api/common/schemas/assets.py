@@ -3,8 +3,10 @@ from marshmallow import Schema, fields, validate
 from flexmeasures.api.common.schemas.generic_schemas import PaginationSchema
 from flexmeasures.api.common.schemas.users import AccountIdField
 from flexmeasures.data.schemas import AssetIdField
-from flexmeasures.data.schemas.generic_assets import GenericAssetSchema
-
+from flexmeasures.data.schemas.generic_assets import (
+    AssetTypeIdField,
+    GenericAssetSchema,
+)
 
 default_response_fields = ["id", "name", "account_id", "generic_asset_type"]
 
@@ -15,7 +17,7 @@ class PipedAssetFieldListField(fields.Str):
     Each one should represent a field in the AssetAPIQuerySchema.
     """
 
-    def _deserialize(self, values: str, attr, obj, **kwargs) -> list[str]:
+    def _deserialize(self, values: str, attr, data, **kwargs) -> list[str]:
         if not isinstance(values, str):
             raise validate.ValidationError(
                 "Invalid input type, should be a string, separable by '|'."
@@ -36,9 +38,15 @@ class PipedAssetFieldListField(fields.Str):
 
 
 class AssetAPIQuerySchema(PaginationSchema):
+    legacy_field_aliases = {
+        **PaginationSchema.legacy_field_aliases,
+        "account_id": "account",
+    }
+
     sort_by = fields.Str(
+        data_key="sort-by",
         required=False,
-        validate=validate.OneOf(["id", "name", "owner"]),
+        validate=validate.OneOf(["id", "name", "owner", "asset_type"]),
         metadata=dict(
             description="Sort results by this field.",
         ),
@@ -52,8 +60,8 @@ class AssetAPIQuerySchema(PaginationSchema):
         ),
     )
     account = AccountIdField(
-        data_key="account_id",
-        load_default=None,
+        data_key="account",
+        required=False,
         metadata=dict(
             description="Select assets from a given account (requires read access to that account). Per default, the user's own account is used.",
             example=67,
@@ -61,7 +69,7 @@ class AssetAPIQuerySchema(PaginationSchema):
     )
     root_asset = AssetIdField(
         data_key="root",
-        load_default=None,
+        required=False,
         metadata=dict(
             description="Select all descendants of a given root asset (including the root itself). Leave out to include top-level assets.",
             example=482,
@@ -70,7 +78,7 @@ class AssetAPIQuerySchema(PaginationSchema):
     max_depth = fields.Int(
         data_key="depth",
         validate=validate.Range(min=0),
-        load_default=None,
+        required=False,
         metadata=dict(
             description="Maximum number of levels of descendant assets to include. Set to 0 to include root assets only. Leave out to include the whole tree.",
             example=2,
@@ -86,10 +94,19 @@ class AssetAPIQuerySchema(PaginationSchema):
     )
     include_public = fields.Bool(
         data_key="include_public",
-        load_default=False,
+        load_default=None,
+        allow_none=True,
         metadata=dict(
-            description="Whether to include public assets. Ignored if an `account_id` is set. To fetch only public assets, use [/assets/public/](#/Assets/get_api_v3_0_assets_public) instead.",
+            description="Whether to include public assets. Leave out to let `all_accessible` and `root` decide: those include public assets, while a listing of a single account does not. To fetch only public assets, use [/assets/public/](#/Assets/get_api_v3_0_assets_public) instead.",
             example=False,
+        ),
+    )
+    asset_type = AssetTypeIdField(
+        data_key="asset_type",
+        required=False,
+        metadata=dict(
+            description="Filter assets by generic asset type ID.",
+            example=2,
         ),
     )
 
@@ -107,10 +124,12 @@ class PublicAssetAPISchema(Schema):
 
 class AssetPaginationSchema(PaginationSchema):
     sort_by = fields.Str(
+        data_key="sort-by",
         required=False,
         validate=validate.OneOf(["id", "name", "resolution"]),
     )
     sort_dir = fields.Str(
+        data_key="sort-dir",
         required=False,
         validate=validate.OneOf(["asc", "desc"]),
     )

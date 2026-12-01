@@ -3,12 +3,14 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from datetime import datetime, timezone
 
-from flask_security import UserMixin, RoleMixin
+from flask_security import UserMixin, RoleMixin, current_user
 import pandas as pd
 from sqlalchemy import select, func
 from sqlalchemy.orm import relationship, backref
 from sqlalchemy import Boolean, DateTime, Column, Integer, String, ForeignKey
 from sqlalchemy.ext.hybrid import hybrid_property
+from sqlalchemy.ext.mutable import MutableDict
+from sqlalchemy.dialects.postgresql import JSONB
 from timely_beliefs import utils as tb_utils
 
 from flexmeasures.data import db
@@ -18,7 +20,14 @@ from flexmeasures.data.models.annotations import (
     to_annotation_frame,
 )
 from flexmeasures.data.models.parsing_utils import parse_source_arg
-from flexmeasures.auth.policy import AuthModelMixin, CONSULTANT_ROLE, ACCOUNT_ADMIN_ROLE
+from flexmeasures.data.queries.annotations import filter_by_belief_time
+from flexmeasures.auth.policy import (
+    AuthModelMixin,
+    ROLE_PERMISSION_GRANTS,
+    CONSULTANT_ROLE,
+    ACCOUNT_ADMIN_ROLE,
+)
+from flexmeasures.utils.time_utils import server_now
 
 if TYPE_CHECKING:
     from flexmeasures.data.models.data_sources import DataSource
@@ -48,6 +57,40 @@ class AccountRole(db.Model):
         return "<AccountRole:%s (ID:%s)>" % (self.name, self.id)
 
 
+class Plan(db.Model):
+    """
+    A plan bundles the rate limits and quotas that apply to the accounts assigned to it.
+
+    Rate limits (how often an account may call the API) and quotas (how many users or assets
+    an account may create) are enforced through separate code paths, but share this table because
+    they are both first-class properties of a commercial plan rather than ad hoc account attributes.
+
+    Quota fields are not enforced yet; enforcement is left to a follow-up.
+    """
+
+    __tablename__ = "plan"
+    id = Column(Integer, primary_key=True)
+    name = Column(String(80), unique=True, nullable=False)
+
+    # Rate limits, as flask-limiter limit strings (e.g. "500 per minute"), or "unlimited".
+    # NULL falls back to the server-wide config setting.
+    default_rate_limit = Column(String(80), nullable=True)
+    trigger_rate_limit = Column(String(80), nullable=True)
+
+    # Quotas, not enforced yet. NULL means no quota (falls back to server-wide behaviour).
+    max_users = Column(Integer, nullable=True)
+    max_assets = Column(Integer, nullable=True)
+    # For consultancy accounts, capping the number of client accounts they may manage.
+    max_clients = Column(Integer, nullable=True)
+
+    # A plan usually reflects a contractual agreement, so rather than editing one that accounts are on,
+    # retire it: a legacy plan keeps applying to the accounts already on it, but is no longer handed out.
+    legacy = Column(Boolean, nullable=False, default=False, server_default="false")
+
+    def __repr__(self):
+        return "<Plan %s (ID:%s)>" % (self.name, self.id)
+
+
 class Account(db.Model, AuthModelMixin):
     """
     Account of a tenant on the server.
@@ -60,15 +103,19 @@ class Account(db.Model, AuthModelMixin):
     account_roles = relationship(
         "AccountRole",
         secondary="roles_accounts",
-        backref=backref("accounts", lazy="dynamic"),
+        order_by="AccountRole.id",
+        backref=backref("accounts", lazy="dynamic", order_by="Account.id"),
     )
     primary_color = Column(String(7), default=None)
     secondary_color = Column(String(7), default=None)
     logo_url = Column(String(255), default=None)
+    attributes = Column(MutableDict.as_mutable(JSONB), nullable=False, default={})
+    secrets = Column(MutableDict.as_mutable(JSONB), nullable=False, default={})
     annotations = db.relationship(
         "Annotation",
         secondary="annotations_accounts",
-        backref=db.backref("accounts", lazy="dynamic"),
+        order_by="Annotation.id",
+        backref=db.backref("accounts", lazy="dynamic", order_by="Account.id"),
     )
 
     # Setup self-referential relationship between consultancy account and consultancy client account
@@ -76,10 +123,15 @@ class Account(db.Model, AuthModelMixin):
         Integer, db.ForeignKey("account.id"), default=None, nullable=True
     )
     consultancy_client_accounts = db.relationship(
-        "Account", back_populates="consultancy_account"
+        "Account", back_populates="consultancy_account", order_by="Account.id"
     )
     consultancy_account = db.relationship(
         "Account", back_populates="consultancy_client_accounts", remote_side=[id]
+    )
+
+    plan_id = Column(Integer, db.ForeignKey("plan.id"), default=None, nullable=True)
+    plan = db.relationship(
+        "Plan", backref=backref("accounts", lazy="dynamic", order_by="Account.id")
     )
 
     def __repr__(self):
@@ -87,10 +139,11 @@ class Account(db.Model, AuthModelMixin):
 
     def __acl__(self):
         """
-        Only account admins and consultants can create things in the account (e.g. users or assets).
+        Only account admins and consultants can create things in the account (e.g. users or assets),
+        and edit the account itself (e.g. its name, colors, logo or attributes).
         Consultants (i.e. users with the consultant role) can read and update things in the account,
         but only if their organization is set as a consultancy for the given account.
-        Within same account, everyone can read and update.
+        Within same account, everyone can read.
         Deletion of accounts is left to site admins, using the CLI.
         """
 
@@ -99,22 +152,23 @@ class Account(db.Model, AuthModelMixin):
             read_access.append(
                 (f"account:{self.consultancy_account_id}", f"role:{CONSULTANT_ROLE}")
             )
+        create_access = [
+            (f"account:{self.id}", f"role:{ACCOUNT_ADMIN_ROLE}"),
+            (
+                f"account:{self.consultancy_account_id}",
+                f"role:{CONSULTANT_ROLE}",
+            ),
+        ]
+        update_access = create_access
         return {
-            "create-children": [
-                (f"account:{self.id}", f"role:{ACCOUNT_ADMIN_ROLE}"),
-                (
-                    f"account:{self.consultancy_account_id}",
-                    f"role:{CONSULTANT_ROLE}",
-                ),
-            ],
             "read": read_access,
-            "update": [
-                f"account:{self.id}",
-                (
-                    f"account:{self.consultancy_account_id}",
-                    f"role:{CONSULTANT_ROLE}",
-                ),
-            ],
+            "edit-account": update_access,
+            "manage-users": create_access,
+            "edit-assets": create_access,
+            "annotate": create_access,
+            # Compatibility for callers still checking broad CRUD permissions.
+            "create-children": create_access,
+            "update": update_access,
         }
 
     def get_path(self, separator: str = ">"):
@@ -135,6 +189,8 @@ class Account(db.Model, AuthModelMixin):
         annotations_after: datetime | None = None,
         annotation_ends_before: datetime | None = None,  # deprecated
         annotations_before: datetime | None = None,
+        beliefs_after: datetime | None = None,
+        beliefs_before: datetime | None = None,
         source: (
             DataSource | list[DataSource] | int | list[int] | str | list[str] | None
         ) = None,
@@ -144,6 +200,9 @@ class Account(db.Model, AuthModelMixin):
 
         :param annotations_after: only return annotations that end after this datetime (exclusive)
         :param annotations_before: only return annotations that start before this datetime (exclusive)
+        :param beliefs_after: only return annotations recorded after this datetime (exclusive)
+        :param beliefs_before: only return annotations recorded before this datetime (inclusive);
+                               annotations without a belief time are always returned
         """
 
         # todo: deprecate the 'annotation_starts_after' argument in favor of 'annotations_after' (announced v0.11.0)
@@ -181,6 +240,7 @@ class Account(db.Model, AuthModelMixin):
             query = query.filter(
                 Annotation.start < annotations_before,
             )
+        query = filter_by_belief_time(query, beliefs_after, beliefs_before)
         if parsed_sources:
             query = query.filter(
                 Annotation.source.in_(parsed_sources),
@@ -231,10 +291,17 @@ class RolesUsers(db.Model):
 
 
 class Role(db.Model, RoleMixin):
+    """A code-defined bundle of named permissions."""
+
     __tablename__ = "role"
     id = Column(Integer(), primary_key=True)
     name = Column(String(80), unique=True)
     description = Column(String(255))
+
+    @property
+    def permissions(self) -> frozenset[str]:
+        """Return this role's grants. Unknown roles grant no named permissions."""
+        return ROLE_PERMISSION_GRANTS.get(self.name, frozenset())
 
     def __repr__(self):
         return "<Role:%s (ID:%s)>" % (self.name, self.id)
@@ -271,11 +338,14 @@ class User(db.Model, UserMixin, AuthModelMixin):
     timezone = Column(String(255), default="Europe/Amsterdam")
     account_id = Column(Integer, db.ForeignKey("account.id"), nullable=False)
 
-    account = db.relationship("Account", backref=db.backref("users", lazy=True))
+    account = db.relationship(
+        "Account", backref=db.backref("users", lazy=True, order_by="User.id")
+    )
     flexmeasures_roles = relationship(
         "Role",
         secondary="roles_users",
-        backref=backref("users", lazy="dynamic"),
+        order_by="Role.id",
+        backref=backref("users", lazy="dynamic", order_by="User.id"),
     )
 
     def __repr__(self):
@@ -285,8 +355,16 @@ class User(db.Model, UserMixin, AuthModelMixin):
         """
         Within the same account, everyone can read. Consultants as well.
         Only the user themselves, consultants or account-admins can edit their user record.
+        Check policy.can_modify_role() for special treatment of roles.
         Creation and deletion are left to site admins in CLI.
         """
+        admin_access = [
+            (f"account:{self.account_id}", f"role:{ACCOUNT_ADMIN_ROLE}"),
+            (
+                f"account:{self.account.consultancy_account_id}",
+                f"role:{CONSULTANT_ROLE}",
+            ),
+        ]
         return {
             "read": [
                 f"account:{self.account_id}",
@@ -295,14 +373,11 @@ class User(db.Model, UserMixin, AuthModelMixin):
                     f"role:{CONSULTANT_ROLE}",
                 ),
             ],
-            "update": [
-                f"user:{self.id}",
-                (f"account:{self.account_id}", f"role:{ACCOUNT_ADMIN_ROLE}"),
-                (
-                    f"account:{self.account.consultancy_account_id}",
-                    f"role:{CONSULTANT_ROLE}",
-                ),
-            ],
+            "edit-profile": f"user:{self.id}",
+            "manage-users": admin_access,
+            "reset-password": [f"user:{self.id}", *admin_access],
+            # Compatibility for callers still checking broad CRUD permissions.
+            "update": [f"user:{self.id}", *admin_access],
         }
 
     @property
@@ -356,6 +431,60 @@ def remember_last_seen(user):
         user.last_seen_at = datetime.now(timezone.utc)
         db.session.add(user)
         db.session.commit()
+
+
+def log_password_reset(the_app, user):
+    """Record in an audit log when a password gets reset"""
+    from flexmeasures.data.models.audit_log import AuditLog
+
+    active_user_id, active_user_name = None, None
+    if hasattr(current_user, "id"):
+        active_user_id, active_user_name = current_user.id, current_user.username
+    user_audit_log = AuditLog(
+        event_datetime=server_now(),
+        event=f"Password reset for user {user.username}",
+        active_user_id=active_user_id,
+        active_user_name=active_user_name,
+        affected_user_id=user.id,
+    )
+    db.session.add(user_audit_log)
+    db.session.commit()
+
+
+def log_password_changed(the_app, user):
+    """Record in an audit log when a password gets changed"""
+    from flexmeasures.data.models.audit_log import AuditLog
+
+    active_user_id, active_user_name = None, None
+    if hasattr(current_user, "id"):
+        active_user_id, active_user_name = current_user.id, current_user.username
+    user_audit_log = AuditLog(
+        event_datetime=server_now(),
+        event=f"Password changed for user {user.username}",
+        active_user_id=active_user_id,
+        active_user_name=active_user_name,
+        affected_user_id=user.id,
+    )
+    db.session.add(user_audit_log)
+    db.session.commit()
+
+
+def log_reset_password_instructions_sent(the_app, user, *args, **kwargs):
+    """Record in an audit log when reset password instructions get sent"""
+    from flexmeasures.data.models.audit_log import AuditLog
+
+    active_user_id, active_user_name = None, None
+    if hasattr(current_user, "id"):
+        active_user_id, active_user_name = current_user.id, current_user.username
+    user_audit_log = AuditLog(
+        event_datetime=server_now(),
+        event=f"Reset password instructions sent for user {user.username}",
+        active_user_id=active_user_id,
+        active_user_name=active_user_name,
+        affected_user_id=user.id,
+    )
+    db.session.add(user_audit_log)
+    db.session.commit()
 
 
 def is_user(o) -> bool:

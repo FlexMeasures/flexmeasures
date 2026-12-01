@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from functools import wraps
-import json
 import os
 import subprocess
 
+from jinja2.utils import htmlsafe_json_dumps
 from sqlalchemy import select
 from flask import render_template, request, session, current_app
 from flask_security.core import current_user
@@ -42,7 +42,7 @@ def fall_back_to_flask_template(render_function):
 
 @fall_back_to_flask_template
 def render_flexmeasures_template(html_filename: str, **variables):
-    """Render template and add all expected template variables, plus the ones given as **variables."""
+    """Render template and add all expected template variables, plus the ones given as ``**variables``."""
     variables["FLEXMEASURES_ALLOW_DATA_OVERWRITE"] = current_app.config.get(
         "FLEXMEASURES_ALLOW_DATA_OVERWRITE"
     )
@@ -101,7 +101,6 @@ def render_flexmeasures_template(html_filename: str, **variables):
     variables["user_name"] = (
         current_user.is_authenticated and current_user.username or ""
     )
-    variables["js_versions"] = current_app.config.get("FLEXMEASURES_JS_VERSIONS")
 
     # Chart options passed to vega-embed
     options = chart_options.copy()
@@ -110,7 +109,8 @@ def render_flexmeasures_template(html_filename: str, **variables):
     elif "asset" in variables:
         asset = variables["asset"]
         options["downloadFileName"] = f"asset-{asset.id}-{asset.name}"
-    variables["chart_options"] = json.dumps(options)
+    # HTML-safe, as templates embed it in a script element, and the file name carries the asset's name.
+    variables["chart_options"] = htmlsafe_json_dumps(options)
 
     account: Account | None = (
         current_user.account if current_user.is_authenticated else None
@@ -133,6 +133,15 @@ def render_flexmeasures_template(html_filename: str, **variables):
         variables["breadcrumb_info"] = get_breadcrumb_info(
             asset, current_page=current_page
         )
+        if current_page is not None:
+            # Imported here, as the asset views' utils import this module.
+            from flexmeasures.ui.views.assets.utils import (
+                deleted_sensor_references_toast,
+            )
+
+            variables["deleted_sensor_references_toast"] = (
+                deleted_sensor_references_toast(variables["asset"])
+            )
     variables.update(get_color_settings(account))  # add color settings to variables
 
     return render_template(html_filename, **variables)
@@ -166,13 +175,29 @@ def clear_session(keys_to_clear: list[str] = None):
             del session[skey]
 
 
-def set_session_variables(*var_names: str):
+def set_session_variables(*var_names: str, aliases: dict[str, str] | None = None):
     """Store request values as session variables, for a consistent UX across UI page loads.
 
+    Session values are always taken as the raw (string) request value, never a
+    deserialized/typed one -- downstream template rendering expects strings here
+    (see the `event_starts_after`/`event_ends_before` handling in
+    `render_flexmeasures_template`).
+
+    :param aliases: maps a `var_name` to an alternative request key to also check
+        (e.g. its canonical spelling), for when a client may send either.
+
     >>> set_session_variables("event_starts_after", "event_ends_before", "chart_type")
+    >>> set_session_variables(
+    ...     "event_starts_after",
+    ...     "event_ends_before",
+    ...     aliases={"event_starts_after": "start", "event_ends_before": "end"},
+    ... )
     """
+    aliases = aliases or {}
     for var_name in var_names:
         var = request.values.get(var_name)
+        if var is None and var_name in aliases:
+            var = request.values.get(aliases[var_name])
         if var is not None:
             session[var_name] = var
 
@@ -237,18 +262,57 @@ ICON_MAPPING = {
     "wind speed": "wi wi-strong-wind",
 }
 
+# Icons from iconify.design, served from static/icons/ so the UI also works offline (see the README there).
+CHARGER_ICON = "/ui/static/icons/material-symbols/ev-station-outline.svg"
+FALLBACK_SVG_ICON = "/ui/static/icons/fa-solid/question-circle.svg"
+
 SVG_ICON_MAPPING = {
     # site structure
-    "building": "https://api.iconify.design/mdi/home-city.svg",
-    "battery": "https://api.iconify.design/mdi/battery.svg",
-    "simulation": "https://api.iconify.design/mdi/home-city.svg",
-    "site": "https://api.iconify.design/mdi/map-marker-outline.svg",
-    "scenario": "https://api.iconify.design/mdi/binoculars.svg",
-    "pv": "https://api.iconify.design/wi/day-sunny.svg",
-    "solar": "https://api.iconify.design/wi/day-sunny.svg",
-    "chargepoint": "https://api.iconify.design/material-symbols/ev-station-outline.svg",
-    "ev": "https://api.iconify.design/material-symbols/ev-station-outline.svg",
-    "add_asset": "https://api.iconify.design/material-symbols/add-rounded.svg?color=white",  # Plus Icon for Add Asset
+    "building": "/ui/static/icons/mdi/home-city.svg",
+    "battery": "/ui/static/icons/mdi/battery.svg",
+    "simulation": "/ui/static/icons/mdi/home-city.svg",
+    "site": "/ui/static/icons/mdi/map-marker-outline.svg",
+    "scenario": "/ui/static/icons/mdi/binoculars.svg",
+    "pv": "/ui/static/icons/wi/day-sunny.svg",
+    "solar": "/ui/static/icons/wi/day-sunny.svg",
+    "wind": "/ui/static/icons/mdi/wind-turbine.svg",
+    "process": "/ui/static/icons/mdi/factory.svg",
+    "heat-storage": "/ui/static/icons/mdi/storage-tank.svg",
+    # EV infrastructure, which projects name in a variety of ways
+    "chargepoint": CHARGER_ICON,
+    "ev": CHARGER_ICON,
+    "evse": CHARGER_ICON,
+    "one-way_evse": CHARGER_ICON,
+    "two-way_evse": CHARGER_ICON,
+    "charging_station": CHARGER_ICON,
+    "charging_hub": CHARGER_ICON,
+    "ev_charger": CHARGER_ICON,
+    "charger": CHARGER_ICON,
+    # building services equipment, named by their common abbreviations
+    "hvac": "/ui/static/icons/mdi/hvac.svg",
+    "ahu": "/ui/static/icons/mdi/air-filter.svg",  # air handling unit
+    "dhw": "/ui/static/icons/mdi/water-boiler.svg",  # domestic hot water
+    "heatpump": "/ui/static/icons/mdi/heat-pump.svg",
+    "chiller": "/ui/static/icons/mdi/snowflake.svg",
+    "lighting": "/ui/static/icons/mdi/lightbulb.svg",
+    "other-loads": "/ui/static/icons/mdi/power-plug.svg",
+    "add_asset": "/ui/static/icons/material-symbols/add-rounded-white.svg",  # Plus Icon for Add Asset
+}
+
+
+def normalize_asset_type_name(asset_type_name: str) -> str:
+    """Reduce an asset type name to its lower-case alphanumeric characters, so that spelling variants share one mapping key.
+
+    For example, "charge-point", "charge point" and "Charge_Point" all reduce to "chargepoint".
+    """
+    return "".join(
+        character for character in asset_type_name.lower() if character.isalnum()
+    )
+
+
+NORMALIZED_SVG_ICON_MAPPING = {
+    normalize_asset_type_name(asset_type_name): icon
+    for asset_type_name, icon in SVG_ICON_MAPPING.items()
 }
 
 
@@ -269,12 +333,16 @@ def asset_icon_name(asset_type_name: str) -> str:
 
 
 def svg_asset_icon_name(asset_type_name: str) -> str:
+    """SVG icon URL for this asset type, as used in the asset structure view.
 
+    Asset type names are not restricted, so projects spell the same type in different ways.
+    Matching therefore ignores case and separators, letting a type named "charge-point" share the icon mapped to "chargepoint".
+    A namespaced name, such as a plugin's "myplugin.battery", is matched on its last dot-separated component.
+    An asset type we have no icon for falls back to a question mark.
+    """
     if asset_type_name:
-        asset_type_name = asset_type_name.split(".")[-1].lower()
-    return SVG_ICON_MAPPING.get(
-        asset_type_name, "https://api.iconify.design/fa-solid/question-circle.svg"
-    )
+        asset_type_name = normalize_asset_type_name(asset_type_name.split(".")[-1])
+    return NORMALIZED_SVG_ICON_MAPPING.get(asset_type_name, FALLBACK_SVG_ICON)
 
 
 def username(user_id) -> str:

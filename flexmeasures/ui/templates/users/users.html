@@ -3,10 +3,10 @@
 {% block title %} User listing {% endblock %} 
 {% block divs %}
 
-<div class="container-fluid">
-  <div class="row">
-    <div class="col-md-1"></div>
-    <div class="col-md-9">
+<div class="container-fluid px-0">
+  <div class="row gx-0">
+    <div class="col-md-2"></div>
+    <div class="col-md-8">
       <div class="card">
 
         <h3 id="usersTableTitle">All users</h3>
@@ -47,19 +47,23 @@
       active
    ) {
       this.id = id;
-      this.username = `<span>${username}</span>`;
-      this.email = `<a href="mailto:${email}" title="Mail this user">${email}</a>`;
-      this.roles = roles.map((role) => role).join(", ");
+      this.username = `<span>${escapeHtml(username)}</span>`;
+      this.email = `<a href="mailto:${escapeHtml(email)}" title="Mail this user">${escapeHtml(email)}</a>`;
+      this.roles = escapeHtml(roles.join(", "));
       this.url = `/users/${id}`;
 
       if (account == null) this.account = "PUBLIC";
       else
          this.account = `
-                <a href="/accounts/${account["id"]}" title="View this account">${account["name"]}</a>
+                <a href="/accounts/${account["id"]}" title="View this account">${escapeHtml(account["name"])}</a>
               `;
-      this.timezone = timezone;
-      this.lastLogin = lastLogin;
-      this.lastSeen = lastSeen;
+      this.timezone = escapeHtml(timezone);
+      this.lastLogin = lastLogin
+        ? getHumanFriendlyDeltaOrTimeStr(lastLogin, { dateOnlyForOlder: true })
+        : "";
+      this.lastSeen = lastSeen
+        ? getHumanFriendlyDeltaOrTimeStr(lastSeen, { dateOnlyForOlder: true })
+        : "";
       this.active = active;
    }
 

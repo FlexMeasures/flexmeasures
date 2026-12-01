@@ -1,27 +1,30 @@
 from __future__ import annotations
-from typing import Tuple, Union, Sequence
-import inflect
+from typing import Sequence
 from functools import wraps
 
+from flask import url_for
+
 from flexmeasures.auth.error_handling import FORBIDDEN_MSG, FORBIDDEN_STATUS_CODE
-
-p = inflect.engine()
-
+from flexmeasures.data.services.data_ingestion import (
+    BELIEF_REPLACEMENT_NOT_ALLOWED_MESSAGE,
+)
+from flexmeasures.utils.flexmeasures_inflection import join_words_into_a_list
 
 # Type annotation for responses: (message, status_code) or (message, status_code, header)
-# todo: Use | instead of Union and tuple instead of Tuple when FM stops supporting Python 3.9 (because of https://github.com/python/cpython/issues/86399)
-ResponseTuple = Union[Tuple[dict, int], Tuple[dict, int, dict]]
+ResponseTuple = tuple[dict, int] | tuple[dict, int, dict]
 
 
 def is_response_tuple(value) -> bool:
     """Check if an object qualifies as a ResponseTuple"""
     if not isinstance(value, tuple):
         return False
-    if not len(value) == 2:
+    if len(value) not in (2, 3):
         return False
     if not isinstance(value[0], dict):
         return False
     if not isinstance(value[1], int):
+        return False
+    if len(value) == 3 and not isinstance(value[2], dict):
         return False
     return True
 
@@ -62,9 +65,7 @@ def already_received_and_successfully_processed(message: str) -> ResponseTuple:
     )
 
 
-@BaseMessage(
-    "Some of the data represents a replacement, which is reserved for customized servers. If you are hosting FlexMeasures, you can enable replacements by setting FLEXMEASURES_ALLOW_DATA_OVERWRITE=True in the configuration settings. Alternatively, update the prior in your request."
-)
+@BaseMessage(BELIEF_REPLACEMENT_NOT_ALLOWED_MESSAGE)
 def invalid_replacement(message: str) -> ResponseTuple:
     return (
         dict(
@@ -177,14 +178,15 @@ def invalid_role(requested_access_role: str) -> ResponseTuple:
 
 def invalid_sender(
     required_permissions: list[str] | None = None,
+    message: str | None = None,
 ) -> ResponseTuple:
     """
     Signify that the sender is invalid to perform the request. Fits well with 403 errors.
     Optionally tell the user which permissions they should have.
     """
-    message = FORBIDDEN_MSG
+    message = message or FORBIDDEN_MSG
     if required_permissions:
-        message += f" It requires {p.join(required_permissions)} permission(s)."
+        message += f" It requires {join_words_into_a_list(required_permissions)} permission(s)."
     return (
         dict(result="Rejected", status="INVALID_SENDER", message=message),
         FORBIDDEN_STATUS_CODE,
@@ -206,7 +208,11 @@ def invalid_unit(
     quantity_str = (
         "for %s " % quantity.replace("_", " ") if quantity is not None else ""
     )
-    unit_str = "in %s" % p.join(units, conj="or") if units is not None else "a unit"
+    unit_str = (
+        "in %s" % join_words_into_a_list(units, conj="or")
+        if units is not None
+        else "a unit"
+    )
     return (
         dict(
             result="Rejected",
@@ -259,6 +265,11 @@ def unknown_prices(message: str) -> ResponseTuple:
 @BaseMessage("No known schedule for this time period.")
 def unknown_schedule(message: str) -> ResponseTuple:
     return dict(result="Rejected", status="UNKNOWN_SCHEDULE", message=message), 400
+
+
+@BaseMessage("No known forecast for this time period.")
+def unknown_forecast(message: str) -> ResponseTuple:
+    return dict(result="Rejected", status="UNKNOWN_FORECAST", message=message), 400
 
 
 def fallback_schedule_redirect(message: str, location: str) -> ResponseTuple:
@@ -371,6 +382,50 @@ def unrecognized_asset(message: str) -> ResponseTuple:
 @BaseMessage("Request has been processed.")
 def request_processed(message: str) -> ResponseTuple:
     return dict(status="PROCESSED", message=message), 200
+
+
+def request_accepted_for_processing(
+    job_id: str,
+    message: str = "Request has been accepted for processing.",
+    legacy_key: str | None = None,
+    job_results_url: str | None = None,
+    status_code: int = 202,
+) -> ResponseTuple:
+    """
+    Standard 202 response when a background job is accepted.
+
+    `job` is the canonical field identifying the job. Optional
+    backwards-compatibility: if `legacy_key` is provided the response will
+    also include the job id under that legacy key (e.g. `schedule` or
+    `forecast`). Legacy keys are kept around indefinitely within API version
+    v3_0 (no per-field deprecation signal is sent for them); they are only
+    planned for removal in a future major API version.
+
+    Optional `job_results_url` may be supplied to provide a direct link to the
+    sensor-specific job results endpoint, e.g. `/api/v3_0/sensors/<id>/schedules/<uuid>`.
+    """
+    resp: dict[str, object] = dict(
+        status="ACCEPTED",
+        message=message,
+        job=job_id,
+    )
+    resp["job-url"] = url_for("JobAPI:get_job_status", uuid=job_id)
+    if job_results_url:
+        resp["results-url"] = job_results_url
+
+    if legacy_key:
+        # keep legacy key for backwards compatibility; not (yet) deprecated, see docstring
+        resp[legacy_key] = job_id
+
+    return resp, status_code
+
+
+def request_too_large(message: str) -> ResponseTuple:
+    return dict(result="Rejected", status="PAYLOAD_TOO_LARGE", message=message), 413
+
+
+def too_many_requests(message: str) -> ResponseTuple:
+    return dict(result="Rejected", status="TOO_MANY_REQUESTS", message=message), 429
 
 
 def pluralize(usef_role_name: str) -> str:

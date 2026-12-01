@@ -3,8 +3,10 @@ from __future__ import annotations
 import pytest
 import math
 import io
+import json
+import pandas as pd
 
-from flask import url_for
+from flask import current_app, url_for
 from sqlalchemy import select, func
 
 from flexmeasures.data.models.time_series import TimedBelief
@@ -17,8 +19,8 @@ from flexmeasures.api.v3_0.tests.utils import (
 from flexmeasures.data.schemas.sensors import SensorSchema
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.tests.utils import QueryCounter
+from flexmeasures.utils.time_utils import server_now
 from flexmeasures.utils.unit_utils import is_valid_unit
-
 
 sensor_schema = SensorSchema()
 
@@ -243,6 +245,26 @@ def test_fetch_one_sensor(
 
 
 @pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_fetch_one_sensor_which_is_gone(
+    client, setup_api_test_data: dict[str, Sensor], requesting_user
+):
+    """A sensor which does not exist is not found, rather than a request the client got wrong.
+
+    A configuration can still refer to a sensor which was deleted, and the UI looks such a reference up,
+    so it has to be able to tell a sensor which is gone apart from a request that failed for another reason.
+    """
+    response = client.get(url_for("SensorAPI:fetch_one", id=10**6))
+    assert response.status_code == 404
+    assert "No sensor found with ID 1000000." in response.json["message"]
+
+    # An id which is no id at all is still a request the client got wrong.
+    response = client.get(url_for("SensorAPI:fetch_one", id="not-an-id"))
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
     "requesting_user, status_code",
     [(None, 401), ("test_prosumer_user_2@seita.nl", 403)],
     indirect=["requesting_user"],
@@ -338,6 +360,232 @@ def test_upload_csv_file(client, db, setup_api_test_data, sensor_name, requestin
         user=requesting_user,
         asset=sensor.generic_asset,
     )
+
+
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_upload_csv_file_returns_accepted_job(
+    client, setup_api_test_data, requesting_user, monkeypatch
+):
+    monkeypatch.setattr(
+        "flexmeasures.api.common.utils.api_utils.Worker.all",
+        lambda queue: [object()],
+    )
+    current_app.queues["ingestion"].empty()
+    auth_token = get_auth_token(client, "test_admin_user@seita.nl", "testtest")
+    csv_content = """event_start,event_value
+2022-12-16T05:11:00Z,4
+"""
+    sensor = setup_api_test_data["some gas sensor"]
+    file = (io.BytesIO(csv_content.encode("utf-8")), "test.csv")
+
+    response = client.post(
+        url_for("SensorAPI:upload_data", id=sensor.id),
+        data={"uploaded-files": file},
+        content_type="multipart/form-data",
+        headers={"Authorization": auth_token},
+    )
+
+    assert response.status_code == 202
+    assert response.json["status"] == "ACCEPTED"
+    assert response.json["job-url"] == url_for(
+        "JobAPI:get_job_status", uuid=response.json["job"]
+    )
+    job = current_app.queues["ingestion"].fetch_job(response.json["job"])
+    assert job.kwargs["sensor_id"] == sensor.id
+    assert job.kwargs["uploaded_files"][0]["filename"] == "test.csv"
+    assert job.kwargs["uploaded_files"][0]["content"] == csv_content.encode("utf-8")
+    assert "data" not in job.kwargs
+
+
+@pytest.mark.parametrize(
+    "form_data, expected_belief_time",
+    [
+        ({}, None),  # the time of upload
+        (
+            {"prior": "2022-12-15T12:00:00+01:00"},
+            "2022-12-15T12:00:00+01:00",
+        ),
+        # A prior in the future is accepted, as on POST /sensors/<id>/data
+        (
+            {"prior": "2099-01-01T00:00:00+00:00"},
+            "2099-01-01T00:00:00+00:00",
+        ),
+    ],
+)
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_upload_csv_file_job_carries_prior(
+    client,
+    setup_api_test_data,
+    requesting_user,
+    monkeypatch,
+    form_data,
+    expected_belief_time,
+):
+    """A queued upload is believed at the time of the request, not at the time the job runs."""
+    monkeypatch.setattr(
+        "flexmeasures.api.common.utils.api_utils.Worker.all",
+        lambda queue: [object()],
+    )
+    current_app.queues["ingestion"].empty()
+    sensor = setup_api_test_data["some gas sensor"]
+    file = (
+        io.BytesIO(b"event_start,event_value\n2022-12-16T05:11:00Z,4\n"),
+        "test.csv",
+    )
+
+    before_request = server_now()
+    response = client.post(
+        url_for("SensorAPI:upload_data", id=sensor.id),
+        data={"uploaded-files": file, **form_data},
+        content_type="multipart/form-data",
+    )
+    assert response.status_code == 202
+
+    job = current_app.queues["ingestion"].fetch_job(response.json["job"])
+    belief_time = pd.Timestamp(job.kwargs["upload_data"]["prior"])
+    if expected_belief_time is None:
+        assert before_request <= belief_time <= server_now()
+    else:
+        assert belief_time == pd.Timestamp(expected_belief_time)
+
+
+@pytest.mark.parametrize(
+    "form_data, expected_message",
+    [
+        (
+            {
+                "prior": "2022-12-15T12:00:00+01:00",
+                "belief-time-measured-instantly": "on",
+            },
+            "cannot be combined",
+        ),
+        ({"prior": "2022-12-15T12:00:00"}, "Not a valid aware datetime"),
+        # Beyond pandas' Timestamp bounds, so saving it would crash
+        ({"prior": "2999-01-01T00:00:00+00:00"}, "can be stored"),
+        ({"prior": "1600-01-01T00:00:00+00:00"}, "can be stored"),
+    ],
+)
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_upload_csv_file_rejects_invalid_prior(
+    client, setup_api_test_data, requesting_user, form_data, expected_message
+):
+    sensor = setup_api_test_data["some gas sensor"]
+    file = (
+        io.BytesIO(b"event_start,event_value\n2022-12-16T05:11:00Z,4\n"),
+        "test.csv",
+    )
+
+    response = client.post(
+        url_for("SensorAPI:upload_data", id=sensor.id),
+        data={"uploaded-files": file, **form_data},
+        content_type="multipart/form-data",
+    )
+    assert response.status_code == 422
+    assert expected_message in str(response.json["message"])
+
+
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_upload_csv_file_is_synchronous_for_legacy_client(
+    client, setup_api_test_data, requesting_user, monkeypatch
+):
+    monkeypatch.setattr(
+        "flexmeasures.api.common.utils.api_utils.Worker.all",
+        lambda queue: [object()],
+    )
+    monkeypatch.setitem(
+        current_app.config,
+        "FLEXMEASURES_LEGACY_JOB_RESPONSES_MAX_INCOMPATIBLE_CLIENT_VERSION",
+        {"flexmeasures-client-version": "0.9.1"},
+    )
+    monkeypatch.setitem(
+        current_app.config,
+        "FLEXMEASURES_LEGACY_JOB_RESPONSES_ASSUME_THIS_CLIENT_VERSION",
+        {"flexmeasures-client-version": "0.9.0"},
+    )
+    current_app.queues["ingestion"].empty()
+    auth_token = get_auth_token(client, "test_admin_user@seita.nl", "testtest")
+    csv_content = """event_start,event_value
+2024-12-16T05:11:00Z,4
+"""
+    sensor = setup_api_test_data["empty temperature sensor"]
+    file = (io.BytesIO(csv_content.encode("utf-8")), "test.csv")
+
+    response = client.post(
+        url_for("SensorAPI:upload_data", id=sensor.id),
+        data={"uploaded-files": file},
+        content_type="multipart/form-data",
+        headers={"Authorization": auth_token},
+    )
+
+    assert response.status_code == 200
+    assert response.json["status"] == "PROCESSED"
+    assert current_app.queues["ingestion"].count == 0
+
+
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_upload_csv_file_rejects_large_upload(
+    client, setup_api_test_data, requesting_user, monkeypatch
+):
+    monkeypatch.setitem(
+        current_app.config,
+        "FLEXMEASURES_MAX_SENSOR_DATA_INGESTION_BYTES",
+        1,
+    )
+    auth_token = get_auth_token(client, "test_admin_user@seita.nl", "testtest")
+    sensor = setup_api_test_data["some gas sensor"]
+    file = (
+        io.BytesIO(b"event_start,event_value\n2022-12-16T05:11:00Z,4\n"),
+        "test.csv",
+    )
+
+    response = client.post(
+        url_for("SensorAPI:upload_data", id=sensor.id),
+        data={"uploaded-files": file},
+        content_type="multipart/form-data",
+        headers={"Authorization": auth_token},
+    )
+
+    assert response.status_code == 413
+    assert response.json["status"] == "PAYLOAD_TOO_LARGE"
+
+
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_upload_csv_file_measured_instantly_with_resampling(
+    client, db, setup_api_test_data, requesting_user
+):
+    """Regression test: uploading data with belief-time-measured-instantly=on and resampling
+    needed should complete with a 200 status and not trigger the O(N²) slow path in
+    resample_events that previously caused server hangs and OOM crashes.
+
+    The "some gas sensor" has 10-minute resolution. We upload 5-minute data, triggering
+    downsampling. With belief_time_measured_instantly=True, each event gets a unique belief_time
+    which previously caused the slow track in resample_events with O(N²) memory usage.
+    """
+    auth_token = get_auth_token(client, "test_admin_user@seita.nl", "testtest")
+    # 5-minute resolution data -> needs downsampling to sensor's 10-minute resolution
+    csv_content = """event_start,event_value
+2022-12-16T05:00:00Z,10
+2022-12-16T05:05:00Z,20
+2022-12-16T05:10:00Z,30
+2022-12-16T05:15:00Z,40
+2022-12-16T05:20:00Z,50
+2022-12-16T05:25:00Z,60
+"""
+    sensor = setup_api_test_data["some gas sensor"]
+    file = (io.BytesIO(csv_content.encode("utf-8")), "test.csv")
+
+    data = {
+        "uploaded-files": file,
+        "belief-time-measured-instantly": "on",
+    }
+
+    response = client.post(
+        url_for("SensorAPI:upload_data", id=sensor.id),
+        data=data,
+        content_type="multipart/form-data",
+        headers={"Authorization": auth_token},
+    )
+    assert response.status_code == 200
 
 
 @pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
@@ -536,6 +784,38 @@ def test_delete_a_sensor(client, setup_api_test_data, requesting_user, db):
     existing_sensor_id = existing_sensor.id
     sensor_count = db.session.scalar(select(func.count()).select_from(Sensor))
 
+    asset = existing_sensor.generic_asset
+    asset.flex_model = {
+        "soc-max": {"sensor": existing_sensor_id},
+        # a reference that carries a bound keeps it, for a new sensor to be picked
+        "soc-min": {"sensor": existing_sensor_id, "lower": "0 kWh"},
+        "static-limit": "10 kW",
+    }
+    asset.flex_context = {
+        "consumption-price": {"sensor": existing_sensor_id},
+        # a reference that carries a default keeps it, for a new sensor to be picked
+        "production-price": {"sensor": existing_sensor_id, "default": "10 EUR/MWh"},
+        "inflexible-device-sensors": [existing_sensor_id],
+        # not a valid combination with the deprecated key above, but a deleted
+        # sensor should be pruned from any of the inflexible-device keys
+        "inflexible-production": [
+            {"sensor": existing_sensor_id, "exclude-source-types": ["scheduler"]}
+        ],
+    }
+    asset.sensors_to_show = [
+        {"title": "Power", "plots": [{"sensor": existing_sensor_id}]},
+        existing_sensor_id,
+    ]
+    asset.sensors_to_show_as_kpis = [
+        {
+            "sensor": existing_sensor_id,
+            "title": "Temperature KPI",
+            "function": "sum",
+        }
+    ]
+    db.session.add(asset)
+    db.session.commit()
+
     delete_sensor_response = client.delete(
         url_for("SensorAPI:delete", id=existing_sensor_id),
     )
@@ -552,9 +832,49 @@ def test_delete_a_sensor(client, setup_api_test_data, requesting_user, db):
         db.session.scalar(select(func.count()).select_from(Sensor)) == sensor_count - 1
     )
 
+    asset_after = db.session.get(GenericAsset, asset.id)
+    assert asset_after.flex_model.get("soc-max") is None
+    assert asset_after.flex_model.get("soc-min") == {"sensor": None, "lower": "0 kWh"}
+    assert asset_after.flex_model.get("static-limit") == "10 kW"
+    assert asset_after.flex_context.get("consumption-price") is None
+    assert asset_after.flex_context.get("production-price") == {
+        "sensor": None,
+        "default": "10 EUR/MWh",
+    }
+    assert asset_after.flex_context.get("inflexible-device-sensors") == []
+    assert asset_after.flex_context.get("inflexible-production") == []
+    assert str(existing_sensor_id) not in json.dumps(asset_after.sensors_to_show)
+    assert str(existing_sensor_id) not in json.dumps(
+        asset_after.sensors_to_show_as_kpis
+    )
+
     check_audit_log_event(
         db=db,
         event=f"Deleted sensor '{existing_sensor.name}': {existing_sensor.id}",
+        user=requesting_user,
+        asset=existing_sensor.generic_asset,
+    )
+    check_audit_log_event(
+        db=db,
+        event=f"Removed sensor reference '{existing_sensor.name}': {existing_sensor.id} from flex-model (because sensor has been deleted).",
+        user=requesting_user,
+        asset=existing_sensor.generic_asset,
+    )
+    check_audit_log_event(
+        db=db,
+        event=f"Removed sensor reference '{existing_sensor.name}': {existing_sensor.id} from flex-context (because sensor has been deleted).",
+        user=requesting_user,
+        asset=existing_sensor.generic_asset,
+    )
+    check_audit_log_event(
+        db=db,
+        event=f"Removed sensor reference '{existing_sensor.name}': {existing_sensor.id} from sensors-to-show (because sensor has been deleted).",
+        user=requesting_user,
+        asset=existing_sensor.generic_asset,
+    )
+    check_audit_log_event(
+        db=db,
+        event=f"Removed sensor reference '{existing_sensor.name}': {existing_sensor.id} from sensors-to-show-as-kpis (because sensor has been deleted).",
         user=requesting_user,
         asset=existing_sensor.generic_asset,
     )
@@ -578,10 +898,16 @@ def test_fetch_sensor_stats(
 
         del response_content["status"]
         assert sorted(list(response_content.keys())) == [
+            "All sources",
             "Other source (ID: 12)",
             "Test Admin User (ID: 7)",
             "Test Supplier User (ID: 6)",
         ]
+
+        # The combined entry summarises the sources rather than being one of them,
+        # so take it out before checking the sources one by one.
+        combined = response_content.pop("All sources")
+
         for source, record in response_content.items():
             assert record["First event start"]
             assert record["Last event end"]
@@ -589,9 +915,12 @@ def test_fetch_sensor_stats(
             assert record["Min value"]
             assert record["Max value"]
             if source == "Test Admin User (ID: 7)":
-                sum_values = 162.0
-                count_values = 36
-                mean_value = 4.5
+                # 36 values from CSV/Excel uploads (upsampled from 1H to 10min)
+                # + 3 values from test_upload_csv_file_measured_instantly_with_resampling
+                # (downsampled from 5min to 10min: values 15, 35, 55)
+                sum_values = 267.0
+                count_values = 39
+                mean_value = 267.0 / 39
             elif source == "Test Supplier User (ID: 6)":
                 sum_values = 275.1
                 count_values = 3
@@ -607,6 +936,32 @@ def test_fetch_sensor_stats(
                 record["Sum over values"], sum_values, rel_tol=1e-5
             ), f"sum_values is close to {sum_values}"
             assert record["Number of values"] == count_values
+
+        # The combined entry reports the sources as if they were one.
+        assert combined["Number of values"] == 39 + 3 + 3
+        assert math.isclose(
+            combined["Sum over values"], 267.0 + 275.1 + 183.4, rel_tol=1e-5
+        )
+        # One of "Other source"'s three rows holds NaN, which is why that source's own mean is 183.4 / 2 rather than 183.4 / 3.
+        # The combined mean divides by the 44 values that were summed, not by the 45 rows that were counted.
+        assert math.isclose(
+            combined["Mean value"], (267.0 + 275.1 + 183.4) / 44, rel_tol=1e-5
+        )
+        assert combined["Min value"] == min(
+            record["Min value"] for record in response_content.values()
+        )
+        assert combined["Max value"] == max(
+            record["Max value"] for record in response_content.values()
+        )
+        assert combined["First event start"] == min(
+            record["First event start"] for record in response_content.values()
+        )
+        assert combined["Last event end"] == max(
+            record["Last event end"] for record in response_content.values()
+        )
+        assert combined["Last recorded"] == max(
+            record["Last recorded"] for record in response_content.values()
+        )
 
     with QueryCounter(db.session.connection()) as counter2:
         response = client.get(
@@ -705,3 +1060,27 @@ def test_sensor_page_dates_validation(
     )
     assert error.encode() in sensor_page.data
     assert "UNPROCESSABLE_ENTITY".encode() in sensor_page.data
+
+
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_sensor_status_reports_relation_to_the_given_asset(
+    db, client, setup_api_test_data, requesting_user
+):
+    """The ``asset`` query parameter names the asset whose status page the sensor is reported on."""
+    sensor = setup_api_test_data["some gas sensor"]
+    other_asset = db.session.scalars(
+        select(GenericAsset).where(GenericAsset.id != sensor.generic_asset_id)
+    ).first()
+
+    own = client.get(url_for("SensorAPI:get_status", id=sensor.id))
+    other = client.get(
+        url_for("SensorAPI:get_status", id=sensor.id),
+        query_string={"asset": other_asset.id},
+    )
+
+    assert own.status_code == 200 and other.status_code == 200
+    assert own.json["sensors_data"][0]["relation"] == "sensor belongs to this asset"
+    assert (
+        other.json["sensors_data"][0]["relation"]
+        == f"sensor belongs to asset '{sensor.generic_asset.name}'"
+    )

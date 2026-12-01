@@ -4,27 +4,40 @@ CLI commands for populating the database
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from contextlib import nullcontext, redirect_stdout
+from datetime import date, datetime, timedelta
 from typing import Dict, Any
+from flexmeasures.data.schemas.forecasting.pipeline import (
+    TrainPredictPipelineConfigSchema,
+    ForecasterParametersSchema,
+)
 import isodate
 import json
 import yaml
 from pathlib import Path
 from io import TextIOBase
+from io import StringIO
 from string import Template
 
-from marshmallow import validate
+from marshmallow import Schema, validate, ValidationError
 import pandas as pd
 import pytz
 from flask import current_app as app
 from flask.cli import with_appcontext
 import click
+
+# NB the type: ignore comments here and on ctx.get_parameter_source below are needed because types-Flask pins types-click 7.1,
+# whose stubs shadow the inline types that click ships itself, and predate both of these (added in click 8.0).
+from click.core import ParameterSource  # type: ignore[attr-defined]
 import getpass
+
+from flask_security.utils import password_length_validator
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy import func, select
 from timely_beliefs.sensors.func_store.knowledge_horizons import x_days_ago_at_y_oclock
 import timely_beliefs as tb
 from workalendar.registry import registry as workalendar_registry
+import holidays as hpkg
 
 from flexmeasures import Forecaster, Reporter
 from flexmeasures.cli.utils import (
@@ -32,26 +45,60 @@ from flexmeasures.cli.utils import (
     MsgStyle,
     DeprecatedOption,
     DeprecatedOptionsCommand,
+    LoggedClickExceptionGroup,
+    add_cli_options_from_schema,
+    assemble_automation_dependencies,
+    split_commas,
 )
 from flexmeasures.data import db
+from flexmeasures.data.automations import get_automation_handler, get_automation_types
+from flexmeasures.data.models.automations import Automation
 from flexmeasures.data.scripts.data_gen import (
     add_transmission_zone_asset,
     populate_initial_structure,
     add_default_asset_types,
 )
+from flexmeasures.data.services.automations import (
+    AutomationSensorsUnknown,
+    create_automation,
+    RecurringAutomationFixesAMoment,
+)
+from flexmeasures.data.services.report_templates import (
+    PLACEHOLDER,
+    find_placeholders,
+    get_report_template,
+    list_report_templates,
+    merge_template_parameters,
+)
 from flexmeasures.data.services.data_sources import (
     get_or_create_source,
     get_data_generator,
 )
+from flexmeasures.data.services.generator_results import (
+    save_generator_results,
+    save_results_not_yet_saved,
+)
+from flexmeasures.data.services.reporting import (
+    compute_report,
+    count_persistable_values,
+)
 from flexmeasures.data.services.scheduling import make_schedule, create_scheduling_job
+from flexmeasures.data.services.accounts import create_account
 from flexmeasures.data.services.users import create_user
-from flexmeasures.data.models.user import Account, AccountRole, RolesAccounts
+from flexmeasures.data.services.generic_assets import cross_account_parent_warning
+from flexmeasures.data.models.user import (
+    Account,
+    AccountRole,
+    Plan,
+    RolesAccounts,
+)
 from flexmeasures.data.models.time_series import (
     Sensor,
     TimedBelief,
 )
-from flexmeasures.data.models.data_sources import DataSource
+from flexmeasures.data.models.data_sources import DataSource, DEFAULT_DATASOURCE_TYPES
 from flexmeasures.data.models.annotations import Annotation, get_or_create_annotation
+from flexmeasures.data.schemas.automations import AutomationIdField, CronField
 from flexmeasures.data.schemas import (
     AccountIdField,
     AwareDateTimeField,
@@ -61,6 +108,8 @@ from flexmeasures.data.schemas import (
     SensorIdField,
     AssetIdField,
 )
+from flexmeasures.data.schemas.times import TimezoneField
+from flexmeasures.data.schemas.scheduling import AssetTriggerSchema
 from flexmeasures.data.schemas.sources import DataSourceIdField
 from flexmeasures.data.schemas.sensors import SensorSchema
 from flexmeasures.data.schemas.io import Output
@@ -69,29 +118,70 @@ from flexmeasures.data.schemas.generic_assets import (
     GenericAssetSchema,
     GenericAssetTypeSchema,
 )
+from flexmeasures.data.schemas.utils import snake_to_kebab
 from flexmeasures.data.schemas.generic_assets import GenericAssetIdField
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
-from flexmeasures.data.models.audit_log import AssetAuditLog, AuditLog
+from flexmeasures.data.models.audit_log import AssetAuditLog
 from flexmeasures.data.models.user import User
 from flexmeasures.data.services.data_sources import (
     get_source_or_none,
 )
 from flexmeasures.data.services.utils import get_or_create_model
 from flexmeasures.utils import flexmeasures_inflection
+from flexmeasures.utils.flexmeasures_inflection import pluralize
 from flexmeasures.utils.time_utils import server_now, apply_offset_chain
 from flexmeasures.utils.unit_utils import convert_units, ur
-from flexmeasures.cli.utils import validate_color_cli, validate_url_cli, split_commas
-from flexmeasures.data.utils import save_to_db
+from flexmeasures.cli.utils import (
+    validate_color_cli,
+    validate_rate_limit_cli,
+    validate_url_cli,
+)
 from flexmeasures.data.services.utils import get_asset_or_sensor_ref
 from flexmeasures.data.models.reporting.profit import ProfitOrLossReporter
 
 
-@click.group("add")
+def _parse_regressor_cli_values(values: tuple | list) -> list:
+    """Parse repeated IDs or JSON arrays/objects passed to a regressor option."""
+    parsed_values = []
+    for value in values:
+        if not isinstance(value, str):
+            parsed_values.append(value)
+            continue
+        try:
+            parsed_value = json.loads(value)
+        except json.JSONDecodeError:
+            parsed_values.append(value)
+            continue
+        if isinstance(parsed_value, list):
+            parsed_values.extend(parsed_value)
+        else:
+            parsed_values.append(parsed_value)
+    return parsed_values
+
+
+def _parse_target_sensor_cli_value(value):
+    """Parse the target sensor option: a bare sensor ID, or a JSON sensor reference with source filters.
+
+    Only a value shaped like a reference is parsed here, so that a bare ID reaches the schema just as it was typed.
+    """
+    if not isinstance(value, str) or not value.lstrip().startswith("{"):
+        return value
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError as e:
+        raise click.UsageError(
+            f"--sensor looks like a JSON sensor reference, but it could not be parsed: {e}."
+            " Pass a sensor ID, or a JSON object naming the sensor and the sources to train on,"
+            ' such as \'{"sensor": 2092, "sources": [12]}\'.'
+        ) from e
+
+
+@click.group("add", cls=LoggedClickExceptionGroup)
 def fm_add_data():
     """FlexMeasures: Add data."""
 
 
-@fm_add_data.command("sources")
+@fm_add_data.command("sources-for-generators")
 @click.option(
     "--kind",
     default=["reporter"],
@@ -100,7 +190,7 @@ def fm_add_data():
     help="What kind of data generators to consider in the creation of the basic DataSources. Defaults to `reporter`.",
 )
 @with_appcontext
-def add_sources(kind: list[str]):
+def add_sources_for_generators(kind: list[str]):
     """Create data sources for the data generators found registered in the
     application and the plugins. Currently, this command only registers the
     sources for the Reporters.
@@ -151,6 +241,71 @@ def new_account_role(name: str, description: str):
     db.session.commit()
     click.secho(
         f"Account role '{name}' (ID: {role.id}) successfully created.",
+        **MsgStyle.SUCCESS,
+    )
+
+
+@fm_add_data.command("plan")
+@with_appcontext
+@click.option("--name", required=True, help="Name of the plan, e.g. 'Pro'.")
+@click.option(
+    "--default-rate-limit",
+    callback=validate_rate_limit_cli,
+    help="How often accounts on this plan may call any API endpoint, e.g. '1000 per minute'."
+    " Defaults to the FLEXMEASURES_API_DEFAULT_RATE_LIMIT setting. Pass 'unlimited' to exempt them.",
+)
+@click.option(
+    "--trigger-rate-limit",
+    callback=validate_rate_limit_cli,
+    help="How often accounts on this plan may trigger a schedule, forecast or report, e.g. '60 per 5 minutes'."
+    " Defaults to the FLEXMEASURES_API_TRIGGER_RATE_LIMIT setting. Pass 'unlimited' to exempt them.",
+)
+@click.option(
+    "--max-users",
+    type=int,
+    help="How many users an account on this plan may have (not enforced yet).",
+)
+@click.option(
+    "--max-assets",
+    type=int,
+    help="How many assets an account on this plan may have (not enforced yet).",
+)
+@click.option(
+    "--max-clients",
+    type=int,
+    help="How many client accounts a consultancy account on this plan may have (not enforced yet).",
+)
+def new_plan(
+    name: str,
+    default_rate_limit: str | None,
+    trigger_rate_limit: str | None,
+    max_users: int | None,
+    max_assets: int | None,
+    max_clients: int | None,
+):
+    """
+    Create a plan, which bundles the rate limits and quotas for the accounts assigned to it.
+
+    Assign accounts to a plan from the account page in the UI (as an admin).
+    Any limit left unset falls back to the server-wide config setting.
+    """
+    plan = db.session.execute(select(Plan).filter_by(name=name)).scalar_one_or_none()
+    if plan is not None:
+        click.secho(f"Plan '{name}' already exists.", **MsgStyle.ERROR)
+        raise click.Abort()
+
+    plan = Plan(
+        name=name,
+        default_rate_limit=default_rate_limit,
+        trigger_rate_limit=trigger_rate_limit,
+        max_users=max_users,
+        max_assets=max_assets,
+        max_clients=max_clients,
+    )
+    db.session.add(plan)
+    db.session.commit()
+    click.secho(
+        f"Plan '{name}' (ID: {plan.id}) successfully created.",
         **MsgStyle.SUCCESS,
     )
 
@@ -220,15 +375,14 @@ def new_account(
         else secondary_color
     )
 
-    account = Account(
+    account = create_account(
         name=name,
         consultancy_account=consultancy_account,
         primary_color=primary_color,
         secondary_color=secondary_color,
         logo_url=logo_url,
+        context="via CLI",
     )
-    db.session.add(account)
-    db.session.flush()
     if roles:
         for role_name in roles.split(","):
             role = db.session.execute(
@@ -239,12 +393,6 @@ def new_account(
                 role = AccountRole(name=role_name)
                 db.session.add(role)
             db.session.add(RolesAccounts(role_id=role.id, account_id=account.id))
-    account_audit_log = AuditLog(
-        event_datetime=server_now(),
-        event=f"Created account '{name}' ({account.id}) via CLI",
-        affected_account_id=account.id,
-    )
-    db.session.add(account_audit_log)
     db.session.commit()
     click.secho(
         f"Account '{name}' (ID: {account.id}) successfully created.",
@@ -267,7 +415,12 @@ def new_account(
     preferred="--account",
     help="Add user to this account. Follow up with the account's ID.",
 )
-@click.option("--roles", help="e.g. anonymous,Prosumer,CPO")
+@click.option(
+    "--roles",
+    multiple=True,
+    callback=split_commas,
+    help="User roles, e.g. anonymous, account-admin. Pass a comma-separated list and/or use this option multiple times.",
+)
 @click.option(
     "--timezone",
     "timezone_optional",
@@ -308,13 +461,18 @@ def new_user(
     if pwd1 != pwd2:
         click.secho("Passwords do not match!", **MsgStyle.ERROR)
         raise click.Abort()
+    # Hold the password to the same policy as the password forms (SECURITY_PASSWORD_LENGTH_MIN)
+    password_problems = password_length_validator(pwd1)
+    if password_problems:
+        click.secho(" ".join(password_problems), **MsgStyle.ERROR)
+        raise click.Abort()
     created_user = create_user(
         username=username,
         email=email,
         password=pwd1,
         account_name=account.name,
         timezone=timezone,
-        user_roles=roles,
+        user_roles=roles or None,
         check_email_deliverability=False,
     )
     db.session.commit()
@@ -464,6 +622,11 @@ def add_asset(**args):
         )
     db.session.add(generic_asset)
     db.session.flush()
+    warning = cross_account_parent_warning(
+        generic_asset, generic_asset.parent_asset, generic_asset.account_id
+    )
+    if warning:
+        click.secho(warning, **MsgStyle.WARN)
     AssetAuditLog.add_record(
         generic_asset,
         f"Created asset '{generic_asset.name}' ({generic_asset.id}) via CLI.",
@@ -507,14 +670,25 @@ def add_initial_structure():
     "source_type",
     required=True,
     type=str,
-    help="Type of source (for example, 'forecaster' or 'scheduler').",
+    help=f"Type of source (free, but FlexMeasures has support for {DEFAULT_DATASOURCE_TYPES}).",
 )
-def add_source(name: str, model: str, version: str, source_type: str):
+@click.option(
+    "--account",
+    "account",
+    required=False,
+    type=AccountIdField(),
+    help="Organisation account associated with the source.",
+)
+def add_source(
+    name: str, model: str, version: str, source_type: str, account: Account | None
+):
+    """Add a data source."""
     source = get_or_create_source(
         source=name,
         model=model,
         version=version,
         source_type=source_type,
+        account=account,
     )
     db.session.commit()
     click.secho(f"Added source {source.__repr__()}", **MsgStyle.SUCCESS)
@@ -806,46 +980,30 @@ def add_beliefs(
 )
 @click.option(
     "--account",
-    "--account-id",
     "account_ids",
     type=click.INT,
     multiple=True,
-    cls=DeprecatedOption,
-    deprecated=["--account-id"],
-    preferred="--account",
     help="Add annotation to this organisation account. Follow up with the account's ID. This argument can be given multiple times.",
 )
 @click.option(
     "--asset",
-    "--asset-id",
     "generic_asset_ids",
     type=int,
     multiple=True,
-    cls=DeprecatedOption,
-    deprecated=["--asset-id"],
-    preferred="--asset",
     help="Add annotation to this asset. Follow up with the asset's ID. This argument can be given multiple times.",
 )
 @click.option(
     "--sensor",
-    "--sensor-id",
     "sensor_ids",
     type=int,
     multiple=True,
-    cls=DeprecatedOption,
-    deprecated=["--sensor-id"],
-    preferred="--sensor",
     help="Add annotation to this sensor. Follow up with the sensor's ID. This argument can be given multiple times.",
 )
 @click.option(
     "--user",
-    "--user-id",
     "user_id",
     type=int,
     required=True,
-    cls=DeprecatedOption,
-    deprecated=["--user-id"],
-    preferred="--user",
     help="Attribute annotation to this user. Follow up with the user's ID.",
 )
 def add_annotation(
@@ -866,6 +1024,9 @@ def add_annotation(
         if end_str is not None
         else start + pd.offsets.DateOffset(days=1)
     )
+    if end < start:
+        click.secho("End date must not be before start date.", **MsgStyle.ERROR)
+        raise click.Abort()
     accounts = (
         db.session.scalars(select(Account).filter(Account.id.in_(account_ids))).all()
         if account_ids
@@ -887,7 +1048,7 @@ def add_annotation(
     _source = get_or_create_source(user)
 
     # Create annotation
-    annotation = get_or_create_annotation(
+    annotation, _ = get_or_create_annotation(
         Annotation(
             content=content,
             start=start,
@@ -896,6 +1057,12 @@ def add_annotation(
             type="label",
         )
     )
+    if not accounts and not assets and not sensors:
+        click.secho(
+            "No accounts, assets or sensors specified to add the annotation to. Please specify at least one.",
+            **MsgStyle.ERROR,
+        )
+        raise click.Abort()
     for account in accounts:
         account.annotations.append(annotation)
     for asset in assets:
@@ -906,11 +1073,153 @@ def add_annotation(
     click.secho("Successfully added annotation.", **MsgStyle.SUCCESS)
 
 
+def _make_holiday_annotation(content, date, timezone, source):
+    """Create (or look up) a single holiday Annotation at local midnight."""
+    start = pd.Timestamp(date).tz_localize(timezone)
+    end = start + pd.offsets.DateOffset(days=1)
+    annotation, _ = get_or_create_annotation(
+        Annotation(content=content, start=start, end=end, source=source, type="holiday")
+    )
+    return annotation
+
+
+def _holidays_from_workalendar_class(year, calendar_class, calendar_kwargs, timezone):
+    """Load holidays via a specific workalendar class path.
+
+    :returns: (annotations, num_holidays_dict)
+    """
+    import importlib
+
+    try:
+        module_path, class_name = calendar_class.rsplit(".", 1)
+        module = importlib.import_module(module_path)
+        cls = getattr(module, class_name)
+    except (ValueError, ImportError, AttributeError) as e:
+        click.secho(
+            f"Could not import calendar class '{calendar_class}': {e}",
+            **MsgStyle.ERROR,
+        )
+        raise click.Abort()
+
+    kwargs = {}
+    if calendar_kwargs:
+        try:
+            kwargs = json.loads(calendar_kwargs)
+        except json.JSONDecodeError as e:
+            click.secho(
+                f"Invalid JSON for --calendar-kwargs: {e}",
+                **MsgStyle.ERROR,
+            )
+            raise click.Abort()
+
+    try:
+        calendar = cls(**kwargs)
+    except (TypeError, ValueError) as e:
+        click.secho(
+            f"Could not instantiate calendar class '{class_name}' with arguments {kwargs}: {e}",
+            **MsgStyle.ERROR,
+        )
+        raise click.Abort()
+    try:
+        holidays_list = calendar.holidays(year)
+    except (NotImplementedError, KeyError, ValueError) as e:
+        click.secho(
+            f"Calendar '{class_name}' has no holiday data for year {year}: {e}",
+            **MsgStyle.ERROR,
+        )
+        raise click.Abort()
+
+    source = get_or_create_source(
+        "workalendar", model=class_name, source_type="CLI script"
+    )
+    annotations = [
+        _make_holiday_annotation(h[1], h[0], timezone, source) for h in holidays_list
+    ]
+    return annotations, {class_name: len(holidays_list)}
+
+
+def _holidays_from_package(year, countries, subdiv, category, timezone):
+    """Load holidays via the holidays Python package.
+
+    :returns: (annotations, num_holidays_dict, effective_category, model_str)
+    """
+    if len(countries) != 1:
+        click.secho(
+            "Exactly one --country is required when using the holidays package.",
+            **MsgStyle.ERROR,
+        )
+        raise click.Abort()
+    country = countries[0]
+
+    supported = hpkg.list_supported_countries()
+    if country not in supported:
+        click.secho(
+            f"Country '{country}' is not supported by the holidays package.",
+            **MsgStyle.ERROR,
+        )
+        click.secho(
+            f"Supported countries include: {', '.join(list(supported.keys())[:20])} ...",
+            **MsgStyle.WARN,
+        )
+        raise click.Abort()
+
+    effective_category = category or "public"
+    try:
+        h = hpkg.country_holidays(
+            country,
+            subdiv=subdiv,
+            years=year,
+            categories=(effective_category,),
+        )
+    except (ValueError, NotImplementedError) as e:
+        click.secho(
+            f"Error creating holidays for {country}"
+            + (f"/{subdiv}" if subdiv else "")
+            + f" (category='{effective_category}'): {e}",
+            **MsgStyle.ERROR,
+        )
+        click.secho(
+            "Check valid subdivisions and categories at https://python-holidays.readthedocs.io/",
+            **MsgStyle.WARN,
+        )
+        raise click.Abort()
+
+    model_str = f"{country}/{subdiv}" if subdiv else country
+    source = get_or_create_source("holidays", model=model_str, source_type="CLI script")
+    annotations = [
+        _make_holiday_annotation(h[date], date, timezone, source)
+        for date in sorted(h.keys())
+    ]
+    return annotations, {model_str: len(h)}, effective_category, model_str
+
+
+def _holidays_from_workalendar_registry(year, countries, timezone):
+    """Load holidays via workalendar's ISO registry.
+
+    :returns: (annotations, num_holidays_dict)
+    """
+    calendars = workalendar_registry.get_calendars(countries)
+    annotations = []
+    num_holidays = {}
+    for country, calendar in calendars.items():
+        source = get_or_create_source(
+            "workalendar", model=country, source_type="CLI script"
+        )
+        holidays_list = calendar().holidays(year)
+        for holiday in holidays_list:
+            annotations.append(
+                _make_holiday_annotation(holiday[1], holiday[0], timezone, source)
+            )
+        num_holidays[country] = len(holidays_list)
+    return annotations, num_holidays
+
+
 @fm_add_data.command("holidays", cls=DeprecatedOptionsCommand)
 @with_appcontext
 @click.option(
     "--year",
     type=click.INT,
+    required=True,
     help="The year for which to look up holidays",
 )
 @click.option(
@@ -918,7 +1227,49 @@ def add_annotation(
     "countries",
     type=click.STRING,
     multiple=True,
-    help="The ISO 3166-1 country/region or ISO 3166-2 sub-region for which to look up holidays (such as US, BR and DE). This argument can be given multiple times.",
+    help="The ISO 3166-1 country/region or ISO 3166-2 sub-region for which to look up holidays (such as US, BR and DE). This argument can be given multiple times. When using the holidays package, exactly one country is required.",
+)
+@click.option(
+    "--calendar-class",
+    "calendar_class",
+    type=click.STRING,
+    default=None,
+    help="Full dotted path to a workalendar calendar class "
+    "(e.g. 'workalendar.europe.netherlands.NetherlandsWithSchoolHolidays'). "
+    "Use this for calendars not accessible via a simple country code.",
+)
+@click.option(
+    "--calendar-kwargs",
+    "calendar_kwargs",
+    type=click.STRING,
+    default=None,
+    help="JSON string of keyword arguments to pass to the workalendar calendar constructor "
+    '(e.g. \'{"region": "north"}\').',
+)
+@click.option(
+    "--subdiv",
+    "subdiv",
+    type=click.STRING,
+    default=None,
+    help="Subdivision (state/province) code for the holidays package (e.g. 'BY' for Bavaria). "
+    "If provided, the holidays package is used automatically.",
+)
+@click.option(
+    "--category",
+    "category",
+    type=click.STRING,
+    default=None,
+    help="Holiday category for the holidays package (e.g. 'school', 'optional'). "
+    "Defaults to 'public' when the holidays package is used. "
+    "If provided, the holidays package is used automatically.",
+)
+@click.option(
+    "--package",
+    "package",
+    type=click.Choice(["workalendar", "holidays"]),
+    default=None,
+    help="Which package to use: 'workalendar' (default) or 'holidays'. "
+    "Auto-detected from --subdiv/--category when not specified.",
 )
 @click.option(
     "--asset",
@@ -942,15 +1293,67 @@ def add_annotation(
     preferred="--account",
     help="Add annotations to this account. Follow up with the account's ID. This argument can be given multiple times.",
 )
+@click.option(
+    "--timezone",
+    "timezone",
+    type=click.STRING,
+    default=None,
+    help="Timezone for holiday annotations (e.g. 'Europe/Amsterdam'). "
+    "Defaults to the FLEXMEASURES_TIMEZONE config setting. "
+    "Use this to ensure holidays appear at midnight local time in the UI.",
+)
 def add_holidays(
     year: int,
     countries: list[str],
+    calendar_class: str | None,
+    calendar_kwargs: str | None,
+    subdiv: str | None,
+    category: str | None,
+    package: str | None,
     generic_asset_ids: list[int],
     account_ids: list[int],
+    timezone: str | None,
 ):
-    """Add holiday annotations to accounts and/or assets."""
-    calendars = workalendar_registry.get_calendars(countries)
-    num_holidays = {}
+    """Add holiday annotations to accounts and/or assets.
+
+    Uses the workalendar package by default. Switch to the holidays package with
+    --package holidays (or automatically by passing --subdiv or --category).
+    Use --calendar-class to specify a specific workalendar calendar class (e.g.
+    NetherlandsWithSchoolHolidays) along with --calendar-kwargs for its constructor.
+
+    \b
+    Examples:
+      # NL public holidays via workalendar (default)
+      flexmeasures add holidays --year 2024 --country NL --account 1 --timezone Europe/Amsterdam
+
+      # Bavaria school holidays via holidays package
+      flexmeasures add holidays --year 2024 --country DE --subdiv BY --category school --account 1
+
+      # Netherlands school holidays (north region) via workalendar class
+      flexmeasures add holidays --year 2024 \\
+        --calendar-class workalendar.europe.netherlands.NetherlandsWithSchoolHolidays \\
+        --calendar-kwargs '{"region": "north"}' --account 1 --timezone Europe/Amsterdam
+    """
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    # Resolve timezone: default to FLEXMEASURES_TIMEZONE config setting
+    if timezone is None:
+        timezone = app.config.get("FLEXMEASURES_TIMEZONE", "UTC")
+        click.secho(
+            f"No --timezone given; using FLEXMEASURES_TIMEZONE setting ({timezone!r}). "
+            "Pass --timezone explicitly to override.",
+            **MsgStyle.WARN,
+        )
+    try:
+        ZoneInfo(timezone)
+    except (ZoneInfoNotFoundError, KeyError):
+        click.secho(f"Unknown timezone: {timezone!r}", **MsgStyle.ERROR)
+        raise click.Abort()
+
+    # Determine which package to use
+    use_holidays_pkg = package == "holidays" or (
+        package is None and (subdiv is not None or category is not None)
+    )
 
     accounts = (
         db.session.scalars(select(Account).filter(Account.id.in_(account_ids))).all()
@@ -964,150 +1367,264 @@ def add_holidays(
         if generic_asset_ids
         else []
     )
-    annotations = []
-    for country, calendar in calendars.items():
-        _source = get_or_create_source(
-            "workalendar", model=country, source_type="CLI script"
+
+    if calendar_class and not use_holidays_pkg:
+        annotations, num_holidays = _holidays_from_workalendar_class(
+            year, calendar_class, calendar_kwargs, timezone
         )
-        holidays = calendar().holidays(year)
-        for holiday in holidays:
-            start = pd.Timestamp(holiday[0])
-            end = start + pd.offsets.DateOffset(days=1)
-            annotations.append(
-                get_or_create_annotation(
-                    Annotation(
-                        content=holiday[1],
-                        start=start,
-                        end=end,
-                        source=_source,
-                        type="holiday",
-                    )
-                )
-            )
-        num_holidays[country] = len(holidays)
+    elif use_holidays_pkg:
+        annotations, num_holidays, effective_category, model_str = (
+            _holidays_from_package(year, countries, subdiv, category, timezone)
+        )
+    else:
+        annotations, num_holidays = _holidays_from_workalendar_registry(
+            year, countries, timezone
+        )
+
     db.session.add_all(annotations)
     for account in accounts:
         account.annotations += annotations
     for asset in assets:
         asset.annotations += annotations
     db.session.commit()
-    click.secho(
-        f"Successfully added holidays to {len(accounts)} {flexmeasures_inflection.pluralize('account', len(accounts))} and {len(assets)} {flexmeasures_inflection.pluralize('asset', len(assets))}:\n{num_holidays}",
-        **MsgStyle.SUCCESS,
+
+    if use_holidays_pkg:
+        click.secho(
+            f"Successfully added {len(annotations)} holidays (category='{effective_category}') "
+            f"for {model_str} in {year} to "
+            f"{len(accounts)} {flexmeasures_inflection.pluralize('account', len(accounts))} and "
+            f"{len(assets)} {flexmeasures_inflection.pluralize('asset', len(assets))}.",
+            **MsgStyle.SUCCESS,
+        )
+    else:
+        click.secho(
+            f"Successfully added holidays to "
+            f"{len(accounts)} {flexmeasures_inflection.pluralize('account', len(accounts))} and "
+            f"{len(assets)} {flexmeasures_inflection.pluralize('asset', len(assets))}:\n{num_holidays}",
+            **MsgStyle.SUCCESS,
+        )
+
+
+def _normalize_yaml_value(value):
+    """Convert YAML-native date values to the strings expected by our schemas."""
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {key: _normalize_yaml_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_normalize_yaml_value(item) for item in value]
+    return value
+
+
+def _load_yaml_mapping(stream: TextIOBase, option_name: str) -> dict:
+    """Load a YAML/JSON CLI option file whose top level must be an object."""
+    try:
+        value = yaml.safe_load(stream)
+    except yaml.YAMLError as exc:
+        raise click.UsageError(
+            f"The {option_name} file is not valid YAML or JSON."
+        ) from exc
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise click.UsageError(
+            f"The {option_name} file must contain a YAML or JSON object "
+            "at the top level."
+        )
+    return _normalize_yaml_value(value)
+
+
+def _normalize_yaml_mapping(value, option_name: str) -> dict:
+    """Validate and normalize YAML/JSON data returned by the editor."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise click.UsageError(
+            f"The {option_name} data must contain a YAML or JSON object "
+            "at the top level."
+        )
+    return _normalize_yaml_value(value)
+
+
+def _find_options_given_on_command_line(
+    options_by_param_name: dict[str, str],
+    *schemas: Schema,
+) -> list[str]:
+    """List which of the given CLI options were actually passed on the command line.
+
+    Options are looked up by their click parameter name, both from an explicit mapping
+    of parameter names to option names, and from the CLI metadata of any schema fields
+    (as added by `add_cli_options_from_schema`).
+    """
+    ctx = click.get_current_context(silent=True)
+    if ctx is None:
+        return []
+    options_by_param_name = dict(options_by_param_name)
+    for schema in schemas:
+        for field_name, field in schema.fields.items():
+            cli = field.metadata.get("cli")
+            if cli:
+                options_by_param_name[field_name] = cli["option"]
+    return [
+        option
+        for param_name, option in options_by_param_name.items()
+        if ctx.get_parameter_source(param_name) == ParameterSource.COMMANDLINE  # type: ignore[attr-defined]
+    ]
+
+
+def _assemble_forecaster_config_and_parameters(
+    kwargs: dict,
+    source: DataSource | None = None,
+    config_file: TextIOBase | None = None,
+    parameters_file: TextIOBase | None = None,
+    edit_config: bool = False,
+    edit_parameters: bool = False,
+) -> tuple[dict, dict]:
+    """Build the forecaster config and (serialized) forecast parameters
+    from optional files, editors and remaining CLI options.
+
+    CLI options matching config schema fields are popped from kwargs into the config;
+    all remaining options become (kebab-cased) parameters. None values are dropped.
+    """
+    config = dict()
+    if config_file:
+        config = _load_yaml_mapping(config_file, "--config")
+    for field_name, field in TrainPredictPipelineConfigSchema._declared_fields.items():
+        field_value = kwargs.pop(field_name, None)
+        # Skip unset options: click passes None, or an empty tuple for a multiple-value option.
+        if field_value is not None and field_value != ():
+            if field_name in {
+                "future_regressors",
+                "past_regressors",
+                "regressors",
+            }:
+                field_value = _parse_regressor_cli_values(field_value)
+            config[field.data_key] = field_value
+
+    if edit_config:
+        config = _normalize_yaml_mapping(
+            launch_editor("/tmp/config.yml"), "--edit-config"
+        )
+
+    if source is not None:
+        # The forecaster class and its configuration are read from the data source's data
+        # generator attributes, so anything configured here would be silently ignored.
+        # Only options actually given on the command line count: the configuration options
+        # that were left out still show up in the config, with their schema defaults.
+        conflicting_options = _find_options_given_on_command_line(
+            {
+                # `add forecasts` and `add automation` name this parameter differently,
+                # and a parameter the running command does not have is simply not reported.
+                "forecaster_class": "--forecaster",
+                "generator_class": "--data-generator",
+                "config_file": "--config",
+                "edit_config": "--edit-config",
+            },
+            TrainPredictPipelineConfigSchema(),
+        )
+        if conflicting_options:
+            raise click.UsageError(
+                f"{flexmeasures_inflection.join_words_into_a_list(conflicting_options)} cannot be"
+                " combined with --source: --source uses the forecaster configuration stored with"
+                " that source. Omit --source to use the supplied configuration options."
+            )
+
+    parameters = dict()
+    if parameters_file:
+        parameters = _load_yaml_mapping(parameters_file, "--parameters")
+
+    if edit_parameters:
+        parameters = _normalize_yaml_mapping(
+            launch_editor("/tmp/parameters.yml"), "--edit-parameters"
+        )
+
+    # Move remaining kwargs to parameters, converting from snake_case to kebab-case to match schema expectation
+    for k, v in kwargs.items():
+        kebab_key = snake_to_kebab(k)
+        if kebab_key not in parameters:
+            parameters[kebab_key] = v
+
+    # The target sensor is given either as a bare ID, or as a JSON sensor reference with source filters.
+    if "sensor" in parameters:
+        parameters["sensor"] = _parse_target_sensor_cli_value(parameters["sensor"])
+
+    # Drop unset values
+    parameters = {k: v for k, v in parameters.items() if v is not None and v != ()}
+
+    return config, parameters
+
+
+def _apply_report_template(
+    template_name: str,
+    reporter_class: str | None,
+    config: dict,
+    parameters: dict,
+    user_provided_timing: bool = False,
+) -> tuple[str | None, dict, dict]:
+    """Use a prepared report template as defaults for the reporter class, config and parameters.
+
+    Anything the user provided wins: an explicitly given reporter class is kept,
+    and top-level config/parameters keys override the template's.
+    """
+    template = get_report_template(template_name)
+    if template is None:
+        available_templates = ", ".join(t["name"] for t in list_report_templates())
+        click.secho(
+            f"Unknown report template '{template_name}'."
+            f" Available report templates: {available_templates}.",
+            **MsgStyle.ERROR,
+        )
+        raise click.Abort()
+    reporter_class = reporter_class or template.get("reporter")
+    config = {**(template.get("config") or {}), **config}
+    parameters = merge_template_parameters(
+        template.get("parameters") or {},
+        parameters,
+        user_provided_timing=user_provided_timing,
     )
+    return reporter_class, config, parameters
+
+
+def _check_report_template_use(
+    template_name: str | None, automation_type: str, source: DataSource | None
+) -> None:
+    """Abort if --template is given to an automation that a report template cannot apply to."""
+    if template_name is not None and automation_type != "reporting":
+        click.secho(
+            "The --template option is only supported for report automations (--type reporting).",
+            **MsgStyle.ERROR,
+        )
+        raise click.Abort()
+    _reject_source_with_report_template(source, template_name)
+
+
+def _reject_source_with_report_template(
+    source: DataSource | None, template_name: str | None
+) -> None:
+    """Reject two competing sources of reporter identity and configuration."""
+    if source is not None and template_name is not None:
+        raise click.UsageError(
+            "--source cannot be combined with --template: a source already determines"
+            " the reporter and its configuration. Omit --source to use the prepared template."
+        )
+
+
+def _abort_on_unfilled_placeholders(config: dict, parameters: dict):
+    """Abort with a clear validation error if template placeholders were left unfilled."""
+    placeholders = [f"config: {path}" for path in find_placeholders(config)] + [
+        f"parameters: {path}" for path in find_placeholders(parameters)
+    ]
+    if placeholders:
+        click.secho(
+            f"Invalid report definition: replace the '{PLACEHOLDER}' template placeholders"
+            " with your own values (usually sensor IDs) in the following fields:\n- "
+            + "\n- ".join(placeholders),
+            **MsgStyle.ERROR,
+        )
+        raise click.Abort()
 
 
 @fm_add_data.command("forecasts")
-@click.option(
-    "--sensor",
-    required=True,
-    help="Create forecasts for this sensor. Follow up with the sensor's ID. This argument can be given multiple times.",
-)
-@click.option(
-    "--regressors",
-    "--regressor",
-    multiple=True,
-    callback=split_commas,
-    help="Sensor ID to be treated as a regressor. "
-    "Use this if both realizations and forecasts recorded on this sensor matter as a regressor. "
-    "This argument can be given multiple times, but can also be set to a comma-separated list.",
-)
-@click.option(
-    "--future-regressors",
-    "--future-regressor",
-    multiple=True,
-    callback=split_commas,
-    help="Sensor ID to be treated only as a future regressor. "
-    "Use this if only forecasts recorded on this sensor matter as a regressor. "
-    "This argument can be given multiple times, but can also be set to a comma-separated list.",
-)
-@click.option(
-    "--past-regressors",
-    "--past-regressor",
-    multiple=True,
-    callback=split_commas,
-    help="Sensor ID to be treated only as a past regressor. "
-    "Use this if only realizations recorded on this sensor matter as a regressor. "
-    "This argument can be given multiple times, but can also be set to a comma-separated list.",
-)
-@click.option(
-    "--train-start",
-    "--start-date",
-    "start_date",
-    required=False,
-    help=(
-        "Timestamp marking when training data begins. "
-        "Format: YYYY-MM-DDTHH:MM:SS±HH:MM. "
-        "If not provided, it defaults to a period equal to the training duration "
-        "ending at --from-date."
-    ),
-)
-@click.option(
-    "--to-date",
-    "--end-date",
-    "end_date",
-    required=True,
-    help="End date for running the pipeline (YYYY-MM-DDTHH:MM:SS+HH:MM).",
-)
-@click.option(
-    "--train-period",
-    required=False,
-    help="Duration of the initial training period (ISO 8601 duration, e.g. 'P7D', with a minimum of 2 days). "
-    "Subsequent training periods will grow with each cycle (see --retrain-frequency). "
-    "If not set, derives a training period from --start-predict-date instead. "
-    "If that is also not set, defaults to 2 days.",
-)
-@click.option(
-    "--retrain-frequency",
-    "--remodel-frequency",  # the term as used in the old forecasting tooling
-    "--predict-period",  # only used during development afaik
-    required=False,
-    help="The duration of a cycle of training and predicting, defining how often to retrain the model (ISO 8601 duration, e.g. 'PT24H'). "
-    "If not set, the model is not retrained.",
-)
-@click.option(
-    "--from-date",
-    "start_predict_date",
-    default=None,
-    required=False,
-    help="Start date for predictions (YYYY-MM-DDTHH:MM:SS+HH:MM). "
-    "If not set, defaults to now.",
-)
-@click.option(
-    "--max-forecast-horizon",
-    required=False,
-    help="Maximum forecast horizon (ISO 8601 duration, e.g. 'PT24H'). "
-    "Defaults to 48 hours.",
-)
-@click.option(
-    "--forecast-frequency",
-    help="Forecast frequency (ISO 8601 duration, e.g. 'PT24H'), i.e. how often to recompute forecasts. "
-    "Defaults to 1 hour.",
-)
-@click.option(
-    "--model-save-dir",
-    help="Directory to save the trained model.",
-)
-@click.option(
-    "--output-path",
-    help="Directory to save prediction outputs.",
-)
-@click.option("--probabilistic", is_flag=True, help="Enable probabilistic predictions.")
-@click.option(
-    "--sensor-to-save",
-    default=None,
-    help="Sensor ID to save forecasts into a specific sensor. By default, forecasts are saved to the target sensor.",
-)
-@click.option(
-    "--as-job",
-    is_flag=True,
-    help="Whether to queue a forecasting job instead of computing directly. "
-    "To process the job, run a worker (on any computer, but configured to the same databases) to process the 'forecasting' queue. Defaults to False.",
-)
-@click.option(
-    "--max-training-period",
-    help="Maximum duration of the training period (ISO 8601 duration, e.g. 'P1Y'). Defaults to 1 year.",
-)
 @click.option(
     "--resolution",
     help="[DEPRECATED] Resolution of forecast in minutes. If not set, resolution is determined from the sensor to be forecasted",
@@ -1115,11 +1632,6 @@ def add_holidays(
 @click.option(
     "--horizon",
     help="[DEPRECATED] Forecasting horizon in hours. This argument can be given multiple times. Defaults to all possible horizons.",
-)
-@click.option(
-    "--ensure-positive",
-    is_flag=True,
-    help="Whether to ensure positive forecasts, by clipping out negative values.",
 )
 @click.option(
     "--config",
@@ -1162,22 +1674,23 @@ def add_holidays(
     is_flag=True,
     help="Add this flag to edit the parameters passed to the Forecaster in your default text editor (e.g. nano).",
 )
+@add_cli_options_from_schema(ForecasterParametersSchema())
+@add_cli_options_from_schema(TrainPredictPipelineConfigSchema())
 @click.option(
-    "--missing-threshold",
-    default=1.0,
-    help=(
-        "Maximum fraction of missing data allowed before raising an error. "
-        "Missing data under this threshold will be filled using forward filling or linear interpolation."
-    ),
+    "--as-job",
+    is_flag=True,
+    help="Whether to queue a forecasting job instead of computing directly. "
+    "To process the job, run a worker (on any computer, but configured to the same databases) to process the 'forecasting' queue. Defaults to False.",
 )
 @with_appcontext
-def train_predict_pipeline(
+def add_forecast(  # noqa: C901
     forecaster_class: str,
     source: DataSource | None = None,
     config_file: TextIOBase | None = None,
     parameters_file: TextIOBase | None = None,
     edit_config: bool = False,
     edit_parameters: bool = False,
+    as_job: bool = False,
     **kwargs,
 ):
     """
@@ -1186,24 +1699,29 @@ def train_predict_pipeline(
     \b
     Example
       flexmeasures add forecasts --sensor 2092 --regressors 2093
-        --start-date 2025-01-01T00:00:00+01:00 --to-date 2025-10-15T00:00:00+01:00
+        --to-date 2025-10-15T00:00:00+01:00
 
     \b
     Workflow
-      - Training window: defaults from --start-date until the CLI execution time.
+      - Training window: spans --train-period, 30 days by default,
+        and begins no earlier than --train-start when one is given.
       - Prediction window: defaults from CLI execution time until --to-date.
       - max-forecast-horizon: defaults to the length of the prediction window.
       - Forecasts are computed immediately; use --as-job to enqueue them.
+      - Forecasts are saved to the database; use --dry-run to compute them without saving.
       - Sensor 2093 is used as a regressor in this example.
 
     \b
     Notes:
     - Use --from-date to explicitly set when the forecasts will start.
-    - Use --train-period to set the training window, which will grow each cycle
-        until the specified --to-date is reached.
-    - Use --predict-period to set the prediction window. It rolls forward by the
-        forecast period each cycle, similar to the training window, but its size
-        does not grow.
+    - Use --train-period to set the training window,
+        which will grow each cycle until the specified --to-date is reached.
+    - Setting both --train-start and --train-period trains on whichever of the two asks for less data:
+        --train-start says where training may begin, --train-period says how much history to use.
+    - --max-training-period is a deprecated alias of --train-period, which now says the same thing.
+    - Use --predict-period to set the prediction window.
+        It rolls forward by the forecast period each cycle, similar to the training window,
+        but its size does not grow.
     """
 
     # Deprecation warnings for CLI options specific to rolling viewpoint predictions
@@ -1220,37 +1738,44 @@ def train_predict_pipeline(
         )
     del kwargs["resolution"]
 
-    config = dict()
-
-    if config_file:
-        config = yaml.safe_load(config_file)
-
-    if edit_config:
-        config = launch_editor("/tmp/config.yml")
-
-    parameters = dict()
-
-    if parameters_file:
-        parameters = yaml.safe_load(parameters_file)
-
-    if edit_parameters:
-        parameters = launch_editor("/tmp/parameters.yml")
-
-    # Move remaining kwargs to parameters
-    for k, v in kwargs.items():
-        if k not in parameters:
-            parameters[k] = v
-
-    forecaster = get_data_generator(
-        source=source,
-        model=forecaster_class,
-        config=config,
-        save_config=True,
-        data_generator_type=Forecaster,
+    config, parameters = _assemble_forecaster_config_and_parameters(
+        kwargs,
+        source,
+        config_file,
+        parameters_file,
+        edit_config,
+        edit_parameters,
     )
 
+    # Read the flag from the assembled parameters, so that it counts however it was supplied:
+    # as the --dry-run option, or through the --parameters file or the --edit-parameters editor.
+    dry_run = parameters.get("dry-run", False)
+    if as_job and dry_run:
+        click.secho(
+            "The --as-job flag cannot be combined with --dry-run:"
+            " a queued job runs on a worker, where the forecast that a dry run computes would be discarded unseen."
+            " Drop --as-job to compute the forecast here.",
+            **MsgStyle.ERROR,
+        )
+        raise click.Abort()
+
     try:
-        pipeline_returns = forecaster.compute(parameters=parameters)
+        forecaster = get_data_generator(
+            source=source,
+            model=forecaster_class,
+            config=config,
+            save_config=True,
+            data_generator_type=Forecaster,
+        )
+    except ValidationError as e:
+        raise click.UsageError(
+            f"Invalid forecasting configuration: {e.messages}"
+        ) from e
+
+    forecaster.set_job_trigger("CLI")
+
+    try:
+        pipeline_returns = forecaster.compute(as_job=as_job, parameters=parameters)
 
         # Empty result
         if not pipeline_returns:
@@ -1258,8 +1783,8 @@ def train_predict_pipeline(
             return
 
         # as_job case → list of job dicts like {"job-1": "<uuid>"}
-        if parameters.get("as_job"):
-            n_jobs = len(pipeline_returns)
+        if as_job:
+            n_jobs = pipeline_returns["n_jobs"]
             click.secho(f"Created {n_jobs} forecasting job(s).", **MsgStyle.SUCCESS)
             return
 
@@ -1268,14 +1793,386 @@ def train_predict_pipeline(
         unique_belief_times = {
             ts for item in pipeline_returns for ts in item["data"].belief_times.unique()
         }
+        if dry_run:
+            sensor_to_save = forecaster.output_sensors[0]
+            # Only frames with beliefs have an event range; without any, we still report the rest.
+            frames_with_beliefs = [
+                item["data"] for item in pipeline_returns if not item["data"].empty
+            ]
+            event_range = (
+                f" covering events from {min(data.event_starts.min() for data in frames_with_beliefs)}"
+                f" until {max(data.event_ends.max() for data in frames_with_beliefs)},"
+                if frames_with_beliefs
+                else ""
+            )
+            click.secho(
+                f"Not saving forecasts to the database (because of --dry-run), but this is what I computed:"
+                f"\n{pluralize('forecast belief', total_beliefs, include_count=True)}"
+                f" across {pluralize('unique belief time', len(unique_belief_times), include_count=True)},"
+                f"{event_range}"
+                f" for sensor `{sensor_to_save}` (ID {sensor_to_save.id}),"
+                # The data source is named without its ID on purpose.
+                # A dry run never commits, so a source that this run had to create is rolled back on the way out,
+                # and the ID it was given belongs to nothing by the time the command returns.
+                f" to be recorded under data source `{forecaster.data_source}`.",
+                **MsgStyle.SUCCESS,
+            )
+            for item in pipeline_returns:
+                click.echo(item["data"])
+            return
+
+    except Exception as e:
+        # Name the forecaster that failed: it need not be the built-in Train-Predict Pipeline.
+        click.echo(f"Error running {type(forecaster).__name__}: {str(e)}")
+        raise
+
+    # Saving happens outside the try above, so that a failed save is reported as itself, not as a failure to compute.
+    # A forecaster that only returns its forecasts has them saved here, as every data generator's results are,
+    # so that what is reported below is what was saved. The built-in pipeline saves as it goes, and says so.
+    save_results_not_yet_saved(pipeline_returns)
+    db.session.commit()
+
+    # Here the ID is worth naming, unlike on a dry run: this run committed, so the source is there to look up.
+    source_named = f" under data source `{forecaster.data_source}` (ID {forecaster.data_source.id})."
+    computed = (
+        f"{pluralize('forecast belief', total_beliefs, include_count=True)}"
+        f" across {pluralize('unique belief time', len(unique_belief_times), include_count=True)}"
+    )
+    # Say what was saved, which is fewer than was computed where a forecast repeats the belief right before it.
+    total_saved = sum(item["n_saved"] for item in pipeline_returns)
+    if total_saved == total_beliefs:
         click.secho(
-            f"Successfully created {total_beliefs} forecast beliefs across {len(unique_belief_times)} unique belief times.",
+            f"Successfully created {computed},{source_named}", **MsgStyle.SUCCESS
+        )
+    elif total_saved == 0:
+        click.secho(
+            f"Computed {computed}, all of which were already on record (from an earlier run, or saved by the forecaster itself), so none were added,{source_named}",
+            **MsgStyle.SUCCESS,
+        )
+    else:
+        click.secho(
+            f"Computed {computed} and saved {total_saved} of them, the rest repeating beliefs already on record,{source_named}",
             **MsgStyle.SUCCESS,
         )
 
-    except Exception as e:
-        click.echo(f"Error running Train-Predict Pipeline: {str(e)}")
-        raise
+
+@fm_add_data.command("automation")
+@with_appcontext
+@click.option(
+    "--asset",
+    "asset",
+    required=True,
+    type=AssetIdField(),
+    help="ID of the asset to automate a recurring task for.",
+)
+@click.option(
+    "--name",
+    "name",
+    required=True,
+    type=click.STRING,
+    help="Name of the automation.",
+)
+@click.option(
+    "--cron",
+    "cronstr",
+    default="0 0 * * *",
+    show_default=True,
+    type=CronField(),
+    help='Recurrence as a standard five-field cron expression, e.g. "0 6 * * *" for daily at 06:00.'
+    " The expression is interpreted in the automation timezone. Defaults to daily at midnight.",
+)
+@click.option(
+    "--timezone",
+    "timezone",
+    default=None,
+    show_default="the asset's timezone, else FLEXMEASURES_TIMEZONE",
+    type=TimezoneField(),
+    help='IANA timezone in which to interpret --cron, e.g. "UTC" or "Europe/Amsterdam".'
+    " Defaults to the asset's own timezone, taken from its timezone attribute or one of its sensors,"
+    " and to FLEXMEASURES_TIMEZONE if the asset has neither.",
+)
+@click.option(
+    "--type",
+    "automation_type",
+    default="forecasting",
+    show_default=True,
+    type=click.STRING,
+    help="Registered type of task to automate, including types provided by plugins.",
+)
+@click.option(
+    "--inactive",
+    "inactive",
+    is_flag=True,
+    help="Add this flag to create the automation in deactivated state.",
+)
+@click.option(
+    "--critical",
+    "critical",
+    is_flag=True,
+    help="Add this flag to mark the automation as critical to your organisation."
+    " It changes nothing about how the automation runs or how its failures are retried:"
+    " it decides whether a failed run is handed to the critical-automation-failure hooks,"
+    " where your own business logic can act on it, for instance by paging the engineer on duty.",
+)
+@click.option(
+    "--unmonitored",
+    "unmonitored",
+    is_flag=True,
+    help="Add this flag to keep the automation's failed runs out of `flexmeasures monitor automations`.",
+)
+@click.option(
+    "--data-generator",
+    "--forecaster",
+    "--scheduler",
+    "--reporter",
+    "generator_class",
+    default=None,
+    type=click.STRING,
+    help="Class of the data generator that computes this automation's results, registered in FlexMeasures or in an available plugin."
+    " Name it by what it is, if you prefer: --forecaster, --scheduler and --reporter all set the same thing."
+    " Defaults to TrainPredictPipeline for a forecast automation. Use `flexmeasures show forecasters` to list the available forecasters."
+    " Cannot be combined with --source, which already determines the data generator.",
+)
+@click.option(
+    "--template",
+    "template_name",
+    required=False,
+    type=click.STRING,
+    help="Name of a prepared report template to use as defaults for the reporter, config and parameters"
+    " (only used for --type reporting). Any --config/--parameters files and other options override it."
+    " Cannot be combined with --source, which already determines the reporter and configuration."
+    " Use the command `flexmeasures show report-templates` to list all the available templates.",
+)
+@click.option(
+    "--source",
+    "source",
+    required=False,
+    type=DataSourceIdField(),
+    help="DataSource ID of the data generator. Its class and configuration are read from"
+    " the source, so --data-generator and --config cannot be combined with it.",
+)
+@click.option(
+    "--config",
+    "config_file",
+    required=False,
+    type=click.File("r"),
+    help="Path to the JSON or YAML file with the configuration of the data generator."
+    " Cannot be combined with --source, which already determines the configuration.",
+)
+@click.option(
+    "--parameters",
+    "parameters_file",
+    required=False,
+    type=click.File("r"),
+    help="Path to the JSON or YAML file with the parameters used on each run of the automation:"
+    " forecast parameters for --type forecasting, a schedule trigger message for --type scheduling,"
+    " report parameters for --type reporting, or plugin-defined parameters.",
+)
+@click.option(
+    "--start-offset",
+    "start_offset",
+    required=False,
+    help="Where the period each run covers starts, relative to the time the run was due, on the automation's own clock:"
+    " an offset chain of comma-separated Pandas offsets, plus DB (day begin) and HB (hour begin), such as 1D,DB for the next day."
+    " Describe the period with two of --start-offset, --end-offset and --duration.",
+)
+@click.option(
+    "--end-offset",
+    "end_offset",
+    required=False,
+    help="Where the period each run covers ends, as an offset chain like --start-offset takes.",
+)
+@click.option(
+    "--duration",
+    "duration",
+    required=False,
+    help="How long the period each run covers lasts, as an ISO 8601 duration, such as P1D."
+    " For a forecast or schedule automation, the period then starts at the run time, unless --start-offset or --end-offset says otherwise.",
+)
+@click.option(
+    "--depends-on",
+    "depends_on",
+    multiple=True,
+    type=AutomationIdField(),
+    help="ID of an automation whose runs each run of this one waits for: its latest run due at or before the run's own time."
+    " A run queues its jobs once the runs it waits for ended, and is skipped if one of them failed (but see --allow-failure-of)."
+    " The automation waited for may recur on another schedule."
+    " Repeat to wait for several automations.",
+)
+@click.option(
+    "--allow-failure-of",
+    "allow_failure_of",
+    multiple=True,
+    type=AutomationIdField(),
+    help="ID of an automation given with --depends-on whose failed (or missed) run should not stop this automation's run."
+    " Repeat for several.",
+)
+@add_cli_options_from_schema(
+    ForecasterParametersSchema(),
+    hidden=True,
+    force_optional=True,
+    # Every automation type describes its window with a duration, so this command declares the option itself.
+    exclude=("duration",),
+)
+@add_cli_options_from_schema(
+    TrainPredictPipelineConfigSchema(), hidden=True, force_optional=True
+)
+def add_automation(  # noqa: C901
+    asset: GenericAsset,
+    name: str,
+    cronstr: str,
+    timezone: str,
+    automation_type: str,
+    inactive: bool = False,
+    critical: bool = False,
+    unmonitored: bool = False,
+    generator_class: str | None = None,
+    template_name: str | None = None,
+    source: DataSource | None = None,
+    config_file: TextIOBase | None = None,
+    parameters_file: TextIOBase | None = None,
+    depends_on: tuple[Automation, ...] = (),
+    allow_failure_of: tuple[Automation, ...] = (),
+    **kwargs,
+):
+    """
+    Add an automation: a recurring task on an asset.
+
+    \b
+    Examples
+      flexmeasures add automation --asset 3 --name "Day-ahead PV forecasts"
+        --cron "0 6 * * *" --timezone Europe/Amsterdam
+        --parameters forecast-parameters.yml
+      flexmeasures add automation --asset 3 --name "Hourly schedules"
+        --cron "0 * * * *" --type scheduling --parameters trigger-message.yml
+      flexmeasures add automation --asset 3 --name "Daily self-consumption report"
+        --cron "0 1 * * *" --type reporting --template self-consumption
+        --parameters report-parameters.yml
+
+    For forecasts and reports, the data generator configuration is stored on a data source,
+    and the parameters are validated and stored on the automation itself.
+    For schedules, the parameters form a schedule trigger message, as accepted by the [POST] /assets/(id)/schedules/trigger API endpoint,
+    without the asset id.
+    A fixed "start", "end" or "prior" is refused for any automation, as every run would share it:
+    describe the period each run covers with two of --start-offset, --end-offset and --duration instead,
+    or leave the timing out to start at the run time, or, for a report, to cover the period since the last successful report.
+    Each time the automation runs, jobs are queued (see `flexmeasures jobs run-automations`).
+
+    Alternatively, pass an existing data source (--source) to reuse the forecaster
+    and configuration stored on it.
+
+    An automation that consumes what another automation produces can wait for it (--depends-on),
+    so that each of its runs queues its jobs only once the other automation's latest run due at or before that time ended.
+
+    Every forecaster and pipeline option that `flexmeasures add forecast` accepts is accepted here, too,
+    but is left out of the help text above to keep it focused on the automation itself;
+    run `flexmeasures add forecast --help` to see them.
+    They only apply to forecast automations.
+    A configuration option given on the command line overrides the same setting from --config,
+    while a parameter from --parameters takes precedence over the matching command-line option.
+    """
+    try:
+        handler = get_automation_handler(automation_type)
+    except (ValueError, NotImplementedError) as e:
+        available = ", ".join(get_automation_types())
+        raise click.UsageError(f"{e} Available types: {available}.")
+    dependencies = assemble_automation_dependencies(depends_on, allow_failure_of)
+
+    # Only a forecast automation has a default generator:
+    # a report automation has to name its reporter, and the service says so, while a schedule automation resolves its own.
+    if generator_class is None and automation_type == "forecasting":
+        generator_class = "TrainPredictPipeline"
+
+    _check_report_template_use(template_name, automation_type, source)
+
+    if automation_type in {"forecasting", "scheduling", "reporting"}:
+        config, parameters = _assemble_forecaster_config_and_parameters(
+            kwargs, source, config_file, parameters_file
+        )
+    else:
+        config, parameters = _assemble_plugin_automation_payload(
+            kwargs, source, generator_class, config_file, parameters_file
+        )
+
+    # An automation exists to record what it computes, so a dry run would render it pointless.
+    # Popping the parameter also keeps it out of the parameters stored on the automation,
+    # where a schedule trigger message would reject it as an unknown field.
+    if automation_type in {"forecasting", "scheduling", "reporting"} and parameters.pop(
+        "dry-run", False
+    ):
+        click.secho(
+            "The dry-run option is not supported for automations, which exist to record what they compute.",
+            **MsgStyle.ERROR,
+        )
+        raise click.Abort()
+
+    if template_name is not None:
+        generator_class, config, parameters = _apply_report_template(
+            template_name, generator_class, config, parameters
+        )
+    if automation_type == "reporting":
+        _abort_on_unfilled_placeholders(config, parameters)
+    if automation_type == "scheduling":
+        # Only options actually given on the command line count: the forecaster and the
+        # configuration options that were left out still show up here, with their defaults.
+        forecast_options = _find_options_given_on_command_line(
+            {
+                "generator_class": "--data-generator",
+                "source": "--source",
+                "config_file": "--config",
+                "edit_config": "--edit-config",
+            },
+            TrainPredictPipelineConfigSchema(),
+        )
+        if forecast_options:
+            raise click.UsageError(
+                f"{flexmeasures_inflection.join_words_into_a_list(forecast_options)} cannot be"
+                " combined with --type scheduling: a schedule automation is not computed by a forecaster."
+            )
+
+    # The service validates the parameters by automation type (we store them serialized)
+    try:
+        automation, warnings = create_automation(
+            asset=asset,
+            name=name,
+            cronstr=cronstr,
+            timezone=timezone,
+            automation_type=automation_type,
+            active=not inactive,
+            critical=critical,
+            monitored=not unmonitored,
+            parameters=parameters,
+            generator_class=generator_class,
+            config=config,
+            source=source,
+            origin="CLI",
+            dependencies=dependencies,
+        )
+    except ValidationError as e:
+        # The messages name the part of the request at fault, which is not always the parameters.
+        click.secho(
+            f"Invalid {handler.result_noun} automation: {e.messages}",
+            **MsgStyle.ERROR,
+        )
+        raise click.Abort()
+    except RecurringAutomationFixesAMoment as e:
+        # A usage error: the automation cannot be defined this way, whatever the data says.
+        raise click.UsageError(str(e))
+    except AutomationSensorsUnknown as e:
+        click.secho(str(e), **MsgStyle.ERROR)
+        raise click.Abort()
+    except ValueError as e:
+        click.secho(str(e), **MsgStyle.ERROR)
+        raise click.Abort()
+    for warning in warnings:
+        click.secho(f"Warning: {warning}", **MsgStyle.WARN)
+    db.session.commit()
+    click.secho(
+        f"Successfully created {'inactive ' if inactive else ''}"
+        f"{'critical ' if critical else ''}automation '{name}' (ID: {automation.id})"
+        f" for {automation_type} on asset {asset.id}, recurring per cron string '{cronstr}' in timezone '{automation.timezone}'.",
+        **MsgStyle.SUCCESS,
+    )
 
 
 @fm_add_data.command("schedule")
@@ -1305,6 +2202,13 @@ def train_predict_pipeline(
     type=DurationField(),
     required=True,
     help="Duration of schedule, after --start. Follow up with a duration in ISO 6801 format, e.g. PT1H (1 hour) or PT45M (45 minutes).",
+)
+@click.option(
+    "--resolution",
+    "resolution",
+    type=DurationField(),
+    required=False,
+    help=AssetTriggerSchema._declared_fields["resolution"].metadata["description"],
 )
 @click.option(
     "--prior",
@@ -1358,6 +2262,7 @@ def add_schedule(  # noqa C901
     asset: GenericAsset,
     start: datetime,
     duration: timedelta,
+    resolution: timedelta,
     belief_time: datetime,
     scheduler_class: str,
     soc_at_start: ur.Quantity,
@@ -1373,6 +2278,16 @@ def add_schedule(  # noqa C901
     - Limited to power sensors (probably possible to generalize to non-electric assets)
     - Only supports datetimes on the hour or a multiple of the sensor resolution thereafter
     """
+    if as_job and dry_run:
+        click.secho(
+            "The --as-job flag cannot be combined with --dry-run:"
+            " a queued job runs on a worker, where the schedule that a dry run computes would be discarded unseen,"
+            " and where it would be saved to the database, which is exactly what --dry-run asks it not to do."
+            " Drop --as-job to compute the schedule here.",
+            **MsgStyle.ERROR,
+        )
+        raise click.Abort()
+
     asset_or_sensor = None
     if not power_sensor and not asset:
         click.secho(
@@ -1408,15 +2323,6 @@ def add_schedule(  # noqa C901
         scheduler_module = "flexmeasures.data.models.planning.process"
     elif scheduler_class == "StorageScheduler":
         scheduler_module = "flexmeasures.data.models.planning.storage"
-        if soc_at_start is None and (
-            "soc-min" in flex_model or "soc-max" in flex_model
-        ):
-            # for asset scheduling, soc at start should be part of the flex model
-            click.secho(
-                "For a storage device with SoC constraints, --soc-at-start is required.",
-                **MsgStyle.ERROR,
-            )
-            raise click.Abort()
         if soc_at_start:
             flex_model["soc-at-start"] = soc_at_start.to("%")
 
@@ -1431,13 +2337,17 @@ def add_schedule(  # noqa C901
             "class": scheduler_class,
         },
     )
-    if power_sensor:
+    if resolution:
+        scheduling_kwargs["resolution"] = resolution
+    elif power_sensor:
         scheduling_kwargs["resolution"] = power_sensor.event_resolution
     # otherwise, the scheduler will infer the resolution from the asset's device sensors
 
     if as_job:
         job = create_scheduling_job(
-            asset_or_sensor=asset_or_sensor, **scheduling_kwargs
+            asset_or_sensor=asset_or_sensor,
+            trigger={"origin": "CLI"},
+            **scheduling_kwargs,
         )
         if job:
             click.secho(
@@ -1445,13 +2355,33 @@ def add_schedule(  # noqa C901
                 **MsgStyle.SUCCESS,
             )
     else:
-        success = make_schedule(
+        scheduling_result = make_schedule(
             asset_or_sensor=get_asset_or_sensor_ref(asset_or_sensor),
             dry_run=dry_run,
             **scheduling_kwargs,
         )
-        if success and not dry_run:
-            click.secho("New schedule is stored.", **MsgStyle.SUCCESS)
+        n_computed = sum(
+            output["num-computed-beliefs"] for output in scheduling_result["outputs"]
+        )
+        n_recorded = sum(
+            output["num-recorded-beliefs"] for output in scheduling_result["outputs"]
+        )
+        if n_computed == 0:
+            click.secho(
+                "The scheduler computed no beliefs, so no new schedule was stored.",
+                **MsgStyle.WARN,
+            )
+        else:
+            if dry_run:
+                reason = ", as this was a dry run"
+            elif n_recorded < n_computed:
+                reason = ", as the rest was already on record"
+            else:
+                reason = ""
+            click.secho(
+                f"Scheduling done: computed {n_computed}, recorded {n_recorded}{reason}.",
+                **MsgStyle.SUCCESS,
+            )
 
 
 @fm_add_data.command("report")
@@ -1480,10 +2410,21 @@ def add_schedule(  # noqa C901
 @click.option(
     "--reporter",
     "reporter_class",
-    default="PandasReporter",
+    default=None,
     type=click.STRING,
-    help="Reporter class registered in flexmeasures.data.models.reporting or in an available flexmeasures plugin."
+    help="Reporter class registered in flexmeasures.data.models.reporting or in an available flexmeasures plugin"
+    " (defaults to PandasReporter, or to the template's reporter if --template is given)."
     " Use the command `flexmeasures show reporters` to list all the available reporters.",
+)
+@click.option(
+    "--template",
+    "template_name",
+    required=False,
+    type=click.STRING,
+    help="Name of a prepared report template to use as defaults for the reporter, config and parameters."
+    " Any --config/--parameters files and other options override it."
+    " Cannot be combined with --source, which already determines the reporter and configuration."
+    " Use the command `flexmeasures show report-templates` to list all the available templates.",
 )
 @click.option(
     "--start",
@@ -1556,13 +2497,21 @@ def add_schedule(  # noqa C901
     help="Add this flag to edit the parameters passed to the Reporter in your default text editor (e.g. nano).",
 )
 @click.option(
-    "--save-config",
+    "--save-config/--no-save-config",
     "save_config",
+    default=True,
+    show_default=True,
+    help="Whether to save the `config` in the attributes of the DataSource, which tells reports computed under different configs apart, and lets `--source` compute one again.",
+)
+@click.option(
+    "--as-job",
     is_flag=True,
-    help="Add this flag to save the `config` in the attributes of the DataSource for future reference.",
+    help="Whether to queue a reporting job instead of computing directly. "
+    "Process it with a worker on the 'reporting' queue.",
 )
 def add_report(  # noqa: C901
-    reporter_class: str,
+    reporter_class: str | None = None,
+    template_name: str | None = None,
     source: DataSource | None = None,
     config_file: TextIOBase | None = None,
     parameters_file: TextIOBase | None = None,
@@ -1575,29 +2524,73 @@ def add_report(  # noqa: C901
     dry_run: bool = False,
     edit_config: bool = False,
     edit_parameters: bool = False,
-    save_config: bool = False,
+    save_config: bool = True,
     timezone: str | None = None,
+    as_job: bool = False,
 ):
     """
     Create a new report using the Reporter class and save the results
     to the database or export them as CSV or Excel file.
     """
+    _reject_source_with_report_template(source, template_name)
+
+    if as_job and (dry_run or output_file_pattern):
+        click.secho(
+            "The --as-job flag cannot be combined with --dry-run or --output-file:"
+            " the job saves the report to the database only.",
+            **MsgStyle.ERROR,
+        )
+        raise click.Abort()
+    if as_job and not save_config:
+        click.secho(
+            "Saving the reporter config to its data source after all (required for --as-job).",
+            **MsgStyle.WARN,
+        )
+        save_config = True
 
     config = dict()
 
     if config_file:
-        config = yaml.safe_load(config_file)
+        config = _load_yaml_mapping(config_file, "--config")
 
     if edit_config:
-        config = launch_editor("/tmp/config.yml")
+        config = _normalize_yaml_mapping(
+            launch_editor("/tmp/config.yml"), "--edit-config"
+        )
 
     parameters = dict()
 
     if parameters_file:
-        parameters = yaml.safe_load(parameters_file)
+        parameters = _load_yaml_mapping(parameters_file, "--parameters")
 
     if edit_parameters:
-        parameters = launch_editor("/tmp/parameters.yml")
+        parameters = _normalize_yaml_mapping(
+            launch_editor("/tmp/parameters.yml"), "--edit-parameters"
+        )
+
+    if template_name is not None:
+        reporter_class, config, parameters = _apply_report_template(
+            template_name,
+            reporter_class,
+            config,
+            parameters,
+            user_provided_timing=any(
+                timing_option is not None
+                for timing_option in (start, end, start_offset, end_offset)
+            ),
+        )
+    if reporter_class is None:
+        reporter_class = "PandasReporter"
+
+    # Offset fields in the parameters (e.g. from a template) serve as fallbacks for the CLI options
+    start_offset = (
+        start_offset if start_offset is not None else parameters.get("start-offset")
+    )
+    end_offset = end_offset if end_offset is not None else parameters.get("end-offset")
+    parameters.pop("start-offset", None)
+    parameters.pop("end-offset", None)
+
+    _abort_on_unfilled_placeholders(config, parameters)
 
     # check if sensor is not provided in the `parameters` description
     if "output" not in parameters or len(parameters["output"]) == 0:
@@ -1639,7 +2632,7 @@ def add_report(  # noqa: C901
         last_value_datetime = db.session.execute(
             select(func.max(TimedBelief.event_start))
             .select_from(TimedBelief)
-            .filter_by(sensor_id=output[0]["sensor"].id)
+            .filter(TimedBelief.sensor_id == output[0]["sensor"].id)
         ).scalar_one_or_none()
         # If there's data saved to the reporter sensors
         if last_value_datetime is not None:
@@ -1684,33 +2677,69 @@ def add_report(  # noqa: C901
     if ("resolution" not in parameters) and (resolution is not None):
         parameters["resolution"] = pd.Timedelta(resolution).isoformat()
 
+    reporter.set_job_trigger("CLI")
+
+    if as_job:
+        returns = reporter.compute(as_job=True, parameters=parameters)
+        click.secho(
+            f"Created reporting job {returns['job_id']} (the report will be saved to the database once processed).",
+            **MsgStyle.SUCCESS,
+        )
+        return
+
     click.echo("Report computation is running...")
 
-    # compute the report
-    results = reporter.compute(parameters=parameters)
-
+    results = compute_report(reporter, parameters)
+    # Say what was computed before saving any of it, so that a save that fails still leaves this on screen.
     for result in results:
-        data = result["data"]
-        sensor = result["sensor"]
-        if not data.empty:
+        if not result["data"].empty:
             click.secho(
-                f"Report computation done for sensor `{sensor}`.", **MsgStyle.SUCCESS
+                f"Report computation done for sensor `{result['sensor']}`.",
+                **MsgStyle.SUCCESS,
             )
         else:
             click.secho(
-                f"Report computation done for sensor `{sensor}`, but the report is empty.",
+                f"Report computation done for sensor `{result['sensor']}`, but the report is empty.",
                 **MsgStyle.WARN,
             )
 
-        # save the report if it's not running in dry mode
+    # Save all outputs or none, unless running in dry mode, as every data generator's results are saved.
+    saved = []
+    if not dry_run:
+        click.echo("Saving the report to the database...")
+        saved = save_generator_results(results)
+        db.session.commit()
+
+    for i, result in enumerate(results):
+        data = result["data"]
+        sensor = result["sensor"]
+
+        # The report was saved above, unless running in dry mode, so say what that save stored.
         if not dry_run:
-            click.echo(f"Saving report for sensor `{sensor}` to the database...")
-            save_to_db(data)
-            db.session.commit()
-            click.secho(
-                f"Success. The report for sensor `{sensor}` has been saved to the database.",
-                **MsgStyle.SUCCESS,
-            )
+            n_saved = saved[i]["n_rows"]
+            n_computed = saved[i]["n_computed"]
+            if n_saved and n_saved == n_computed:
+                click.secho(
+                    f"Success. Recorded {pluralize('belief', n_saved, include_count=True)} of the report for sensor `{sensor}` in the database.",
+                    **MsgStyle.SUCCESS,
+                )
+            elif n_saved:
+                click.secho(
+                    f"Success. Recorded {n_saved} of the {pluralize('belief', n_computed, include_count=True)} computed for the report for sensor `{sensor}` in the database:"
+                    " the rest was already on record or had no value.",
+                    **MsgStyle.SUCCESS,
+                )
+            elif count_persistable_values(data):
+                click.secho(
+                    f"The report for sensor `{sensor}` repeats beliefs already on record, so nothing new was recorded (computed {n_computed}, recorded 0).",
+                    **MsgStyle.SUCCESS,
+                )
+            else:
+                click.secho(
+                    f"Nothing was recorded for sensor `{sensor}`, as the report holds no values to record (computed {n_computed}, recorded 0)."
+                    " This can happen when its inputs do not align on source and belief time.",
+                    **MsgStyle.WARN,
+                )
         else:
             click.echo(
                 f"Not saving report for sensor `{sensor}` to the database  (because of --dry-run), but this is what I computed:\n{data}"
@@ -1772,6 +2801,53 @@ def launch_editor(filename: str) -> dict:
         return content
 
 
+def get_or_create_toy_asset(
+    asset_name: str,
+    asset_type: str,
+    asset_types: dict[str, GenericAssetType],
+    account_owner: Account,
+    location: tuple[float, float],
+    parent_asset_id: int | None = None,
+    flex_context: dict | None = None,
+    flex_model: dict | None = None,
+    **asset_attributes,
+) -> GenericAsset:
+    asset_query = select(GenericAsset).filter_by(
+        name=asset_name,
+        account_id=account_owner.id,
+    )
+    if parent_asset_id is None:
+        asset_query = asset_query.filter(GenericAsset.parent_asset_id.is_(None))
+    else:
+        asset_query = asset_query.filter_by(parent_asset_id=parent_asset_id)
+    asset = db.session.execute(asset_query).scalar_one_or_none()
+
+    if asset is not None:
+        return asset
+
+    asset_kwargs: Dict[str, Any] = {}
+    if parent_asset_id is not None:
+        asset_kwargs["parent_asset_id"] = parent_asset_id
+    if flex_context is not None:
+        asset_kwargs["flex_context"] = flex_context
+    if flex_model is not None:
+        asset_kwargs["flex_model"] = flex_model
+
+    asset = GenericAsset(
+        name=asset_name,
+        generic_asset_type=asset_types[asset_type],
+        owner=account_owner,
+        latitude=location[0],
+        longitude=location[1],
+        attributes=asset_attributes,
+        **asset_kwargs,
+    )
+    db.session.add(asset)
+    db.session.flush()
+    click.echo(f"Created {repr(asset)}")
+    return asset
+
+
 @fm_add_data.command("toy-account")
 @with_appcontext
 @click.option(
@@ -1781,284 +2857,351 @@ def launch_editor(filename: str) -> dict:
     help="What kind of toy account. Defaults to a battery.",
 )
 @click.option("--name", type=str, default="Toy Account", help="Name of the account")
-def add_toy_account(kind: str, name: str):
+@click.option(
+    "--client-version",
+    type=str,
+    default=None,
+    help="Set the flexmeasures-client-version attribute on the toy building asset.",
+)
+@click.option(
+    "--shell-vars",
+    is_flag=True,
+    help=(
+        "Print created toy account IDs as shell variable assignments. "
+        "This suppresses the regular command output so scripts can use "
+        '`eval "$(flexmeasures add toy-account --shell-vars)"`.'
+    ),
+)
+def add_toy_account(kind: str, name: str, client_version: str | None, shell_vars: bool):
     """
     Create a toy account, for tutorials and trying things.
     """
-    asset_types = add_default_asset_types(db=db)
-    location = (52.374, 4.88969)  # Amsterdam
+    shell_var_output: dict[str, int] = {}
+    stdout_context = redirect_stdout(StringIO()) if shell_vars else nullcontext()
 
-    # make an account (if not exist)
-    account = db.session.execute(
-        select(Account).filter_by(name=name)
-    ).scalar_one_or_none()
-    if account:
-        click.secho(
-            f"Account '{account}' already exists. Skipping account creation. Use `flexmeasures delete account --id {account.id}` if you need to remove it.",
-            **MsgStyle.WARN,
-        )
+    with stdout_context:
+        asset_types = add_default_asset_types(db=db)
+        location = (52.374, 4.88969)  # Amsterdam
 
-    # make an account user (account-admin?)
-    email = "toy-user@flexmeasures.io"
-    user = db.session.execute(select(User).filter_by(email=email)).scalar_one_or_none()
-    if user is not None:
-        click.secho(
-            f"User with email {email} already exists in account {user.account.name}.",
-            **MsgStyle.WARN,
-        )
-    else:
-        user = create_user(
-            email=email,
-            check_email_deliverability=False,
-            password="toy-password",
-            user_roles=["account-admin"],
-            account_name=name,
-        )
-        click.secho(
-            f"Toy account {name} with user {user.email} created successfully. You might want to run `flexmeasures show account --id {user.account.id}`",
-            **MsgStyle.SUCCESS,
-        )
-
-    db.session.commit()
-
-    # add public day-ahead market (as sensor of transmission zone asset)
-    nl_zone = add_transmission_zone_asset("NL", db=db)
-    day_ahead_sensor = get_or_create_model(
-        Sensor,
-        name="day-ahead prices",
-        generic_asset=nl_zone,
-        unit="EUR/MWh",
-        timezone="Europe/Amsterdam",
-        event_resolution=timedelta(minutes=60),
-        knowledge_horizon=(
-            x_days_ago_at_y_oclock,
-            {"x": 1, "y": 12, "z": "Europe/Paris"},
-        ),
-    )
-    db.session.commit()
-    click.secho(
-        f"The sensor recording day-ahead prices is {day_ahead_sensor} (ID: {day_ahead_sensor.id}).",
-        **MsgStyle.SUCCESS,
-    )
-
-    account_id = user.account_id
-
-    def create_asset_with_one_sensor(
-        asset_name: str,
-        asset_type: str,
-        sensor_name: str,
-        unit: str = "MW",
-        parent_asset_id: int | None = None,
-        flex_context: dict | None = None,
-        flex_model: dict | None = None,
-        **asset_attributes,
-    ):
-        asset_kwargs: Dict[str, Any] = {}
-        if parent_asset_id is not None:
-            asset_kwargs["parent_asset_id"] = parent_asset_id
-        if flex_context is not None:
-            asset_kwargs["flex_context"] = flex_context
-        if flex_model is not None:
-            asset_kwargs["flex_model"] = flex_model
-
-        asset = get_or_create_model(
-            GenericAsset,
-            name=asset_name,
-            generic_asset_type=asset_types[asset_type],
-            owner=db.session.get(Account, account_id),
-            latitude=location[0],
-            longitude=location[1],
-            attributes=asset_attributes,
-            **asset_kwargs,
-        )
-
-        sensor_specs = dict(
-            generic_asset=asset,
-            unit=unit,
-            timezone="Europe/Amsterdam",
-            event_resolution=timedelta(minutes=15),
-        )
-        sensor = get_or_create_model(
-            Sensor,
-            name=sensor_name,
-            **sensor_specs,
-        )
-        return sensor
-
-    # create building asset
-    building_asset = get_or_create_model(
-        GenericAsset,
-        name="toy-building",
-        generic_asset_type=asset_types["building"],
-        owner=db.session.get(Account, account_id),
-        latitude=location[0],
-        longitude=location[1],
-        flex_context={
-            "site-power-capacity": "500 kVA",
-            "consumption-price": {"sensor": day_ahead_sensor.id},
-        },
-    )
-    db.session.flush()
-
-    if kind == "battery":
-        # create battery
-        discharging_sensor = create_asset_with_one_sensor(
-            "toy-battery",
-            "battery",
-            "discharging",
-            parent_asset_id=building_asset.id,
-            flex_model={
-                "power-capacity": "500 kVA",
-                "roundtrip-efficiency": "90%",
-                "soc-max": "450 kWh",
-            },
-        )
-
-        # create solar
-        production_sensor = create_asset_with_one_sensor(
-            "toy-solar", "solar", "production", parent_asset_id=building_asset.id
-        )
-
-        # add day-ahead price sensor and PV production sensor to show on the battery's asset page
-        db.session.flush()
-        battery = discharging_sensor.generic_asset
-        battery.sensors_to_show = [
-            {"title": "Prices", "sensor": day_ahead_sensor.id},
-            {
-                "title": "Power flows",
-                "sensors": [production_sensor.id, discharging_sensor.id],
-            },
-        ]
-
-        # the site gets a similar dashboard (TODO: after #1801, add also capacity constraint)
-        building_asset.sensors_to_show = [
-            {"title": "Prices", "sensor": day_ahead_sensor.id},
-            {
-                "title": "Power flows",
-                "sensors": [production_sensor.id, discharging_sensor.id],
-            },
-        ]
-
-        db.session.commit()
-
-        click.secho(
-            f"The sensor recording battery discharging is {discharging_sensor} (ID: {discharging_sensor.id}).",
-            **MsgStyle.SUCCESS,
-        )
-        click.secho(
-            f"The sensor recording solar forecasts is {production_sensor} (ID: {production_sensor.id}).",
-            **MsgStyle.SUCCESS,
-        )
-    elif kind == "process":
-        inflexible_power = create_asset_with_one_sensor(
-            "toy-process",
-            "process",
-            "Power (Inflexible)",
-            flex_context={"consumption-price": {"sensor": day_ahead_sensor.id}},
-        )
-
-        breakable_power = create_asset_with_one_sensor(
-            "toy-process",
-            "process",
-            "Power (Breakable)",
-            flex_context={"consumption-price": {"sensor": day_ahead_sensor.id}},
-        )
-
-        shiftable_power = create_asset_with_one_sensor(
-            "toy-process",
-            "process",
-            "Power (Shiftable)",
-            flex_context={"consumption-price": {"sensor": day_ahead_sensor.id}},
-        )
-
-        db.session.flush()
-
-        process = shiftable_power.generic_asset
-        process.sensors_to_show = [
-            {"title": "Prices", "sensor": day_ahead_sensor.id},
-            {"title": "Inflexible", "sensor": inflexible_power.id},
-            {"title": "Breakable", "sensor": breakable_power.id},
-            {"title": "Shiftable", "sensor": shiftable_power.id},
-        ]
-
-        db.session.commit()
-
-        click.secho(
-            f"The sensor recording the power of the inflexible load is {inflexible_power} (ID: {inflexible_power.id}).",
-            **MsgStyle.SUCCESS,
-        )
-        click.secho(
-            f"The sensor recording the power of the breakable load is {breakable_power} (ID: {breakable_power.id}).",
-            **MsgStyle.SUCCESS,
-        )
-        click.secho(
-            f"The sensor recording the power of the shiftable load is {shiftable_power} (ID: {shiftable_power.id}).",
-            **MsgStyle.SUCCESS,
-        )
-    elif kind == "reporter":
-        # Part A) of tutorial IV
-        grid_connection_capacity = get_or_create_model(
-            Sensor,
-            name="grid connection capacity",
-            generic_asset=building_asset,
-            timezone="Europe/Amsterdam",
-            event_resolution="P1Y",
-            unit="MW",
-        )
-        db.session.commit()
-
-        click.secho(
-            f"The sensor storing the grid connection capacity of the building is {grid_connection_capacity} (ID: {grid_connection_capacity.id}).",
-            **MsgStyle.SUCCESS,
-        )
-
-        start_year = server_now().replace(
-            month=1, day=1, hour=0, minute=0, second=0, microsecond=0
-        )
-
-        belief = TimedBelief(
-            event_start=start_year,
-            belief_time=server_now(),
-            event_value=0.5,
-            source=db.session.get(DataSource, 1),
-            sensor=grid_connection_capacity,
-        )
-
-        db.session.add(belief)
-        db.session.commit()
-
-        headroom = create_asset_with_one_sensor(
-            "toy-battery", "battery", "headroom", parent_asset_id=building_asset.id
-        )
-
-        db.session.commit()
-
-        click.secho(
-            f"The sensor storing the headroom is {headroom} (ID: {headroom.id}).",
-            **MsgStyle.SUCCESS,
-        )
-
-        for name in ["Inflexible", "Breakable", "Shiftable"]:
-            loss_sensor = create_asset_with_one_sensor(
-                "toy-process", "process", f"costs ({name})", unit="EUR"
+        # make an account (if not exist)
+        account = db.session.execute(
+            select(Account).filter_by(name=name)
+        ).scalar_one_or_none()
+        if account:
+            click.secho(
+                f"Account '{account}' already exists. Skipping account creation. Use `flexmeasures delete account --id {account.id}` if you need to remove it.",
+                **MsgStyle.WARN,
             )
 
-            db.session.commit()
+        # make an account user (account-admin?)
+        email = "toy-user@flexmeasures.io"
+        user = db.session.execute(
+            select(User).filter_by(email=email)
+        ).scalar_one_or_none()
+        if user is not None:
             click.secho(
-                f"The sensor storing the loss is {loss_sensor} (ID: {loss_sensor.id}).",
+                f"User with email {email} already exists in account {user.account.name}.",
+                **MsgStyle.WARN,
+            )
+        else:
+            user = create_user(
+                email=email,
+                check_email_deliverability=False,
+                password="toy-password",
+                user_roles=["account-admin"],
+                account_name=name,
+            )
+            click.secho(
+                f"Toy account {name} with user {user.email} created successfully. You might want to run `flexmeasures show account --id {user.account.id}`",
                 **MsgStyle.SUCCESS,
             )
 
-        reporter = ProfitOrLossReporter(
-            consumption_price_sensor=day_ahead_sensor, loss_is_positive=True
-        )
-        ds = reporter.data_source
         db.session.commit()
 
+        # add public day-ahead market (as sensor of transmission zone asset)
+        nl_zone = add_transmission_zone_asset("NL", db=db)
+        day_ahead_sensor = get_or_create_model(
+            Sensor,
+            name="day-ahead prices",
+            generic_asset=nl_zone,
+            unit="EUR/kWh",
+            timezone="Europe/Amsterdam",
+            event_resolution=timedelta(minutes=60),
+            knowledge_horizon=(
+                x_days_ago_at_y_oclock,
+                {"x": 1, "y": 12, "z": "Europe/Paris"},
+            ),
+        )
+        db.session.commit()
         click.secho(
-            f"Reporter `ProfitOrLossReporter` saved with the day ahead price sensor in the `DataSource` (id={ds.id})",
+            f"The sensor recording day-ahead prices is {day_ahead_sensor} (ID: {day_ahead_sensor.id}).",
             **MsgStyle.SUCCESS,
         )
+
+        account_id = user.account_id
+        account_owner = db.session.get(Account, account_id)
+        shell_var_output["FM_TOY_ACCOUNT_ID"] = account_owner.id
+        shell_var_output["FM_TOY_PRICE_SENSOR_ID"] = day_ahead_sensor.id
+
+        def create_asset_with_one_sensor(
+            asset_name: str,
+            asset_type: str,
+            sensor_name: str,
+            unit: str = "kW",
+            parent_asset_id: int | None = None,
+            flex_context: dict | None = None,
+            flex_model: dict | None = None,
+            **asset_attributes,
+        ):
+            asset = get_or_create_toy_asset(
+                asset_name=asset_name,
+                asset_type=asset_type,
+                asset_types=asset_types,
+                account_owner=account_owner,
+                location=location,
+                parent_asset_id=parent_asset_id,
+                flex_context=flex_context,
+                flex_model=flex_model,
+                **asset_attributes,
+            )
+
+            sensor_specs = dict(
+                generic_asset=asset,
+                unit=unit,
+                timezone="Europe/Amsterdam",
+                event_resolution=timedelta(minutes=15),
+            )
+            sensor = get_or_create_model(
+                Sensor,
+                name=sensor_name,
+                **sensor_specs,
+            )
+            return sensor
+
+        # create building asset
+        building_asset = get_or_create_toy_asset(
+            asset_name="toy-building",
+            asset_type="building",
+            asset_types=asset_types,
+            account_owner=account_owner,
+            location=location,
+            flex_context={
+                "site-power-capacity": "500 kVA",
+                "consumption-price": {"sensor": day_ahead_sensor.id},
+            },
+        )
+        if client_version:
+            building_asset.attributes = {
+                **(building_asset.attributes or {}),
+                "flexmeasures-client-version": client_version,
+            }
+        db.session.flush()
+        shell_var_output["FM_TOY_BUILDING_ASSET_ID"] = building_asset.id
+
+        if kind == "battery":
+            # create battery
+            discharging_sensor = create_asset_with_one_sensor(
+                "toy-battery",
+                "battery",
+                "discharging",
+                parent_asset_id=building_asset.id,
+                flex_model={
+                    "power-capacity": "500 kVA",
+                    "roundtrip-efficiency": "90%",
+                    "soc-max": "450 kWh",
+                },
+            )
+
+            # create solar
+            production_sensor = create_asset_with_one_sensor(
+                "toy-solar",
+                "solar",
+                "production",
+                parent_asset_id=building_asset.id,
+            )
+
+            # add day-ahead price sensor and PV production sensor to show on the battery's asset page
+            db.session.flush()
+            battery = discharging_sensor.generic_asset
+            battery.sensors_to_show = [
+                {"title": "Prices", "plots": [{"sensor": day_ahead_sensor.id}]},
+                {
+                    "title": "Power flows",
+                    "plots": [
+                        {"sensors": [production_sensor.id, discharging_sensor.id]},
+                    ],
+                },
+            ]
+
+            # the site gets a similar dashboard (TODO: after #1801, add also capacity constraint)
+            building_asset.sensors_to_show = [
+                {
+                    "title": "Prices",
+                    "plots": [
+                        {
+                            "asset": building_asset.id,
+                            "flex-context": "consumption-price",
+                        }
+                    ],
+                },
+                {
+                    "title": "Power flows",
+                    "plots": [
+                        {"sensors": [production_sensor.id, discharging_sensor.id]},
+                    ],
+                },
+            ]
+
+            db.session.commit()
+
+            click.secho(
+                f"The sensor recording battery discharging is {discharging_sensor} (ID: {discharging_sensor.id}).",
+                **MsgStyle.SUCCESS,
+            )
+            click.secho(
+                f"The sensor recording solar forecasts is {production_sensor} (ID: {production_sensor.id}).",
+                **MsgStyle.SUCCESS,
+            )
+            shell_var_output["FM_TOY_BATTERY_ASSET_ID"] = battery.id
+            shell_var_output["FM_TOY_BATTERY_SENSOR_ID"] = discharging_sensor.id
+            shell_var_output["FM_TOY_SOLAR_ASSET_ID"] = (
+                production_sensor.generic_asset.id
+            )
+            shell_var_output["FM_TOY_SOLAR_SENSOR_ID"] = production_sensor.id
+        elif kind == "process":
+            inflexible_power = create_asset_with_one_sensor(
+                "toy-process",
+                "process",
+                "Power (Inflexible)",
+                flex_context={"consumption-price": {"sensor": day_ahead_sensor.id}},
+            )
+
+            breakable_power = create_asset_with_one_sensor(
+                "toy-process",
+                "process",
+                "Power (Breakable)",
+                flex_context={"consumption-price": {"sensor": day_ahead_sensor.id}},
+            )
+
+            shiftable_power = create_asset_with_one_sensor(
+                "toy-process",
+                "process",
+                "Power (Shiftable)",
+                flex_context={"consumption-price": {"sensor": day_ahead_sensor.id}},
+            )
+
+            db.session.flush()
+
+            process = shiftable_power.generic_asset
+            process.sensors_to_show = [
+                {"title": "Prices", "plots": [{"sensor": day_ahead_sensor.id}]},
+                {"title": "Inflexible", "plots": [{"sensor": inflexible_power.id}]},
+                {"title": "Breakable", "plots": [{"sensor": breakable_power.id}]},
+                {"title": "Shiftable", "plots": [{"sensor": shiftable_power.id}]},
+            ]
+
+            db.session.commit()
+
+            click.secho(
+                f"The sensor recording the power of the inflexible load is {inflexible_power} (ID: {inflexible_power.id}).",
+                **MsgStyle.SUCCESS,
+            )
+            click.secho(
+                f"The sensor recording the power of the breakable load is {breakable_power} (ID: {breakable_power.id}).",
+                **MsgStyle.SUCCESS,
+            )
+            click.secho(
+                f"The sensor recording the power of the shiftable load is {shiftable_power} (ID: {shiftable_power.id}).",
+                **MsgStyle.SUCCESS,
+            )
+            shell_var_output["FM_TOY_PROCESS_ASSET_ID"] = process.id
+            shell_var_output["FM_TOY_PROCESS_INFLEXIBLE_SENSOR_ID"] = (
+                inflexible_power.id
+            )
+            shell_var_output["FM_TOY_PROCESS_BREAKABLE_SENSOR_ID"] = breakable_power.id
+            shell_var_output["FM_TOY_PROCESS_SHIFTABLE_SENSOR_ID"] = shiftable_power.id
+        elif kind == "reporter":
+            # Part A) of tutorial IV
+            grid_connection_capacity = get_or_create_model(
+                Sensor,
+                name="grid connection capacity",
+                generic_asset=building_asset,
+                timezone="Europe/Amsterdam",
+                event_resolution="P1Y",
+                unit="kW",
+            )
+            db.session.commit()
+
+            click.secho(
+                f"The sensor storing the grid connection capacity of the building is {grid_connection_capacity} (ID: {grid_connection_capacity.id}).",
+                **MsgStyle.SUCCESS,
+            )
+
+            local_timezone = pytz.timezone(grid_connection_capacity.timezone)
+            tomorrow = server_now().astimezone(local_timezone).date() + timedelta(
+                days=1
+            )
+            start_year = local_timezone.localize(datetime(tomorrow.year, 1, 1))
+
+            belief = TimedBelief(
+                event_start=start_year,
+                belief_time=server_now(),
+                event_value=500,
+                source=get_or_create_source(user),
+                sensor=grid_connection_capacity,
+            )
+
+            db.session.add(belief)
+            db.session.commit()
+
+            headroom = create_asset_with_one_sensor(
+                "toy-battery",
+                "battery",
+                "headroom",
+                parent_asset_id=building_asset.id,
+            )
+
+            db.session.commit()
+
+            click.secho(
+                f"The sensor storing the headroom is {headroom} (ID: {headroom.id}).",
+                **MsgStyle.SUCCESS,
+            )
+            shell_var_output["FM_TOY_GRID_CAPACITY_SENSOR_ID"] = (
+                grid_connection_capacity.id
+            )
+            shell_var_output["FM_TOY_HEADROOM_SENSOR_ID"] = headroom.id
+
+            for name in ["Inflexible", "Breakable", "Shiftable"]:
+                loss_sensor = create_asset_with_one_sensor(
+                    "toy-process", "process", f"costs ({name})", unit="EUR"
+                )
+
+                db.session.commit()
+                click.secho(
+                    f"The sensor storing the loss is {loss_sensor} (ID: {loss_sensor.id}).",
+                    **MsgStyle.SUCCESS,
+                )
+                shell_var_output[f"FM_TOY_PROCESS_{name.upper()}_COST_SENSOR_ID"] = (
+                    loss_sensor.id
+                )
+
+            reporter = ProfitOrLossReporter(
+                consumption_price_sensor=day_ahead_sensor,
+                loss_is_positive=True,
+            )
+            ds = reporter.data_source
+            db.session.commit()
+
+            click.secho(
+                f"Reporter `ProfitOrLossReporter` saved with the day ahead price sensor in the `DataSource` (id={ds.id})",
+                **MsgStyle.SUCCESS,
+            )
+            shell_var_output["FM_TOY_PROFIT_OR_LOSS_REPORTER_SOURCE_ID"] = ds.id
+
+    if shell_vars:
+        for variable_name, variable_value in shell_var_output.items():
+            click.echo(f"{variable_name}={variable_value}")
 
 
 app.cli.add_command(fm_add_data)
@@ -2090,3 +3233,48 @@ def parse_source(source):
     else:
         _source = get_or_create_source(source, source_type="CLI script")
     return _source
+
+
+def _assemble_plugin_automation_payload(
+    kwargs, source, generator_class, config_file, parameters_file
+):
+    """Load plugin payloads without the hidden forecasting option defaults."""
+    # Custom handlers validate their own schemas, so forecast defaults must not enter their payloads.
+    config = _load_yaml_mapping(config_file, "--config") if config_file else {}
+    parameters = (
+        _load_yaml_mapping(parameters_file, "--parameters") if parameters_file else {}
+    )
+    # A plugin type decides for itself when its runs compute, so the window options would go nowhere.
+    # Say so, rather than accept an automation that quietly ignores the timing it was given.
+    window_options = {
+        "--start-offset": kwargs.get("start_offset"),
+        "--end-offset": kwargs.get("end_offset"),
+        "--duration": kwargs.get("duration"),
+    }
+    given_window_options = [
+        option for option, value in window_options.items() if value is not None
+    ]
+    if given_window_options:
+        raise click.UsageError(
+            f"{flexmeasures_inflection.join_words_into_a_list(given_window_options)} cannot be used with"
+            " a plugin automation type: such a type says for itself which period each of its runs covers."
+        )
+    supplied_forecast_options = [
+        option
+        for option in _find_options_given_on_command_line(
+            {}, TrainPredictPipelineConfigSchema()
+        )
+        + _find_options_given_on_command_line({}, ForecasterParametersSchema())
+        if option not in window_options
+    ]
+    if supplied_forecast_options:
+        raise click.UsageError(
+            "Forecast-specific options cannot be used with plugin automation types. "
+            "Pass the plugin configuration and parameters with --config and --parameters."
+        )
+    if source is not None and (generator_class is not None or config_file is not None):
+        raise click.UsageError(
+            "--source cannot be combined with --data-generator or --config. "
+            "The source already determines the generator and its configuration."
+        )
+    return config, parameters

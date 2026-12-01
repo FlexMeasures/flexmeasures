@@ -5,10 +5,11 @@ import timely_beliefs as tb
 from sqlalchemy import select
 
 from flexmeasures.cli.tests.utils import check_command_ran_without_error, to_flags
-from flexmeasures.data.models.audit_log import AssetAuditLog
+from flexmeasures.data.models.audit_log import AssetAuditLog, AuditLog
 from flexmeasures.data.models.time_series import TimedBelief
-from flexmeasures.cli.tests.utils import get_click_commands
+from flexmeasures.cli.tests.utils import check_attribute_is_stored, get_click_commands
 from flexmeasures.tests.utils import get_test_sensor
+from flexmeasures.utils.secrets_utils import get_secret
 
 
 def test_add_one_sensor_attribute(app, db, setup_markets):
@@ -43,6 +44,7 @@ def test_add_one_sensor_attribute(app, db, setup_markets):
     n_attributes_after = len(sensor.attributes)
 
     assert n_attributes_after == n_attributes_before + 1
+    check_attribute_is_stored(sensor, "some new attribute", 3)
 
 
 def test_update_one_asset_attribute(app, db, setup_generic_assets):
@@ -70,6 +72,266 @@ def test_update_one_asset_attribute(app, db, setup_generic_assets):
             active_user_name=None,
         )
     ).scalar_one_or_none()
+    check_attribute_is_stored(asset, "some-attribute", "some-new-value")
+
+
+def test_update_one_account_attribute(app, db, setup_generic_assets):
+    from flexmeasures.cli.data_edit import edit_attribute
+
+    db.session.flush()
+    account = setup_generic_assets["test_battery"].owner
+    cli_input = {
+        "account": account.id,
+        "attribute": "some-attribute",
+        "str": "some-new-value",
+    }
+
+    runner = app.test_cli_runner()
+    result = runner.invoke(edit_attribute, to_flags(cli_input))
+    check_command_ran_without_error(result)
+    assert "Success" in result.output, result.exception
+
+    event = f"Updated account '{account.name}': {account.id}; Attr 'some-attribute' To some-new-value From None"
+    assert db.session.execute(
+        select(AuditLog).filter_by(
+            affected_account_id=account.id,
+            event=event,
+            active_user_id=None,
+            active_user_name=None,
+        )
+    ).scalar_one_or_none()
+    check_attribute_is_stored(account, "some-attribute", "some-new-value")
+
+
+def test_edit_account_secret(app, db, setup_accounts):
+    from flexmeasures.cli.data_edit import edit_secret
+
+    app.config["FLEXMEASURES_SECRETS_ENCRYPTION_KEYS"] = {"1": "test-master-key"}
+    account = setup_accounts["Prosumer"]
+    cli_input = {
+        "account": account.id,
+        "secret": "platform.refresh_token",
+        "value": "refresh-token-value",
+        "metadata": '{"expires_at": "2026-06-11T12:00:00+00:00"}',
+    }
+
+    runner = app.test_cli_runner()
+    result = runner.invoke(edit_secret, to_flags(cli_input))
+    check_command_ran_without_error(result)
+    assert "Success" in result.output, result.exception
+    assert "refresh-token-value" not in result.output
+
+    db.session.refresh(account)
+    envelope = account.secrets["platform"]["refresh_token"]
+    assert envelope["ciphertext"] != "refresh-token-value"
+    assert envelope["expires_at"] == "2026-06-11T12:00:00+00:00"
+    assert get_secret(account.secrets, "platform.refresh_token") == (
+        "refresh-token-value"
+    )
+
+
+def test_edit_secret_accepts_naive_iso_expires_at_metadata(app, db, setup_accounts):
+    from flexmeasures.cli.data_edit import edit_secret
+
+    app.config["FLEXMEASURES_SECRETS_ENCRYPTION_KEYS"] = {"1": "test-master-key"}
+    account = setup_accounts["Prosumer"]
+    runner = app.test_cli_runner()
+
+    result = runner.invoke(
+        edit_secret,
+        [
+            "--account",
+            str(account.id),
+            "--secret",
+            "platform.refresh_token",
+            "--value",
+            "refresh-token-value",
+            "--metadata",
+            '{"expires_at": "2026-06-11T12:00:00"}',
+        ],
+    )
+
+    check_command_ran_without_error(result)
+    db.session.refresh(account)
+    assert account.secrets["platform"]["refresh_token"]["expires_at"] == (
+        "2026-06-11T12:00:00"
+    )
+
+
+def test_edit_asset_secret(app, db, setup_generic_assets):
+    from flexmeasures.cli.data_edit import edit_secret
+
+    app.config["FLEXMEASURES_SECRETS_ENCRYPTION_KEYS"] = {"1": "test-master-key"}
+    asset = setup_generic_assets["test_battery"]
+    db.session.flush()
+    cli_input = {
+        "asset": asset.id,
+        "secret": "platform.password",
+        "value": "password-value",
+    }
+
+    runner = app.test_cli_runner()
+    result = runner.invoke(edit_secret, to_flags(cli_input))
+    check_command_ran_without_error(result)
+    assert "Success" in result.output, result.exception
+    assert "password-value" not in result.output
+
+    db.session.refresh(asset)
+    envelope = asset.secrets["platform"]["password"]
+    assert envelope["ciphertext"] != "password-value"
+    assert get_secret(asset.secrets, "platform.password") == "password-value"
+
+
+def test_edit_secret_accepts_secret_path_with_dot_in_leaf(
+    app, db, setup_generic_assets
+):
+    from flexmeasures.cli.data_edit import edit_secret
+
+    app.config["FLEXMEASURES_SECRETS_ENCRYPTION_KEYS"] = {"1": "test-master-key"}
+    asset = setup_generic_assets["test_battery"]
+    db.session.flush()
+
+    runner = app.test_cli_runner()
+    result = runner.invoke(
+        edit_secret,
+        [
+            "--asset",
+            str(asset.id),
+            "--secret-path",
+            "platform",
+            "--secret-path",
+            "token.v2",
+            "--value",
+            "password-value",
+        ],
+    )
+
+    check_command_ran_without_error(result)
+    assert "password-value" not in result.output
+    db.session.refresh(asset)
+    assert get_secret(asset.secrets, ("platform", "token.v2")) == "password-value"
+
+
+def test_edit_secret_rejects_account_and_asset(
+    app, db, setup_accounts, setup_generic_assets
+):
+    from flexmeasures.cli.data_edit import edit_secret
+
+    app.config["FLEXMEASURES_SECRETS_ENCRYPTION_KEYS"] = {"1": "test-master-key"}
+    account = setup_accounts["Prosumer"]
+    asset = setup_generic_assets["test_battery"]
+    db.session.flush()
+    cli_input = {
+        "account": account.id,
+        "asset": asset.id,
+        "secret": "platform.password",
+        "value": "password-value",
+    }
+
+    runner = app.test_cli_runner()
+    with pytest.raises(ValueError, match="Pass exactly one of --account or --asset."):
+        runner.invoke(edit_secret, to_flags(cli_input))
+
+
+def test_edit_secret_rejects_invalid_iso_expires_at_metadata(app, db, setup_accounts):
+    from flexmeasures.cli.data_edit import edit_secret
+
+    app.config["FLEXMEASURES_SECRETS_ENCRYPTION_KEYS"] = {"1": "test-master-key"}
+    account = setup_accounts["Prosumer"]
+    runner = app.test_cli_runner()
+
+    with pytest.raises(
+        ValueError,
+        match="Secret metadata field 'expires_at' must be a valid ISO datetime.",
+    ):
+        runner.invoke(
+            edit_secret,
+            [
+                "--account",
+                str(account.id),
+                "--secret",
+                "platform.refresh_token",
+                "--value",
+                "refresh-token-value",
+                "--metadata",
+                '{"expires_at": "not-a-datetime"}',
+            ],
+        )
+
+
+def test_edit_secret_rejects_secret_and_secret_path_together(app, db, setup_accounts):
+    from flexmeasures.cli.data_edit import edit_secret
+
+    app.config["FLEXMEASURES_SECRETS_ENCRYPTION_KEYS"] = {"1": "test-master-key"}
+    account = setup_accounts["Prosumer"]
+    runner = app.test_cli_runner()
+
+    with pytest.raises(
+        ValueError, match="Pass either --secret or --secret-path, not both."
+    ):
+        runner.invoke(
+            edit_secret,
+            [
+                "--account",
+                str(account.id),
+                "--secret",
+                "platform.password",
+                "--secret-path",
+                "platform",
+                "--value",
+                "password-value",
+            ],
+        )
+
+
+def test_edit_secret_rejects_more_than_two_secret_path_parts(app, db, setup_accounts):
+    from flexmeasures.cli.data_edit import edit_secret
+
+    app.config["FLEXMEASURES_SECRETS_ENCRYPTION_KEYS"] = {"1": "test-master-key"}
+    account = setup_accounts["Prosumer"]
+    runner = app.test_cli_runner()
+
+    with pytest.raises(ValueError, match="Pass --secret-path at most twice."):
+        runner.invoke(
+            edit_secret,
+            [
+                "--account",
+                str(account.id),
+                "--secret-path",
+                "platform",
+                "--secret-path",
+                "nested",
+                "--secret-path",
+                "token",
+                "--value",
+                "password-value",
+            ],
+        )
+
+
+def test_edit_secret_rejects_missing_target(app):
+    from flexmeasures.cli.data_edit import edit_secret
+
+    app.config["FLEXMEASURES_SECRETS_ENCRYPTION_KEYS"] = {"1": "test-master-key"}
+    cli_input = {
+        "secret": "platform.password",
+        "value": "password-value",
+    }
+
+    runner = app.test_cli_runner()
+    with pytest.raises(ValueError, match="Pass exactly one of --account or --asset."):
+        runner.invoke(edit_secret, to_flags(cli_input))
+
+
+def test_edit_secret_help_includes_examples(app):
+    from flexmeasures.cli.data_edit import edit_secret
+
+    result = app.test_cli_runner().invoke(edit_secret, ["--help"])
+
+    check_command_ran_without_error(result)
+    assert "Examples:" in result.output
+    assert "flexmeasures edit secret --account" in result.output
+    assert "--secret-path platform --secret-path token.v2" in result.output
 
 
 @pytest.mark.parametrize(
@@ -205,3 +467,114 @@ def test_transfer_ownership(app, db, add_asset_with_children, add_alternative_ac
                 active_user_name=None,
             )
         ).scalar_one_or_none()
+
+
+def _flat(output: str) -> str:
+    """The CLI output with line breaks (from wrapping) turned into spaces."""
+    return " ".join(output.split())
+
+
+@pytest.mark.usefixtures("undo_new_rows")
+@pytest.mark.parametrize(
+    "child_account, parent_account, warns",
+    [
+        ("Supplier", "Prosumer", True),
+        (None, "Prosumer", True),
+        ("Prosumer", "Prosumer", False),
+    ],
+)
+def test_transfer_parenthood_warns_about_a_parent_in_another_organisation(
+    app,
+    db,
+    setup_accounts,
+    setup_generic_asset_types,
+    child_account,
+    parent_account,
+    warns,
+):
+    """Moving an asset under a parent of another organisation works from the CLI, with a warning."""
+    from flexmeasures.cli.data_edit import transfer_parenthood
+    from flexmeasures.data.models.generic_assets import GenericAsset
+
+    asset_type = setup_generic_asset_types["battery"]
+    parent = GenericAsset(
+        name="new parent",
+        generic_asset_type_id=asset_type.id,
+        account_id=setup_accounts[parent_account].id,
+    )
+    child = GenericAsset(
+        name="moving child",
+        generic_asset_type_id=asset_type.id,
+        account_id=setup_accounts[child_account].id if child_account else None,
+    )
+    db.session.add_all([parent, child])
+    db.session.commit()
+
+    runner = app.test_cli_runner()
+    result = runner.invoke(
+        transfer_parenthood,
+        to_flags({"asset": child.id, "new_parent": parent.id}),
+        input="y\n",  # the existing confirmation of a move between accounts
+    )
+    check_command_ran_without_error(result)
+    assert child.parent_asset_id == parent.id
+    warning = (
+        f"gets parent 'new parent' (id {parent.id})"
+        f" from {'another organisation, ' if child_account else 'organisation '}'Test Prosumer Account'"
+    )
+    assert (warning in _flat(result.output)) is warns
+    assert ("Warning:" in result.output) is warns
+
+
+@pytest.mark.usefixtures("undo_new_rows")
+@pytest.mark.parametrize(
+    "parent_account, new_owner, warns",
+    [("Prosumer", "Supplier", True), ("Prosumer", "Prosumer", False)],
+)
+def test_transfer_ownership_warns_about_a_parent_left_in_another_organisation(
+    app, db, setup_accounts, setup_generic_asset_types, parent_account, new_owner, warns
+):
+    """Transferring an asset (and its children) away from its parent's organisation warns about the parent left behind."""
+    from flexmeasures.cli.data_edit import transfer_ownership
+    from flexmeasures.data.models.generic_assets import GenericAsset
+
+    asset_type = setup_generic_asset_types["battery"]
+    parent = GenericAsset(
+        name="staying parent",
+        generic_asset_type_id=asset_type.id,
+        account_id=setup_accounts[parent_account].id,
+    )
+    db.session.add(parent)
+    db.session.flush()
+    child = GenericAsset(
+        name="moving child",
+        generic_asset_type_id=asset_type.id,
+        account_id=setup_accounts["Dummy"].id,
+        parent_asset_id=parent.id,
+    )
+    db.session.add(child)
+    db.session.flush()
+    grandchild = GenericAsset(
+        name="moving grandchild",
+        generic_asset_type_id=asset_type.id,
+        account_id=setup_accounts["Dummy"].id,
+        parent_asset_id=child.id,
+    )
+    db.session.add(grandchild)
+    db.session.commit()
+
+    runner = app.test_cli_runner()
+    result = runner.invoke(
+        transfer_ownership,
+        to_flags({"asset": child.id, "new_owner": setup_accounts[new_owner].id}),
+    )
+    check_command_ran_without_error(result)
+    assert child.account_id == grandchild.account_id == setup_accounts[new_owner].id
+    warning = (
+        f"Warning: asset 'moving child' (id {child.id}) of organisation 'Test Supplier Account'"
+        f" (id {setup_accounts['Supplier'].id}) gets parent 'staying parent' (id {parent.id})"
+        f" from another organisation, 'Test Prosumer Account' (id {setup_accounts['Prosumer'].id})."
+    )
+    assert (warning in _flat(result.output)) is warns
+    # only the asset itself gets a warning, not the grandchild, whose parent moves along
+    assert result.output.count("Warning:") == (1 if warns else 0)

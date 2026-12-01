@@ -1,19 +1,20 @@
-"""
-CLI commands for editing data
-"""
+"""CLI commands for editing data."""
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
+from io import TextIOBase
 
 import click
 import pandas as pd
 from flask import current_app as app
 from flask.cli import with_appcontext
+from marshmallow import ValidationError
 import json
-from flexmeasures.data.models.user import Account
+from flexmeasures.api.common.schemas.users import UserIdField
+from flexmeasures.data.models.user import Account, Plan, User
 from flexmeasures.data.schemas.account import AccountIdField
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 
 from flexmeasures import Sensor, Asset
 from flexmeasures.data import db
@@ -21,25 +22,442 @@ from flexmeasures.data.schemas.attributes import validate_special_attributes
 from flexmeasures.data.schemas import AssetIdField
 from flexmeasures.data.schemas.sensors import SensorIdField
 from flexmeasures.data.models.generic_assets import GenericAsset
-from flexmeasures.data.models.audit_log import AssetAuditLog
+from flexmeasures.data.models.automations import Automation
+from flexmeasures.data.models.audit_log import AssetAuditLog, AuditLog
+from flexmeasures.data.schemas.automations import (
+    AutomationIdField,
+    CronField,
+)
+from flexmeasures.data.schemas.times import TimezoneField
+from flexmeasures.data.models.data_sources import DataSource
+from flexmeasures.data.schemas.sources import DataSourceIdField
+from flexmeasures.data.services.automations import (
+    AutomationSensorsUnknown,
+    run_user_problem,
+    update_automation,
+)
+from flexmeasures.data.services.generic_assets import cross_account_parent_warning
 from flexmeasures.data.models.time_series import TimedBelief
 from flexmeasures.data.utils import save_to_db
 from flexmeasures.cli.utils import (
+    LoggedClickExceptionGroup,
     MsgStyle,
     DeprecatedOption,
     DeprecatedOptionsCommand,
     abort,
+    assemble_automation_dependencies,
+    validate_rate_limit_cli,
 )
 from flexmeasures.utils.flexmeasures_inflection import pluralize
+from flexmeasures.utils.secrets_utils import store_account_secret, store_asset_secret
 
 
-@click.group("edit")
+def _resolve_secret_path(
+    secret: str | None, secret_path_parts: tuple[str, ...]
+) -> str | tuple[str, ...]:
+    """Normalize CLI secret path arguments to a utility-friendly path."""
+    if secret is not None and secret_path_parts:
+        raise ValueError("Pass either --secret or --secret-path, not both.")
+    if secret is None and not secret_path_parts:
+        raise ValueError("Pass either --secret or --secret-path.")
+    if len(secret_path_parts) > 2:
+        raise ValueError("Pass --secret-path at most twice.")
+    if secret_path_parts:
+        return secret_path_parts
+    assert secret is not None
+    return secret
+
+
+@click.group("edit", cls=LoggedClickExceptionGroup)
 def fm_edit_data():
     """FlexMeasures: Edit data."""
 
 
-@fm_edit_data.command("attribute", cls=DeprecatedOptionsCommand)
+@fm_edit_data.command("automation")
 @with_appcontext
+@click.option(
+    "--id",
+    "automation",
+    required=True,
+    type=AutomationIdField(),
+    help="ID of the automation to edit.",
+)
+@click.option(
+    "--name",
+    "name",
+    required=False,
+    type=click.STRING,
+    help="New name of the automation.",
+)
+@click.option(
+    "--cron",
+    "cronstr",
+    required=False,
+    type=CronField(),
+    help="New recurrence as a standard five-field cron expression, interpreted in the automation timezone.",
+)
+@click.option(
+    "--timezone",
+    "timezone",
+    required=False,
+    type=TimezoneField(),
+    help='New IANA timezone in which to interpret the cron recurrence, e.g. "Europe/Amsterdam".',
+)
+@click.option(
+    "--activate/--deactivate",
+    "active",
+    default=None,
+    help="Activate or deactivate the automation.",
+)
+@click.option(
+    "--depends-on",
+    "depends_on",
+    multiple=True,
+    type=AutomationIdField(),
+    help="ID of an automation whose runs each run of this one waits for: its latest run due at or before the run's own time."
+    " Replaces the automations it waited for. Repeat to wait for several automations.",
+)
+@click.option(
+    "--allow-failure-of",
+    "allow_failure_of",
+    multiple=True,
+    type=AutomationIdField(),
+    help="ID of an automation given with --depends-on whose failed (or missed) run should not stop this automation's run."
+    " Repeat for several.",
+)
+@click.option(
+    "--no-dependencies",
+    "no_dependencies",
+    is_flag=True,
+    help="Stop waiting for other automations.",
+)
+@click.option(
+    "--parameters",
+    "parameters_file",
+    required=False,
+    type=click.File("r"),
+    help="Path to a JSON or YAML file with new parameters, replacing the current ones as a whole.",
+)
+@click.option(
+    "--data-generator",
+    "generator_class",
+    required=False,
+    type=click.STRING,
+    help="Class of a new data generator. Leaving out --config keeps the current configuration.",
+)
+@click.option(
+    "--config",
+    "config_file",
+    required=False,
+    type=click.File("r"),
+    help="Path to a JSON or YAML file with a new configuration for the data generator, replacing the current one as a whole."
+    " The automation moves to the data source storing it, and the old data source is left as it is.",
+)
+@click.option(
+    "--source",
+    "source",
+    required=False,
+    type=DataSourceIdField(),
+    help="ID of an existing data source to move the automation to."
+    " Its class and configuration are read from the source, so --data-generator and --config cannot be combined with it.",
+)
+@click.option(
+    "--run-as",
+    "run_as",
+    required=False,
+    type=UserIdField(),
+    help="ID of the user to run the automation as from now on: every run checks that user's access to the asset and its sensors."
+    " See `flexmeasures show automations` for whom it runs as now.",
+)
+@click.option(
+    "--critical/--not-critical",
+    "critical",
+    default=None,
+    help="Mark the automation as critical to your organisation, or no longer critical."
+    " A failed run of a critical automation is handed to the critical-automation-failure hooks.",
+)
+@click.option(
+    "--monitored/--unmonitored",
+    "monitored",
+    default=None,
+    help="Whether `flexmeasures monitor automations` reports the automation's failed runs.",
+)
+def edit_automation(
+    automation: Automation,
+    name: str | None = None,
+    cronstr: str | None = None,
+    timezone: str | None = None,
+    active: bool | None = None,
+    depends_on: tuple[Automation, ...] = (),
+    allow_failure_of: tuple[Automation, ...] = (),
+    no_dependencies: bool = False,
+    parameters_file: TextIOBase | None = None,
+    generator_class: str | None = None,
+    config_file: TextIOBase | None = None,
+    source: DataSource | None = None,
+    run_as: User | None = None,
+    critical: bool | None = None,
+    monitored: bool | None = None,
+):
+    """Edit an automation.
+
+    \b
+    Examples
+      flexmeasures edit automation --id 4 --cron "0 7 * * *"
+      flexmeasures edit automation --id 4 --parameters forecast-parameters.yml
+      flexmeasures edit automation --id 4 --config forecaster-config.yml
+      flexmeasures edit automation --id 4 --run-as 2
+      flexmeasures edit automation --id 4 --depends-on 3
+
+    New parameters, a new data generator or config, or another data source are validated as on creation.
+    A new configuration moves the automation to the data source storing it,
+    because other automations may share the old one, and what was computed under it was computed with its configuration.
+    A schedule automation's data source follows from the asset, so it accepts new --parameters only.
+    The CLI is trusted, so an edit is not checked against anyone's access.
+    Still, an edit of what the automation computes, or of whom it runs as, is refused when that user could not run it,
+    as every run would then be refused; pass --run-as in the same command to run it as someone who may.
+    Other edits only warn about this.
+    """
+    from flexmeasures.cli.data_add import _load_yaml_mapping
+
+    if no_dependencies and (depends_on or allow_failure_of):
+        raise click.UsageError(
+            "--no-dependencies cannot be combined with --depends-on or --allow-failure-of."
+        )
+    if allow_failure_of and not depends_on:
+        raise click.UsageError(
+            "--allow-failure-of needs --depends-on, as it replaces all the automations this one waits for."
+        )
+    if no_dependencies:
+        dependencies: list[dict] | None = []
+    elif depends_on:
+        dependencies = assemble_automation_dependencies(depends_on, allow_failure_of)
+    else:
+        dependencies = None
+    try:
+        changes = update_automation(
+            automation,
+            name=name,
+            cronstr=cronstr,
+            timezone=timezone,
+            active=active,
+            critical=critical,
+            monitored=monitored,
+            parameters=(
+                _load_yaml_mapping(parameters_file, "--parameters")
+                if parameters_file
+                else None
+            ),
+            generator_class=generator_class,
+            config=_load_yaml_mapping(config_file, "--config") if config_file else None,
+            source=source,
+            origin="CLI",
+            run_as_user_id=run_as.id if run_as is not None else None,
+            dependencies=dependencies,
+        )
+    except ValidationError as e:
+        # The messages name the part of the definition at fault, which is not always the parameters.
+        db.session.rollback()
+        abort(f"Invalid automation: {e.messages}")
+    except (AutomationSensorsUnknown, ValueError) as e:
+        db.session.rollback()
+        abort(str(e))
+    if not changes:
+        click.secho("Nothing to change.", **MsgStyle.WARN)
+        return
+    problem = run_user_problem(automation)
+    run_as_hint = f"Run it as someone who may with `flexmeasures edit automation --id {automation.id} --run-as <user id>`."
+    changes_what_runs = run_as is not None or any(
+        given is not None
+        for given in (parameters_file, generator_class, config_file, source)
+    )
+    if problem is not None and changes_what_runs:
+        db.session.rollback()
+        if run_as is not None:
+            abort(
+                f"Automation {automation.id} was not changed, as the user named with --run-as could not run it: {problem}"
+            )
+        abort(
+            f"Automation {automation.id} was not changed, as every run would be refused: {problem}"
+            f" Pass --run-as <user id> in the same command to run it as someone who may."
+        )
+    db.session.commit()
+    click.secho(
+        f"Successfully updated automation '{automation.name}' (ID: {automation.id}): {'; '.join(changes)}.",
+        **MsgStyle.SUCCESS,
+    )
+    if problem is not None:
+        click.secho(
+            f"Warning: the runs of this automation will be refused: {problem} {run_as_hint}",
+            **MsgStyle.WARN,
+        )
+
+
+# Plan fields which may be cleared back to NULL (meaning: server-wide behaviour applies)
+CLEARABLE_PLAN_FIELDS = [
+    "default-rate-limit",
+    "trigger-rate-limit",
+    "max-users",
+    "max-assets",
+    "max-clients",
+]
+
+
+@fm_edit_data.command("plan")
+@with_appcontext
+@click.option(
+    "--id",
+    "plan_id",
+    required=True,
+    type=int,
+    help="ID of the plan to edit (see `flexmeasures show plans`).",
+)
+@click.option("--name", help="Rename the plan to this name.")
+@click.option(
+    "--default-rate-limit",
+    callback=validate_rate_limit_cli,
+    help="How often accounts on this plan may call any API endpoint, e.g. '1000 per minute'."
+    " Pass 'unlimited' to exempt them.",
+)
+@click.option(
+    "--trigger-rate-limit",
+    callback=validate_rate_limit_cli,
+    help="How often accounts on this plan may trigger a schedule or forecast, e.g. '60 per 5 minutes'."
+    " Pass 'unlimited' to exempt them.",
+)
+@click.option(
+    "--max-users", type=int, help="How many users an account on this plan may have."
+)
+@click.option(
+    "--max-assets", type=int, help="How many assets an account on this plan may have."
+)
+@click.option(
+    "--max-clients",
+    type=int,
+    help="How many client accounts a consultancy account on this plan may have.",
+)
+@click.option(
+    "--legacy/--no-legacy",
+    default=None,
+    help="Retire this plan (or bring it back). A legacy plan keeps applying to the accounts already on it,"
+    " but is no longer offered when assigning a plan.",
+)
+@click.option(
+    "--clear",
+    "fields_to_clear",
+    multiple=True,
+    type=click.Choice(CLEARABLE_PLAN_FIELDS),
+    help="Clear the given field, so that accounts on this plan fall back to the server-wide behaviour."
+    " Repeat to clear several fields.",
+)
+def edit_plan(
+    plan_id: int,
+    name: str | None,
+    default_rate_limit: str | None,
+    trigger_rate_limit: str | None,
+    max_users: int | None,
+    max_assets: int | None,
+    max_clients: int | None,
+    legacy: bool | None,
+    fields_to_clear: tuple[str, ...],
+):
+    """
+    Edit a plan's name, rate limits and quotas, retire it, or clear fields back to the server defaults.
+
+    Only the fields you pass are changed. A plan usually reflects a contractual agreement,
+    so consider retiring a plan (--legacy) and creating a new one, rather than editing one
+    on which there are already accounts.
+    """
+    plan = db.session.get(Plan, plan_id)
+    if plan is None:
+        abort(f"Plan with ID {plan_id} does not exist.")
+    if name is not None and name != plan.name:
+        plan_with_that_name = db.session.execute(
+            select(Plan).filter_by(name=name)
+        ).scalar_one_or_none()
+        if plan_with_that_name is not None:
+            abort(f"Plan '{name}' (ID: {plan_with_that_name.id}) already exists.")
+
+    updates = {
+        "name": name,
+        "default_rate_limit": default_rate_limit,
+        "trigger_rate_limit": trigger_rate_limit,
+        "max_users": max_users,
+        "max_assets": max_assets,
+        "max_clients": max_clients,
+        "legacy": legacy,
+    }
+    updates = {field: value for field, value in updates.items() if value is not None}
+    for field in fields_to_clear:
+        field_attr = field.replace("-", "_")
+        if field_attr in updates:
+            abort(f"Cannot both set and clear {field}.")
+        updates[field_attr] = None
+    if not updates:
+        abort("Nothing to edit. Pass at least one field to change.")
+    for field, value in updates.items():
+        setattr(plan, field, value)
+    db.session.commit()
+
+    click.secho(
+        f"Plan '{plan.name}' (ID: {plan.id}) successfully edited: {', '.join(updates)}.",
+        **MsgStyle.SUCCESS,
+    )
+
+
+@fm_edit_data.command("reset-rate-limit")
+@with_appcontext
+@click.option(
+    "--account",
+    required=True,
+    type=AccountIdField(),
+    help="ID of the account whose rate limits to reset.",
+)
+@click.option(
+    "--limit",
+    "limit_name",
+    type=click.Choice(["trigger", "default"]),
+    help="Reset only this limit: the trigger limit (on schedules and forecasts), or the default limit (on all API requests)."
+    " Both are reset if you leave this out.",
+)
+def reset_rate_limit(account: Account, limit_name: str | None):
+    """
+    Reset an account's rate limits, so that its requests are accepted again straight away.
+
+    Use this when an account ran into a rate limit and its integration has been fixed,
+    so that it does not have to wait out the rest of the window.
+    """
+    from flexmeasures.api.common.rate_limiting import limiter, reset_rate_limits
+
+    if not limiter.enabled:
+        abort(
+            "Rate limiting is turned off on this server, so there is nothing to reset."
+        )
+    limit_names = [limit_name] if limit_name else ["trigger", "default"]
+    reset = reset_rate_limits(account, limit_names)
+    skipped = [name for name in limit_names if name not in reset]
+    if skipped:
+        click.secho(
+            f"Account '{account.name}' (ID: {account.id}) is exempt from the {' and '.join(skipped)} rate {pluralize('limit', len(skipped))}, so there was nothing to reset there.",
+            **MsgStyle.WARN,
+        )
+    if reset:
+        click.secho(
+            f"Reset the {' and '.join(reset)} rate {pluralize('limit', len(reset))} of account '{account.name}' (ID: {account.id}).",
+            **MsgStyle.SUCCESS,
+        )
+
+
+@fm_edit_data.command("attribute")
+@with_appcontext
+@click.option(
+    "--account",
+    "accounts",
+    required=False,
+    multiple=True,
+    type=AccountIdField(),
+    help="Add/edit attribute to this account. Follow up with the account's ID.",
+)
 @click.option(
     "--asset",
     "--asset-id",
@@ -122,6 +540,7 @@ def fm_edit_data():
 )
 def edit_attribute(
     attribute_key: str,
+    accounts: list[Account],
     assets: list[GenericAsset],
     sensors: list[Sensor],
     attribute_null_value: bool,
@@ -134,8 +553,10 @@ def edit_attribute(
 ):
     """Edit (or add) an asset attribute or sensor attribute."""
 
-    if not assets and not sensors:
-        raise ValueError("Missing flag: pass at least one --asset-id or --sensor-id.")
+    if not accounts and not assets and not sensors:
+        raise ValueError(
+            "Missing flag: pass at least one --account, --asset or --sensor."
+        )
 
     # Parse attribute value
     attribute_value = parse_attribute_value(
@@ -152,20 +573,120 @@ def edit_attribute(
     validate_special_attributes(attribute_key, attribute_value)
 
     # Set attribute
+    for account in accounts:
+        AuditLog.add_record_for_attribute_update(
+            attribute_key, attribute_value, account
+        )
+        account.attributes[attribute_key] = attribute_value
+        db.session.add(account)
     for asset in assets:
         AssetAuditLog.add_record_for_attribute_update(
-            attribute_key, attribute_value, "asset", asset
+            attribute_key, attribute_value, asset
         )
         asset.attributes[attribute_key] = attribute_value
         db.session.add(asset)
     for sensor in sensors:
         AssetAuditLog.add_record_for_attribute_update(
-            attribute_key, attribute_value, "sensor", sensor
+            attribute_key, attribute_value, sensor
         )
         sensor.attributes[attribute_key] = attribute_value
         db.session.add(sensor)
     db.session.commit()
     click.secho("Successfully edited/added attribute.", **MsgStyle.SUCCESS)
+
+
+@fm_edit_data.command("secret")
+@with_appcontext
+@click.option(
+    "--account",
+    "account",
+    required=False,
+    type=AccountIdField(),
+    help="Add/edit secret on this account. Follow up with the account's ID.",
+)
+@click.option(
+    "--asset",
+    "asset",
+    required=False,
+    type=AssetIdField(),
+    help="Add/edit secret on this asset. Follow up with the asset's ID.",
+)
+@click.option(
+    "--secret",
+    "secret",
+    required=False,
+    help="Add/edit this secret. Follow up with a secret name. Can also be a dot-separated path (maximally one dot), so the secret can be stored under a platform name (part before the dot).",
+)
+@click.option(
+    "--secret-path",
+    "secret_path_parts",
+    required=False,
+    multiple=True,
+    help="Add/edit secret with this path part. Pass once or twice. Use this instead of --secret if your secret name contains a dot.",
+)
+@click.option(
+    "--value",
+    "secret_value",
+    required=False,
+    type=str,
+    help="Set the secret to this string value.",
+)
+@click.option(
+    "--prompt",
+    "prompt_for_secret",
+    required=False,
+    is_flag=True,
+    default=False,
+    help="Prompt for the secret value without echoing it.",
+)
+@click.option(
+    "--metadata",
+    "metadata_json",
+    required=False,
+    type=str,
+    help="Non-secret metadata to store with the encrypted value, as a JSON object.",
+)
+def edit_secret(
+    account: Account | None,
+    asset: GenericAsset | None,
+    secret: str | None,
+    secret_path_parts: tuple[str, ...],
+    prompt_for_secret: bool,
+    secret_value: str | None = None,
+    metadata_json: str | None = None,
+):
+    """Edit (or add) an encrypted account or asset secret.
+
+    The command accepts exactly one account or asset. Prefer ``--prompt`` over
+    ``--value`` to avoid putting sensitive values in shell history.
+
+    \b
+    Examples:
+      flexmeasures edit secret --account 1 --secret platform.refresh_token --prompt
+      flexmeasures edit secret --asset 2 --secret-path platform --secret-path token.v2 --prompt
+      flexmeasures edit secret --asset 2 --secret platform.password --value secret --metadata '{"expires_at": "2026-06-24T02:00:00"}'
+    """
+    if (account is None) == (asset is None):
+        raise ValueError("Pass exactly one of --account or --asset.")
+    if (secret_value is None) == (not prompt_for_secret):
+        raise ValueError("Pass exactly one of --value or --prompt.")
+    resolved_secret_path = _resolve_secret_path(secret, secret_path_parts)
+    if prompt_for_secret:
+        secret_value = click.prompt("Secret value", hide_input=True)
+    assert secret_value is not None
+
+    metadata = parse_secret_metadata(metadata_json)
+
+    if account is not None:
+        store_account_secret(
+            account, resolved_secret_path, secret_value, metadata=metadata
+        )
+        db.session.add(account)
+    if asset is not None:
+        store_asset_secret(asset, resolved_secret_path, secret_value, metadata=metadata)
+        db.session.add(asset)
+    db.session.commit()
+    click.secho("Successfully edited/added secret.", **MsgStyle.SUCCESS)
 
 
 @fm_edit_data.command("resample-data", cls=DeprecatedOptionsCommand)
@@ -300,6 +821,10 @@ def transfer_ownership(asset: Asset, new_owner: Account):
             transfer_ownership_recursive(child, account)
 
     transfer_ownership_recursive(asset, new_owner)
+    # Its children move along, but its parent stays where it is.
+    warning = cross_account_parent_warning(asset, asset.parent_asset, new_owner.id)
+    if warning:
+        click.secho(warning, **MsgStyle.WARN)
     click.secho(
         f"Success! Asset `{asset}` ownership was transferred to account `{new_owner}`.",
         **MsgStyle.SUCCESS,
@@ -398,6 +923,9 @@ def transfer_parenthood(
             asset.parent_asset_id = new_parent.id
         AssetAuditLog.add_record(asset, audit_log_message)
         click.secho(success_message, **MsgStyle.SUCCESS)
+        warning = cross_account_parent_warning(asset, new_parent, asset.account_id)
+        if warning:
+            click.secho(warning, **MsgStyle.WARN)
         changed += 1
     if changed == 0:
         click.secho("No assets were updated.", **MsgStyle.WARN)
@@ -468,6 +996,31 @@ def parse_attribute_value(  # noqa: C901
             raise ValueError(f"{val} is not a dict.")
         return val
     return attribute_str_value
+
+
+def parse_secret_metadata(metadata_json: str | None = None) -> dict | None:
+    """Parse secret metadata from a JSON object."""
+    if metadata_json is None:
+        return None
+    try:
+        metadata = json.loads(metadata_json)
+    except json.decoder.JSONDecodeError as jde:
+        raise ValueError(f"Error parsing secret metadata: {jde}")
+    if not isinstance(metadata, dict):
+        raise ValueError("Secret metadata must be a JSON object.")
+    expires_at = metadata.get("expires_at")
+    if expires_at is not None:
+        if not isinstance(expires_at, str):
+            raise ValueError("Secret metadata field 'expires_at' must be a string.")
+        try:
+            datetime.fromisoformat(
+                f"{expires_at[:-1]}+00:00" if expires_at.endswith("Z") else expires_at
+            )
+        except ValueError as exc:
+            raise ValueError(
+                "Secret metadata field 'expires_at' must be a valid ISO datetime."
+            ) from exc
+    return metadata
 
 
 def single_true(iterable) -> bool:

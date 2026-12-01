@@ -1,9 +1,73 @@
-from typing import Any
+from __future__ import annotations
 
-from altair.vegalite.schema import Interpolate
+from typing import Any
+import json
+
+from marshmallow import fields, ValidationError
+
+
+class JSON(fields.Field):
+    def _deserialize(self, value, attr, data, **kwargs):
+        # Accept already-deserialized JSON values from request parsers.
+        if isinstance(value, (dict, list, int, float, bool)) or value is None:
+            return value
+
+        # Backward-compatible path: allow JSON-encoded strings.
+        if isinstance(value, (str, bytes, bytearray)):
+            try:
+                return json.loads(value)
+            except ValueError:
+                raise ValidationError("Not a valid JSON string.")
+
+        raise ValidationError("Not a valid JSON value.")
+
+    def _serialize(self, value, attr, obj, **kwargs) -> str:
+        return json.dumps(value)
+
+
+# How each of a sensor's values relates to its interval (the sensor attribute ``cell-method``),
+# following the cell methods of the CF Conventions (section 7.3, with the method names in Appendix E), such as ``time: sum``:
+# https://cfconventions.org/Data/cf-conventions/cf-conventions-1.11/cf-conventions.html#cell-methods
+# - ``sum``: a change over the interval, such as a meter's kWh per quarter-hour: split when upsampled, summed when downsampled;
+# - ``mean``: a level or a flow, such as state-of-charge targets in kWh or power in kW: repeated and averaged;
+# - ``maximum`` and ``minimum``: bounds over the interval;
+# - ``point``: an instant.
+CELL_METHODS = ("sum", "mean", "maximum", "minimum", "point")
+
+
+def get_cell_method(sensor) -> str | None:
+    """The sensor's cell method (see ``CELL_METHODS``), or None if it does not say.
+
+    :raises ValidationError: if the sensor's ``cell-method`` attribute has an unknown value, so a typo is not mistaken for the default
+    """
+    get_attribute = getattr(sensor, "get_attribute", None)
+    cell_method = get_attribute("cell-method") if get_attribute is not None else None
+    if cell_method is not None and cell_method not in CELL_METHODS:
+        raise ValidationError(
+            f"Sensor {getattr(sensor, 'id', '')} has an unknown value for its attribute 'cell-method' ('{cell_method}'):"
+            f" use one of {', '.join(CELL_METHODS)}."
+        )
+    return cell_method
+
+
+# Sensor attributes with a special meaning whose names are kebab-case, so a snake_case (or otherwise cased) spelling is refused.
+KEBAB_CASE_SPECIAL_ATTRIBUTES = ("cell-method",)
 
 
 def validate_special_attributes(key: str, value: Any):
     """Validate attributes with a special meaning in FlexMeasures."""
+    for special in KEBAB_CASE_SPECIAL_ATTRIBUTES:
+        if key != special and key.replace("_", "-").lower() == special:
+            raise ValidationError(
+                f"Unknown attribute '{key}': did you mean '{special}'? Attributes with a special meaning would otherwise be ignored."
+            )
+    if key == "cell-method" and value not in CELL_METHODS:
+        raise ValidationError(
+            f"Unknown value for 'cell-method' ('{value}'): use one of {', '.join(CELL_METHODS)}."
+        )
     if key == "interpolate":
+        # Deferred, because altair is only needed here,
+        # so we keep it out of FlexMeasures' eager app-boot import chain.
+        from altair.vegalite.schema import Interpolate
+
         Interpolate.validate(value)

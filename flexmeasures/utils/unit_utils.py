@@ -11,14 +11,16 @@ Percentages can be converted to units of some physical capacity if a capacity is
 
 from __future__ import annotations
 
+import numbers
+import tokenize
 from datetime import timedelta
+from typing import Any
 
 from moneyed import list_all_currencies, Currency
 import numpy as np
 import pandas as pd
 import pint
 import timely_beliefs as tb
-
 
 # Create custom template
 custom_template = [f"{c} = [currency_{c}]" for c in list_all_currencies()]
@@ -35,6 +37,38 @@ ur.load_definitions(custom_template)
 ur.formatter.default_format = "~P"  # short pretty
 ur.define("percent = 1 / 100 = %")
 ur.define("permille = 1 / 1000 = ‰")
+
+
+#: What pint's string parser raises for input it cannot turn into a quantity.
+#: Besides pint's own errors, its expression parser surfaces the tokenizer's errors,
+#: and Python's own errors for things like an empty string or a division by zero.
+QUANTITY_PARSE_ERRORS = (
+    pint.PintError,
+    tokenize.TokenError,
+    ValueError,
+    TypeError,
+    ArithmeticError,
+)
+
+
+def is_parseable_quantity(value: Any) -> bool:
+    """Whether a value is a number, or a string pint can read as a quantity.
+
+    Used to reject a badly written bound while a schema is still being loaded,
+    rather than letting it fail much later, when the data it bounds is read.
+    """
+    if isinstance(value, bool):
+        # A bool is a numbers.Real, but true or false is no quantity.
+        return False
+    if isinstance(value, numbers.Real):
+        return True
+    if not isinstance(value, str):
+        return False
+    try:
+        ur.Quantity(value)
+    except QUANTITY_PARSE_ERRORS:
+        return False
+    return True
 
 
 PREFERRED_UNITS = [
@@ -225,6 +259,26 @@ def units_are_convertible(
     return scalar.dimensionality == ur.Quantity("dimensionless").dimensionality
 
 
+def converts_flow_to_stock(from_unit: str, to_unit: str) -> bool:
+    """Tell whether converting from one unit to the other turns a flow into a stock change, which needs a duration.
+
+    >>> converts_flow_to_stock("kW", "kWh")
+    True
+    >>> converts_flow_to_stock("kWh", "kW")
+    False
+    >>> converts_flow_to_stock("kW", "MW")
+    False
+    >>> converts_flow_to_stock("°F", "°C")
+    False
+    """
+    if not is_valid_unit(from_unit) or not is_valid_unit(to_unit):
+        return False
+    scalar = (
+        ur.Quantity(from_unit).to_base_units() / ur.Quantity(to_unit).to_base_units()
+    )
+    return scalar.dimensionality == ur.Quantity("1/h").dimensionality
+
+
 def is_power_unit(unit: str) -> bool:
     """For example:
     >>> is_power_unit("kW")
@@ -409,6 +463,31 @@ def get_unit_dimension(unit: str) -> str:
     return "value"
 
 
+def split_into_magnitude_and_unit(value: str) -> tuple[str | None, str | None]:
+    """Extract the unit part from a string representing a quantity, as well as the number value.
+
+    For example:
+    >>> split_into_magnitude_and_unit("1000 kW")
+    ('1000', 'kW')
+    >>> split_into_magnitude_and_unit("350 EUR/MWh")
+    ('350', 'EUR/MWh')
+    >>> split_into_magnitude_and_unit("50")
+    ('50', '')
+    >>> split_into_magnitude_and_unit("kW")
+    (None, 'kW')
+    """
+    try:
+        # ur.Quantity parses the number and unit automatically
+        qty = ur.Quantity(value)
+        magnitude = f"{qty.magnitude:g}" if qty.magnitude != 1 else None
+
+        # We return the units formatted with "~P" (short pretty format)
+        # to match the registry settings.
+        return magnitude, f"{qty.units:~P}"
+    except QUANTITY_PARSE_ERRORS:
+        return None, None
+
+
 def _convert_time_units(
     data: tb.BeliefsSeries | pd.Series | list[int | float] | int | float,
     from_unit: str,
@@ -435,18 +514,20 @@ def _convert_time_units(
 
 
 def convert_units(
-    data: tb.BeliefsSeries | pd.Series | list[int | float] | int | float,
+    data: tb.BeliefsSeries | pd.Series | list[int | float | None] | int | float,
     from_unit: str,
     to_unit: str,
     event_resolution: timedelta | None = None,
     capacity: str | None = None,
-) -> pd.Series | list[int | float] | int | float:
+) -> pd.Series | list[int | float | None] | int | float:
     """Updates data values to reflect the given unit conversion.
 
     Handles units in short scientific notation (e.g. m³/h, kW, and ºC), as well as three special units to convert from:
     - from_unit="datetime"          (with data point such as "2023-05-02", "2023-05-02 05:14:49" or "2023-05-02 05:14:49 +02:00")
     - from_unit="dayfirst datetime" (with data point such as "02-05-2023")
     - from_unit="timedelta"         (with data point such as "0 days 01:18:25")
+
+    During numeric list conversions, ``None`` values become ``NaN`` so gaps are preserved.
     """
     if from_unit in ("datetime", "dayfirst datetime", "timedelta"):
         return _convert_time_units(data, from_unit, to_unit)
@@ -455,7 +536,11 @@ def convert_units(
         from_magnitudes = (
             data.to_numpy()
             if isinstance(data, pd.Series)
-            else np.asarray(data) if isinstance(data, list) else np.array([data])
+            else (
+                np.asarray(data, dtype=float)
+                if isinstance(data, list)
+                else np.array([data])
+            )
         )
         try:
             from_quantities = ur.Quantity(from_magnitudes, from_unit)

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from passlib.totp import TOTP
-import random
+import secrets
 import string
 
 from flask import current_app
@@ -21,6 +21,12 @@ from flexmeasures.data import db
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.audit_log import AuditLog
 from flexmeasures.data.models.user import User, Role, Account
+from flexmeasures.auth.policy import (
+    ACCOUNT_DATA_INTEGRATOR_ROLE,
+    ACCOUNT_MEMBER_ROLE,
+    ACCOUNT_READER_ROLE,
+)
+from flexmeasures.data.services.accounts import create_account
 from flexmeasures.utils.time_utils import server_now
 
 
@@ -121,17 +127,9 @@ def create_user(  # noqa: C901
         active_user_id, active_user_name = current_user.id, current_user.username
     if account is None:
         print(f"Creating account {account_name} ...")
-        account = Account(name=account_name)
-        db.session.add(account)
-        db.session.flush()
-        account_audit_log = AuditLog(
-            event_datetime=server_now(),
-            event=f"Account {account_name} created while creating user {username}",
-            active_user_id=active_user_id,
-            active_user_name=active_user_name,
-            affected_account_id=account.id,
+        account = create_account(
+            name=account_name, context=f"while creating user {username}"
         )
-        db.session.add(account_audit_log)
 
     user_datastore = SQLAlchemySessionUserDatastore(db.session, User, Role)
     kwargs.update(password=hash_password(password), email=email, username=username)
@@ -143,6 +141,21 @@ def create_user(  # noqa: C901
     user.tf_totp_secret = jsonified_totp
 
     user.account = account
+
+    # A new user's implicit home-account rights are represented by account-member.
+    # Account-reader and account-data-integrator are narrower alternatives.
+    if not user_roles:
+        user_roles = [ACCOUNT_MEMBER_ROLE]
+    elif user_roles:
+        if not isinstance(user_roles, list):
+            user_roles = [user_roles]
+        names = {
+            role["name"] if isinstance(role, dict) else role for role in user_roles
+        }
+        if not names.intersection(
+            {ACCOUNT_READER_ROLE, ACCOUNT_DATA_INTEGRATOR_ROLE, ACCOUNT_MEMBER_ROLE}
+        ):
+            user_roles = [ACCOUNT_MEMBER_ROLE, *user_roles]
 
     # add roles to user (creating new roles if necessary)
     if user_roles:
@@ -187,6 +200,36 @@ def reset_password(user: User):
     send_reset_password_instructions(user)
 
 
+def send_email_change_notice(user: User, old_email: str):
+    """
+    Tell the previous email address of a user that the account's email address was changed.
+
+    This way, the owner of the account notices when someone else redirects their account's mail
+    (e.g. to receive a password reset link).
+    Raises if the mail cannot be sent.
+    """
+    from flask_mail import Message
+
+    platform_name = current_app.config.get("FLEXMEASURES_PLATFORM_NAME", "FlexMeasures")
+    if not isinstance(platform_name, str):
+        platform_name = "FlexMeasures"
+    changed_by = ""
+    if hasattr(current_user, "id") and current_user.id != user.id:
+        changed_by = f" by {current_user.username} (user {current_user.id})"
+    message = Message(
+        subject=f"The email address of your {platform_name} account was changed",
+        recipients=[old_email],
+    )
+    message.body = (
+        f"Hello {user.username},\n\n"
+        f"The email address of your {platform_name} account was changed{changed_by}"
+        f" from {old_email} to {user.email}.\n"
+        "From now on, messages for this account, such as password reset links, go to the new address.\n\n"
+        "If you did not expect this change, contact your account administrator or the platform's support right away.\n"
+    )
+    current_app.mail.send(message)
+
+
 def set_random_password(user: User):
     """
     Randomize a user's password.
@@ -194,21 +237,9 @@ def set_random_password(user: User):
     Does not commit the session.
     """
     new_random_password = "".join(
-        [random.choice(string.ascii_lowercase) for _ in range(24)]
+        [secrets.choice(string.ascii_lowercase) for _ in range(24)]
     )
     update_password(user, new_random_password)
-
-    active_user_id, active_user_name = None, None
-    if hasattr(current_user, "id"):
-        active_user_id, active_user_name = current_user.id, current_user.username
-    user_audit_log = AuditLog(
-        event_datetime=server_now(),
-        event=f"Password reset for user {user.username}",
-        active_user_id=active_user_id,
-        active_user_name=active_user_name,
-        affected_user_id=user.id,
-    )
-    db.session.add(user_audit_log)
 
 
 def remove_cookie_and_token_access(user: User):
@@ -247,7 +278,7 @@ def delete_user(user: User):
         event=f"User {user.username} deleted",
         active_user_id=active_user_id,
         active_user_name=active_user_name,
-        affected_user_id=None,  # add the audit log record even if the user is gone
+        affected_user_id=user.id,  # add the audit log record even if the user will be gone
         affected_account_id=user.account_id,
     )
     db.session.add(user_audit_log)
