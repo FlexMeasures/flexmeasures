@@ -92,7 +92,7 @@ To have the automation run as you from then on, tick *Run as me* in the *Edit* f
 the sensors are then checked against your access only, and the switch is written to the asset's audit log.
 Use this to take over an automation whose runs are refused, for instance because that user's account was deactivated, or they no longer have access to one of its sensors.
 
-Admins, and the account admins of the asset's organisation, can also hand the automation to someone else, for instance before a colleague leaves:
+Admins, the account admins of the asset's organisation and its consultants can also hand the automation to someone else, for instance before a colleague leaves:
 pick that user under *Run as someone else* in the *Edit* form, which lists the users of the asset's organisation, or send their ID as ``run-as`` with the PATCH request.
 The change is refused when that user could not run the automation, as every run would then be refused, and it is written to the asset's audit log, naming both users.
 Other users who manage the automation can only take it over themselves.
@@ -515,7 +515,7 @@ Untick *Monitored* on the Automations page, create it with ``flexmeasures add au
 Its runs are then left out of every digest.
 They are not marked as reported, though, so once the automation is monitored again, the next digest reports the runs that failed in the meantime,
 saying how many of them failed while it was not monitored, and when monitoring was switched back on.
-Only the host's admins and the account-admins of the asset's organisation may switch monitoring off or on, as it decides what the recipients of the digest hear about.
+Only the host's admins, the account-admins of the asset's organisation and its consultants may switch monitoring off or on, as it decides what the recipients of the digest hear about.
 Switching it off only keeps the automation out of these digests; the automation runs as before.
 
 The digest goes to :ref:`default_monitoring_mail_recipients`, or to whoever you name with ``--recipient`` (a user ID or an email address, as often as needed).

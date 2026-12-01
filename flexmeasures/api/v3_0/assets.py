@@ -628,12 +628,10 @@ def _check_copy_target_access(
 
 
 # Switching monitoring off silences the digest for whoever receives it, so it is not up to everyone who manages automations.
-MONITORING_IS_FOR_ADMINS = (
-    "Only admins may switch the monitoring of an automation on or off."
-)
+MONITORING_IS_FOR_ADMINS = "Only admins, the account admins of the asset's organisation and its consultants may switch the monitoring of an automation on or off."
 # Every run uses the access of the user an automation runs as, without them choosing to take it over, so choosing them is up to admins too.
 CHOOSING_THE_RUN_USER_IS_FOR_ADMINS = (
-    "Only admins, and the account admins of the asset's organisation, may choose someone else for an automation to run as."
+    "Only admins, the account admins of the asset's organisation and its consultants may choose someone else for an automation to run as."
     " Send run-as-me to have it run as you."
 )
 
@@ -2249,7 +2247,7 @@ class AssetAPI(FlaskView):
             Set `run-as-me` to have the automation run as the user making the change from then on, instead;
             the sensors are then checked against that user's access only, and the switch is written to the asset's audit log.
             Use this to take over an automation whose runs are refused, for instance because that user's account was deactivated, or they no longer have access to one of its sensors.
-            Admins, and the account admins of the asset's organisation, can instead hand the automation to someone else, by sending that user's ID as `run-as` (for instance, before a colleague leaves).
+            Admins, the account admins of the asset's organisation and its consultants can instead hand the automation to someone else, by sending that user's ID as `run-as` (for instance, before a colleague leaves).
             The change is refused (403, with `reason: named-run-user-lacks-access` and the `refusal`) when that user could not run the automation, as every run would then be refused,
             and a user who does not exist, is inactive, or is not one you may see, is refused alike (422, under `run-as`).
             An automation set up through the CLI runs as nobody, as the CLI is trusted:
@@ -2314,7 +2312,7 @@ class AssetAPI(FlaskView):
                   run_as:
                     summary: Hand the automation's runs to someone else
                     description: >-
-                      Every run checks the access of user 2 from now on. Only for admins and the account admins of the asset's organisation.
+                      Every run checks the access of user 2 from now on. Only for admins, the account admins of the asset's organisation and its consultants.
                     value:
                       run-as: 2
                   stop-monitoring:

@@ -650,7 +650,7 @@ def test_post_and_patch_automation_monitoring(
         ),  # member, who may manage the automation otherwise
         (
             "test_consultant@seita.nl",
-            False,
+            True,
         ),  # once the asset's organisation is a client of the consultancy
     ],
     indirect=["requesting_user"],
@@ -662,7 +662,7 @@ def test_only_admins_may_switch_monitoring(
     requesting_user,
     may_change_monitoring,
 ):
-    """Only the host's admins and the asset's account-admins may create an unmonitored automation, or switch monitoring on or off."""
+    """Only the host's admins, the asset's account-admins and its consultants may create an unmonitored automation, or switch monitoring on or off."""
     battery = add_battery_assets["Test battery"]
     owner = battery.owner
     original_consultancy_id = owner.consultancy_account_id
@@ -672,6 +672,50 @@ def test_only_admins_may_switch_monitoring(
         db.session.commit()
     try:
         _check_who_may_switch_monitoring(app, db, battery, may_change_monitoring)
+    finally:
+        owner.consultancy_account_id = original_consultancy_id
+        db.session.commit()
+
+
+@pytest.mark.parametrize("requesting_user", ["test_consultant@seita.nl"], indirect=True)
+def test_patch_automation_run_as_someone_else_as_a_consultant(
+    app,
+    db,
+    add_battery_assets,
+    setup_roles_users,
+    requesting_user,
+):
+    """A consultant of the asset's organisation may hand an automation to one of its users, as its account admins may;
+    a consultant of another organisation may not even manage its automations."""
+    battery = add_battery_assets["Test battery"]
+    owner = battery.owner
+    original_consultancy_id = owner.consultancy_account_id
+    colleague_id = setup_roles_users["Test Prosumer User"]
+    owner.consultancy_account_id = requesting_user.account_id
+    db.session.commit()
+    try:
+        with app.test_client() as client:
+            created = _post_forecast_automation(
+                client, battery, battery.sensors[0].id, {}
+            )
+            response = _patch_automation(
+                client, battery, created["id"], {"run-as": colleague_id}
+            )
+        assert response.status_code == 200, response.json
+        assert (
+            db.session.get(Automation, created["id"]).execution_user_id == colleague_id
+        )
+
+        owner.consultancy_account_id = original_consultancy_id
+        db.session.commit()
+        with app.test_client() as client:
+            response = _patch_automation(
+                client, battery, created["id"], {"run-as": requesting_user.id}
+            )
+        assert response.status_code == 403, response.json
+        assert (
+            db.session.get(Automation, created["id"]).execution_user_id == colleague_id
+        )
     finally:
         owner.consultancy_account_id = original_consultancy_id
         db.session.commit()
@@ -2468,7 +2512,7 @@ def test_patch_automation_run_as_someone_else_is_for_admins(
         )
     assert response.status_code == 403, response.json
     assert response.json["message"] == (
-        "Only admins, and the account admins of the asset's organisation, may choose someone else for an automation to run as."
+        "Only admins, the account admins of the asset's organisation and its consultants may choose someone else for an automation to run as."
         " Send run-as-me to have it run as you."
     )
     automation = db.session.get(Automation, created["id"])
