@@ -809,7 +809,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     if (template !== null && !("start-offset" in template.parameters || "end-offset" in template.parameters)) {
       $("#automationTemplateTiming").toggle(false);
     }
-    $(".adds-template-inputs").toggle(Boolean(template?.form?.add_inputs));
+    $(".adds-template-inputs").toggle(Boolean(template?.form?.["add-inputs"]));
     $(".chooses-generator").toggle(typeChoosesGenerator() && template === null);
     $(".names-generator-class").toggle(typeNamesGeneratorClass() && template === null);
     $(".builtin-type-only").toggle(BUILTIN_AUTOMATION_TYPES.includes($("#automationType").val()));
@@ -990,7 +990,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
                  placeholder="Search sensors by name or ID ...">`;
       const inputName = placeholderInputName(template, placeholder);
       // A weight of -1 subtracts the input rather than adding it.
-      const weighed = inputName !== null && template.form?.input_weights;
+      const weighed = inputName !== null && template.form?.["input-weights"];
       const field = weighed
         ? `<div class="input-group">
             ${search}
@@ -1047,7 +1047,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
      Its field goes after the other inputs, so the output still comes last. */
   function addTemplateInput() {
     const template = selectedReportTemplate();
-    const prefix = template.form.add_inputs;
+    const prefix = template.form["add-inputs"];
     const names = new Set(template.parameters.input.map(input => input.name));
     let number = template.parameters.input.length + 1;
     while (names.has(`${prefix}-${number}`)) {
@@ -1143,7 +1143,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
       }
     }
     // Only weights other than 1 are stored, as 1 is what an input without a weight counts for.
-    if (template.form?.input_weights) {
+    if (template.form?.["input-weights"]) {
       const weights = {};
       document.querySelectorAll(".template-weight").forEach(input => {
         const weight = input.value.trim() === "" ? 1 : Number(input.value);

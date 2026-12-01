@@ -200,7 +200,7 @@ AGGREGATE_SENSORS = {
     "name": "aggregate-sensors",
     "description": "Aggregate several sensors.",
     "reporter": "AggregatorReporter",
-    "form": {"add_inputs": "part", "input_weights": True},
+    "form": {"add-inputs": "part", "input-weights": True},
     "config": {"method": "sum"},
     "parameters": {
         "input": [
