@@ -15,11 +15,11 @@ def setup_ui_test_data():
 
 # The type tabs as the page renders them, with the Reporting tab in front.
 TABS_HTML = """
-    <ul class="nav nav-tabs">
-      <li><button class="nav-link" id="forecasting-tab"></button></li>
-      <li><button class="nav-link" id="scheduling-tab"></button></li>
-      <li><button class="nav-link active" id="reporting-tab"></button></li>
-      <li><button class="nav-link" id="my-plugin-type-tab"></button></li>
+    <ul class="nav nav-tabs" id="automationTypeTabs">
+      <li><button class="nav-link" id="forecasting-tab" data-bs-toggle="tab"></button></li>
+      <li><button class="nav-link" id="scheduling-tab" data-bs-toggle="tab"></button></li>
+      <li><button class="nav-link active" id="reporting-tab" data-bs-toggle="tab"></button></li>
+      <li><button class="nav-link" id="my-plugin-type-tab" data-bs-toggle="tab"></button></li>
     </ul>
 """
 

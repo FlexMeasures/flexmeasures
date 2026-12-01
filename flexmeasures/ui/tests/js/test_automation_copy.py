@@ -313,9 +313,9 @@ def test_the_examples_in_the_form_follow_the_chosen_type(assert_js):
         document.body.appendChild(holder);
         {JQUERY_STUB}
         const page = new Function({json.dumps(copy_script())}
-            + "\\nreturn {{ showGeneratorFields }};")();
+            + "\\nreturn {{ showFieldsForType }};")();
         const placeholder = id => document.getElementById(id).getAttribute("placeholder");
-        const choose = type => {{ document.getElementById("automationType").value = type; page.showGeneratorFields(); }};
+        const choose = type => {{ document.getElementById("automationType").value = type; page.showFieldsForType(); }};
 
         choose("forecasting");
         eq("a forecast suggests its default forecaster", placeholder("automationGenerator"), "TrainPredictPipeline");
