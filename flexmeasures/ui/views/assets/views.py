@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 import json
 from sqlalchemy import select
 from flask import redirect, url_for, current_app, request, session
@@ -299,11 +300,15 @@ class AssetCrudUI(FlaskView):
             if session.get("automations_page_include_child_assets", True)
             else [asset]
         )
-        automation_types_shown_at_first = set(always_shown_automation_types) | {
+        # Each tab also says how many automations it lists, counted here for the first listing, as the monitoring filter starts at showing all of them.
+        automation_counts_at_first = Counter(
             automation.type
             for asset_in_scope in assets_in_scope
             for automation in asset_in_scope.automations
-        }
+        )
+        automation_types_shown_at_first = set(always_shown_automation_types) | set(
+            automation_counts_at_first
+        )
 
         return render_flexmeasures_template(
             "assets/asset_automations.html",
@@ -321,6 +326,7 @@ class AssetCrudUI(FlaskView):
             },
             always_shown_automation_types=always_shown_automation_types,
             automation_types_shown_at_first=automation_types_shown_at_first,
+            automation_counts_at_first=automation_counts_at_first,
             # Only an installed plugin type can be created, so a type whose plugin is gone gets a tab but no place in the creation form.
             # Its data sources are recorded under the generator's base, which is what narrows the form's source picker to sources of this type.
             plugin_automation_types=[

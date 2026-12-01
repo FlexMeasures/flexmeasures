@@ -240,6 +240,51 @@ def test_the_page_renders_the_tabs_its_first_listing_holds_visible(
     assert tab_is_rendered_hidden(render(include_child_assets=False), "mock-ingestion")
 
 
+def tab_count(page: str, type_id: str) -> str:
+    """The count a type's tab is rendered with."""
+    match = re.search(
+        rf'id="{type_id}-tab"[^>]*>[^<]*<span class="automation-count">\((\d+)\)</span>',
+        page,
+    )
+    assert match is not None, f"no count on the {type_id} tab"
+    return match.group(1)
+
+
+def test_the_page_renders_each_tab_with_the_count_of_its_first_listing(
+    app, fresh_db, ingestion_plugin, ingestion_assets, setup_roles_users_fresh_db
+):
+    """Each tab arrives saying how many automations of its type the first listing holds, following the scope the page was last left on."""
+    from flask import session
+    from flask_security import login_user, logout_user
+
+    from flexmeasures.data.models.user import User
+    from flexmeasures.ui.views.assets.views import AssetCrudUI
+
+    root, sensors = ingestion_assets
+    user = fresh_db.session.get(User, setup_roles_users_fresh_db["Test Prosumer User"])
+    root.owner = user.account
+    child = [asset for asset in root.child_assets if asset.name != root.name][0]
+    child.owner = user.account
+    fresh_db.session.commit()
+    make_automation(fresh_db, root, sensors[0])
+    make_automation(fresh_db, child, sensors[1])
+
+    def render(include_child_assets: bool) -> str:
+        with app.test_request_context(f"/assets/{root.id}/automations"):
+            login_user(user)
+            try:
+                session["automations_page_include_child_assets"] = include_child_assets
+                return AssetCrudUI().automations(str(root.id))
+            finally:
+                logout_user()
+
+    page = render(include_child_assets=True)
+    assert tab_count(page, "mock-ingestion") == "2"
+    assert tab_count(page, "scheduling") == "0"
+    # The child asset's automation is not listed when the page lists the asset's own automations only.
+    assert tab_count(render(include_child_assets=False), "mock-ingestion") == "1"
+
+
 def test_window_options_are_refused_for_a_plugin_type(
     app, fresh_db, ingestion_plugin, ingestion_assets, tmp_path
 ):

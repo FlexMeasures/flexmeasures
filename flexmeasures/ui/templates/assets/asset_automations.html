@@ -452,7 +452,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
              A hidden tab is disabled too, as Bootstrap's arrow keys, Home and End skip disabled tabs, not hidden ones. #}
           {% set shown_at_first = type_id in automation_types_shown_at_first %}
           <li class="nav-item{% if not shown_at_first %} d-none{% endif %}" role="presentation">
-            <button class="nav-link{% if loop.first %} active{% endif %}"{% if not shown_at_first %} disabled{% endif %} id="{{ type_id }}-tab" data-bs-toggle="tab" data-bs-target="#{{ type_id }}-tab-pane" type="button" role="tab" aria-controls="{{ type_id }}-tab-pane" aria-selected="{{ 'true' if loop.first else 'false' }}">{{ display_name }}</button>
+            <button class="nav-link{% if loop.first %} active{% endif %}"{% if not shown_at_first %} disabled{% endif %} id="{{ type_id }}-tab" data-bs-toggle="tab" data-bs-target="#{{ type_id }}-tab-pane" type="button" role="tab" aria-controls="{{ type_id }}-tab-pane" aria-selected="{{ 'true' if loop.first else 'false' }}">{{ display_name }} <span class="automation-count">({{ automation_counts_at_first.get(type_id, 0) }})</span></button>
           </li>
           {% endfor %}
         </ul>
@@ -1600,8 +1600,23 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     }
   }
 
+  /* Say on each tab how many automations its table lists, so what an asset has shows without opening every tab.
+     Unlike which tabs are shown, the count follows the monitoring filter, as it counts the rows the table holds. */
+  function showTabCounts() {
+    for (const automationType of AUTOMATION_TYPES) {
+      const count = document.getElementById(`${automationType}-tab`)?.querySelector(".automation-count");
+      if (count) {
+        const listed = lastListedAutomations.filter(
+          automation => automation.type === automationType && matchesMonitoringFilter(automation)
+        );
+        count.textContent = `(${listed.length})`;
+      }
+    }
+  }
+
   function renderAutomationsTables({ rebuild = false } = {}) {
     showTabsInUse();
+    showTabCounts();
     for (const automationType of AUTOMATION_TYPES) {
       $(`#automationsTable-${automationType}`).show();
       const ofThisType = lastListedAutomations.filter(
