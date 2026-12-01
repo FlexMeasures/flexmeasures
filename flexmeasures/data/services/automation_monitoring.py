@@ -25,6 +25,7 @@ from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.models.user import Role, User
 from flexmeasures.data.services.automations import (
     AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS,
+    FAILED_UPSTREAMS_ELSEWHERE,
     UPSTREAM_RUN_FAILED,
 )
 from flexmeasures.utils.time_utils import server_now
@@ -313,16 +314,29 @@ def _skipped_for_another_organisation():
     An upstream automation that was passed over, rather than failing, does not count:
     within one organisation, that is not reported either.
     The skipped run's asset must belong to an organisation, as nobody but the host hears about a public asset.
+    A run records these upstream automations when it is skipped (see `_failed_upstreams_elsewhere`),
+    so that the skip is still found once they are deleted;
+    for a run skipped before that was recorded, they are looked up.
     """
+    return and_(
+        AutomationRun.execution_state == "skipped",
+        AutomationRun.last_error_type == UPSTREAM_RUN_FAILED,
+        GenericAsset.account_id.is_not(None),
+        or_(
+            AutomationRun.plan.has_key(FAILED_UPSTREAMS_ELSEWHERE),
+            _looked_up_failed_upstream_elsewhere(),
+        ),
+    )
+
+
+def _looked_up_failed_upstream_elsewhere():
+    """Return the criterion for a skipped run that waits for a failed run of an existing automation in another organisation, or on a public asset."""
     upstream = func.jsonb_array_elements(
         AutomationRun.plan["upstream-runs"]
     ).table_valued(column("value", JSONB))
     upstream_automation = aliased(Automation)
     upstream_asset = aliased(GenericAsset)
-    return and_(
-        AutomationRun.execution_state == "skipped",
-        AutomationRun.last_error_type == UPSTREAM_RUN_FAILED,
-        GenericAsset.account_id.is_not(None),
+    return (
         select(upstream_automation.id)
         .select_from(upstream)
         .join(
@@ -337,7 +351,7 @@ def _skipped_for_another_organisation():
             upstream_asset.account_id.is_distinct_from(GenericAsset.account_id),
         )
         .correlate(AutomationRun, GenericAsset)
-        .exists(),
+        .exists()
     )
 
 

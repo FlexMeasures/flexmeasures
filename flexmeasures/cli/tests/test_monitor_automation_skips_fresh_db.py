@@ -19,6 +19,7 @@ from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.models.user import Account, Role, User
 from flexmeasures.data.services.automations import (
     create_automation,
+    delete_automation,
     dispatch_automation_run,
     get_dispatchable_automation_runs,
 )
@@ -230,6 +231,34 @@ def test_a_skip_for_a_public_automation_reaches_the_organisation_once(
 
     assert host_digest is None
     assert user_digests == {}
+
+
+def test_a_skip_is_reported_after_its_upstream_automation_is_deleted(
+    app, fresh_db, make_automation
+):
+    """A battery schedule skipped as a public price check failed is still reported to the battery's organisation,
+    after the price check was deleted, along with its runs, before the monitor ran.
+    """
+    prices = make_automation("Check prices", "public", value=-1)
+    schedule = make_automation("Battery schedule", "prosumer", depends_on=[prices])
+    run_chain(app, fresh_db, prices)
+    schedule_run = run_of(fresh_db, schedule)
+    assert schedule_run.execution_state == "skipped"
+    delete_automation(prices)
+    fresh_db.session.commit()
+    assert fresh_db.session.get(Automation, prices.id) is None
+
+    result, host_digest, user_digests = monitor(app)
+
+    assert set(user_digests) == {PROSUMER_ADMIN}
+    section = skip_section(user_digests[PROSUMER_ADMIN])
+    assert f"Automation {schedule.id} 'Battery schedule'" in section
+    assert (
+        f"skipped once, last at 2026-08-05 01:00 UTC (run {schedule_run.id})" in section
+    )
+    assert "because: Check prices" in section
+    assert "error of automation" not in section
+    assert run_of(fresh_db, schedule).alerted_at is not None
 
 
 def test_a_skip_for_another_organisations_automation_reaches_the_skipped_runs_organisation(
