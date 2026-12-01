@@ -6,7 +6,7 @@ whose failure is otherwise only reported to that organisation, or to the host.
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
@@ -377,17 +377,23 @@ def _failed_upstream_runs_across_organisations(
     return upstream_runs
 
 
-def _runs_skipped_after(runs: list[AutomationRun]) -> list[AutomationRun]:
-    """Return the unreported runs of the same organisation that were skipped because of these runs, all the way down their chains.
+def _runs_skipped_after_each(
+    runs: list[AutomationRun],
+) -> dict[int, list[AutomationRun]]:
+    """Return, for each of these runs, the unreported runs of its organisation that were skipped because of it, all the way down its chains.
 
+    The chains of all runs are walked at once, a level at a time, so that the number of queries grows with the length of the chains,
+    not with the number of runs.
     A run of another organisation skipped along the way is reported to that organisation in its own right,
     so the chain is not followed past it.
     Runs of an automation that opted out of monitoring are left out, but the runs skipped because of them are still found.
     """
-    found: dict[int, AutomationRun] = {}
     account_ids = {run.id: run.automation.asset.account_id for run in runs}
+    # The runs skipped because of each run, within its organisation.
+    skipped_because_of: dict[int, list[AutomationRun]] = defaultdict(list)
     level = list(runs)
     while level:
+        level_ids = {run.id for run in level}
         candidates = db.session.scalars(
             select(AutomationRun)
             .join(AutomationRun.automation)
@@ -413,15 +419,35 @@ def _runs_skipped_after(runs: list[AutomationRun]) -> list[AutomationRun]:
         ).all()
         level = []
         for candidate in candidates:
-            if candidate.id in found or candidate.id in account_ids:
-                continue
-            found[candidate.id] = candidate
-            account_ids[candidate.id] = candidate.automation.asset.account_id
-            level.append(candidate)
-    return sorted(
-        (run for run in found.values() if run.automation.monitored),
-        key=lambda run: (run.automation_id, run.scheduled_at, run.id),
-    )
+            account_id = candidate.automation.asset.account_id
+            for upstream in candidate.plan["upstream-runs"]:
+                if (
+                    upstream["run"] in level_ids
+                    and upstream["allow-failure"] is False
+                    and account_ids[upstream["run"]] == account_id
+                ):
+                    skipped_because_of[upstream["run"]].append(candidate)
+            if candidate.id not in account_ids:
+                account_ids[candidate.id] = account_id
+                level.append(candidate)
+    found_for_each = {}
+    for run in runs:
+        found: dict[int, AutomationRun] = {}
+        to_visit = [run.id]
+        while to_visit:
+            for skipped in skipped_because_of[to_visit.pop()]:
+                if skipped.id not in found:
+                    found[skipped.id] = skipped
+                    to_visit.append(skipped.id)
+        found_for_each[run.id] = sorted(
+            (skipped for skipped in found.values() if skipped.automation.monitored),
+            key=lambda skipped: (
+                skipped.automation_id,
+                skipped.scheduled_at,
+                skipped.id,
+            ),
+        )
+    return found_for_each
 
 
 def get_unreported_cross_organisation_skips() -> list[SkippedAutomationRun]:
@@ -451,7 +477,7 @@ def get_unreported_cross_organisation_skips() -> list[SkippedAutomationRun]:
             AutomationRun.automation_id, AutomationRun.scheduled_at, AutomationRun.id
         )
     ).all()
-    skipped_after = {run.id: _runs_skipped_after([run]) for run in runs}
+    skipped_after = _runs_skipped_after_each(runs)
     # A run that also waits, within its organisation, for another reported run, is listed under that one.
     listed_under_another = {
         listed.id for listed_runs in skipped_after.values() for listed in listed_runs

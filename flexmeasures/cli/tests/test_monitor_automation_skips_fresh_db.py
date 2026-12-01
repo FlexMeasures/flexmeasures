@@ -172,6 +172,12 @@ def skip_section(body: str) -> str:
     return body[body.index(marker) :].split("\n\nEach automation's runs are listed")[0]
 
 
+def entry_of(section: str, automation: Automation) -> str:
+    """Return the lines of a digest's skip section about one automation."""
+    entry = section[section.index(f"Automation {automation.id} ") :]
+    return entry.split("\nAutomation ")[0]
+
+
 def test_a_skip_for_a_public_automation_reaches_the_organisation_once(
     app, fresh_db, make_automation
 ):
@@ -182,9 +188,11 @@ def test_a_skip_for_a_public_automation_reaches_the_organisation_once(
     prices = make_automation("Check prices", "public", value=-1)
     schedule = make_automation("Battery schedule", "prosumer", depends_on=[prices])
     report = make_automation("Battery report", "prosumer", depends_on=[schedule])
+    invoice = make_automation("Battery invoice", "prosumer", depends_on=[report])
     run_chain(app, fresh_db, prices)
     schedule_run, report_run = run_of(fresh_db, schedule), run_of(fresh_db, report)
     assert schedule_run.execution_state == report_run.execution_state == "skipped"
+    assert run_of(fresh_db, invoice).execution_state == "skipped"
 
     result, host_digest, user_digests = monitor(app)
 
@@ -213,10 +221,11 @@ def test_a_skip_for_a_public_automation_reaches_the_organisation_once(
         f" ValueError: {UPSTREAM_ERROR}" in section
     )
     assert (
-        f"skipped as a result: automation {report.id} 'Battery report' (once)"
-        in section
+        f"skipped as a result: automation {report.id} 'Battery report' (once),"
+        f" automation {invoice.id} 'Battery invoice' (once)" in section
     )
     assert f"Automation {report.id} " not in section
+    assert f"Automation {invoice.id} " not in section
     assert skip_section(host_digest.body) == skip_section(body).replace(
         "on assets you look after ", ""
     )
@@ -226,6 +235,7 @@ def test_a_skip_for_a_public_automation_reaches_the_organisation_once(
     )
     assert run_of(fresh_db, schedule).alerted_at is not None
     assert run_of(fresh_db, report).alerted_at is not None
+    assert run_of(fresh_db, invoice).alerted_at is not None
 
     result, host_digest, user_digests = monitor(app)
 
@@ -409,6 +419,32 @@ def test_a_run_waiting_for_a_reported_skip_of_its_organisation_is_listed_under_i
     assert f"Automation {report.id} " not in section
     assert host_digest.subject.endswith("skipped runs of 1 automation")
     assert run_of(fresh_db, report).alerted_at is not None
+
+
+def test_a_run_waiting_for_reported_skips_of_two_organisations_is_listed_under_its_own_organisations(
+    app, fresh_db, make_automation
+):
+    """A battery report waiting for the prosumer's skipped battery schedule and for the client's skipped flows is listed under the schedule only,
+    as the client is not told about the prosumer's runs.
+    """
+    prices = make_automation("Check prices", "public", value=-1)
+    schedule = make_automation("Battery schedule", "prosumer", depends_on=[prices])
+    flows = make_automation("Compute flows", "client", depends_on=[prices])
+    report = make_automation("Battery report", "prosumer", depends_on=[schedule, flows])
+    run_chain(app, fresh_db, prices)
+    assert run_of(fresh_db, report).execution_state == "skipped"
+
+    result, host_digest, user_digests = monitor(app)
+
+    section = skip_section(host_digest.body)
+    schedule_entry = entry_of(section, schedule)
+    flows_entry = entry_of(section, flows)
+    assert (
+        f"skipped as a result: automation {report.id} 'Battery report' (once)"
+        in schedule_entry
+    )
+    assert "skipped as a result" not in flows_entry
+    assert f"Automation {report.id} " not in section
 
 
 def test_a_failure_allowed_for_across_organisations_does_not_count(
