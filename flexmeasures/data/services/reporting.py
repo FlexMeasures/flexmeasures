@@ -15,6 +15,7 @@ from flexmeasures.data.services.automations import record_outcome_on_automation_
 from flexmeasures.data.services.generator_results import (
     check_generator_results,
     describe_generator,
+    outputs_of_job_result,
     save_generator_results,
 )
 
@@ -130,7 +131,8 @@ def compute_and_save_report(
     and without committing, which is left to the caller.
 
     :returns: the computed results, and per result a summary of what was saved:
-        the sensor id and the number of beliefs saved, which leaves out NaN values and beliefs that were already on record.
+        the sensor id, the number of beliefs computed ("n_computed"), which counts every belief the report returned,
+        and the number of beliefs saved ("n_rows"), which leaves out NaN values and beliefs that were already on record.
     """
     results = compute_report(
         reporter, parameters, permitted_output_sensor_ids, automation_id
@@ -138,9 +140,41 @@ def compute_and_save_report(
     return results, save_generator_results(results)
 
 
+def recheck_access_of_triggering_user(
+    rq_job: Job | None, reporter: "Reporter", parameters: dict
+) -> None:
+    """Check the access of the user who triggered a report job, against the sensors the report resolves now.
+
+    A report can resolve its sensors differently in the worker than it did when it was triggered:
+    for example, the AggregatorReporter reads the members of a device group from the flex-config again.
+    So the user's access is checked again, before anything is computed.
+    Jobs not triggered by a user (CLI, automations, which check their own execution user) are not affected.
+    """
+    from flexmeasures.data.models.user import User
+    from flexmeasures.data.services.data_generators import (
+        check_sensor_access_of_user,
+        resolve_data_generator_sensors,
+    )
+
+    trigger = (rq_job.meta.get("trigger") if rq_job is not None else None) or {}
+    user_id = trigger.get("user_id")
+    if user_id is None:
+        return
+    user = db.session.get(User, user_id, populate_existing=True)
+    sensors = resolve_data_generator_sensors(
+        reporter, reporter._parameters_schema.load(parameters)
+    )
+    check_sensor_access_of_user(
+        user, sensors["input_sensors"], sensors["output_sensors"]
+    )
+
+
 @record_outcome_on_automation_run
-def run_report_job(data_source_id: int, parameters: dict) -> list[dict]:
+def run_report_job(data_source_id: int, parameters: dict) -> dict:
     """Compute and store a report in a reporting worker.
+
+    The job's result lists, under "outputs", one entry per output sensor:
+    the sensor (by ID), the number of beliefs computed ("num-computed-beliefs") and the number of beliefs recorded ("num-recorded-beliefs").
 
     If the report was triggered by an automation, the end of the report window is recorded upon success,
     so the automation's next default window starts where this one ended.
@@ -165,6 +199,7 @@ def run_report_job(data_source_id: int, parameters: dict) -> list[dict]:
     )
 
     rq_job = get_current_job()
+    recheck_access_of_triggering_user(rq_job, reporter, parameters)
     permitted_output_sensor_ids = sensors_automation_job_may_record_on(rq_job)
     automation_id = automation_id_of_job(rq_job)
     results, saved = compute_and_save_report(
@@ -175,17 +210,21 @@ def run_report_job(data_source_id: int, parameters: dict) -> list[dict]:
     )
     db.session.commit()
 
+    # Say both counts, as saving none of what was computed is not the same as computing nothing.
     summary = ", ".join(
-        f"{result['n_rows']} values on sensor {result['sensor_id']}" for result in saved
+        f"sensor {result['sensor_id']}: computed {result['n_computed']}, recorded {result['n_rows']}"
+        for result in saved
     )
     if any(result["n_rows"] for result in saved):
         current_app.logger.info(
-            "Report by %s ran successfully, producing %s.", source, summary
+            "Report by %s ran successfully, recording the values that were not yet on record (%s).",
+            source,
+            summary,
         )
     elif any(count_persistable_values(result["data"]) for result in results):
-        # Saving nothing is not the same as computing nothing: these values were all on record already.
+        # Saving nothing is not the same as computing nothing: the values it computed were on record already, or NaN.
         current_app.logger.info(
-            "Report by %s ran successfully, but every value it computed was already on record (%s).",
+            "Report by %s ran successfully, but recorded nothing new, as every value it computed was already on record or had no value (%s).",
             source,
             summary,
         )
@@ -209,4 +248,4 @@ def run_report_job(data_source_id: int, parameters: dict) -> list[dict]:
             automation_id, now=datetime.fromisoformat(parameters["end"])
         )
 
-    return saved
+    return {"outputs": outputs_of_job_result(saved)}

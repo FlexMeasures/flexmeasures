@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from http import HTTPStatus
+import math
 
 import isodate
+import numpy as np
+import pandas as pd
 from datetime import datetime, timedelta
 
 from flexmeasures.data.services.sensors import (
@@ -50,8 +53,14 @@ from flexmeasures.api.common.utils.deprecation_utils import (
     _add_headers as add_deprecation_header,
 )
 from flexmeasures.auth.policy import check_access
+from flexmeasures.api.v3_0.jobs import check_job_read_access
 from flexmeasures.auth.decorators import permission_required_for_context
-from flexmeasures.auth.loaders import flex_context_loader, flex_model_loader
+from flexmeasures.auth.loaders import (
+    flex_context_loader,
+    flex_context_output_loader,
+    flex_model_loader,
+    flex_model_output_loader,
+)
 from flexmeasures.data import db
 from flexmeasures.data.models.annotations import (
     AccountAnnotationRelationship,
@@ -97,6 +106,10 @@ from flexmeasures.utils.flexmeasures_inflection import join_words_into_a_list
 from flexmeasures.utils.unit_utils import convert_units
 from flexmeasures.data.models.forecasting import Forecaster
 from flexmeasures.data.services.data_sources import get_data_generator
+from flexmeasures.data.services.data_generators import (
+    annotation_sources,
+    check_annotation_source_access,
+)
 from flexmeasures.data.schemas.forecasting.pipeline import (
     ForecastingTriggerSchema,
 )
@@ -106,6 +119,118 @@ sensors_schema = SensorSchema(many=True)
 sensor_schema = SensorSchema()
 partial_sensor_schema = SensorSchema(partial=True, exclude=["generic_asset_id"])
 annotation_schema = AnnotationSchema()
+
+
+def _build_reaction_response(
+    reaction_meta: dict,
+    values: pd.Series,
+    resolution: timedelta,
+    to_unit: str,
+    sign: int,
+    device: str,
+) -> list[dict]:
+    """Serialize the per-slot reaction rules of one device (stored in the job meta) for the schedule response.
+
+    The rules are stored at the scheduling resolution, while the values are served at the sensor's resolution.
+    Per served slot, the rules whose slots overlap it are gathered.
+    Where they all agree (the same react share, the same reference and identical bands) and the served value lies within that band,
+    that rule is served, with any band side within the rounding tolerance of the served value set to that value,
+    so the served value lies in its band exactly (a react-0 band becomes ``[v, v]``, a one-sided band starts at ``v``); otherwise the slot gets react 0, the mean of the gathered references, and the served value as its band,
+    since a mean of sub-slot plans has no single band to move within.
+    A sensor finer than the scheduling resolution gathers one rule per served slot, so only the band check applies.
+    Power values are converted from the stored unit to the unit of the served values, with their sign convention.
+    Every value is a finite number: the scheduler requires a power capacity for each device, so each band side is bounded.
+
+    :param reaction_meta:  Reaction rules of one device, as stored in the job meta.
+    :param values:         The served schedule values, indexed by slot start.
+    :param resolution:     Event resolution of the served schedule values.
+    :param to_unit:        Unit of the served schedule values.
+    :param sign:           Sign multiplier applied to power values (1 or -1).
+    :param device:         Name of the device, for the error raised on a non-finite value.
+    :returns:              One reaction object per served schedule value.
+    :raises ValueError:    When a stored rule value is not finite, or a served slot has no rule, which would be a scheduler bug.
+    """
+    rule_resolution = pd.Timedelta(isodate.parse_duration(reaction_meta["resolution"]))
+    rule_index = pd.date_range(
+        start=pd.Timestamp(reaction_meta["start"]),
+        periods=len(reaction_meta["react"]),
+        freq=rule_resolution,
+    )
+    rules = pd.DataFrame(
+        {
+            "react": reaction_meta["react"],
+            "reference": reaction_meta["reference"],
+            "band": pd.Series(reaction_meta["band"], index=rule_index, dtype=object),
+        },
+        index=rule_index,
+    )
+    from_unit = reaction_meta.get("unit", "MW")
+
+    def convert(power_values: list[float], slot: pd.Timestamp) -> list[float]:
+        """Convert a list of power values to the served unit and sign."""
+        converted = convert_units(
+            pd.Series(power_values, dtype=float),
+            from_unit=from_unit,
+            to_unit=to_unit,
+            event_resolution=resolution,
+        )
+        for value in converted:
+            if not math.isfinite(value):
+                raise ValueError(
+                    f"The reaction rule of {device} holds a non-finite value ({value}) for the slot starting at {slot}."
+                )
+        return [sign * float(value) for value in converted]
+
+    response_objects = []
+    for slot, value in values.items():
+        # The scheduler rounds the stored plan (to 6 decimals in the sensor's unit), while the rules keep full precision,
+        # so the served value may sit a rounding step off a band side that equals the plan; 1e-6 MW covers that step for power units down to kW.
+        band_tolerance = abs(convert([1e-6], slot)[0])
+        slot_start = pd.Timestamp(slot).tz_convert(rules.index.tz)
+        window = rules[
+            (rules.index < slot_start + resolution)
+            & (rules.index + rule_resolution > slot_start)
+        ]
+        if window.empty:
+            raise ValueError(
+                f"The reaction rules of {device} do not cover the slot starting at {slot}."
+            )
+        first = window.iloc[0]
+        agree = (
+            bool((window["react"] == first["react"]).all())
+            and bool(np.allclose(window["reference"], first["reference"]))
+            and all(band == first["band"] for band in window["band"])
+        )
+        if agree:
+            # A production-positive sign convention swaps the sides.
+            band = sorted(sorted(convert([lo, hi], slot)) for lo, hi in first["band"])
+            if any(
+                lo - band_tolerance <= value <= hi + band_tolerance for lo, hi in band
+            ):
+                # Snap a side within the rounding tolerance onto the served value, so the plan lies in its band exactly.
+                band = [
+                    [
+                        float(value) if abs(side - value) <= band_tolerance else side
+                        for side in power_range
+                    ]
+                    for power_range in band
+                ]
+                response_objects.append(
+                    {
+                        "reference": convert([first["reference"]], slot)[0],
+                        "react": float(first["react"]),
+                        "band": band,
+                    }
+                )
+                continue
+        response_objects.append(
+            {
+                "reference": convert([float(window["reference"].mean())], slot)[0],
+                "react": 0.0,
+                "band": [[float(value), float(value)]],
+            }
+        )
+    return response_objects
 
 
 def sensor_search_term_filter(term: str):
@@ -140,8 +265,28 @@ def _regressor_sensor(regressor: Sensor | SensorReference) -> Sensor:
     return regressor.sensor if isinstance(regressor, SensorReference) else regressor
 
 
+def _requested_sensor_id(regressor) -> int | None:
+    """Return the sensor id a regressor in the request JSON refers to, as an int.
+
+    The config schema accepts ids as ints or digit strings, alone or as ``{"sensor": <id>}``,
+    so all of these must be matched to the deserialized sensors.
+    """
+    if isinstance(regressor, dict):
+        regressor = regressor.get("sensor")
+    if isinstance(regressor, bool):
+        return None
+    if isinstance(regressor, int):
+        return regressor
+    if isinstance(regressor, str) and regressor.strip().isdigit():
+        return int(regressor.strip())
+    return None
+
+
 def regressors_loader(config: dict | None) -> dict[str, list[Sensor]]:
     """Extract regressor sensors from the forecasting config for permission checking.
+
+    The request JSON is only used to report each sensor under the field it was named in.
+    Every sensor in the deserialized config is returned, also one that cannot be matched to the request.
 
     :param config:  Deserialized forecasting config (output of TrainPredictPipelineConfigSchema),
                     which already contains resolved Sensor objects for regressor fields.
@@ -156,17 +301,22 @@ def regressors_loader(config: dict | None) -> dict[str, list[Sensor]]:
         for regressor_list in [
             config.get("future_regressors", []),
             config.get("past_regressors", []),
+            config.get("regressors", []),
         ]
         for sensor in [_regressor_sensor(regressor) for regressor in regressor_list]
     }
     request_config = (request.get_json(silent=True) or {}).get("config", {})
+    if not isinstance(request_config, dict):
+        request_config = {}
 
     regressors_by_field = {}
     for request_field_name, field_info in REGRESSOR_CONFIG_FIELDS.items():
         if request_config:
+            requested = request_config.get(request_field_name, [])
+            if not isinstance(requested, list):
+                requested = [requested]
             field_sensor_ids = [
-                regressor.get("sensor") if isinstance(regressor, dict) else regressor
-                for regressor in request_config.get(request_field_name, [])
+                _requested_sensor_id(regressor) for regressor in requested
             ]
             field_sensors = [
                 sensors_by_id[sensor_id]
@@ -180,6 +330,19 @@ def regressors_loader(config: dict | None) -> dict[str, list[Sensor]]:
             ]
         if field_sensors:
             regressors_by_field[field_info["label"]] = field_sensors
+
+    # Any deserialized regressor that was not matched to the request above is checked, too.
+    matched_ids = {
+        sensor.id for sensors in regressors_by_field.values() for sensor in sensors
+    }
+    unmatched = [
+        sensor
+        for sensor_id, sensor in sensors_by_id.items()
+        if sensor_id not in matched_ids
+    ]
+    if unmatched:
+        label = REGRESSOR_CONFIG_FIELDS["regressors"]["label"]
+        regressors_by_field[label] = regressors_by_field.get(label, []) + unmatched
     return regressors_by_field
 
 
@@ -212,7 +375,7 @@ class DeleteSensorAnnotationsSchema(Schema):
             description="Only delete annotations starting at or after this datetime (ISO 8601).",
         ),
     )
-    until = AwareDateTimeField(
+    end = AwareDateTimeField(
         required=False,
         metadata=dict(
             description="Only delete annotations ending at or before this datetime (ISO 8601).",
@@ -221,20 +384,23 @@ class DeleteSensorAnnotationsSchema(Schema):
 
     @validates_schema
     def validate_time_window(self, data, **kwargs):
-        """Validate that ``until`` is not before ``start``."""
+        """Validate that ``end`` is not before ``start``."""
         start = data.get("start")
-        until = data.get("until")
-        if start is not None and until is not None and until < start:
-            raise ValidationError({"until": ["'until' must not be before 'start'."]})
+        end = data.get("end")
+        if start is not None and end is not None and end < start:
+            raise ValidationError({"end": ["'end' must not be before 'start'."]})
 
 
-class DeleteSensorDataSchema(Schema):
+class DeleteSensorDataSchema(SupportsLegacyFieldAliases, Schema):
     """Schema for the request body of the DELETE /sensors/<id>/data endpoint.
 
-    Validates that ``until`` is not before ``start``, and for non-instantaneous sensors,
-    that ``until`` is at least one sensor resolution later than ``start``.
+    Validates that ``end`` is not before ``start``, and for non-instantaneous sensors,
+    that ``end`` is at least one sensor resolution later than ``start``.
     The sensor must be provided via schema context (``context["sensor"]``).
+    ``until`` is still accepted in place of ``end``, as it was the name until v1.1.0.
     """
+
+    legacy_field_aliases = {"until": "end"}
 
     source = SourceIdField(
         required=False,
@@ -248,30 +414,30 @@ class DeleteSensorDataSchema(Schema):
             description="Only delete data with event start at or after this datetime (ISO 8601).",
         ),
     )
-    until = AwareDateTimeField(
+    end = AwareDateTimeField(
         required=False,
         metadata=dict(
-            description="Only delete data with event end at or before this datetime (ISO 8601).",
+            description="Only delete data with event end at or before this datetime (ISO 8601). Formerly called `until`, which is still accepted.",
         ),
     )
 
     @validates_schema
     def validate_time_window(self, data, **kwargs):
-        """Validate start/until consistency against each other and the sensor resolution."""
+        """Validate start/end consistency against each other and the sensor resolution."""
         start = data.get("start")
-        until = data.get("until")
-        if start is None or until is None:
+        end = data.get("end")
+        if start is None or end is None:
             return
-        if until < start:
-            raise ValidationError({"until": ["'until' must not be before 'start'."]})
+        if end < start:
+            raise ValidationError({"end": ["'end' must not be before 'start'."]})
         sensor = self.context.get("sensor")
         if sensor is not None:
             resolution = sensor.event_resolution
-            if resolution > timedelta(0) and until < start + resolution:
+            if resolution > timedelta(0) and end < start + resolution:
                 raise ValidationError(
                     {
-                        "until": [
-                            f"For a sensor with resolution {resolution}, 'until' must be"
+                        "end": [
+                            f"For a sensor with resolution {resolution}, 'end' must be"
                             f" at least one resolution step ({resolution}) after 'start'."
                         ]
                     }
@@ -889,6 +1055,19 @@ class SensorAPI(FlaskView):
         ctx_loader=flex_context_loader,
         pass_ctx_to_loader=True,
     )
+    # The scheduler records results on output sensors, which takes more than read access.
+    @permission_required_for_context(
+        "create-children",
+        ctx_arg_name="flex_model",
+        ctx_loader=flex_model_output_loader,
+        pass_ctx_to_loader=True,
+    )
+    @permission_required_for_context(
+        "create-children",
+        ctx_arg_name="flex_context",
+        ctx_loader=flex_context_output_loader,
+        pass_ctx_to_loader=True,
+    )
     def trigger_schedule(
         self,
         sensor: Sensor,
@@ -1283,6 +1462,40 @@ class SensorAPI(FlaskView):
                         type: string
                         description: Unit of the schedule's values.
 
+                      reaction:
+                        type: array
+                        description: |
+                          Per-slot reaction rules, only present when the device's flex-model set ``react`` to true.
+                          Each object corresponds to one schedule value and describes how the device should react locally to a deviation at the connection.
+                          The price kink is the bend in the cost of the connection as a function of its net power, at 0 kW where importing costs the consumption price and exporting earns only the lower production price, or at a capacity that binds; the plan sits there, so a deviation there is best absorbed by the device.
+                          The client evaluates ``setpoint = clip(p - react * (m_uncontrolled - reference), band)``, with ``p`` the scheduled value and ``m_uncontrolled = meter - sum of the reacting devices' power``;
+                          ``m_uncontrolled - reference`` is the deviation from the balance point.
+                          Absorbing a deviation costs the device energy that nothing in the rules makes up for, so a controller following the rules must trigger a new schedule after absorbing, once the state of charge has drifted by a set amount from the plan, and in any case before a target.
+                          On a sensor coarser than the scheduling resolution, a slot whose sub-slot rules disagree, or whose value lies outside their band, gets react 0, the mean of the sub-slot references, and the value as its band.
+                          Values share the schedule's unit and sign convention, and every value is a finite number.
+                        items:
+                          type: object
+                          properties:
+                            reference:
+                              type: number
+                              description: The uncontrolled power the plan is balanced against. Usually the uncontrolled forecast the plan assumed; where a device's operation modes make the plan miss the price kink, the balance point, being the forecast shifted by the plan's miss (the negative of the planned device power where the plan holds the connection at zero, the capacity minus the planned device power where a capacity binds).
+                            react:
+                              type: number
+                              description: The share of the deviation from the balance point the device absorbs, from 0 (follow the plan) to 1 (absorb it one to one); 1 where the price kink is within the device's reach and its band is more than a single point. In a slot where the operation modes shape the plan, the deviation is non-zero even for a house exactly as forecast, and rounding the setpoint into the band brings it back to the plan. This version emits 0 or 1, shares in between are reserved for a later version.
+                            band:
+                              type: array
+                              description: |
+                                The power ranges the device may move within during this slot, as [min, max] pairs, being every range the plan leaves feasible, narrowed by the device's state-of-charge limits, hard and soft alike.
+                                Whether and when the device changes mode is the controller's policy; a reacting device rounds a value in a hole between two ranges to the edge on the side of its current mode.
+                                Off the kink (the plan's connection power is not at the kink, the plan's miss is not shaped by operation modes, and no capacity binds), the band only extends from the plan to the side that absorbs deviations towards the kink,
+                                so the device absorbs deviations that would push the connection across the kink, and follows the plan against deviations that push it further away.
+                                A deviation away from the kink then leaves a residual outside the band, which a controller may treat as a reason to re-plan (an expected band exit, not a failed rule).
+                                A band of a single point gives react 0, and a device with react 0 gets the single range [p, p].
+                              items:
+                                type: array
+                                items:
+                                  type: number
+
                       status:
                         type: string
                         enum: ["PROCESSED"]
@@ -1348,6 +1561,8 @@ class SensorAPI(FlaskView):
             job = Job.fetch(job_id, connection=connection)
         except NoSuchJobError:
             return unrecognized_event(job_id, "job")
+        # The sensor in the URL is not enough: the job itself must concern something the user may read
+        check_job_read_access(job)
 
         if (
             not current_app.config.get("FLEXMEASURES_FALLBACK_REDIRECT")
@@ -1467,6 +1682,30 @@ class SensorAPI(FlaskView):
             duration=duration_isoformat(duration),
             unit=unit,
         )
+
+        # Optionally add per-slot reaction rules (opt-in via the flex-model field `react`),
+        # aligned with the served schedule values.
+        reaction_meta = (job.meta or {}).get("reaction_rules", {}).get(sensor.id)
+        if reaction_meta is not None:
+            response_sign = 1
+            if sensor.measures_power:
+                db_consumption_is_positive = sensor.get_attribute(
+                    "consumption_is_positive", False
+                )
+                # Stored rule values are consumption-positive (scheduler convention).
+                if sign_convention == ScheduleSignConvention.PRODUCTION_POSITIVE or (
+                    sign_convention == ScheduleSignConvention.WYSIWYG
+                    and not db_consumption_is_positive
+                ):
+                    response_sign = -1
+            response["reaction"] = _build_reaction_response(
+                reaction_meta,
+                values=consumption_schedule,
+                resolution=resolution,
+                to_unit=unit,
+                sign=response_sign,
+                device=str(sensor),
+            )
 
         d, s = request_processed(scheduler_info_msg)
         response_body = dict(
@@ -1772,7 +2011,7 @@ class SensorAPI(FlaskView):
           summary: Delete sensor data
           description: >
             This endpoint deletes data for a sensor.
-            Optionally, filter by source, start time and/or until time.
+            Optionally, filter by source, start time and/or end time.
             A missing source means all sources are deleted.
           security:
             - ApiKeyAuth: []
@@ -1810,20 +2049,20 @@ class SensorAPI(FlaskView):
 
         source = body.get("source")
         start = body.get("start")
-        until = body.get("until")
+        end = body.get("end")
 
         query = delete(TimedBelief).where(TimedBelief.sensor_id == sensor.id)
         if source is not None:
             query = query.where(TimedBelief.source_id == source.id)
         if start is not None:
             query = query.where(TimedBelief.event_start >= start)
-        if until is not None:
-            # "until" means the event must end at or before this datetime.
+        if end is not None:
+            # "end" means the event must end at or before this datetime.
             # Event end = event_start + sensor.event_resolution, so the condition is:
-            #   event_start + resolution <= until  ⟺  event_start <= until - resolution
-            # For instantaneous sensors (resolution = 0) this becomes event_start <= until.
+            #   event_start + resolution <= end  ⟺  event_start <= end - resolution
+            # For instantaneous sensors (resolution = 0) this becomes event_start <= end.
             query = query.where(
-                TimedBelief.event_start <= until - sensor.event_resolution
+                TimedBelief.event_start <= end - sensor.event_resolution
             )
         db.session.execute(query)
 
@@ -1832,8 +2071,8 @@ class SensorAPI(FlaskView):
             audit_message += f", source: {source.id}"
         if start is not None:
             audit_message += f", from: {start}"
-        if until is not None:
-            audit_message += f", until: {until}"
+        if end is not None:
+            audit_message += f", until: {end}"
         AssetAuditLog.add_record(
             sensor.generic_asset,
             audit_message,
@@ -1858,8 +2097,8 @@ class SensorAPI(FlaskView):
           summary: Delete sensor annotations
           description: >
             This endpoint deletes the annotations of a sensor.
-            Optionally, filter by source, start time and/or until time.
-            Only annotations that lie entirely between the start and until times are deleted.
+            Optionally, filter by source, start time and/or end time.
+            Only annotations that lie entirely between the start and end times are deleted.
             An annotation that is also registered on another sensor, an asset or an account is only removed from this sensor.
           security:
             - ApiKeyAuth: []
@@ -1911,7 +2150,7 @@ class SensorAPI(FlaskView):
 
         source = body.get("source")
         start = body.get("start")
-        until = body.get("until")
+        end = body.get("end")
 
         query = select(Annotation.id).join(
             SensorAnnotationRelationship,
@@ -1922,8 +2161,8 @@ class SensorAPI(FlaskView):
             query = query.where(Annotation.source_id == source.id)
         if start is not None:
             query = query.where(Annotation.start >= start)
-        if until is not None:
-            query = query.where(Annotation.end <= until)
+        if end is not None:
+            query = query.where(Annotation.end <= end)
         annotation_ids = db.session.scalars(query).all()
 
         if annotation_ids:
@@ -1956,8 +2195,8 @@ class SensorAPI(FlaskView):
                 audit_message += f", source: {source.id}"
             if start is not None:
                 audit_message += f", from: {start}"
-            if until is not None:
-                audit_message += f", until: {until}"
+            if end is not None:
+                audit_message += f", until: {end}"
             AssetAuditLog.add_record(sensor.generic_asset, audit_message)
         db.session.commit()
 
@@ -2089,7 +2328,7 @@ class SensorAPI(FlaskView):
     @route("/<id>/status", methods=["GET"])
     @use_kwargs({"sensor": SensorIdField(data_key="id")}, location="path")
     @use_kwargs(
-        {"asset": AssetIdField(data_key="asset_id", required=False, load_default=None)},
+        {"asset": AssetIdField(data_key="asset", required=False, load_default=None)},
         location="query",
     )
     @permission_required_for_context("read", ctx_arg_name="sensor")
@@ -2112,7 +2351,7 @@ class SensorAPI(FlaskView):
               description: ID of the sensor to fetch status for.
               schema: SensorId
             - in: query
-              name: asset_id
+              name: asset
               required: false
               description: |
                 ID of the asset whose status page the sensor is reported on.
@@ -2191,8 +2430,10 @@ class SensorAPI(FlaskView):
             # The API always queues a job, whose results only make sense when they are recorded,
             # so dry runs are supported on the CLI only.
             # Note that dry-run is already left out of the OpenAPI schema, being a CLI-exclusive field.
+            # Server paths to write models and outputs to are for the CLI only, too:
+            # excluded fields are refused as unknown, before the schema creates any directory.
             exclude=EXCLUDED_FORECASTING_FIELDS
-            + ["dry_run"],
+            + ["dry_run", "model_save_dir", "output_path"],
         ),
         location="combined_sensor_data_description",
         as_kwargs=True,
@@ -2303,6 +2544,9 @@ class SensorAPI(FlaskView):
             )
         except ValidationError as err:
             return unprocessable_entity(err.messages)
+
+        # Annotations used as regressors must be readable by the caller, too.
+        check_annotation_source_access(annotation_sources(forecaster))
 
         forecaster.set_job_trigger("API")
 

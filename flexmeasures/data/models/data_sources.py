@@ -117,12 +117,17 @@ class DataGenerator:
         origin: str,
         automation_id: int | None = None,
         automation_run_id: int | None = None,
+        user_id: int | None = None,
     ):
         """Record how any queued jobs got created (e.g. via the CLI, the API or an automation).
 
         This information is stored on the jobs themselves (as job meta data).
+        A job triggered by a user (through the API) records the user's ID,
+        so that the job can check that user's access again when it runs.
         """
         self._job_trigger = {"origin": origin}
+        if user_id is not None:
+            self._job_trigger["user_id"] = user_id
         if automation_id is not None:
             self._job_trigger["automation_id"] = automation_id
         if automation_run_id is not None:
@@ -177,13 +182,14 @@ class DataGenerator:
     def _compute(self, **kwargs) -> list[dict[str, Any]]:
         """Overwrite with the actual computation of your data generator.
 
-        :returns list of dictionaries, for example:
-                 [
-                     {
-                         "sensor": 501,
-                         "data": <a BeliefsDataFrame>,
-                     },
-                 ]
+        :returns: list of dictionaries,
+            for example:
+                [
+                    {
+                        "sensor": 501,
+                        "data": <a BeliefsDataFrame>,
+                    },
+                ]
         """
         raise NotImplementedError()
 
@@ -337,15 +343,15 @@ class DataGenerator:
             to be persisted.
 
             Parameters provided to the `compute` method (input of the method `_clean_parameters`):
-            parameters = {
-                            "start" : "2023-01-01T00:00:00+02:00",
-                            "end" : "2023-01-02T00:00:00+02:00",
-                            "field1" : 1,
-                            "field2" : 2
-                        }
+                parameters = {
+                    "start" : "2023-01-01T00:00:00+02:00",
+                    "end" : "2023-01-02T00:00:00+02:00",
+                    "field1" : 1,
+                    "field2" : 2
+                }
 
             Parameters persisted to the DB (output of the method `_clean_parameters`):
-            parameters = {"field1" : 1,"field2" : 2}
+                parameters = {"field1" : 1,"field2" : 2}
         """
         _parameters = deepcopy(parameters)
         fields_to_remove = ["start", "end", "resolution", "belief_time"]

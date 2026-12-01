@@ -37,7 +37,7 @@ from flexmeasures.data.models.planning import (
 from flexmeasures.data.models.planning.scheduling_problem import (
     aggregate_commodity_costs,
     aggregate_subcommitment_costs,
-    deviation_price,
+    header_price,
     planned_power_per_device,
     prepare_scheduling_problem,
     solver_options,
@@ -106,6 +106,7 @@ class HighspyModel:
     - ``d`` and ``j``: the device and datetime index ranges
     - ``ems_power``, ``device_power_up``, ``device_power_down``, ``device_power_sign``:
       indexed variable views supporting ``var[d, j].value`` and ``var.extract_values()``
+    - ``sd`` and ``stock_delta_slack``: the devices with a stock delta slack, and the slack itself (an indexed variable view, too)
     """
 
     def __init__(self):
@@ -118,6 +119,8 @@ class HighspyModel:
         self.device_power_up = _IndexedVarView({})
         self.device_power_down = _IndexedVarView({})
         self.device_power_sign = _IndexedVarView({})
+        self.sd: list = []
+        self.stock_delta_slack = _IndexedVarView({})
 
 
 def _column(df: pd.DataFrame, name: str) -> np.ndarray:
@@ -269,6 +272,7 @@ def device_scheduler_highspy(  # noqa C901
     device_to_group = problem.device_to_group
     group_to_devices = problem.group_to_devices
     commitments = problem.commitments
+    commitment_headers = problem.commitment_headers
     commitment_mapping = problem.commitment_mapping
     device_group_lookup = problem.device_group_lookup
     convex_cost_curve = problem.convex_cost_curve
@@ -277,6 +281,7 @@ def device_scheduler_highspy(  # noqa C901
     band_lookup = problem.band_lookup
     coupling_device_specs = problem.coupling_device_specs
     balance_group_specs = problem.balance_group_specs
+    stock_delta_slack_specs = problem.stock_delta_slack_specs
     _initial_stock_of = problem.initial_stock_of
 
     # ---------------------------------------------------------------
@@ -360,6 +365,14 @@ def device_scheduler_highspy(  # noqa C901
     col_alpha = ncol
     ncol += n_coupling_groups * T
 
+    # stock_delta_slack[d, j]: the part of device d's stock delta left unapplied (only for devices with a stock delta breach price).
+    slack_devices = sorted(stock_delta_slack_specs)
+    slack_col = {}  # d -> first column of its T slack variables
+    col_slack = ncol
+    for i, d in enumerate(slack_devices):
+        slack_col[d] = col_slack + i * T
+    ncol += len(slack_devices) * T
+
     lower = np.full(ncol, -infinity)
     upper = np.full(ncol, infinity)
     cost = np.zeros(ncol)
@@ -383,13 +396,20 @@ def device_scheduler_highspy(  # noqa C901
     if band_pairs:
         lower[col_band:col_alpha] = 0
         upper[col_band:col_alpha] = 1
+    for d in slack_devices:
+        spec = stock_delta_slack_specs[d]
+        lower[slack_col[d] : slack_col[d] + T] = spec.lower
+        upper[slack_col[d] : slack_col[d] + T] = spec.upper
+        cost[slack_col[d] : slack_col[d] + T] = spec.cost
 
-    # Per-subcommitment data: prices (objective), quantities and bounds
+    # Per-subcommitment data: prices (objective), quantities and bounds.
+    # Prices are constant down a commitment, so they come from the headers read once by prepare_scheduling_problem,
+    # rather than from indexing every frame again.
     down_price = np.zeros(C)
     up_price = np.zeros(C)
-    for c, df in enumerate(commitments):
-        down_price[c] = deviation_price(df, "downwards deviation price")
-        up_price[c] = deviation_price(df, "upwards deviation price")
+    for c, header in enumerate(commitment_headers):
+        down_price[c] = header_price(header, "downwards deviation price")
+        up_price[c] = header_price(header, "upwards deviation price")
     cost[col_cdown : col_cdown + C] = down_price
     cost[col_cup : col_cup + C] = up_price
 
@@ -417,6 +437,9 @@ def device_scheduler_highspy(  # noqa C901
         for dev in devs:
             idx0 += [col_down + dev * T, col_up + dev * T]
             val0 += [-b[0] / down_eff[dev, 0], -b[0] * up_eff[dev, 0]]
+            if dev in slack_col:
+                idx0.append(slack_col[dev])
+                val0.append(-b[0])
         rhs0 = b[0] * delta_sum[0] + a[0] * init
         rows.add_row(rhs0, rhs0, idx0, val0)
 
@@ -428,6 +451,9 @@ def device_scheduler_highspy(  # noqa C901
             for dev in devs:
                 idx_cols += [col_down + dev * T + js, col_up + dev * T + js]
                 val_cols += [-b[js] / down_eff[dev, js], -b[js] * up_eff[dev, js]]
+                if dev in slack_col:
+                    idx_cols.append(slack_col[dev] + js)
+                    val_cols.append(-b[js])
             rhs = b[js] * delta_sum[js]
             rows.add_uniform_rows(
                 rhs, rhs, np.column_stack(idx_cols), np.column_stack(val_cols)
@@ -518,20 +544,13 @@ def device_scheduler_highspy(  # noqa C901
     #   lb <= quantity + down_dev + up_dev - sum_over_group <= ub
     # where lb is 0 iff the commitment prices upwards deviations,
     # and ub is 0 iff it prices downwards deviations (one-sided otherwise).
-    def _active_rows(df: pd.DataFrame):
+    def _active_rows(c: int):
         """The commitment's active time steps and its row bounds.
 
-        A NaN quantity deactivates the commitment at that time step.
-        The Pyomo implementation maps such a quantity to -inf in its Param
-        and lets the resulting row (whose lower bound works out to +inf) be rejected by HiGHS;
-        dropping it here has the same effect.
+        Gathered while the commitments were split (see ``SubCommitmentHeader``):
+        a NaN quantity deactivates the commitment at that time step, the way the Pyomo implementation's -inf Param does.
         """
-        quantity = _column(df, "quantity")
-        jj = df["j"].to_numpy(dtype=np.int64)
-        active = ~(np.isnan(quantity) | (quantity == -infinity))
-        lb = 0.0 if "upwards deviation price" in df.columns else -infinity
-        ub = 0.0 if "downwards deviation price" in df.columns else infinity
-        return quantity[active], jj[active], lb, ub
+        return commitment_headers[c]["active rows"]
 
     def _add_commitment_rows(c, quantity, jj, lb, ub, devices, is_stock) -> None:
         """Bind commitment ``c`` to the summed flow or stock of ``devices``."""
@@ -566,14 +585,14 @@ def device_scheduler_highspy(  # noqa C901
             np.column_stack(val_cols),
         )
 
-    for c, df in enumerate(commitments):
+    for c in range(len(commitments)):
         groups = device_group_lookup.get(c, {})
         if not groups:
             continue
-        quantity, jj, lb, ub = _active_rows(df)
+        quantity, jj, lb, ub = _active_rows(c)
         if len(jj) == 0:
             continue
-        is_stock = df["class"].apply(lambda cl: cl == StockCommitment).all()
+        is_stock = commitment_headers[c]["class"] == StockCommitment
         for g, devices_in_group in groups.items():
             if not devices_in_group:
                 continue
@@ -583,23 +602,20 @@ def device_scheduler_highspy(  # noqa C901
     # or of its commodity's devices when it names a commodity.
     # A commitment that names devices is skipped here, being already bound per device group above;
     # binding it twice would over-constrain it.
-    for c, df in enumerate(commitments):
+    for c in range(len(commitments)):
         if device_group_lookup.get(c):
             continue
-        if df["class"].iloc[0] != FlowCommitment:
+        if commitment_headers[c]["class"] != FlowCommitment:
             continue
-        if "commodity" not in df.columns:
-            # Legacy behavior: no commodity, so sum over all devices.
+        commodity = commitment_headers[c]["commodity"]
+        if commodity is None:
+            # No commodity named (or none at all, the legacy case): sum over all devices.
             devices: object = range(D)
         else:
-            commodity = df["commodity"].iloc[0]
-            if pd.isna(commodity):
-                devices = range(D)
-            else:
-                devices = problem.commodity_devices.get(commodity, set())
-                if not devices:
-                    continue
-        quantity, jj, lb, ub = _active_rows(df)
+            devices = problem.commodity_devices.get(commodity, set())
+            if not devices:
+                continue
+        quantity, jj, lb, ub = _active_rows(c)
         if len(jj) == 0:
             continue
         _add_commitment_rows(c, quantity, jj, lb, ub, devices, is_stock=False)
@@ -667,6 +683,13 @@ def device_scheduler_highspy(  # noqa C901
     # ---------------------------------------------------------------
     h = highspy.Highs()
 
+    # The same options the Pyomo path applies for HiGHS solvers ("highspy" matches on "highs"),
+    # so the two backends cannot disagree on tolerances.
+    # Apply them before building the model: HiGHS prints its banner as soon as the model is first changed,
+    # so an output_flag set any later would not suppress it.
+    for option_name, option_value in solver_options("highspy").items():
+        h.setOptionValue(option_name, option_value)
+
     h.addVars(ncol, lower, upper)
     h.changeColsCost(ncol, np.arange(ncol, dtype=np.int32), cost)
 
@@ -689,11 +712,6 @@ def device_scheduler_highspy(  # noqa C901
     nrow, row_lower, row_upper, nnz, row_starts, a_index, a_value = rows.build()
     if nrow > 0:
         h.addRows(nrow, row_lower, row_upper, nnz, row_starts, a_index, a_value)
-
-    # The same options the Pyomo path applies for HiGHS solvers ("highspy" matches on "highs"),
-    # so the two backends cannot disagree on tolerances.
-    for option_name, option_value in solver_options("highspy").items():
-        h.setOptionValue(option_name, option_value)
 
     h.run()
 
@@ -737,6 +755,11 @@ def device_scheduler_highspy(  # noqa C901
     planned_costs = 0
     for c in range(C):
         planned_costs += subcommitment_costs[c]
+    slack_values = {
+        d: col_value[slack_col[d] : slack_col[d] + T] for d in slack_devices
+    }
+    for d in slack_devices:
+        planned_costs += float(np.dot(stock_delta_slack_specs[d].cost, slack_values[d]))
 
     planned_power = planned_power_per_device(ems_values, start, end, resolution)
 
@@ -749,7 +772,9 @@ def device_scheduler_highspy(  # noqa C901
     model.commitment_costs = aggregate_subcommitment_costs(
         subcommitment_costs, commitment_mapping, merged_constituents, deviations
     )
-    model.commodity_costs = aggregate_commodity_costs(commitments, subcommitment_costs)
+    model.commodity_costs = aggregate_commodity_costs(
+        commitment_headers, subcommitment_costs
+    )
     model.costs = planned_costs
     model.d = range(D)
     model.j = range(T)
@@ -764,6 +789,10 @@ def device_scheduler_highspy(  # noqa C901
     )
     model.device_power_sign = _IndexedVarView(
         {(d, j): float(sign_values[d, j]) for d in range(D) for j in range(T)}
+    )
+    model.sd = slack_devices
+    model.stock_delta_slack = _IndexedVarView(
+        {(d, j): float(slack_values[d][j]) for d in slack_devices for j in range(T)}
     )
 
     return planned_power, planned_costs, results, model

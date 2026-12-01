@@ -12,7 +12,8 @@ from importlib.abc import Loader
 from typing import Callable, Type
 import inspect
 from copy import deepcopy
-from traceback import print_tb
+from traceback import StackSummary, print_tb
+from types import TracebackType
 
 
 import click
@@ -44,6 +45,7 @@ from flexmeasures.data.schemas.scheduling import MultiSensorFlexModelSchema
 from flexmeasures.data.services.generator_results import (
     check_generator_results,
     describe_generator,
+    outputs_of_job_result,
     save_generator_results,
 )
 from flexmeasures.utils.time_utils import server_now
@@ -66,14 +68,14 @@ def load_custom_scheduler(scheduler_specs: dict | str) -> type:
 
     Example specs:
 
-    {
-        "module": "/path/to/module.py",  # or sthg importable, e.g. "package.module"
-        "class": "NameOfSchedulerClass",
-    }
+        {
+            "module": "/path/to/module.py",  # or sthg importable, e.g. "package.module"
+            "class": "NameOfSchedulerClass",
+        }
 
     or if the scheduler is already subclassing flexmeasures.Scheduler, simply:
 
-    "NameOfSchedulerClass"
+        "NameOfSchedulerClass"
 
     """
     if isinstance(scheduler_specs, dict):
@@ -971,10 +973,11 @@ def make_schedule(  # noqa: C901
     **scheduler_kwargs: dict,
 ) -> dict:
     """
-    This function computes a schedule. It returns a dict, empty on schedulers
-    that don't (yet) produce further analysis. If the scheduler produced soft
-    state-of-charge constraint analysis (see ``SchedulingJobResult``), the dict
-    instead holds that analysis under ``unresolved`` and ``resolved`` keys.
+    This function computes a schedule. It returns a dict (see ``SchedulingJobResult``),
+    which lists, per output sensor, the beliefs the schedule computed and those it recorded (under ``outputs``),
+    and the total of the beliefs computed (``num-beliefs``).
+    If the scheduler produced soft state-of-charge constraint analysis,
+    the dict also holds that analysis under ``unresolved`` and ``resolved`` keys, which are empty lists otherwise.
 
     It can be queued as a job (see create_scheduling_job).
     In that case, it will probably run on a different FlexMeasures node than where the job is created.
@@ -1100,6 +1103,9 @@ def make_schedule(  # noqa: C901
     )
     scheduling_result_dict: dict = SchedulingJobResult().to_dict()
     to_save = []
+    # On a dry run, nothing is saved, so the outputs say what was computed, and that none of it was saved.
+    dry_run_outputs = []
+    reaction_rules: dict = {}
     for result in consumption_schedule:
         if result.get("name") == SCHEDULING_RESULT_KEY:
             scheduling_result_dict = result["data"].to_dict()
@@ -1110,6 +1116,30 @@ def make_schedule(  # noqa: C901
             # and RQ saves a finishing job with include_meta=False,
             # so without an explicit save here the costs never reach Redis.
             rq_job.save_meta()
+            continue
+        if rq_job and result.get("name") == "commodity_costs":
+            rq_job.meta["scheduler_info"]["commodity_costs"] = result["data"]
+            rq_job.save_meta()
+            continue
+        if result.get("name") == "reaction_rule":
+            # Reaction rules are not stored as sensor data;
+            # they are kept in the job meta, so the schedule-serving API can include them in its response.
+            df = result["data"]
+            reaction_rules[result["sensor"].id] = {
+                "start": df.index[0].isoformat(),
+                "resolution": duration_isoformat(pd.to_timedelta(df.index.freq)),
+                "unit": result.get("unit", "MW"),
+                "retrigger-on-band-exit": result.get("retrigger_on_band_exit", True),
+                "react": df["react"].tolist(),
+                "reference": df["reference"].tolist(),
+                "band": [
+                    [
+                        [float(side) for side in power_range]
+                        for power_range in power_ranges
+                    ]
+                    for power_ranges in df["band"]
+                ],
+            }
             continue
         if "sensor" not in result:
             continue
@@ -1145,6 +1175,9 @@ def make_schedule(  # noqa: C901
         if not dry_run:
             to_save.append({"sensor": result["sensor"], "data": bdf})
         else:
+            dry_run_outputs.append(
+                {"sensor_id": result["sensor"].id, "n_computed": len(bdf), "n_rows": 0}
+            )
             # Report what would have been saved, in the same terms as a forecast dry run does:
             # the sensor, the number of beliefs, and the events they cover.
             event_range = (
@@ -1153,14 +1186,24 @@ def make_schedule(  # noqa: C901
                 else ""
             )
             print(
-                f"\nNot saving schedule for sensor `{bdf.sensor}` (ID {bdf.sensor.id}) to the database (because of --dry-run),"
+                f"\nNot recording schedule for sensor `{bdf.sensor}` (ID {bdf.sensor.id}) in the database (because of --dry-run),"
                 f" but this is what I computed ({len(bdf)} beliefs{event_range}):\n{bdf}"
             )
 
     # Saved the way every data generator's results are: all or nothing, and counting the beliefs actually saved,
-    # which leaves out beliefs that repeat what is already on record. On a dry run nothing is saved, so the count is 0.
+    # which leaves out beliefs that repeat what is already on record.
+    # Each output also counts the beliefs computed, so that saving none does not read as computing none.
     saved = save_generator_results(to_save) if to_save else []
-    scheduling_result_dict["num-beliefs"] = sum(entry["n_rows"] for entry in saved)
+    outputs = outputs_of_job_result(saved + dry_run_outputs)
+    scheduling_result_dict["outputs"] = outputs
+    # num-beliefs is the total of the beliefs computed, also on a dry run.
+    scheduling_result_dict["num-beliefs"] = sum(
+        output["num-computed-beliefs"] for output in outputs
+    )
+
+    if rq_job and reaction_rules:
+        rq_job.meta["reaction_rules"] = reaction_rules
+        rq_job.save_meta()
 
     if not dry_run:
         scheduler.persist_flex_model()
@@ -1179,9 +1222,14 @@ def find_scheduler_class(asset_or_sensor: Asset | Sensor) -> type:
     # Choose which algorithm to use  TODO: unify loading this into a func store concept
     # first try to look if there's a "custom-scheduler" defined
     if "custom-scheduler" in asset_or_sensor.attributes:
-        scheduler_specs = asset_or_sensor.attributes.get("custom-scheduler")
-        scheduler_class = load_custom_scheduler(scheduler_specs)
-        return scheduler_class
+        scheduler_name = asset_or_sensor.attributes.get("custom-scheduler")
+        # Attributes are editable by account members, so they may only name a registered scheduler (e.g. from a plugin).
+        # The module/class form would import or execute a module or file of their choosing.
+        if not isinstance(scheduler_name, str):
+            raise ValueError(
+                "The custom-scheduler attribute must be the name of a registered scheduler."
+            )
+        return load_custom_scheduler(scheduler_name)
 
     if isinstance(asset_or_sensor, Sensor):
         asset = asset_or_sensor.generic_asset
@@ -1196,7 +1244,9 @@ def find_scheduler_class(asset_or_sensor: Asset | Sensor) -> type:
     return scheduler_class
 
 
-def handle_scheduling_exception(job, exc_type, exc_value, traceback):
+def handle_scheduling_exception(
+    job, exc_type, exc_value, traceback: TracebackType | StackSummary | None
+):
     """
     Store exception as job meta data.
     """
@@ -1204,7 +1254,8 @@ def handle_scheduling_exception(job, exc_type, exc_value, traceback):
         "HANDLING RQ SCHEDULING WORKER EXCEPTION: %s:%s\n" % (exc_type, exc_value)
     )
 
-    print_tb(traceback)
+    if isinstance(traceback, TracebackType):
+        print_tb(traceback)
     store_job_exception(job, exc_type, exc_value)
 
 
