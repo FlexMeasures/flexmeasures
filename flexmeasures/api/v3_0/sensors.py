@@ -95,7 +95,9 @@ from flexmeasures.data.schemas.scheduling import (
 )
 from flexmeasures.data.schemas.units import UnitField
 from flexmeasures.data.services.sensors import get_sensor_stats
-from flexmeasures.data.services.automation_status import refresh_automation_statuses
+from flexmeasures.data.services.automation_status import (
+    commit_refreshed_automation_statuses,
+)
 from flexmeasures.data.services.automations import get_automations_involving_sensor
 from flexmeasures.data.services.sensors import delete_sensor as delete_sensor_and_data
 from flexmeasures.data.services.sensors import sensor_contains_data
@@ -2003,8 +2005,9 @@ class SensorAPI(FlaskView):
         delete_sensor_and_data(sensor)
         db.session.commit()
         # This comes after the commit, as working out a status may roll back the session.
-        refresh_automation_statuses(involved_automations)
-        db.session.commit()
+        commit_refreshed_automation_statuses(
+            involved_automations, after=f"sensor {id} was deleted"
+        )
         current_app.logger.info("Deleted sensor '%s'." % sensor_name)
         return {}, 204
 

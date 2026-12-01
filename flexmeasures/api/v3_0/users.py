@@ -23,7 +23,8 @@ from flexmeasures.data.queries.users import query_users_by_search_terms
 from flexmeasures.data.schemas.account import AccountSchema
 from flexmeasures.data.schemas.users import UserSchema
 from flexmeasures.data.services.automation_status import (
-    refresh_statuses_of_automations_run_by,
+    automations_run_by,
+    commit_refreshed_automation_statuses,
 )
 from flexmeasures.data.services.users import (
     reset_password,
@@ -536,8 +537,9 @@ class UserAPI(FlaskView):
         if any(k in user_data for k in ("active", "flexmeasures_roles", "username")):
             # Whether the automations that run as this user can run follows from their roles and whether they are active,
             # and their status names them. This comes after the commit, as working it out may roll back the session.
-            refresh_statuses_of_automations_run_by(user.id)
-            db.session.commit()
+            commit_refreshed_automation_statuses(
+                automations_run_by([user.id]), after=f"user {user.id} was edited"
+            )
         return user_schema.dump(user), 200
 
     @route("/<id>/password-reset", methods=["PATCH"])

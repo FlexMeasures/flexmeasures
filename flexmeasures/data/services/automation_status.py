@@ -11,7 +11,7 @@ So it is stored on the automation, and kept up to date:
 
 - after each run's dispatch (see `note_dispatch_queued` and `note_dispatch_failed`),
 - when the automation is created or edited,
-- when a user whom automations run as is changed or deleted (see `refresh_statuses_of_automations_run_by`),
+- when a user whom automations run as is changed or deleted (see `automations_run_by`),
 - and when a sensor an automation involves is deleted.
 
 What the status does not track is whether a run's jobs succeeded, which the run itself records.
@@ -23,6 +23,7 @@ from dataclasses import dataclass
 
 from flask import current_app
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 
 from flexmeasures.data import db
 from flexmeasures.data.models.automations import Automation, AutomationRun
@@ -149,15 +150,33 @@ def refresh_automation_statuses(automations: list[Automation]) -> None:
             )
 
 
-def refresh_statuses_of_automations_run_by(user_id: int) -> None:
-    """Refresh the status of the automations that run as a user, after that user was changed or deleted, without committing."""
-    refresh_automation_statuses(
-        list(
-            db.session.scalars(
-                select(Automation).filter_by(execution_user_id=user_id)
-            ).unique()
-        )
+def automations_run_by(user_ids: list[int]) -> list[Automation]:
+    """List the automations that run as any of these users."""
+    return list(
+        db.session.scalars(
+            select(Automation).filter(Automation.execution_user_id.in_(user_ids))
+        ).unique()
     )
+
+
+def commit_refreshed_automation_statuses(
+    automations: list[Automation], after: str
+) -> None:
+    """Refresh the status of several automations and commit them, after a change that was committed already.
+
+    A database error while doing so is logged and rolled back, rather than raised,
+    so that keeping statuses up to date never fails the change that set it off, nor what comes after it.
+
+    :param after: what happened, for the log, such as "user 12 was deactivated".
+    """
+    try:
+        refresh_automation_statuses(automations)
+        db.session.commit()
+    except SQLAlchemyError as exc:
+        db.session.rollback()
+        current_app.logger.warning(
+            f"Could not record the status of automations {[automation.id for automation in automations]} after {after}: {exc.__class__.__name__}: {exc}"
+        )
 
 
 def note_dispatch_queued(run: AutomationRun) -> None:
@@ -178,12 +197,15 @@ def note_dispatch_failed(run_id: int) -> None:
     The dispatch may have failed for a reason that says nothing about whether runs can start, such as Redis being down,
     so the status is worked out from the automation rather than read from the error.
     Call this once the failure itself was committed, as working out the status may roll back the session.
+    A database error while doing so is logged rather than raised (see `commit_refreshed_automation_statuses`),
+    so that it neither replaces the failure it follows nor keeps the critical-failure hooks from being called.
     """
     run = db.session.get(AutomationRun, run_id)
     if run is None or run.automation is None:
         return
-    refresh_automation_statuses([run.automation])
-    db.session.commit()
+    commit_refreshed_automation_statuses(
+        [run.automation], after=f"run {run_id} failed to dispatch"
+    )
 
 
 def serialize_automation_status(automation: Automation) -> dict[str, str | None]:

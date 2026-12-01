@@ -34,8 +34,8 @@ from flexmeasures.data.schemas import (
     SourceIdField,
 )
 from flexmeasures.data.services.automation_status import (
-    refresh_automation_statuses,
-    refresh_statuses_of_automations_run_by,
+    automations_run_by,
+    commit_refreshed_automation_statuses,
 )
 from flexmeasures.data.services.generic_assets import delete_asset
 from flexmeasures.data.services.users import find_user_by_email, delete_user
@@ -247,9 +247,10 @@ def delete_account(account: Account, force: bool):
     db.session.execute(delete(Account).filter_by(id=account.id))
     db.session.commit()
     # Automations of other organisations may run as one of these users, say a consultant's.
-    for user_id in deleted_user_ids:
-        refresh_statuses_of_automations_run_by(user_id)
-    db.session.commit()
+    commit_refreshed_automation_statuses(
+        automations_run_by(deleted_user_ids),
+        after=f"account {account_name} was deleted",
+    )
     done(f"Account {account_name} has been deleted.")
 
 
@@ -272,8 +273,9 @@ def delete_a_user(email: str, force: bool):
     user_id = the_user.id
     delete_user(the_user)
     db.session.commit()
-    refresh_statuses_of_automations_run_by(user_id)
-    db.session.commit()
+    commit_refreshed_automation_statuses(
+        automations_run_by([user_id]), after=f"user {user_id} was deleted"
+    )
 
 
 @fm_delete_data.command("asset")
@@ -748,8 +750,9 @@ def delete_sensor(
         delete_sensor_and_data(sensor)
     db.session.commit()
     # Their status says that their runs are now refused. This comes after the commit, as working it out may roll back the session.
-    refresh_automation_statuses(all_involved_automations)
-    db.session.commit()
+    commit_refreshed_automation_statuses(
+        all_involved_automations, after="sensors were deleted"
+    )
 
 
 app.cli.add_command(fm_delete_data)

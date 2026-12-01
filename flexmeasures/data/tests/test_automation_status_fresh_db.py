@@ -245,3 +245,34 @@ def test_cli_shows_why_runs_are_refused(app, fresh_db, forecast_automation):
     )
     assert details.exit_code == 0, details.output
     assert "Test Dummy User" in details.output.split("Status")[1]
+
+
+def test_a_status_check_breaking_the_session_does_not_hide_the_dispatch_failure(
+    app, fresh_db, forecast_automation, monkeypatch
+):
+    """A database error while working out the status must not replace the failure it follows, nor skip what comes after it, such as the critical-failure hooks."""
+    from flexmeasures.data.services import automation_status, automations
+
+    def break_the_session(automation):
+        # A failed flush leaves the session refusing to commit until it is rolled back.
+        automation.name = None
+        fresh_db.session.flush()
+
+    monkeypatch.setattr(
+        automation_status, "refresh_automation_status", break_the_session
+    )
+    hooked = []
+    monkeypatch.setattr(
+        automations,
+        "_dispatch_was_given_up",
+        lambda run: hooked.append(run.id) or False,
+    )
+    run = a_run(fresh_db, forecast_automation)
+
+    mark_automation_run_dispatch_failed(run.id, None, ConnectionError("Redis down"))
+
+    assert run.id in hooked
+    fresh_db.session.rollback()
+    assert (
+        fresh_db.session.get(AutomationRun, run.id).last_error_type == "ConnectionError"
+    )
