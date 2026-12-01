@@ -250,6 +250,18 @@ def tab_count(page: str, type_id: str) -> str:
     return match.group(1)
 
 
+def tab_open_at_first(page: str) -> str:
+    """The type whose tab and table the page is rendered with in front."""
+    tabs = re.findall(r'<button class="nav-link( active)?"[^>]*id="([\w-]+)-tab"', page)
+    panes = re.findall(
+        r'<div class="tab-pane fade( show active)?" id="([\w-]+)-tab-pane"', page
+    )
+    open_tabs = [type_id for active, type_id in tabs if active]
+    open_panes = [type_id for active, type_id in panes if active]
+    assert len(open_tabs) == 1 and open_tabs == open_panes, (open_tabs, open_panes)
+    return open_tabs[0]
+
+
 def test_the_page_renders_each_tab_with_the_count_of_its_first_listing(
     app, fresh_db, ingestion_plugin, ingestion_assets, setup_roles_users_fresh_db
 ):
@@ -266,8 +278,6 @@ def test_the_page_renders_each_tab_with_the_count_of_its_first_listing(
     child = [asset for asset in root.child_assets if asset.name != root.name][0]
     child.owner = user.account
     fresh_db.session.commit()
-    make_automation(fresh_db, root, sensors[0])
-    make_automation(fresh_db, child, sensors[1])
 
     def render(include_child_assets: bool) -> str:
         with app.test_request_context(f"/assets/{root.id}/automations"):
@@ -278,7 +288,14 @@ def test_the_page_renders_each_tab_with_the_count_of_its_first_listing(
             finally:
                 logout_user()
 
+    # An asset without automations opens on the first tab.
+    assert tab_open_at_first(render(include_child_assets=True)) == "forecasting"
+
+    make_automation(fresh_db, root, sensors[0])
+    make_automation(fresh_db, child, sensors[1])
     page = render(include_child_assets=True)
+    # The page opens on the first tab with automations in it, rather than on the empty Forecasts tab.
+    assert tab_open_at_first(page) == "mock-ingestion"
     assert tab_count(page, "mock-ingestion") == "2"
     assert tab_count(page, "scheduling") == "0"
     # The child asset's automation is not listed when the page lists the asset's own automations only.

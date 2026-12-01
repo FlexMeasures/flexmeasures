@@ -336,6 +336,7 @@ def automation_tabs_html(
         },
         automation_types_shown_at_first=set(shown_at_first),
         automation_counts_at_first=counts_at_first or {},
+        automation_type_open_at_first="forecasting",
     )
 
 
