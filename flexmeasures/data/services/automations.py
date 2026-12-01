@@ -3712,6 +3712,91 @@ def get_last_succeeded_at(automation: Automation) -> datetime | None:
     )
 
 
+def _get_latest_ended_run(automation: Automation) -> AutomationRun | None:
+    """Return the run of an automation that ended last, scheduled or on demand, leaving out runs canceled as it was deactivated, which say nothing about how it does."""
+    return db.session.scalars(
+        select(AutomationRun)
+        .where(
+            AutomationRun.automation_id == automation.id,
+            AutomationRun.execution_completed_at.is_not(None),
+            or_(
+                AutomationRun.last_error_type.is_(None),
+                AutomationRun.last_error_type != AUTOMATION_DEACTIVATED,
+            ),
+        )
+        .order_by(AutomationRun.execution_completed_at.desc())
+        .limit(1)
+    ).first()
+
+
+def get_upstream_warnings(
+    automation: Automation, upstream_ids: Collection[int]
+) -> list[dict[str, Any]]:
+    """Warn about the automations this one waits for that do not deliver what its runs need yet, to help start a chain.
+
+    Each of these upstream automations is warned about if:
+
+    - it is inactive ('inactive'), so the runs waiting for it go ahead without its results;
+    - its latest run did not succeed ('latest-run-failed'), so the runs waiting for it are skipped until it succeeds,
+      unless the dependency allows for failure;
+    - it never succeeded ('never-succeeded'), so the runs waiting for it go ahead without its results until it does.
+
+    An upstream automation whose failure is allowed for, and which succeeded before, is not warned about,
+    as going ahead on the results it last produced is what allowing for its failure asks for.
+    Nothing is run: running the chain up to this automation is left to the user (see `run_automation_chain`).
+
+    :param upstream_ids:    the upstream automations to look at, such as the ones just added as dependencies.
+    :returns:               for each upstream automation warned about, in the order of their IDs,
+                            its ID, name and asset, the problem, when it last succeeded (null if never) and a message saying what that means.
+    """
+    warnings = []
+    # Going by the upstream automations themselves, as the IDs on dependencies that were just set are only filled in once flushed.
+    for dependency in sorted(automation.dependencies, key=lambda d: d.upstream.id):
+        upstream = dependency.upstream
+        if upstream.id not in upstream_ids:
+            continue
+        label = f"{upstream.name} (automation {upstream.id})"
+        last_succeeded_at = get_last_succeeded_at(upstream)
+        latest_run = _get_latest_ended_run(upstream)
+        if not upstream.active:
+            problem = "inactive"
+            message = f"{label} is inactive, so this automation's runs go ahead without its results."
+        elif (
+            latest_run is not None
+            and latest_run.execution_state != "succeeded"
+            and not dependency.allow_failure
+        ):
+            problem = "latest-run-failed"
+            message = (
+                f"The latest run of {label} {_describe_unsuccessful_run(latest_run)},"
+                " so this automation's runs that wait for it are skipped until it succeeds."
+            )
+        elif last_succeeded_at is None:
+            problem = "never-succeeded"
+            if latest_run is None:
+                message = f"{label} has not run yet, so this automation's runs go ahead without its results until it first runs."
+            else:
+                message = f"{label} has not succeeded yet, so this automation's runs go ahead without its results until it does."
+        else:
+            continue
+        warnings.append(
+            {
+                "automation": upstream.id,
+                "name": upstream.name,
+                "asset": upstream.asset_id,
+                "asset-name": upstream.asset.name,
+                "problem": problem,
+                "last-succeeded-at": (
+                    last_succeeded_at.isoformat()
+                    if last_succeeded_at is not None
+                    else None
+                ),
+                "message": message,
+            }
+        )
+    return warnings
+
+
 def _new_on_demand_run(
     automation: Automation, scheduled_at: datetime, dispatch_state: str
 ) -> AutomationRun:
