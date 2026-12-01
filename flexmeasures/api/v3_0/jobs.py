@@ -342,8 +342,9 @@ class JobAPI(FlaskView):
         return response, status_code
 
     @route("/<uuid>/rerun", methods=["POST"])
-    @limit_triggers()
+    # Authenticate first, so that a refused request does not draw on any trigger budget.
     @auth_required()
+    @limit_triggers()
     @use_kwargs({"job_id": fields.Str(data_key="uuid", required=True)}, location="path")
     @as_json
     def rerun_job(self, job_id: str, **kwargs):
