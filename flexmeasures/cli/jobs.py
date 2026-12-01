@@ -8,6 +8,7 @@ import os
 import random
 import string
 import sys
+import time
 from datetime import datetime, timedelta
 from traceback import StackSummary
 from types import TracebackType
@@ -608,10 +609,12 @@ def _estimate_service_time(
     "direct_run",
     is_flag=True,
     default=False,
-    help="Call the job's function directly, in this process, rather than having a worker perform the job."
+    help="Perform the job in this process, rather than having a worker perform it, for debugging."
+    " The job's function can look up its own job, so the access checks of an automation's job apply."
     " The job's status, result and registries are left as they were (so a failed job stays failed, and can be inspected again),"
-    " but whatever the function itself does, such as saving a schedule, still happens."
-    " Exceptions are raised here, with their traceback, rather than handed to the queue's exception handler.",
+    " and so are the jobs that depend on it."
+    " An exception is raised here, with its traceback, rather than handed to the queue's exception handler, and the job's timeout does not apply."
+    " Whatever the function itself does, such as saving a schedule, still happens.",
 )
 def run_job(job_id: str, direct_run: bool = False):
     """
@@ -620,7 +623,7 @@ def run_job(job_id: str, direct_run: bool = False):
     We use the app context to find out which redis queues to use.
     The job is performed once, by a worker on the job's own queue,
     so that the queue's exception handler applies and the job's registries are updated on that same queue.
-    With --direct-run, the job's function is called directly instead, for debugging: see the option's help.
+    With --direct-run, the job is performed in this process instead, without a worker, for debugging: see the option's help.
     """
     try:
         job = Job.fetch(job_id, connection=app.redis_connection)
@@ -629,7 +632,7 @@ def run_job(job_id: str, direct_run: bool = False):
         raise click.Abort()
 
     if direct_run:
-        result = job.func(*job.args, **job.kwargs)
+        result = _perform_directly(job)
         click.echo(
             f"Job {job_id} finished (direct run; its status and registries are left as they were) with: {result}"
         )
@@ -647,6 +650,24 @@ def run_job(job_id: str, direct_run: bool = False):
     # The worker performs the job, records its outcome and hands failures to the queue's exception handler.
     work_on_rq(queue, exc_handler=get_exception_handler(job.origin), job=job)
     click.echo(f"Job {job_id} finished with: {job.return_value(refresh=True)}")
+
+
+def _perform_directly(job: Job):
+    """Perform a job in this process, without a worker, and return its result.
+
+    RQ's own `Job.perform` has the job's function find its job (see `rq.get_current_job`),
+    while it leaves the job's status, result and registries alone, as only a worker records those.
+    It also drops the job's expiry, which is put back afterwards, so that the job leaves Redis when it would have.
+    """
+    ttl = job.connection.ttl(job.key)
+    started = time.monotonic()
+    try:
+        return job.perform()
+    finally:
+        if ttl > 0:
+            # The job kept its key while it ran, so it expires right away if its time ran out meanwhile.
+            remaining = ttl - int(time.monotonic() - started)
+            job.connection.expire(job.key, max(remaining, 1))
 
 
 @fm_jobs.command("inspect-job")
