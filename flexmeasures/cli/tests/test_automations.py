@@ -3226,6 +3226,60 @@ def test_add_edit_and_show_automation_dependencies(
     assert fresh_db.session.get(Automation, downstream.id).dependencies == []
 
 
+def test_add_and_edit_automation_warn_about_upstream_automations_that_did_not_deliver_yet(
+    app, fresh_db, setup_dummy_data_fresh_db
+):
+    """Adding a dependency on an automation that has yet to run warns about it and says how to run the chain, without running it."""
+    from flexmeasures.cli.data_edit import edit_automation
+
+    runner = app.test_cli_runner()
+    sensor_id = setup_dummy_data_fresh_db[0]
+    for name in ("Upstream", "Other upstream"):
+        assert _add_hourly_automation(runner, sensor_id, name).exit_code == 0
+    upstream, other = (
+        fresh_db.session.scalars(select(Automation).filter_by(name=name)).one()
+        for name in ("Upstream", "Other upstream")
+    )
+
+    result = _add_hourly_automation(
+        runner, sensor_id, "Downstream", "--depends-on", str(upstream.id)
+    )
+    assert result.exit_code == 0, result.output
+    downstream = fresh_db.session.scalars(
+        select(Automation).filter_by(name="Downstream")
+    ).one()
+    assert (
+        f"Warning: Upstream (automation {upstream.id}) has not run yet,"
+        " so this automation's runs go ahead without its results until it first runs."
+    ) in result.output
+    assert (
+        f"flexmeasures jobs run-automation --automation {downstream.id} --with-upstream"
+        in result.output
+    )
+    assert fresh_db.session.scalars(select(AutomationRun)).all() == []
+
+    # Only an automation it newly waits for is warned about.
+    renamed = runner.invoke(
+        edit_automation, ["--id", str(downstream.id), "--name", "Renamed"]
+    )
+    assert renamed.exit_code == 0, renamed.output
+    assert "Warning" not in renamed.output
+    extended = runner.invoke(
+        edit_automation,
+        [
+            "--id",
+            str(downstream.id),
+            "--depends-on",
+            str(upstream.id),
+            "--depends-on",
+            str(other.id),
+        ],
+    )
+    assert extended.exit_code == 0, extended.output
+    assert f"Other upstream (automation {other.id})" in extended.output
+    assert f"Upstream (automation {upstream.id})" not in extended.output
+
+
 def test_run_automations_reports_what_it_reconciled(
     app, fresh_db, setup_dummy_data_fresh_db, monkeypatch
 ):

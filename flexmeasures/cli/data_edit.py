@@ -27,7 +27,10 @@ from flexmeasures.data.schemas.automations import (
     CronField,
 )
 from flexmeasures.data.schemas.times import TimezoneField
-from flexmeasures.data.services.automations import update_automation
+from flexmeasures.data.services.automations import (
+    get_upstream_warnings,
+    update_automation,
+)
 from flexmeasures.data.services.generic_assets import cross_account_parent_warning
 from flexmeasures.data.models.time_series import TimedBelief
 from flexmeasures.data.utils import save_to_db
@@ -38,6 +41,7 @@ from flexmeasures.cli.utils import (
     DeprecatedOptionsCommand,
     abort,
     assemble_automation_dependencies,
+    echo_upstream_warnings,
     validate_rate_limit_cli,
 )
 from flexmeasures.utils.flexmeasures_inflection import pluralize
@@ -163,6 +167,8 @@ def edit_automation(
         dependencies = assemble_automation_dependencies(depends_on, allow_failure_of)
     else:
         dependencies = None
+    # Only the automations it newly waits for are warned about, so that editing a chained automation does not repeat the warning.
+    waited_for = {dependency.upstream_id for dependency in automation.dependencies}
     try:
         changes = update_automation(
             automation,
@@ -185,6 +191,17 @@ def edit_automation(
     click.secho(
         f"Successfully updated automation '{automation.name}' (ID: {automation.id}): {'; '.join(changes)}.",
         **MsgStyle.SUCCESS,
+    )
+    echo_upstream_warnings(
+        automation.id,
+        get_upstream_warnings(
+            automation,
+            [
+                dependency.upstream.id
+                for dependency in automation.dependencies
+                if dependency.upstream.id not in waited_for
+            ],
+        ),
     )
 
 
