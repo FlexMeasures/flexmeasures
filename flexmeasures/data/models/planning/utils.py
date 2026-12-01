@@ -444,9 +444,7 @@ def process_time_series_segments(
     # Resolve overlaps using the specified method
     if resolve_overlaps == "first":
         # Use backfill to fill NaNs with the first non-NaN value
-        time_series = (
-            time_series_segments.astype(float).fillna(method="bfill", axis=1).iloc[:, 0]
-        )
+        time_series = time_series_segments.astype(float).bfill(axis=1).iloc[:, 0]
     else:
         # Use the specified method to resolve overlaps (e.g., mean, max)
         time_series = getattr(time_series_segments, resolve_overlaps)(axis=1)
