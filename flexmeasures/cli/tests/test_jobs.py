@@ -115,6 +115,30 @@ def test_run_job_performs_the_job_exactly_once(app, clean_job_redis, clean_call_
     assert f"Job {job.id} finished with: 1" in result.output
 
 
+def test_run_job_with_direct_run_calls_the_function_and_leaves_the_job_as_it_was(
+    app, clean_job_redis, clean_call_record
+):
+    """With --direct-run, the job's function runs once in this process, and the job itself stays queued."""
+    from flexmeasures.cli.jobs import fm_jobs
+    from rq.job import Job
+
+    runner = app.test_cli_runner()
+
+    with app.app_context():
+        job = app.queues["scheduling"].enqueue(record_call)
+
+    result = runner.invoke(fm_jobs, ["run-job", "--job", job.id, "--direct-run"])
+    assert result.exit_code == 0, result.output
+
+    assert CALLS == ["called"], f"Job function ran {len(CALLS)} time(s)."
+    assert f"Job {job.id} finished (direct run" in result.output
+    assert "with: 1" in result.output
+    with app.app_context():
+        job = Job.fetch(job.id, connection=app.redis_connection)
+        assert job.get_status() == "queued"
+        assert job.id in app.queues["scheduling"].job_ids
+
+
 def test_run_job_uses_the_queue_the_job_belongs_to(app, clean_job_redis):
     """A failing forecasting job should be handled by the forecasting queue's exception handler.
 

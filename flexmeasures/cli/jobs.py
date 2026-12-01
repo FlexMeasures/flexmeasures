@@ -603,19 +603,37 @@ def _estimate_service_time(
     required=True,
     help="Job UUID of the job you want to run.",
 )
-def run_job(job_id: str):
+@click.option(
+    "--direct-run",
+    "direct_run",
+    is_flag=True,
+    default=False,
+    help="Call the job's function directly, in this process, rather than having a worker perform the job."
+    " The job's status, result and registries are left as they were (so a failed job stays failed, and can be inspected again),"
+    " but whatever the function itself does, such as saving a schedule, still happens."
+    " Exceptions are raised here, with their traceback, rather than handed to the queue's exception handler.",
+)
+def run_job(job_id: str, direct_run: bool = False):
     """
     Run a single job, on the queue it was enqueued to.
 
     We use the app context to find out which redis queues to use.
     The job is performed once, by a worker on the job's own queue,
     so that the queue's exception handler applies and the job's registries are updated on that same queue.
+    With --direct-run, the job's function is called directly instead, for debugging: see the option's help.
     """
     try:
         job = Job.fetch(job_id, connection=app.redis_connection)
     except NoSuchJobError:
         click.secho(f"Job {job_id} not found.", **MsgStyle.ERROR)
         raise click.Abort()
+
+    if direct_run:
+        result = job.func(*job.args, **job.kwargs)
+        click.echo(
+            f"Job {job_id} finished (direct run; its status and registries are left as they were) with: {result}"
+        )
+        return
 
     try:
         queue = parse_queue_list(job.origin)[0]
