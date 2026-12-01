@@ -2914,11 +2914,15 @@ class RunUserLacksAccess(Forbidden):
     """An edit refused because the user whom the automation runs as could not run the edited definition.
 
     The refusal itself is kept apart from how to take over the runs, which the API and the edit form each say in their own way.
+    The reason names the kind of refusal for machines, as `RunsRefused` does.
     """
 
-    def __init__(self, refusal: str, editor: str):
+    def __init__(
+        self, refusal: str, editor: str, reason: str = "run-user-lacks-access"
+    ):
         super().__init__()
         self.refusal = refusal
+        self.reason = reason
         self.api_message = (
             f"{refusal} Send run-as-me to have it run as you, {editor}, instead."
         )
@@ -3320,6 +3324,7 @@ def _check_run_user_access(automation: Automation, prepared: PreparedAutomation)
             f"You cannot change this automation while it runs as {describe_run_user(automation.execution_user_id)},"
             " who is missing or inactive.",
             editor,
+            reason="run-user-inactive",
         )
     kept_sensor_ids = current_sensor_ids(automation)
     for role, permission, _, _ in SENSOR_ROLES:

@@ -170,6 +170,16 @@ def test_the_edit_form_words_a_refusal_for_the_run_user_its_own_way(assert_js):
         };
         eq("the form points at its checkbox", page.editRefusalText(refused),
            "You cannot change this automation, because ... Tick Run as me and save again to take over.");
+        const inactive = {
+            status: 403,
+            responseJSON: {
+                message: "You cannot change this automation while it runs as user 9, who is missing or inactive. Send run-as-me ...",
+                reason: "run-user-inactive",
+                refusal: "You cannot change this automation while it runs as user 9, who is missing or inactive.",
+            },
+        };
+        eq("so does a refusal because the run user is inactive", page.editRefusalText(inactive),
+           "You cannot change this automation while it runs as user 9, who is missing or inactive. Tick Run as me and save again to take over.");
         const other = {status: 403, responseText: JSON.stringify({message: "You cannot request this."}), responseJSON: {message: "You cannot request this."}};
         eq("any other refusal is shown as the API says it", page.editRefusalText(other), "You cannot request this.");
     """))

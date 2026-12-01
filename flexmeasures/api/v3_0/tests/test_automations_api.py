@@ -2199,7 +2199,10 @@ def test_patch_automation_refused_for_the_run_user_unless_taken_over(
         f" Send run-as-me to have it run as you, Test Prosumer User 2 (user {requesting_user.id}), instead."
     )
     # A client with its own way to take over recognises the refusal, and can say it without the API's hint.
-    assert response.json["reason"] == "run-user-lacks-access"
+    # The reason is the one the automation's status gives.
+    assert response.json["reason"] == (
+        "run-user-lacks-access" if run_user else "run-user-inactive"
+    )
     assert message.startswith(response.json["refusal"])
     assert "run-as-me" not in response.json["refusal"]
     if run_user:
@@ -2334,6 +2337,46 @@ def test_trigger_automation_refused_for_the_run_user(
     assert run.dispatch_state == "failed"
     assert refusal in run.last_error_message
     assert "run-as-me" not in run.last_error_message
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user_2@seita.nl"], indirect=True
+)
+def test_trigger_automation_refused_for_an_inactive_run_user(
+    app,
+    db,
+    add_battery_assets,
+    setup_roles_users,
+    requesting_user,
+):
+    """A run on demand refused because the user the automation runs as was deactivated gives the reason the automation's status gives."""
+    from flexmeasures.data.models.user import User
+
+    battery = add_battery_assets["Test battery"]
+    with app.test_client() as client:
+        created = _post_forecast_automation(client, battery, battery.sensors[0].id, {})
+    automation = db.session.get(Automation, created["id"])
+    # Another user than the one requesting the run, who would be logged out along with it.
+    run_user = db.session.get(User, setup_roles_users["Test Dummy User"])
+    automation.execution_user_id = run_user.id
+    run_user.active = False
+    db.session.commit()
+
+    with app.test_client() as client:
+        response = client.post(
+            url_for(
+                "AssetAPI:trigger_automation",
+                id=battery.id,
+                automation_id=automation.id,
+            )
+        )
+    assert response.status_code == 403, response.json
+    assert response.json["reason"] == "run-user-inactive"
+    assert response.json["refusal"].endswith("who is missing or inactive.")
+    db.session.expire_all()
+    assert (
+        db.session.get(Automation, automation.id).status_reason == "run-user-inactive"
+    )
 
 
 @pytest.mark.parametrize(

@@ -1707,11 +1707,17 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     });
   }
 
+  /* Whether the API refused something for the user the automation runs as, which taking the automation over solves. */
+  function refusedForRunUser(xhr) {
+    const reason = xhr.responseJSON?.reason;
+    return xhr.status === 403 && (reason === "run-user-inactive" || reason === "run-user-lacks-access");
+  }
+
   /* Why an edit was refused, as the edit form says it.
      A refusal for the user the automation runs as tells API clients to send run-as-me, while the form has a checkbox for that. */
   function editRefusalText(xhr) {
     const response = xhr.responseJSON;
-    if (xhr.status === 403 && response?.reason === "run-user-lacks-access") {
+    if (refusedForRunUser(xhr)) {
       return `${response.refusal} Tick Run as me and save again to take over.`;
     }
     return apiError(xhr, "Could not update the automation.");
@@ -2261,7 +2267,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         error: function (xhr) {
           // The API tells its clients to send run-as-me, while on this page that is the Run as me box in the edit form.
           const response = xhr.responseJSON;
-          const reason = xhr.status === 403 && response?.reason === "run-user-lacks-access"
+          const reason = refusedForRunUser(xhr)
             ? `${response.refusal.replace(/\.+$/, "")}. Open Edit, tick Run as me and save to take it over`
             : automationAjaxErrorMessage(xhr);
           showAutomationsError(`Could not run automation ${automationId}: ${reason}.`);
