@@ -694,7 +694,18 @@ def test_get_sources_filtered_by_data_generator(
     assert ids("aggregatorreporter") == {summed_forecasts.id}
     assert ids("Forecaster") == {forecaster.id}
     assert ids("UninstalledReporter") == {uninstalled.id}
-    assert ids("NoSuchGenerator") == set()
+    # an installed data generator that computed none of these sources lists none, rather than being refused
+    assert ids("ProfitOrLossReporter") == set()
+
+    # a name that neither an installed data generator nor any source has, such as a typo, is refused
+    response = client.get(
+        url_for("SourceAPI:index"), query_string={"data-generator": "nonsense"}
+    )
+    assert response.status_code == 422, response.json
+    assert (
+        "Unknown data generator 'nonsense': no installed data generator or existing source has that name."
+        in str(response.json["message"])
+    )
 
     # the source type alone cannot tell them apart
     assert {forecaster.id, summed_forecasts.id} <= ids(type="forecaster")

@@ -37,7 +37,7 @@ v3.0-38 | December xx, 2026
 - `POST /assets/(id)/automations/(id)/trigger <../api/v3_0.html#post--api-v3_0-assets-id-automations-automation-id-trigger>`_ answers ``403`` with the same ``reason`` and ``refusal`` when the user the automation runs as may not run it.
 - Automation responses include ``runs-as``, the user whose access every run checks (null for an automation set up through the CLI).
 - `GET /assets/(id)/automations/(id) <../api/v3_0.html#get--api-v3_0-assets-id-automations-automation-id>`_ answers anyone who may read the asset, also where the automation involves a sensor they may not read; such a sensor is listed with its ID only, with ``readable`` false.
-- ``GET /api/v3_0/sources`` accepts ``data-generator``, listing only the sources whose data generator is of the named class or a subclass of it, matched case-insensitively, whatever their type: ``data-generator=AggregatorReporter`` lists the sums, also those saved as forecasts, and ``data-generator=Reporter`` every report.
+- ``GET /api/v3_0/sources`` accepts ``data-generator``, listing only the sources whose data generator is of the named class or a subclass of it, matched case-insensitively, whatever their type: ``data-generator=AggregatorReporter`` lists the sums, also those saved as forecasts, and ``data-generator=Reporter`` every report. A name that is neither an installed data generator nor the model of a source the user can list, such as a typo, is refused with a ``422``.
 
 v3.0-37 | November 29, 2026
 """"""""""""""""""""""""""""
