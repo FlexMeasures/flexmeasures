@@ -78,11 +78,16 @@ This parameterizes the computation (from which sensors does data come from, whic
 .. note::
     In addition to filtering by specific data source IDs (``source`` / ``sources``), reporter input data can be filtered using:
 
-    - ``source_types``: list of source type names to include (e.g. ``["forecaster", "scheduler"]``)
-    - ``exclude_source_types``: list of source type names to exclude
-    - ``account_id``: list of account IDs to include only data from sources belonging to those accounts (a data source belongs to the organisation it records for, whether a user or a forecaster, scheduler or reporter recorded the data: see :ref:`data_source_filters`)
+    - ``source-types``: list of source type names to include (e.g. ``["forecaster", "scheduler"]``)
+    - ``exclude-source-types``: list of source type names to exclude
+    - ``source-account-ids``: list of organisation IDs, to include only data from sources belonging to those organisations (a data source belongs to the organisation it records for, whether a user or a forecaster, scheduler or reporter recorded the data: see :ref:`data_source_filters`)
 
     These correspond to the same filters available on ``Sensor.search_beliefs``.
+
+.. note::
+    The fields of an input entry are spelled in kebab-case, such as ``source-types`` and ``most-recent-beliefs-only``.
+    Up to v1.1, they were spelled in snake_case (``source_types``), which is still accepted, so existing reports and automations keep working.
+    An input entry giving a field in both spellings is refused.
 
 .. note::
     An input entry can also clean the readings it asks for, before the report is computed, with the same ``lower``, ``upper`` and ``snap`` fields a forecaster's regressors and a flex-config sensor reference take (see :ref:`data_cleaning_on_input`).
@@ -248,8 +253,8 @@ and parameters that read only the forecasts of each house
 
     {
         "input": [
-            {"sensor": 11, "source_types": ["forecaster"]},
-            {"sensor": 12, "source_types": ["forecaster"]}
+            {"sensor": 11, "source-types": ["forecaster"]},
+            {"sensor": 12, "source-types": ["forecaster"]}
         ],
         "output": [
             {"sensor": 10}
