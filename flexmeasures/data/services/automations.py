@@ -57,6 +57,11 @@ from flexmeasures.data.queries.generic_assets import (
     asset_is_in_subtree,
     descendants_cte,
 )
+from flexmeasures.data.services.automation_status import (
+    note_dispatch_failed,
+    note_dispatch_queued,
+    refresh_automation_status,
+)
 from flexmeasures.data.services.utils import failed_job_reason
 from flexmeasures.data.services.data_generators import (
     annotation_sources,
@@ -1065,6 +1070,7 @@ def mark_automation_run_dispatch_queued(
     run.claim_owner = None
     run.claim_expires_at = None
     _finish_attempt(attempt, "queued", run.queued_job_count)
+    note_dispatch_queued(run)
     db.session.commit()
 
 
@@ -1094,6 +1100,8 @@ def mark_automation_run_dispatch_failed(
     run.claim_expires_at = _now_utc() + _retry_delay(run.attempt_count)
     _finish_attempt(attempt, run.dispatch_state, queued_count, error)
     db.session.commit()
+    # Only now, as working out the status may roll back the session, which would lose the record of the failure.
+    note_dispatch_failed(run.id)
     if _dispatch_was_given_up(run):
         # No runner will pick this occurrence up again, so this is the moment FlexMeasures gives up on dispatching it:
         # only scheduled forecasts and schedules are dispatched again, and only while they have attempts left (see `get_dispatchable_automation_runs`).
@@ -2872,6 +2880,7 @@ def create_automation(
         automation.execution_user_id = _current_user_id()
     if dependencies:
         set_automation_dependencies(automation, dependencies, origin=origin)
+    refresh_automation_status(automation)
     return automation, warnings
 
 
@@ -3585,6 +3594,8 @@ def update_automation(
             automation.asset,
             f"Updated automation '{automation.name}' ({automation.id}): {'; '.join(changes)}. Via {origin}.",
         )
+    # An edit is also how a refused automation gets fixed (say, by taking over its runs), so its status is worked out anew.
+    refresh_automation_status(automation)
     return changes + dependency_changes
 
 
