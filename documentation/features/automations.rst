@@ -227,8 +227,9 @@ Plugin schemas validate configuration and parameters, and unknown fields are rej
 Run a worker for the queue declared by the handler, in addition to the automation dispatcher.
 
 The UI lists registered plugin types in their own tabs and shows their parameters, data source, input sensors, output sensors and recent jobs.
-Existing actions, including editing recurrence, activation, deletion and *Run now*, also apply to these automations.
-Creation forms for plugin types are a follow-up: use the CLI or API to create them for now.
+Existing actions, including editing recurrence, activation, deletion, *Copy* and *Run now*, also apply to these automations.
+The *New automation* form offers each installed plugin type under *Plugin types*.
+Fill in its configuration and parameters as JSON, or pick an existing data source of that type; the plugin's generator is used, so the form asks for no data generator.
 
 API-created automations remember the user who created them.
 The dispatcher and worker recheck that the user is active and can write to the output sensors.
@@ -343,7 +344,8 @@ Rather than staggering their cron strings and hoping the first one finishes in t
 
 Each run of the waiting automation then waits for the latest run of automation 7 that is due at or before its own scheduled time.
 It queues its jobs as soon as that run has ended successfully, and is *skipped* if it failed, so that it never computes on input that was never produced.
-A skipped run says which upstream run it was skipped for, and anything waiting for a skipped run is skipped, too.
+A skipped run says which upstream run it was skipped for, and anything waiting for a skipped run is skipped, too,
+unless a runner's catch-up bound skipped it (see below).
 A job that gets killed cannot report how it ended, so the runner looks that up in Redis on each tick: its run counts as failed, rather than leaving what waits for it waiting forever.
 To have a run go ahead even when the run it waits for failed, also pass ``--allow-failure-of 7``.
 
@@ -424,6 +426,25 @@ Use one dispatcher for a deployment; the Docker Compose service already runs the
 Each due automation then queues its jobs.
 If the runner misses runs, because it was down or overloaded, it catches up when it resumes: it queues only the latest missed run of each automation, rather than replaying stale ones.
 Timing parameters that default to the run time are resolved when that catch-up run is queued, so it produces a current forecast, schedule or report.
+
+When restarting a runner after a long outage, catching up on every automation may not be wanted.
+To bound how old a missed run may be to still be caught up, pass ``--max-catchup`` with a number of minutes.
+A missed run scheduled longer ago than that is skipped: it is recorded as a skipped run, saying why, without queueing any jobs, and the automation resumes on its next scheduled run.
+The same goes for an older run which a runner left before it queued any of its jobs, such as a forecast or schedule run whose runner went down after claiming it.
+A run which already queued some of its jobs is left to queue the rest, so that it does not stay half done.
+The runs of a critical automation are never skipped this way: they are caught up however old they are, as your organisation counts on them.
+A run waiting for a run skipped this way goes ahead on the results the skipped automation already has, as for one that was deactivated:
+not catching up was a choice, so it is no reason to skip what waits for it.
+The bound counts real minutes, so a 02:30 run is 75 minutes old at 02:45 on the night the clock goes back.
+
+.. code-block:: bash
+
+    flexmeasures jobs run-automations --max-catchup 60  # only catch up on runs missed in the last hour
+
+The bound suits restarting a runner, more than running it from cron.
+A tick that comes late, after a crashed tick, a slow cron or a database restart, would skip the run it was due to queue,
+so an hourly automation would wait an hour for its next run.
+If you keep the bound in the cron line, give it a few minutes, rather than 0.
 
 Each scheduled run a runner picks up is recorded durably, so a queueing attempt which fails can be retried without duplicating the jobs it already created.
 See :ref:`automation_runs`.

@@ -64,6 +64,7 @@ from flexmeasures.data.services.data_generators import (
     check_sensor_access,
     resolve_data_generator_sensors,
 )
+from flexmeasures.utils.flexmeasures_inflection import pluralize
 from flexmeasures.utils.time_utils import apply_offset_chain, get_timezone, server_now
 
 AUTOMATION_RUN_CLAIM_LEASE = timedelta(minutes=10)
@@ -123,6 +124,8 @@ AUTOMATION_RUN_RESUMABLE_DISPATCH_STATES = (
 # The jobs of other types, such as reports and plugin types, take a fresh ID on every dispatch,
 # so retrying one could queue the same work twice; such a run is recorded and reported, but left where it failed.
 AUTOMATION_RUN_RETRIED_TYPES = ("forecasting", "scheduling")
+# The error type of a run skipped for being older than a runner's catch-up bound (see `skip_stale_automation_runs`).
+MISSED_RUN_TOO_OLD = "MissedRunTooOld"
 
 
 @dataclass(frozen=True)
@@ -249,14 +252,11 @@ def _finish_attempt(
         attempt.error_message = str(error)
 
 
-def claim_due_automation_run(
-    due_automation: DueAutomation,
-    owner: str | None = None,
-    lease: timedelta = AUTOMATION_RUN_CLAIM_LEASE,
-) -> ClaimedAutomationRun | None:
-    """Atomically claim a newly due occurrence and create its durable run."""
-    owner = owner or _runner_owner()
-    now = _now_utc()
+def _advance_cursor(due_automation: DueAutomation) -> bool:
+    """Move the automation's cursor to the due run, unless another runner or an edit got there first.
+
+    The caller commits, or rolls back if this returns False.
+    """
     if due_automation.expected_cursor is None:
         cursor_matches = Automation.cursor.is_(None)
     else:
@@ -274,7 +274,18 @@ def claim_due_automation_run(
         .values(cursor=due_automation.scheduled_at)
         .execution_options(synchronize_session=False)
     )
-    if result.rowcount != 1:
+    return result.rowcount == 1
+
+
+def claim_due_automation_run(
+    due_automation: DueAutomation,
+    owner: str | None = None,
+    lease: timedelta = AUTOMATION_RUN_CLAIM_LEASE,
+) -> ClaimedAutomationRun | None:
+    """Atomically claim a newly due occurrence and create its durable run."""
+    owner = owner or _runner_owner()
+    now = _now_utc()
+    if not _advance_cursor(due_automation):
         db.session.rollback()
         return None
 
@@ -350,6 +361,71 @@ def claim_existing_automation_run(
     attempt = _new_attempt(claimed_run, owner, now)
     db.session.commit()
     return ClaimedAutomationRun(run=claimed_run, attempt=attempt)
+
+
+def skip_stale_automation_runs(
+    max_catchup: timedelta,
+    now: datetime | None = None,
+    owner: str | None = None,
+) -> list[AutomationRun]:
+    """Skip the runs scheduled more than ``max_catchup`` before ``now`` which have not queued any job yet.
+
+    These are an automation's latest missed run, and a run whose dispatch a runner left unfinished before queueing anything.
+    Each is recorded as a 'skipped' run, saying why, so that it shows up with the automation's runs,
+    and whatever waits for it knows it will not deliver.
+    The automation's cursor moves past a skipped missed run, so it is not caught up later either,
+    and the automation resumes on its next scheduled run.
+    A zero ``max_catchup`` skips every missed run, and keeps only the run scheduled for this very minute.
+
+    A run that already queued some of its jobs is left to queue the rest, so that it does not stay half done.
+    Runs on demand are asked for, so they are never skipped.
+    Neither are the runs of a critical automation, which are caught up however old they are,
+    as an organisation counts on what it produces.
+
+    :returns: The runs that were skipped.
+    """
+    if now is None:
+        now = _now_utc()
+    now = floor_to_minute(now)
+    oldest_allowed = now - max_catchup
+    minutes = pluralize(
+        "minute", max_catchup // timedelta(minutes=1), include_count=True
+    )
+    reason = f"Skipped: it was missed, and is more than {minutes} old, the most a runner catches up (--max-catchup)."
+    skipped = []
+    for due_automation in get_due_automations(now):
+        if (
+            due_automation.scheduled_at >= oldest_allowed
+            or due_automation.automation.critical
+        ):
+            continue
+        claimed = claim_due_automation_run(due_automation, owner=owner)
+        if claimed is not None:
+            skipped.append(_end_skipped_run(claimed, MISSED_RUN_TOO_OLD, reason))
+
+    unfinished_runs = db.session.scalars(
+        select(AutomationRun)
+        .join(Automation)
+        .where(
+            Automation.active.is_(True),
+            Automation.critical.is_(False),
+            AutomationRun.trigger == "schedule",
+            AutomationRun.automation_type.in_(AUTOMATION_RUN_RETRIED_TYPES),
+            AutomationRun.dispatch_state.in_(AUTOMATION_RUN_RESUMABLE_DISPATCH_STATES),
+            AutomationRun.dispatch_completed_at.is_(None),
+            AutomationRun.first_enqueued_at.is_(None),
+            # A run which used up its attempts failed for good, and is left for monitoring to report.
+            AutomationRun.attempt_count < AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS,
+            AutomationRun.scheduled_at < oldest_allowed,
+            _claim_is_available(now),
+        )
+        .order_by(AutomationRun.scheduled_at, AutomationRun.id)
+    ).all()
+    for run in unfinished_runs:
+        claimed = claim_existing_automation_run(run, owner=owner)
+        if claimed is not None:
+            skipped.append(_end_skipped_run(claimed, MISSED_RUN_TOO_OLD, reason))
+    return skipped
 
 
 def get_dispatchable_automation_runs(
@@ -480,8 +556,11 @@ def _upstream_run_state(run: AutomationRun) -> str:
     A run that was skipped, or canceled, did not deliver what the runs waiting for it need, so it counts as failed.
     So does a run whose dispatch was given up, as it will never end otherwise.
     A run canceled as its automation was deactivated counts as 'not-scheduled', as if the automation had been inactive at that time.
+    So does a run skipped for being older than a runner's catch-up bound (see `skip_stale_automation_runs`):
+    the operator chose not to catch up on it, which is no reason to stop what waits for it,
+    so a run waiting for it goes ahead on the results the upstream automation already has.
     """
-    if run.last_error_type == AUTOMATION_DEACTIVATED:
+    if run.last_error_type in (AUTOMATION_DEACTIVATED, MISSED_RUN_TOO_OLD):
         return "not-scheduled"
     if run.execution_completed_at is not None:
         return "succeeded" if run.execution_state == "succeeded" else "failed"
@@ -604,14 +683,14 @@ def check_upstream_runs(run: AutomationRun) -> tuple[str, list[dict[str, Any]]]:
     return _upstream_verdict(found), found
 
 
-def _format_due_at(upstream: Automation, due_at: datetime) -> str:
-    """Write a time on an upstream automation's own clock, for a message."""
+def format_automation_time(automation: Automation, moment: datetime) -> str:
+    """Write a time on an automation's own clock, for a message, so that an operator recognises the run."""
     try:
-        return due_at.astimezone(ZoneInfo(upstream.timezone)).strftime(
+        return moment.astimezone(ZoneInfo(automation.timezone)).strftime(
             "%Y-%m-%d %H:%M %Z"
         )
     except ZoneInfoNotFoundError:
-        return due_at.isoformat()
+        return moment.isoformat()
 
 
 def _summarize_upstream_run(
@@ -631,7 +710,9 @@ def _summarize_upstream_run(
         return "An automation that no longer exists did not run."
     label = f"{upstream.name} (automation {upstream.id}"
     label += f", run {upstream_run.id})" if upstream_run is not None else ")"
-    due = f" at {_format_due_at(upstream, due_at)}" if due_at is not None else ""
+    due = (
+        f" at {format_automation_time(upstream, due_at)}" if due_at is not None else ""
+    )
     if upstream_run is None:
         return _summarize_missing_upstream_run(upstream, label, state, due)
     if due_at is not None and upstream_run.scheduled_at > due_at:
@@ -641,6 +722,8 @@ def _summarize_upstream_run(
     if state == "pending":
         return f"{label} has yet to end."
     if state == "not-scheduled":
+        if upstream_run.last_error_type == MISSED_RUN_TOO_OLD:
+            return f"{label} was skipped as older than a runner's catch-up bound, so it is not waited for."
         return f"{label} was deactivated while its run waited."
     # The run ended without delivering what the waiting run needs (see `_upstream_run_state`).
     return f"{label} {_describe_unsuccessful_run(upstream_run)}."
@@ -752,19 +835,17 @@ def _hold_automation_run(
     }
 
 
-def _skip_automation_run(
-    claimed_run: ClaimedAutomationRun, found: list[dict[str, Any]]
-) -> dict[str, Any]:
-    """End a run without queueing any jobs, as an upstream run it waits for did not succeed."""
+def _end_skipped_run(
+    claimed_run: ClaimedAutomationRun, error_type: str, reason: str
+) -> AutomationRun:
+    """End a claimed run without queueing any jobs, recording why, and let go of what waits for it."""
     run = claimed_run.run
     now = _now_utc()
-    # Only the upstream runs whose failure is not allowed for are why the run is skipped.
-    reason = f"Skipped: {_describe_upstream_runs([upstream for upstream in found if not upstream['allow-failure']], ('failed', 'passed-over'))}"
     run.dispatch_state = "queued"
     run.dispatch_completed_at = now
     run.execution_state = "skipped"
     run.execution_completed_at = now
-    run.last_error_type = "UpstreamRunFailed"
+    run.last_error_type = error_type
     run.last_error_message = reason
     run.claim_owner = None
     run.claim_expires_at = None
@@ -772,6 +853,16 @@ def _skip_automation_run(
     db.session.commit()
     # Whatever waits for this run cannot have its input either.
     release_automation_runs_waiting_for(run)
+    return run
+
+
+def _skip_automation_run(
+    claimed_run: ClaimedAutomationRun, found: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """End a run without queueing any jobs, as an upstream run it waits for did not succeed."""
+    # Only the upstream runs whose failure is not allowed for are why the run is skipped.
+    reason = f"Skipped: {_describe_upstream_runs([upstream for upstream in found if not upstream['allow-failure']], ('failed', 'passed-over'))}"
+    run = _end_skipped_run(claimed_run, "UpstreamRunFailed", reason)
     return {
         "run_id": run.id,
         "job_id": None,
@@ -1089,7 +1180,33 @@ def record_automation_job_failed(
 ) -> None:
     """Record that a worker failed an automation-created job, with the error it failed on."""
     _record_automation_job_failure(
-        run_id, logical_job_key, error.__class__.__name__, str(error)
+        run_id,
+        logical_job_key,
+        error.__class__.__name__,
+        str(error),
+        keeps_run_error=getattr(error, "reports_an_earlier_failure", False),
+    )
+
+
+def record_automation_job_failed_without_running(
+    rq_job: Job, error_type: str, error_message: str
+) -> None:
+    """Record the failure of an automation-created job that was failed without running, on the run that queued it, if one did.
+
+    A job records its own outcome when it runs (see `record_outcome_on_automation_run`).
+    A job that a failure earlier in its chain moved straight to a failed state never runs,
+    so it is recorded here, or its run would show it as queued for good.
+    Its failure only follows from that earlier one, so it does not replace the run's error.
+    """
+    run_id = (rq_job.meta.get("trigger") or {}).get("automation_run_id")
+    if run_id is None:
+        return
+    _record_automation_job_failure(
+        run_id,
+        _logical_job_key(run_id, rq_job.id),
+        error_type,
+        error_message,
+        keeps_run_error=True,
     )
 
 
@@ -1098,8 +1215,12 @@ def _record_automation_job_failure(
     logical_job_key: str | None,
     error_type: str | None,
     error_message: str,
+    keeps_run_error: bool = False,
 ) -> None:
     """Record that a worker failed an automation-created job, by the type and message of the error it failed on.
+
+    With `keeps_run_error`, the failure follows from one recorded before, such as a job earlier in the same chain,
+    so a run that already holds an error keeps it, and the job's own error is only recorded on the job.
 
     The job may well have failed on the database itself,
     which leaves the session in an aborted transaction where every further statement is refused.
@@ -1131,8 +1252,9 @@ def _record_automation_job_failure(
     intent.last_error_message = error_message
     run = intent.run
     _refresh_run_execution_state(run, now)
-    run.last_error_type = error_type
-    run.last_error_message = error_message
+    if not (keeps_run_error and run.last_error_type is not None):
+        run.last_error_type = error_type
+        run.last_error_message = error_message
     db.session.commit()
     if run.execution_state == "failed":
         from flexmeasures.data.services.automation_failure_hooks import (

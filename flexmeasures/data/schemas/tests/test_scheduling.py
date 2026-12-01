@@ -1541,6 +1541,23 @@ def test_commodity_flex_context_internal_node_flag(
 
 
 @pytest.mark.parametrize(
+    "field", ["consumption-price-sensor", "production-price-sensor"]
+)
+def test_commodity_context_forbids_deprecated_price_sensors(field):
+    """Only the top level of a flex-context still supports the deprecated price sensor fields."""
+    from flexmeasures.data.schemas.scheduling import CommodityFlexContextSchema
+
+    with pytest.raises(ValidationError) as excinfo:
+        CommodityFlexContextSchema().load({"commodity": "gas", field: 1})
+    assert "deprecated" in str(excinfo.value.messages[field])
+
+    with pytest.raises(ValidationError) as excinfo:
+        FlexContextSchema().load({"commodities": [{"commodity": "gas", field: 1}]})
+    # Marshmallow reports errors raised before loading a nested list's entries without their index.
+    assert "deprecated" in str(excinfo.value.messages["commodities"][field])
+
+
+@pytest.mark.parametrize(
     ["flex_context_listing", "fails"],
     [
         # Test flex-context listing with mixed currencies should fail
@@ -2250,3 +2267,54 @@ def test_storage_flex_model_react_field(db, app, react):
         DBStorageFlexModelSchema(),
     ):
         assert schema.load(flex_model)["react"] is bool(react)
+
+
+def test_a_listed_commodity_context_gets_default_breach_prices_next_to_a_deprecated_price_sensor(
+    db, app, setup_dummy_sensors
+):
+    """A deprecated price sensor at the top level skips the top-level default breach prices only.
+
+    With a stored `consumption-price-sensor` and a passed gas context, the gas context still gets its default breach prices,
+    as the field descriptions promise ("its own breach prices or the default ones"), so its constraints are relaxed.
+    """
+    from flexmeasures.data.models.planning import merge_flex_contexts
+
+    _, price_sensor, _, _ = setup_dummy_sensors
+    merged = merge_flex_contexts(
+        {"consumption-price-sensor": price_sensor.id},
+        {"commodities": [{"commodity": "gas", "consumption-price": "30 EUR/MWh"}]},
+    )
+    loaded = FlexContextSchema().load(merged)
+
+    (gas,) = [
+        context
+        for context in loaded["commodity_contexts"]
+        if context["commodity"] == "gas"
+    ]
+    assert gas.get("soc_minima_breach_price") is not None
+    assert gas.get("soc_maxima_breach_price") is not None
+    # The top level keeps its legacy behaviour: no default breach prices next to a deprecated price sensor
+    assert loaded.get("soc_minima_breach_price") is None
+
+
+@pytest.mark.parametrize(
+    "field", ["consumption-price-sensor", "production-price-sensor"]
+)
+def test_db_flex_context_refuses_a_deprecated_price_sensor_next_to_an_electricity_context(
+    db, app, setup_dummy_sensors, field
+):
+    """Scheduling always rejects this mix, as the top-level fields are folded into the listed electricity context."""
+    _, price_sensor, _, _ = setup_dummy_sensors
+    with pytest.raises(ValidationError) as excinfo:
+        DBFlexContextSchema().load(
+            {
+                field: price_sensor.id,
+                "commodities": [{"commodity": "electricity"}],
+            }
+        )
+    assert "electricity context" in str(excinfo.value.messages[field])
+
+    # Next to a context of another commodity, the top level still serves as the electricity context
+    DBFlexContextSchema().load(
+        {field: price_sensor.id, "commodities": [{"commodity": "gas"}]}
+    )
