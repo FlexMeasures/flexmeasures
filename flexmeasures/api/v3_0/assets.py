@@ -2249,7 +2249,7 @@ class AssetAPI(FlaskView):
             the sensors are then checked against that user's access only, and the switch is written to the asset's audit log.
             Use this to take over an automation whose runs are refused, for instance because that user's account was deactivated, or they no longer have access to one of its sensors.
             Admins, and the account admins of the asset's organisation, can instead hand the automation to someone else, by sending that user's ID as `run-as` (for instance, before a colleague leaves).
-            The change is refused (403) when that user could not run the automation, as every run would then be refused,
+            The change is refused (403, with `reason: named-run-user-lacks-access` and the `refusal`) when that user could not run the automation, as every run would then be refused,
             and a user who is missing, inactive, or not one you may see, is refused alike (422).
             An automation set up through the CLI runs as nobody, as the CLI is trusted:
             an edit of it is checked against the access of the user making the change only, and its runs stay unchecked.
@@ -2372,9 +2372,13 @@ class AssetAPI(FlaskView):
         except AssignedRunUserLacksAccess as e:
             # The run user is set before they are checked, so the edit is undone as a whole.
             db.session.rollback()
-            return invalid_sender(
-                message=f"The automation was not changed, as the user to run it as could not run it: {e.refusal}"
-            )
+            return {
+                "message": f"The automation was not changed, as the user to run it as could not run it: {e.refusal}",
+                "status": "INVALID_SENDER",
+                # Not run-user-lacks-access: it is not the user the automation runs as, so taking it over is no answer.
+                "reason": "named-run-user-lacks-access",
+                "refusal": e.refusal,
+            }, 403
         except RunUserLacksAccess as e:
             return {
                 "message": e.api_message,

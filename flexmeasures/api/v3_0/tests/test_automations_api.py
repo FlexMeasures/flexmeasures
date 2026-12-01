@@ -2510,6 +2510,11 @@ def test_patch_automation_refused_when_the_named_user_could_not_run_it(
         "The automation was not changed, as the user to run it as could not run it:"
         f" Test Dummy User (user {outsider_id}) does not have 'read' permission on"
     ), response.json["message"]
+    # Its own reason, so neither a client nor the edit form takes it for a refusal of the user it runs as, which run-as-me answers.
+    assert response.json["reason"] == "named-run-user-lacks-access"
+    assert response.json["refusal"].startswith(
+        f"Test Dummy User (user {outsider_id}) does not have 'read' permission on"
+    )
     db.session.expire_all()
     automation = db.session.get(Automation, created["id"])
     assert automation.name == "Forecasts to edit"
