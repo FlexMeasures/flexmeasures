@@ -67,6 +67,7 @@ from flexmeasures.data.services.automations import (
     get_automations_in_scope,
     get_automations_waiting_for,
     CHAIN_INCLUDES,
+    get_upstream_warnings,
     plan_automation_chain,
     automation_min_interval,
     refuse_too_frequent_cron,
@@ -2068,6 +2069,11 @@ class AssetAPI(FlaskView):
             Each of its runs then waits for their latest runs due at or before its own scheduled time, and queues its jobs once those ended,
             or is skipped if one of them failed, unless that dependency has `allow-failure` set.
             The automations it waits for can be on any asset you can read, and may recur on another schedule.
+            The response warns about each of them that does not deliver what this automation's runs need yet, under `upstream-warnings`,
+            with its `automation`, `name`, `asset`, `asset-name`, `last-succeeded-at` (null if never), a `message`,
+            and the `problem`: `never-succeeded`, `latest-run-failed` (and its failure is not allowed for) or `inactive`.
+            The messages are also listed under `warnings`.
+            Nothing is run for it: to start the chain, trigger this automation with `with-upstream=true`.
 
             Unless you are an admin, the cron expression may not run more often than the minimum interval for the automation's type:
             by default once every 15 minutes, and once an hour for forecasting automations
@@ -2154,10 +2160,17 @@ class AssetAPI(FlaskView):
             return unprocessable_entity(str(e))
         except ValueError as e:
             return unprocessable_entity(str(e))
+        upstream_warnings = get_upstream_warnings(
+            automation,
+            [dependency.upstream.id for dependency in automation.dependencies],
+        )
         db.session.commit()
         response = automation_schema.dump(automation)
         response["recurrence-description"] = describe_cronstr(automation.cronstr)
-        response["warnings"] = warnings
+        response["warnings"] = warnings + [
+            warning["message"] for warning in upstream_warnings
+        ]
+        response["upstream-warnings"] = upstream_warnings
         return response, 201
 
     @route("/<id>/automations/<int:automation_id>", methods=["PATCH"])
@@ -2189,6 +2202,8 @@ class AssetAPI(FlaskView):
             so runs from before it are not caught up on, while a run due in that very minute still is.
             An automation's runs wait for the latest runs of the automations in `depends-on` that are due at or before their own scheduled time,
             so either side of a dependency can change its recurrence or timezone.
+            The automations newly added to `depends-on` that do not deliver what this automation's runs need yet are warned about,
+            under `upstream-warnings` and `warnings`, as when creating an automation.
             Flagging an automation as critical, or no longer critical, leaves its cursor as it is, as it does not change which runs are due.
             Other automation fields cannot be updated; instead, create a new automation.
             Unless you are an admin, a new cron expression may not run more often than the minimum interval for the automation's type:
@@ -2264,15 +2279,29 @@ class AssetAPI(FlaskView):
                     {"cronstr": automation_data.get("cronstr", automation.cronstr)},
                     automation.type,
                 )
+            # Only the automations it newly waits for are warned about, so that editing a chained automation does not repeat the warning.
+            waited_for = {
+                dependency.upstream_id for dependency in automation.dependencies
+            }
             update_automation(
                 automation, origin="API", check_permissions=True, **automation_data
             )
         except ValidationError as e:
             db.session.rollback()
             return unprocessable_entity(e.messages)
+        upstream_warnings = get_upstream_warnings(
+            automation,
+            [
+                dependency.upstream.id
+                for dependency in automation.dependencies
+                if dependency.upstream.id not in waited_for
+            ],
+        )
         db.session.commit()
         response = automation_schema.dump(automation)
         response["recurrence-description"] = describe_cronstr(automation.cronstr)
+        response["warnings"] = [warning["message"] for warning in upstream_warnings]
+        response["upstream-warnings"] = upstream_warnings
         return response, 200
 
     @route("/<id>/automations/<int:automation_id>", methods=["DELETE"])
