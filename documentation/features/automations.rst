@@ -92,11 +92,16 @@ To have the automation run as you from then on, tick *Run as me* in the *Edit* f
 the sensors are then checked against your access only, and the switch is written to the asset's audit log.
 Use this to take over an automation whose runs are refused, for instance because that user's account was deactivated, or they no longer have access to one of its sensors.
 
+Admins, and the account admins of the asset's organisation, can also hand the automation to someone else, for instance before a colleague leaves:
+pick that user under *Run as someone else* in the *Edit* form, which lists the users of the asset's organisation, or send their ID as ``run-as`` with the PATCH request.
+The change is refused when that user could not run the automation, as every run would then be refused, and it is written to the asset's audit log, naming both users.
+Other users who manage the automation can only take it over themselves.
+
 An automation set up through the CLI runs as nobody, as the CLI is trusted, so its runs check nobody's access.
 An edit of it through the API or the UI is checked against the editor's access only, and its runs stay unchecked, unless the editor takes it over.
 An edit through the CLI is not checked against anyone's access either,
-but it warns when the user the automation runs as could not run what it now computes, as every run would then be refused;
-``flexmeasures edit automation --run-as <user ID>`` then picks another user to run it as.
+but an edit of what the automation computes is refused when the user it runs as could not run it, as every run would then be refused, and other edits warn about this;
+``flexmeasures edit automation --run-as <user ID>`` picks another user to run it as, and is refused, too, when that user could not run it.
 
 Runs before and after such a change are kept apart by a new revision, while the cursor (see :ref:`automation_cursor`) stays where it was, as which runs are due has not changed.
 A run planned before the change, including one being retried and the jobs it already queued, still computes with the parameters and the data source it was planned with.
