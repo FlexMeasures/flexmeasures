@@ -2530,6 +2530,20 @@ def test_battery_stock_delta_sensor(
     )
 
     if stock_delta_sensor == "delta fails":
+        # The usage outruns the battery's power, so, by default, the scheduler leaves part of it unserved,
+        # and charges at full power throughout (see test_stock_delta_slack.py).
+        schedule = scheduler.compute()
+        assert all(schedule == capacity)
+
+        # Without SoC relaxation, the usage applies in full, which makes the problem infeasible.
+        scheduler = StorageScheduler(
+            battery,
+            start,
+            end,
+            resolution,
+            flex_model=flex_model,
+            flex_context={"relax-soc-constraints": False},
+        )
         with pytest.raises(InfeasibleProblemException):
             scheduler.compute()
     elif stock_delta_sensor is None:
