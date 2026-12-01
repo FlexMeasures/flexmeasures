@@ -46,6 +46,8 @@ from flexmeasures.data.automations import RunsRefused
 from flexmeasures.data.services.automations import (
     AutomationSensorsUnknown,
     AutomationRunClaimLost,
+    DIRECT_RUN_OF,
+    direct_run_of_automation_job,
     dispatch_automation_run,
     floor_to_minute,
     format_automation_time,
@@ -614,7 +616,10 @@ def _estimate_service_time(
     " The job's status, result and registries are left as they were (so a failed job stays failed, and can be inspected again),"
     " and so are the jobs that depend on it."
     " An exception is raised here, with its traceback, rather than handed to the queue's exception handler, and the job's timeout does not apply."
-    " Whatever the function itself does, such as saving a schedule, still happens.",
+    " Whatever the function itself does, such as saving a schedule, still happens."
+    " For a job of an automation's run, a new run of that automation, on demand, records the direct run's start and outcome,"
+    " marked as a direct run of the original run and job, while the original run is left as it was, and the runs waiting for it keep waiting."
+    " That new run is not dispatched by a runner, and when it fails, it pages nobody and is left out of `flexmeasures monitor automations`.",
 )
 def run_job(job_id: str, direct_run: bool = False):
     """
@@ -632,7 +637,13 @@ def run_job(job_id: str, direct_run: bool = False):
         raise click.Abort()
 
     if direct_run:
-        result = _perform_directly(job)
+        with direct_run_of_automation_job(job) as automation_run:
+            if automation_run is not None:
+                click.echo(
+                    f"Recording this direct run on run {automation_run.id} of automation {automation_run.automation_id},"
+                    f" leaving run {automation_run.plan[DIRECT_RUN_OF]['run']} as it was."
+                )
+            result = _perform_directly(job)
         click.echo(
             f"Job {job_id} finished (direct run; its status and registries are left as they were) with: {result}"
         )
