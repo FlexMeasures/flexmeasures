@@ -730,12 +730,12 @@ def send_automation_digests_to_users(
             app.mail.send(email)
         except OSError as exc:  # SMTP errors are OSErrors, too
             app.logger.error(
-                f"Could not email user {user.id} about failed automation runs: {exc}"
+                f"Could not email user {user.id} about failed or skipped automation runs: {exc}"
             )
             undelivered.append(user.email)
     delivered = len(users_to_notify) - len(undelivered)
     click.secho(
-        f"Sent a digest of failed automation runs to {delivered} user(s).",
+        f"Sent a digest of failed or skipped automation runs to {delivered} user(s).",
         **MsgStyle.WARN,
     )
     if undelivered:
@@ -772,7 +772,7 @@ def monitor_automations(
     notify_users: bool = False,
 ):
     """
-    Email a digest of the automation runs that failed since the last check.
+    Email a digest of the automation runs that failed since the last check, or were skipped because an automation in another organisation failed.
 
     A run is reported when its execution failed, when it has been executing for too long (see --stuck-after-minutes),
     or when its dispatch failed and will not be attempted again.
@@ -804,7 +804,7 @@ def monitor_automations(
     skipped_runs = get_unreported_cross_organisation_skips()
     if not failed_runs and not skipped_runs:
         click.secho(
-            "All good ― no automation runs failed since the last check.",
+            "All good ― no automation runs failed or were skipped since the last check.",
             **MsgStyle.SUCCESS,
         )
         return
