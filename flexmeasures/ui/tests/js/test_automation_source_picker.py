@@ -113,3 +113,34 @@ def test_the_selected_sources_configuration_is_shown_as_it_is_stored(assert_js):
         const bare = page.sourceConfigText({{}});
         check("and so does a source with no attributes at all", bare.includes("no data generator configuration"), bare);
     """)
+
+
+def test_a_forecast_search_lists_a_sum_of_forecasts_greyed_out_saying_why(assert_js):
+    """A sum of forecasts is saved under a forecaster-type source by a reporter, which a forecast automation cannot use.
+
+    Its search lists such sources too, greyed out and saying why, so a user who sees the summed forecasts finds their source.
+    """
+    assert_js(f"""
+        window.$ = () => ({{ready: () => {{}}}});
+        const page = new Function({json.dumps(picker_script())}
+            + "\\nreturn {{ misfitSourceSearchUrl, sourceResultsHtml }};")();
+
+        const misfitUrl = new URL(page.misfitSourceSearchUrl("forecasting", "sum"), "http://x");
+        eq("a forecast automation also searches forecaster-type sources", misfitUrl.searchParams.get("type"), "forecaster");
+        eq("that store a reporter", misfitUrl.searchParams.get("data-generator"), "Reporter");
+        eq("with the same search term", misfitUrl.searchParams.get("filter"), "sum");
+        eq("a report automation has no such sources to explain", page.misfitSourceSearchUrl("reporting", ""), null);
+
+        const summed = {{id: 6, name: "FlexMeasures", model: "AggregatorReporter"}};
+        const html = page.sourceResultsHtml([{{id: 5, name: "Seita"}}], [summed], "forecasting");
+        eq("the sum is listed, but not as a source to pick",
+           (html.match(/automation-source-option/g) || []).length, 1);
+        check("it is greyed out", html.includes("automation-source-misfit") && html.includes("disabled"), html);
+        check("and says why, as the API refuses it",
+              html.includes('Source 6 is not a forecaster, but a reporter (AggregatorReporter) computing forecasts from other forecasts, such as their sum.'
+                            + ' To use this source, set the automation type to &quot;reporting&quot;.'), html);
+
+        const onlyMisfits = page.sourceResultsHtml([], [summed], "forecasting");
+        check("a search finding only the sum lists it rather than saying nothing matches",
+              !onlyMisfits.includes("No matching data sources") && onlyMisfits.includes("Source 6"), onlyMisfits);
+    """)
