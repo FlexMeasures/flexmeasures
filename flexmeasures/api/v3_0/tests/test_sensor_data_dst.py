@@ -80,6 +80,21 @@ def daily_sensor_across_dst_end(db, setup_api_test_data, setup_roles_users) -> S
             "P1D",
             [float(i) for i in range(len(DAYS))],
         ),
+        # A start off the sensor's calendar: midnight UTC is 02:00 local, a time that 25 October repeats.
+        # No day lines up with such a grid, but the request should not fail.
+        (
+            "2026-10-20T00:00:00+00:00",
+            "P29D",
+            "P1D",
+            [None] * len(DAYS),
+        ),
+        # Same in spring: 01:00 UTC is 02:00 local, a time that 29 March 2026 skips
+        (
+            "2026-03-20T01:00:00+00:00",
+            "P17D",
+            "P1D",
+            [None] * 17,
+        ),
         # A window that only starts after the change works today (Home Assistant's second request)
         (
             "2026-11-01T00:00:00+01:00",

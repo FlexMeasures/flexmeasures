@@ -16,6 +16,7 @@ from marshmallow.validate import OneOf, Length
 from marshmallow_polyfield import PolyField
 from timely_beliefs import BeliefsDataFrame
 import pandas as pd
+import pytz
 
 from flexmeasures.data import ma
 from flexmeasures.data.models.time_series import Sensor
@@ -313,11 +314,16 @@ class GetSensorDataSchema(GetSensorDataFilterSchemaMixin, SensorDataDescriptionS
         # Convert to desired time range.
         # Lay out the grid in the sensor's timezone rather than in the request's UTC offset,
         # so that steps of a day or more follow the sensor's calendar across DST changes.
-        index = initialize_index(
-            start=pd.Timestamp(start).tz_convert(sensor.timezone),
-            end=pd.Timestamp(end).tz_convert(sensor.timezone),
-            resolution=resolution,
-        )
+        try:
+            index = initialize_index(
+                start=pd.Timestamp(start).tz_convert(sensor.timezone),
+                end=pd.Timestamp(end).tz_convert(sensor.timezone),
+                resolution=resolution,
+            )
+        except (pytz.exceptions.InvalidTimeError, ValueError):
+            # A start off the sensor's calendar (e.g. midnight UTC, 02:00 in Amsterdam) can put
+            # a step at a local time that a DST change repeats or skips: keep the request's offset
+            index = initialize_index(start=start, end=end, resolution=resolution)
         df = df.reindex(index)
 
         # Convert to desired unit
