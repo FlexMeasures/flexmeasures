@@ -1,3 +1,7 @@
+"""
+API endpoints to list the prepared report templates, which a reporting automation can start from.
+"""
+
 from __future__ import annotations
 
 from flask_classful import FlaskView, route
@@ -10,10 +14,6 @@ from flexmeasures.data.services.report_templates import (
     get_report_template,
     list_report_templates,
 )
-
-"""
-API endpoints to list the prepared report templates, which a reporting automation can start from.
-"""
 
 
 def _with_placeholders(template: dict) -> dict:
