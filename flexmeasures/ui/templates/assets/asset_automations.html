@@ -406,6 +406,12 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         </div>
         {% endif %}
 
+        <!-- Filled after saving an automation that waits for automations which do not deliver yet (see showUpstreamWarnings). -->
+        <div class="alert alert-warning alert-dismissible d-none" id="upstreamWarnings" role="alert">
+          <div id="upstreamWarningsBody"></div>
+          <button type="button" class="btn-close" aria-label="Close" onclick="$('#upstreamWarnings').addClass('d-none')"></button>
+        </div>
+
         <div class="text-muted small mb-1" id="automationsRefreshedAt"
           title="This page brings itself up to date about once a minute, while it is the tab in front and nothing is open over it."></div>
 
@@ -526,6 +532,35 @@ An active automation follows its cron recurrence in the timezone shown below. Th
 
   function showAutomationsError(message) {
     $("#automations_err").removeClass("d-none").text(message);
+  }
+
+  /* Say which of the automations a saved automation waits for do not deliver yet, and offer to run the chain up to it, but never run it unasked.
+     An inactive one would not run along, so it alone does not call for that. */
+  function upstreamWarningsHtml(automationId, upstreamWarnings) {
+    const messages = upstreamWarnings.map((warning) => `<p class="mb-2">${esc(warning.message)}</p>`);
+    const runnable = upstreamWarnings.some((warning) => warning.problem !== "inactive");
+    const runButton = runnable ? `
+      <button type="button" class="btn btn-sm btn-primary run-automation" data-automation-id="${automationId}" data-include="upstream"
+        title="Run the automations it waits for, directly or through others, and then this one. You get to see what runs first.">Run up to here</button>` : "";
+    return messages.join("") + runButton;
+  }
+
+  function showUpstreamWarnings(automationId, upstreamWarnings) {
+    $("#upstreamWarningsBody").html(upstreamWarningsHtml(automationId, upstreamWarnings));
+    $("#upstreamWarnings").removeClass("d-none");
+  }
+
+  /* After saving, reload the page, unless there is a warning to read, which a reload would wipe;
+     then close the form and refresh the listing in place. */
+  function afterAutomationSaved(modalId, res) {
+    const upstreamWarnings = res["upstream-warnings"] || [];
+    if (!upstreamWarnings.length) {
+      location.reload();
+      return;
+    }
+    bootstrap.Modal.getOrCreateInstance(document.getElementById(modalId)).hide();
+    showUpstreamWarnings(res.id, upstreamWarnings);
+    loadAutomations({ rebuild: true });
   }
 
   function clearAutomationsError() {
@@ -1657,7 +1692,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
           critical: $("#editAutomationCritical").is(":checked"),
           ...(userCanChangeMonitoring ? { monitored: $("#editAutomationMonitored").is(":checked") } : {}),
         }),
-        success: () => location.reload(),
+        success: (res) => afterAutomationSaved("editAutomationModal", res),
         error: function (xhr) {
           $("#editAutomationErr").removeClass("d-none").text(apiError(xhr, "Could not update the automation."));
         },
@@ -1872,7 +1907,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         method: "POST",
         contentType: "application/json",
         data: JSON.stringify(automationData),
-        success: () => location.reload(),
+        success: (res) => afterAutomationSaved("newAutomationModal", res),
         error: function (xhr) {
           $("#newAutomationErr").removeClass("d-none").text(apiError(xhr, "Could not create the automation."));
         },
