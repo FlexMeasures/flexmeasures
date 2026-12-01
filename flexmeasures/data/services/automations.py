@@ -3409,7 +3409,7 @@ def _change_run_user(
     if run_as_user_id is None:
         return []
     changes = _set_run_user(automation, run_as_user_id)
-    problem = run_user_problem(automation)
+    problem = run_user_problem(automation, named=True)
     if problem is not None:
         raise AssignedRunUserLacksAccess(problem)
     return changes
@@ -3890,10 +3890,12 @@ def check_run_access(
         )
 
 
-def run_user_problem(automation: Automation) -> str | None:
+def run_user_problem(automation: Automation, named: bool = False) -> str | None:
     """Say why the user whom an automation runs as could not run it, as every run would be refused, or None if they could.
 
     The answer says nothing about how to take the runs over, which is up to the interface asking.
+    For a user just named to run it (`named`), whom it does not run as once the edit is refused,
+    the answer speaks of that user alone, e.g. "Ann (user 4) does not have 'read' permission on sensor 10."
     """
     from flexmeasures.data.automations import RunsRefused
 
@@ -3902,7 +3904,7 @@ def run_user_problem(automation: Automation) -> str | None:
     except AutomationSensorsUnknown as exc:
         return str(exc)
     except RunsRefused as exc:
-        return exc.refusal
+        return exc.user_problem if named else exc.refusal
     return None
 
 

@@ -2508,7 +2508,7 @@ def test_patch_automation_refused_when_the_named_user_could_not_run_it(
     assert response.status_code == 403, response.json
     assert response.json["message"].startswith(
         "The automation was not changed, as the user to run it as could not run it:"
-        f" Automation {created['id']} runs as Test Dummy User (user {outsider_id}), who does not have 'read' permission on"
+        f" Test Dummy User (user {outsider_id}) does not have 'read' permission on"
     ), response.json["message"]
     db.session.expire_all()
     automation = db.session.get(Automation, created["id"])
