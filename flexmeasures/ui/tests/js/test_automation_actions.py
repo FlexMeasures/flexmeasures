@@ -38,6 +38,7 @@ def automation_script(
     include_children: bool = True,
     can_change_monitoring: bool = True,
     can_assign_run_user: bool = True,
+    user_account_id: int = 1,
 ) -> str:
     """Render inline JavaScript with representative registered automation types."""
     template = TEMPLATE.read_text()
@@ -50,6 +51,7 @@ def automation_script(
         asset={
             "id": 3,
             "account_id": 1,
+            "owner": {"name": "Toy Account"},
             "child_assets": [object()] if has_children else [],
         },
         include_child_assets=include_children,
@@ -65,7 +67,7 @@ def automation_script(
         always_shown_automation_types=["forecasting", "scheduling"],
         plugin_automation_types=PLUGIN_AUTOMATION_TYPES,
         config={"FLEXMEASURES_JOB_TTL": timedelta(days=7)},
-        current_user={"id": 2},
+        current_user={"id": 2, "account_id": user_account_id},
     )
     # An unrendered value would reach the browser as a syntax error, which reads as every check failing at once.
     assert (

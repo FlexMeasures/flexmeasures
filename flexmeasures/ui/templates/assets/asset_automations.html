@@ -499,6 +499,9 @@ An active automation follows its cron recurrence in the timezone shown below. Th
   // Choosing someone else for an automation to run as is up to admins as well, and offered from the users of the asset's organisation (none for a public asset).
   const userCanAssignRunUser = {{ user_can_assign_run_user | tojson }};
   const assetAccountId = {{ asset.account_id | tojson }};
+  // A host admin or a consultant may pick from the users of another organisation than their own, which the picker's note then names.
+  const assetAccountName = {{ (asset.owner.name if asset.owner else None) | tojson }};
+  const currentUserAccountId = {{ current_user.account_id | tojson }};
   const automationTypes = {{ automation_types | tojson }};
   // The types whose tab shows even while it lists nothing; any other type's tab shows only while the listing holds one of its automations.
   const alwaysShownAutomationTypes = new Set({{ always_shown_automation_types | tojson }});
@@ -967,7 +970,10 @@ An active automation follows its cron recurrence in the timezone shown below. Th
       .sort((a, b) => a.name.localeCompare(b.name));
   }
 
-  const RUN_AS_NOTE = "Lists your organisation's users. Saving checks that the chosen user can access every sensor this automation uses.";
+  const RUN_AS_USERS = currentUserAccountId === assetAccountId
+    ? "your organisation's users"
+    : `the users of ${assetAccountName ?? "the asset's organisation"}`;
+  const RUN_AS_NOTE = `Lists ${RUN_AS_USERS}. Saving checks that the chosen user can access every sensor this automation uses.`;
 
   function fillRunUserPicker(users, runsAs) {
     const picker = document.getElementById("editAutomationRunAs");
@@ -1923,7 +1929,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
                   if (Number($("#editAutomationId").val()) === automation.id) {
                     $("#editAutomationRunAsGroup").removeClass("d-none");
                     $("#editAutomationRunAsNote").text(
-                      `Could not list your organisation's users: ${automationAjaxErrorMessage(xhr)}.`
+                      `Could not list ${RUN_AS_USERS}: ${automationAjaxErrorMessage(xhr)}.`
                     );
                   }
                 }

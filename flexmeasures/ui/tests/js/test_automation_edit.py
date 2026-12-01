@@ -23,9 +23,14 @@ def edit_form_html() -> str:
     return match.group(1)
 
 
-def edit_page_js(checks: str) -> str:
-    """Put the edit form on the page, load the page's script, and run the given checks against both."""
-    script = automation_script(can_manage=True, can_run=True)
+def edit_page_js(checks: str, user_account_id: int = 1) -> str:
+    """Put the edit form on the page, load the page's script, and run the given checks against both.
+
+    The page's user belongs to the asset's organisation (account 1), unless another account is given.
+    """
+    script = automation_script(
+        can_manage=True, can_run=True, user_account_id=user_account_id
+    )
     return f"""
         // Appended rather than assigned to the body, which holds the harness's own results element.
         const holder = document.createElement("div");
@@ -229,6 +234,23 @@ def test_the_run_user_picker_offers_the_organisations_other_users(assert_js):
         eq("listing again for another automation replaces the options",
            [...field("editAutomationRunAs").options].map((option) => option.value), ["", "4", "1"]);
     """))
+
+
+def test_the_run_user_picker_names_the_organisation_it_lists_for_someone_from_another(
+    assert_js,
+):
+    """A host admin or a consultant picks from the users of the asset's organisation, not their own, so the note names it."""
+    assert_js(
+        edit_page_js(
+            """
+        page.resetEditAutomationDefinition();
+        check("the note names the asset's organisation",
+              field("editAutomationRunAsNote").textContent.startsWith("Lists the users of Toy Account."),
+              field("editAutomationRunAsNote").textContent);
+    """,
+            user_account_id=7,
+        )
+    )
 
 
 def test_the_edit_form_sends_run_as_only_when_someone_is_chosen(assert_js):
