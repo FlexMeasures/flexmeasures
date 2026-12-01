@@ -49,6 +49,14 @@ Bugfixes
 * In a flex-context with several commodity contexts, each commodity context now relaxes the constraints of its own devices and site, at its own breach prices or the default ones: SoC breach prices (including ``soc-delta-breach-price``) and device capacity breach prices set in a commodity context are no longer replaced by top-level ones, or ignored in a flex-context passed as a list (as ``flexmeasures add schedule --flex-context`` does), and SoC and site capacities are now relaxed by default there, too; conversely, breach prices set at the top level no longer apply to devices of other commodities than electricity, which now only follow their own commodity context (or, if the flex-context lists none for their commodity, relax their constraints as a commodity context does by default); also, fields at the top level of such a flex-context, including those stored on the asset, now count for its electricity context (where a top-level consumption price without a production price keeps serving as the production price, and a deprecated price sensor is rejected), rather than being ignored when an electricity context is listed, and fields passed for electricity now override those stored on the asset, rather than the other way round [see `PR #2891 <https://www.github.com/FlexMeasures/flexmeasures/pull/2891>`_]
 
 
+v1.0.4 | December xx, 2026
+============================
+
+Bugfixes
+-----------
+* Default a storage's ``soc-min`` to 0 again, as before v1.0.0, so a battery whose flex-model sets no ``soc-min`` is no longer scheduled into a negative state of charge; the toy battery now also sets ``soc-min`` explicitly [see `PR #2884 <https://www.github.com/FlexMeasures/flexmeasures/pull/2884>`_]
+
+
 v1.1.3 | November 29, 2026
 ============================
 
@@ -501,14 +509,6 @@ Automations arrived over several pull requests. This is what each of them contri
 * Automations now keep a durable record of every scheduled run, so a forecast or schedule run which failed before queueing any work is simply picked up again, while one which failed halfway only queues the jobs it still owes; an automation's details show, per run, what it queued, how many attempts that took, and how its jobs ended [see `PR #2457 <https://www.github.com/FlexMeasures/flexmeasures/pull/2457>`_, `PR #2657 <https://www.github.com/FlexMeasures/flexmeasures/pull/2657>`_ and `PR #2670 <https://www.github.com/FlexMeasures/flexmeasures/pull/2670>`_]
 * Copying an asset now copies the automations on it and on its descendant assets as well, pointing them at the copied sensors and leaving them switched off, so they can be checked before they start running; an automation that cannot be copied safely is skipped and reported, rather than holding up the copy [see `PR #2531 <https://www.github.com/FlexMeasures/flexmeasures/pull/2531>`_]
 * Plugins can register automation types with their own validated configuration, parameters and worker queue, with data provenance and sensor authorization. A plugin job's result is kept for as long as results on its own queue are kept, and reports the number of beliefs it saved [see `PR #2553 <https://www.github.com/FlexMeasures/flexmeasures/pull/2553>`_ and `PR #2644 <https://www.github.com/FlexMeasures/flexmeasures/pull/2644>`_]
-
-
-v1.0.3 | November xx, 2026
-============================
-
-Bugfixes
------------
-* Default a storage's ``soc-min`` to 0 again, as before v1.0.0, so a battery whose flex-model sets no ``soc-min`` is no longer scheduled into a negative state of charge; the toy battery now also sets ``soc-min`` explicitly [see `PR #2884 <https://www.github.com/FlexMeasures/flexmeasures/pull/2884>`_]
 
 
 v1.0.2 | November 5, 2026
