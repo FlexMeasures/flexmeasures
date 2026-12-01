@@ -33,6 +33,10 @@ from flexmeasures.data.schemas import (
     SensorIdField,
     SourceIdField,
 )
+from flexmeasures.data.services.automation_status import (
+    refresh_automation_statuses,
+    refresh_statuses_of_automations_run_by,
+)
 from flexmeasures.data.services.generic_assets import delete_asset
 from flexmeasures.data.services.users import find_user_by_email, delete_user
 from flexmeasures.data.services.sensors import delete_sensor as delete_sensor_and_data
@@ -220,6 +224,7 @@ def delete_account(account: Account, force: bool):
                 + "\n"
             )
         click.confirm(prompt, abort=True)
+    deleted_user_ids = [user.id for user in account.users]
     for user in account.users:
         click.secho(f"Deleting user {user} ...")
         delete_user(user)
@@ -241,6 +246,10 @@ def delete_account(account: Account, force: bool):
     account_name = account.name
     db.session.execute(delete(Account).filter_by(id=account.id))
     db.session.commit()
+    # Automations of other organisations may run as one of these users, say a consultant's.
+    for user_id in deleted_user_ids:
+        refresh_statuses_of_automations_run_by(user_id)
+    db.session.commit()
     done(f"Account {account_name} has been deleted.")
 
 
@@ -260,7 +269,10 @@ def delete_a_user(email: str, force: bool):
     the_user = find_user_by_email(email)
     if the_user is None:
         abort(f"Could not find user with email address '{email}' ...")
+    user_id = the_user.id
     delete_user(the_user)
+    db.session.commit()
+    refresh_statuses_of_automations_run_by(user_id)
     db.session.commit()
 
 
@@ -712,8 +724,10 @@ def delete_sensor(
     ).scalar_one()
     # An automation refers to its sensors by ID in its parameters, which no foreign key protects,
     # so deleting one here would leave the automation to fail on its next run. Say so up front.
+    all_involved_automations = []
     for sensor in sensors:
         involved_automations = get_automations_involving_sensor(sensor)
+        all_involved_automations.extend(involved_automations)
         if involved_automations:
             click.secho(
                 f"Sensor {sensor.id} is used by "
@@ -732,6 +746,9 @@ def delete_sensor(
     )
     for sensor in sensors:
         delete_sensor_and_data(sensor)
+    db.session.commit()
+    # Their status says that their runs are now refused. This comes after the commit, as working it out may roll back the session.
+    refresh_automation_statuses(all_involved_automations)
     db.session.commit()
 
 

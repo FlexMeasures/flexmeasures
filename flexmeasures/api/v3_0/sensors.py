@@ -95,6 +95,8 @@ from flexmeasures.data.schemas.scheduling import (
 )
 from flexmeasures.data.schemas.units import UnitField
 from flexmeasures.data.services.sensors import get_sensor_stats
+from flexmeasures.data.services.automation_status import refresh_automation_statuses
+from flexmeasures.data.services.automations import get_automations_involving_sensor
 from flexmeasures.data.services.sensors import delete_sensor as delete_sensor_and_data
 from flexmeasures.data.services.sensors import sensor_contains_data
 from flexmeasures.data.services.scheduling import (
@@ -1995,7 +1997,13 @@ class SensorAPI(FlaskView):
         sensor_name = sensor.name
         if sensor_contains_data(sensor):
             check_access(sensor, "delete-data")
+        # An automation refers to its sensors by ID, which no foreign key protects, so its runs are refused once one is gone.
+        # Finding them works out the sensors of every automation, which is acceptable for something as rare as deleting a sensor.
+        involved_automations = get_automations_involving_sensor(sensor)
         delete_sensor_and_data(sensor)
+        db.session.commit()
+        # This comes after the commit, as working out a status may roll back the session.
+        refresh_automation_statuses(involved_automations)
         db.session.commit()
         current_app.logger.info("Deleted sensor '%s'." % sensor_name)
         return {}, 204
