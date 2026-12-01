@@ -24,6 +24,7 @@ v3.0-38 | December xx, 2026
 - In a flex-context with commodity contexts (see :ref:`flex_context`), each commodity context now relaxes the constraints of its own devices and site, at its own breach prices (including ``soc-delta-breach-price``) or the default ones, following its own relax flags. Breach prices and relax flags at the top level no longer apply to devices of other commodities than electricity. A device whose commodity has no context relaxes its constraints as a commodity context does by default.
 - Fields at the top level of a flex-context, including the one stored on the asset, now count for a listed electricity context, rather than being ignored. A top-level consumption price without a production price keeps serving as the production price there, while a deprecated ``consumption-price-sensor`` or ``production-price-sensor`` there is rejected (``422``), naming its replacement.
 - A flex-context passed as a list now overrides the fields stored on the asset, like a flex-context passed as a dict does, rather than the other way round.
+- The input of a report, in ``POST /api/v3_0/assets/<id>/reports/trigger`` and in the parameters of a report automation, takes its multiword fields in kebab-case, such as ``source-types`` and ``most-recent-beliefs-only``. The snake_case spelling (``source_types``) is still accepted, and an input giving a field in both spellings is refused with ``422``, naming both.
 
 **Automations**
 
