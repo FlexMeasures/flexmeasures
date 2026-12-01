@@ -605,7 +605,9 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     }
     bootstrap.Modal.getOrCreateInstance(document.getElementById(modalId)).hide();
     showUpstreamWarnings(res.id, upstreamWarnings);
-    loadAutomations({ rebuild: true });
+    // A refresh already under way started before the save, so it would not show it: wait for it, then refresh again.
+    const refresh = () => (loadInFlight ? setTimeout(refresh, 300) : loadAutomations({ rebuild: true }));
+    refresh();
   }
 
   function clearAutomationsError() {
