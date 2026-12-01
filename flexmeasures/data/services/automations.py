@@ -60,6 +60,7 @@ from flexmeasures.data.queries.generic_assets import (
 from flexmeasures.data.services.automation_status import (
     note_dispatch_failed,
     note_dispatch_queued,
+    note_run_executed_and_commit,
     refresh_automation_status,
 )
 from flexmeasures.data.services.utils import failed_job_reason
@@ -1178,6 +1179,7 @@ def record_automation_job_succeeded(
     intent.finished_at = now
     _refresh_run_execution_state(intent.run, now)
     db.session.commit()
+    note_run_executed_and_commit(intent.run_id)
     _release_runs_waiting_for_ended_run(intent.run)
 
 
@@ -1264,6 +1266,8 @@ def _record_automation_job_failure(
         run.last_error_type = error_type
         run.last_error_message = error_message
     db.session.commit()
+    # Only now, so that a failure to work out the status cannot lose the record of the job's failure.
+    note_run_executed_and_commit(run.id)
     if run.execution_state == "failed":
         from flexmeasures.data.services.automation_failure_hooks import (
             notify_critical_automation_failure,

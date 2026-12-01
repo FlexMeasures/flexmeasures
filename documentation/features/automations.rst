@@ -587,8 +587,9 @@ Whether an automation can run
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 An automation can look like any other while every run of it is refused,
-for instance because the user it runs as was deactivated, or a sensor it reads from was deleted.
-Its status says so: the page marks such an automation *runs refused* (hover the badge to read why),
+for instance because the user it runs as was deactivated, or a sensor it reads from was deleted,
+or while its runs start, but their jobs fail, for instance because the asset it schedules no longer has a price.
+Its status says so: the page marks such an automation *runs refused* or *runs failing* (hover the badge to read why),
 the API gives a ``status`` with each automation, and ``flexmeasures show automations`` has a *Status* column.
 
 The status is ``ok`` when runs can start, and ``runs-refused`` when they cannot, with one of these reasons:
@@ -599,13 +600,17 @@ The status is ``ok`` when runs can start, and ``runs-refused`` when they cannot,
 - ``definition-invalid``: its parameters or configuration no longer hold, say because a sensor they name was deleted.
 
 For example, ``{"state": "runs-refused", "reason": "run-user-inactive", "message": "Automation 6 runs as former-colleague (user 12), who is missing or inactive.", "since": "2026-12-01T09:00:00+00:00"}``.
+
+Runs that can start are ``runs-failing`` when the jobs of the latest run that ended failed, with the reason ``jobs-failed`` and the error they failed on,
+for example ``"Its latest run failed on ValueError: Missing consumption price for commodity 'electricity'."``.
+The next run that works sets the status back to ``ok``, and so does an edit of the automation's definition or recurrence, until one of its runs fails again.
 More reasons may be added later.
 
 The status is stored on the automation rather than worked out each time, so that listing many automations stays fast.
 It is updated after each run, and when the automation is created or edited, when the user it runs as is changed or deleted, and when a sensor it involves is deleted.
 Other changes, such as a plugin being uninstalled or an organisation losing access to a sensor, show after the automation's next run.
 An automation that existed before statuses were introduced reads ``unknown`` until then.
-The status says whether runs can start, not whether their jobs succeeded; the runs themselves record that (see :ref:`automation_runs`).
+The runs themselves record how each of their jobs went (see :ref:`automation_runs`).
 To fix refused runs, edit the automation, for instance to take over its runs (see :ref:`automation_edit`).
 
 Each row's *Actions* menu also offers *Copy*, which opens the creation form with that automation's type, recurrence, timezone and parameters filled in, and its data source already selected.

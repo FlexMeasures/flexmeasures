@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import select
 
 from flexmeasures.cli.tests.utils import to_flags
-from flexmeasures.data.models.automations import Automation, AutomationRun
+from flexmeasures.data.models.automations import (
+    Automation,
+    AutomationRun,
+    AutomationRunJob,
+)
 from flexmeasures.data.models.user import User
 from flexmeasures.data.services.automation_status import (
     assess_automation_status,
@@ -17,6 +21,8 @@ from flexmeasures.data.services.automation_status import (
 from flexmeasures.data.services.automations import (
     mark_automation_run_dispatch_failed,
     mark_automation_run_dispatch_queued,
+    record_automation_job_failed,
+    record_automation_job_succeeded,
     update_automation,
 )
 
@@ -62,9 +68,16 @@ def run_as(db, automation: Automation, username: str) -> Automation:
 
 
 def a_run(db, automation: Automation, revision: int | None = None) -> AutomationRun:
+    # Each run of an automation is due an hour after the one before, as a run per occurrence is all there can be.
+    earlier_runs = len(
+        db.session.scalars(
+            select(AutomationRun.id).filter_by(automation_id=automation.id)
+        ).all()
+    )
     run = AutomationRun(
         automation=automation,
-        scheduled_at=datetime(2026, 8, 5, 1, 0, tzinfo=timezone.utc),
+        scheduled_at=datetime(2026, 8, 5, 1, 0, tzinfo=timezone.utc)
+        + timedelta(hours=earlier_runs),
         revision=automation.revision if revision is None else revision,
         automation_type=automation.type,
         generator_id=automation.generator_id,
@@ -276,3 +289,135 @@ def test_a_status_check_breaking_the_session_does_not_hide_the_dispatch_failure(
     assert (
         fresh_db.session.get(AutomationRun, run.id).last_error_type == "ConnectionError"
     )
+
+
+MISSING_PRICE = ValueError("Missing consumption price for commodity 'electricity'.")
+
+
+def a_queued_run(db, automation: Automation) -> AutomationRun:
+    """A run whose one job was queued, and has yet to end."""
+    run = a_run(db, automation)
+    run.dispatch_state = "queued"
+    db.session.add(
+        AutomationRunJob(
+            run=run,
+            logical_job_key="cycle-001",
+            rq_job_id=f"automation-run-{run.id}-cycle-001",
+            queue="forecasting",
+            kind="forecast-cycle",
+            status="queued",
+            depends_on=[],
+            payload={},
+        )
+    )
+    db.session.commit()
+    return run
+
+
+def a_failed_run(db, automation: Automation) -> AutomationRun:
+    run = a_queued_run(db, automation)
+    record_automation_job_failed(run.id, "cycle-001", MISSING_PRICE)
+    return run
+
+
+def a_succeeded_run(db, automation: Automation) -> AutomationRun:
+    run = a_queued_run(db, automation)
+    record_automation_job_succeeded(run.id, "cycle-001")
+    return run
+
+
+def test_a_failed_job_marks_the_runs_as_failing(fresh_db, forecast_automation):
+    """Runs that start, but whose jobs fail, say on a schedule's missing price, mark the automation as failing, saying on what."""
+    a_failed_run(fresh_db, forecast_automation)
+
+    assert forecast_automation.status == "runs-failing"
+    assert forecast_automation.status_reason == "jobs-failed"
+    assert forecast_automation.status_message == (
+        "Its latest run failed on ValueError: Missing consumption price for commodity 'electricity'."
+    )
+
+
+def test_a_run_that_works_clears_the_failure(fresh_db, forecast_automation):
+    a_failed_run(fresh_db, forecast_automation)
+
+    a_succeeded_run(fresh_db, forecast_automation)
+
+    assert forecast_automation.status == "ok"
+    assert forecast_automation.status_reason is None
+
+
+def test_failing_runs_stay_failing_until_a_run_works(fresh_db, forecast_automation):
+    """Neither queuing the next run, nor an event that has the status worked out anew, says the runs work again."""
+    a_failed_run(fresh_db, forecast_automation)
+    since = forecast_automation.status_changed_at
+
+    mark_automation_run_dispatch_queued(a_run(fresh_db, forecast_automation).id)
+    assert forecast_automation.status == "runs-failing"
+    refresh_automation_status(forecast_automation)
+    assert forecast_automation.status == "runs-failing"
+    # A next run failing on the same error keeps when the runs started failing.
+    a_failed_run(fresh_db, forecast_automation)
+    assert forecast_automation.status_changed_at == since
+
+
+def test_a_new_revision_clears_the_failure(fresh_db, forecast_automation):
+    """An edit that starts a new revision may have fixed what the runs failed on, while a rename cannot have."""
+    a_failed_run(fresh_db, forecast_automation)
+
+    update_automation(forecast_automation, name="Renamed", origin="test")
+    assert forecast_automation.status == "runs-failing"
+    update_automation(forecast_automation, cronstr="0 2 * * *", origin="test")
+    assert forecast_automation.status == "ok"
+
+
+def test_a_run_ending_after_a_later_one_leaves_the_status_alone(
+    fresh_db, forecast_automation
+):
+    earlier = a_queued_run(fresh_db, forecast_automation)
+    a_succeeded_run(fresh_db, forecast_automation)
+
+    record_automation_job_failed(earlier.id, "cycle-001", MISSING_PRICE)
+
+    assert forecast_automation.status == "ok"
+
+
+def test_a_job_ending_leaves_refused_runs_refused(fresh_db, forecast_automation):
+    """Jobs queued before the runs were refused can still end after, which says nothing about whether new runs can start."""
+    run = a_queued_run(fresh_db, forecast_automation)
+    run_as(fresh_db, forecast_automation, "Test Dummy User")
+    dummy = user(fresh_db, "Test Dummy User")
+    dummy.active = False
+    refresh_automation_status(forecast_automation)
+    fresh_db.session.commit()
+    assert forecast_automation.status == "runs-refused"
+
+    record_automation_job_succeeded(run.id, "cycle-001")
+
+    assert forecast_automation.status == "runs-refused"
+
+
+def test_a_status_check_breaking_the_session_does_not_hide_the_job_failure(
+    fresh_db, forecast_automation, monkeypatch
+):
+    """A database error while working out the status must not lose the record of the job's failure, nor skip the critical-failure hooks."""
+    from flexmeasures.data.services import automation_failure_hooks, automation_status
+
+    def break_the_session(run):
+        # A failed flush leaves the session refusing to commit until it is rolled back.
+        run.automation.name = None
+        fresh_db.session.flush()
+
+    monkeypatch.setattr(automation_status, "note_run_executed", break_the_session)
+    hooked = []
+    monkeypatch.setattr(
+        automation_failure_hooks,
+        "notify_critical_automation_failure",
+        lambda run, stage: hooked.append(run.id),
+    )
+    run = a_queued_run(fresh_db, forecast_automation)
+
+    record_automation_job_failed(run.id, "cycle-001", MISSING_PRICE)
+
+    assert run.id in hooked
+    fresh_db.session.rollback()
+    assert fresh_db.session.get(AutomationRun, run.id).execution_state == "failed"

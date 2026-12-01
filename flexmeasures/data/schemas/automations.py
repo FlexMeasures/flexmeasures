@@ -397,12 +397,13 @@ class AutomationSchema(ma.SQLAlchemySchema):
         serialize="dump_status",
         dump_only=True,
         metadata={
-            "description": "Whether the automation's runs can start."
-            " The `state` is `ok`, `runs-refused`, or `unknown` until it was first checked."
-            " Refused runs come with a `reason` (`run-user-inactive`, `run-user-lacks-access`, `plugin-unavailable` or `definition-invalid`, a list that may grow) and a `message`."
+            "description": "Whether the automation's runs can start, and whether they work."
+            " The `state` is `ok`, `runs-refused`, `runs-failing`, or `unknown` until it was first checked."
+            " Refused runs come with a `reason` (`run-user-inactive`, `run-user-lacks-access`, `plugin-unavailable` or `definition-invalid`) and a `message`."
+            " Failing runs, whose jobs failed in the latest run that ended since the automation's definition or recurrence last changed, come with the reason `jobs-failed` and a `message` saying on what."
+            " The list of reasons may grow."
             " `since` says when the state last changed."
-            " It is updated after each run, and when the automation, the user it runs as, or a sensor it involves changes."
-            " It says nothing about whether the jobs of a run succeeded, which the run itself records.",
+            " It is updated after each run, and when the automation, the user it runs as, or a sensor it involves changes.",
             "example": {
                 "state": "runs-refused",
                 "reason": "run-user-inactive",

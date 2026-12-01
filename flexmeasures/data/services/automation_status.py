@@ -1,20 +1,25 @@
-"""Whether an automation's runs can start, kept on the automation as its status.
+"""Whether an automation's runs can start and work, kept on the automation as its status.
 
 An automation can look fine while every run of it is refused:
 its run user was deactivated, lacks access to one of its sensors,
 a sensor in its parameters was deleted, or the plugin it needs is not installed.
-Its status says so, in one field that also says when all is well, and that new kinds of refusal can extend.
+It can also look fine while its runs start, but their jobs fail,
+say because a schedule's asset no longer has a price to schedule against.
+Its status says so, in one field that also says when all is well, and that new kinds of trouble can extend.
 
 Working the status out takes resolving the automation's sensors and checking access to each,
 which is too much to do for every automation in a listing.
 So it is stored on the automation, and kept up to date:
 
 - after each run's dispatch (see `note_dispatch_queued` and `note_dispatch_failed`),
+- when a run's jobs end (see `note_run_executed`),
 - when the automation is created or edited,
 - when a user whom automations run as is changed or deleted (see `automations_run_by`),
 - and when a sensor an automation involves is deleted.
 
-What the status does not track is whether a run's jobs succeeded, which the run itself records.
+Refused runs come first, as runs that cannot start say nothing about whether their jobs would work.
+Failing runs come next: the latest run of the automation's current revision whose jobs ended, failed.
+An edit that starts a new revision so starts with a clean slate, as its runs have yet to show whether the edit fixed things.
 """
 
 from __future__ import annotations
@@ -31,6 +36,7 @@ from flexmeasures.utils.time_utils import server_now
 
 STATUS_OK = "ok"
 STATUS_RUNS_REFUSED = "runs-refused"
+STATUS_RUNS_FAILING = "runs-failing"
 STATUS_UNKNOWN = "unknown"
 
 # Why runs are refused.
@@ -38,6 +44,11 @@ REASON_RUN_USER_INACTIVE = "run-user-inactive"
 REASON_RUN_USER_LACKS_ACCESS = "run-user-lacks-access"
 REASON_PLUGIN_UNAVAILABLE = "plugin-unavailable"
 REASON_DEFINITION_INVALID = "definition-invalid"
+# Why runs are failing.
+REASON_JOBS_FAILED = "jobs-failed"
+
+# An error message can be long (say, a solver's log), while the status only has to say what went wrong.
+MAX_FAILURE_MESSAGE_LENGTH = 500
 
 
 @dataclass(frozen=True)
@@ -70,11 +81,41 @@ def _status_of_refusal(exc: Exception) -> AutomationStatus:
     return AutomationStatus(STATUS_RUNS_REFUSED, REASON_DEFINITION_INVALID, str(exc))
 
 
+def _status_of_executed_run(run: AutomationRun) -> AutomationStatus:
+    """Say what a run whose jobs ended tells about the automation: that its runs work, or that they are failing, and on what."""
+    if run.execution_state != "failed":
+        return OK
+    if run.last_error_message is None:
+        message = "Its latest run failed."
+    else:
+        error = run.last_error_message
+        if len(error) > MAX_FAILURE_MESSAGE_LENGTH:
+            error = error[: MAX_FAILURE_MESSAGE_LENGTH - 1] + "…"
+        on = f"{run.last_error_type}: " if run.last_error_type else ""
+        message = f"Its latest run failed on {on}{error}"
+    return AutomationStatus(STATUS_RUNS_FAILING, REASON_JOBS_FAILED, message)
+
+
+def _latest_executed_run(automation: Automation) -> AutomationRun | None:
+    """Find the latest run of the automation's current revision whose jobs ended, failed or succeeded."""
+    return db.session.scalars(
+        select(AutomationRun)
+        .filter(
+            AutomationRun.automation_id == automation.id,
+            AutomationRun.revision == automation.revision,
+            AutomationRun.execution_state.in_(("succeeded", "failed")),
+        )
+        .order_by(AutomationRun.id.desc())
+        .limit(1)
+    ).one_or_none()
+
+
 def assess_automation_status(automation: Automation) -> AutomationStatus:
-    """Work out whether the runs of an automation can start, doing the checks a run's dispatch does.
+    """Work out whether the runs of an automation can start, doing the checks a run's dispatch does, and whether they work.
 
     Unlike a run, this also works out the sensors of an automation that runs as nobody (one set up through the CLI),
     as a sensor it names may have been deleted, or the plugin of its data generator be missing.
+    Runs that can start are failing when the latest run of the current revision whose jobs ended, failed.
     It does not commit or change the automation (see `refresh_automation_status`).
     """
     from flexmeasures.data.automations import (
@@ -105,7 +146,8 @@ def assess_automation_status(automation: Automation) -> AutomationStatus:
         DataGeneratorUnavailable,
     ) as exc:
         return _status_of_refusal(exc)
-    return OK
+    latest_run = _latest_executed_run(automation)
+    return _status_of_executed_run(latest_run) if latest_run is not None else OK
 
 
 def record_automation_status(automation: Automation, status: AutomationStatus) -> bool:
@@ -184,11 +226,67 @@ def note_dispatch_queued(run: AutomationRun) -> None:
 
     The run passed the checks a status stands for, but only for what the automation was when the run was planned.
     A run planned before the latest edit says nothing about the automation as it is now, so it leaves the status alone.
+    Failing runs stay failing, as jobs that were just queued have yet to show whether they work (see `note_run_executed`).
     """
     automation = run.automation
-    if automation is None or run.revision != automation.revision:
+    if (
+        automation is None
+        or run.revision != automation.revision
+        or automation.status == STATUS_RUNS_FAILING
+    ):
         return
     record_automation_status(automation, OK)
+
+
+def note_run_executed(run: AutomationRun) -> None:
+    """Mark an automation's runs as working or failing, now that the jobs of a run of it ended, without committing.
+
+    Only the latest run of the automation's current revision counts,
+    so that a run planned before the latest edit, or one that ends after a later run did, leaves the status alone.
+    Neither does it lift refused runs, which only the checks of a dispatch or an event lift,
+    as jobs that were queued before the runs were refused can still end after.
+    """
+    automation = run.automation
+    if (
+        automation is None
+        or run.execution_state not in ("succeeded", "failed")
+        or run.revision != automation.revision
+        or automation.status == STATUS_RUNS_REFUSED
+    ):
+        return
+    later_executed_run = db.session.scalars(
+        select(AutomationRun.id)
+        .filter(
+            AutomationRun.automation_id == automation.id,
+            AutomationRun.revision == automation.revision,
+            AutomationRun.execution_state.in_(("succeeded", "failed")),
+            AutomationRun.id > run.id,
+        )
+        .limit(1)
+    ).first()
+    if later_executed_run is not None:
+        return
+    record_automation_status(automation, _status_of_executed_run(run))
+
+
+def note_run_executed_and_commit(run_id: int) -> None:
+    """Mark an automation's runs as working or failing after a job of a run of it ended (see `note_run_executed`), and commit it.
+
+    Call this once the job's outcome itself was committed.
+    A database error while doing so is logged and rolled back rather than raised,
+    so that it neither loses the job's outcome nor keeps the critical-failure hooks from being called.
+    """
+    try:
+        run = db.session.get(AutomationRun, run_id)
+        if run is None:
+            return
+        note_run_executed(run)
+        db.session.commit()
+    except SQLAlchemyError as exc:
+        db.session.rollback()
+        current_app.logger.warning(
+            f"Could not record the status of the automation of run {run_id} after its jobs ended: {exc.__class__.__name__}: {exc}"
+        )
 
 
 def note_dispatch_failed(run_id: int) -> None:

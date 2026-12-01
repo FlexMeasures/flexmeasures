@@ -573,7 +573,7 @@ def _runs_as(automation: Automation) -> str:
 
 
 def _status(automation: Automation, with_message: bool = False) -> str:
-    """Say whether the automation's runs can start, as stored on it, and if not, why not."""
+    """Say whether the automation's runs can start and work, as stored on it, and if not, why not."""
     status = automation.status
     if automation.status_reason is not None:
         status += f" ({automation.status_reason})"
