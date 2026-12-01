@@ -50,6 +50,13 @@ class SourceQuerySchema(Schema):
             "example": "forecaster",
         },
     )
+    model = fields.Str(
+        required=False,
+        metadata={
+            "description": "Only return sources of this model, such as the data generator class a plugin automation type runs.",
+            "example": "TrainPredictPipeline",
+        },
+    )
     limit = fields.Int(
         required=False,
         validate=validate.Range(min=1),
@@ -123,6 +130,7 @@ class SourceAPI(FlaskView):
         only_latest: bool = True,
         filter: list[str] | None = None,
         type: str | None = None,
+        model: str | None = None,
         limit: int | None = None,
     ):
         """List accessible data sources and defined source types.
@@ -198,6 +206,8 @@ class SourceAPI(FlaskView):
             query = query.where(usable_sources)
         if type is not None:
             query = query.where(DataSource.type == type)
+        if model is not None:
+            query = query.where(DataSource.model == model)
         if filter is not None:
             query = query.where(
                 or_(*(source_search_term_filter(term) for term in filter))
