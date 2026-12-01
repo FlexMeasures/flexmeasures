@@ -72,7 +72,9 @@ def _nested_schemas(field: fields.Field) -> list[Schema]:
     return []
 
 
-def _snake_case_fields(schema: Schema, seen: frozenset = frozenset()) -> set[tuple[str, str]]:
+def _snake_case_fields(
+    schema: Schema, seen: frozenset = frozenset()
+) -> set[tuple[str, str]]:
     """The fields of a schema and of the schemas nested in it whose name, as loaded and dumped, has an underscore."""
     found = set()
     for name, field in schema.fields.items():
@@ -94,8 +96,15 @@ def test_report_templates_name_their_own_fields_in_kebab_case():
     allowed = {field_name for _, field_name in SNAKE_CASE_FIELDS}
     snake_case = []
     for template in list_report_templates():
-        form = {key: value for key, value in template.get("form", {}).items() if key != "labels"}
-        for section, content in (("form", form), ("parameters", template.get("parameters", {}))):
+        form = {
+            key: value
+            for key, value in template.get("form", {}).items()
+            if key != "labels"
+        }
+        for section, content in (
+            ("form", form),
+            ("parameters", template.get("parameters", {})),
+        ):
             for path, key in _keys(content):
                 if "_" in str(key) and key not in allowed:
                     snake_case.append(f"{template['name']}: {section}.{path}")
@@ -111,9 +120,16 @@ def test_data_generator_fields_are_kebab_case(app):
     found = set()
     for data_generators in app.data_generators.values():
         for data_generator in data_generators.values():
-            for schema in (data_generator._config_schema, data_generator._parameters_schema):
+            for schema in (
+                data_generator._config_schema,
+                data_generator._parameters_schema,
+            ):
                 if schema is not None:
                     found |= _snake_case_fields(schema, frozenset({type(schema)}))
 
-    assert sorted(found - SNAKE_CASE_FIELDS) == [], "Name these new data generator fields in kebab-case."
-    assert sorted(SNAKE_CASE_FIELDS - found) == [], "These fields are no longer snake_case: take them off SNAKE_CASE_FIELDS."
+    assert (
+        sorted(found - SNAKE_CASE_FIELDS) == []
+    ), "Name these new data generator fields in kebab-case."
+    assert (
+        sorted(SNAKE_CASE_FIELDS - found) == []
+    ), "These fields are no longer snake_case: take them off SNAKE_CASE_FIELDS."
