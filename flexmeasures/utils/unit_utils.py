@@ -259,6 +259,26 @@ def units_are_convertible(
     return scalar.dimensionality == ur.Quantity("dimensionless").dimensionality
 
 
+def converts_flow_to_stock(from_unit: str, to_unit: str) -> bool:
+    """Tell whether converting from one unit to the other turns a flow into a stock change, which needs a duration.
+
+    >>> converts_flow_to_stock("kW", "kWh")
+    True
+    >>> converts_flow_to_stock("kWh", "kW")
+    False
+    >>> converts_flow_to_stock("kW", "MW")
+    False
+    >>> converts_flow_to_stock("°F", "°C")
+    False
+    """
+    if not is_valid_unit(from_unit) or not is_valid_unit(to_unit):
+        return False
+    scalar = (
+        ur.Quantity(from_unit).to_base_units() / ur.Quantity(to_unit).to_base_units()
+    )
+    return scalar.dimensionality == ur.Quantity("1/h").dimensionality
+
+
 def is_power_unit(unit: str) -> bool:
     """For example:
     >>> is_power_unit("kW")

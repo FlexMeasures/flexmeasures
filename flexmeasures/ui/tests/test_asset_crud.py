@@ -237,6 +237,30 @@ def test_automations_page_manager_can_set_timezones(client, setup_assets, as_adm
     assert b'timezone: $("#editAutomationTimezone").val()' in response.data
 
 
+def test_automations_page_offers_installed_plugin_types_for_creation(
+    app, client, setup_assets, as_admin, monkeypatch
+):
+    """An installed plugin type can be created from the form, and its source picker searches the sources of its own generator class."""
+    from flexmeasures.data.automations import register_automation_handler
+    from flexmeasures.data.tests.plugins.mock_ingestion import __automation_types__
+
+    asset = setup_assets["wind-asset-1"]
+    response = client.get(url_for("AssetCrudUI:automations", id=asset.id))
+    assert b'<optgroup label="Plugin types">' not in response.data
+
+    monkeypatch.setattr(app, "automation_handlers", dict(app.automation_handlers))
+    register_automation_handler(app, __automation_types__[0])
+    response = client.get(url_for("AssetCrudUI:automations", id=asset.id))
+
+    assert response.status_code == 200
+    assert b'<optgroup label="Plugin types">' in response.data
+    assert b'<option value="mock-ingestion">Mock ingestion</option>' in response.data
+    assert (
+        b'"display_name": "Mock ingestion", "parameters_example": "{\\"value\\": 42.0}", "source_model": "MockIngestionGenerator", "source_type": "ingestor", "type_id": "mock-ingestion"}'
+        in response.data
+    )
+
+
 @pytest.mark.parametrize(
     "args, error",
     [
@@ -610,17 +634,9 @@ def test_breadcrumb_cross_account_parent(
 ):
     """
     When a Prosumer user views a child asset whose parent belongs to the Supplier
-    account, the breadcrumb should show both the parent asset's name and the
-    parent asset's owning account name.
-
-    The breadcrumb logic in ``breadcrumb_utils.get_ancestry`` traverses up the
-    parent-asset chain regardless of account boundaries.  For a child asset with
-    a cross-account parent the ancestry is:
-
-        <Supplier account> → <Supplier parent asset> → <Prosumer child asset>
-
-    This is intentional and expected behaviour. The test acts as a regression
-    guard to ensure cross-account ancestry is rendered correctly in the UI.
+    account (asset trees may span organisations), the breadcrumb shows the parent
+    as "(another organisation)", without its name, its account or a link to it,
+    as the Prosumer user may not read it.
     """
     supplier_account = setup_accounts["Supplier"]
     prosumer_account = setup_accounts["Prosumer"]
@@ -657,13 +673,10 @@ def test_breadcrumb_cross_account_parent(
     )
     assert page.status_code == 200
 
-    # The breadcrumb must surface the parent's account name and the parent's
-    # own name (note: clicking these links may not load if the user is not
-    # authorized to view the parent's account page).
-    assert supplier_account.name.encode() in page.data  # e.g. "Test Supplier Account"
-    assert (
-        supplier_parent.name.encode() in page.data
-    )  # "breadcrumb-cross-account-parent"
+    assert b"(another organisation)" in page.data
+    assert supplier_account.name.encode() not in page.data
+    assert supplier_parent.name.encode() not in page.data
+    assert f"/assets/{supplier_parent.id}".encode() not in page.data
 
 
 # ---------------------------------------------------------------------------
@@ -1175,3 +1188,51 @@ def test_status_page_include_child_assets_toggle(
     )
     assert child_status_page.status_code == 200
     assert b"Include jobs of sub-assets" not in child_status_page.data
+
+
+def test_edit_asset_refuses_a_parent_in_another_account(
+    db, client, setup_accounts, setup_generic_asset_types, as_prosumer_user1
+):
+    """The UI edit form may not hang an asset under an asset of another account without permission to add assets under it."""
+    own_asset = GenericAsset(
+        name="own asset",
+        generic_asset_type=setup_generic_asset_types["battery"],
+        owner=setup_accounts["Prosumer"],
+    )
+    foreign_asset = GenericAsset(
+        name="foreign site",
+        generic_asset_type=setup_generic_asset_types["battery"],
+        owner=setup_accounts["Supplier"],
+    )
+    db.session.add_all([own_asset, foreign_asset])
+    db.session.commit()
+    try:
+        form_input = mock_asset_data_as_form_input(
+            dict(
+                id=own_asset.id,
+                name=own_asset.name,
+                generic_asset_type_id=own_asset.generic_asset_type_id,
+                account_id=own_asset.account_id,
+                latitude=None,
+                longitude=None,
+                external_id=None,
+            )
+        )
+        form_input["latitude"] = ""
+        form_input["longitude"] = ""
+        form_input["parent_asset_id"] = foreign_asset.id
+        response = client.post(
+            url_for("AssetCrudUI:post", id=own_asset.id),
+            follow_redirects=True,
+            data=form_input,
+        )
+        assert response.status_code == 200
+        assert b"Editing was successful" not in response.data
+        assert b"belongs to another organisation" in response.data
+        db.session.expire_all()
+        assert db.session.get(GenericAsset, own_asset.id).parent_asset_id is None
+    finally:
+        db.session.rollback()
+        db.session.delete(db.session.get(GenericAsset, own_asset.id))
+        db.session.delete(db.session.get(GenericAsset, foreign_asset.id))
+        db.session.commit()

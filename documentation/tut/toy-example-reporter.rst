@@ -9,7 +9,7 @@ In essence, reporters apply arbitrary transformations to data coming from some s
 
 .. note:: 
     Currently, FlexMeasures comes with the following reporters:
-        - `PandasReporter`: applies arbitrary `Pandas <https://pandas.pydata.org>`_ methods to sensor data. 
+        - `PandasReporter`: applies `Pandas <https://pandas.pydata.org>`_ methods to sensor data (pure transformations only: no file output or expression evaluation).
         - `AggregatorReporter`: combines data from multiple sensors into one using any of the methods supported by the Pandas `aggregate` function (e.g. sum, average, max, min...).
         - `ProfitOrLossReporter`: computes the profit/loss due to an energy flow under a specific tariff.
 
@@ -69,24 +69,26 @@ Run the command below to show the values for our newly-created `grid connection 
     │                                                            │
     │                                                            │ 499.0kW
     └────────────────────────────────────────────────────────────┘
-                       06:00           12:00           18:00
+        00:00         06:00           12:00          18:00
               ██ grid connection capacity (toy-building)
 
 
-Moreover, we can check the freshly created source `<Source id=3>`, which defines the `ProfitOrLossReporter` with the required configuration.
+Moreover, we can check the freshly created data source, which defines the `ProfitOrLossReporter` with the required configuration.
+Its ID depends on the data sources made before; the command above stored it in ``FM_TOY_PROFIT_OR_LOSS_REPORTER_SOURCE_ID``,
+just as it stored the IDs of the three cost sensors we use below (``FM_TOY_PROCESS_INFLEXIBLE_COST_SENSOR_ID`` and so on).
 You'll notice that the `config` is under the `data_generator` field.
 That's because reporters belong to a bigger category of classes that also contains the `Schedulers` and `Forecasters`.
 
 .. code-block:: bash
 
-    $ flexmeasures show data-sources --show-attributes --id 3
+    $ flexmeasures show data-sources --show-attributes --id ${FM_TOY_PROFIT_OR_LOSS_REPORTER_SOURCE_ID}
 
     type: reporter
     ========
 
      ID  Name          User ID    Model                 Version    Attributes
    ----  ------------  ---------  --------------------  ---------  ------------------------------------------
-      3  FlexMeasures             ProfitOrLossReporter             {
+     12  FlexMeasures             ProfitOrLossReporter             {
                                                                        "data_generator": {
                                                                            "config": {
                                                                                "consumption_price_sensor": 7,
@@ -181,14 +183,14 @@ Define parameters in a JSON file:
     $ echo "
     $ {
     $     'input': [{'sensor': ${FM_TOY_PROCESS_INFLEXIBLE_SENSOR_ID}}],
-    $     'output': [{'sensor': 15}]
+    $     'output': [{'sensor': ${FM_TOY_PROCESS_INFLEXIBLE_COST_SENSOR_ID}}]
     $ }" > inflexible-parameters.json
 
 Create report:
 
 .. code-block:: bash
 
-    $ flexmeasures add report --source 3 \
+    $ flexmeasures add report --source ${FM_TOY_PROFIT_OR_LOSS_REPORTER_SOURCE_ID} \
        --parameters inflexible-parameters.json \
        --start-offset DB,1D --end-offset DB,2D
 
@@ -210,14 +212,14 @@ Define parameters in a JSON file:
     $ echo "
     $ {
     $     'input': [{'sensor': ${FM_TOY_PROCESS_BREAKABLE_SENSOR_ID}}],
-    $     'output': [{'sensor': 16}]
+    $     'output': [{'sensor': ${FM_TOY_PROCESS_BREAKABLE_COST_SENSOR_ID}}]
     $ }" > breakable-parameters.json
 
 Create report:
 
 .. code-block:: bash
 
-    $ flexmeasures add report --source 3 \
+    $ flexmeasures add report --source ${FM_TOY_PROFIT_OR_LOSS_REPORTER_SOURCE_ID} \
        --parameters breakable-parameters.json \
        --start-offset DB,1D --end-offset DB,2D
 
@@ -239,14 +241,14 @@ Define parameters in a JSON file:
     $ echo "
     $ {
     $     'input': [{'sensor': ${FM_TOY_PROCESS_SHIFTABLE_SENSOR_ID}}],
-    $     'output': [{'sensor': 17}]
+    $     'output': [{'sensor': ${FM_TOY_PROCESS_SHIFTABLE_COST_SENSOR_ID}}]
     $ }" > shiftable-parameters.json
 
 Create report:
 
 .. code-block:: bash
 
-    $ flexmeasures add report --source 3 \
+    $ flexmeasures add report --source ${FM_TOY_PROFIT_OR_LOSS_REPORTER_SOURCE_ID} \
        --parameters shiftable-parameters.json \
        --start-offset DB,1D --end-offset DB,2D
 
