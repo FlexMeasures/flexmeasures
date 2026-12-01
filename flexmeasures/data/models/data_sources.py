@@ -369,7 +369,11 @@ class DataGenerator:
         for field in fields_to_remove:
             _parameters.pop(field, None)
 
+        # A reporter's input dumps these in kebab-case; a plugin's own input schema may still dump them in snake_case.
         fields_to_remove_input = [
+            "event-starts-after",
+            "event-ends-before",
+            "belief-time",
             "event_starts_after",
             "event_ends_before",
             "belief_time",
