@@ -10,6 +10,7 @@ their own sensors (replacing the FILL_IN placeholders).
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from typing import Any
 
 from marshmallow import ValidationError
@@ -158,24 +159,55 @@ def describe_placeholders(template: dict) -> list[dict]:
     and a label for the field.
     A template can name the label itself, under ``form.labels``, keyed by section and path,
     which it does where the key alone says too little, such as for the bounds passed to a method as its first argument.
+
+    A sensor placeholder also says which sensors fit it, as far as the template's form block says so, for a form to narrow its sensor search to:
+    a ``unit`` the sensor's unit converts to (under ``form.units``), a ``dimension`` its unit has (under ``form.dimensions``),
+    ``same-unit`` if its sensor is in the same unit as the other placeholders listed under ``form.same-unit``,
+    and ``compatible-units`` if its unit converts to theirs, for those listed under ``form.compatible-units``.
+    In these, ``[*]`` stands for any index, which covers inputs a form adds as well, such as ``parameters.input[*].sensor``.
     """
-    labels = (template.get("form") or {}).get("labels") or {}
+    form = template.get("form") or {}
+    labels = form.get("labels") or {}
     descriptions = []
     for section in ("config", "parameters"):
         content = template.get(section) or {}
         for location in _placeholder_locations(content):
             path = _location_path(location)
-            descriptions.append(
-                {
-                    "section": section,
-                    "path": path,
-                    "location": list(location),
-                    "kind": "sensor" if _is_sensor_key(location[-1]) else "value",
-                    "label": labels.get(f"{section}.{path}")
-                    or _placeholder_label(content, location),
-                }
-            )
+            description = {
+                "section": section,
+                "path": path,
+                "location": list(location),
+                "kind": "sensor" if _is_sensor_key(location[-1]) else "value",
+                "label": labels.get(f"{section}.{path}")
+                or _placeholder_label(content, location),
+            }
+            if description["kind"] == "sensor":
+                description.update(_fitting_sensors(form, f"{section}.{path}"))
+            descriptions.append(description)
     return descriptions
+
+
+def _form_keys(key: str) -> tuple[str, str]:
+    """The keys a form block can list a placeholder under: its own section and path, and the same with ``[*]`` for each index."""
+    return key, re.sub(r"\[\d+\]", "[*]", key)
+
+
+def _fitting_sensors(form: dict, key: str) -> dict:
+    """What a template's form block says about the sensors that fit a sensor placeholder, by its section and path."""
+    keys = _form_keys(key)
+    fitting: dict[str, Any] = {}
+    for form_field, description_field in (
+        ("units", "unit"),
+        ("dimensions", "dimension"),
+    ):
+        expectations = form.get(form_field) or {}
+        expectation = next((expectations[k] for k in keys if k in expectations), None)
+        if expectation is not None:
+            fitting[description_field] = expectation
+    for group in ("same-unit", "compatible-units"):
+        if any(k in (form.get(group) or []) for k in keys):
+            fitting[group] = True
+    return fitting
 
 
 def refuse_unfilled_placeholders(config: dict | None, parameters: dict | None) -> None:

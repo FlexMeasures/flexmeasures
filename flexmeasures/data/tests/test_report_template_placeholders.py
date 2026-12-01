@@ -15,7 +15,7 @@ from flexmeasures.data.services.report_templates import (
 
 
 def test_clipped_values_placeholders_are_told_apart_by_kind():
-    """The bounds in the config take plain values, labelled by the template, and the input and output take sensors, each labelled by its name."""
+    """The bounds in the config take plain values, labelled by the template, and the input and output take sensors, each labelled by its name, in the same unit."""
     placeholders = describe_placeholders(get_report_template("clipped-values"))
 
     assert placeholders == [
@@ -39,6 +39,7 @@ def test_clipped_values_placeholders_are_told_apart_by_kind():
             "location": ["input", 0, "sensor"],
             "kind": "sensor",
             "label": "Input sensor: measurements",
+            "same-unit": True,
         },
         {
             "section": "parameters",
@@ -46,8 +47,50 @@ def test_clipped_values_placeholders_are_told_apart_by_kind():
             "location": ["output", 0, "sensor"],
             "kind": "sensor",
             "label": "Output sensor: clipped",
+            "same-unit": True,
         },
     ]
+
+
+def test_sensor_placeholders_say_which_sensors_fit():
+    """A template's form block narrows the sensors that fit each sensor placeholder, by a unit, a dimension or a group sharing a unit;
+    ``[*]`` covers each index, also of an input a form adds, and a value placeholder gets none of these.
+    """
+    template = {
+        "form": {
+            "units": {"parameters.input[*].sensor": "kW"},
+            "dimensions": {"config.price_sensor": "energy price"},
+            "compatible-units": [
+                "parameters.input[*].sensor",
+                "parameters.output[0].sensor",
+            ],
+            "same-unit": ["config.bound"],
+        },
+        "config": {"price_sensor": "FILL_IN", "bound": "FILL_IN"},
+        "parameters": {
+            "input": [
+                {"name": "a", "sensor": "FILL_IN"},
+                {"name": "b", "sensor": "FILL_IN"},
+            ],
+            "output": [{"name": "c", "sensor": "FILL_IN"}],
+        },
+    }
+    fitting = {
+        f"{p['section']}.{p['path']}": {
+            k: p[k]
+            for k in ("unit", "dimension", "same-unit", "compatible-units")
+            if k in p
+        }
+        for p in describe_placeholders(template)
+    }
+
+    assert fitting == {
+        "config.price_sensor": {"dimension": "energy price"},
+        "config.bound": {},
+        "parameters.input[0].sensor": {"unit": "kW", "compatible-units": True},
+        "parameters.input[1].sensor": {"unit": "kW", "compatible-units": True},
+        "parameters.output[0].sensor": {"compatible-units": True},
+    }
 
 
 def test_a_sensor_in_the_config_is_a_sensor_placeholder():

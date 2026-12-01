@@ -10,6 +10,10 @@ reporter: PandasReporter
 form:
   # A short summary, shown when hovering over the template in the form's list.
   summary: "Puts readings taken at irregular times onto a regular 15-minute grid."
+  # The output takes the input's values as they are, so once one sensor is picked, the other search only offers sensors in the same unit.
+  same-unit:
+    - parameters.input[0].sensor
+    - parameters.output[0].sensor
 config:
   # Each reading is used as one value per moment, without its belief time and source.
   droplevels: true

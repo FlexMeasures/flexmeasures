@@ -13,6 +13,10 @@ form:
   labels:
     config.transformations[0].kwargs.lower: Lowest valid value
     config.transformations[0].kwargs.upper: Highest valid value
+  # The output takes the input's values as they are, so once one sensor is picked, the other search only offers sensors in the same unit.
+  same-unit:
+    - parameters.input[0].sensor
+    - parameters.output[0].sensor
 config:
   required_input:
     - name: measurements

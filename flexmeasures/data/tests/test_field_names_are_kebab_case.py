@@ -50,6 +50,10 @@ SNAKE_CASE_FIELDS = {
 }
 
 
+# The form maps keyed by the path of a placeholder, such as config.consumption_price_sensor, rather than by field names.
+FORM_MAPS_KEYED_BY_PATH = ("labels", "units", "dimensions")
+
+
 def _keys(obj: Any, path: str = "") -> Iterator[tuple[str, str]]:
     """Each key in a nested structure of dicts and lists, with the path leading to it."""
     if isinstance(obj, dict):
@@ -91,15 +95,15 @@ def test_report_templates_name_their_own_fields_in_kebab_case():
     """The form and parameters of each prepared template use kebab-case, except the existing snake_case fields of the reporters they fill in.
 
     The config keeps the reporter's own keys, such as ``required_input``, and is not checked here,
-    and the keys of ``form.labels`` are paths into the config or parameters, not fields of their own.
+    and the keys of ``form.labels``, ``form.units`` and ``form.dimensions`` are paths into the config or parameters, not fields of their own,
+    so only the names of these maps are checked, not their keys.
     """
     allowed = {field_name for _, field_name in SNAKE_CASE_FIELDS}
     snake_case = []
     for template in list_report_templates():
         form = {
-            key: value
+            key: ({} if key in FORM_MAPS_KEYED_BY_PATH else value)
             for key, value in template.get("form", {}).items()
-            if key != "labels"
         }
         for section, content in (
             ("form", form),

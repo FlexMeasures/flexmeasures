@@ -15,6 +15,11 @@ form:
   add-inputs: part
   # Each input gets a weight, which the config's weights store under the input's name.
   input-weights: true
+  # The reporter converts each input to the output's unit, so the sensors only need comparable units, such as kW and MW:
+  # once one sensor is picked, the other searches only offer sensors in a unit that converts to its unit.
+  compatible-units:
+    - parameters.input[*].sensor
+    - parameters.output[0].sensor
 config:
   # Combine the input sensors event by event, by summing them.
   method: sum
