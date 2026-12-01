@@ -232,8 +232,9 @@ Plugin schemas validate configuration and parameters, and unknown fields are rej
 Run a worker for the queue declared by the handler, in addition to the automation dispatcher.
 
 The UI lists registered plugin types in their own tabs and shows their parameters, data source, input sensors, output sensors and recent jobs.
-Existing actions, including editing recurrence, activation, deletion and *Run now*, also apply to these automations.
-Creation forms for plugin types are a follow-up: use the CLI or API to create them for now.
+Existing actions, including editing recurrence, activation, deletion, *Copy* and *Run now*, also apply to these automations.
+The *New automation* form offers each installed plugin type under *Plugin types*.
+Fill in its configuration and parameters as JSON, or pick an existing data source of that type; the plugin's generator is used, so the form asks for no data generator.
 
 API-created automations remember the user who created them.
 The dispatcher and worker recheck that the user is active and can write to the output sensors.
@@ -331,6 +332,82 @@ logged and skipped, and never fails the run it was told about, which has failed 
 
 .. _running_automations:
 
+.. _automation_dependencies:
+
+Waiting for other automations
+-----------------------------
+
+Some automations use what another automation produces.
+For example, a report that computes flows from a stock is only correct once another report has snapped the raw meter readings of that stock to a regular grid.
+Rather than staggering their cron strings and hoping the first one finishes in time, let the second automation wait for the first:
+
+.. code-block:: bash
+
+    flexmeasures add automation --asset 3 --name "Flows" --cron "*/5 * * * *" --timezone UTC \
+        --type reporting --reporter PandasReporter --config flows-config.yml --parameters flows-parameters.yml \
+        --depends-on 7
+
+Each run of the waiting automation then waits for the latest run of automation 7 that is due at or before its own scheduled time.
+It queues its jobs as soon as that run has ended successfully, and is *skipped* if it failed, so that it never computes on input that was never produced.
+A skipped run says which upstream run it was skipped for, and anything waiting for a skipped run is skipped, too,
+unless a runner's catch-up bound skipped it (see below).
+A job that gets killed cannot report how it ended, so the runner looks that up in Redis on each tick: its run counts as failed, rather than leaving what waits for it waiting forever.
+To have a run go ahead even when the run it waits for failed, also pass ``--allow-failure-of 7``.
+
+An automation can wait for several others (repeat ``--depends-on``), and these can be on any asset you can read.
+They may recur on another schedule, as each run waits for the latest upstream run due at or before its own scheduled time, by the upstream automation's own cron string and timezone.
+For instance, an hourly forecast that waits for meter data pulled every 15 minutes runs at 10:00 once the pull due at 10:00 ended.
+The other way around, a forecast every 15 minutes that waits for an hourly pull runs at 10:15, 10:30 and 10:45 on the pull due at 10:00, so a failure of that one pull has all three of them skipped.
+A dependency that would have an automation end up waiting for itself is refused.
+
+Some cases where the upstream run does not happen:
+
+- If the upstream automation missed that time while the runner was down, its missed runs were coalesced into the run it caught up with, so the waiting run waits for that one instead.
+- If the upstream automation was never going to run at that time, because it is inactive, did not exist yet, or its recurrence was reset since (by reactivating it, or by giving it another cron string or timezone), the waiting run goes ahead without it. Its run record says so.
+- If the upstream automation moved past that time without any run, the waiting run is skipped (unless failure is allowed for).
+
+Deactivating an automation cancels its scheduled runs that are still waiting, rather than having them go ahead late once it is reactivated, and what waits for them goes ahead without them.
+
+The API takes the same as ``depends-on``, a list like ``[{"automation": 7, "allow-failure": false}]``, and on the asset's *Automations* page the creation and edit forms let you pick the automations to wait for.
+By default, you pick among those listed on the page, which are those on this asset and, if you include them, on the assets below it, and you can switch to this asset only, to public assets, or to every automation you can see.
+The chain in an automation's details follows the same choice, and can show all of these automations rather than only those linked to this one.
+Deleting an automation others wait for warns you first, as they then run without it.
+
+When assets are copied along with their automations, a copy waits for the copy of the automation its original waited for, if that was copied too, and for the original one otherwise.
+
+Runs always flow downstream, from the automations that are waited for to those that wait for them.
+To re-run a whole chain, for instance once the data at its start was backfilled, run its first automation along with what is downstream of it:
+
+.. code-block:: bash
+
+    flexmeasures jobs run-automation --automation 7 --with-downstream
+
+Automation 7 runs right away, and each active automation that waits for it, directly or through others, gets a run that waits for the runs started along with it,
+and is skipped if one of those failed, just like scheduled runs.
+These runs on demand do not affect the automations' recurrence, and the runner does not retry them if their jobs failed to queue, as whoever started them is told.
+
+To bring one automation up to date instead, run what is upstream of it first, and stop at this automation:
+
+.. code-block:: bash
+
+    flexmeasures jobs run-automation --automation 9 --with-upstream
+
+The automations it waits for, directly or through others, run first, and each run waits for the runs started along with it, as above.
+What waits for automation 9 does not run.
+
+Either way, the included automations run in chain order.
+With several branches, all of them run, unless you exclude one with ``--exclude``.
+An automation that does not run, because you excluded it, because it is inactive, or because you may not run it, such as one on a public asset, is excluded along with what can only be reached through it.
+It still runs on its own schedule, just not because of this request, and what waits for it goes by the results it already has.
+The API does the same with ``POST /api/v3_0/assets/<id>/automations/<automation-id>/trigger?with-upstream=true`` (or ``with-downstream=true``) and ``exclude``,
+and ``GET /api/v3_0/assets/<id>/automations/<automation-id>/run-plan?include=upstream`` (or ``include=downstream``) tells what that would come down to.
+On the *Automations* page, *Run up to here* and *Run from here* show this before anything runs.
+
+The details of an automation on the *Automations* page draw the chain it is part of, among the automations listed there:
+what it waits for on the left, what waits for it on the right, and a dashed arrow where the waiting automation runs even when the one it waits for failed.
+Hovering over an automation there tells its type, asset and recurrence, hovering over an arrow tells what a failure does, and clicking an automation opens its details, on the page of its own asset.
+An automation that is not listed there, but that you may read, is named and can be clicked as well.
+
 Running automations
 -------------------
 
@@ -347,6 +424,25 @@ Use one dispatcher for a deployment; the Docker Compose service already runs the
 Each due automation then queues its jobs.
 If the runner misses runs, because it was down or overloaded, it catches up when it resumes: it queues only the latest missed run of each automation, rather than replaying stale ones.
 Timing parameters that default to the run time are resolved when that catch-up run is queued, so it produces a current forecast, schedule or report.
+
+When restarting a runner after a long outage, catching up on every automation may not be wanted.
+To bound how old a missed run may be to still be caught up, pass ``--max-catchup`` with a number of minutes.
+A missed run scheduled longer ago than that is skipped: it is recorded as a skipped run, saying why, without queueing any jobs, and the automation resumes on its next scheduled run.
+The same goes for an older run which a runner left before it queued any of its jobs, such as a forecast or schedule run whose runner went down after claiming it.
+A run which already queued some of its jobs is left to queue the rest, so that it does not stay half done.
+The runs of a critical automation are never skipped this way: they are caught up however old they are, as your organisation counts on them.
+A run waiting for a run skipped this way goes ahead on the results the skipped automation already has, as for one that was deactivated:
+not catching up was a choice, so it is no reason to skip what waits for it.
+The bound counts real minutes, so a 02:30 run is 75 minutes old at 02:45 on the night the clock goes back.
+
+.. code-block:: bash
+
+    flexmeasures jobs run-automations --max-catchup 60  # only catch up on runs missed in the last hour
+
+The bound suits restarting a runner, more than running it from cron.
+A tick that comes late, after a crashed tick, a slow cron or a database restart, would skip the run it was due to queue,
+so an hourly automation would wait an hour for its next run.
+If you keep the bound in the cron line, give it a few minutes, rather than 0.
 
 Each scheduled run a runner picks up is recorded durably, so a queueing attempt which fails can be retried without duplicating the jobs it already created.
 See :ref:`automation_runs`.
@@ -387,7 +483,8 @@ a report run its reporting job, and a plugin run the job its plugin queued.
 A run which queued no jobs, such as a report run with nothing new to report on, has succeeded.
 A job which a schedule queues to fall back on a simpler scheduler is not one of the run's jobs, so a run whose schedule fell back has failed, with the error that made it fall back.
 
-A run tracks two things separately: how far its *dispatch* got (``pending``, ``claimed``, ``partially_queued``, ``queued`` or ``failed``), and how its *execution* by the workers ended (``pending``, ``running``, ``succeeded``, ``failed`` or ``canceled``).
+A run tracks two things separately: how far its *dispatch* got (``pending``, ``claimed``, ``waiting``, ``partially_queued``, ``queued`` or ``failed``), and how its *execution* by the workers ended (``pending``, ``running``, ``succeeded``, ``failed``, ``canceled`` or ``skipped``).
+A run is ``waiting`` while the runs it depends on have not ended yet, and ``skipped`` if one of them failed (see :ref:`automation_dependencies`).
 Each attempt to dispatch a run is recorded too, with the runner which made it, what it queued, and why it failed if it did.
 This is what an operator needs to tell a run which failed before queueing anything, one which queued half its work, and one which queued everything but then failed while computing, apart from each other.
 
@@ -453,6 +550,7 @@ That menu also lets you edit, copy, deactivate (or activate) and delete the auto
 The automation runs with the parameters it was created with, and the jobs it queues are recorded as its jobs, just like the jobs of a recurring run.
 An on-demand run does not affect the automation's recurrence: its cursor (see :ref:`automation_cursor`) stays where it was, so the next recurring run still happens as scheduled, and a run missed while the runner was down is still caught up.
 Inactive automations can be run this way, too, which is how you can try one out before activating it.
+An on-demand run does not wait for the automations this one depends on, as it is meant to run now.
 
 Unlike a recurring run, an on-demand run is not protected against being started twice: asking for two runs in a row queues two runs.
 
