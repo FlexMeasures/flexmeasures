@@ -305,6 +305,7 @@ class AssetCrudUI(FlaskView):
             user_can_change_monitoring=user_administers_automations(
                 current_user, asset
             ),
+            user_can_assign_run_user=user_administers_automations(current_user, asset),
             current_page="Automations",
         )
 

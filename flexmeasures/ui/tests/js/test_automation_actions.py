@@ -25,6 +25,7 @@ def automation_script(
     has_children: bool = False,
     include_children: bool = True,
     can_change_monitoring: bool = True,
+    can_assign_run_user: bool = True,
 ) -> str:
     """Render inline JavaScript with representative registered automation types."""
     template = TEMPLATE.read_text()
@@ -34,11 +35,16 @@ def automation_script(
     # The page reads a configured value through a filter the app registers, so both are supplied here.
     environment.filters["naturalized_timedelta"] = naturaldelta
     script = environment.from_string(match.group(1)).render(
-        asset={"id": 3, "child_assets": [object()] if has_children else []},
+        asset={
+            "id": 3,
+            "account_id": 1,
+            "child_assets": [object()] if has_children else [],
+        },
         include_child_assets=include_children,
         user_can_manage_automations=can_manage,
         user_can_create_children=can_run,
         user_can_change_monitoring=can_change_monitoring,
+        user_can_assign_run_user=can_assign_run_user,
         automation_types={
             "forecasting": "Forecasts",
             "scheduling": "Schedules",
