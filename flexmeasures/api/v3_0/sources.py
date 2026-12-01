@@ -54,6 +54,13 @@ class SourceQuerySchema(Schema):
             "example": "forecaster",
         },
     )
+    model = fields.Str(
+        required=False,
+        metadata={
+            "description": "Only return sources of this model, such as the data generator class a plugin automation type runs.",
+            "example": "TrainPredictPipeline",
+        },
+    )
     data_generator = fields.Str(
         required=False,
         data_key="data-generator",
@@ -159,6 +166,7 @@ class SourceAPI(FlaskView):
         only_latest: bool = True,
         filter: list[str] | None = None,
         type: str | None = None,
+        model: str | None = None,
         data_generator: str | None = None,
         limit: int | None = None,
     ):
@@ -236,6 +244,8 @@ class SourceAPI(FlaskView):
             query = query.where(usable_sources)
         if type is not None:
             query = query.where(DataSource.type == type)
+        if model is not None:
+            query = query.where(DataSource.model == model)
         if data_generator is not None:
             # Which data generator made a source is told by its model, as its type follows the data (see `AggregatorReporter.source_type`).
             # The type still has to be a kind of data generator, as a source of another type (e.g. a script) can carry such a model name, too.

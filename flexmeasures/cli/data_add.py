@@ -30,6 +30,8 @@ import click
 # whose stubs shadow the inline types that click ships itself, and predate both of these (added in click 8.0).
 from click.core import ParameterSource  # type: ignore[attr-defined]
 import getpass
+
+from flask_security.utils import password_length_validator
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy import func, select
 from timely_beliefs.sensors.func_store.knowledge_horizons import x_days_ago_at_y_oclock
@@ -45,10 +47,12 @@ from flexmeasures.cli.utils import (
     DeprecatedOptionsCommand,
     LoggedClickExceptionGroup,
     add_cli_options_from_schema,
+    assemble_automation_dependencies,
     split_commas,
 )
 from flexmeasures.data import db
 from flexmeasures.data.automations import get_automation_handler, get_automation_types
+from flexmeasures.data.models.automations import Automation
 from flexmeasures.data.scripts.data_gen import (
     add_transmission_zone_asset,
     populate_initial_structure,
@@ -58,6 +62,13 @@ from flexmeasures.data.services.automations import (
     AutomationSensorsUnknown,
     create_automation,
     RecurringAutomationFixesAMoment,
+)
+from flexmeasures.data.services.report_templates import (
+    PLACEHOLDER,
+    find_placeholders,
+    get_report_template,
+    list_report_templates,
+    merge_template_parameters,
 )
 from flexmeasures.data.services.data_sources import (
     get_or_create_source,
@@ -74,6 +85,7 @@ from flexmeasures.data.services.reporting import (
 from flexmeasures.data.services.scheduling import make_schedule, create_scheduling_job
 from flexmeasures.data.services.accounts import create_account
 from flexmeasures.data.services.users import create_user
+from flexmeasures.data.services.generic_assets import cross_account_parent_warning
 from flexmeasures.data.models.user import (
     Account,
     AccountRole,
@@ -86,7 +98,7 @@ from flexmeasures.data.models.time_series import (
 )
 from flexmeasures.data.models.data_sources import DataSource, DEFAULT_DATASOURCE_TYPES
 from flexmeasures.data.models.annotations import Annotation, get_or_create_annotation
-from flexmeasures.data.schemas.automations import CronField
+from flexmeasures.data.schemas.automations import AutomationIdField, CronField
 from flexmeasures.data.schemas import (
     AccountIdField,
     AwareDateTimeField,
@@ -449,6 +461,11 @@ def new_user(
     if pwd1 != pwd2:
         click.secho("Passwords do not match!", **MsgStyle.ERROR)
         raise click.Abort()
+    # Hold the password to the same policy as the password forms (SECURITY_PASSWORD_LENGTH_MIN)
+    password_problems = password_length_validator(pwd1)
+    if password_problems:
+        click.secho(" ".join(password_problems), **MsgStyle.ERROR)
+        raise click.Abort()
     created_user = create_user(
         username=username,
         email=email,
@@ -605,6 +622,11 @@ def add_asset(**args):
         )
     db.session.add(generic_asset)
     db.session.flush()
+    warning = cross_account_parent_warning(
+        generic_asset, generic_asset.parent_asset, generic_asset.account_id
+    )
+    if warning:
+        click.secho(warning, **MsgStyle.WARN)
     AssetAuditLog.add_record(
         generic_asset,
         f"Created asset '{generic_asset.name}' ({generic_asset.id}) via CLI.",
@@ -1532,6 +1554,76 @@ def _assemble_forecaster_config_and_parameters(
     return config, parameters
 
 
+def _apply_report_template(
+    template_name: str,
+    reporter_class: str | None,
+    config: dict,
+    parameters: dict,
+    user_provided_timing: bool = False,
+) -> tuple[str | None, dict, dict]:
+    """Use a prepared report template as defaults for the reporter class, config and parameters.
+
+    Anything the user provided wins: an explicitly given reporter class is kept,
+    and top-level config/parameters keys override the template's.
+    """
+    template = get_report_template(template_name)
+    if template is None:
+        available_templates = ", ".join(t["name"] for t in list_report_templates())
+        click.secho(
+            f"Unknown report template '{template_name}'."
+            f" Available report templates: {available_templates}.",
+            **MsgStyle.ERROR,
+        )
+        raise click.Abort()
+    reporter_class = reporter_class or template.get("reporter")
+    config = {**(template.get("config") or {}), **config}
+    parameters = merge_template_parameters(
+        template.get("parameters") or {},
+        parameters,
+        user_provided_timing=user_provided_timing,
+    )
+    return reporter_class, config, parameters
+
+
+def _check_report_template_use(
+    template_name: str | None, automation_type: str, source: DataSource | None
+) -> None:
+    """Abort if --template is given to an automation that a report template cannot apply to."""
+    if template_name is not None and automation_type != "reporting":
+        click.secho(
+            "The --template option is only supported for report automations (--type reporting).",
+            **MsgStyle.ERROR,
+        )
+        raise click.Abort()
+    _reject_source_with_report_template(source, template_name)
+
+
+def _reject_source_with_report_template(
+    source: DataSource | None, template_name: str | None
+) -> None:
+    """Reject two competing sources of reporter identity and configuration."""
+    if source is not None and template_name is not None:
+        raise click.UsageError(
+            "--source cannot be combined with --template: a source already determines"
+            " the reporter and its configuration. Omit --source to use the prepared template."
+        )
+
+
+def _abort_on_unfilled_placeholders(config: dict, parameters: dict):
+    """Abort with a clear validation error if template placeholders were left unfilled."""
+    placeholders = [f"config: {path}" for path in find_placeholders(config)] + [
+        f"parameters: {path}" for path in find_placeholders(parameters)
+    ]
+    if placeholders:
+        click.secho(
+            f"Invalid report definition: replace the '{PLACEHOLDER}' template placeholders"
+            " with your own values (usually sensor IDs) in the following fields:\n- "
+            + "\n- ".join(placeholders),
+            **MsgStyle.ERROR,
+        )
+        raise click.Abort()
+
+
 @fm_add_data.command("forecasts")
 @click.option(
     "--resolution",
@@ -1814,6 +1906,21 @@ def add_forecast(  # noqa: C901
     help="Add this flag to create the automation in deactivated state.",
 )
 @click.option(
+    "--critical",
+    "critical",
+    is_flag=True,
+    help="Add this flag to mark the automation as critical to your organisation."
+    " It changes nothing about how the automation runs or how its failures are retried:"
+    " it decides whether a failed run is handed to the critical-automation-failure hooks,"
+    " where your own business logic can act on it, for instance by paging the engineer on duty.",
+)
+@click.option(
+    "--unmonitored",
+    "unmonitored",
+    is_flag=True,
+    help="Add this flag to keep the automation's failed runs out of `flexmeasures monitor automations`.",
+)
+@click.option(
     "--data-generator",
     "--forecaster",
     "--scheduler",
@@ -1825,6 +1932,16 @@ def add_forecast(  # noqa: C901
     " Name it by what it is, if you prefer: --forecaster, --scheduler and --reporter all set the same thing."
     " Defaults to TrainPredictPipeline for a forecast automation. Use `flexmeasures show forecasters` to list the available forecasters."
     " Cannot be combined with --source, which already determines the data generator.",
+)
+@click.option(
+    "--template",
+    "template_name",
+    required=False,
+    type=click.STRING,
+    help="Name of a prepared report template to use as defaults for the reporter, config and parameters"
+    " (only used for --type reporting). Any --config/--parameters files and other options override it."
+    " Cannot be combined with --source, which already determines the reporter and configuration."
+    " Use the command `flexmeasures show report-templates` to list all the available templates.",
 )
 @click.option(
     "--source",
@@ -1872,6 +1989,24 @@ def add_forecast(  # noqa: C901
     help="How long the period each run covers lasts, as an ISO 8601 duration, such as P1D."
     " For a forecast or schedule automation, the period then starts at the run time, unless --start-offset or --end-offset says otherwise.",
 )
+@click.option(
+    "--depends-on",
+    "depends_on",
+    multiple=True,
+    type=AutomationIdField(),
+    help="ID of an automation whose runs each run of this one waits for: its latest run due at or before the run's own time."
+    " A run queues its jobs once the runs it waits for ended, and is skipped if one of them failed (but see --allow-failure-of)."
+    " The automation waited for may recur on another schedule."
+    " Repeat to wait for several automations.",
+)
+@click.option(
+    "--allow-failure-of",
+    "allow_failure_of",
+    multiple=True,
+    type=AutomationIdField(),
+    help="ID of an automation given with --depends-on whose failed (or missed) run should not stop this automation's run."
+    " Repeat for several.",
+)
 @add_cli_options_from_schema(
     ForecasterParametersSchema(),
     hidden=True,
@@ -1889,10 +2024,15 @@ def add_automation(  # noqa: C901
     timezone: str,
     automation_type: str,
     inactive: bool = False,
+    critical: bool = False,
+    unmonitored: bool = False,
     generator_class: str | None = None,
+    template_name: str | None = None,
     source: DataSource | None = None,
     config_file: TextIOBase | None = None,
     parameters_file: TextIOBase | None = None,
+    depends_on: tuple[Automation, ...] = (),
+    allow_failure_of: tuple[Automation, ...] = (),
     **kwargs,
 ):
     """
@@ -1906,8 +2046,8 @@ def add_automation(  # noqa: C901
       flexmeasures add automation --asset 3 --name "Hourly schedules"
         --cron "0 * * * *" --type scheduling --parameters trigger-message.yml
       flexmeasures add automation --asset 3 --name "Daily self-consumption report"
-        --cron "0 1 * * *" --type reporting --reporter PandasReporter
-        --config reporter-config.yml --parameters report-parameters.yml
+        --cron "0 1 * * *" --type reporting --template self-consumption
+        --parameters report-parameters.yml
 
     For forecasts and reports, the data generator configuration is stored on a data source,
     and the parameters are validated and stored on the automation itself.
@@ -1921,6 +2061,9 @@ def add_automation(  # noqa: C901
     Alternatively, pass an existing data source (--source) to reuse the forecaster
     and configuration stored on it.
 
+    An automation that consumes what another automation produces can wait for it (--depends-on),
+    so that each of its runs queues its jobs only once the other automation's latest run due at or before that time ended.
+
     Every forecaster and pipeline option that `flexmeasures add forecast` accepts is accepted here, too,
     but is left out of the help text above to keep it focused on the automation itself;
     run `flexmeasures add forecast --help` to see them.
@@ -1933,11 +2076,14 @@ def add_automation(  # noqa: C901
     except (ValueError, NotImplementedError) as e:
         available = ", ".join(get_automation_types())
         raise click.UsageError(f"{e} Available types: {available}.")
+    dependencies = assemble_automation_dependencies(depends_on, allow_failure_of)
 
     # Only a forecast automation has a default generator:
     # a report automation has to name its reporter, and the service says so, while a schedule automation resolves its own.
     if generator_class is None and automation_type == "forecasting":
         generator_class = "TrainPredictPipeline"
+
+    _check_report_template_use(template_name, automation_type, source)
 
     if automation_type in {"forecasting", "scheduling", "reporting"}:
         config, parameters = _assemble_forecaster_config_and_parameters(
@@ -1960,6 +2106,12 @@ def add_automation(  # noqa: C901
         )
         raise click.Abort()
 
+    if template_name is not None:
+        generator_class, config, parameters = _apply_report_template(
+            template_name, generator_class, config, parameters
+        )
+    if automation_type == "reporting":
+        _abort_on_unfilled_placeholders(config, parameters)
     if automation_type == "scheduling":
         # Only options actually given on the command line count: the forecaster and the
         # configuration options that were left out still show up here, with their defaults.
@@ -1987,11 +2139,14 @@ def add_automation(  # noqa: C901
             timezone=timezone,
             automation_type=automation_type,
             active=not inactive,
+            critical=critical,
+            monitored=not unmonitored,
             parameters=parameters,
             generator_class=generator_class,
             config=config,
             source=source,
             origin="CLI",
+            dependencies=dependencies,
         )
     except ValidationError as e:
         # The messages name the part of the request at fault, which is not always the parameters.
@@ -2013,7 +2168,8 @@ def add_automation(  # noqa: C901
         click.secho(f"Warning: {warning}", **MsgStyle.WARN)
     db.session.commit()
     click.secho(
-        f"Successfully created {'inactive ' if inactive else ''}automation '{name}' (ID: {automation.id})"
+        f"Successfully created {'inactive ' if inactive else ''}"
+        f"{'critical ' if critical else ''}automation '{name}' (ID: {automation.id})"
         f" for {automation_type} on asset {asset.id}, recurring per cron string '{cronstr}' in timezone '{automation.timezone}'.",
         **MsgStyle.SUCCESS,
     )
@@ -2254,10 +2410,21 @@ def add_schedule(  # noqa C901
 @click.option(
     "--reporter",
     "reporter_class",
-    default="PandasReporter",
+    default=None,
     type=click.STRING,
-    help="Reporter class registered in flexmeasures.data.models.reporting or in an available flexmeasures plugin."
+    help="Reporter class registered in flexmeasures.data.models.reporting or in an available flexmeasures plugin"
+    " (defaults to PandasReporter, or to the template's reporter if --template is given)."
     " Use the command `flexmeasures show reporters` to list all the available reporters.",
+)
+@click.option(
+    "--template",
+    "template_name",
+    required=False,
+    type=click.STRING,
+    help="Name of a prepared report template to use as defaults for the reporter, config and parameters."
+    " Any --config/--parameters files and other options override it."
+    " Cannot be combined with --source, which already determines the reporter and configuration."
+    " Use the command `flexmeasures show report-templates` to list all the available templates.",
 )
 @click.option(
     "--start",
@@ -2343,7 +2510,8 @@ def add_schedule(  # noqa C901
     "Process it with a worker on the 'reporting' queue.",
 )
 def add_report(  # noqa: C901
-    reporter_class: str,
+    reporter_class: str | None = None,
+    template_name: str | None = None,
     source: DataSource | None = None,
     config_file: TextIOBase | None = None,
     parameters_file: TextIOBase | None = None,
@@ -2364,6 +2532,8 @@ def add_report(  # noqa: C901
     Create a new report using the Reporter class and save the results
     to the database or export them as CSV or Excel file.
     """
+    _reject_source_with_report_template(source, template_name)
+
     if as_job and (dry_run or output_file_pattern):
         click.secho(
             "The --as-job flag cannot be combined with --dry-run or --output-file:"
@@ -2381,18 +2551,46 @@ def add_report(  # noqa: C901
     config = dict()
 
     if config_file:
-        config = yaml.safe_load(config_file)
+        config = _load_yaml_mapping(config_file, "--config")
 
     if edit_config:
-        config = launch_editor("/tmp/config.yml")
+        config = _normalize_yaml_mapping(
+            launch_editor("/tmp/config.yml"), "--edit-config"
+        )
 
     parameters = dict()
 
     if parameters_file:
-        parameters = yaml.safe_load(parameters_file)
+        parameters = _load_yaml_mapping(parameters_file, "--parameters")
 
     if edit_parameters:
-        parameters = launch_editor("/tmp/parameters.yml")
+        parameters = _normalize_yaml_mapping(
+            launch_editor("/tmp/parameters.yml"), "--edit-parameters"
+        )
+
+    if template_name is not None:
+        reporter_class, config, parameters = _apply_report_template(
+            template_name,
+            reporter_class,
+            config,
+            parameters,
+            user_provided_timing=any(
+                timing_option is not None
+                for timing_option in (start, end, start_offset, end_offset)
+            ),
+        )
+    if reporter_class is None:
+        reporter_class = "PandasReporter"
+
+    # Offset fields in the parameters (e.g. from a template) serve as fallbacks for the CLI options
+    start_offset = (
+        start_offset if start_offset is not None else parameters.get("start-offset")
+    )
+    end_offset = end_offset if end_offset is not None else parameters.get("end-offset")
+    parameters.pop("start-offset", None)
+    parameters.pop("end-offset", None)
+
+    _abort_on_unfilled_placeholders(config, parameters)
 
     # check if sensor is not provided in the `parameters` description
     if "output" not in parameters or len(parameters["output"]) == 0:
@@ -2998,6 +3196,9 @@ def add_toy_account(kind: str, name: str, client_version: str | None, shell_vars
                     f"The sensor storing the loss is {loss_sensor} (ID: {loss_sensor.id}).",
                     **MsgStyle.SUCCESS,
                 )
+                shell_var_output[f"FM_TOY_PROCESS_{name.upper()}_COST_SENSOR_ID"] = (
+                    loss_sensor.id
+                )
 
             reporter = ProfitOrLossReporter(
                 consumption_price_sensor=day_ahead_sensor,
@@ -3010,6 +3211,7 @@ def add_toy_account(kind: str, name: str, client_version: str | None, shell_vars
                 f"Reporter `ProfitOrLossReporter` saved with the day ahead price sensor in the `DataSource` (id={ds.id})",
                 **MsgStyle.SUCCESS,
             )
+            shell_var_output["FM_TOY_PROFIT_OR_LOSS_REPORTER_SOURCE_ID"] = ds.id
 
     if shell_vars:
         for variable_name, variable_value in shell_var_output.items():

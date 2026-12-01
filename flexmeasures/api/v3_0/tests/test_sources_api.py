@@ -380,6 +380,30 @@ def test_get_nonexistent_source(client, setup_api_test_data, requesting_user):
     ["test_admin_user@seita.nl"],
     indirect=True,
 )
+def test_get_sources_filtered_by_model(
+    client, setup_api_test_data, requesting_user, db
+):
+    """Plugin types can record under the same source type, so the listing can be narrowed to the sources of one model."""
+    ev_sessions = DataSource(
+        name="EV sessions", type="ingestor", model="EvSessionIngestor"
+    )
+    weather = DataSource(name="Weather", type="ingestor", model="WeatherIngestor")
+    db.session.add_all([ev_sessions, weather])
+    db.session.flush()
+
+    by_model = client.get(
+        url_for("SourceAPI:index"),
+        query_string={"type": "ingestor", "model": "EvSessionIngestor"},
+    )
+    assert by_model.status_code == 200
+    assert [source["id"] for source in by_model.json["sources"]] == [ev_sessions.id]
+
+
+@pytest.mark.parametrize(
+    "requesting_user",
+    ["test_admin_user@seita.nl"],
+    indirect=True,
+)
 def test_get_sources_filtered_by_type_and_search_term(
     client, setup_api_test_data, requesting_user, db
 ):
