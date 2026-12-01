@@ -1939,6 +1939,42 @@ def test_a_report_automation_can_be_set_up_from_a_forecaster_source(
         )
 
 
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user_2@seita.nl"], indirect=True
+)
+def test_a_forecast_automation_from_a_sum_of_forecasts_says_to_make_a_report(
+    app, db, add_battery_assets, requesting_user
+):
+    """A sum of forecasts is saved under a forecaster-type source that stores a reporter, so a forecast automation refuses it, saying what the source is and which type to pick instead."""
+    battery = add_battery_assets["Test battery"]
+    summed_forecasts = DataSource(
+        "FlexMeasures",
+        type="forecaster",
+        model="AggregatorReporter",
+        attributes={"data_generator": {"config": {"method": "sum"}}},
+        account_id=battery.account_id,
+    )
+    db.session.add(summed_forecasts)
+    db.session.commit()
+
+    with app.test_client() as client:
+        refused = client.post(
+            url_for("AssetAPI:post_automation", id=battery.id),
+            json={
+                "name": "Forecasts from a sum",
+                "cron": "0 2 * * *",
+                "type": "forecasting",
+                "source": summed_forecasts.id,
+                "parameters": {"sensor": battery.sensors[0].id},
+            },
+        )
+    assert refused.status_code == 422, refused.json
+    assert (
+        f"Source {summed_forecasts.id} is not a forecaster, but a reporter (AggregatorReporter) computing forecasts from other forecasts, such as their sum."
+        ' To use this source, set the automation type to "reporting".'
+    ) in json.dumps(refused.json["message"]).replace('\\"', '"')
+
+
 def _post_forecast_automation(client, battery, sensor_id: int, config: dict) -> dict:
     """Create a forecast automation through the API, returning the response body."""
     response = client.post(
