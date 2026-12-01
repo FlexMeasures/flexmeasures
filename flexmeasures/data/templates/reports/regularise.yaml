@@ -26,10 +26,10 @@ config:
       skip_if_empty: true
     - method: asfreq
       skip_if_empty: true
-    # ... added to the readings, in order of time.
+    # ... joined with the readings, in order of time; a reading that falls on a grid point is kept as it is.
     - df_input: irregular
       df_output: regular
-      method: _append
+      method: combine_first
       args: ["@grid"]
       skip_if_empty: true
     - method: sort_index
@@ -41,11 +41,6 @@ config:
       skip_if_empty: true
     - method: bfill
       skip_if_empty: true
-    # A reading that falls on a grid point is kept only once.
-    - method: groupby
-      kwargs:
-        level: 0
-    - method: first
     # Only the grid points remain.
     - method: resample
       args: ["15min"]

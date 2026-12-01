@@ -19,6 +19,8 @@ def test_input_schema():
     excluded_arg_names = [
         "as_json",  # used in Sensor.search_beliefs but not in TimedBelief.search
         "compress_json",  # used in Sensor.search_beliefs but not in TimedBelief.search
+        "events_occurring_after",  # a clearer name for event_starts_after; the schemas keep the old names until #484
+        "events_occurring_before",  # a clearer name for event_ends_before; the schemas keep the old names until #484
     ]
 
     arg_names_without_associated_fields = [

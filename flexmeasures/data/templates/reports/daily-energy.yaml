@@ -22,12 +22,15 @@ config:
       unit: kWh
   transformations:
     # Total the energy per day (edit "1D" to match the event resolution of your output sensor).
+    # Meter data has a belief time per value (each is known at the end of its interval),
+    # so only the most recent belief about each day is kept, which is the total over the whole day.
     - df_input: energy
       df_output: daily-energy
       method: resample_events
       args: ["1D"]
       kwargs:
         method: sum
+        keep_only_most_recent_belief: true
 parameters:
   input:
     # The sensor recording the power or energy flow to total.
