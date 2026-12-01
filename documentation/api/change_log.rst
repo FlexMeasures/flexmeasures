@@ -37,6 +37,7 @@ v3.0-38 | December xx, 2026
 - `POST /assets/(id)/automations/(id)/trigger <../api/v3_0.html#post--api-v3_0-assets-id-automations-automation-id-trigger>`_ answers ``403`` with the same ``reason`` and ``refusal`` when the user the automation runs as may not run it.
 - Automation responses include ``runs-as``, the user whose access every run checks (null for an automation set up through the CLI).
 - `GET /assets/(id)/automations/(id) <../api/v3_0.html#get--api-v3_0-assets-id-automations-automation-id>`_ answers anyone who may read the asset, also where the automation involves a sensor they may not read; such a sensor is listed with its ID only, with ``readable`` false.
+- ``GET /api/v3_0/sources`` accepts ``data-generator``, listing only the sources whose data generator is of the named class or a subclass of it, matched case-insensitively, whatever their type: ``data-generator=AggregatorReporter`` lists the sums, also those saved as forecasts, and ``data-generator=Reporter`` every report.
 
 v3.0-37 | November 29, 2026
 """"""""""""""""""""""""""""
@@ -85,7 +86,6 @@ Security release (FlexMeasures v1.1.2); see the :ref:`changelog <v1.1.2-behaviou
 v3.0-35 | November 11, 2026
 """"""""""""""""""""""""""""
 
-- ``GET /api/v3_0/sources`` accepts ``data-generator``, listing only the sources whose data generator is of the named class or a subclass of it, matched case-insensitively, whatever their type: ``data-generator=AggregatorReporter`` lists the sums, also those saved as forecasts, and ``data-generator=Reporter`` every report.
 - ``POST /api/v3_0/assets/<id>/automations`` and ``PATCH /api/v3_0/assets/<id>/automations/<automation_id>`` now accept ``monitored``, which says whether ``flexmeasures monitor automations`` reports the automation's failed runs (``true`` by default), and the automation endpoints return it. Only the host's admins and the account-admins of the asset's organisation may create an unmonitored automation or switch monitoring off or on; others get a ``403``.
 - Renamed ``schedule-revision`` to ``revision`` in automation responses and in each run listed under ``run-stats``. The field counts the resets of an automation's recurrence, not anything about schedules; it was released under the old name in v3.0-34 (FlexMeasures v1.1.0), and is read-only, so only clients reading it need to switch.
 - Automations carry a ``critical`` flag, accepted by ``POST /api/v3_0/assets/<id>/automations`` and ``PATCH /api/v3_0/assets/<id>/automations/<automation-id>`` and reported in automation responses. It says whether a failed run is reported to the server's critical-automation-failure hooks, and changes nothing about how the automation runs or how its failures are retried.
