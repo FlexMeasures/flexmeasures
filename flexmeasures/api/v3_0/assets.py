@@ -60,6 +60,7 @@ from flexmeasures.data.schemas.automations import (
 )
 from flexmeasures.data.services.automations import (
     AssignedRunUserLacksAccess,
+    UnnameableRunUser,
     AutomationSensorsUnknown,
     RunUserLacksAccess,
     create_automation,
@@ -2250,7 +2251,7 @@ class AssetAPI(FlaskView):
             Use this to take over an automation whose runs are refused, for instance because that user's account was deactivated, or they no longer have access to one of its sensors.
             Admins, and the account admins of the asset's organisation, can instead hand the automation to someone else, by sending that user's ID as `run-as` (for instance, before a colleague leaves).
             The change is refused (403, with `reason: named-run-user-lacks-access` and the `refusal`) when that user could not run the automation, as every run would then be refused,
-            and a user who is missing, inactive, or not one you may see, is refused alike (422).
+            and a user who does not exist, is inactive, or is not one you may see, is refused alike (422, under `run-as`).
             An automation set up through the CLI runs as nobody, as the CLI is trusted:
             an edit of it is checked against the access of the user making the change only, and its runs stay unchecked.
             A new `config` replaces the current one as a whole, so it has to repeat any setting to keep.
@@ -2392,6 +2393,9 @@ class AssetAPI(FlaskView):
             return unprocessable_entity(e.messages)
         except AutomationSensorsUnknown as e:
             return unprocessable_entity(str(e))
+        except UnnameableRunUser as e:
+            # Under the field, as the other refusals of `run-as` are, so a client (or the edit form) can show it next to it.
+            return unprocessable_entity({"run-as": [str(e)]})
         except ValueError as e:
             return unprocessable_entity(str(e))
         db.session.commit()

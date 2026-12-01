@@ -2535,7 +2535,10 @@ def test_patch_automation_run_as_a_user_you_cannot_see_is_refused_as_missing(
     setup_roles_users,
     requesting_user,
 ):
-    """A user of another organisation is refused just like a missing or inactive one, so the refusal tells nothing about them."""
+    """A user of another organisation is refused just like a missing or inactive one, so the refusal tells nothing about them.
+
+    The refusal comes under `run-as`, as the other refusals of that field do.
+    """
     battery = add_battery_assets["Test battery"]
     inactive_id = setup_roles_users["Test Another Plain Prosumer User"]
     db.session.get(type(requesting_user), inactive_id).active = False
@@ -2548,10 +2551,13 @@ def test_patch_automation_run_as_a_user_you_cannot_see_is_refused_as_missing(
                 client, battery, created["id"], {"run-as": user_id}
             )
         assert response.status_code == 422, response.json
-        assert (
-            f"User {user_id} is missing or inactive, so the automation cannot run as them."
-            in json.dumps(response.json["message"])
-        ), response.json
+        assert response.json["message"] == {
+            "json": {
+                "run-as": [
+                    f"User {user_id} does not exist, is inactive or is not one you may name, so the automation cannot run as them."
+                ]
+            }
+        }, response.json
     assert (
         db.session.get(Automation, created["id"]).execution_user_id
         == requesting_user.id

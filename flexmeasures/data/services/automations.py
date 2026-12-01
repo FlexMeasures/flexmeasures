@@ -2915,6 +2915,14 @@ class RunUserLacksAccess(Forbidden):
         )
 
 
+class UnnameableRunUser(ValueError):
+    """A user named to run an automation who does not exist, is inactive, or is not one the user making the change may see.
+
+    The three are refused alike, so that the refusal tells nothing about users of other organisations;
+    an interface reports it against the field naming the user (`run-as` in the API).
+    """
+
+
 class AssignedRunUserLacksAccess(Forbidden):
     """An edit refused because the user it names for the automation to run as could not run it, as every run would then be refused.
 
@@ -3455,14 +3463,20 @@ def _validate_automation_edit(
                 "Name either the user to run the automation as, or have it run as you, not both."
             )
         run_as_user = db.session.get(User, run_as_user_id)
-        # A user whom the editor may not see is refused as if missing, so that the refusal tells nothing about them.
+        # A user whom the editor may not see is refused alike, so that the refusal tells nothing about them.
         if (
             run_as_user is None
             or not run_as_user.active
             or (check_permissions and not _current_user_may_see_user(run_as_user))
         ):
-            raise ValueError(
-                f"User {run_as_user_id} is missing or inactive, so the automation cannot run as them."
+            # The CLI sees every user, so for it the refusal can be precise.
+            why = (
+                "does not exist, is inactive or is not one you may name"
+                if check_permissions
+                else "is missing or inactive"
+            )
+            raise UnnameableRunUser(
+                f"User {run_as_user_id} {why}, so the automation cannot run as them."
             )
     # Taking over the runs alone validates the current definition, as the sensors it names are then checked against someone else.
     if not run_as_editor and all(
