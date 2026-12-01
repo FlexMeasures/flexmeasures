@@ -70,6 +70,7 @@ from flexmeasures.data.services.automations import (
     get_automations_in_scope,
     get_automations_waiting_for,
     CHAIN_INCLUDES,
+    get_upstream_ids_to_warn_about,
     get_upstream_warnings,
     plan_automation_chain,
     automation_min_interval,
@@ -2243,7 +2244,7 @@ class AssetAPI(FlaskView):
             so runs from before it are not caught up on, while a run due in that very minute still is.
             An automation's runs wait for the latest runs of the automations in `depends-on` that are due at or before their own scheduled time,
             so either side of a dependency can change its recurrence or timezone.
-            The automations newly added to `depends-on` that do not deliver what this automation's runs need yet are warned about,
+            The automations newly added to `depends-on`, or whose `allow-failure` was switched off, that do not deliver what this automation's runs need yet are warned about,
             under `upstream-warnings` and `warnings`, as when creating an automation.
             Flagging an automation as critical, or no longer critical, leaves its cursor as it is, as it does not change which runs are due.
             Unless you are an admin, a new cron expression may not run more often than the minimum interval for the automation's type:
@@ -2354,9 +2355,10 @@ class AssetAPI(FlaskView):
                     {"cronstr": automation_data.get("cronstr", automation.cronstr)},
                     automation.type,
                 )
-            # Only the automations it newly waits for are warned about, so that editing a chained automation does not repeat the warning.
+            # Only the automations it newly waits for, or no longer allows to fail, are warned about, so that editing a chained automation does not repeat the warning.
             waited_for = {
-                dependency.upstream_id for dependency in automation.dependencies
+                dependency.upstream_id: dependency.allow_failure
+                for dependency in automation.dependencies
             }
             update_automation(
                 automation,
@@ -2381,12 +2383,7 @@ class AssetAPI(FlaskView):
         except ValueError as e:
             return unprocessable_entity(str(e))
         upstream_warnings = get_upstream_warnings(
-            automation,
-            [
-                dependency.upstream.id
-                for dependency in automation.dependencies
-                if dependency.upstream.id not in waited_for
-            ],
+            automation, get_upstream_ids_to_warn_about(automation, waited_for)
         )
         db.session.commit()
         response = automation_schema.dump(automation)

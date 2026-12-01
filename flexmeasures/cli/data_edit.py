@@ -33,6 +33,7 @@ from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.schemas.sources import DataSourceIdField
 from flexmeasures.data.services.automations import (
     AutomationSensorsUnknown,
+    get_upstream_ids_to_warn_about,
     get_upstream_warnings,
     run_user_problem,
     update_automation,
@@ -236,8 +237,11 @@ def edit_automation(
         dependencies = assemble_automation_dependencies(depends_on, allow_failure_of)
     else:
         dependencies = None
-    # Only the automations it newly waits for are warned about, so that editing a chained automation does not repeat the warning.
-    waited_for = {dependency.upstream_id for dependency in automation.dependencies}
+    # Only the automations it newly waits for, or no longer allows to fail, are warned about, so that editing a chained automation does not repeat the warning.
+    waited_for = {
+        dependency.upstream_id: dependency.allow_failure
+        for dependency in automation.dependencies
+    }
     try:
         changes = update_automation(
             automation,
@@ -298,12 +302,7 @@ def edit_automation(
     echo_upstream_warnings(
         automation.id,
         get_upstream_warnings(
-            automation,
-            [
-                dependency.upstream.id
-                for dependency in automation.dependencies
-                if dependency.upstream.id not in waited_for
-            ],
+            automation, get_upstream_ids_to_warn_about(automation, waited_for)
         ),
     )
 

@@ -4436,6 +4436,26 @@ def get_upstream_warnings(
     return warnings
 
 
+def get_upstream_ids_to_warn_about(
+    automation: Automation, waited_for: dict[int, bool]
+) -> list[int]:
+    """Say which of the automations an edited automation waits for to warn about (see `get_upstream_warnings`).
+
+    These are the ones it newly waits for, and the ones whose failure it no longer allows for,
+    as a failed run of those now gets its runs skipped.
+    The others were warned about when they were added, so an edit that leaves them be does not repeat that.
+
+    :param waited_for:  what the automation waited for before the edit: per upstream automation ID, whether its failure was allowed for.
+    """
+    # Going by the upstream automations themselves, as the IDs on dependencies that were just set are only filled in once flushed.
+    return [
+        dependency.upstream.id
+        for dependency in automation.dependencies
+        if dependency.upstream.id not in waited_for
+        or (waited_for[dependency.upstream.id] and not dependency.allow_failure)
+    ]
+
+
 def _new_on_demand_run(
     automation: Automation, scheduled_at: datetime, dispatch_state: str
 ) -> AutomationRun:

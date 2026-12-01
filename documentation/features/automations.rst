@@ -403,7 +403,7 @@ So when you save a dependency on an automation that never succeeded, whose lates
 on the *Automations* page, in the CLI, and under ``upstream-warnings`` in the API response.
 For example, if you let a battery schedule wait for a solar forecast that was created a minute ago and runs daily at 06:00, every battery schedule goes ahead without a solar forecast until then.
 Nothing runs by itself: the page offers *Run up to here*, and the CLI tells the ``--with-upstream`` command to start the chain with.
-Editing an automation only warns about the automations it newly waits for.
+Editing an automation only warns about the automations it newly waits for, or whose failure it no longer allows for.
 
 The details of an automation on the *Automations* page draw the chain it is part of, among the automations listed there:
 what it waits for on the left, what waits for it on the right, and a dashed arrow where the waiting automation runs even when the one it waits for failed.

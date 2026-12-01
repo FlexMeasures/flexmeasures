@@ -21,6 +21,7 @@ from flexmeasures.data.services.automations import (
     get_dispatchable_automation_runs,
     run_automation,
     get_chain_automations,
+    get_upstream_ids_to_warn_about,
     get_upstream_warnings,
     plan_automation_chain,
     run_automation_chain,
@@ -1207,3 +1208,35 @@ def test_upstream_warning_after_an_upstream_automation_succeeded(
     else:
         assert [w["problem"] for w in warnings] == ["latest-run-failed"]
         assert warnings[0]["last-succeeded-at"] is not None
+
+
+def test_an_edit_warns_about_an_upstream_automation_whose_failure_it_no_longer_allows_for(
+    fresh_db, app, make_automation, failing_value
+):
+    """No longer allowing for the failure of an upstream automation whose latest run failed gets the runs waiting for it skipped, so that is warned about, too."""
+    snapper = make_automation("Snap meter readings", value=-1)
+    _tick()
+    _work(app, _run_of(fresh_db, snapper))
+    other = make_automation("Pull prices")
+    flows = make_automation("Compute flows", depends_on=[snapper], allow_failure=True)
+
+    def edit(dependencies: list[dict]) -> list[int]:
+        waited_for = {d.upstream_id: d.allow_failure for d in flows.dependencies}
+        update_automation(flows, dependencies=dependencies)
+        return get_upstream_ids_to_warn_about(flows, waited_for)
+
+    # Leaving the dependency as it is, or adding another one, does not repeat the warning about it.
+    assert edit([{"upstream": snapper, "allow_failure": True}]) == []
+    assert edit(
+        [
+            {"upstream": snapper, "allow_failure": True},
+            {"upstream": other, "allow_failure": True},
+        ]
+    ) == [other.id]
+    # No longer allowing for its failure does warn, as its failed run now gets the runs waiting for it skipped.
+    assert edit([{"upstream": snapper, "allow_failure": False}]) == [snapper.id]
+    assert [w["problem"] for w in get_upstream_warnings(flows, [snapper.id])] == [
+        "latest-run-failed"
+    ]
+    # Allowing for it again calls for no warning.
+    assert edit([{"upstream": snapper, "allow_failure": True}]) == []
