@@ -91,6 +91,12 @@ def _snake_case_fields(
     return found
 
 
+def _defined_in_tests(cls: type) -> bool:
+    """Whether a class comes from a test module or a conftest, rather than from FlexMeasures itself."""
+    module_parts = cls.__module__.split(".")
+    return "tests" in module_parts or module_parts[-1] == "conftest"
+
+
 def test_report_templates_name_their_own_fields_in_kebab_case():
     """The form and parameters of each prepared template use kebab-case, except the existing snake_case fields of the reporters they fill in.
 
@@ -124,6 +130,9 @@ def test_data_generator_fields_are_kebab_case(app):
     found = set()
     for data_generators in app.data_generators.values():
         for data_generator in data_generators.values():
+            # Tests register data generators of their own on the shared app, such as a TestReporter, which are not FlexMeasures' own.
+            if _defined_in_tests(data_generator):
+                continue
             for schema in (
                 data_generator._config_schema,
                 data_generator._parameters_schema,
