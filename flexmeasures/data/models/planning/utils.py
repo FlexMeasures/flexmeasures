@@ -5,7 +5,6 @@ import logging
 import os
 import sys
 
-from packaging import version
 from datetime import date, datetime, timedelta, timezone
 from typing import Iterator, Literal
 
@@ -56,22 +55,13 @@ def initialize_index(
     resolution: timedelta | str,
     inclusive: str = "left",
 ) -> pd.DatetimeIndex:
-    if version.parse(pd.__version__) >= version.parse("1.4.0"):
-        return pd.date_range(
-            start=start,
-            end=end,
-            freq=to_calendar_offset(resolution),
-            inclusive=inclusive,
-            name="datetime",
-        )
-    else:
-        return pd.date_range(
-            start=start,
-            end=end,
-            freq=to_offset(resolution),
-            closed=inclusive,
-            name="datetime",
-        )
+    return pd.date_range(
+        start=start,
+        end=end,
+        freq=to_calendar_offset(resolution),
+        inclusive=inclusive,
+        name="datetime",
+    )
 
 
 def add_tiny_price_slope(
