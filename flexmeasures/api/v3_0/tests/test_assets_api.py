@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 
 from flask import url_for
 import pytest
-from sqlalchemy import select, func, event
+from sqlalchemy import select, func, event, text
 
 from pytz import utc
 
@@ -792,6 +792,13 @@ def test_alter_an_asset_to_no_graphs_and_back_to_suggested_graphs(
             assert json.loads(response.json["sensors_to_show"]) == sensors_to_show
             db.session.refresh(prosumer_asset)
             assert prosumer_asset.sensors_to_show == sensors_to_show
+            # null is stored as SQL NULL (not as the JSON value null), so the migration's IS NULL finds it
+            assert db.session.execute(
+                text(
+                    "SELECT sensors_to_show IS NULL FROM generic_asset WHERE id = :id"
+                ),
+                dict(id=prosumer_asset.id),
+            ).scalar_one() == (sensors_to_show is None)
             check_audit_log_event(
                 db=db,
                 event=expected_event,

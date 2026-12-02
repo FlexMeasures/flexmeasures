@@ -3,8 +3,9 @@
 A NULL sensors_to_show means no graphs were chosen for the asset, so graphs are suggested for it,
 while an empty list means no graphs.
 Until now, an empty list was the default, and meant that graphs were suggested,
-so every empty list becomes NULL, and keeps its suggested graphs.
-The downgrade turns NULL back into an empty list.
+so every empty list becomes NULL, and keeps its suggested graphs
+(as does a JSON null, which an ORM could store, and which also meant suggested graphs).
+The downgrade turns NULL (and a JSON null) back into an empty list.
 
 Revision ID: a56d565a6037
 Revises: d5b8f3a1c962
@@ -32,13 +33,15 @@ def upgrade():
             server_default=None,
         )
     op.execute(
-        "UPDATE generic_asset SET sensors_to_show = NULL WHERE sensors_to_show = '[]'::jsonb"
+        "UPDATE generic_asset SET sensors_to_show = NULL "
+        "WHERE sensors_to_show = '[]'::jsonb OR sensors_to_show = 'null'::jsonb"
     )
 
 
 def downgrade():
     op.execute(
-        "UPDATE generic_asset SET sensors_to_show = '[]'::jsonb WHERE sensors_to_show IS NULL"
+        "UPDATE generic_asset SET sensors_to_show = '[]'::jsonb "
+        "WHERE sensors_to_show IS NULL OR sensors_to_show = 'null'::jsonb"
     )
     with op.batch_alter_table("generic_asset", schema=None) as batch_op:
         batch_op.alter_column(

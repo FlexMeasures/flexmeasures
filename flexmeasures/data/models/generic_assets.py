@@ -253,8 +253,9 @@ class GenericAsset(db.Model, AuthModelMixin):
     attributes = db.Column(MutableDict.as_mutable(JSONB), nullable=False, default={})
     secrets = db.Column(MutableDict.as_mutable(JSONB), nullable=False, default={})
     # NULL means no graphs were chosen, so graphs are suggested (see validate_sensors_to_show); [] means no graphs.
+    # none_as_null stores None as SQL NULL, rather than as the JSON value null, which an IS NULL query would miss.
     sensors_to_show = db.Column(
-        MutableList.as_mutable(JSONB), nullable=True, default=None
+        MutableList.as_mutable(JSONB(none_as_null=True)), nullable=True, default=None
     )
     flex_context = db.Column(MutableDict.as_mutable(JSONB), nullable=False, default={})
     flex_model = db.Column(MutableDict.as_mutable(JSONB), nullable=False, default={})
