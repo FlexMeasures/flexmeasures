@@ -21,6 +21,8 @@ from flexmeasures.data.services.automations import (
     get_dispatchable_automation_runs,
     run_automation,
     get_chain_automations,
+    get_upstream_ids_to_warn_about,
+    get_upstream_warnings,
     plan_automation_chain,
     run_automation_chain,
     skip_stale_automation_runs,
@@ -1109,3 +1111,132 @@ def _dependency_ids(db, automation: Automation) -> list[int]:
         dependency.upstream_id
         for dependency in db.session.get(Automation, automation.id).dependencies
     ]
+
+
+def test_upstream_warnings_for_upstream_automations_that_did_not_run(
+    fresh_db, make_automation
+):
+    """One that has yet to run leaves the runs waiting for it without its results, and so does an inactive one, which the warning tells apart."""
+    snapper = make_automation("Snap meter readings")
+    prices = make_automation("Pull prices")
+    prices.active = False
+    flows = make_automation("Compute flows", depends_on=[snapper, prices])
+
+    warnings = get_upstream_warnings(flows, [snapper.id, prices.id])
+
+    assert [(w["automation"], w["problem"]) for w in warnings] == [
+        (snapper.id, "never-succeeded"),
+        (prices.id, "inactive"),
+    ]
+    assert warnings[0]["last-succeeded-at"] is None
+    assert warnings[0]["message"] == (
+        f"Snap meter readings (automation {snapper.id}) has not run yet,"
+        " so this automation's runs go ahead without its results until it first runs."
+    )
+    assert warnings[1]["message"] == (
+        f"Pull prices (automation {prices.id}) is inactive, so this automation's runs go ahead without its results."
+    )
+    # Only the upstream automations asked about are looked at, such as the ones just added.
+    assert get_upstream_warnings(flows, [prices.id]) == [warnings[1]]
+    assert get_upstream_warnings(flows, []) == []
+
+
+@pytest.mark.parametrize(
+    "allow_failure, problem, message",
+    [
+        (
+            False,
+            "latest-run-failed",
+            "The latest run of Snap meter readings (automation {id}) failed,"
+            " so this automation's runs that wait for it are skipped until it succeeds.",
+        ),
+        (
+            True,
+            "never-succeeded",
+            "Snap meter readings (automation {id}) has not succeeded yet,"
+            " so this automation's runs go ahead without its results until it does.",
+        ),
+    ],
+)
+def test_upstream_warning_for_an_upstream_automation_whose_run_failed(
+    fresh_db, app, make_automation, failing_value, allow_failure, problem, message
+):
+    """A failed latest run gets the runs waiting for it skipped, unless its failure is allowed for, in which case they go ahead without its results."""
+    snapper = make_automation("Snap meter readings", value=-1)
+    _tick()
+    _work(app, _run_of(fresh_db, snapper))
+    assert _run_of(fresh_db, snapper).execution_state == "failed"
+    flows = make_automation(
+        "Compute flows", depends_on=[snapper], allow_failure=allow_failure
+    )
+
+    warnings = get_upstream_warnings(flows, [snapper.id])
+
+    assert [(w["problem"], w["message"]) for w in warnings] == [
+        (problem, message.format(id=snapper.id))
+    ]
+
+
+@pytest.mark.parametrize("allow_failure", [False, True])
+def test_upstream_warning_after_an_upstream_automation_succeeded(
+    fresh_db, app, make_automation, failing_value, allow_failure
+):
+    """Once it succeeded, only a failed latest run is warned about, and not where its failure is allowed for, which is what that asks for."""
+    snapper = make_automation("Snap meter readings")
+    _tick()
+    _work(app, _run_of(fresh_db, snapper))
+    flows = make_automation(
+        "Compute flows", depends_on=[snapper], allow_failure=allow_failure
+    )
+    assert get_upstream_warnings(flows, [snapper.id]) == []
+
+    snapper.parameters = {"value": -1}
+    fresh_db.session.commit()
+    _tick(TICK + timedelta(hours=1))
+    latest_run = fresh_db.session.scalars(
+        select(AutomationRun)
+        .where(AutomationRun.automation_id == snapper.id)
+        .order_by(AutomationRun.scheduled_at.desc())
+    ).first()
+    _work(app, latest_run)
+    assert latest_run.execution_state == "failed"
+
+    warnings = get_upstream_warnings(flows, [snapper.id])
+
+    if allow_failure:
+        assert warnings == []
+    else:
+        assert [w["problem"] for w in warnings] == ["latest-run-failed"]
+        assert warnings[0]["last-succeeded-at"] is not None
+
+
+def test_an_edit_warns_about_an_upstream_automation_whose_failure_it_no_longer_allows_for(
+    fresh_db, app, make_automation, failing_value
+):
+    """No longer allowing for the failure of an upstream automation whose latest run failed gets the runs waiting for it skipped, so that is warned about, too."""
+    snapper = make_automation("Snap meter readings", value=-1)
+    _tick()
+    _work(app, _run_of(fresh_db, snapper))
+    other = make_automation("Pull prices")
+    flows = make_automation("Compute flows", depends_on=[snapper], allow_failure=True)
+
+    def edit(dependencies: list[dict]) -> list[int]:
+        waited_for = {d.upstream_id: d.allow_failure for d in flows.dependencies}
+        update_automation(flows, dependencies=dependencies)
+        return get_upstream_ids_to_warn_about(flows, waited_for)
+
+    # Leaving the dependency as it is, or adding another one, does not repeat the warning about it.
+    assert edit([{"upstream": snapper, "allow_failure": True}]) == []
+    assert edit(
+        [
+            {"upstream": snapper, "allow_failure": True},
+            {"upstream": other, "allow_failure": True},
+        ]
+    ) == [other.id]
+    # No longer allowing for its failure does warn, as its failed run now gets the runs waiting for it skipped.
+    assert edit([{"upstream": snapper, "allow_failure": False}]) == [snapper.id]
+    assert [w["problem"] for w in get_upstream_warnings(flows, [snapper.id])] == [
+        "latest-run-failed"
+    ]
+    # Allowing for it again calls for no warning.
+    assert edit([{"upstream": snapper, "allow_failure": True}]) == []
