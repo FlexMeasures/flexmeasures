@@ -510,7 +510,8 @@ def _convert_time_units(
             dt_data = dt_data.dt.tz_localize(timezone)
         return (dt_data - pd.Timestamp("1970-01-01", tz="utc")) // pd.Timedelta(to_unit)
     else:
-        return data / pd.Timedelta(to_unit)
+        # Parse the timedeltas explicitly, because pandas 3 leaves text divided by a Timedelta as an object dtype
+        return pd.to_timedelta(data) / pd.Timedelta(to_unit)
 
 
 def convert_units(
