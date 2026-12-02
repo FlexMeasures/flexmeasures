@@ -247,7 +247,7 @@ jobs:
           echo "$OUTPUT"
           ACCOUNT_ID=$(echo "$OUTPUT" | grep -oP '(?<=ID: )\d+')
           docker compose exec -T server bash -c \
-            "printf 'admin\nadmin\n' | flexmeasures add user --username admin --email admin@admin.com --account $ACCOUNT_ID --roles admin"
+            "printf 'admin-password\nadmin-password\n' | flexmeasures add user --username admin --email admin@admin.com --account $ACCOUNT_ID --roles admin"
 
       - name: Switch the server to play mode for HEMS
         run: |
