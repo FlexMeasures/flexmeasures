@@ -116,7 +116,8 @@ def add_and_flush_source(source: DataSource, query) -> DataSource:
 
 
 # Keys holding a list of source IDs, such as the sources a sensor reference filters on.
-SOURCE_ID_LIST_KEYS = ("sources", "user_source_ids")
+# A reporter's input spells its user sources either way.
+SOURCE_ID_LIST_KEYS = ("sources", "user-source-ids", "user_source_ids")
 # The key holding a single source ID, next to a "sensor" key (as in reporter inputs).
 SOURCE_ID_KEY = "source"
 

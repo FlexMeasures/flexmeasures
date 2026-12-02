@@ -521,11 +521,20 @@ class _ReferenceRemapper:
         :raises AutomationNotCopyable: if a reference can be neither remapped nor safely kept.
         """
         remapped = deepcopy(data)
+        # A field may also be stored under a legacy spelling its schema still accepts,
+        # such as `user_source_ids` for `user-source-ids` in a reporter's input.
+        legacy_keys: dict[str, list[str]] = {}
+        for legacy_key, canonical_key in getattr(
+            schema, "legacy_field_aliases", {}
+        ).items():
+            legacy_keys.setdefault(canonical_key, []).append(legacy_key)
         for field_name, field in schema.fields.items():
             key = field.data_key or field_name
-            if key not in remapped:
-                continue
-            remapped[key] = self._remap_value(remapped[key], field)
+            for stored_key in [key, *legacy_keys.get(key, [])]:
+                if stored_key in remapped:
+                    remapped[stored_key] = self._remap_value(
+                        remapped[stored_key], field
+                    )
         return remapped
 
     def _remap_value(self, value, field: fields.Field):

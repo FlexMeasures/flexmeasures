@@ -686,6 +686,80 @@ def test_a_report_automation_is_copied(fresh_db, automated_site):
     assert copied.parameters["start-offset"] == "-1D,DB"
 
 
+@pytest.mark.parametrize(
+    "key, reference",
+    [
+        ("user-source-ids", "data source"),
+        ("user_source_ids", "data source"),
+        ("source-account-ids", "organisation"),
+        ("source_account_ids", "organisation"),
+    ],
+)
+def test_cross_organisation_copy_checks_the_sources_a_report_input_filters_on(
+    fresh_db, setup_accounts_fresh_db, automated_site, key, reference
+):
+    """A report's input names data sources and organisations to filter on, in either spelling its schema accepts.
+
+    A copy into another organisation has to check both spellings,
+    or a report reading one organisation's private source would carry it into another.
+    """
+    from flexmeasures.data.models.reporting import Reporter
+
+    site = automated_site["site"]
+    private_source = DataSource(
+        name="private meter", type="script", account_id=site.account_id
+    )
+    fresh_db.session.add(private_source)
+    fresh_db.session.flush()
+    reporter = get_data_generator(
+        source=None,
+        model="PandasReporter",
+        config={
+            "required_input": [{"name": "power"}],
+            "required_output": [{"name": "power"}],
+            "transformations": [],
+        },
+        save_config=True,
+        data_generator_type=Reporter,
+    )
+    assert reporter is not None
+    referenced_id = private_source.id if reference == "data source" else site.account_id
+    automation = Automation(
+        asset=site,
+        generator=reporter.data_source,
+        type="reporting",
+        name="Report on a private source",
+        cronstr="0 1 * * *",
+        timezone="UTC",
+        active=True,
+        cursor=OLD_CURSOR,
+        parameters={
+            "input": [
+                {
+                    "name": "power",
+                    "sensor": automated_site["temperature"].id,
+                    key: [referenced_id],
+                }
+            ],
+            "output": [{"name": "power", "sensor": automated_site["power"].id}],
+            "start-offset": "-1D,DB",
+            "end-offset": "DB",
+        },
+    )
+    fresh_db.session.add(automation)
+    fresh_db.session.commit()
+
+    asset_copy = copy_asset(site, account=setup_accounts_fresh_db["Supplier"])
+
+    skipped = [
+        skipped_automation
+        for skipped_automation in asset_copy.skipped_automations
+        if skipped_automation.automation_id == automation.id
+    ]
+    assert len(skipped) == 1
+    assert f"{reference} {referenced_id}" in skipped[0].reason
+
+
 def test_a_schedule_automation_is_skipped_with_a_reason_of_its_own(
     fresh_db, automated_site
 ):
