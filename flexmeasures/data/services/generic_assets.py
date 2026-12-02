@@ -694,6 +694,10 @@ def format_json_field_change(field_name: str, old_value, new_value) -> str:
     'Updated sensors_to_show:\\n1. Changed graph 1 (Power): added plot 2: {"sensor": 2}\\n2. Added graph 2: "Price" (sensors [3])'
     """
     try:
+        if field_name == "sensors_to_show" and new_value is None:
+            return f"Updated {field_name}: not set, so graphs are suggested"
+        if field_name == "sensors_to_show" and new_value == []:
+            return f"Updated {field_name}: no graphs"
         if field_name == "sensors_to_show":
             detail = _describe_sensors_to_show_changes(old_value, new_value)
         elif isinstance(old_value, dict) and isinstance(new_value, dict):
@@ -818,6 +822,13 @@ def _validate_updated_parent_account(db_asset: GenericAsset, asset_data: dict):
     )
 
 
+def _validate_sensors_to_show(sensors_to_show: list | None) -> None:
+    """Validate a new sensors_to_show, where None (not set, so graphs are suggested) needs no validation."""
+    if sensors_to_show is not None:
+        # we use `deserialize here because the `SensorsToShowSchema` is a "fields.Field" object rather than a "Schema" object
+        SensorsToShowSchema().deserialize(sensors_to_show)
+
+
 def patch_asset(db_asset: GenericAsset, asset_data: dict) -> GenericAsset:
     """
     Patch an asset.
@@ -854,8 +865,7 @@ def patch_asset(db_asset: GenericAsset, asset_data: dict) -> GenericAsset:
                 schema_map[k]().load(v)
                 _validate_updated_flex_config_sensors(getattr(db_asset, k), v)
             else:
-                # we use `deserialize here because the `SensorsToShowSchema` is a "fields.Field" object rather than a "Schema" object
-                schema_map[k]().deserialize(v)
+                _validate_sensors_to_show(v)
 
         if k.lower() in {"sensors_to_show", "flex_context", "flex_model"}:
             audit_log_data.append(format_json_field_change(k, getattr(db_asset, k), v))

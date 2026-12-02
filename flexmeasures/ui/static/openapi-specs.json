@@ -7,7 +7,7 @@
     },
     "termsOfService": null,
     "title": "FlexMeasures",
-    "version": "1.1.1"
+    "version": "1.2.0"
   },
   "externalDocs": {
     "description": "FlexMeasures runs on the open source FlexMeasures technology. Read the docs here.",
@@ -7125,7 +7125,9 @@
               "$ref": "#/components/schemas/Sensor"
             }
           },
-          "sensors_to_show": {},
+          "sensors_to_show": {
+            "description": "The graphs to show for this asset. Set it to null (the default for a new asset) to show suggested graphs, which are two of the asset's sensors, or to an empty list to show no graphs."
+          },
           "flex_context": {},
           "flex_model": {},
           "sensors_to_show_as_kpis": {},

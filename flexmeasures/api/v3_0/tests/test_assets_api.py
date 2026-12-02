@@ -769,6 +769,41 @@ def test_alter_an_asset_with_json_attributes(
 
 
 @pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_alter_an_asset_to_no_graphs_and_back_to_suggested_graphs(
+    client, setup_api_test_data, requesting_user, db
+):
+    """Setting sensors_to_show to [] means no graphs, and setting it to null resets it, so graphs are suggested."""
+    with AccountContext("Test Prosumer Account") as prosumer:
+        prosumer_asset_id = prosumer.generic_assets[0].id
+    prosumer_asset = db.session.get(GenericAsset, prosumer_asset_id)
+    original_sensors_to_show = prosumer_asset.sensors_to_show
+    try:
+        for sensors_to_show, expected_event in (
+            ([], "Updated sensors_to_show: no graphs"),
+            (None, "Updated sensors_to_show: not set, so graphs are suggested"),
+        ):
+            response = client.patch(
+                url_for("AssetAPI:patch", id=prosumer_asset.id),
+                json={"sensors_to_show": sensors_to_show},
+            )
+            assert response.status_code == 200, response.json
+            assert json.loads(response.json["sensors_to_show"]) == sensors_to_show
+            db.session.refresh(prosumer_asset)
+            assert prosumer_asset.sensors_to_show == sensors_to_show
+            check_audit_log_event(
+                db=db,
+                event=expected_event,
+                user=requesting_user,
+                asset=prosumer_asset,
+            )
+    finally:
+        prosumer_asset.sensors_to_show = original_sensors_to_show
+        db.session.commit()
+
+
+@pytest.mark.parametrize(
     "requesting_user", ["test_prosumer_user_2@seita.nl"], indirect=True
 )
 def test_post_an_asset_with_other_account(client, setup_api_test_data, requesting_user):
