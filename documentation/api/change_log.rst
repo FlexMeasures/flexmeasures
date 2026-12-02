@@ -5,6 +5,11 @@ API change log
 
 .. note:: The FlexMeasures API follows its own versioning scheme. This is also reflected in the URL (e.g. `/api/v3_0`), allowing developers to upgrade at their own pace.
 
+v3.0-33 (FlexMeasures v1.0.4) | December xx, 2026
+"""""""""""""""""""""""""""""""""""""""""""""""""
+
+- A storage flex-model without ``soc-min`` gets a lower bound of 0 again, as it did before FlexMeasures v1.0.0.
+
 v3.0-33 (FlexMeasures v1.0.3) | November 23, 2026
 """"""""""""""""""""""""""""""""""""""""""""""""""
 
