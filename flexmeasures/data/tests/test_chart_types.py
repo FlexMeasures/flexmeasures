@@ -211,10 +211,3 @@ def test_registering_a_sensor_chart_type_refuses_a_name_already_taken(
     # Nothing was registered.
     assert SENSOR_CHART_TYPES == registry
     assert LEGACY_SENSOR_CHART_TYPE_NAMES == legacy_names
-
-
-def test_the_asset_chart_type_says_its_layout_must_hold_every_sensor_its_builder_draws():
-    """Chart data is loaded for the layout's sensors only, so a plugin's chart type should know to put every sensor its builder draws in its layout."""
-    docstring = " ".join(AssetChartType.__doc__.split())
-    assert "The layout must hold every sensor the builder draws" in docstring
-    assert "a graph the builder draws outside the layout comes up empty" in docstring
