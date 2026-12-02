@@ -452,10 +452,10 @@ def apply_offset_chain(
         else:
             _dt += pandas_offset
 
-    # Return output in the same type as the input
-    if isinstance(dt, datetime):
-        return _dt.to_pydatetime()
-    return _dt
+    # Return output in the same type as the input (a pd.Timestamp is also a datetime, so check for it first)
+    if isinstance(dt, pd.Timestamp):
+        return _dt
+    return _dt.to_pydatetime()
 
 
 def to_utc_timestamp(value):
