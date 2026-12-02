@@ -4,6 +4,13 @@ FlexMeasures Changelog
 **********************
 
 
+v1.0.4 | December xx, 2026
+============================
+
+Bugfixes
+-----------
+* Default a storage's ``soc-min`` to 0 again, as before v1.0.0: a flex-model without a ``soc-min`` behaves like ``soc-min: 0``, so a battery is no longer scheduled into a negative state of charge, and a ``soc-usage`` beyond what the stock holds makes the schedule infeasible again; the toy battery now also sets ``soc-min`` explicitly [see `PR #2884 <https://www.github.com/FlexMeasures/flexmeasures/pull/2884>`_]
+
 
 v1.0.3 | November 23, 2026
 ============================

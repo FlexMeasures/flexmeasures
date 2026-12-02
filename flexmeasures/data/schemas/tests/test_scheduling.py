@@ -2203,3 +2203,37 @@ def test_explicit_device_breach_price_is_not_overwritten():
     # The opposite direction is left alone too:
     # pricing one direction explicitly puts the caller in charge of both, rather than mixing their price with our default.
     assert loaded.get("production_breach_price") is None
+
+
+def test_soc_min_description_scopes_its_default_to_energy_units():
+    """The documented default of ``soc-min`` is 0 for energy units only.
+
+    Once a state of charge may come in other units (see issue #2847), such as degrees Celsius,
+    0 is no longer a physical boundary, so the description should not promise it for every stock.
+    """
+    import json
+    from pathlib import Path
+
+    import flexmeasures
+    from flexmeasures.data.schemas.scheduling.metadata import SOC_MIN
+
+    expected = "measured in energy units (kWh, MWh)"
+    assert expected in SOC_MIN.description
+    assert (
+        StorageFlexModelSchema._declared_fields["soc_min"].metadata["description"]
+        == SOC_MIN.description
+    )
+
+    # The published OpenAPI spec is regenerated from the schemas, so it should say the same.
+    spec_path = (
+        Path(flexmeasures.__file__).parent / "ui" / "static" / "openapi-specs.json"
+    )
+    spec = json.loads(spec_path.read_text())
+    published = [
+        field["description"]
+        for schema in spec["components"]["schemas"].values()
+        for name, field in schema.get("properties", {}).items()
+        if name == "soc-min" and "description" in field
+    ]
+    assert published, "soc-min is missing from the published OpenAPI spec"
+    assert all(expected in description for description in published)
