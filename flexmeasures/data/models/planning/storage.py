@@ -63,7 +63,7 @@ from flexmeasures.utils.calculations import (
 )
 from flexmeasures.utils.time_utils import get_max_planning_horizon
 from flexmeasures.utils.time_utils import determine_minimum_resampling_resolution
-from flexmeasures.utils.time_utils import to_calendar_frequency
+from flexmeasures.utils.time_utils import to_calendar_offset
 from flexmeasures.utils.unit_utils import (
     ur,
     convert_units,
@@ -4380,14 +4380,14 @@ class StorageScheduler(MetaStorageScheduler):
         if self.resolution is None:
             storage_schedule = {
                 sensor: storage_schedule[sensor]
-                .resample(to_calendar_frequency(sensor.event_resolution))
+                .resample(to_calendar_offset(sensor.event_resolution))
                 .mean()
                 for sensor in storage_schedule.keys()
                 if sensor is not None
             }
             consumption_production_schedule = {
                 sensor: consumption_production_schedule[sensor]
-                .resample(to_calendar_frequency(sensor.event_resolution))
+                .resample(to_calendar_offset(sensor.event_resolution))
                 .mean()
                 for sensor in consumption_production_schedule.keys()
             }

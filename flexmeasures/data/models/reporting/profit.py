@@ -14,7 +14,7 @@ from flexmeasures.data.schemas.reporting.profit import (
     ProfitOrLossReporterParametersSchema,
 )
 from flexmeasures.data.models.time_series import Sensor
-from flexmeasures.utils.time_utils import server_now, to_calendar_frequency
+from flexmeasures.utils.time_utils import server_now, to_calendar_offset
 from flexmeasures.data.queries.utils import simplify_index
 from flexmeasures.utils.unit_utils import ur, determine_stock_unit, is_currency_unit
 
@@ -176,7 +176,7 @@ class ProfitOrLossReporter(Reporter):
 
             # resample result to the event_resolution of the output sensor
             _result = _result.resample(
-                to_calendar_frequency(output_sensor.event_resolution)
+                to_calendar_offset(output_sensor.event_resolution)
             ).sum()
 
             # convert BeliefsSeries into a BeliefsDataFrame

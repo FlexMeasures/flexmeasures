@@ -386,12 +386,20 @@ def _floor_on_wall_clock(dt: pd.Timestamp, freq: str) -> pd.Timestamp:
     )
 
 
-def to_calendar_frequency(resolution: timedelta | str | pd.DateOffset) -> pd.DateOffset:
-    """Turn a resolution into a frequency for date ranges and resampling, which counts whole days as calendar days.
+def to_calendar_offset(resolution: timedelta | str | pd.DateOffset) -> pd.DateOffset:
+    """Turn a resolution into the offset that date ranges and resampling step by, counting whole days as calendar days.
 
-    Pandas 3 reads a timedelta of a whole number of days as a fixed number of 24 hours,
-    so after a DST change, daily steps would no longer land on local midnights.
-    Pandas 2 read it as calendar days, and so does a Day offset in either version.
+    This is a stepping stone, not a correct conversion.
+    It keeps the behaviour FlexMeasures had on pandas 2, which read a timedelta of whole days as calendar days,
+    whereas pandas 3 reads it as a fixed number of 24 hours.
+    A timedelta cannot say which of the two was meant: by the time a resolution gets here,
+    reading an ISO 8601 duration has already turned both P1D (nominal) and PT24H (absolute) into the same timedelta,
+    so this function guesses calendar days for both.
+
+    Offsets pass through unchanged (such as a Day or a MonthBegin),
+    and so do resolutions that are not a whole number of days (such as PT15M or PT25H).
+    Once FlexMeasures keeps nominal and absolute durations apart in what it reads and hands out,
+    callers can pass offsets, and the guess for timedeltas can go.
     """
     offset = to_offset(resolution)
     day_in_ns = 24 * 60 * 60 * 10**9

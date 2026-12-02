@@ -23,7 +23,7 @@ from flexmeasures.data.schemas.sensors import SensorReference
 
 from flexmeasures.utils.flexmeasures_inflection import capitalize, pluralize
 from flexmeasures.utils.unit_utils import ur, convert_units
-from flexmeasures.utils.time_utils import to_calendar_frequency
+from flexmeasures.utils.time_utils import to_calendar_offset
 
 
 def initialize_df(
@@ -60,7 +60,7 @@ def initialize_index(
         return pd.date_range(
             start=start,
             end=end,
-            freq=to_calendar_frequency(resolution),
+            freq=to_calendar_offset(resolution),
             inclusive=inclusive,
             name="datetime",
         )
