@@ -12,6 +12,9 @@ from flask import url_for
         # nor does a link that only looks like a path, but leads to another host
         ("//support.example.com", "noopener noreferrer"),
         ("/\\support.example.com", "noopener noreferrer"),
+        # browsers drop tabs and newlines from a URL, so this is "//support.example.com"
+        ("/\t/support.example.com", "noopener noreferrer"),
+        ("/\n/support.example.com", "noopener noreferrer"),
     ],
 )
 def test_the_support_link_keeps_the_referrer_only_on_this_site(
