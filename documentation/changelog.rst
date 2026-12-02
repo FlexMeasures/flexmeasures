@@ -50,12 +50,20 @@ Bugfixes
 * In a flex-context with several commodity contexts, each commodity context now relaxes the constraints of its own devices and site, at its own breach prices or the default ones: SoC breach prices (including ``soc-delta-breach-price``) and device capacity breach prices set in a commodity context are no longer replaced by top-level ones, or ignored in a flex-context passed as a list (as ``flexmeasures add schedule --flex-context`` does), and SoC and site capacities are now relaxed by default there, too; conversely, breach prices set at the top level no longer apply to devices of other commodities than electricity, which now only follow their own commodity context (or, if the flex-context lists none for their commodity, relax their constraints as a commodity context does by default); also, fields at the top level of such a flex-context, including those stored on the asset, now count for its electricity context (where a top-level consumption price without a production price keeps serving as the production price, and a deprecated price sensor is rejected), rather than being ignored when an electricity context is listed, and fields passed for electricity now override those stored on the asset, rather than the other way round [see `PR #2891 <https://www.github.com/FlexMeasures/flexmeasures/pull/2891>`_]
 
 
-v1.0.4 | December xx, 2026
+v1.1.4 | December xx, 2026
 ============================
 
 Bugfixes
 -----------
 * Default a storage's ``soc-min`` to 0 again, as before v1.0.0: a flex-model without a ``soc-min`` behaves like ``soc-min: 0``, so a battery is no longer scheduled into a negative state of charge, and a ``soc-usage`` beyond what the stock holds is left out at the ``soc-delta-breach-price`` (or, with ``relax-soc-constraints`` off, makes the schedule infeasible); the toy battery now also sets ``soc-min`` explicitly [see `PR #2884 <https://www.github.com/FlexMeasures/flexmeasures/pull/2884>`_]
+
+
+v1.0.4 | December xx, 2026
+============================
+
+Bugfixes
+-----------
+* Default a storage's ``soc-min`` to 0 again, as before v1.0.0: a flex-model without a ``soc-min`` behaves like ``soc-min: 0``, so a battery is no longer scheduled into a negative state of charge, and a ``soc-usage`` beyond what the stock holds makes the schedule infeasible again; the toy battery now also sets ``soc-min`` explicitly [see `PR #2884 <https://www.github.com/FlexMeasures/flexmeasures/pull/2884>`_]
 
 
 v1.1.3 | November 29, 2026
