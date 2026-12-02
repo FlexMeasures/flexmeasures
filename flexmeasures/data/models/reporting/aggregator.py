@@ -21,7 +21,7 @@ from flexmeasures.data.schemas.reporting.aggregation import (
     AggregatorParametersSchema,
 )
 
-from flexmeasures.utils.time_utils import server_now
+from flexmeasures.utils.time_utils import server_now, to_calendar_frequency
 from flexmeasures.utils.unit_utils import convert_units, is_energy_unit
 
 
@@ -585,7 +585,7 @@ class AggregatorReporter(Reporter):
         is_stock = is_energy_unit(unit)
 
         if resolution > sensor_resolution:
-            resampler = values.resample(resolution)
+            resampler = values.resample(to_calendar_frequency(resolution))
             # min_count keeps an event with no data missing, rather than reporting it as zero energy
             return resampler.sum(min_count=1) if is_stock else resampler.mean()
 
@@ -603,7 +603,11 @@ class AggregatorReporter(Reporter):
         # The fill is limited to one of the sensor's own events, so a gap in the data stays a gap
         # instead of being filled with the last value before it.
         fill_limit = max(int(sensor_resolution / resolution) - 1, 0)
-        upsampled = extended.resample(resolution).ffill(limit=fill_limit).iloc[:-1]
+        upsampled = (
+            extended.resample(to_calendar_frequency(resolution))
+            .ffill(limit=fill_limit)
+            .iloc[:-1]
+        )
         if is_stock:
             upsampled = upsampled * (resolution / sensor_resolution)
         return upsampled

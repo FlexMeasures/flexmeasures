@@ -386,6 +386,24 @@ def _floor_on_wall_clock(dt: pd.Timestamp, freq: str) -> pd.Timestamp:
     )
 
 
+def to_calendar_frequency(resolution: timedelta | str | pd.DateOffset) -> pd.DateOffset:
+    """Turn a resolution into a frequency for date ranges and resampling, which counts whole days as calendar days.
+
+    Pandas 3 reads a timedelta of a whole number of days as a fixed number of 24 hours,
+    so after a DST change, daily steps would no longer land on local midnights.
+    Pandas 2 read it as calendar days, and so does a Day offset in either version.
+    """
+    offset = to_offset(resolution)
+    day_in_ns = 24 * 60 * 60 * 10**9
+    if (
+        isinstance(offset, pd.offsets.Tick)
+        and offset.nanos > 0
+        and offset.nanos % day_in_ns == 0
+    ):
+        return pd.offsets.Day(offset.nanos // day_in_ns)
+    return offset
+
+
 def apply_offset_chain(
     dt: pd.Timestamp | datetime, offset_chain: str
 ) -> pd.Timestamp | datetime:

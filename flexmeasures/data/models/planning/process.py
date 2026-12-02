@@ -15,6 +15,7 @@ from flexmeasures.data.schemas.scheduling.process import (
     OptimizationDirection,
 )
 from flexmeasures.data.schemas.scheduling import FlexContextSchema
+from flexmeasures.utils.time_utils import to_calendar_frequency
 
 
 class ProcessScheduler(Scheduler):
@@ -87,7 +88,7 @@ class ProcessScheduler(Scheduler):
             index=pd.date_range(
                 start,
                 end,
-                freq=sensor.event_resolution,
+                freq=to_calendar_frequency(sensor.event_resolution),
                 inclusive="left",
                 name="event_start",
             ),
