@@ -252,7 +252,7 @@ def test_hovering_anywhere_over_a_session_shows_its_tooltip(
         ].map(([name, offset], i) => ({sensor: sensor(name, i + 1), event_start: start, event_value: start + offset * hour}));
         renderFastChart("sessions-hover", rows, {
             groupSpec: [], datasetName: "sessions", isSensorPage: false,
-            chartType: "chart_for_chargepoint_sessions", chargePointChart: {sessionsTitle: "Sessions"},
+            chartType: "charge-point-sessions", chargePointChart: {sessionsTitle: "Sessions"},
         });
         const chart = echarts.getInstanceByDom(container);
 
@@ -317,7 +317,7 @@ def test_zooming_keeps_sessions_and_rescales_the_companion_subplots(
         const names = {sessionsTitle: "Sessions", companionTitles: ["Power flow by type"], powerFlowTitle: "Power flow by type", powerSensorName: "charge points power"};
         renderFastChart("sessions-zoom", rows, {
             groupSpec: [{title: "Power flow by type", sensorIds: [99]}], datasetName: "sessions", isSensorPage: false,
-            chartType: "chart_for_chargepoint_sessions", chargePointChart: names,
+            chartType: "charge-point-sessions", chargePointChart: names,
         });
         const chart = echarts.getInstanceByDom(container);
         const zoomTo = async (fromHour, toHour) => {
@@ -375,7 +375,7 @@ def test_hovering_a_session_highlights_no_other_charger(assert_js, echarts_avail
         const names = {sessionsTitle: "Sessions", companionTitles: ["Power flow by type"], powerFlowTitle: "Power flow by type", powerSensorName: "charge points power"};
         renderFastChart("sessions-emphasis", rows, {
             groupSpec: [{title: "Power flow by type", sensorIds: [99]}], datasetName: "sessions", isSensorPage: false,
-            chartType: "chart_for_chargepoint_sessions", chargePointChart: names,
+            chartType: "charge-point-sessions", chargePointChart: names,
         });
         const chart = echarts.getInstanceByDom(container);
         const series = chart.getOption().series;
@@ -428,7 +428,7 @@ def test_a_tooltip_describes_only_the_subplot_under_the_pointer(
         const names = {sessionsTitle: "Sessions", companionTitles: ["Power flow by type"], powerFlowTitle: "Power flow by type", powerSensorName: "charge points power"};
         renderFastChart("subplot-tooltip", rows, {
             groupSpec: [{title: "Power flow by type", sensorIds: [99]}], datasetName: "sessions", isSensorPage: false,
-            chartType: "chart_for_chargepoint_sessions", chargePointChart: names,
+            chartType: "charge-point-sessions", chargePointChart: names,
         });
         const chart = echarts.getInstanceByDom(container);
         const formatter = chart.getOption().tooltip[0].formatter;
@@ -871,7 +871,6 @@ def test_the_charge_point_sessions_chart_type_draws_the_sessions(assert_js):
         container.style.width = "800px";
         document.body.appendChild(container);
         let option;
-        const handlers = [];
         const zr = {on() {}, off() {}};
         window.echarts = {init: () => ({
             isDisposed: () => false, resize() {}, dispose() {},
@@ -879,7 +878,7 @@ def test_the_charge_point_sessions_chart_type_draws_the_sessions(assert_js):
             getOption: () => option,
             getDom: () => container, getZr: () => zr,
             getModel: () => ({getSeriesByIndex: () => null}),
-            on(name) { handlers.push(name); }, off() {}, dispatchAction() {},
+            on() {}, off() {}, dispatchAction() {},
         })};
         const eventStart = Date.parse("2026-09-21T10:00:00Z");
         const sensor = (name) => ({
@@ -899,7 +898,6 @@ def test_the_charge_point_sessions_chart_type_draws_the_sessions(assert_js):
         });
         const titles = [].concat(option.title || []).map((title) => title.text);
         check("the sessions are drawn", titles.includes("Charge Point sessions"), JSON.stringify(titles));
-        check("hovering a session shows its tooltip", handlers.includes("mouseover"));
         disposeFastChart(container.id);
         container.remove();
         """.replace("CHARGE_POINT_CHART_NAMES", json.dumps(CHARGE_POINT_CHART_NAMES)))
