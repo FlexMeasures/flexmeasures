@@ -921,7 +921,7 @@ def compress_belief_records(df: pd.DataFrame, sensor_id: int) -> tuple[list, dic
 
     ts_per_row = to_epoch_list("event_start", "datetime64[ns]", 10**6)  # ms
     bt_per_row = to_epoch_list("belief_time", "datetime64[ns]", 10**6)  # ms
-    bh_per_row = to_epoch_list("belief_horizon", None, 10**9)  # s
+    bh_per_row = to_epoch_list("belief_horizon", "timedelta64[ns]", 10**9)  # s
     cp_per_row = (
         [
             None if value != value else value
