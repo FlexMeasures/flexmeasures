@@ -57,6 +57,12 @@ from flexmeasures.data.queries.generic_assets import (
     asset_is_in_subtree,
     descendants_cte,
 )
+from flexmeasures.data.services.automation_status import (
+    note_dispatch_failed,
+    note_dispatch_queued,
+    note_run_executed_and_commit,
+    refresh_automation_status,
+)
 from flexmeasures.data.services.utils import failed_job_reason
 from flexmeasures.data.services.data_generators import (
     annotation_sources,
@@ -1065,6 +1071,7 @@ def mark_automation_run_dispatch_queued(
     run.claim_owner = None
     run.claim_expires_at = None
     _finish_attempt(attempt, "queued", run.queued_job_count)
+    note_dispatch_queued(run)
     db.session.commit()
 
 
@@ -1094,6 +1101,8 @@ def mark_automation_run_dispatch_failed(
     run.claim_expires_at = _now_utc() + _retry_delay(run.attempt_count)
     _finish_attempt(attempt, run.dispatch_state, queued_count, error)
     db.session.commit()
+    # Only now, as working out the status may roll back the session, which would lose the record of the failure.
+    note_dispatch_failed(run.id)
     if _dispatch_was_given_up(run):
         # No runner will pick this occurrence up again, so this is the moment FlexMeasures gives up on dispatching it:
         # only scheduled forecasts and schedules are dispatched again, and only while they have attempts left (see `get_dispatchable_automation_runs`).
@@ -1170,6 +1179,7 @@ def record_automation_job_succeeded(
     intent.finished_at = now
     _refresh_run_execution_state(intent.run, now)
     db.session.commit()
+    note_run_executed_and_commit(intent.run_id)
     _release_runs_waiting_for_ended_run(intent.run)
 
 
@@ -1256,6 +1266,8 @@ def _record_automation_job_failure(
         run.last_error_type = error_type
         run.last_error_message = error_message
     db.session.commit()
+    # Only now, so that a failure to work out the status cannot lose the record of the job's failure.
+    note_run_executed_and_commit(run.id)
     if run.execution_state == "failed":
         from flexmeasures.data.services.automation_failure_hooks import (
             notify_critical_automation_failure,
@@ -2872,6 +2884,7 @@ def create_automation(
         automation.execution_user_id = _current_user_id()
     if dependencies:
         set_automation_dependencies(automation, dependencies, origin=origin)
+    refresh_automation_status(automation)
     return automation, warnings
 
 
@@ -2905,11 +2918,15 @@ class RunUserLacksAccess(Forbidden):
     """An edit refused because the user whom the automation runs as could not run the edited definition.
 
     The refusal itself is kept apart from how to take over the runs, which the API and the edit form each say in their own way.
+    The reason names the kind of refusal for machines, as `RunsRefused` does.
     """
 
-    def __init__(self, refusal: str, editor: str):
+    def __init__(
+        self, refusal: str, editor: str, reason: str = "run-user-lacks-access"
+    ):
         super().__init__()
         self.refusal = refusal
+        self.reason = reason
         self.api_message = (
             f"{refusal} Send run-as-me to have it run as you, {editor}, instead."
         )
@@ -3311,6 +3328,7 @@ def _check_run_user_access(automation: Automation, prepared: PreparedAutomation)
             f"You cannot change this automation while it runs as {describe_run_user(automation.execution_user_id)},"
             " who is missing or inactive.",
             editor,
+            reason="run-user-inactive",
         )
     kept_sensor_ids = current_sensor_ids(automation)
     for role, permission, _, _ in SENSOR_ROLES:
@@ -3585,6 +3603,8 @@ def update_automation(
             automation.asset,
             f"Updated automation '{automation.name}' ({automation.id}): {'; '.join(changes)}. Via {origin}.",
         )
+    # An edit is also how a refused automation gets fixed (say, by taking over its runs), so its status is worked out anew.
+    refresh_automation_status(automation)
     return changes + dependency_changes
 
 

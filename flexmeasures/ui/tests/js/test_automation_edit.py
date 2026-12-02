@@ -34,7 +34,7 @@ def edit_page_js(checks: str) -> str:
         {JQUERY_STUB}
         const page = new Function({json.dumps(script)}
             + "\\nreturn {{ loadedEditDefinition, fillEditAutomationDefinition, resetEditAutomationDefinition, editedDefinition,"
-            + " editRefusalText, sensorLinks, automationAjaxErrorMessage }};")();
+            + " editRefusalText, sensorLinks, automationAjaxErrorMessage, statusBadge }};")();
         const field = (id) => document.getElementById(id);
         {checks}
     """
@@ -170,8 +170,32 @@ def test_the_edit_form_words_a_refusal_for_the_run_user_its_own_way(assert_js):
         };
         eq("the form points at its checkbox", page.editRefusalText(refused),
            "You cannot change this automation, because ... Tick Run as me and save again to take over.");
+        const inactive = {
+            status: 403,
+            responseJSON: {
+                message: "You cannot change this automation while it runs as user 9, who is missing or inactive. Send run-as-me ...",
+                reason: "run-user-inactive",
+                refusal: "You cannot change this automation while it runs as user 9, who is missing or inactive.",
+            },
+        };
+        eq("so does a refusal because the run user is inactive", page.editRefusalText(inactive),
+           "You cannot change this automation while it runs as user 9, who is missing or inactive. Tick Run as me and save again to take over.");
         const other = {status: 403, responseText: JSON.stringify({message: "You cannot request this."}), responseJSON: {message: "You cannot request this."}};
         eq("any other refusal is shown as the API says it", page.editRefusalText(other), "You cannot request this.");
+    """))
+
+
+def test_a_row_says_when_runs_are_refused_or_failing(assert_js):
+    """An automation whose runs are refused or failing gets a badge saying so, with the reason on hover, while one that works gets none."""
+    assert_js(edit_page_js("""
+        const refused = page.statusBadge({status: {state: "runs-refused", message: "Runs as <b>x</b>, who is inactive."}});
+        check("refused runs get a badge", refused.includes(">runs refused</span>"), refused);
+        check("with the message escaped", refused.includes('title="Runs as &lt;b&gt;x&lt;/b&gt;, who is inactive."'), refused);
+        const failing = page.statusBadge({status: {state: "runs-failing", message: "Its latest run failed on ValueError: no price."}});
+        check("failing runs get their own badge", failing.includes(">runs failing</span>") && failing.includes("bg-danger"), failing);
+        check("with what they failed on", failing.includes('title="Its latest run failed on ValueError: no price."'), failing);
+        eq("runs that work get none", page.statusBadge({status: {state: "ok"}}), "");
+        eq("nor does an automation not checked yet", page.statusBadge({status: {state: "unknown"}}), "");
     """))
 
 

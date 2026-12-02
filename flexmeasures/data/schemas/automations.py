@@ -393,6 +393,25 @@ class AutomationSchema(ma.SQLAlchemySchema):
             "example": {"id": 2, "name": "toy-user"},
         },
     )
+    status = fields.Method(
+        serialize="dump_status",
+        dump_only=True,
+        metadata={
+            "description": "Whether the automation's runs can start, and whether they work."
+            " The `state` is `ok`, `runs-refused`, `runs-failing`, or `unknown` until it was first checked."
+            " Refused runs come with a `reason` (`run-user-inactive`, `run-user-lacks-access`, `plugin-unavailable` or `definition-invalid`) and a `message`."
+            " Failing runs, whose jobs failed in the latest run that ended since the automation's definition or recurrence last changed, come with the reason `jobs-failed` and a `message` saying on what."
+            " The list of reasons may grow."
+            " `since` says when the state last changed."
+            " It is updated after each run, and when the automation, the user it runs as, or a sensor it involves changes.",
+            "example": {
+                "state": "runs-refused",
+                "reason": "run-user-inactive",
+                "message": "Automation 6 runs as former-colleague (user 12), who is missing or inactive.",
+                "since": "2026-12-01T09:00:00+00:00",
+            },
+        },
+    )
     monitored = ma.auto_field(
         metadata={
             "description": "Whether `flexmeasures monitor automations` reports this automation's failed runs. Runs that failed while it was not monitored are reported once it is monitored again.",
@@ -432,6 +451,14 @@ class AutomationSchema(ma.SQLAlchemySchema):
         )
 
         return serialize_automation_dependencies(automation)
+
+    def dump_status(self, automation: Automation) -> dict:
+        """Say whether the automation's runs can start, as stored on it."""
+        from flexmeasures.data.services.automation_status import (
+            serialize_automation_status,
+        )
+
+        return serialize_automation_status(automation)
 
     def dump_runs_as(self, automation: Automation) -> dict | None:
         """Name the user whom the automation runs as, as nothing else shows it."""
