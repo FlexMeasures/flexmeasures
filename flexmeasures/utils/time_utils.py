@@ -515,3 +515,26 @@ def truncated_integer_epochs(ns: np.ndarray, divisor: int) -> np.ndarray:
     quotients, remainders = np.divmod(ns, divisor)
     quotients[(remainders != 0) & (ns < 0)] += 1
     return quotients
+
+
+def with_epoch_milliseconds(df: pd.DataFrame) -> pd.DataFrame:
+    """Replace datetime and timedelta columns with integer milliseconds, truncated toward zero, keeping missing values missing.
+
+    DataFrame.to_json wrote such columns like this by default, but pandas 3.1 deprecates that date format.
+    Converting them ourselves keeps the JSON we send unchanged.
+    """
+    df = df.copy()
+    for column, dtype in df.dtypes.items():
+        values = df[column]
+        if pd.api.types.is_datetime64_any_dtype(dtype):
+            if values.dt.tz is not None:
+                values = values.dt.tz_convert("UTC").dt.tz_localize(None)
+            ns = values.to_numpy(dtype="datetime64[ns]").view("int64")
+        elif pd.api.types.is_timedelta64_dtype(dtype):
+            ns = values.to_numpy(dtype="timedelta64[ns]").view("int64")
+        else:
+            continue
+        milliseconds = pd.array(truncated_integer_epochs(ns, 1_000_000), dtype="Int64")
+        milliseconds[values.isna().to_numpy()] = pd.NA
+        df[column] = milliseconds
+    return df

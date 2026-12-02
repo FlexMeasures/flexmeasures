@@ -330,3 +330,37 @@ def test_to_utc_timestamp(input_value, expected_output):
 )
 def test_exact_duration_str(duration: timedelta, expected: str):
     assert exact_duration_str(duration) == expected
+
+
+def test_with_epoch_milliseconds_writes_the_json_that_pandas_2_wrote():
+    """Datetimes and timedeltas become milliseconds (truncated toward zero), missing values become null, and pandas does not warn."""
+    import json
+    import warnings
+
+    from flexmeasures.utils.time_utils import with_epoch_milliseconds
+
+    df = pd.DataFrame(
+        {
+            "start": pd.to_datetime(
+                ["2026-10-25 02:30+02:00", None, "2026-01-01 00:00:00.123456+01:00"],
+                utc=True,
+                format="ISO8601",
+            ).tz_convert("Europe/Amsterdam"),
+            "naive": pd.to_datetime(["2026-01-01", "2026-01-02", None]),
+            "horizon": pd.to_timedelta(["1h", None, "-1500us"]),
+            "value": [1.5, None, 3.0],
+        }
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        records = json.loads(with_epoch_milliseconds(df).to_json(orient="records"))
+    assert records == [
+        {
+            "start": 1792888200000,
+            "naive": 1767225600000,
+            "horizon": 3600000,
+            "value": 1.5,
+        },
+        {"start": None, "naive": 1767312000000, "horizon": None, "value": None},
+        {"start": 1767222000123, "naive": None, "horizon": -1, "value": 3.0},
+    ]

@@ -37,7 +37,10 @@ from flexmeasures.utils.entity_address_utils import (
     EntityAddressException,
     build_entity_address,
 )
-from flexmeasures.utils.time_utils import truncated_integer_epochs
+from flexmeasures.utils.time_utils import (
+    truncated_integer_epochs,
+    with_epoch_milliseconds,
+)
 from flexmeasures.utils.unit_utils import (
     is_energy_unit,
     is_power_unit,
@@ -527,7 +530,7 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
             df["sensor"] = self
             df["sensor"] = df["sensor"].apply(lambda x: x.as_dict)
             df["source"] = df["source"].apply(lambda x: x.as_dict)
-            return df.to_json(orient="records", date_format="epoch")
+            return with_epoch_milliseconds(df).to_json(orient="records")
         elif as_json and compress_json:
             df = bdf.reset_index()
 
@@ -670,8 +673,8 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
             # Annotations to JSON records
             annotations_df = annotations_df.reset_index()
             annotations_df["source"] = annotations_df["source"].astype(str)
-            annotations_data = annotations_df.to_json(
-                orient="records", date_format="epoch"
+            annotations_data = with_epoch_milliseconds(annotations_df).to_json(
+                orient="records"
             )
 
             # Combine chart specs, data and annotations

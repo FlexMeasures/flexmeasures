@@ -37,6 +37,7 @@ from flexmeasures.utils import geo_utils
 from flexmeasures.utils.time_utils import (
     determine_minimum_resampling_resolution,
     truncated_integer_epochs,
+    with_epoch_milliseconds,
 )
 from flexmeasures.utils.unit_utils import find_smallest_common_unit
 
@@ -1403,7 +1404,7 @@ class GenericAsset(db.Model, AuthModelMixin):
                 {source: source.as_dict for source in df["source"].unique()}
             )
 
-            return df.to_json(orient="records", date_format="epoch")
+            return with_epoch_milliseconds(df).to_json(orient="records")
         elif as_json and compress_json:
             from flexmeasures.data.services.time_series import simplify_index
 

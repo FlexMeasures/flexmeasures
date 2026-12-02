@@ -136,6 +136,7 @@ from flexmeasures.data.schemas.sensors import (
 )
 from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.utils import get_downsample_function_and_value
+from flexmeasures.utils.time_utils import with_epoch_milliseconds
 
 asset_type_schema = AssetTypeSchema()
 asset_schema = AssetSchema()
@@ -1499,7 +1500,7 @@ class AssetAPI(FlaskView):
         # Return JSON records
         df = df.reset_index()
         df["source"] = df["source"].astype(str)
-        return json_text_response(df.to_json(orient="records", date_format="epoch"))
+        return json_text_response(with_epoch_milliseconds(df).to_json(orient="records"))
 
     @route("/<id>/auditlog")
     @use_kwargs(
