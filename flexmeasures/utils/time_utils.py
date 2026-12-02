@@ -398,7 +398,7 @@ def to_calendar_offset(resolution: timedelta | str | pd.DateOffset) -> pd.DateOf
 
     Offsets pass through unchanged (such as a Day or a MonthBegin),
     and so do resolutions that are not a whole number of days (such as PT15M or PT25H).
-    Once FlexMeasures keeps nominal and absolute durations apart in what it reads and hands out,
+    Once FlexMeasures keeps nominal and absolute durations apart in what it reads and hands out (see issues #2503 and #772),
     callers can pass offsets, and the guess for timedeltas can go.
     """
     offset = to_offset(resolution)
