@@ -135,6 +135,8 @@ class AssetChartType(ChartType):
     :param applies_to: whether the chart type is meant for this asset.
     :param layout: the graphs the chart draws, given the asset's validated ``sensors_to_show``.
     :param builder: the function that builds the chart's Vega-Lite specs from the asset's validated ``sensors_to_show``.
+                    The layout must hold every sensor the builder draws: the chart's data (``chart_data``) is loaded for the layout's sensors only,
+                    so a graph the builder draws outside the layout comes up empty.
     :param legacy_name: the name of the builder, which the chart endpoint took before the chart types had public names.
     """
 
