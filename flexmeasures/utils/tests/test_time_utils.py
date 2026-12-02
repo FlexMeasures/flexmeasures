@@ -15,6 +15,7 @@ from flexmeasures.utils.time_utils import (
     naturalized_datetime_str,
     get_most_recent_clocktime_window,
     apply_offset_chain,
+    to_calendar_offset,
     to_utc_timestamp,
 )
 
@@ -364,3 +365,36 @@ def test_with_epoch_milliseconds_writes_the_json_that_pandas_2_wrote():
         {"start": None, "naive": 1767312000000, "horizon": None, "value": None},
         {"start": 1767222000123, "naive": None, "horizon": -1, "value": 3.0},
     ]
+
+
+@pytest.mark.parametrize(
+    "resolution, offset",
+    [
+        # Whole days count as calendar days, as on pandas 2, also when the duration was meant as absolute (PT24H)
+        (timedelta(days=1), pd.offsets.Day(1)),
+        (timedelta(hours=24), pd.offsets.Day(1)),
+        (timedelta(days=2), pd.offsets.Day(2)),
+        (timedelta(days=7), pd.offsets.Day(7)),
+        ("1D", pd.offsets.Day(1)),
+        # Other resolutions keep a fixed duration
+        (timedelta(minutes=15), pd.offsets.Minute(15)),
+        (timedelta(hours=25), pd.offsets.Hour(25)),
+        ("15min", pd.offsets.Minute(15)),
+        # Offsets pass through
+        (pd.offsets.Day(1), pd.offsets.Day(1)),
+        (pd.offsets.MonthBegin(1), pd.offsets.MonthBegin(1)),
+    ],
+)
+def test_to_calendar_offset(resolution, offset):
+    assert to_calendar_offset(resolution) == offset
+
+
+def test_to_calendar_offset_steps_by_local_midnights_across_dst():
+    """Daily steps land on local midnights after DST ends, as they did on pandas 2."""
+    index = pd.date_range(
+        "2025-10-25",
+        periods=4,
+        freq=to_calendar_offset(timedelta(days=1)),
+        tz="Europe/Amsterdam",
+    )
+    assert all(t.hour == 0 for t in index)

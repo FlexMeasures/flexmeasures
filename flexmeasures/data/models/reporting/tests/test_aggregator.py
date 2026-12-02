@@ -1936,3 +1936,29 @@ def test_an_invalid_flex_model_names_only_the_faulty_asset(
     # the street and the house fail only because the fault sits below them
     assert f"{street.id} ({street.name})" not in message
     assert f"{house.id} ({house.name})" not in message
+
+
+def test_aggregator_resamples_to_calendar_days_across_dst():
+    """Hourly energy adds up per local calendar day, so the day DST ends counts 25 hours."""
+    hourly = pd.Series(
+        1.0,
+        index=pd.date_range(
+            "2025-10-25",
+            "2025-10-28",
+            freq="1h",
+            inclusive="left",
+            tz="Europe/Amsterdam",
+        ),
+    )
+    daily = AggregatorReporter._resample(
+        hourly,
+        resolution=timedelta(days=1),
+        sensor_resolution=timedelta(hours=1),
+        unit="kWh",
+    )
+    assert list(daily.index) == list(
+        pd.DatetimeIndex(
+            ["2025-10-25", "2025-10-26", "2025-10-27"], tz="Europe/Amsterdam"
+        )
+    )
+    assert list(daily.values) == [24.0, 25.0, 24.0]
