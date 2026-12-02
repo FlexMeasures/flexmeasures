@@ -33,6 +33,7 @@ New features
 
 Infrastructure / Support
 -------------------------
+* Support pandas 3, while still supporting pandas 2, with daily data still following local calendar days across DST changes [see `PR #2950 <https://www.github.com/FlexMeasures/flexmeasures/pull/2950>`_ and `PR #2932 <https://www.github.com/FlexMeasures/flexmeasures/pull/2932>`_]
 * A plugin which registers no Blueprint is no longer dropped before its other registrations run, so a plugin can exist only to register automation types, data generators or critical-automation-failure hooks [see `PR #2856 <https://www.github.com/FlexMeasures/flexmeasures/pull/2856>`_]
 * ``StorageScheduler`` now also stores a ``commodity_costs`` breakdown in the job's ``scheduler_info``, for schedules with several commodities or a commodity other than electricity [see `PR #2448 <https://www.github.com/FlexMeasures/flexmeasures/pull/2448>`_]
 * Speed up preparing a schedule for a flex-model with many devices, such as one device per charging session, by reading each commitment's constant values once instead of off each of its thousands of one-row sub-commitments [see `PR #2516 <https://www.github.com/FlexMeasures/flexmeasures/pull/2516>`_]
@@ -41,7 +42,6 @@ Infrastructure / Support
 
 Bugfixes
 -----------
-* Schedules no longer fail on pandas 3 when a flex-model field is given as a list of time segments that resolve overlaps by taking the first value [see `PR #2932 <https://www.github.com/FlexMeasures/flexmeasures/pull/2932>`_]
 * Saving from the UI's flex-context editor no longer deletes the fields it does not edit, such as ``relax-constraints`` set through the API; in a commodity tab, such fields are now also shown as uneditable [see `PR #2892 <https://www.github.com/FlexMeasures/flexmeasures/pull/2892>`_]
 * Reading daily sensor data through the API over a daylight saving time change no longer returns ``null`` for every day after the change; the response is now laid out on the sensor's calendar [see `PR #2907 <https://www.github.com/FlexMeasures/flexmeasures/pull/2907>`_]
 * Correct the toy tutorial's data source IDs, so that the solar forecast is stored under the forecaster and the reports are computed by the ProfitOrLossReporter, rather than under or by whichever data source happens to have the ID the tutorial named [see `PR #2886 <https://www.github.com/FlexMeasures/flexmeasures/pull/2886>`_]
