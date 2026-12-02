@@ -1645,7 +1645,7 @@ class MetaStorageScheduler(Scheduler):
             if len(all_stock_delta) > 0:
                 all_stock_delta = pd.concat(all_stock_delta, axis=1)
 
-                device_constraints[d]["stock delta"] = all_stock_delta.sum(1)
+                device_constraints[d]["stock delta"] = all_stock_delta.sum(axis=1)
                 device_constraints[d]["stock delta"] *= timedelta(hours=1) / resolution
 
             # Let the scheduler leave part of a forecast soc-usage or soc-gain unapplied, at a price,

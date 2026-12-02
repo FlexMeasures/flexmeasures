@@ -77,8 +77,14 @@ def test_as_utc_isoformat(dt, expected):
     # there can be two results depending of today's date, due to humanize.
     # Monekypatching was too hard.
     [
-        (None, pd.Timestamp.utcnow(), "UTC", 3, "3 hours ago"),
-        (None, pd.Timestamp.utcnow().tz_convert("Asia/Seoul"), "UTC", 3, "3 hours ago"),
+        (None, pd.Timestamp.now("UTC"), "UTC", 3, "3 hours ago"),
+        (
+            None,
+            pd.Timestamp.now("UTC").tz_convert("Asia/Seoul"),
+            "UTC",
+            3,
+            "3 hours ago",
+        ),
         (None, datetime.now(timezone.utc), "UTC", 3, "3 hours ago"),
         (
             None,

@@ -260,7 +260,7 @@ class SensorAPI(FlaskView):
         # Return JSON records
         df = df.reset_index()
         df["source"] = df["source"].astype(str)
-        return json_text_response(df.to_json(orient="records"))
+        return json_text_response(df.to_json(orient="records", date_format="epoch"))
 
     @route("/<id>", strict_slashes=False)
     @use_kwargs(

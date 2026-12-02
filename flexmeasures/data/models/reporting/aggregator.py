@@ -697,7 +697,7 @@ class AggregatorReporter(Reporter):
             columns.append(values.rename(f"{column_name}_{index}"))
             column_sensor_ids[f"{column_name}_{index}"] = sensor.id
 
-        frame = pd.concat(columns, axis=1)
+        frame = pd.concat(columns, axis=1, sort=True)
         aggregated = frame.aggregate(method, axis=1)
 
         aggregated, sources = self._settle_gaps(frame, aggregated, column_sensor_ids)

@@ -1403,7 +1403,7 @@ class GenericAsset(db.Model, AuthModelMixin):
                 {source: source.as_dict for source in df["source"].unique()}
             )
 
-            return df.to_json(orient="records")
+            return df.to_json(orient="records", date_format="epoch")
         elif as_json and compress_json:
             from flexmeasures.data.services.time_series import simplify_index
 
