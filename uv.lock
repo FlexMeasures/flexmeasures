@@ -1247,7 +1247,7 @@ requires-dist = [
     { name = "setuptools", specifier = ">=84.1.0" },
     { name = "sqlalchemy", specifier = ">=2.0" },
     { name = "tabulate", specifier = ">=0.9.0" },
-    { name = "timely-beliefs", specifier = ">=4.4.1" },
+    { name = "timely-beliefs", specifier = ">=5.0.0" },
     { name = "tldextract", specifier = ">=5.3.1" },
     { name = "uniplot", specifier = ">=0.25.0" },
     { name = "urllib3", specifier = ">=2.7.0" },
@@ -2405,21 +2405,6 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/74/89/1f3e8e1fc3e97de0fa963495832f581f025f29471602a309e48808244292/pre_commit-4.6.2.tar.gz", hash = "sha256:8f5d7bfb021ecdbcd9d49d89847082dd24172ccde534390081a679ad046e2441", size = 198670, upload-time = "2026-08-10T22:07:18.421Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/45/e2/bbb7129c9e7999a6b8ee9cca3b66486c25c423ab5a75f34071798b74ce94/pre_commit-4.6.2-py2.py3-none-any.whl", hash = "sha256:e2dde9a75d3bce11bd3831c26d134df00a2803c1d818be6a0383c3dcda25dc4e", size = 226202, upload-time = "2026-08-10T22:07:16.942Z" },
-]
-
-[[package]]
-name = "properscoring"
-version = "0.1"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
-    { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/38/ac/513d2c8653ab6bc66c4502372e6e4e20ce6a136cde4c1ba9908ec36e34c1/properscoring-0.1.tar.gz", hash = "sha256:b0cc4963cc218b728d6c5f77b3259c8f835ae00e32e82678cdf6936049b93961", size = 17848, upload-time = "2015-11-12T19:54:29.615Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/0a/ff/51706ba1a029d0f2df0322543793d3bf1383de9dc567d23886144cb21bef/properscoring-0.1-py2.py3-none-any.whl", hash = "sha256:f84d5b06c13549d0171ce52ad7b45c6f5726ac44b733d24af5c60654cbb821dc", size = 23427, upload-time = "2015-11-12T19:54:24.578Z" },
 ]
 
 [[package]]
@@ -3750,7 +3735,7 @@ wheels = [
 
 [[package]]
 name = "timely-beliefs"
-version = "4.4.1"
+version = "5.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "importlib-metadata" },
@@ -3758,18 +3743,16 @@ dependencies = [
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "openturns" },
+    { name = "packaging" },
     { name = "pandas" },
-    { name = "properscoring" },
     { name = "psycopg", extra = ["binary"] },
     { name = "psycopg2-binary" },
     { name = "pytz" },
-    { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "sqlalchemy" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9f/57/769d59116d85f6ebf953b31b78ce1496bf8b539fbf2f33a410a5404eb2f9/timely_beliefs-4.4.1.tar.gz", hash = "sha256:47a85e43992efc96b097344ecb208f92224b26817c28413370da99add36288b3", size = 816807, upload-time = "2026-09-25T20:36:46.451Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/46/a8/7ab279d19e28d82567077ac35ce266f869788d0be96c229b2715d9a3e017/timely_beliefs-5.0.0.tar.gz", hash = "sha256:73164207eefca7c9f68d1ed0331aa5039ae62fad71dec1475f8fb25f0c022fc2", size = 846929, upload-time = "2026-12-02T16:26:12.981Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e4/7b/1a70b376ce9dd5a6e7a11b7a59d45f041c1668ce3774bcbe1b6a6a605b20/timely_beliefs-4.4.1-py2.py3-none-any.whl", hash = "sha256:af3cbeb677450d2c23fb64f122d28b3f1fb22742d92a41613fd8170824bcf1f1", size = 829091, upload-time = "2026-09-25T20:36:44.295Z" },
+    { url = "https://files.pythonhosted.org/packages/24/43/cabdaa4cec6c7577c7d8a84cc7d9ca5f6728eb6ec3f2beed215f932992f7/timely_beliefs-5.0.0-py2.py3-none-any.whl", hash = "sha256:76824fab964410f4fe67307ec69edb96b4dcf16812e62973c10e43b081a936e9", size = 861574, upload-time = "2026-12-02T16:26:10.968Z" },
 ]
 
 [[package]]
