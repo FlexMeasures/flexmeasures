@@ -118,6 +118,10 @@ Finally, it is possible to set custom titles for any graph by clicking on the "e
 
 Internally, the asset has a `sensors_to_show` field, which controls which sensor data appears in the plot. This can also be set by a script or through the API. 
 The accepted format is a dictionary with a graph title followed by a plot containing sensors or asset flex-config reference (e.g. `[{"title":"Power","plots":[{"sensor":2}]},{"title":"Costs","plots":[{"sensor":5},{"asset":10,"flex-model":"soc-min"},]}]`).
+As long as no graphs have been chosen for an asset, its `sensors_to_show` is not set (`null`), and two of its sensors are shown as suggested graphs: in one graph if they share a unit, or in a graph each if not.
+The "Edit Graphs" dialogue then starts from these suggested graphs, and only saves them once you edit them.
+An empty list (`[]`), which you get by removing every graph and saving, shows no graphs.
+Set `sensors_to_show` to `null` through the API to go back to suggested graphs.
 
 
 Showing daily KPIs
