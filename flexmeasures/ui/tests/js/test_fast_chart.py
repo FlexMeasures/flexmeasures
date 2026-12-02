@@ -797,6 +797,7 @@ def test_replay_ruler_moves_by_itself(assert_js, echarts_available):
                 chartType,
                 groupSpec: [{title: "One", sensorIds: [1]}, {title: "Two", sensorIds: [2]}],
                 timeWindow: {start, end: start + 24 * hour},
+                chargePointChart: CHARGE_POINT_CHART_NAMES,
             };
             renderFastChart(container.id, rows, opts);
             const chart = echarts.getInstanceByDom(container);
@@ -861,7 +862,7 @@ def test_replay_ruler_moves_by_itself(assert_js, echarts_available):
             disposeFastChart(container.id);
         }
         container.remove();
-        """)
+        """.replace("CHARGE_POINT_CHART_NAMES", json.dumps(CHARGE_POINT_CHART_NAMES)))
 
 
 def test_the_charge_point_sessions_chart_type_draws_the_sessions(assert_js):
@@ -1162,7 +1163,7 @@ def test_a_re_render_takes_one_pass_where_it_can(assert_js, echarts_available):
             sensor: {id: 1, name: "Power", unit: "kW", event_resolution: hour},
             source: {id: 1, name: "Meter"},
         }));
-        const opts = {chartType: "line", groupSpec: [{title: "One", sensorIds: [1]}], timeWindow: {start, end: start + 48 * hour}};
+        const opts = {chartType: "line", groupSpec: [{title: "One", sensorIds: [1]}], timeWindow: {start, end: start + 48 * hour}, chargePointChart: CHARGE_POINT_CHART_NAMES};
         renderFastChart(container.id, rows([0, 5, 10, 5, 0, 5, 10]), opts);
         const chart = echarts.getInstanceByDom(container);
         let passes = 0;
@@ -1202,4 +1203,4 @@ def test_a_re_render_takes_one_pass_where_it_can(assert_js, echarts_available):
         const panning = drawn();
         eq("in Pan mode, a re-render lights the Pan button", [panning.zoomButton, panning.panButton], ["#666", "#4e91fc"]);
         check("with the marquee off", panning.marquee !== "emphasis", panning.marquee);
-        """)
+        """.replace("CHARGE_POINT_CHART_NAMES", json.dumps(CHARGE_POINT_CHART_NAMES)))
