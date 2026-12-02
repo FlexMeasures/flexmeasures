@@ -151,6 +151,7 @@ def device_scheduler(  # noqa C901
                                     derivative down efficiency: conversion efficiency of flow out of a device (flow out : stock decrease)
                                     derivative up efficiency: conversion efficiency of flow into a device (stock increase : flow in)
                                     stock delta: predefined stock delta to apply to the storage device. Positive values cause an increase and negative values a decrease
+                                    stock delta breach price: price per MWh for leaving part of the stock delta unapplied (see below)
     :param ems_constraints:     EMS constraints are on an EMS level. Handled constraints (listed by column name):
                                     derivative max: maximum flow
                                     derivative min: minimum flow
@@ -193,6 +194,12 @@ def device_scheduler(  # noqa C901
                                 and do not enter this commodity-side balance.
                                 To add storage to a node, include a storage device in the group:
                                 its flow absorbs the imbalance, and its stock is bounded by its own device constraints.
+
+    Stock delta slack:          A device with a "stock delta breach price" may leave part of its stock delta unapplied, at that price per MWh left out.
+                                The slack moves the stock delta towards zero, but never past it,
+                                so it can leave forecast usage unserved or forecast gain unabsorbed, but it can never create energy.
+                                This keeps a stock delta that outruns what the device can deliver from making the problem infeasible.
+                                The slack per device and time step is returned in ``model.stock_delta_slack``, in the units of the stock delta.
 
     Potentially deprecated arguments:
     - commitment_quantities: amounts of flow specified in commitments (both previously ordered and newly requested)
@@ -282,6 +289,7 @@ def device_scheduler(  # noqa C901
     _initial_stock_of = problem.initial_stock_of
     coupling_device_specs = problem.coupling_device_specs
     balance_group_specs = problem.balance_group_specs
+    stock_delta_slack_specs = problem.stock_delta_slack_specs
 
     # Add indices for devices (d), datetimes (j) and commitments (c)
     model.d = RangeSet(0, len(device_constraints) - 1, doc="Set of devices")
@@ -475,6 +483,12 @@ def device_scheduler(  # noqa C901
     )
     model.stock_delta = Param(model.d, model.j, initialize=device_stock_delta)
 
+    # Devices whose stock delta may be left partly unapplied, at a price (see the docstring).
+    model.sd = Set(
+        initialize=sorted(stock_delta_slack_specs),
+        doc="Set of devices with a stock delta slack",
+    )
+
     # Add variables
     model.ems_power = Var(model.d, model.j, domain=Reals, initialize=0)
     model.device_power_down = Var(
@@ -503,12 +517,21 @@ def device_scheduler(  # noqa C901
     )
     model.commitment_sign = Var(model.c, domain=Binary, initialize=0)
 
+    def stock_delta_slack_bounds(m, d, j):
+        spec = stock_delta_slack_specs[d]
+        return spec.lower[j], spec.upper[j]
+
+    model.stock_delta_slack = Var(
+        model.sd, model.j, domain=Reals, bounds=stock_delta_slack_bounds, initialize=0
+    )
+
     def _stock_change_at(m, g, j):
         """Stock change of stock group g during time step j (before losses)."""
         return sum(
             m.device_power_down[dev, j] / m.device_derivative_down_efficiency[dev, j]
             + m.device_power_up[dev, j] * m.device_derivative_up_efficiency[dev, j]
             + m.stock_delta[dev, j]
+            + (m.stock_delta_slack[dev, j] if dev in stock_delta_slack_specs else 0)
             for dev in group_to_devices[g]
         )
 
@@ -787,6 +810,9 @@ def device_scheduler(  # noqa C901
         }
         for c in m.c:
             costs += m.commitment_costs[c]
+        for d in m.sd:
+            cost = stock_delta_slack_specs[d].cost
+            costs += sum(cost[j] * m.stock_delta_slack[d, j] for j in m.j)
         return costs
 
     model.costs = Objective(rule=cost_function, sense=minimize)
@@ -839,7 +865,9 @@ def device_scheduler(  # noqa C901
     model.commitment_costs = aggregate_subcommitment_costs(
         subcommitment_costs, commitment_mapping, merged_constituents, deviations
     )
-    model.commodity_costs = aggregate_commodity_costs(commitments, subcommitment_costs)
+    model.commodity_costs = aggregate_commodity_costs(
+        problem.commitment_headers, subcommitment_costs
+    )
 
     # model.pprint()
     # model.display()

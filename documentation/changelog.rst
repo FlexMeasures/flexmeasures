@@ -4,62 +4,247 @@ FlexMeasures Changelog
 **********************
 
 
-v1.2.0 | December xx , 2026
+v1.2.0 | December xx, 2026
 ============================
+
+.. warning:: Python 3.10 is no longer supported. Upgrade to Python 3.11 or 3.12 before upgrading FlexMeasures.
+
+.. warning:: Upgrading to this version requires running ``flexmeasures db upgrade`` (you can create a backup first with ``flexmeasures db-ops dump``).
+             The migrations add automation dependencies, rename the automation's ``schedule_revision`` to ``revision``, flag automations as critical or not monitored,
+             and record runs started on demand, when each automation's recurrence started, and when a failed run was reported by ``flexmeasures monitor automations``.
 
 New features
 -------------
 * Asset and sensor charts have public chart type names (``default`` and ``charge-point-sessions`` for assets; ``bar-chart``, ``histogram``, ``daily-heatmap`` and ``weekly-heatmap`` for sensors), which the chart endpoints document and check, while they still accept the names they took so far; plugins can register their own asset and sensor chart types, which the asset and sensor pages offer where they apply [see `PR #2803 <https://www.github.com/FlexMeasures/flexmeasures/pull/2803>`_]
+* The sensor attribute ``cell-method`` (following the CF conventions) decides how data posted at another resolution is resampled in any unit, not only energy: ``sum`` (a change over the interval, such as kWh, m³, a ramp in kW or a price change) is split and summed, ``mean`` (a level, flow or price) is repeated and averaged, ``maximum`` and ``minimum`` are repeated and aggregated by maximum or minimum, and ``point`` (an instant) is repeated and its last value per interval kept; the attribute is validated on sensors, also against misspellings such as ``cell_method`` [see `PR #2929 <https://www.github.com/FlexMeasures/flexmeasures/pull/2929>`_ and `issue #2924 <https://www.github.com/FlexMeasures/flexmeasures/issues/2924>`_]
+* The asset listing shows asset types and supports searching and sorting by type [see `PR #2888 <https://www.github.com/FlexMeasures/flexmeasures/pull/2888>`_]
+* Flag an automation as critical, and implement a hook, from a plugin or by dotted path in the new ``FLEXMEASURES_CRITICAL_AUTOMATION_FAILURE_HOOKS`` setting, that acts on its failed runs, such as paging the engineer on duty [see `PR #2856 <https://www.github.com/FlexMeasures/flexmeasures/pull/2856>`_ and `issue #2844 <https://www.github.com/FlexMeasures/flexmeasures/issues/2844>`_]
+* Hosts can be emailed a digest of the automation runs that failed, got stuck or could not be queued, with ``flexmeasures monitor automations``, run from cron; each run is reported once, repeated failures are collapsed per automation, with the new ``FLEXMEASURES_BASE_URL`` setting each automation links to its *Automations* page, hosts can have the admins and consultants of each organisation emailed, too, and admins can switch an automation's monitoring off [see `PR #2671 <https://www.github.com/FlexMeasures/flexmeasures/pull/2671>`_, `PR #2702 <https://www.github.com/FlexMeasures/flexmeasures/pull/2702>`_ and `PR #2703 <https://www.github.com/FlexMeasures/flexmeasures/pull/2703>`_]
+* An automation's parameters and data generator config can be edited after creation, from the CLI, the API and the UI; a new config moves the automation to the data source storing it, and the user the automation runs as is shown and can be taken over [see `PR #2779 <https://www.github.com/FlexMeasures/flexmeasures/pull/2779>`_]
+* Replay data more smoothly on the asset graph and sensor pages: the ruler now moves continuously at a steady speed, the graphs update as soon as new data becomes known, the replay speed can be set, the ``n`` and ``b`` keys step ahead and back by a step of your choice, and the ``r`` key rewinds [see `PR #2882 <https://www.github.com/FlexMeasures/flexmeasures/pull/2882>`_]
+* ``flexmeasures show beliefs`` labels the time axis of its plot in local time: the timezone given with ``--timezone``, or else that of the first sensor with data, instead of UTC [see `PR #2893 <https://www.github.com/FlexMeasures/flexmeasures/pull/2893>`_]
+* An automation can wait for the automations whose results it uses: each of its runs waits for their latest runs due at or before its own scheduled time, also on another schedule, and is skipped if one of them failed, from the CLI (``--depends-on``), the API (``depends-on``) and the *Automations* page, and a chain can be re-run on demand from an automation (``--with-downstream``) or up to it (``--with-upstream``), which the *Automations* page also draws [see `PR #2706 <https://www.github.com/FlexMeasures/flexmeasures/pull/2706>`_]
+* Filter the jobs on an asset's status page by type (forecasts, schedules or reports), from a dropdown on the Jobs tab [see `PR #2879 <https://www.github.com/FlexMeasures/flexmeasures/pull/2879>`_]
+* Schedules can come with per-slot reaction rules that tell a device how to react locally to a deviation at the connection, as the uncontrolled power the plan is balanced against, a react share (1 where the price kink, the bend in the cost of the connection at which the plan sits, is within the device's reach) and every power range the plan leaves feasible (off the kink, only the side that absorbs deviations towards the kink, so the device follows the plan against deviations that push the connection further away, and such a deviation leaves a residual outside the band that a controller may treat as a reason to re-plan); opt in per device with the new flex-model field ``react`` [see `PR #2905 <https://github.com/FlexMeasures/flexmeasures/pull/2905>`_]
+* Operators can bound catch-up with ``flexmeasures jobs run-automations --max-catchup <minutes>``, for instance when restarting a runner after an outage: missed runs older than that, and older runs a runner left before queueing any job, are recorded as skipped, except for critical automations, and each automation resumes on its next scheduled run, while what waits for them goes ahead on the results it has [see `PR #2663 <https://www.github.com/FlexMeasures/flexmeasures/pull/2663>`_]
+* Create automations of the types that installed plugins add from the *New automation* form on an asset's Automations page, not only from the CLI or the API [see `PR #2871 <https://www.github.com/FlexMeasures/flexmeasures/pull/2871>`_]
+* Define a report from one of nine prepared report templates, such as energy costs, self-consumption, daily energy or a dynamic tariff, with ``flexmeasures add report --template`` or ``flexmeasures add automation --type reporting --template``, after filling in your own sensors; list them with ``flexmeasures show report-templates`` [see `PR #2300 <https://www.github.com/FlexMeasures/flexmeasures/pull/2300>`_]
+* An asset's *Automations* page only shows a tab for a plugin's automation type when the asset (or, if included, one of its sub-assets) has an automation of that type, instead of a tab for every installed plugin on every asset [see `PR #2903 <https://www.github.com/FlexMeasures/flexmeasures/pull/2903>`_]
+* ``search_beliefs`` (on sensors and assets), ``TimedBelief.search`` and the ``chart`` methods of sensors and assets accept ``events_occurring_after`` and ``events_occurring_before``, clearer names for ``event_starts_after`` and ``event_ends_before`` with the same meaning: events that occur, at least in part, after or before the given time [see `PR #2925 <https://www.github.com/FlexMeasures/flexmeasures/pull/2925>`_ and `issue #484 <https://www.github.com/FlexMeasures/flexmeasures/issues/484>`_]
 
 Infrastructure / Support
 -------------------------
+* A plugin which registers no Blueprint is no longer dropped before its other registrations run, so a plugin can exist only to register automation types, data generators or critical-automation-failure hooks [see `PR #2856 <https://www.github.com/FlexMeasures/flexmeasures/pull/2856>`_]
+* ``StorageScheduler`` now also stores a ``commodity_costs`` breakdown in the job's ``scheduler_info``, for schedules with several commodities or a commodity other than electricity [see `PR #2448 <https://www.github.com/FlexMeasures/flexmeasures/pull/2448>`_]
+* Speed up preparing a schedule for a flex-model with many devices, such as one device per charging session, by reading each commitment's constant values once instead of off each of its thousands of one-row sub-commitments [see `PR #2516 <https://www.github.com/FlexMeasures/flexmeasures/pull/2516>`_]
+* Correct the security and hosting documentation, which still said that FlexMeasures forces HTTPS in production mode and uses two-factor authentication (both opt-in settings since v0.20 and v0.27 respectively), described outdated password hashing and token internals, and showed Docker commands that the shell splits apart [see `PR #2842 <https://www.github.com/FlexMeasures/flexmeasures/pull/2842>`_]
+* Show a complete, tested example of a plugin automation type in the plugin docs, including how to enable it and try out one run, and correct which rules plugin schemas need to follow [see `PR #2705 <https://www.github.com/FlexMeasures/flexmeasures/pull/2705>`_]
 
 Bugfixes
 -----------
 * In the Charge Points chart, a Power flow by type graph now shows only the charge points power also when its title starts with a lowercase letter [see `PR #2803 <https://www.github.com/FlexMeasures/flexmeasures/pull/2803>`_]
+* Saving from the UI's flex-context editor no longer deletes the fields it does not edit, such as ``relax-constraints`` set through the API; in a commodity tab, such fields are now also shown as uneditable [see `PR #2892 <https://www.github.com/FlexMeasures/flexmeasures/pull/2892>`_]
+* Reading daily sensor data through the API over a daylight saving time change no longer returns ``null`` for every day after the change; the response is now laid out on the sensor's calendar [see `PR #2907 <https://www.github.com/FlexMeasures/flexmeasures/pull/2907>`_]
+* Correct the toy tutorial's data source IDs, so that the solar forecast is stored under the forecaster and the reports are computed by the ProfitOrLossReporter, rather than under or by whichever data source happens to have the ID the tutorial named [see `PR #2886 <https://www.github.com/FlexMeasures/flexmeasures/pull/2886>`_]
+* Sensor data posted at another resolution than the sensor's is now recorded in the right amounts: kWh posted to a kW sensor is converted before it is repeated; on sensors recording changes over the interval in kWh (sensor attribute ``cell-method: sum``, following the CF conventions), energy values are split when posted coarser and summed when posted finer; kW posted to a kWh sensor is converted per interval and summed (refused for sensors with another ``cell-method``); and energy values on other sensors are taken to be levels (such as state-of-charge targets) and are repeated and averaged, as before. Values posted with a horizon at a finer resolution are now aggregated, and an unknown ``cell-method`` is refused [see `PR #2841 <https://www.github.com/FlexMeasures/flexmeasures/pull/2841>`_ and `PR #2928 <https://www.github.com/FlexMeasures/flexmeasures/pull/2928>`_]
+* Getting data of a sensor with a non-zero resolution at another resolution (``GET /api/v3_0/sensors/data`` or a chart data request, with ``resolution``) keeps the resampled slots at the edges of the window that overlap it, rather than only those wholly within it, and searching beliefs with a ``resolution`` no longer fails when only one end of the window is given [see `PR #2925 <https://www.github.com/FlexMeasures/flexmeasures/pull/2925>`_ and `issue #484 <https://www.github.com/FlexMeasures/flexmeasures/issues/484>`_]
+* A sequential schedule with a device that cannot be scheduled, by a scheduler without a fallback, now fails with a reason naming that device, the devices it left unscheduled and the ones it did schedule, rather than leaving the job the client polls deferred forever; an automation run of such a schedule records each of those jobs as failed [see `PR #2409 <https://www.github.com/FlexMeasures/flexmeasures/pull/2409>`_]
+* In a flex-context with several commodity contexts, each commodity context now relaxes the constraints of its own devices and site, at its own breach prices or the default ones: SoC breach prices (including ``soc-delta-breach-price``) and device capacity breach prices set in a commodity context are no longer replaced by top-level ones, or ignored in a flex-context passed as a list (as ``flexmeasures add schedule --flex-context`` does), and SoC and site capacities are now relaxed by default there, too; conversely, breach prices set at the top level no longer apply to devices of other commodities than electricity, which now only follow their own commodity context (or, if the flex-context lists none for their commodity, relax their constraints as a commodity context does by default); also, fields at the top level of such a flex-context, including those stored on the asset, now count for its electricity context (where a top-level consumption price without a production price keeps serving as the production price, and a deprecated price sensor is rejected), rather than being ignored when an electricity context is listed, and fields passed for electricity now override those stored on the asset, rather than the other way round [see `PR #2891 <https://www.github.com/FlexMeasures/flexmeasures/pull/2891>`_]
 
 
-v1.1.0 | November 05, 2026
+v1.0.4 | December xx, 2026
 ============================
 
-.. note:: Read more on these features on `the FlexMeasures blog <https://flexmeasures.io/v110-automations/>`_.
+Bugfixes
+-----------
+* Default a storage's ``soc-min`` to 0 again, as before v1.0.0: a flex-model without a ``soc-min`` behaves like ``soc-min: 0``, so a battery is no longer scheduled into a negative state of charge, and a ``soc-usage`` beyond what the stock holds is left out at the ``soc-delta-breach-price`` (or, with ``relax-soc-constraints`` off, makes the schedule infeasible); the toy battery now also sets ``soc-min`` explicitly [see `PR #2884 <https://www.github.com/FlexMeasures/flexmeasures/pull/2884>`_]
+
+
+v1.1.3 | November 29, 2026
+============================
+
+Infrastructure / Support
+-------------------------
+* The ``latest`` tag of the FlexMeasures Docker image always points to the newest release, also when a patch release for an older version is published at the same time [see `PR #2895 <https://www.github.com/FlexMeasures/flexmeasures/pull/2895>`_]
+
+Bugfixes
+-----------
+* A ``soc-usage`` or ``soc-gain`` forecast that outruns what a device can deliver no longer makes the whole schedule fail: by default, the scheduler leaves the excess out as a last resort, at the new flex-context field ``soc-delta-breach-price``, and warns how much it left out [see `PR #2920 <https://www.github.com/FlexMeasures/flexmeasures/pull/2920>`_ and `issue #2919 <https://www.github.com/FlexMeasures/flexmeasures/issues/2919>`_]
+* Saving beliefs that overlap stored ones in the hour that an autumn clock change repeats no longer fails with "Categorical categories must be unique" or keeps unchanged beliefs as new, when the new beliefs are in local time [see `PR #2869 <https://www.github.com/FlexMeasures/flexmeasures/pull/2869>`_]
+* Running a forecast no longer mutes all warnings for the rest of the process (for instance, in a worker); only warnings raised while fitting the model are muted [see `PR #2890 <https://www.github.com/FlexMeasures/flexmeasures/pull/2890>`_]
+* ``PandasReporter`` configurations may again use ``reindex_like`` and ``nearest``, which the allow-list of v1.1.2 refused, so automations running such configurations failed every run [see `PR #2917 <https://www.github.com/FlexMeasures/flexmeasures/pull/2917>`_ and `issue #2916 <https://www.github.com/FlexMeasures/flexmeasures/issues/2916>`_]
+* Cleaning up an abandoned scheduling job no longer stops the worker [see `PR #2900 <https://www.github.com/FlexMeasures/flexmeasures/pull/2900>`_]
+
+
+v1.1.2 | November 23, 2026
+============================
+
+.. warning:: This is a security release, which fixes 13 security advisories (linked under *Bugfixes*). We recommend that all hosts upgrade.
+             Some fixes change what API clients and users may do: read the :ref:`breaking and behaviour changes <v1.1.2-behaviour-changes>` before upgrading.
+
+.. important:: **What to do**
+
+   1. *Before upgrading,* check these settings:
+
+      - With ``SECURITY_TWO_FACTOR = True``, scripts that log in with email and password (such as ``flexmeasures-client``) get ``401``. Set ``FLEXMEASURES_ALLOW_PASSWORD_TOKENS_WITH_2FA = True`` to keep them working for now.
+      - Behind a reverse proxy, set ``FLEXMEASURES_TRUSTED_PROXIES`` (usually ``1``).
+      - If monitoring calls the task-check endpoint, set ``FLEXMEASURES_TASK_CHECK_AUTH_TOKEN``.
+      - If another site shows FlexMeasures pages in a frame, allow it in ``FLEXMEASURES_SECURITY_HEADERS``.
+      - If report configurations use ``eval``, ``query``, ``pipe`` or other methods outside the new allow-list, they are refused; trusted ones can go in ``FLEXMEASURES_REPORTER_VALIDATION_SKIP_METHODS``.
+
+   2. Upgrade, and run ``flexmeasures db upgrade``.
+   3. Tell your API users: send tokens in the ``Authorization`` header (``?auth_token=`` gives ``400``), and expect ``401`` for an unknown email address and ``429`` after repeated failed logins.
+   4. *After upgrading,* run the "Checking whether this was used against you" steps of every advisory linked below.
 
 .. warning:: Upgrading to this version requires running ``flexmeasures db upgrade`` (you can create a backup first with ``flexmeasures db-ops dump``).
-             If you maintain indexes of your own on the ``timed_belief`` table, the upgrade will advise you on indexes it made redundant.
+             A data migration records which user each existing automation runs as, so that its runs are checked against that user's permissions.
 
-             The upgrade also reorganises data sources, so prepare it as follows:
+.. note:: These fixes prevent misuse from now on, but do not undo what happened before the upgrade.
+          Data stored before upgrading stays as it is, such as flex-contexts naming other organisations' sensors, assets linked to other organisations' assets, and stored forecast and report configurations.
 
-             1. Run ``flexmeasures jobs check-source-references``, which lists jobs waiting in Redis that refer to a source the upgrade will merge away; wait for them or cancel them, as they would fail afterwards.
-             2. Stop your workers, and run the upgrade **before** deploying the new code: a worker still running the previous version records under a source belonging to no organisation.
-             3. Run the upgrade. It changes data sources in two ways:
+.. _v1.1.2-behaviour-changes:
 
-                - Each data source is coupled to the organisation it records for. Where a source recorded for several organisations, the upgrade stops and names those sources rather than picking one; rerun the upgrade with ``-x split-shared-sources=true`` to give each of those organisations its own source. A shared source of a generator version that a newer one has replaced is left belonging to no organisation instead, since nothing records under it again.
-                - Identical data sources are merged, as the database now refuses duplicates. Their beliefs, annotations and other references move over, and stored source IDs, such as the ``sources`` a sensor reference in a flex-context filters on, are pointed at the source they were merged into.
+Breaking and behaviour changes
+--------------------------------
+* So that a password alone no longer gets around two-factor authentication, servers with ``SECURITY_TWO_FACTOR`` refuse API tokens to users who log in with a second factor (which FlexMeasures sets up for every user) and who send only their email address and password (``401``). This affects scripts that log in with a password, such as those using ``flexmeasures-client``. To keep them working for now, set ``FLEXMEASURES_ALLOW_PASSWORD_TOKENS_WITH_2FA = True`` [see `GHSA-fpjm-9386-7qfc <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-fpjm-9386-7qfc>`_]
+* So that a browser session left open cannot be turned into an API token, ``/api/requestAuthToken`` asks for the password also from logged-in users, and gives deactivated users no token (``401``) [see `GHSA-fpjm-9386-7qfc <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-fpjm-9386-7qfc>`_]
+* So that nobody can find out which email addresses have an account, ``/api/requestAuthToken`` answers an unknown email address with ``401`` (like a wrong password) instead of ``404``, and the login and "forgot password" forms answer the same for every email address [see `GHSA-c389-q948-63qp <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-c389-q948-63qp>`_]
+* To stop password guessing, logins and token requests are refused for a while (``429``) after repeated failures for the same email address. Behind a reverse proxy, set ``FLEXMEASURES_TRUSTED_PROXIES`` (see :ref:`trusted_proxies_config`), or all clients share one count. The limits can be tuned (see :ref:`rate-limiting-config`) [see `GHSA-c389-q948-63qp <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-c389-q948-63qp>`_]
+* API tokens in the URL end up in logs and browser histories, so ``?auth_token=`` is refused (``400``); send tokens in the ``Authorization`` header
+* New passwords need at least 12 characters (``SECURITY_PASSWORD_LENGTH_MIN``); existing passwords keep working
+* To limit what a stolen login cookie is worth, "remember me" lasts two weeks instead of a year (``REMEMBER_COOKIE_DURATION``)
+* Against clickjacking, other sites can no longer show FlexMeasures pages in a frame; to allow a site you trust, see ``FLEXMEASURES_SECURITY_HEADERS``
+* For privacy, Sentry no longer receives email addresses, usernames or IP addresses; to send them again, add ``"send_default_pii": True`` to ``FLEXMEASURES_SENTRY_CONFIG``
+* An empty ``FLEXMEASURES_TASK_CHECK_AUTH_TOKEN`` no longer lets every caller of the task-check endpoint in; configure a token if your monitoring uses it
+* So that account-admins cannot take over more privileged accounts, they can no longer change the email address, active status or password of admins in their organisation. Email changes are mailed to the previous address, so changing one needs working outgoing mail [see `GHSA-xwr3-cmv2-g775 <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-xwr3-cmv2-g775>`_]
+* Only admins can change an organisation's account roles, the ``consultant`` role can only be given in organisations with the ``Consultancy`` account role, and plain members can no longer edit their organisation [see `GHSA-rc69-6phf-5h43 <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-rc69-6phf-5h43>`_]
+* So that schedules cannot read or overwrite other organisations' data, storing a flex-context or flex-model, or triggering a schedule, requires access to the sensors it names (``403``); users other than admins can no longer name public sensors as schedule outputs [see `GHSA-x98q-2gvh-7792 <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-x98q-2gvh-7792>`_]
+* An asset can only get a parent asset in another organisation if the user may add assets there (``422``, or ``403`` when copying); existing links stay [see `GHSA-qx35-pwfp-h964 <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-qx35-pwfp-h964>`_]
+* The forecast trigger and forecast automations refuse settings meant for the CLI, which could write files on the server (``model-save-dir``, ``output-path``) or overload it (``model-params`` beyond set bounds) (``422``) [see `GHSA-276c-54vm-4px2 <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-276c-54vm-4px2>`_]
+* So that one organisation cannot tie up the workers all organisations share, automations that users other than admins set up through the API may not run more often than ``FLEXMEASURES_AUTOMATION_MIN_INTERVAL`` allows (by default hourly for forecasting, every minute for ingestion and every 15 minutes for other types), and count against the trigger rate limit; existing automations keep their schedule
+* The task dashboard (``/tasks``) is for admins only, in every mode; admin-readers may only look
 
-             In both cases, the source that recorded most recently keeps its ID. Where something outside FlexMeasures refers to a source by ID, choose yourself with ``-x keep-source``, which you can repeat:
-             ``-x keep-source=<source id>:<organisation id>`` names the organisation that keeps a shared source's ID, and ``-x keep-source=<source id>`` names the duplicate that keeps its ID.
-             The upgrade prints what it split and merged, so anyone referring to a source by ID can switch over [see `PR #2634 <https://www.github.com/FlexMeasures/flexmeasures/pull/2634>`_, `PR #2613 <https://www.github.com/FlexMeasures/flexmeasures/pull/2613>`_ and `PR #2758 <https://www.github.com/FlexMeasures/flexmeasures/pull/2758>`_]
+Bugfixes
+-----------
+* ``PandasReporter`` configurations could write files on the worker and run code; they are now limited to a list of pandas transformations [see `GHSA-82g5-rfpw-mfv3 <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-82g5-rfpw-mfv3>`_]
+* The ``custom-scheduler`` attribute could make FlexMeasures import modules or run files; it now only takes the name of a registered scheduler (see :ref:`plugin_customization`). Also, ``flexmeasures delete sensor`` no longer fails for every sensor when one automation cannot be resolved [see `GHSA-5x23-phrv-wr56 <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-5x23-phrv-wr56>`_]
+* Asset, organisation and group names could run script on the dashboard map [see `GHSA-4p5x-7hf4-mhwj <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-4p5x-7hf4-mhwj>`_]
+* Names and annotations could run script when a chart URL was opened in the browser [see `GHSA-jfmf-jvvq-p7wf <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-jfmf-jvvq-p7wf>`_]
+* Schedules, forecasts, reports and automations could read from or record on other organisations' sensors [see `GHSA-x98q-2gvh-7792 <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-x98q-2gvh-7792>`_]
+* The forecast trigger and forecast automations accepted settings meant for the CLI only [see `GHSA-276c-54vm-4px2 <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-276c-54vm-4px2>`_]
+* Members could change their organisation's account roles [see `GHSA-rc69-6phf-5h43 <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-rc69-6phf-5h43>`_]
+* Account-admins and consultants could take over the accounts of more privileged users [see `GHSA-xwr3-cmv2-g775 <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-xwr3-cmv2-g775>`_]
+* ``/api/requestAuthToken`` issued tokens without the second factor, and to logged-in sessions without the password [see `GHSA-fpjm-9386-7qfc <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-fpjm-9386-7qfc>`_]
+* Assets could be linked, copied and deleted across organisations without the permissions for it, and asset pages showed parts of other organisations' assets [see `GHSA-qx35-pwfp-h964 <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-qx35-pwfp-h964>`_]
+* Making an asset its own ancestor made requests loop forever [see `GHSA-2v6m-mrjj-2hhq <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-2v6m-mrjj-2hhq>`_]
+* The schedule status endpoint showed jobs without checking access to their asset or sensor, and admin-readers could requeue jobs on the task dashboard [see `GHSA-9fqh-j9m7-pv7h <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-9fqh-j9m7-pv7h>`_]
+* Passwords could be guessed without limit, and login, token and password recovery requests revealed which email addresses have an account [see `GHSA-c389-q948-63qp <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-c389-q948-63qp>`_]
 
-.. note:: A scheduler's data source now also records the flex config it computed under, so a sensor can carry schedules from several configs, the way it already could for forecasts.
-          Select a data source on the sensor page to see the schedule computed under one configuration.
-
-.. _v1.1.0-add-report-warning:
-
-.. warning:: If you run ``flexmeasures add report`` (for instance, in a cron job), it now saves the reporter's config on the report's data source by default, so its first run after upgrading records under a new data source.
-             Point anything that refers to the old data source by ID at the new one, or add ``--no-save-config`` to keep recording under the old one [see `PR #2764 <https://www.github.com/FlexMeasures/flexmeasures/pull/2764>`_]
-
-.. _v1.1.0-roles-warning:
-
-.. warning:: The upgrade gives every existing user the new ``account-member`` role.
-             To give a user the narrower reader or data-integrator access instead, assign them the ``account-reader`` or ``account-data-integrator`` role, and then remove their ``account-member`` role.
-
-.. warning:: The API's rate limits are now counted per organisation rather than per user, so all users and integrations of an organisation share one budget.
-             Before upgrading, hosts should check the limits of organisations with several users or integrations; see :ref:`Plans and rate limits <v1.1.0-rate-limits>`.
+Infrastructure / Support
+-------------------------
+* Every response carries security headers against content sniffing, framing and leaking URLs (``FLEXMEASURES_SECURITY_HEADERS``)
+* Login cookies are ``SameSite=Lax`` and ``HttpOnly``, and ``Secure`` when ``FLEXMEASURES_FORCE_HTTPS`` is on
+* So that large uploads cannot exhaust a server's memory, request bodies are limited to ``FLEXMEASURES_MAX_SENSOR_DATA_INGESTION_BYTES`` (3.1 MB by default; ``413`` above it)
+* To help notice attacks, logins, failed logins and token requests are logged, with the client's address (behind a proxy, with ``FLEXMEASURES_TRUSTED_PROXIES``)
+* Requests can no longer add fake lines to the logs
+* Text that users typed is escaped wherever pages show it, including the audit log and the tables of users, assets and organisations
+* The task-check endpoint no longer reveals the server's mode
+* Data sources of automations on public assets no longer reveal their configuration to every user, nor can other users' automations use them
+* ``"send_default_pii": True`` in ``FLEXMEASURES_SENTRY_CONFIG`` no longer fails with a ``TypeError``
 
 
+v1.0.3 | November 23, 2026
+============================
+
+.. warning:: This is a security release, which fixes 12 security advisories (linked under *Bugfixes*). We recommend that all hosts upgrade.
+             Some fixes change what API clients and users may do: read the :ref:`breaking and behaviour changes <v1.0.3-behaviour-changes>` before upgrading.
+
+.. important:: **What to do**
+
+   1. *Before upgrading,* check these settings:
+
+      - With ``SECURITY_TWO_FACTOR = True``, scripts that log in with email and password (such as ``flexmeasures-client``) get ``401``. Set ``FLEXMEASURES_ALLOW_PASSWORD_TOKENS_WITH_2FA = True`` to keep them working for now.
+      - Behind a reverse proxy, set ``FLEXMEASURES_TRUSTED_PROXIES`` (usually ``1``).
+      - If monitoring calls the task-check endpoint, set ``FLEXMEASURES_TASK_CHECK_AUTH_TOKEN``.
+      - If another site shows FlexMeasures pages in a frame, allow it in ``FLEXMEASURES_SECURITY_HEADERS``.
+
+   2. Upgrade.
+   3. Tell your API users: send tokens in the ``Authorization`` header (``?auth_token=`` gives ``400``), and expect ``401`` for an unknown email address and ``429`` after repeated failed logins.
+   4. *After upgrading,* run the "Checking whether this was used against you" steps of every advisory linked below.
+
+.. note:: These fixes prevent misuse from now on, but do not undo what happened before the upgrade.
+          Data stored before upgrading stays as it is, such as flex-contexts naming other organisations' sensors, assets linked to other organisations' assets, and stored forecast configurations.
+
+.. _v1.0.3-behaviour-changes:
+
+Breaking and behaviour changes
+--------------------------------
+* So that a password alone no longer gets around two-factor authentication, servers with ``SECURITY_TWO_FACTOR`` refuse API tokens to users who log in with a second factor (which FlexMeasures sets up for every user) and who send only their email address and password (``401``). This affects scripts that log in with a password, such as those using ``flexmeasures-client``. To keep them working for now, set ``FLEXMEASURES_ALLOW_PASSWORD_TOKENS_WITH_2FA = True`` [see `GHSA-fpjm-9386-7qfc <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-fpjm-9386-7qfc>`_]
+* So that a browser session left open cannot be turned into an API token, ``/api/requestAuthToken`` asks for the password also from logged-in users, and gives deactivated users no token (``401``) [see `GHSA-fpjm-9386-7qfc <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-fpjm-9386-7qfc>`_]
+* So that nobody can find out which email addresses have an account, ``/api/requestAuthToken`` answers an unknown email address with ``401`` (like a wrong password) instead of ``404``, and the login and "forgot password" forms answer the same for every email address [see `GHSA-c389-q948-63qp <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-c389-q948-63qp>`_]
+* To stop password guessing, logins and token requests are refused for a while (``429``) after repeated failures for the same email address. Behind a reverse proxy, set ``FLEXMEASURES_TRUSTED_PROXIES`` (see :ref:`trusted_proxies_config`), or all clients share one count. The limits can be tuned (see :ref:`rate-limiting-config`) [see `GHSA-c389-q948-63qp <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-c389-q948-63qp>`_]
+* API tokens in the URL end up in logs and browser histories, so ``?auth_token=`` is refused (``400``); send tokens in the ``Authorization`` header
+* New passwords need at least 12 characters (``SECURITY_PASSWORD_LENGTH_MIN``); existing passwords keep working
+* To limit what a stolen login cookie is worth, "remember me" lasts two weeks instead of a year (``REMEMBER_COOKIE_DURATION``)
+* Against clickjacking, other sites can no longer show FlexMeasures pages in a frame; to allow a site you trust, see ``FLEXMEASURES_SECURITY_HEADERS``
+* For privacy, Sentry no longer receives email addresses, usernames or IP addresses; to send them again, add ``"send_default_pii": True`` to ``FLEXMEASURES_SENTRY_CONFIG``
+* An empty ``FLEXMEASURES_TASK_CHECK_AUTH_TOKEN`` no longer lets every caller of the task-check endpoint in; configure a token if your monitoring uses it
+* So that account-admins cannot take over more privileged accounts, they can no longer change the email address, active status or password of admins in their organisation. Email changes are mailed to the previous address, so changing one needs working outgoing mail [see `GHSA-xwr3-cmv2-g775 <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-xwr3-cmv2-g775>`_]
+* Only admins can change an organisation's account roles, the ``consultant`` role can only be given in organisations with the ``Consultancy`` account role, and plain members can no longer edit their organisation [see `GHSA-rc69-6phf-5h43 <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-rc69-6phf-5h43>`_]
+* So that schedules cannot read or overwrite other organisations' data, storing a flex-context or flex-model, or triggering a schedule, requires access to the sensors it names (``403``); users other than admins can no longer name public sensors as schedule outputs [see `GHSA-x98q-2gvh-7792 <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-x98q-2gvh-7792>`_]
+* An asset can only get a parent asset in another organisation if the user may add assets there (``422``, or ``403`` when copying); existing links stay [see `GHSA-qx35-pwfp-h964 <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-qx35-pwfp-h964>`_]
+* The forecast trigger refuses settings meant for the CLI, which could write files on the server (``model-save-dir``, ``output-path``) or overload it (``model-params`` beyond set bounds) (``422``) [see `GHSA-276c-54vm-4px2 <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-276c-54vm-4px2>`_]
+* The task dashboard (``/tasks``) is for admins only, in every mode; admin-readers may only look
+
+Bugfixes
+-----------
+* The ``custom-scheduler`` attribute could make FlexMeasures import modules or run files; it now only takes the name of a registered scheduler (see :ref:`plugin_customization`). [see `GHSA-5x23-phrv-wr56 <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-5x23-phrv-wr56>`_]
+* Asset, organisation and group names could run script on the dashboard map [see `GHSA-4p5x-7hf4-mhwj <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-4p5x-7hf4-mhwj>`_]
+* Names and annotations could run script when a chart URL was opened in the browser [see `GHSA-jfmf-jvvq-p7wf <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-jfmf-jvvq-p7wf>`_]
+* Schedules and forecasts could read from or record on other organisations' sensors [see `GHSA-x98q-2gvh-7792 <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-x98q-2gvh-7792>`_]
+* The forecast trigger accepted settings meant for the CLI only [see `GHSA-276c-54vm-4px2 <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-276c-54vm-4px2>`_]
+* Members could change their organisation's account roles [see `GHSA-rc69-6phf-5h43 <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-rc69-6phf-5h43>`_]
+* Account-admins and consultants could take over the accounts of more privileged users [see `GHSA-xwr3-cmv2-g775 <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-xwr3-cmv2-g775>`_]
+* ``/api/requestAuthToken`` issued tokens without the second factor, and to logged-in sessions without the password [see `GHSA-fpjm-9386-7qfc <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-fpjm-9386-7qfc>`_]
+* Assets could be linked, copied and deleted across organisations without the permissions for it, and asset pages showed parts of other organisations' assets [see `GHSA-qx35-pwfp-h964 <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-qx35-pwfp-h964>`_]
+* Making an asset its own ancestor made requests loop forever [see `GHSA-2v6m-mrjj-2hhq <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-2v6m-mrjj-2hhq>`_]
+* The schedule status endpoint showed jobs without checking access to their asset or sensor, and admin-readers could requeue jobs on the task dashboard [see `GHSA-9fqh-j9m7-pv7h <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-9fqh-j9m7-pv7h>`_]
+* Passwords could be guessed without limit, and login, token and password recovery requests revealed which email addresses have an account [see `GHSA-c389-q948-63qp <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-c389-q948-63qp>`_]
+* Apply storage losses to the starting stock of a state of charge shared by several devices, so its scheduled state of charge no longer drifts above the one the scheduler planned with [see `PR #2838 <https://www.github.com/FlexMeasures/flexmeasures/pull/2838>`_]
+
+Infrastructure / Support
+-------------------------
+* Require SQLAlchemy below 2.1, which v1.0 does not support (for instance, ``flexmeasures delete beliefs`` fails on it); upgrade to v1.1 to use SQLAlchemy 2.1 [see `PR #2596 <https://www.github.com/FlexMeasures/flexmeasures/pull/2596>`_ and `PR #2831 <https://www.github.com/FlexMeasures/flexmeasures/pull/2831>`_]
+* Every response carries security headers against content sniffing, framing and leaking URLs (``FLEXMEASURES_SECURITY_HEADERS``)
+* Login cookies are ``SameSite=Lax`` and ``HttpOnly``, and ``Secure`` when ``FLEXMEASURES_FORCE_HTTPS`` is on
+* So that large uploads cannot exhaust a server's memory, request bodies are limited to ``FLEXMEASURES_MAX_SENSOR_DATA_INGESTION_BYTES`` (3.1 MB by default; ``413`` above it)
+* To help notice attacks, logins, failed logins and token requests are logged, with the client's address (behind a proxy, with ``FLEXMEASURES_TRUSTED_PROXIES``)
+* Requests can no longer add fake lines to the logs
+* Text that users typed is escaped wherever pages show it, including the asset tree, the audit log and the tables of users, assets and organisations
+* The task-check endpoint no longer reveals the server's mode
+* ``"send_default_pii": True`` in ``FLEXMEASURES_SENTRY_CONFIG`` no longer fails with a ``TypeError``
 
 
-v1.1.0 | November 05, 2026
+v1.1.1 | November 11, 2026
+============================
+
+Infrastructure / Support
+-------------------------
+* Generate the temporary password of a newly created user, and of a user whose password is reset, with a cryptographically secure random source [see `PR #2855 <https://www.github.com/FlexMeasures/flexmeasures/pull/2855>`_]
+* Upgrade Pillow to 13.0.0, dnspython to 2.9.2, filelock to 4.2.10 and setuptools to 84.2.1 in the locked dependencies (which the Docker image installs), past their security advisories, and require at least Pillow 13.0.0 and setuptools 84.1.0; on Python 3.10, which those Pillow, dnspython and filelock versions no longer support, the earlier versions remain [see `PR #2861 <https://www.github.com/FlexMeasures/flexmeasures/pull/2861>`_]
+
+Bugfixes
+-----------
+* Apply storage losses to the starting stock of a state of charge shared by several devices, so its scheduled state of charge no longer drifts above the one the scheduler planned with [see `PR #2838 <https://www.github.com/FlexMeasures/flexmeasures/pull/2838>`_]
+* Hovering anywhere over a session in the Charge Points chart shows its tooltip again, listing all of the session's timestamps, as it did before the move to ECharts, without highlighting another charger's session; also, a chart's tooltip no longer shows a point from a neighbouring subplot [see `PR #2829 <https://www.github.com/FlexMeasures/flexmeasures/pull/2829>`_]
+* Show the child asset creation button to consultants working on a client organisation's assets [see `PR #2851 <https://www.github.com/FlexMeasures/flexmeasures/pull/2851>`_]
+* Stop warning on startup that python-dotenv could not parse a statement in ``flexmeasures.cfg``, which happened in every Docker container since v1.1.0 [see `PR #2845 <https://www.github.com/FlexMeasures/flexmeasures/pull/2845>`_]
+* Rename the automation API field ``schedule-revision`` to ``revision``, as it counts resets of the automation's recurrence and is unrelated to schedules; read-only, in automation responses and their ``run-stats`` [see `PR #2859 <https://www.github.com/FlexMeasures/flexmeasures/pull/2859>`_]
+* Handle each failed job of a worker on several queues, such as one started with ``flexmeasures jobs run-worker --queue "scheduling|forecasting"``, with the exception handler of the job's own queue, so a failed forecasting job counts its failures in its meta and, if an automation created it, is recorded as failed in the automation run [see `PR #2850 <https://www.github.com/FlexMeasures/flexmeasures/pull/2850>`_]
+* Require rq below version 3, on which ``flexmeasures jobs run-job`` crashed, as a fresh ``pip install flexmeasures`` has picked up since rq 3.0.0 came out on October 28 [see `PR #2860 <https://www.github.com/FlexMeasures/flexmeasures/pull/2860>`_]
+
+
+v1.1.0 | November 5, 2026
 ============================
 
 .. note:: Read more on these features on `the FlexMeasures blog <https://flexmeasures.io/v110-automations/>`_.
