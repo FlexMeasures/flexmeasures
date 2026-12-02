@@ -1206,11 +1206,11 @@ def test_validate_constraints(
 
     test_time = start + resolution * 2
 
-    storage_device_constraints["min"] = 0
-    storage_device_constraints["max"] = 10
+    storage_device_constraints["min"] = 0.0
+    storage_device_constraints["max"] = 10.0
 
-    storage_device_constraints["derivative max"] = 1
-    storage_device_constraints["derivative min"] = -1
+    storage_device_constraints["derivative max"] = 1.0
+    storage_device_constraints["derivative min"] = -1.0
 
     storage_device_constraints.loc[
         storage_device_constraints.index == test_time, "min"
@@ -3503,7 +3503,10 @@ def test_multiple_devices_simultaneous_scheduler():
     ]
 
     individual_costs = [
-        (d, sum(schedule[j] * market_prices[j] for j in range(len(market_prices))))
+        (
+            d,
+            sum(schedule.iloc[j] * market_prices[j] for j in range(len(market_prices))),
+        )
         for d, schedule in enumerate(schedules)
     ]
 
@@ -3557,7 +3560,10 @@ def test_multiple_devices_simultaneous_scheduler():
     ]
 
     individual_costs = [
-        (d, sum(schedule[j] * market_prices[j] for j in range(len(market_prices))))
+        (
+            d,
+            sum(schedule.iloc[j] * market_prices[j] for j in range(len(market_prices))),
+        )
         for d, schedule in enumerate(schedules)
     ]
 
@@ -4249,14 +4255,14 @@ def test_multiple_devices_sequential_scheduler():
             all_schedules.append(schedule)
 
             for j in range(len(schedule)):
-                combined_schedule[j] += schedule[j]
+                combined_schedule[j] += schedule.iloc[j]
 
             # Determine new headroom
             ems_constraints["derivative max"] -= schedule
             ems_constraints["derivative min"] -= schedule
 
             total_cost = sum(
-                schedule[j] * market_prices[j] for j in range(len(market_prices))
+                schedule.iloc[j] * market_prices[j] for j in range(len(market_prices))
             )
             total_costs.append(total_cost)
 

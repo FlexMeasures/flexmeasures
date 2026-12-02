@@ -92,7 +92,7 @@ class ProcessScheduler(Scheduler):
                 inclusive="left",
                 name="event_start",
             ),
-            data=0,
+            data=0.0,  # a float, so that a fractional power can be set (pandas 3 refuses to upcast)
             name="event_value",
         )
 
