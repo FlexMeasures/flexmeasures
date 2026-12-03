@@ -16,6 +16,7 @@ from flexmeasures.data.schemas.times import (
     DurationField,
     TimeIntervalSchema,
 )
+from flexmeasures.utils.time_utils import to_calendar_offset
 
 
 from enum import Enum
@@ -73,7 +74,7 @@ class ProcessSchedulerFlexModelSchema(Schema):
             index=pd.date_range(
                 self.start,
                 self.end,
-                freq=self.sensor.event_resolution,
+                freq=to_calendar_offset(self.sensor.event_resolution),
                 inclusive="left",
                 name="event_start",
                 tz=self.start.tzinfo,

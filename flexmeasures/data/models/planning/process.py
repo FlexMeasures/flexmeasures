@@ -15,6 +15,7 @@ from flexmeasures.data.schemas.scheduling.process import (
     OptimizationDirection,
 )
 from flexmeasures.data.schemas.scheduling import FlexContextSchema
+from flexmeasures.utils.time_utils import to_calendar_offset
 
 
 class ProcessScheduler(Scheduler):
@@ -87,11 +88,11 @@ class ProcessScheduler(Scheduler):
             index=pd.date_range(
                 start,
                 end,
-                freq=sensor.event_resolution,
+                freq=to_calendar_offset(sensor.event_resolution),
                 inclusive="left",
                 name="event_start",
             ),
-            data=0,
+            data=0.0,  # a float, so that a fractional power can be set (pandas 3 refuses to upcast)
             name="event_value",
         )
 
