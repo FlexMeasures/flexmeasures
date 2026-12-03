@@ -18,7 +18,10 @@ from flexmeasures.data import db
 from flexmeasures.data.models.automations import Automation, AutomationRun
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.models.user import Role, User
-from flexmeasures.data.services.automations import AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS
+from flexmeasures.data.services.automations import (
+    AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS,
+    DIRECT_RUN_OF,
+)
 from flexmeasures.utils.time_utils import server_now
 
 EXECUTION_FAILED = "execution failed"
@@ -128,6 +131,7 @@ def get_unalerted_failed_automation_runs(
     or when its dispatch failed and will not be attempted again.
     This holds for every automation type, although only the types that record their execution can fail on it.
     Runs of an automation that opted out of monitoring are left out, and stay unreported until it opts back in.
+    So are direct runs of a job, as whoever performs one sees how it goes.
 
     :param stuck_after: How long a run may execute before it counts as stuck.
     :param now:         The moment to judge by, which defaults to the server's current time.
@@ -146,6 +150,8 @@ def get_unalerted_failed_automation_runs(
         .where(
             Automation.monitored.is_(True),
             AutomationRun.alerted_at.is_(None),
+            # A direct run of a job shows its outcome to whoever performs it (see `direct_run_of_automation_job`).
+            ~AutomationRun.plan.has_key(DIRECT_RUN_OF),
             or_(execution_failed, stuck, _dispatch_failed_for_good(now)),
         )
         .options(

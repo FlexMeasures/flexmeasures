@@ -7,6 +7,7 @@ FlexMeasures CLI Changelog
 since v1.2.0 | December xx, 2026
 =================================
 
+* Add ``--direct-run`` to ``flexmeasures jobs run-job``, to perform a job in the CLI process (for debugging), without a worker, timeout or failure callback, leaving the job's status and registries and the jobs that depend on it as they were, while whatever the job saves is still saved. For a job of an automation, a new run on demand of that automation, marked as a direct run of the original run and job, records the direct run's start and outcome, while the original run is left as it was; the new run is not dispatched, and pages nobody when it fails [see `PR #1927 <https://www.github.com/FlexMeasures/flexmeasures/pull/1927>`_]
 * Add ``--depends-on`` and ``--allow-failure-of`` to ``flexmeasures add automation`` and ``flexmeasures edit automation`` (plus ``--no-dependencies`` on edit), to have an automation's runs wait for the latest runs of other automations due at or before their own scheduled time.
 * Add ``--with-downstream`` to ``flexmeasures jobs run-automation``, to also run the automations that wait for it, each once the runs it waits for ended, for instance to re-run a chain after a backfill.
 * Add ``--with-upstream`` to ``flexmeasures jobs run-automation``, to first run the automations it waits for, and ``--exclude`` to exclude one of them, along with what can only be reached through it.
