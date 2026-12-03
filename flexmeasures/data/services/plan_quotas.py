@@ -9,15 +9,38 @@ from sqlalchemy.orm import Session
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.models.user import Account, Plan, User
 
-QUOTAS = (
-    ("active users", User, "account_id", "max_users"),
-    ("assets", GenericAsset, "account_id", "max_assets"),
-    ("client organisations", Account, "consultancy_account_id", "max_clients"),
-)
+QUOTAS = {
+    "users": ("active users", User, "account_id", "max_users"),
+    "assets": ("assets", GenericAsset, "account_id", "max_assets"),
+    "clients": (
+        "client organisations",
+        Account,
+        "consultancy_account_id",
+        "max_clients",
+    ),
+}
 
 
 class PlanQuotaExceeded(Exception):
     """An organisation's plan prevents an operation."""
+
+
+def get_plan_usage(
+    session: Session, account_id: int, *resources: str
+) -> dict[str, int]:
+    """Count an organisation's quota usage for the requested resources, or all three."""
+    usage = {}
+    for resource in resources or QUOTAS:
+        _, model, field, _ = QUOTAS[resource]
+        query = (
+            select(func.count())
+            .select_from(model)
+            .where(getattr(model, field) == account_id)
+        )
+        if model is User:
+            query = query.where(User.active.is_(True))
+        usage[resource] = session.scalar(query) or 0
+    return usage
 
 
 def _quota_error(label: str, limit: int, current: int) -> PlanQuotaExceeded:
@@ -188,7 +211,7 @@ def _pending_changes(session: Session):
     additions: dict[tuple[int, str], int] = defaultdict(int)
     removals: dict[tuple[int, str], int] = defaultdict(int)
     new_account_additions: dict[tuple[Account, str], int] = defaultdict(int)
-    for label, model, field, _ in QUOTAS:
+    for label, model, field, _ in QUOTAS.values():
         _count_new(session, label, model, field, additions, new_account_additions)
         if model is User:
             _count_changed_users(session, additions, removals, new_account_additions)
@@ -207,7 +230,9 @@ def _enforce_new_account_quotas(session: Session, new_account_additions) -> None
     """Check new organisations before they have an ID to lock or count in SQL."""
     for (account, label), added in new_account_additions.items():
         plan = _plan_for(account, session)
-        limit_field = next(field for name, _, _, field in QUOTAS if name == label)
+        limit_field = next(
+            field for name, _, _, field in QUOTAS.values() if name == label
+        )
         limit = getattr(plan, limit_field) if plan is not None else None
         if limit is not None and added > limit:
             raise _quota_error(label, limit, 0)
@@ -215,7 +240,7 @@ def _enforce_new_account_quotas(session: Session, new_account_additions) -> None
 
 def _effective_quota_limits(session: Session, account_ids: list[int]):
     """Read persisted limits, preserving plan changes pending in this flush."""
-    limit_fields = [field for _, _, _, field in QUOTAS]
+    limit_fields = [field for _, _, _, field in QUOTAS.values()]
     rows = session.execute(
         select(Account.id, Account.plan_id, *(getattr(Plan, f) for f in limit_fields))
         .outerjoin(Plan, Account.plan_id == Plan.id)
@@ -256,7 +281,7 @@ def _enforce_existing_account_quotas(
     and neither are inserts of rows that reference the account (which a plain FOR UPDATE would block).
 
     Additions and removals map ``(account_id, resource_label)`` to the number of resources entering or leaving that account in this flush.
-    Resource labels are the first entries in ``QUOTAS``; an absent key means zero.
+    Resource labels are the first entries in the ``QUOTAS`` values; an absent key means zero.
     Removals are subtracted from persisted usage when checking the additions in the same flush.
     """
     account_ids = sorted(
@@ -272,7 +297,7 @@ def _enforce_existing_account_quotas(
         and any(
             additions.get((account_id, label), 0)
             and limits[account_id][limit_field] is not None
-            for label, _, _, limit_field in QUOTAS
+            for label, _, _, limit_field in QUOTAS.values()
         )
     ]
     if not account_ids:
@@ -285,7 +310,7 @@ def _enforce_existing_account_quotas(
     ).all()
     # Re-read the plan after waiting for the lock, since it may have changed.
     limits = _effective_quota_limits(session, locked_ids)
-    for label, model, field, limit_field in QUOTAS:
+    for resource, (label, _, _, limit_field) in QUOTAS.items():
         for account_id in locked_ids:
             added = additions.get((account_id, label), 0)
             if not added or account_id not in limits:
@@ -293,14 +318,7 @@ def _enforce_existing_account_quotas(
             limit = limits[account_id][limit_field]
             if limit is None:
                 continue
-            query = (
-                select(func.count())
-                .select_from(model)
-                .where(getattr(model, field) == account_id)
-            )
-            if model is User:
-                query = query.where(User.active.is_(True))
-            current = session.scalar(query) or 0
+            current = get_plan_usage(session, account_id, resource)[resource]
             if current + added - removals.get((account_id, label), 0) > limit:
                 raise _quota_error(label, limit, current)
 
