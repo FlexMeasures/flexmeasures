@@ -17,6 +17,7 @@ from flexmeasures.data.models.annotations import (
     Annotation,
     AccountAnnotationRelationship,
 )
+from flexmeasures.data.models.audit_log import AuditLog
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
 from flexmeasures.data.models.user import Account, Plan
@@ -215,6 +216,39 @@ def test_edit_plan_clear_field(app, fresh_db):
     result = runner.invoke(edit_plan, ["--id", str(plan.id), "--max-users", "10"])
     check_command_ran_without_error(result)
     assert "Warning:" not in result.output
+
+
+@pytest.mark.parametrize("organisation_count", [0, 2])
+def test_edit_plan_audits_changes(app, fresh_db, organisation_count):
+    from flexmeasures.cli.data_edit import edit_plan
+
+    plan = Plan(name="Pro", max_users=10, trigger_rate_limit="60 per 5 minutes")
+    organisations = [
+        Account(name=f"Customer {index}", plan=plan)
+        for index in range(organisation_count)
+    ]
+    unrelated = Account(name="Trial customer", plan=Plan(name="Trial"))
+    fresh_db.session.add_all([plan, *organisations, unrelated])
+    fresh_db.session.commit()
+    plan_args = ["--id", str(plan.id)]
+    change_args = ["--max-users", "5", "--clear", "trigger-rate-limit"]
+    runner = app.test_cli_runner()
+
+    check_command_ran_without_error(runner.invoke(edit_plan, plan_args + change_args))
+    check_command_ran_without_error(runner.invoke(edit_plan, plan_args + change_args))
+
+    entries = fresh_db.session.scalars(
+        select(AuditLog).order_by(AuditLog.affected_account_id)
+    ).all()
+    expected_account_ids = sorted(organisation.id for organisation in organisations)
+    assert [entry.affected_account_id for entry in entries] == (
+        expected_account_ids or [None]
+    )
+    for entry in entries:
+        assert f"Updated plan 'Pro' (ID: {plan.id})" in entry.event
+        assert "max-users from 10 to 5" in entry.event
+        assert "trigger-rate-limit from '60 per 5 minutes' to None" in entry.event
+        assert entry.event_datetime is not None
 
 
 def test_add_holidays(app, fresh_db, setup_roles_users_fresh_db):

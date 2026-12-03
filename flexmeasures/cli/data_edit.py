@@ -204,7 +204,10 @@ def edit_plan(
     so consider retiring a plan (--legacy) and creating a new one, rather than editing one
     on which there are already accounts.
     """
-    plan = db.session.get(Plan, plan_id)
+    # Serialise plan edits so the audit record reflects the values being replaced.
+    plan = db.session.get(
+        Plan, plan_id, populate_existing=True, with_for_update={"key_share": True}
+    )
     if plan is None:
         abort(f"Plan with ID {plan_id} does not exist.")
     if name is not None and name != plan.name:
@@ -242,6 +245,7 @@ def edit_plan(
         warn_plan_quota_restrictions(
             editing=True, zero_clients=tightened_quotas.get("max_clients") == 0
         )
+    AuditLog.add_records_for_plan_update(plan, updates)
     for field, value in updates.items():
         setattr(plan, field, value)
     db.session.commit()

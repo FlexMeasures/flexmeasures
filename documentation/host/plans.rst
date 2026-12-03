@@ -178,8 +178,8 @@ further additions are refused until usage falls below the quota.
 
              Creating a plan does not assign it to any organisation.
              Editing an existing plan applies its new limits immediately to **every** organisation on that plan.
-             Plan assignments through the account UI or API are recorded in the organisation's audit log;
-             changing a shared plan's limits does not add entries to those logs.
+             Plan assignments through the organisation UI or API appear in its audit log.
+             Editing a shared plan records the changes in the audit log of each organisation on that plan.
 
 .. note:: Changing an organisation's rate limit (by editing its plan, or moving it to another plan) orphans the counters it has in Redis,
           because the limit's amount is part of their key (the old keys simply expire).
