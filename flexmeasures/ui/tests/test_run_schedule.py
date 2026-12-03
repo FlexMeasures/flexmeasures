@@ -28,6 +28,8 @@ def test_context_does_not_lookup_sensors(client, public_asset, as_admin):
         response = client.get(url_for("AssetCrudUI:context", id=public_asset.id))
     assert response.status_code == 200
     assert b'id="runScheduleModal"' in response.data
+    suggestions_url = f"/api/ui/assets/{public_asset.id}/scheduling-suggestions"
+    assert suggestions_url.encode() in response.data
     assert b"Assets/post_api_v3_0_assets__id__schedules_trigger" in response.data
     lookup.assert_not_called()
 

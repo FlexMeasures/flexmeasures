@@ -48,9 +48,17 @@ def last_price_end(sensor, start_time, end_time, belief_time):
     return beliefs.index.get_level_values("event_start").max() + resolution
 
 
-def price_covers_schedule(sensor, start_time, end_time, belief_time):
-    """Report whether the scheduler can use at least one known price event."""
-    return last_price_end(sensor, start_time, end_time, belief_time) is not None
+def price_option(sensor, start_time, end_time, belief_time):
+    """Describe a readable price sensor with at least one usable event."""
+    if not user_can_access(sensor, "read"):
+        return None
+    last_end = last_price_end(sensor, start_time, end_time, belief_time)
+    if last_end is None:
+        return None
+    return dict(
+        **sensor_option(sensor),
+        price_ends_at=last_end.isoformat() if last_end < end_time else None,
+    )
 
 
 def readable_price_candidates(start_time, end_time):
@@ -116,10 +124,9 @@ def power_capacity_option(model, context):
     return capacity, capacity_kw, source if capacity is not None else None
 
 
-def schedule_options(asset, start_time, end_time):
-    """Find readable candidates only when the dialog requests them."""
+def consumption_price_options(context, start_time, end_time, selected_price_id):
+    """Find the configured consumption price and any available alternatives."""
     belief_time = server_now()
-    context = asset.get_flex_context()
     consumption_price = context.get("consumption-price")
     if consumption_price is None and context.get("consumption-price-sensor"):
         consumption_price = {"sensor": context["consumption-price-sensor"]}
@@ -138,20 +145,43 @@ def schedule_options(asset, start_time, end_time):
         price_available = last_end is not None
         if last_end is not None and last_end < end_time:
             price_ends_at = last_end.isoformat()
+    prices = []
+    configured_price_id = (
+        consumption_price_sensor["id"] if consumption_price_sensor else None
+    )
+    if selected_price_id is not None and selected_price_id != configured_price_id:
+        selected = db.session.get(Sensor, selected_price_id)
+        if selected and selected.measures_energy_price:
+            option = price_option(selected, start_time, end_time, belief_time)
+            if option:
+                prices.append(option)
+    if consumption_price is None or not price_available or price_ends_at:
+        for sensor in readable_price_candidates(start_time, end_time):
+            if sensor.id in (configured_price_id, selected_price_id):
+                continue
+            option = price_option(sensor, start_time, end_time, belief_time)
+            if option:
+                prices.append(option)
+            if len(prices) == 10:
+                break
+    return dict(
+        price_sensors=prices,
+        consumption_price=consumption_price,
+        consumption_price_sensor=consumption_price_sensor,
+        price_available=price_available,
+        price_ends_at=price_ends_at,
+    )
+
+
+def schedule_options(asset, start_time, end_time, selected_price_id=None):
+    """Find readable candidates only when the dialog requests them."""
+    context = asset.get_flex_context()
+    prices = consumption_price_options(context, start_time, end_time, selected_price_id)
     power_sensors = [
         sensor
         for sensor in asset.sensors
         if sensor.measures_power and user_can_access(sensor, "read")
     ]
-    prices = []
-    if consumption_price is None or not price_available or price_ends_at:
-        for sensor in readable_price_candidates(start_time, end_time):
-            if not user_can_access(sensor, "read"):
-                continue
-            if price_covers_schedule(sensor, start_time, end_time, belief_time):
-                prices.append(sensor_option(sensor))
-                if len(prices) == 10:
-                    break
     lookup_radius = (
         soc_lookup_radius(power_sensors[0].event_resolution)
         if len(power_sensors) == 1
@@ -179,11 +209,7 @@ def schedule_options(asset, start_time, end_time):
         soc_max = None
     return dict(
         power_sensors=[sensor_option(sensor) for sensor in power_sensors],
-        price_sensors=prices,
-        consumption_price=consumption_price,
-        consumption_price_sensor=consumption_price_sensor,
-        price_available=price_available,
-        price_ends_at=price_ends_at,
+        **prices,
         power_capacity=capacity,
         power_capacity_kw=capacity_kw,
         power_capacity_source=capacity_source,

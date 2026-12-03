@@ -3,6 +3,7 @@
 from flask import abort
 from flask_classful import FlaskView, route
 from flask_security import login_required
+from marshmallow import fields, validate
 from webargs.flaskparser import use_kwargs
 
 from flexmeasures.auth.policy import check_access
@@ -16,6 +17,9 @@ from flexmeasures.ui.views.assets.scheduling import schedule_options
 class ScheduleOptionsSchema(StartEndTimeSchema):
     start_time = AwareDateTimeField(data_key="start-time", required=False)
     end_time = AwareDateTimeField(data_key="end-time", required=False)
+    price_sensor = fields.Integer(
+        data_key="price-sensor", validate=validate.Range(min=1)
+    )
 
 
 def kebab_keys(value):
@@ -34,9 +38,12 @@ class AssetSchedulingAPI(FlaskView):
     trailing_slash = False
 
     @login_required
-    @route("/<id>/schedule-options")
+    @route("/<id>/scheduling-suggestions")
     @use_kwargs(ScheduleOptionsSchema, location="query")
-    def schedule_options(self, id: str, start_time=None, end_time=None):
+    def schedule_options(
+        self, id: str, start_time=None, end_time=None, price_sensor=None
+    ):
+        """Return lazy, permission-filtered scheduling suggestions."""
         asset = db.session.get(GenericAsset, int(id)) if id.isdigit() else None
         if asset is None:
             abort(404)
@@ -44,4 +51,4 @@ class AssetSchedulingAPI(FlaskView):
         check_access(asset, "trigger-schedules")
         if start_time is None or end_time is None:
             return {"message": "Provide start-time and end-time."}, 422
-        return kebab_keys(schedule_options(asset, start_time, end_time))
+        return kebab_keys(schedule_options(asset, start_time, end_time, price_sensor))

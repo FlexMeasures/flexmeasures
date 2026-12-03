@@ -8,6 +8,7 @@ export function initializeRunSchedule(root, config) {
     let generation = 0;
     let controller;
     let savedChoices = null;
+    let demoChosen = false;
     const show = (name, visible) => el(name).classList.toggle('d-none', !visible);
     const notify = (message, type = 'info') => {
         el('status').textContent = message;
@@ -40,8 +41,9 @@ export function initializeRunSchedule(root, config) {
         if (!el('start').value || !Number.isFinite(start.getTime()) || !Number.isFinite(hours) || hours <= 0) {
             throw new Error('Choose a valid start time and a positive duration.');
         }
-        const end = new Date(start.getTime() + hours * 3600000);
-        return {start: start.toISOString(), end: end.toISOString(), duration: `PT${Math.round(hours * 3600)}S`};
+        const seconds = Math.round(hours * 3600);
+        const end = new Date(start.getTime() + seconds * 1000);
+        return {start: start.toISOString(), end: end.toISOString(), duration: `PT${seconds}S`};
     }
     function hasStartingSoc() {
         return Boolean(el('soc-source').value) ||
@@ -53,11 +55,18 @@ export function initializeRunSchedule(root, config) {
     function hasSocMin() {
         return el('soc-min').value !== '' && Number(el('soc-min').value) >= 0 && el('soc-min').checkValidity();
     }
-    function hasSelectedPrice() {
-        return Boolean(options?.price_sensors.some(sensor => String(sensor.id) === el('price').value));
+    function selectedPrice() {
+        return options?.price_sensors.find(sensor => String(sensor.id) === el('price').value);
     }
     function selectedSoc() {
         return options?.soc_sensors.find(sensor => String(sensor.id) === el('soc-source').value);
+    }
+    function priceEndsAt() {
+        const selected = selectedPrice();
+        return selected ? selected.price_ends_at : options?.price_ends_at;
+    }
+    function hoursWithKnownPrices() {
+        return (Date.parse(priceEndsAt()) - Date.parse(el('start').value)) / 3600000;
     }
     function updateWarnings() {
         const socWarning = el('soc-warning');
@@ -75,9 +84,16 @@ export function initializeRunSchedule(root, config) {
         const socMinWarning = el('soc-min-warning');
         if (socMinWarning) socMinWarning.classList.toggle('d-none', hasSocMin());
         const priceWarning = el('price-warning');
-        if (priceWarning) priceWarning.classList.toggle('d-none', hasSelectedPrice());
+        if (priceWarning) priceWarning.classList.toggle('d-none', Boolean(selectedPrice()));
         const configuredPriceWarning = el('configured-price-warning');
-        if (configuredPriceWarning) configuredPriceWarning.classList.toggle('d-none', hasSelectedPrice());
+        const lastPriceEnd = priceEndsAt();
+        if (configuredPriceWarning) {
+            configuredPriceWarning.classList.toggle('d-none', !lastPriceEnd);
+            if (lastPriceEnd) configuredPriceWarning.textContent =
+                `Known consumption prices end at ${lastPriceEnd}. The scheduler uses the last known price through the end of the schedule.`;
+        }
+        const shorterHours = hoursWithKnownPrices();
+        show('shorten-to-prices', shorterHours >= Number(el('duration').min) && shorterHours < Number(el('duration').value));
         const hasWarnings = [...el('warnings').children].some(note => !note.classList.contains('d-none'));
         show('warnings', hasWarnings);
         if (el('status').textContent.startsWith('Prerequisites checked.')) {
@@ -92,9 +108,9 @@ export function initializeRunSchedule(root, config) {
             validPeriod = checkedPeriod && range.start === checkedPeriod.start && range.duration === checkedPeriod.duration;
         } catch { validPeriod = false; }
         const hasSoc = hasStartingSoc();
-        const ready = options && options.power_sensors.length === 1 && validPeriod &&
-            (options.price_available !== false || hasSelectedPrice()) &&
-            (!missing(options.consumption_price) || hasSelectedPrice()) &&
+        const hasPrice = Boolean(selectedPrice()) ||
+            (options && !missing(options.consumption_price) && options.price_available !== false);
+        const ready = options && options.power_sensors.length === 1 && validPeriod && hasPrice &&
             hasPowerCapacity() &&
             (!options.is_storage || !missing(options.soc_min) || hasSocMin()) &&
             (!options.requires_soc || hasSoc);
@@ -102,6 +118,7 @@ export function initializeRunSchedule(root, config) {
         el('run-tooltip').title = el('run').disabled ? 'Disabled; check prerequisite warnings.' : '';
         el('run-tooltip').tabIndex = el('run').disabled ? 0 : -1;
         el('price').disabled = loading || running;
+        el('shorten-to-prices').disabled = loading || running || !validPeriod;
         el('demo-price').disabled = loading || running;
         el('demo-profile').disabled = loading || running;
         el('capacity').disabled = loading || running;
@@ -125,7 +142,7 @@ export function initializeRunSchedule(root, config) {
         output.replaceChildren(link, ` (${sensor.unit}, ID: ${sensor.id})`);
     }
     function updateSelectedPrice() {
-        const sensor = options?.price_sensors.find(item => String(item.id) === el('price').value);
+        const sensor = selectedPrice();
         if (sensor) showSensorLink(el('selected-price'), sensor);
         else el('selected-price').replaceChildren();
         show('demo-price-group', Boolean(options && el('price').value === '__create_demo__'));
@@ -145,6 +162,7 @@ export function initializeRunSchedule(root, config) {
             const url = new URL(config.optionsUrl, window.location.origin);
             url.searchParams.set('start-time', range.start);
             url.searchParams.set('end-time', range.end);
+            if (/^\d+$/.test(el('price').value)) url.searchParams.set('price-sensor', el('price').value);
             const data = normalizeOptions(await jsonResponse(await fetch(url, {signal: controller.signal})));
             if (currentGeneration !== generation) return;
             options = data;
@@ -168,20 +186,31 @@ export function initializeRunSchedule(root, config) {
                 warnings.push('This asset has multiple power sensors, so it is not supported by this Run schedule dialogue yet. Support for scheduling multiple power sensors here is coming soon. For now, configure multi-device scheduling in the flex-model and flex-context and use the scheduling API.');
             }
             const previousPrice = el('price').value;
+            const hasConfiguredPrice = !missing(data.consumption_price);
+            const canUseConfiguredPrice = hasConfiguredPrice && data.price_available !== false;
+            const showPriceChoice = !canUseConfiguredPrice || Boolean(data.price_ends_at) ||
+                data.price_sensors.some(sensor => String(sensor.id) === previousPrice);
             el('price').replaceChildren();
-            addOption(el('price'), '', 'Choose a price sensor');
+            el('price-label').textContent = canUseConfiguredPrice
+                ? 'Use another price sensor for this run (optional)' : 'Consumption price sensor';
+            addOption(el('price'), '', canUseConfiguredPrice ? 'Use the configured price' : 'Choose a price sensor');
             for (const sensor of data.price_sensors) addOption(el('price'), sensor.id, `${sensor.name} (${sensor.unit}, ID: ${sensor.id})`);
             if (data.can_create_demo_prices) addOption(el('price'), '__create_demo__', 'Create a demo price sensor…');
-            el('price').value = previousPrice || (!data.price_sensors.length && data.can_create_demo_prices ? '__create_demo__' : '');
-            show('price-group', missing(data.consumption_price) || data.price_available === false || Boolean(data.price_ends_at));
-            show('configured-price-group', !missing(data.consumption_price));
+            const canKeepPrevious = Boolean(previousPrice) && showPriceChoice &&
+                [...el('price').options].some(item => item.value === previousPrice) &&
+                (previousPrice !== '__create_demo__' || demoChosen || !canUseConfiguredPrice);
+            const defaultPrice = !canUseConfiguredPrice && !data.price_sensors.length && data.can_create_demo_prices
+                ? '__create_demo__' : '';
+            el('price').value = canKeepPrevious ? previousPrice : defaultPrice;
+            if (el('price').value !== '__create_demo__') demoChosen = false;
+            show('price-group', showPriceChoice);
+            show('configured-price-group', hasConfiguredPrice);
             el('configured-price').replaceChildren();
             if (data.consumption_price_sensor) showSensorLink(el('configured-price'), data.consumption_price_sensor);
             else if (!missing(data.consumption_price)) el('configured-price').textContent =
                 typeof data.consumption_price === 'string' || typeof data.consumption_price === 'number'
                     ? String(data.consumption_price) : 'Configured price sensor unavailable';
             updateSelectedPrice();
-            if (data.price_available === false) warnings.push('The configured consumption price sensor has no usable prices for this period. Choose another sensor or create demo prices for this run.');
             show('capacity-group', true);
             el('capacity').required = true;
             if (el('capacity').value === '' && Number(data.power_capacity_kw) > 0) {
@@ -212,20 +241,21 @@ export function initializeRunSchedule(root, config) {
                 p.textContent = warning;
                 el('warnings').append(p);
             }
-            if (missing(data.consumption_price)) {
+            if (!canUseConfiguredPrice) {
                 const p = document.createElement('p');
                 p.dataset.role = 'price-warning';
                 p.className = 'mb-1';
-                p.textContent = data.price_sensors.length ? 'No consumption price is configured. Choose a price sensor for this run.' : 'No price sensors with prices (that are known now) and covering the full schedule were found. A chart may show future values whose belief times are later than now. Check the price sensor data and its belief horizon, or create a price sensor and upload a CSV, then check prerequisites again.';
+                p.textContent = hasConfiguredPrice
+                    ? 'The configured consumption price sensor has no usable prices for this period. Choose another sensor or create demo prices for this run.'
+                    : data.price_sensors.length
+                        ? 'No consumption price is configured. Choose a price sensor for this run.'
+                        : 'No sensors have known prices for this period. A chart may show values that were not yet known at job time. Check the sensor’s data and belief horizon, or add price data and check prerequisites again.';
                 el('warnings').append(p);
             }
-            if (data.price_ends_at) {
-                const p = document.createElement('p');
-                p.dataset.role = 'configured-price-warning';
-                p.className = 'mb-1';
-                p.textContent = `Prices on sensor ${data.consumption_price_sensor?.id ?? ''} run until ${data.price_ends_at}; after that the scheduler assumes the last price. You can choose another sensor or create demo prices for this planning window.`;
-                el('warnings').append(p);
-            }
+            const priceEndWarning = document.createElement('p');
+            priceEndWarning.dataset.role = 'configured-price-warning';
+            priceEndWarning.className = 'mb-1 d-none';
+            el('warnings').append(priceEndWarning);
             if (!powers.length) {
                 const p = document.createElement('p');
                 p.className = 'mb-1';
@@ -292,7 +322,10 @@ export function initializeRunSchedule(root, config) {
         el(name).addEventListener('input', updateReady);
     }
     for (const name of ['price', 'capacity', 'soc-source']) el(name).addEventListener('change', () => {
-        if (name === 'price') updateSelectedPrice();
+        if (name === 'price') {
+            demoChosen = el('price').value === '__create_demo__';
+            updateSelectedPrice();
+        }
         updateReady();
     });
     el('capacity').addEventListener('input', updateReady);
@@ -300,6 +333,10 @@ export function initializeRunSchedule(root, config) {
     el('soc').addEventListener('input', updateReady);
     el('retry').addEventListener('click', event => {
         event.preventDefault();
+        lookup();
+    });
+    el('shorten-to-prices').addEventListener('click', () => {
+        el('duration').value = String(hoursWithKnownPrices());
         lookup();
     });
     el('demo-price').addEventListener('click', async () => {
@@ -357,6 +394,7 @@ export function initializeRunSchedule(root, config) {
             sensor.url = `/sensors/${sensor.id}`;
             notify(`Demo price sensor ${sensor.name} (ID: ${sensor.id}) is ready.`, 'success');
             await lookup();
+            if (!options || options.consumption_price_sensor?.id === sensor.id) return;
             if (!options.price_sensors.some(item => item.id === sensor.id)) {
                 options.price_sensors.push(sensor);
                 addOption(el('price'), sensor.id, `${sensor.name} (${sensor.unit}, ID: ${sensor.id})`);
@@ -386,8 +424,9 @@ export function initializeRunSchedule(root, config) {
             const model = {sensor: sensor.id};
             const choices = {};
             const payload = {start: range.start, duration: range.duration, 'force-new-job-creation': el('force').checked};
-            if (hasSelectedPrice()) {
-                choices.consumption_price_sensor = Number(el('price').value);
+            const price = selectedPrice();
+            if (price) {
+                choices.consumption_price_sensor = price.id;
                 payload['flex-context'] = {'consumption-price': {sensor: choices.consumption_price_sensor}};
             }
             if (missing(options.power_capacity_kw) || Number(el('capacity').value) !== Number(options.power_capacity_kw)) {

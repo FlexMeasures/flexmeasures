@@ -42,7 +42,7 @@ def modal_setup():
         const notices = [];
         window.showToast = (...args) => notices.push(args);
         initializeRunSchedule(root, {{
-            optionsUrl: "/api/ui/assets/3/schedule-options",
+            optionsUrl: "/api/ui/assets/3/scheduling-suggestions",
             assetApiUrl: "/api/v3_0/assets/3",
             sensorsApiUrl: "/api/v3_0/sensors",
             assetId: 3,
@@ -114,7 +114,10 @@ def test_lookup_is_lazy_and_disables_dependent_controls(assert_js):
 
 
 def test_demo_price_creation_is_explicit_and_selects_new_sensor(assert_js):
-    assert_js(modal_setup() + OPTIONS + """
+    assert_js(
+        modal_setup() + OPTIONS + """
+        field("start").value = "2026-10-25T01:00";
+        field("duration").value = "48";
         open();
         await answer({...available, price_sensors: [], can_create_demo_prices: true});
         check("demo action appears when no prices are available", !field("demo-price-group").classList.contains("d-none"));
@@ -130,6 +133,9 @@ def test_demo_price_creation_is_explicit_and_selects_new_sensor(assert_js):
         check("demo action is disabled during creation", field("demo-price").disabled);
         await answer({id: 20, name: "Demo electricity price", unit: "EUR/MWh", url: "/sensors/20"}, 201);
         eq("prices are posted through sensor-data API", requests[3].url, "/api/v3_0/sensors/20/data");
+        const prices = JSON.parse(requests[3].options.body).values;
+        eq("both occurrences of the repeated Dutch hour get the same price", prices.slice(0, 4), [80, 75, 75, 70]);
+        eq("the profile repeats by Dutch clock time the next day", prices.slice(25, 28), [80, 75, 70]);
         await answer({message: "Saved"}, 200);
         await answer({...available, price_sensors: [{id: 20, name: "Demo electricity price", unit: "EUR/MWh", url: "/sensors/20"}], can_create_demo_prices: true});
         eq("new price is selected", field("price").value, "20");
@@ -143,7 +149,9 @@ def test_demo_price_creation_is_explicit_and_selects_new_sensor(assert_js):
         field("price").value = "";
         change("price");
         check("clearing the price choice restores its warning", !field("price-warning").classList.contains("d-none"));
-    """)
+    """,
+        timezone="Europe/Amsterdam",
+    )
 
 
 def test_demo_price_creation_can_choose_uniform_profile(assert_js):
@@ -405,20 +413,48 @@ def test_multiple_power_sensors_and_uncovered_configured_price_block_run(assert_
 
 
 def test_partial_configured_prices_warn_and_offer_demo_for_window(assert_js):
-    assert_js(modal_setup() + OPTIONS + """
+    assert_js(
+        modal_setup() + OPTIONS + """
+        field("start").value = "2026-10-14T00:00";
+        const configured = {...available, consumption_price: {sensor: 12},
+            consumption_price_sensor: available.price_sensors[0], price_available: true,
+            price_sensors: [], can_create_demo_prices: true};
         open();
-        await answer({...available, consumption_price: {sensor: 12},
-            consumption_price_sensor: available.price_sensors[0],
-            price_available: true, price_ends_at: "2026-10-15T00:00:00Z",
-            can_create_demo_prices: true});
+        await answer(configured);
+        check("fully covered prices hide the override", field("price-group").classList.contains("d-none"));
+        field("duration").value = "48";
+        change("duration");
+        await answer({...configured, price_ends_at: "2026-10-15T00:00:00Z"});
         field("capacity").value = "10";
         change("capacity");
         field("soc").value = "5";
         field("soc").dispatchEvent(new Event("input"));
         check("run can proceed with a known partial price", !field("run").disabled);
+        eq("the configured price remains selected", field("price").value, "");
+        check("the price override is optional", field("price-label").textContent.includes("optional"));
+        check("the demo form stays closed", field("demo-price-group").classList.contains("d-none"));
         check("fill-forward warning gives the last price time", field("configured-price-warning").textContent.includes("2026-10-15T00:00:00Z"));
+        check("fill-forward warning explains the assumption", field("configured-price-warning").textContent.includes("uses the last known price through the end"));
         check("demo creation remains an option", [...field("price").options].some(option => option.value === "__create_demo__"));
-    """)
+        field("shorten-to-prices").click();
+        eq("the action shortens the duration to the price cutoff", field("duration").value, "24");
+        eq("the shorter period is rechecked", new URL(requests[2].url).searchParams.get("end-time"), "2026-10-15T00:00:00.000Z");
+        await answer(configured);
+        check("the warning clears once the period is covered", field("configured-price-warning").classList.contains("d-none"));
+        field("duration").value = "48";
+        change("duration");
+        const alternate = {id: 15, name: "Alternative", unit: "EUR/MWh", url: "/sensors/15", price_ends_at: "2026-10-14T12:00:00Z"};
+        await answer({...configured, price_ends_at: "2026-10-15T00:00:00Z", price_sensors: [alternate]});
+        field("price").value = "15";
+        change("price");
+        field("shorten-to-prices").click();
+        eq("an override uses its own price cutoff", field("duration").value, "12");
+        eq("the selected price is rechecked", new URL(requests[4].url).searchParams.get("price-sensor"), "15");
+        await answer({...configured, price_sensors: [{...alternate, price_ends_at: null}]});
+        eq("the override stays selected once the period is covered", field("price").value, "15");
+    """,
+        timezone="UTC",
+    )
 
 
 def test_existing_defaults_are_preserved_and_period_edits_require_lookup(assert_js):

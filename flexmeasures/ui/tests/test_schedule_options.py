@@ -8,10 +8,6 @@ import pytest
 
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
 from flexmeasures.data.models.generic_assets import GenericAsset
-from flexmeasures.data.services.sensors import create_demo_price_sensor
-from flexmeasures.data.models.planning.utils import (
-    get_continuous_series_sensor_or_quantity,
-)
 from flexmeasures.ui.views.assets import scheduling
 from sqlalchemy import delete
 from timely_beliefs.sensors.func_store.knowledge_horizons import x_days_ago_at_y_oclock
@@ -44,41 +40,17 @@ def schedule_assets(db, setup_generic_asset_types, setup_accounts):
     db.session.commit()
 
 
-def options(client, asset):
+def options(client, asset, *, price_sensor=None):
+    query = {
+        "start-time": START.isoformat(),
+        "end-time": (START + timedelta(days=1)).isoformat(),
+    }
+    if price_sensor is not None:
+        query["price-sensor"] = price_sensor
     return client.get(
         url_for("AssetSchedulingAPI:schedule_options", id=asset.id),
-        query_string={
-            "start-time": START.isoformat(),
-            "end-time": (START + timedelta(days=1)).isoformat(),
-        },
+        query_string=query,
     )
-
-
-def test_demo_price_profiles_repeat_by_dutch_clock_and_offer_uniform_option(
-    db, schedule_assets
-):
-    asset = schedule_assets["test_battery"]
-    start = datetime(2025, 10, 25, 23, tzinfo=timezone.utc)
-    end = start + timedelta(days=2)
-    dynamic = create_demo_price_sensor(asset, start, end)
-    uniform = create_demo_price_sensor(asset, start, end, profile="uniform")
-    db.session.commit()
-    dynamic_values = [
-        belief.event_value
-        for belief in db.session.query(TimedBelief)
-        .filter_by(sensor_id=dynamic.id)
-        .order_by(TimedBelief.event_start)
-    ]
-    uniform_values = [
-        belief.event_value
-        for belief in db.session.query(TimedBelief)
-        .filter_by(sensor_id=uniform.id)
-        .order_by(TimedBelief.event_start)
-    ]
-    assert dynamic_values[:4] == [80, 75, 75, 70]
-    assert dynamic_values[25:28] == [80, 75, 70]
-    assert len(set(dynamic_values)) > 10
-    assert uniform_values == [100] * 48
 
 
 def test_existing_apis_create_demo_prices_and_save_chosen_defaults(
@@ -122,9 +94,15 @@ def test_existing_apis_create_demo_prices_and_save_chosen_defaults(
         },
     )
     assert posted.status_code == 200
-    assert sensor_id in [
-        s["id"] for s in options(client, asset).get_json()["price-sensors"]
-    ]
+    suggested_price = next(
+        sensor
+        for sensor in options(client, asset).get_json()["price-sensors"]
+        if sensor["id"] == sensor_id
+    )
+    expected_price_end = START + timedelta(hours=2)
+    assert (
+        datetime.fromisoformat(suggested_price["price-ends-at"]) == expected_price_end
+    )
     patched = client.patch(
         f"/api/v3_0/assets/{asset.id}",
         json={
@@ -397,19 +375,11 @@ def test_configured_price_sensor_without_full_coverage_warns_but_allows_run(
     assert data["consumption-price"] == {"sensor": price.id}
     assert data["price-available"] is True
     assert data["price-ends-at"] == (START + timedelta(hours=1)).isoformat()
-    prices = get_continuous_series_sensor_or_quantity(
-        variable_quantity=price,
-        unit="EUR/MWh",
-        query_window=(START, START + timedelta(days=1)),
-        resolution=timedelta(hours=1),
-        beliefs_before=datetime.now(timezone.utc),
-        fill_sides=True,
-    )
-    assert prices.iloc[-1] == 50
+    assert data["price-sensors"] == []
 
 
 def test_inherited_settings_avoid_redundant_suggestions(
-    db, client, schedule_assets, as_admin
+    db, client, schedule_assets, setup_sources, as_admin
 ):
     asset = schedule_assets["test_battery"]
     parent = schedule_assets["troposphere"]
@@ -418,6 +388,22 @@ def test_inherited_settings_avoid_redundant_suggestions(
         "site-power-capacity": "10 kW",
     }
     asset.parent_asset = parent
+    alternative = Sensor(
+        name="Alternative price",
+        unit="EUR/MWh",
+        generic_asset=asset,
+        event_resolution=timedelta(hours=1),
+    )
+    db.session.add(alternative)
+    db.session.add(
+        TimedBelief(
+            sensor=alternative,
+            source=setup_sources["Seita"],
+            event_start=START,
+            event_value=50,
+            belief_horizon=timedelta(0),
+        )
+    )
     db.session.commit()
     data = options(client, asset).get_json()
     assert data["consumption-price"] == "0.2 EUR/kWh"
@@ -427,6 +413,11 @@ def test_inherited_settings_avoid_redundant_suggestions(
     assert data["is-storage"] is True
     assert data["soc-min"] is None
     assert data["price-sensors"] == []
+    selected = options(client, asset, price_sensor=alternative.id)
+    assert selected.status_code == 200
+    assert [option["id"] for option in selected.get_json()["price-sensors"]] == [
+        alternative.id
+    ]
 
 
 def test_inherited_price_sensor_is_identified_and_checked_for_coverage(
@@ -547,8 +538,15 @@ def test_soc_suggestions_are_no_more_than_one_week_old(
     assert options(client, asset).get_json()["soc-sensors"][0]["value"] == 5
 
 
+@pytest.mark.parametrize("request_sensor", [False, True])
 def test_unreadable_price_sensor_cannot_be_suggested(
-    db, client, schedule_assets, setup_accounts, setup_sources, as_prosumer_user1
+    db,
+    client,
+    schedule_assets,
+    setup_accounts,
+    setup_sources,
+    as_prosumer_user1,
+    request_sensor,
 ):
     asset = schedule_assets["test_battery"]
     private_asset = schedule_assets["troposphere"]
@@ -570,7 +568,7 @@ def test_unreadable_price_sensor_cannot_be_suggested(
         )
     )
     db.session.commit()
-    response = options(client, asset)
+    response = options(client, asset, price_sensor=price.id if request_sensor else None)
     assert response.status_code == 200
     assert price.id not in [
         sensor["id"] for sensor in response.get_json()["price-sensors"]
