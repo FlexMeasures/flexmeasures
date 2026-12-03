@@ -122,6 +122,36 @@ def test_deleting_a_regressor_refuses_the_runs(
 @pytest.mark.parametrize(
     "requesting_user", ["test_prosumer_user_2@seita.nl"], indirect=True
 )
+def test_deleting_the_asset_of_a_regressor_refuses_the_runs(
+    client, fresh_db, automation_run_by_prosumer, requesting_user
+):
+    """Deleting an asset deletes its sensors along with it, which refuses the runs of an automation elsewhere that reads one."""
+    from flexmeasures.data.models.generic_assets import GenericAsset
+
+    battery = automation_run_by_prosumer.asset
+    weather_station = GenericAsset(
+        name="weather station",
+        generic_asset_type=battery.generic_asset_type,
+        owner=battery.owner,
+    )
+    fresh_db.session.add(weather_station)
+    regressor = fresh_db.session.scalars(
+        select(Sensor).filter_by(name="forecast regressor")
+    ).one()
+    regressor.generic_asset = weather_station
+    fresh_db.session.commit()
+
+    response = client.delete(url_for("AssetAPI:delete", id=weather_station.id))
+    assert response.status_code == 204, response.json
+
+    status = listed_status(client, automation_run_by_prosumer)
+    assert status["state"] == "runs-refused"
+    assert status["reason"] == "definition-invalid"
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user_2@seita.nl"], indirect=True
+)
 def test_deactivating_another_user_leaves_the_status_alone(
     client, fresh_db, automation_run_by_prosumer, requesting_user
 ):

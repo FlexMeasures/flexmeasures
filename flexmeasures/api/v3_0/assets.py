@@ -58,6 +58,10 @@ from flexmeasures.data.schemas.automations import (
     AutomationSchema,
     AutomationUpdateSchema,
 )
+from flexmeasures.data.services.automation_status import (
+    automations_involving_assets,
+    commit_refreshed_automation_statuses,
+)
 from flexmeasures.data.services.automations import (
     AutomationSensorsUnknown,
     RunUserLacksAccess,
@@ -1293,8 +1297,14 @@ class AssetAPI(FlaskView):
             check_access(descendant, "edit-assets")
         if asset_contains_data(asset):
             check_access(asset, "delete-data")
+        # An automation elsewhere may read from a sensor of this asset or its offspring, whose runs are refused once it is gone.
+        involved_automations = automations_involving_assets([asset])
         delete_asset(asset)
         db.session.commit()
+        # This comes after the commit, as working out a status may roll back the session.
+        commit_refreshed_automation_statuses(
+            involved_automations, after=f"asset {id} was deleted"
+        )
         return {}, 204
 
     @route("/<id>/chart", strict_slashes=False)  # strict on next version? see #1014

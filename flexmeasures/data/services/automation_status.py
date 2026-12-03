@@ -15,7 +15,7 @@ So it is stored on the automation, and kept up to date:
 - when a run's jobs end (see `note_run_executed`),
 - when the automation is created or edited,
 - when a user whom automations run as is changed or deleted (see `automations_run_by`),
-- and when a sensor an automation involves is deleted.
+- and when a sensor an automation involves is deleted, also along with its asset (see `automations_involving_assets`).
 
 Refused runs come first, as runs that cannot start say nothing about whether their jobs would work.
 Failing runs come next: the latest run of the automation's current revision whose jobs ended, failed.
@@ -32,6 +32,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from flexmeasures.data import db
 from flexmeasures.data.models.automations import Automation, AutomationRun
+from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.utils.time_utils import server_now
 
 STATUS_OK = "ok"
@@ -199,6 +200,51 @@ def automations_run_by(user_ids: list[int]) -> list[Automation]:
             select(Automation).filter(Automation.execution_user_id.in_(user_ids))
         ).unique()
     )
+
+
+def automations_involving_assets(assets: list[GenericAsset]) -> list[Automation]:
+    """List the automations on other assets that read from or write to a sensor of these assets or of their offspring.
+
+    Deleting an asset deletes its offspring and their sensors with it, in one statement, which notes no sensor's deletion,
+    so the automations elsewhere that involve one of those sensors are looked up beforehand, to refresh their status afterwards.
+    The automations on the deleted assets themselves go with them.
+    Like `get_automations_involving_sensor`, this works out the sensors of every automation,
+    which is acceptable for something as rare as deleting an asset.
+    """
+    from flexmeasures.data.models.time_series import Sensor
+    from flexmeasures.data.services.automations import get_automation_sensors
+
+    asset_ids = {
+        subtree_asset.id
+        for asset in assets
+        for subtree_asset in [asset, *asset.offspring]
+    }
+    sensor_ids = set(
+        db.session.scalars(
+            select(Sensor.id).filter(Sensor.generic_asset_id.in_(asset_ids))
+        ).all()
+    )
+    if not sensor_ids:
+        return []
+    involved = []
+    for automation in db.session.scalars(
+        select(Automation).filter(Automation.asset_id.notin_(asset_ids))
+    ).unique():
+        try:
+            automation_sensors = get_automation_sensors(automation)
+        except Exception as exc:  # noqa: B902
+            # One broken automation (say, with an asset attribute naming a module that does not exist) keeps the status it had.
+            current_app.logger.warning(
+                f"Could not tell which sensors automation {automation.id} involves: {exc.__class__.__name__}: {exc}"
+            )
+            continue
+        if sensor_ids & {
+            sensor.id
+            for key in ("input_sensors", "output_sensors")
+            for sensor in automation_sensors[key]
+        }:
+            involved.append(automation)
+    return involved
 
 
 def commit_refreshed_automation_statuses(

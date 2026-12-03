@@ -34,6 +34,7 @@ from flexmeasures.data.schemas import (
     SourceIdField,
 )
 from flexmeasures.data.services.automation_status import (
+    automations_involving_assets,
     automations_run_by,
     commit_refreshed_automation_statuses,
 )
@@ -225,6 +226,8 @@ def delete_account(account: Account, force: bool):
             )
         click.confirm(prompt, abort=True)
     deleted_user_ids = [user.id for user in account.users]
+    # Automations of other organisations may also read from a sensor of one of these assets.
+    involved_automations = automations_involving_assets(list(account.generic_assets))
     for user in account.users:
         click.secho(f"Deleting user {user} ...")
         delete_user(user)
@@ -248,7 +251,13 @@ def delete_account(account: Account, force: bool):
     db.session.commit()
     # Automations of other organisations may run as one of these users, say a consultant's.
     commit_refreshed_automation_statuses(
-        automations_run_by(deleted_user_ids),
+        list(
+            {
+                automation.id: automation
+                for automation in automations_run_by(deleted_user_ids)
+                + involved_automations
+            }.values()
+        ),
         after=f"account {account_name} was deleted",
     )
     done(f"Account {account_name} has been deleted.")
@@ -293,8 +302,14 @@ def delete_asset_and_data(asset: GenericAsset, force: bool):
             f"Delete {asset.__repr__()}, including all its sensors, data and children?"
         )
         click.confirm(prompt, abort=True)
+    # An automation elsewhere may read from a sensor of this asset or its offspring, whose runs are refused once it is gone.
+    involved_automations = automations_involving_assets([asset])
     delete_asset(asset)
     db.session.commit()
+    # This comes after the commit, as working out a status may roll back the session.
+    commit_refreshed_automation_statuses(
+        involved_automations, after=f"asset {asset.id} was deleted"
+    )
 
 
 @fm_delete_data.command("automation")

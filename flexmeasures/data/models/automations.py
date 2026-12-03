@@ -116,7 +116,8 @@ class Automation(db.Model, AuthModelMixin):
     )
     # When monitoring was last switched back on, which tells the digest which runs failed while it was off.
     monitoring_resumed_at = db.Column(db.DateTime(timezone=True), nullable=True)
-    # Whether the automation's runs can start: "ok", "runs-refused" (with a reason and a message), or "unknown" until first checked.
+    # Whether the automation's runs can start and work: "ok", "runs-refused" or "runs-failing" (with a reason and a message),
+    # or "unknown" until first checked.
     # It is stored rather than worked out on every read, so that listing automations stays cheap,
     # and kept up to date after each run and whenever something it depends on changes (see `flexmeasures.data.services.automation_status`).
     status = db.Column(
