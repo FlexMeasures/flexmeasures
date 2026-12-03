@@ -865,7 +865,7 @@ class CommodityFlexContextSchema(SharedSchema):
         ):
             if field in data:
                 raise ValidationError(
-                    f"A commodity context does not support the deprecated `{field}` field, which is what a top-level one becomes once an electricity context is listed. "
+                    f"A commodity context does not support the deprecated `{field}` field, which is what a top-level one becomes once the top-level fields are folded into an electricity context. "
                     f'Use `{replacement}` instead, e.g. `"{replacement}": {{"sensor": <id>}}`, also in the flex-context stored on the asset.',
                     field_name=field,
                 )
@@ -1270,21 +1270,22 @@ class FlexContextSchema(SharedSchema):
                     field_name="commodities",
                 )
 
-        # Skip filling default breach prices when:
-        # - this schema does not fill them at all (see fill_default_breach_prices),
+        if not self.fill_default_breach_prices:
+            # This schema does not fill them at all (see fill_default_breach_prices)
+            return data
+
+        # Skip filling the top-level default breach prices when:
         # - the deprecated price sensor fields are used (those predate relaxation support;
         #   filling defaults would silently change legacy behaviour), or
         # - the shared currency is not an actual currency (e.g. a mis-united price field slipped through _try_to_convert_price_units);
         #   filling defaults in a nonsense currency would misattribute unit errors to the breach price fields in downstream validation (e.g. DBFlexContextSchema).
+        # The commodity contexts below do not inherit this skip: a deprecated price sensor only concerns the top level.
         if (
-            not self.fill_default_breach_prices
-            or "consumption_price_sensor" in data
-            or "production_price_sensor" in data
-            or not is_currency_unit(data["shared_currency_unit"])
+            "consumption_price_sensor" not in data
+            and "production_price_sensor" not in data
+            and is_currency_unit(data["shared_currency_unit"])
         ):
-            return data
-
-        self.set_default_breach_prices_where_relaxed(data)
+            self.set_default_breach_prices_where_relaxed(data)
 
         # Each commodity context gets the default breach prices of the constraints it asks to relax,
         # as the scheduler reads the breach prices for a device (and for the site) from the context of its commodity.
@@ -1754,6 +1755,32 @@ class DBFlexContextSchema(FlexContextSchema, NoTimeSeriesSpecs):
         field: FlexContextSchema().declared_fields[field].data_key
         for field in FlexContextSchema().declared_fields
     }
+
+    @validates_schema
+    def forbid_deprecated_price_sensors_next_to_an_electricity_context(
+        self, data: dict, **kwargs
+    ):
+        """Refuse to store a deprecated price sensor at the top level next to a listed electricity context.
+
+        Once an electricity context is listed, the top-level fields are folded into it (see merge_flex_contexts),
+        and a commodity context does not support the deprecated price sensor fields,
+        so scheduling would always reject such a flex-context. Refusing it here says so when it is stored.
+        """
+        if not any(
+            context.get("commodity") == "electricity"
+            for context in data.get("commodity_contexts", []) or []
+        ):
+            return
+        for field in ("consumption_price_sensor", "production_price_sensor"):
+            if field in data:
+                key = self.mapped_schema_keys[field]
+                replacement = key.removesuffix("-sensor")
+                raise ValidationError(
+                    f"The deprecated `{key}` field cannot be stored next to an electricity context in `commodities`, "
+                    "as the top-level fields are folded into that context, which does not support it. "
+                    f'Use `{replacement}` in the electricity context instead, e.g. `"{replacement}": {{"sensor": <id>}}`.',
+                    field_name=key,
+                )
 
     @validates_schema
     def validate_fields_unit(self, data: dict, **kwargs):

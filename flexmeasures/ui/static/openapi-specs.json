@@ -4571,7 +4571,7 @@
     "/api/v3_0/assets/{id}/jobs": {
       "get": {
         "summary": "Get all background jobs related to an asset.",
-        "description": "The response will be a list of jobs. Pass `page` and optionally `per-page` (default 10) to paginate the list, newest first. Use `sort-by=enqueued_at` or `sort-by=queue` with `sort-dir=asc` or `sort-dir=desc` to order paginated results. Paginated responses also contain `num-records` and `filtered-records`. Without `page`, the existing complete list and response format are preserved.\nNote that jobs in Redis have a limited TTL, so not all past jobs will be listed.\n\nBy default, the jobs of the assets below it are included as well, at any depth, so that a site asset reports everything that happened below it.\nPass `include-child-assets=false` to list only the jobs of the asset itself and of its own sensors.\nOnly the assets below it which you may read are included.\nEach job names the asset it happened on, in `asset_id` and `asset_name`.\n\nPass `queue` to only list the jobs of one queue: `forecasting`, `scheduling` or `reporting`.\nOn a paginated response, `num-records` still counts all jobs, and `filtered-records` counts the jobs of that queue.\n",
+        "description": "The response will be a list of jobs. Pass `page` and optionally `per-page` (default 10) to paginate the list, newest first. Use `sort-by=enqueued_at` or `sort-by=queue` with `sort-dir=asc` or `sort-dir=desc` to order paginated results. Paginated responses also contain `num-records` and `filtered-records`. Without `page`, the existing complete list and response format are preserved.\nNote that jobs in Redis have a limited TTL, so not all past jobs will be listed.\n\nBy default, the jobs of the assets below it are included as well, at any depth, so that a site asset reports everything that happened below it.\nPass `include-child-assets=false` to list only the jobs of the asset itself and of its own sensors.\nOnly the assets below it which you may read are included.\nEach job names the asset it happened on, in `asset_id` and `asset_name`.\nEach job also says in `can_rerun` whether you may re-run it now with [POST /api/v3_0/jobs/<uuid>/rerun](#/Jobs/post_api_v3_0_jobs__uuid__rerun), which requires it to have failed.\n\nPass `queue` to only list the jobs of one queue: `forecasting`, `scheduling` or `reporting`.\nOn a paginated response, `num-records` still counts all jobs, and `filtered-records` counts the jobs of that queue.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -4678,7 +4678,8 @@
                           "err": null,
                           "enqueued_at": "2023-10-01T00:00:00",
                           "created_via": "API",
-                          "metadata_hash": "abc123"
+                          "metadata_hash": "abc123",
+                          "can_rerun": false
                         }
                       ],
                       "redis-connection-err": null
@@ -5926,6 +5927,73 @@
         ]
       }
     },
+    "/api/v3_0/jobs/{uuid}/rerun": {
+      "post": {
+        "summary": "Re-run a failed background job",
+        "description": "Queue a failed forecasting, scheduling or reporting job again.\n\nThe job keeps its UUID, so it stays listed under its assets and sensors,\nand the jobs waiting on it stay attached.\nIt runs with the same parameters as before.\n\nOnly failed jobs can be re-run.\nThe permission needed follows the type of job, as when triggering one:\n<code>trigger-schedules</code> for a schedule, <code>trigger-forecasts</code> on the sensor for a forecast,\nand <code>trigger-reports</code> on the asset of each output sensor for a report.\nA report also needs read access to its input sensors, and the right to record data on its output sensors.\n\nRe-running a job counts against the trigger rate limit.\n",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "uuid",
+            "required": true,
+            "description": "UUID of the failed background job.",
+            "example": "b3d26a8a-7a43-4a9f-93e1-fc2a869ea97b",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "The job was queued again.",
+            "content": {
+              "application/json": {
+                "examples": {
+                  "requeued": {
+                    "summary": "Job queued again",
+                    "value": {
+                      "status": "ACCEPTED",
+                      "message": "Job b3d26a8a-7a43-4a9f-93e1-fc2a869ea97b has been queued again.",
+                      "job": "b3d26a8a-7a43-4a9f-93e1-fc2a869ea97b",
+                      "job-url": "/api/v3_0/jobs/b3d26a8a-7a43-4a9f-93e1-fc2a869ea97b"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "description": "INVALID_SENDER"
+          },
+          "404": {
+            "description": "NOT_FOUND"
+          },
+          "409": {
+            "description": "The job has not failed, so it cannot be re-run."
+          },
+          "422": {
+            "description": "The job cannot be re-run from the API, for example because it names no asset or sensor."
+          },
+          "503": {
+            "description": "SERVICE_UNAVAILABLE"
+          },
+          "429": {
+            "description": "TOO_MANY_REQUESTS - You called the API, or triggered computation, more often than your rate limits allow. Triggering endpoints share a stricter limit than the rest of the API. Wait for as long as the Retry-After header says, then try again."
+          }
+        },
+        "tags": [
+          "Jobs"
+        ]
+      }
+    },
     "/api/v3_0": {},
     "/api/v3_0/sensors/data": {},
     "/api/v3_0/sources/{id}": {
@@ -5994,7 +6062,7 @@
     "/api/v3_0/sources": {
       "get": {
         "summary": "List accessible data sources and defined source types.",
-        "description": "Returns the list of data sources accessible to the current user and\nthe defined source types.\n\nThe <code>filter</code> parameter searches the sources by name, by model and by id prefix,\nthe <code>type</code> parameter narrows the list to one source type, such as <code>forecaster</code>,\nand the <code>limit</code> parameter returns only the most recently created ones.\n\nThe <code>types</code> in the response are those of every source this listing can hold,\nrather than only those of the sources this call returns,\nso that one call can both search the sources and offer the types to search by.\n\n<strong>Access rules:</strong>\n\nThis lists the sources which are the user's to work with, which is what a source has to be to be reused.\nThat is a stricter rule than the one for reading one source with <code>GET /api/v3_0/sources/<id></code>,\nwhich also covers a source that recorded data on a sensor the user may read.\n\n- Admins see all data sources.\n- Everyone else sees the sources of their own organisation, of any organisation they consult for,\n  and the sources an automation they may read computes under.\n- A source which belongs to no organisation is not listed for that reason alone.\n",
+        "description": "Returns the list of data sources accessible to the current user and\nthe defined source types.\n\nThe <code>filter</code> parameter searches the sources by name, by model and by id prefix,\nthe <code>type</code> parameter narrows the list to one source type, such as <code>forecaster</code>,\nthe <code>data-generator</code> parameter to the sources whose data generator is of one class or a subclass of it, such as <code>Reporter</code>,\nand the <code>limit</code> parameter returns only the most recently created ones.\n\nThe <code>types</code> in the response are those of every source this listing can hold,\nrather than only those of the sources this call returns,\nso that one call can both search the sources and offer the types to search by.\n\n<strong>Access rules:</strong>\n\nThis lists the sources which are the user's to work with, which is what a source has to be to be reused.\nThat is a stricter rule than the one for reading one source with <code>GET /api/v3_0/sources/<id></code>,\nwhich also covers a source that recorded data on a sensor the user may read.\n\n- Admins see all data sources.\n- Everyone else sees the sources of their own organisation, of any organisation they consult for,\n  and the sources an automation they may read computes under.\n- A source which belongs to no organisation is not listed for that reason alone.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -6038,6 +6106,16 @@
             "schema": {
               "type": "string",
               "example": "TrainPredictPipeline"
+            },
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "data-generator",
+            "description": "Only return sources whose data generator is of this class, or of a subclass of it, matched case-insensitively, such as AggregatorReporter for the sums, or Reporter (or reporter) for every report, whatever type of source it saves under. A source's type says what its data counts as, and its data generator what computed it: a sum of forecasts is saved under a forecaster-type source by an AggregatorReporter, for instance. A name that is neither an installed data generator nor the model of a source you can list is refused with a 422.",
+            "schema": {
+              "type": "string",
+              "example": "AggregatorReporter"
             },
             "required": false
           },
@@ -6088,6 +6166,9 @@
           },
           "403": {
             "description": "INVALID_SENDER"
+          },
+          "422": {
+            "description": "UNPROCESSABLE_ENTITY"
           },
           "429": {
             "description": "TOO_MANY_REQUESTS - You called the API more often than your rate limit allows. Wait for as long as the Retry-After header says, then try again."
@@ -8171,7 +8252,7 @@
             "description": "Obsolete identifier from [<abbr title='Universal Smart Energy Framework'>USEF</abbr>](https://www.usef.energy/)."
           },
           "attributes": {
-            "description": "JSON serializable attributes to store arbitrary information on the sensor. A few attributes lead to special behaviour, such as `consumption_is_positive`, which informs the platform whether consumption values should be saved (and shown in charts) as positive or negative values, `floor_datetimes_to_resolution`, which controls whether off-clock datetimes are floored to a non-instantaneous sensor's resolution, and `frequency`, which rounds incoming instantaneous measurements to a configured Pandas frequency.",
+            "description": "JSON serializable attributes to store arbitrary information on the sensor. A few attributes lead to special behaviour, such as `consumption_is_positive`, which informs the platform whether consumption values should be saved (and shown in charts) as positive or negative values, `floor_datetimes_to_resolution`, which controls whether off-clock datetimes are floored to a non-instantaneous sensor's resolution, and `frequency`, which rounds incoming instantaneous measurements to a configured Pandas frequency. `cell-method` (`sum`, `mean`, `maximum`, `minimum` or `point`, after the cell methods of the CF conventions) says how each value relates to its interval, which decides how data posted at another resolution is resampled: changes over the interval (`sum`) are split and summed, levels, flows and prices (`mean`, the default) are repeated and averaged, bounds (`maximum`, `minimum`) are repeated and aggregated by maximum or minimum, and instants (`point`) are repeated and the last value per interval is kept.",
             "example": "{\"consumption_is_positive\": true, \"floor_datetimes_to_resolution\": true}"
           },
           "generic_asset_id": {
@@ -8461,7 +8542,7 @@
           "soc-min": {
             "type": "string",
             "x-minimum": "0 MWh",
-            "description": "A constant and non-negotiable lower boundary for all SoC values in the schedule.\nIf omitted, no lower boundary is applied.\nIf used, this is regarded as an unsurpassable physical limitation.\nTo set softer boundaries, use the <code>soc-minima</code> flex-model field instead together with the <code>soc-minima-breach-price</code> field in the flex-context.\n",
+            "description": "A constant and non-negotiable lower boundary for all SoC values in the schedule.\nIf omitted, it defaults to 0 for storage whose state of charge is known and measured in energy units (kWh, MWh), since an energy stock cannot hold less than nothing.\nIf used, this is regarded as an unsurpassable physical limitation.\nTo set softer boundaries, use the <code>soc-minima</code> flex-model field instead together with the <code>soc-minima-breach-price</code> field in the flex-context.\n",
             "example": "2.5 kWh"
           },
           "soc-max": {

@@ -2420,3 +2420,88 @@ def test_storage_flex_model_react_field(db, app, react):
         DBStorageFlexModelSchema(),
     ):
         assert schema.load(flex_model)["react"] is bool(react)
+
+
+def test_a_listed_commodity_context_gets_default_breach_prices_next_to_a_deprecated_price_sensor(
+    db, app, setup_dummy_sensors
+):
+    """A deprecated price sensor at the top level skips the top-level default breach prices only.
+
+    With a stored `consumption-price-sensor` and a passed gas context, the gas context still gets its default breach prices,
+    as the field descriptions promise ("its own breach prices or the default ones"), so its constraints are relaxed.
+    """
+    from flexmeasures.data.models.planning import merge_flex_contexts
+
+    _, price_sensor, _, _ = setup_dummy_sensors
+    merged = merge_flex_contexts(
+        {"consumption-price-sensor": price_sensor.id},
+        {"commodities": [{"commodity": "gas", "consumption-price": "30 EUR/MWh"}]},
+    )
+    loaded = FlexContextSchema().load(merged)
+
+    (gas,) = [
+        context
+        for context in loaded["commodity_contexts"]
+        if context["commodity"] == "gas"
+    ]
+    assert gas.get("soc_minima_breach_price") is not None
+    assert gas.get("soc_maxima_breach_price") is not None
+    # The top level keeps its legacy behaviour: no default breach prices next to a deprecated price sensor
+    assert loaded.get("soc_minima_breach_price") is None
+
+
+@pytest.mark.parametrize(
+    "field", ["consumption-price-sensor", "production-price-sensor"]
+)
+def test_db_flex_context_refuses_a_deprecated_price_sensor_next_to_an_electricity_context(
+    db, app, setup_dummy_sensors, field
+):
+    """Scheduling always rejects this mix, as the top-level fields are folded into the listed electricity context."""
+    _, price_sensor, _, _ = setup_dummy_sensors
+    with pytest.raises(ValidationError) as excinfo:
+        DBFlexContextSchema().load(
+            {
+                field: price_sensor.id,
+                "commodities": [{"commodity": "electricity"}],
+            }
+        )
+    assert "electricity context" in str(excinfo.value.messages[field])
+
+    # Next to a context of another commodity, the top level still serves as the electricity context
+    DBFlexContextSchema().load(
+        {field: price_sensor.id, "commodities": [{"commodity": "gas"}]}
+    )
+
+
+def test_soc_min_description_scopes_its_default_to_energy_units():
+    """The documented default of ``soc-min`` is 0 for energy units only.
+
+    Once a state of charge may come in other units (see issue #2847), such as degrees Celsius,
+    0 is no longer a physical boundary, so the description should not promise it for every stock.
+    """
+    import json
+    from pathlib import Path
+
+    import flexmeasures
+    from flexmeasures.data.schemas.scheduling.metadata import SOC_MIN
+
+    expected = "measured in energy units (kWh, MWh)"
+    assert expected in SOC_MIN.description
+    assert (
+        StorageFlexModelSchema._declared_fields["soc_min"].metadata["description"]
+        == SOC_MIN.description
+    )
+
+    # The published OpenAPI spec is regenerated from the schemas, so it should say the same.
+    spec_path = (
+        Path(flexmeasures.__file__).parent / "ui" / "static" / "openapi-specs.json"
+    )
+    spec = json.loads(spec_path.read_text())
+    published = [
+        field["description"]
+        for schema in spec["components"]["schemas"].values()
+        for name, field in schema.get("properties", {}).items()
+        if name == "soc-min" and "description" in field
+    ]
+    assert published, "soc-min is missing from the published OpenAPI spec"
+    assert all(expected in description for description in published)

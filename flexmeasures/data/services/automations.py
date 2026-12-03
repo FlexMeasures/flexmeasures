@@ -1180,7 +1180,33 @@ def record_automation_job_failed(
 ) -> None:
     """Record that a worker failed an automation-created job, with the error it failed on."""
     _record_automation_job_failure(
-        run_id, logical_job_key, error.__class__.__name__, str(error)
+        run_id,
+        logical_job_key,
+        error.__class__.__name__,
+        str(error),
+        keeps_run_error=getattr(error, "reports_an_earlier_failure", False),
+    )
+
+
+def record_automation_job_failed_without_running(
+    rq_job: Job, error_type: str, error_message: str
+) -> None:
+    """Record the failure of an automation-created job that was failed without running, on the run that queued it, if one did.
+
+    A job records its own outcome when it runs (see `record_outcome_on_automation_run`).
+    A job that a failure earlier in its chain moved straight to a failed state never runs,
+    so it is recorded here, or its run would show it as queued for good.
+    Its failure only follows from that earlier one, so it does not replace the run's error.
+    """
+    run_id = (rq_job.meta.get("trigger") or {}).get("automation_run_id")
+    if run_id is None:
+        return
+    _record_automation_job_failure(
+        run_id,
+        _logical_job_key(run_id, rq_job.id),
+        error_type,
+        error_message,
+        keeps_run_error=True,
     )
 
 
@@ -1189,8 +1215,12 @@ def _record_automation_job_failure(
     logical_job_key: str | None,
     error_type: str | None,
     error_message: str,
+    keeps_run_error: bool = False,
 ) -> None:
     """Record that a worker failed an automation-created job, by the type and message of the error it failed on.
+
+    With `keeps_run_error`, the failure follows from one recorded before, such as a job earlier in the same chain,
+    so a run that already holds an error keeps it, and the job's own error is only recorded on the job.
 
     The job may well have failed on the database itself,
     which leaves the session in an aborted transaction where every further statement is refused.
@@ -1222,8 +1252,9 @@ def _record_automation_job_failure(
     intent.last_error_message = error_message
     run = intent.run
     _refresh_run_execution_state(run, now)
-    run.last_error_type = error_type
-    run.last_error_message = error_message
+    if not (keeps_run_error and run.last_error_type is not None):
+        run.last_error_type = error_type
+        run.last_error_message = error_message
     db.session.commit()
     if run.execution_state == "failed":
         from flexmeasures.data.services.automation_failure_hooks import (
@@ -2741,9 +2772,49 @@ def _prepare_forecast_automation(
     if forecaster is None:
         # With a source, the class and its config come from the source, so the source is what failed.
         if source is not None:
-            raise ValueError(f"Data source {source.id} does not store a forecaster.")
+            raise ValueError(_source_refusal(source, "forecaster"))
         raise ValueError(f"Could not set up forecaster '{model}'.")
     return forecaster, deserialized_parameters, warnings
+
+
+# The automation type that runs each kind of data generator a source can store, to point a user at the type that would accept their source.
+AUTOMATION_TYPE_PER_GENERATOR_KIND = {
+    "forecaster": "forecasting",
+    "reporter": "reporting",
+}
+
+
+def _source_refusal(source, wanted: str) -> str:
+    """Say why a source cannot be used for an automation that needs a data generator of the wanted kind, and what to change.
+
+    A source's type says what its data counts as, which need not be the kind of data generator it stores:
+    a sum of forecasts is saved under a forecaster-type source by a reporter (see `AggregatorReporter.source_type`).
+    So the refusal names what the source stores, and the automation type that would accept it.
+
+    :param wanted:  "forecaster" or "reporter".
+    """
+    try:
+        data_generator = source.data_generator
+    except NotImplementedError:
+        data_generator = None
+    if isinstance(data_generator, Reporter):
+        stored = "reporter"
+    elif isinstance(data_generator, Forecaster):
+        stored = "forecaster"
+    else:
+        return f"Data source {source.id} does not store a {wanted}."
+    if stored == wanted:
+        # Refused for another reason, such as its stored config failing to load.
+        return f"Data source {source.id} stores a {wanted} that could not be set up."
+    what_it_is = f"a {stored} ({source.model})"
+    if source.type == wanted:
+        # Its type is what the user sees, so say why the source is of that type all the same.
+        data = {"forecaster": "forecasts", "reporter": "reports"}[wanted]
+        what_it_is += f" computing {data} from other {data}, such as their sum"
+    return (
+        f"Source {source.id} is not a {wanted}, but {what_it_is}."
+        f' To use this source, set the automation type to "{AUTOMATION_TYPE_PER_GENERATOR_KIND[stored]}".'
+    )
 
 
 def _prepare_report_automation(
@@ -2777,7 +2848,7 @@ def _prepare_report_automation(
     if reporter is None:
         # With a source, the class and its config come from the source, so the source is what failed.
         if source is not None:
-            raise ValueError(f"Data source {source.id} does not store a reporter.")
+            raise ValueError(_source_refusal(source, "reporter"))
         raise ValueError(f"Could not set up reporter '{generator_class}'.")
     # Validate with the chosen reporter's own parameters schema,
     # which may extend the base ReporterParametersSchema.

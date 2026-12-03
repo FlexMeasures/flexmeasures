@@ -5,8 +5,8 @@ import pytz
 import pytest
 
 import numpy as np
-import pandas as pd
 from marshmallow import ValidationError
+import pandas as pd
 
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
 from flexmeasures.data.models.planning import Scheduler
