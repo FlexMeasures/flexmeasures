@@ -164,7 +164,6 @@ Use ``--max-users`` for active users, ``--max-assets`` for assets including sub-
 An unset quota is unlimited. To clear a quota, use ``--clear`` with its option name, for example ``--clear max-assets``.
 Deactivating a user frees a seat. Creating or reactivating an active user requires a free seat.
 New assets and client organisations are refused when their organisation has reached its quota.
-A plan with ``--max-clients 0`` also prevents granting consultancy roles.
 If an organisation has three assets and its quota drops to two, it keeps all three.
 It can add another asset once it owns fewer than two.
 
@@ -176,10 +175,9 @@ Platform administrators are subject to quotas too. They can raise a quota or ass
 
 .. warning:: Assigning a more restrictive plan to an existing organisation, or lowering quotas on its current plan,
              can leave its usage at or above the new limits.
-             Existing active users, assets (including sub-assets), client links and consultancy roles remain in place.
+             Existing active users, assets (including sub-assets) and client links stay in place.
              Adding or transferring assets or clients, and adding or reactivating users,
              can then be refused until usage falls below the relevant limit or the plan changes.
-             With ``--max-clients 0``, new clients and consultant roles are refused even if the organisation had none before.
              The plan tooltip on the organisation's page shows its current usage against each quota.
 
              Creating a plan does not assign it to any organisation.

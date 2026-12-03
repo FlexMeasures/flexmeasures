@@ -8,7 +8,7 @@ export function planQuotaWarnings(usage, limits) {
   ];
   for (const [key, label, action] of resources) {
     const limit = limits[key];
-    if (limit === null || usage[key] < limit || (key === "clients" && limit === 0 && usage[key] === 0)) continue;
+    if (limit === null || usage[key] < limit) continue;
     warnings.push(
       `This organisation has ${usage[key]} ${label}; the selected plan allows ${limit}. ` +
       `Existing ${label} will remain. ` +
@@ -16,9 +16,6 @@ export function planQuotaWarnings(usage, limits) {
         ? `No ${action} on this plan.`
         : `No more ${action} until usage is below ${limit}.`)
     );
-  }
-  if (limits.clients === 0) {
-    warnings.push("Existing consultancy roles remain, but new consultant roles cannot be granted and clients cannot be added on this plan.");
   }
   return warnings;
 }

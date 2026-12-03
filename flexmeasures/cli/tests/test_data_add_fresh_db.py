@@ -211,7 +211,7 @@ def test_edit_plan_clear_field(app, fresh_db):
     )
     check_command_ran_without_error(result)
     assert "organisations already on it immediately" in result.output
-    assert "new consultant roles cannot be granted" in result.output
+    assert "if they would exceed a quota." in result.output
 
     result = runner.invoke(edit_plan, ["--id", str(plan.id), "--max-users", "10"])
     check_command_ran_without_error(result)

@@ -92,46 +92,6 @@ def _old_target_id(obj, field: str) -> int | None:
     return foreign_key_history.deleted[0] if foreign_key_history.deleted else None
 
 
-def _enforce_consultancy_roles(session: Session) -> None:
-    """A plan with no clients cannot acquire consultancy privileges."""
-    for obj in session.new.union(session.dirty):
-        if isinstance(obj, Account):
-            role_history = inspect(obj).attrs.account_roles.history
-            if not role_history.added:
-                continue
-            roles = role_history.added
-            forbidden_role = "Consultancy"
-        elif isinstance(obj, User):
-            role_history = inspect(obj).attrs.flexmeasures_roles.history
-            moved = (
-                inspect(obj).attrs.account.history.has_changes()
-                or inspect(obj).attrs.account_id.history.has_changes()
-            )
-            if not role_history.added and not moved:
-                continue
-            roles = obj.flexmeasures_roles if moved else role_history.added
-            forbidden_role = "consultant"
-        else:
-            continue
-        if not any(role.name == forbidden_role for role in roles):
-            continue
-        if isinstance(obj, Account):
-            plan = _plan_for(obj, session)
-        else:
-            account_id = _target_id(obj, "account_id")
-            account = (
-                session.get(Account, account_id)
-                if account_id is not None
-                else obj.account
-            )
-            plan = _plan_for(account, session) if account is not None else None
-        if plan is not None and plan.max_clients == 0:
-            raise PlanQuotaExceeded(
-                "This organisation's plan does not allow consultancy privileges. "
-                "Ask an administrator to change the plan."
-            )
-
-
 def _plan_for(account: Account, session: Session) -> Plan | None:
     """Also resolve a plan ID on an account awaiting its first flush."""
     if inspect(account).attrs.plan.history.has_changes():
@@ -326,7 +286,6 @@ def _enforce_existing_account_quotas(
 @event.listens_for(Session, "before_flush")
 def enforce_plan_quotas(session: Session, flush_context, instances) -> None:
     """Apply plan constraints across ORM paths, including recursive asset copies."""
-    _enforce_consultancy_roles(session)
     additions, removals, new_account_additions = _pending_changes(session)
     if new_account_additions:
         _enforce_new_account_quotas(session, new_account_additions)

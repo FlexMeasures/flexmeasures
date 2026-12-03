@@ -298,7 +298,7 @@ def new_plan(
         **MsgStyle.SUCCESS,
     )
     if any(limit is not None for limit in (max_users, max_assets, max_clients)):
-        warn_plan_quota_restrictions(editing=False, zero_clients=max_clients == 0)
+        warn_plan_quota_restrictions(editing=False)
 
 
 @fm_add_data.command("account")

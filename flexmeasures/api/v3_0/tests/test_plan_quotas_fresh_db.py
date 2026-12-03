@@ -1,10 +1,11 @@
-"""Plan quota and consultancy restrictions through public API paths."""
+"""Plan quotas through public API and ORM paths."""
 
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
 import pytest
 from flask import url_for
+from flask_login import login_user
 from sqlalchemy import event, func, select
 from sqlalchemy.orm import Session
 from flexmeasures.data.services.plan_quotas import (
@@ -399,10 +400,8 @@ def test_zero_client_quota_rejects_client_creation(
     )
 
 
-@pytest.mark.parametrize(
-    "requesting_user", ["test_prosumer_user_2@seita.nl"], indirect=True
-)
-def test_zero_client_plan_rejects_consultancy_role_escalation(
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_zero_client_plan_allows_roles_to_serve_existing_clients(
     fresh_db,
     client,
     setup_roles_users_fresh_db,
@@ -410,14 +409,13 @@ def test_zero_client_plan_rejects_consultancy_role_escalation(
     requesting_user,
 ):
     account = setup_accounts_fresh_db["Prosumer"]
+    existing_client = setup_accounts_fresh_db["ConsultancyClient"]
+    existing_client.consultancy_account = account
+    fresh_db.session.commit()
     _assign_plan(fresh_db, account, max_clients=0)
     consultancy_role = fresh_db.session.scalar(
         select(AccountRole).where(AccountRole.name == "Consultancy")
     )
-    if consultancy_role is None:
-        consultancy_role = AccountRole(name="Consultancy")
-        fresh_db.session.add(consultancy_role)
-        fresh_db.session.commit()
 
     response = client.patch(
         url_for("AccountAPI:patch", id=account.id),
@@ -428,9 +426,8 @@ def test_zero_client_plan_rejects_consultancy_role_escalation(
             ]
         },
     )
-    assert response.status_code == 422, response.json
-    fresh_db.session.rollback()
-    assert all(role.name != "Consultancy" for role in account.account_roles)
+    assert response.status_code == 200, response.json
+    assert account.has_role("Consultancy")
 
     consultant_role = fresh_db.session.scalar(
         select(Role).where(Role.name == "consultant")
@@ -445,9 +442,15 @@ def test_zero_client_plan_rejects_consultancy_role_escalation(
             ]
         },
     )
+    assert response.status_code == 200, response.json
+    assert colleague.has_role("consultant")
+
+    login_user(colleague)
+    response = client.get(url_for("AccountAPI:get", id=existing_client.id))
+    assert response.status_code == 200, response.json
+    response = client.post(url_for("AccountAPI:post"), json={"name": "New client"})
     assert response.status_code == 422, response.json
-    fresh_db.session.rollback()
-    assert all(role.name != "consultant" for role in colleague.flexmeasures_roles)
+    assert "allows no client organisations" in response.json["message"]
 
 
 def test_relationship_transfers_cannot_bypass_destination_quotas(
@@ -479,7 +482,7 @@ def test_relationship_transfers_cannot_bypass_destination_quotas(
     fresh_db.session.rollback()
 
 
-def test_fk_only_user_creation_cannot_gain_consultant_role(
+def test_fk_only_user_creation_allows_consultant_role_on_zero_client_plan(
     fresh_db, setup_roles_users_fresh_db, setup_accounts_fresh_db
 ):
     prosumer = setup_accounts_fresh_db["Prosumer"]
@@ -490,16 +493,18 @@ def test_fk_only_user_creation_cannot_gain_consultant_role(
         username="new_consultant",
         password="test",
         fs_uniquifier="new-consultant-test-user",
+        active=True,
         account_id=prosumer.id,
         flexmeasures_roles=[consultant],
     )
     fresh_db.session.add(user)
 
-    with pytest.raises(PlanQuotaExceeded, match="consultancy privileges"):
-        fresh_db.session.flush()
+    fresh_db.session.commit()
+    assert user.account_id == prosumer.id
+    assert user.has_role("consultant")
 
 
-def test_existing_consultant_cannot_move_to_zero_client_plan(
+def test_existing_consultant_can_move_to_zero_client_plan(
     fresh_db, setup_roles_users_fresh_db, setup_accounts_fresh_db
 ):
     prosumer = setup_accounts_fresh_db["Prosumer"]
@@ -507,8 +512,9 @@ def test_existing_consultant_cannot_move_to_zero_client_plan(
     consultant = find_user_by_email("test_consultant@seita.nl")
     consultant.account_id = prosumer.id
 
-    with pytest.raises(PlanQuotaExceeded, match="consultancy privileges"):
-        fresh_db.session.flush()
+    fresh_db.session.commit()
+    assert consultant.account_id == prosumer.id
+    assert consultant.has_role("consultant")
 
 
 def test_changed_plan_id_is_enforced_before_flush(

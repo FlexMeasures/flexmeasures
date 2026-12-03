@@ -242,9 +242,7 @@ def edit_plan(
         and (getattr(plan, field) is None or updates[field] < getattr(plan, field))
     }
     if tightened_quotas:
-        warn_plan_quota_restrictions(
-            editing=True, zero_clients=tightened_quotas.get("max_clients") == 0
-        )
+        warn_plan_quota_restrictions(editing=True)
     AuditLog.add_records_for_plan_update(plan, updates)
     for field, value in updates.items():
         setattr(plan, field, value)
