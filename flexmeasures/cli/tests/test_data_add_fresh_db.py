@@ -1348,6 +1348,33 @@ def test_add_report_dry_run_saves_no_beliefs(
     assert _count_beliefs(fresh_db, report_sensor_id) == beliefs_before + 5
 
 
+def test_add_report_refuses_a_source_that_stores_no_reporter(
+    app, fresh_db, setup_dummy_data_fresh_db, tmp_path
+):
+    """A source no reporter can be set up from is named in an error, rather than crashing the command, and nothing is saved."""
+    from flexmeasures.cli.data_add import add_report
+    from flexmeasures.data.models.data_sources import DataSource
+
+    _, _, report_sensor_id, _ = setup_dummy_data_fresh_db
+    script = DataSource("a script, not a reporter", type="demo script")
+    fresh_db.session.add(script)
+    fresh_db.session.commit()
+    cli_input = _report_cli_input(
+        tmp_path, *setup_dummy_data_fresh_db[:2], report_sensor_id
+    )
+    del cli_input["reporter"]
+    del cli_input["config"]
+    cli_input["source"] = script.id
+    beliefs_before = _count_beliefs(fresh_db, report_sensor_id)
+
+    result = app.test_cli_runner().invoke(add_report, to_flags(cli_input))
+
+    assert result.exit_code == 1
+    assert not isinstance(result.exception, AttributeError), result.exception
+    assert f"No reporter can be set up from data source {script.id}" in result.output
+    assert _count_beliefs(fresh_db, report_sensor_id) == beliefs_before
+
+
 def test_add_report_rejects_dry_run_as_job(app, setup_dummy_data_fresh_db):
     """A dry run cannot be queued, because its results would never reach the user."""
     from flexmeasures.cli.data_add import add_report
@@ -1764,6 +1791,34 @@ def test_add_toy_account_shell_vars_output(app, fresh_db):
         "FM_TOY_SOLAR_ASSET_ID",
         "FM_TOY_SOLAR_SENSOR_ID",
     }.issubset(shell_vars.keys())
+
+
+def test_add_reporter_toy_account_shell_vars_output(app, fresh_db):
+    """The reporter toy account names its cost sensors and its reporter's data source,
+    so the reporter tutorial needs no IDs that depend on what was made before."""
+    from flexmeasures.cli.data_add import add_toy_account
+    from flexmeasures.data.models.data_sources import DataSource
+
+    runner = app.test_cli_runner()
+    result = runner.invoke(add_toy_account, ["--kind", "reporter", "--shell-vars"])
+
+    check_command_ran_without_error(result)
+
+    shell_vars = dict(
+        line.split("=", 1)
+        for line in result.output.splitlines()
+        if line.startswith("FM_TOY_")
+    )
+
+    for name in ["Inflexible", "Breakable", "Shiftable"]:
+        sensor = fresh_db.session.get(
+            Sensor, int(shell_vars[f"FM_TOY_PROCESS_{name.upper()}_COST_SENSOR_ID"])
+        )
+        assert sensor.name == f"costs ({name})"
+    source = fresh_db.session.get(
+        DataSource, int(shell_vars["FM_TOY_PROFIT_OR_LOSS_REPORTER_SOURCE_ID"])
+    )
+    assert source.model == "ProfitOrLossReporter"
 
 
 @pytest.mark.parametrize("storage_power_capacity", ["sensor", "quantity", None])
