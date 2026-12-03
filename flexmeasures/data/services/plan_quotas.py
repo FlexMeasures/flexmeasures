@@ -21,6 +21,12 @@ QUOTAS = {
 }
 
 
+PLAN_QUOTA_CHANGE_EFFECT = (
+    "Existing users, assets (including sub-assets) and client links stay in place. "
+    "FlexMeasures refuses additions or reactivations that would exceed a quota."
+)
+
+
 class PlanQuotaExceeded(Exception):
     """An organisation's plan prevents an operation."""
 
@@ -43,23 +49,40 @@ def get_plan_usage(
     return usage
 
 
-def _quota_error(label: str, limit: int, current: int) -> PlanQuotaExceeded:
-    if limit == 0:
-        # "At most 0" reads oddly, and a usage of 0 is not worth reporting.
-        message = f"This organisation's plan allows no {label}."
-        if current:
-            message += f" It currently has {current}."
-        return PlanQuotaExceeded(f"{message} Ask an administrator to change the plan.")
+def _quota_usage_message(plan: str, label: str, limit: int, current: int) -> str:
+    allowance = f"at most {limit}" if limit else "no"
     resource = label.removesuffix("s") if limit == 1 else label
+    message = f"{plan} allows {allowance} {resource}."
+    if limit or current:
+        message += f" The organisation has {current}."
+    return message
+
+
+def get_plan_quota_warning(plan: Plan, usage: Mapping[str, int]) -> str:
+    """Explain what the selected plan would restrict at the organisation's current usage."""
+    warnings = []
+    for resource, (label, _, _, limit_field) in QUOTAS.items():
+        limit = getattr(plan, limit_field)
+        current = usage[resource]
+        if limit is not None and current >= limit:
+            warnings.append(
+                _quota_usage_message("The selected plan", label, limit, current)
+            )
+    if warnings:
+        warnings.append(PLAN_QUOTA_CHANGE_EFFECT)
+    return "\n".join(warnings)
+
+
+def _quota_error(label: str, limit: int, current: int) -> PlanQuotaExceeded:
+    message = _quota_usage_message("This organisation's plan", label, limit, current)
+    if limit == 0:
+        return PlanQuotaExceeded(f"{message} Ask an administrator to change the plan.")
     remedy = {
         "active users": "Deactivate another user or ask an administrator to change the plan.",
         "assets": "Remove or transfer assets, or ask an administrator to change the plan.",
         "client organisations": "Ask an administrator to unlink clients or change the plan.",
     }[label]
-    return PlanQuotaExceeded(
-        f"This organisation's plan allows at most {limit} {resource}. "
-        f"It currently has {current}. {remedy}"
-    )
+    return PlanQuotaExceeded(f"{message} {remedy}")
 
 
 def _target_id(obj, field: str) -> int | None:

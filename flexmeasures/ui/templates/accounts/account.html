@@ -213,17 +213,14 @@
                   <div class="form-group">
                     <div class="col-md-3">
                       <label for="plan_id" class="control-label">Plan</label>
-                      <select class="form-select" id="plan_id" name="plan_id"
-                        data-users="{{ plan_usage.users }}" data-assets="{{ plan_usage.assets }}" data-clients="{{ plan_usage.clients }}">
+                      <select class="form-select" id="plan_id" name="plan_id">
                         <option value="" {% if not account.plan_id %}selected{% endif %}>
                           No plan (server defaults apply)
                         </option>
                         {% for plan in plans %}
                         <option
                           value="{{ plan.id }}"
-                          data-max-users="{{ plan.max_users if plan.max_users is not none else '' }}"
-                          data-max-assets="{{ plan.max_assets if plan.max_assets is not none else '' }}"
-                          data-max-clients="{{ plan.max_clients if plan.max_clients is not none else '' }}"
+                          data-quota-warning="{{ plan_quota_warnings[plan.id] }}"
                           {% if plan.id == account.plan_id %}selected{% endif %}
                         >
                           {{ plan.name }}{% if plan.legacy %} (legacy){% endif %}

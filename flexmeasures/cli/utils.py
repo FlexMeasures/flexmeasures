@@ -18,7 +18,10 @@ from click_default_group import DefaultGroup
 from marshmallow import fields
 
 from flexmeasures.data.schemas.utils import MarshmallowClickMixin
-from flexmeasures.data.services.plan_quotas import PlanQuotaExceeded
+from flexmeasures.data.services.plan_quotas import (
+    PLAN_QUOTA_CHANGE_EFFECT,
+    PlanQuotaExceeded,
+)
 from flexmeasures.utils.time_utils import get_most_recent_hour, get_timezone
 from flexmeasures.utils.validation_utils import (
     validate_color_hex,
@@ -49,9 +52,7 @@ def warn_plan_quota_restrictions(*, editing: bool) -> None:
         else "Assigning this plan can put an organisation at or above its quotas."
     )
     click.secho(
-        f"Warning: {prefix} Existing users, assets (including sub-assets) and client "
-        "organisations remain, but additions or user reactivations are blocked "
-        "if they would exceed a quota.",
+        f"Warning: {prefix} {PLAN_QUOTA_CHANGE_EFFECT}",
         **MsgStyle.WARN,
     )
 
