@@ -812,6 +812,53 @@ def test_the_hover_marker_goes_to_the_draft_point_nearest_the_pointer(assert_js)
         """)
 
 
+def test_one_hover_marker_shows_while_moving_along_the_draft_values(
+    assert_js, echarts_available
+):
+    """Moving the pointer along the dashed draft values line moves its hover marker, rather than leaving a trail of markers until the pointer leaves the chart.
+
+    The draft values line has no symbols of its own, so ECharts adds one for each highlighted point, which only a downplay of that point removes.
+    """
+    assert_js(LOAD_ECHARTS + """
+        const { renderFastChart } = await import("/js/fast-chart.js?draft-hover-trail");
+        const container = document.createElement("div");
+        container.id = "draft-hover-trail";
+        container.style.cssText = "width: 1000px; height: 500px;";
+        document.body.appendChild(container);
+        const start = Date.parse("2026-01-01T00:00:00Z");
+        const hour = 3600000;
+        const rows = [0, 1, 2, 3, 4, 5, 6, 7].map((i) => ({
+            event_start: start + i * hour, event_value: 10, belief_horizon: 0,
+            sensor: {id: 1, name: "Power", unit: "kW", event_resolution: hour},
+            source: {id: 1, name: "Meter"},
+        }));
+        const draftValues = [1, 2, 3, 4, 5, 6].map((h) => ({start: new Date(start + h * hour), end: new Date(start + (h + 1) * hour), value: 50}));
+        renderFastChart(container.id, rows, {
+            chartType: "line", groupSpec: [{title: "One", sensorIds: [1]}], timeWindow: {start, end: start + 8 * hour}, draftValues,
+        });
+        const chart = echarts.getInstanceByDom(container);
+        const draftIndex = chart.getOption().series.findIndex((s) => s.name === "Draft values");
+        check("the chart draws the draft values", draftIndex >= 0, draftIndex);
+        const markers = () => {
+            const data = chart.getModel().getSeriesByIndex(draftIndex).getData();
+            let n = 0;
+            for (let i = 0; i < data.count(); i++) if (data.getItemGraphicEl(i)) n++;
+            return n;
+        };
+        const target = container.querySelector("canvas");
+        const rect = container.getBoundingClientRect();
+        const moveTo = async (hours) => {
+            const [x, y] = chart.convertToPixel({xAxisIndex: 0, yAxisIndex: 0}, [start + hours * hour, 50]);
+            target.dispatchEvent(new MouseEvent("mousemove", {clientX: rect.left + x, clientY: rect.top + y, bubbles: true}));
+            await new Promise((resolve) => setTimeout(resolve, 150));
+        };
+        await moveTo(1.2);
+        eq("hovering a draft value shows its marker", markers(), 1);
+        for (const hours of [1.8, 2.2, 3.2, 4.8, 5.2]) await moveTo(hours);
+        eq("moving along the line keeps one marker", markers(), 1);
+    """)
+
+
 def test_drawing_room_reaches_an_empty_plot(assert_js):
     """The room to draw in stretches the y-axis, also on a plot without any values yet, where ECharts ignores function-valued bounds."""
     assert_js("""

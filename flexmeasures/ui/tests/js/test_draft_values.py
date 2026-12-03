@@ -567,3 +567,32 @@ def test_drawing_on_the_chart_makes_draft_values(assert_js):
         target.dispatchEvent(new CustomEvent("chartdrawmodeended"));
         check("another chart tool ends drawing too", !panel.drawing && button("draw").textContent === "Draw on chart", "");
         """)
+
+
+def test_stop_drawing_is_highlighted_while_drawing(assert_js):
+    """While drawing, the toggle (then reading Stop drawing) is highlighted in the secondary colour (FlexMeasures mango), and no longer once drawing stops."""
+    assert_js(PANEL + """
+        document.documentElement.style.setProperty("--secondary-color", "#f1a122");
+        document.documentElement.style.setProperty("--secondary-transparent", "rgba(241, 161, 34, 0.2)");
+        document.documentElement.style.setProperty("--black", "#000");
+        await new Promise((resolve, reject) => {
+            const link = document.createElement("link");
+            link.rel = "stylesheet";
+            link.href = "/css/flexmeasures.css";
+            link.onload = resolve;
+            link.onerror = () => reject(new Error("could not load flexmeasures.css"));
+            document.head.appendChild(link);
+        });
+        const look = () => {
+            const style = getComputedStyle(button("draw"));
+            return [style.backgroundColor, style.animationName];
+        };
+        const [background] = look();
+        check("not highlighted before drawing", background !== "rgb(241, 161, 34)", background);
+        button("draw").click();
+        await Promise.resolve();
+        eq("highlighted in mango, with a pulse, while drawing", look(), ["rgb(241, 161, 34)", "draft-draw-pulse"]);
+        button("draw").click();
+        await Promise.resolve();
+        eq("and no longer once drawing stops", look(), [background, "none"]);
+        """)
