@@ -8,6 +8,7 @@ API change log
 v3.0-38 | December xx, 2026
 """"""""""""""""""""""""""""
 
+- A storage flex-model without ``soc-min`` gets a lower bound of 0 again, as it did before FlexMeasures v1.0.0.
 - Fixed: when a sequential schedule (triggered with ``"sequential": true`` on `/assets/(id)/schedules/trigger <../api/v3_0.html#post--api-v3_0-assets-id-schedules-trigger>`_ (POST)) cannot schedule one of its devices, and the scheduler defines no fallback scheduler, the job whose id was returned now reaches a terminal failed state, rather than staying deferred indefinitely. ``GET /api/v3_0/jobs/<uuid>`` answers such a job with ``422 Unprocessable Entity``, a ``FAILED`` status and a ``message`` naming the device that could not be scheduled, the devices that were consequently not scheduled either, and the devices that were scheduled before it; ``GET /sensors/<id>/schedules/<uuid>`` answers with ``UNKNOWN_SCHEDULE`` and the same reason.
 - ``POST /api/v3_0/sensors`` and ``PATCH /api/v3_0/sensors/<id>`` validate the sensor attribute ``cell-method`` (``sum``, ``mean``, ``maximum``, ``minimum`` or ``point``), and refuse misspellings of its name such as ``cell_method``. ``POST /api/v3_0/sensors/data`` resamples by ``cell-method`` in any unit: ``sum`` is split and summed, ``mean`` repeated and averaged, ``maximum`` and ``minimum`` repeated and aggregated by maximum or minimum, and ``point`` repeated, keeping the last value per interval.
 - ``POST /api/v3_0/sensors/data`` records values posted at another resolution than the sensor's in the right amounts, depending on the sensor attribute ``cell-method`` (following the CF conventions' cell methods):
@@ -38,6 +39,7 @@ v3.0-38 | December xx, 2026
 - `POST /assets/(id)/automations/(id)/trigger <../api/v3_0.html#post--api-v3_0-assets-id-automations-automation-id-trigger>`_ answers ``403`` with the same ``reason`` and ``refusal`` when the user the automation runs as may not run it.
 - Automation responses include ``runs-as``, the user whose access every run checks (null for an automation set up through the CLI).
 - `GET /assets/(id)/automations/(id) <../api/v3_0.html#get--api-v3_0-assets-id-automations-automation-id>`_ answers anyone who may read the asset, also where the automation involves a sensor they may not read; such a sensor is listed with its ID only, with ``readable`` false.
+- ``GET /api/v3_0/sources`` accepts ``data-generator``, listing only the sources whose data generator is of the named class or a subclass of it, matched case-insensitively, whatever their type: ``data-generator=AggregatorReporter`` lists the sums, also those saved as forecasts, and ``data-generator=Reporter`` every report. A name that is neither an installed data generator nor the model of a source the user can list, such as a typo, is refused with a ``422``.
 
 v3.0-37 | November 29, 2026
 """"""""""""""""""""""""""""

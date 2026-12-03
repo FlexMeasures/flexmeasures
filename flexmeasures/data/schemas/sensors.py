@@ -1079,7 +1079,7 @@ class SensorDataFileSchema(SensorDataFileDescriptionSchema):
         belief_time_measured_instantly = fields.pop("belief_time_measured_instantly")
         belief_time = fields.pop("prior", None)
         if belief_time is None and not belief_time_measured_instantly:
-            belief_time = pd.Timestamp.utcnow()
+            belief_time = pd.Timestamp.now("UTC")
 
         errors = {}
         for i, file in enumerate(files):

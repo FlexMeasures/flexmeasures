@@ -63,6 +63,7 @@ from flexmeasures.utils.calculations import (
 )
 from flexmeasures.utils.time_utils import get_max_planning_horizon
 from flexmeasures.utils.time_utils import determine_minimum_resampling_resolution
+from flexmeasures.utils.time_utils import to_calendar_offset
 from flexmeasures.utils.unit_utils import (
     ur,
     convert_units,
@@ -374,6 +375,8 @@ class MetaStorageScheduler(Scheduler):
                     soc_at_start[d0] = resolved_soc_at_start
             soc_targets[d0] = stock_model.get("soc_targets")
             soc_min[d0] = stock_model.get("soc_min")
+            if soc_min[d0] is None and soc_at_start[d0] is not None:
+                soc_min[d0] = default_soc_min(stock_model)
             soc_max[d0] = stock_model.get("soc_max")
             soc_minima[d0] = stock_model.get("soc_minima")
             soc_maxima[d0] = stock_model.get("soc_maxima")
@@ -1009,7 +1012,7 @@ class MetaStorageScheduler(Scheduler):
                     penalty = tiny_price_slope
                 else:
                     # Constant penalty
-                    penalty = tiny_price_slope.iloc[0][0]
+                    penalty = tiny_price_slope.iloc[0, 0]
                 commitment = StockCommitment(
                     name=f"prefer a full storage {d} sooner",
                     quantity=(soc_max[d] - soc_at_start[d])
@@ -1644,7 +1647,7 @@ class MetaStorageScheduler(Scheduler):
             if len(all_stock_delta) > 0:
                 all_stock_delta = pd.concat(all_stock_delta, axis=1)
 
-                device_constraints[d]["stock delta"] = all_stock_delta.sum(1)
+                device_constraints[d]["stock delta"] = all_stock_delta.sum(axis=1)
                 device_constraints[d]["stock delta"] *= timedelta(hours=1) / resolution
 
             # Let the scheduler leave part of a forecast soc-usage or soc-gain unapplied, at a price,
@@ -4377,14 +4380,14 @@ class StorageScheduler(MetaStorageScheduler):
         if self.resolution is None:
             storage_schedule = {
                 sensor: storage_schedule[sensor]
-                .resample(sensor.event_resolution)
+                .resample(to_calendar_offset(sensor.event_resolution))
                 .mean()
                 for sensor in storage_schedule.keys()
                 if sensor is not None
             }
             consumption_production_schedule = {
                 sensor: consumption_production_schedule[sensor]
-                .resample(sensor.event_resolution)
+                .resample(to_calendar_offset(sensor.event_resolution))
                 .mean()
                 for sensor in consumption_production_schedule.keys()
             }
@@ -4693,6 +4696,21 @@ def build_device_soc_values(
     ) - soc_at_start * (timedelta(hours=1) / resolution)
 
     return device_values
+
+
+def default_soc_min(stock_model: dict) -> float | None:
+    """Return the lower SoC bound to assume for a stock whose flex-model sets no ``soc-min``.
+
+    An energy stock cannot hold less than nothing, so its default lower bound is 0.
+    That reasoning only holds for energy (and shares of a capacity):
+    once fill levels may come in other units (see issue #2847), such as degrees Celsius for a freezer,
+    0 is no longer a physical boundary, and this function should return ``None`` for those units.
+    For now, all stocks are converted to MWh, so the default is always 0.
+
+    :param stock_model: The deserialized flex-model entry that holds the stock's SoC parameters.
+    :returns:           The default lower bound in the stock's unit (currently MWh), or ``None`` for no lower bound.
+    """
+    return 0.0
 
 
 def add_storage_constraints(
