@@ -39,7 +39,7 @@ from flexmeasures.data.models.time_series import TimedBelief
                 repeat="daily",
                 until="2026-10-26",
             ),
-            1000,
+            1,  # the dry run gives the values in the sensor's unit, too
         ),
         # A Saturday pattern on workdays: the pattern itself is not saved.
         (
@@ -92,6 +92,7 @@ def test_post_repeated_values_as_dry_run_says(
     assert response.status_code == 200
     # The report comes with the saved values too, and says the same.
     assert response.json["report"] == dry_run.json["report"]
+    assert {chunk["unit"] for chunk in dry_run.json["data"]} == {"kWh"}
 
     previewed = pd.concat(
         [
@@ -119,3 +120,88 @@ def test_post_repeated_values_as_dry_run_says(
     assert list(saved.values) == pytest.approx(
         list(previewed.sort_index().values * factor)
     )
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_supplier_user_4@seita.nl"], indirect=True
+)
+def test_repeat_after_splitting_by_cell_method(
+    client, fresh_db, setup_api_fresh_test_data, requesting_user
+):
+    """An hourly 4 kWh posted to a quarter-hourly meter (``cell-method: sum``) is split into 1 kWh per quarter-hour before it is repeated, in a dry run as in what is saved."""
+    sensor = Sensor(
+        name="meter",
+        unit="kWh",
+        event_resolution=timedelta(minutes=15),
+        timezone="Europe/Amsterdam",
+        attributes={"cell-method": "sum"},
+        generic_asset=setup_api_fresh_test_data["some gas sensor"].generic_asset,
+    )
+    fresh_db.session.add(sensor)
+    fresh_db.session.commit()
+    url = url_for("SensorAPI:post_data", id=sensor.id)
+    body = dict(
+        start="2026-11-02T06:00+01:00",
+        duration="PT1H",
+        values=[4],
+        unit="kWh",
+        repeat="daily",
+        until="2026-11-03",
+    )
+
+    dry_run = client.post(url, json={**body, "dry-run": True})
+    assert dry_run.status_code == 200
+    previewed = [v for chunk in dry_run.json["data"] for v in chunk["values"]]
+    assert [v for v in previewed if v is not None] == [1] * 8
+    assert dry_run.json["data"][0]["unit"] == "kWh"
+
+    response = client.post(url, json=body)
+    assert response.status_code == 200
+    beliefs = fresh_db.session.scalars(
+        select(TimedBelief).filter(TimedBelief.sensor_id == sensor.id)
+    ).all()
+    assert sorted(b.event_value for b in beliefs) == [1] * 8
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_supplier_user_4@seita.nl"], indirect=True
+)
+def test_dry_run_sums_finer_values_by_cell_method(
+    client, fresh_db, setup_api_fresh_test_data, requesting_user
+):
+    """Quarter-hourly kWh posted to an hourly meter (``cell-method: sum``) show in a dry run as the hourly sums that would be saved."""
+    sensor = Sensor(
+        name="hourly meter",
+        unit="kWh",
+        event_resolution=timedelta(hours=1),
+        timezone="Europe/Amsterdam",
+        attributes={"cell-method": "sum"},
+        generic_asset=setup_api_fresh_test_data["some gas sensor"].generic_asset,
+    )
+    fresh_db.session.add(sensor)
+    fresh_db.session.commit()
+    url = url_for("SensorAPI:post_data", id=sensor.id)
+    body = dict(
+        start="2026-11-02T06:00+01:00",
+        duration="PT2H",
+        values=[1, 1, 1, 1, 2, 2, 2, 2],
+        unit="kWh",
+    )
+
+    dry_run = client.post(url, json={**body, "dry-run": True})
+    assert dry_run.status_code == 200
+    assert dry_run.json["data"] == [
+        dict(
+            start="2026-11-02T06:00:00+01:00",
+            duration="PT2H",
+            values=[4, 8],
+            unit="kWh",
+        )
+    ]
+
+    response = client.post(url, json=body)
+    assert response.status_code == 200
+    beliefs = fresh_db.session.scalars(
+        select(TimedBelief).filter(TimedBelief.sensor_id == sensor.id)
+    ).all()
+    assert sorted(b.event_value for b in beliefs) == [4, 8]
