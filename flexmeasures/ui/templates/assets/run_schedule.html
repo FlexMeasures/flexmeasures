@@ -66,11 +66,11 @@
                                     <option value="kWh">kWh</option><option value="MWh">MWh</option>
                                 </select>
                             </div>
-                            <small class="text-muted">Only set this for storage devices. Suggested readings are at most one week old; check their timestamp.</small>
+                            <small class="text-muted">Only set this for storage devices. Check the timestamp before using a historical reading.</small>
                             <small data-role="soc-assumption" class="text-warning d-none d-block"></small>
                         </div>
                         <div class="form-check mb-3">
-                            <input id="scheduleForce" data-role="force" class="form-check-input" type="checkbox">
+                            <input id="scheduleForce" data-role="force" class="form-check-input" type="checkbox" checked>
                             <label for="scheduleForce" class="form-check-label">Force a new job, even if this schedule was already requested</label>
                         </div>
                     </fieldset>

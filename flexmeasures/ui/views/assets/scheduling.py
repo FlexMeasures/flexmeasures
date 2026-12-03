@@ -12,7 +12,11 @@ from flask_security import current_user
 from flexmeasures.data import db
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.models.user import Account
-from flexmeasures.data.models.planning.storage import storage_asset_types
+from flexmeasures.data.models.planning.storage import (
+    nearest_soc_belief,
+    soc_lookup_radius,
+    storage_asset_types,
+)
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
 from flexmeasures.data.schemas.units import QuantityField
 from flexmeasures.ui.utils.auth_utils import user_can_access
@@ -135,7 +139,7 @@ def schedule_options(asset, start_time, end_time):
         if last_end is not None and last_end < end_time:
             price_ends_at = last_end.isoformat()
     power_sensors = [
-        sensor_option(sensor)
+        sensor
         for sensor in asset.sensors
         if sensor.measures_power and user_can_access(sensor, "read")
     ]
@@ -148,8 +152,24 @@ def schedule_options(asset, start_time, end_time):
                 prices.append(sensor_option(sensor))
                 if len(prices) == 10:
                     break
-    soc_sensors = soc_options(asset, start_time)
+    lookup_radius = (
+        soc_lookup_radius(power_sensors[0].event_resolution)
+        if len(power_sensors) == 1
+        else None
+    )
+    soc_sensors = soc_options(asset, start_time, lookup_radius)
     model = asset.flex_model
+    configured_soc = model.get("state-of-charge")
+    configured_soc_sensor = (
+        configured_soc.get("sensor") if isinstance(configured_soc, dict) else None
+    )
+    configured_soc_available = configured_soc is not None and (
+        configured_soc_sensor is None
+        or any(
+            option["id"] == configured_soc_sensor and option["sensor_usable"]
+            for option in soc_sensors
+        )
+    )
     capacity, capacity_kw, capacity_source = power_capacity_option(model, context)
     try:
         soc_max = QuantityField("kWh", return_magnitude=True).deserialize(
@@ -158,7 +178,7 @@ def schedule_options(asset, start_time, end_time):
     except ValidationError:
         soc_max = None
     return dict(
-        power_sensors=power_sensors,
+        power_sensors=[sensor_option(sensor) for sensor in power_sensors],
         price_sensors=prices,
         consumption_price=consumption_price,
         consumption_price_sensor=consumption_price_sensor,
@@ -171,15 +191,11 @@ def schedule_options(asset, start_time, end_time):
         is_storage=asset.asset_type.name in storage_asset_types,
         soc_sensors=soc_sensors,
         soc_max=soc_max,
-        configured_soc_sensor=(
-            model.get("state-of-charge", {}).get("sensor")
-            if isinstance(model.get("state-of-charge"), dict)
-            else None
-        ),
+        configured_soc_sensor=configured_soc_sensor,
         requires_soc=(
             asset.asset_type.name in storage_asset_types
             and model.get("soc-at-start") is None
-            and model.get("state-of-charge") is None
+            and not configured_soc_available
         ),
         timezone=asset.timezone,
         can_save=user_can_access(asset, "edit-flex-config"),
@@ -187,8 +203,8 @@ def schedule_options(asset, start_time, end_time):
     )
 
 
-def soc_options(asset, start_time):
-    """Offer readable state-of-charge snapshots at or before the start."""
+def soc_options(asset, start_time, lookup_radius):
+    """Offer nearby SoC sensor readings or older snapshots for manual use."""
     soc_sensors = []
     configured_soc = asset.flex_model.get("state-of-charge")
     configured_id = (
@@ -206,40 +222,55 @@ def soc_options(asset, start_time):
             or not (sensor.measures_energy or sensor.unit == "%")
         ):
             continue
-        belief = db.session.scalars(
-            select(TimedBelief)
-            .where(
-                TimedBelief.sensor_id == sensor.id,
-                TimedBelief.event_start >= start_time - timedelta(days=7),
-                TimedBelief.event_start <= start_time,
-            )
-            .order_by(TimedBelief.event_start.desc(), TimedBelief.belief_horizon.asc())
-            .limit(1)
-        ).first()
-        if belief is not None and isfinite(belief.event_value):
-            value = belief.event_value
-            unit = sensor.unit
-            if unit == "%":
-                try:
-                    maximum = QuantityField("kWh", return_magnitude=True).deserialize(
-                        asset.flex_model.get("soc-max")
-                    )
-                except ValidationError:
-                    continue
-                if not isfinite(maximum) or maximum <= 0:
-                    continue
-                value = value / 100 * maximum
-                unit = "kWh"
-            option = sensor_option(sensor)
-            option["unit"] = unit
-            soc_sensors.append(
-                dict(
-                    **option,
-                    value=value,
-                    event_start=belief.event_start.astimezone(
-                        ZoneInfo(sensor.timezone)
-                    ).isoformat(),
-                    timezone=sensor.timezone,
+        recent = (
+            nearest_soc_belief(sensor, start_time, lookup_radius)
+            if lookup_radius is not None
+            else None
+        )
+        if recent is not None and isfinite(recent["event_value"]):
+            value, event_start = recent["event_value"], recent["event_start"]
+            sensor_usable = True
+        else:
+            historical = db.session.scalars(
+                select(TimedBelief)
+                .where(
+                    TimedBelief.sensor_id == sensor.id,
+                    TimedBelief.event_start >= start_time - timedelta(days=7),
+                    TimedBelief.event_start <= start_time,
                 )
+                .order_by(
+                    TimedBelief.event_start.desc(), TimedBelief.belief_horizon.asc()
+                )
+                .limit(1)
+            ).first()
+            if historical is None or not isfinite(historical.event_value):
+                continue
+            value, event_start = historical.event_value, historical.event_start
+            sensor_usable = False
+
+        unit = sensor.unit
+        if unit == "%":
+            try:
+                maximum = QuantityField("kWh", return_magnitude=True).deserialize(
+                    asset.flex_model.get("soc-max")
+                )
+            except ValidationError:
+                continue
+            if not isfinite(maximum) or maximum <= 0:
+                continue
+            value = value / 100 * maximum
+            unit = "kWh"
+        option = sensor_option(sensor)
+        option["unit"] = unit
+        soc_sensors.append(
+            dict(
+                **option,
+                value=value,
+                event_start=event_start.astimezone(
+                    ZoneInfo(sensor.timezone)
+                ).isoformat(),
+                timezone=sensor.timezone,
+                sensor_usable=sensor_usable,
             )
+        )
     return soc_sensors

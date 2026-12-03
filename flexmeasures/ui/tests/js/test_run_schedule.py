@@ -61,7 +61,7 @@ OPTIONS = """
         requires_soc: true, is_storage: true, soc_min: null,
         price_sensors: [{id: 12, name: "Day-ahead", unit: "EUR/MWh", url: "/sensors/12"}],
         soc_sensors: [{id: 13, name: "Battery charge", value: 4.5, unit: "kWh",
-                       event_start: "2026-10-14T09:00:00+02:00", timezone: "Europe/Amsterdam"}],
+                       event_start: "2026-10-14T09:00:00+02:00", timezone: "Europe/Amsterdam", "sensor-usable": true}],
         warnings: [], can_save: true,
     };
     const open = () => root.dispatchEvent(new Event("show.bs.modal"));
@@ -224,13 +224,13 @@ def test_run_payload_completion_and_explicit_persistence(assert_js):
         field("soc-source").value = "13";
         change("soc-source");
         check("a selected reading disables manual SoC", field("soc").disabled);
-        field("force").checked = true;
+        check("fresh jobs are selected by default", field("force").checked);
         submit();
         check("inputs lock during execution", field("inputs").disabled);
         const payload = JSON.parse(requests[1].options.body);
         eq("duration is elapsed time", payload.duration, "PT7200S");
         eq("browser-local time becomes UTC", payload.start, "2026-10-14T08:00:00.000Z");
-        eq("explicit force flag is sent", payload["force-new-job-creation"], true);
+        eq("new job flag is sent", payload["force-new-job-creation"], true);
         eq("price belongs to flex-context", payload["flex-context"], {"consumption-price": {sensor: 12}});
         eq("device overrides carry units", payload["flex-model"], [
             {sensor: 7, "power-capacity": "10 kW", "soc-min": "0 kWh", "state-of-charge": {sensor: 13}}
@@ -251,6 +251,7 @@ def test_run_payload_completion_and_explicit_persistence(assert_js):
         check("save is offered after success", !field("save-group").classList.contains("d-none"));
         check("save prompt names this asset", field("save-summary").textContent.includes("on this asset"));
         check("save prompt names permanent flex-model", field("save-summary").textContent.includes("in flex-model"));
+        check("save prompt includes the minimum SoC", field("save-summary").textContent.includes("Minimum state of charge of 0 kWh"));
         eq("success does not save automatically", requests.length, 4);
         field("save").click();
         eq("save reads current asset first", requests[4].url, "/api/v3_0/assets/3");
@@ -259,7 +260,7 @@ def test_run_payload_completion_and_explicit_persistence(assert_js):
         const saved = JSON.parse(requests[5].options.body);
         eq("price is saved in flex-context", JSON.parse(saved.flex_context), {"consumption-price": {sensor: 12}});
         eq("device settings are saved in flex-model", JSON.parse(saved.flex_model),
-            {"power-capacity": "10 kW", "state-of-charge": {sensor: 13}});
+            {"power-capacity": "10 kW", "soc-min": "0 kWh", "state-of-charge": {sensor: 13}});
         await answer({message: "Saved"});
         await answer({...available, consumption_price: {sensor: 12}, power_capacity: "10 kW"});
         check("saved defaults are acknowledged", notices.some(item => item[0].includes("Defaults saved")));
@@ -305,16 +306,26 @@ def test_missing_soc_reading_prefills_a_changeable_assumption(assert_js):
     """)
 
 
-def test_old_soc_reading_warns_without_disabling_sensor_choice(assert_js):
-    assert_js(modal_setup() + OPTIONS + """
-        field("start").value = "2026-10-16T10:00";
+def test_stale_soc_reading_warns_and_is_sent_as_starting_value(assert_js):
+    assert_js(
+        modal_setup() + OPTIONS + """
+        field("start").value = "2026-10-14T11:00";
         open();
-        await answer(available);
+        await answer({...available, soc_sensors: [{...available.soc_sensors[0], "sensor-usable": false}]});
+        chooseDefaults();
         field("soc-source").value = "13";
         change("soc-source");
-        check("older reading is identified", !field("soc-age-warning").classList.contains("d-none"));
+        const warning = field("soc-age-warning");
+        check("a reading outside the scheduler window is identified", !warning.classList.contains("d-none"));
+        check("warning includes the reading timestamp", warning.textContent.includes("2026-10-14T09:00:00+02:00"));
         check("reading shows the sensor timezone", field("soc-source").options[1].textContent.includes("Europe/Amsterdam"));
-    """)
+        submit();
+        const model = JSON.parse(requests[1].options.body)["flex-model"][0];
+        eq("the historical energy becomes the starting value", model["soc-at-start"], "4.5 kWh");
+        eq("a historical reading does not ask the scheduler to look up that sensor", model["state-of-charge"], undefined);
+    """,
+        timezone="Europe/Amsterdam",
+    )
 
 
 def test_inherited_capacity_is_visible_and_can_be_overridden(assert_js):
@@ -428,7 +439,7 @@ def test_existing_defaults_are_preserved_and_period_edits_require_lookup(assert_
         const payload = JSON.parse(requests[2].options.body);
         eq("configured price is inherited", payload["flex-context"], undefined);
         eq("configured device defaults are inherited", payload["flex-model"], [{sensor: 7}]);
-        eq("repeat job is opt-in", payload["force-new-job-creation"], false);
+        eq("a new job is the default", payload["force-new-job-creation"], true);
         await answer({message: "Validation failed"}, 422);
     """)
 

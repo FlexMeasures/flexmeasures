@@ -138,7 +138,7 @@ def test_existing_apis_create_demo_prices_and_save_chosen_defaults(
     assert asset.flex_model["soc-max"] == "20 kWh"
 
 
-def test_suggestions_use_requested_period_and_latest_soc(
+def test_suggestions_use_requested_period_and_nearest_soc(
     db, client, schedule_assets, setup_sources, as_admin
 ):
     asset = schedule_assets["test_battery"]
@@ -191,6 +191,59 @@ def test_suggestions_use_requested_period_and_latest_soc(
     assert empty_price.id not in [s["id"] for s in data["price-sensors"]]
     assert data["soc-sensors"][0]["value"] == 5
     assert data["soc-sensors"][0]["event-start"] == START.isoformat()
+    assert data["soc-sensors"][0]["sensor-usable"] is True
+
+
+@pytest.mark.parametrize(
+    ("reading_offset", "sensor_usable"),
+    [
+        (-timedelta(hours=2), False),
+        (-timedelta(hours=1), True),
+        (timedelta(minutes=30), True),
+    ],
+)
+def test_soc_suggestions_use_the_power_sensor_lookup_window(
+    db, client, schedule_assets, setup_sources, as_admin, reading_offset, sensor_usable
+):
+    asset = schedule_assets["test_battery"]
+    asset.flex_model = {"soc-max": "20 kWh"}
+    power = Sensor(
+        name="power",
+        unit="kW",
+        generic_asset=asset,
+        event_resolution=timedelta(minutes=15),
+    )
+    soc = Sensor(
+        name="state of charge",
+        unit="%",
+        generic_asset=asset,
+        event_resolution=timedelta(0),
+    )
+    reading_time = START + reading_offset
+    db.session.add_all([power, soc])
+    db.session.add(
+        TimedBelief(
+            sensor=soc,
+            source=setup_sources["Seita"],
+            event_start=reading_time,
+            event_value=25,
+            belief_horizon=timedelta(0),
+        )
+    )
+    db.session.flush()
+    asset.flex_model = {**asset.flex_model, "state-of-charge": {"sensor": soc.id}}
+    db.session.commit()
+
+    response = options(client, asset)
+    assert response.status_code == 200
+    data = response.get_json()
+    assert data["requires-soc"] is (not sensor_usable)
+    [reading] = data["soc-sensors"]
+    assert reading["id"] == soc.id
+    assert reading["value"] == 5
+    assert reading["unit"] == "kWh"
+    assert reading["event-start"] == reading_time.isoformat()
+    assert reading["sensor-usable"] is sensor_usable
 
 
 def test_price_suggestions_allow_gaps_that_scheduler_can_fill(

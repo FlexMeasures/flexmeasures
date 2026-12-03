@@ -56,17 +56,19 @@ export function initializeRunSchedule(root, config) {
     function hasSelectedPrice() {
         return Boolean(options?.price_sensors.some(sensor => String(sensor.id) === el('price').value));
     }
+    function selectedSoc() {
+        return options?.soc_sensors.find(sensor => String(sensor.id) === el('soc-source').value);
+    }
     function updateWarnings() {
         const socWarning = el('soc-warning');
         if (socWarning) socWarning.classList.toggle('d-none', hasStartingSoc());
         const socAgeWarning = el('soc-age-warning');
         if (socAgeWarning) {
-            const selected = options?.soc_sensors.find(item => String(item.id) === el('soc-source').value);
-            const start = new Date(el('start').value);
-            const ageHours = selected ? (start.getTime() - new Date(selected.event_start).getTime()) / 3600000 : 0;
-            socAgeWarning.classList.toggle('d-none', !selected || ageHours <= 24);
-            if (selected && ageHours > 24) socAgeWarning.textContent =
-                `The selected state-of-charge reading is ${Math.round(ageHours)} hours before the schedule starts. Check whether it is still representative.`;
+            const selected = selectedSoc();
+            const historical = selected && !selected.sensor_usable;
+            socAgeWarning.classList.toggle('d-none', !historical);
+            if (historical) socAgeWarning.textContent =
+                `The reading from ${selected.event_start} (${selected.timezone}) is outside the scheduler’s state-of-charge lookup window. This run uses its value as the starting state of charge.`;
         }
         const capacityWarning = el('capacity-warning');
         if (capacityWarning) capacityWarning.classList.toggle('d-none', hasPowerCapacity());
@@ -392,11 +394,18 @@ export function initializeRunSchedule(root, config) {
                 choices.power_capacity = `${Number(el('capacity').value)} kW`;
                 model['power-capacity'] = choices.power_capacity;
             }
-            if (options.is_storage && missing(options.soc_min)) model['soc-min'] = `${Number(el('soc-min').value)} kWh`;
-            const soc = options.soc_sensors.find(item => String(item.id) === el('soc-source').value);
+            if (options.is_storage && missing(options.soc_min)) {
+                choices.soc_min = `${Number(el('soc-min').value)} kWh`;
+                model['soc-min'] = choices.soc_min;
+            }
+            const soc = selectedSoc();
             if (soc) {
-                model['state-of-charge'] = {sensor: soc.id};
-                if (!options.configured_soc_sensor) choices.state_of_charge_sensor = soc.id;
+                if (soc.sensor_usable) {
+                    model['state-of-charge'] = {sensor: soc.id};
+                    if (!options.configured_soc_sensor) choices.state_of_charge_sensor = soc.id;
+                } else {
+                    model['soc-at-start'] = `${soc.value} ${soc.unit}`;
+                }
             }
             else if (el('soc').value !== '') model['soc-at-start'] = `${Number(el('soc').value)} ${el('soc-unit').value}`;
             payload['flex-model'] = [model];
@@ -425,7 +434,12 @@ export function initializeRunSchedule(root, config) {
                     show('results', true);
                     if (Object.keys(choices).length && options.can_save) {
                         savedChoices = choices;
-                        el('save-summary').textContent = `Save these temporary choices on this asset for future schedules? ${choices.consumption_price_sensor ? `Price sensor #${choices.consumption_price_sensor} in flex-context. ` : ''}${choices.power_capacity ? `Power capacity: ${choices.power_capacity} in flex-model. ` : ''}${choices.state_of_charge_sensor ? `State-of-charge sensor #${choices.state_of_charge_sensor} in flex-model.` : ''}`;
+                        const summary = ['Save these temporary choices on this asset for future schedules?'];
+                        if (choices.consumption_price_sensor) summary.push(`Price sensor #${choices.consumption_price_sensor} in flex-context.`);
+                        if (choices.power_capacity) summary.push(`Power capacity of ${choices.power_capacity} in flex-model.`);
+                        if (choices.soc_min) summary.push(`Minimum state of charge of ${choices.soc_min} in flex-model.`);
+                        if (choices.state_of_charge_sensor) summary.push(`State-of-charge sensor #${choices.state_of_charge_sensor} in flex-model.`);
+                        el('save-summary').textContent = summary.join(' ');
                         show('save-group', true);
                     }
                     return;
@@ -450,10 +464,11 @@ export function initializeRunSchedule(root, config) {
             const model = parseConfig(asset.flex_model);
             if (savedChoices.consumption_price_sensor) context['consumption-price'] = {sensor: savedChoices.consumption_price_sensor};
             if (savedChoices.power_capacity) model['power-capacity'] = savedChoices.power_capacity;
+            if (savedChoices.soc_min) model['soc-min'] = savedChoices.soc_min;
             if (savedChoices.state_of_charge_sensor) model['state-of-charge'] = {sensor: savedChoices.state_of_charge_sensor};
             const changes = {};
             if (savedChoices.consumption_price_sensor) changes.flex_context = JSON.stringify(context);
-            if (savedChoices.power_capacity || savedChoices.state_of_charge_sensor) changes.flex_model = JSON.stringify(model);
+            if (savedChoices.power_capacity || savedChoices.soc_min || savedChoices.state_of_charge_sensor) changes.flex_model = JSON.stringify(model);
             await jsonResponse(await fetch(config.assetApiUrl, {
                 method: 'PATCH', headers: apiJsonHeaders, body: JSON.stringify(changes)
             }));
