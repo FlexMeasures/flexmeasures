@@ -1308,9 +1308,22 @@ function syncEmphasis(instance, seriesIndex, dataIndex) {
   const chart = instance.chart;
   requestAnimationFrame(() => {
     if (!chart || chart.isDisposed()) return;
-    chart.dispatchAction({ type: "downplay" });
+    downplayEmphasis(instance);
     chart.dispatchAction({ type: "highlight", seriesIndex: seriesIndex, dataIndex: dataIndex });
+    instance._emphasized = { seriesIndex: seriesIndex, dataIndex: dataIndex };
   });
+}
+
+// Downplay every series, and the point highlighted last by name:
+// on a line without symbols (such as the draft values), ECharts adds a marker for a highlighted point,
+// which only a downplay of that point removes, so a downplay of the whole chart would leave a trail of markers.
+function downplayEmphasis(instance) {
+  const chart = instance.chart;
+  if (!chart || chart.isDisposed()) return;
+  const previous = instance._emphasized;
+  instance._emphasized = null;
+  if (previous) chart.dispatchAction({ type: "downplay", seriesIndex: previous.seriesIndex, dataIndex: previous.dataIndex });
+  chart.dispatchAction({ type: "downplay" });
 }
 
 // Whether a point belongs to the subplot the pointer is in.
@@ -3378,7 +3391,7 @@ function wirePointerTracking(instance) {
   instance.onPointerOut = () => {
     instance._pointerPixel = null;
     instance._emphKey = null;
-    if (!instance.chart.isDisposed()) instance.chart.dispatchAction({ type: "downplay" });
+    downplayEmphasis(instance);
   };
   zr.on("globalout", instance.onPointerOut);
 }
