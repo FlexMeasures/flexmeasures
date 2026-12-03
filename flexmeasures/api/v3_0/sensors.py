@@ -968,18 +968,20 @@ class SensorAPI(FlaskView):
             The pattern itself is saved too, unless the repeat days leave out the day it starts on (such as a Saturday pattern repeated on workdays).
             The pattern may be at most one day long when repeated daily, on workdays or on weekends, or one week long when repeated on the same weekday,
             it may not be finer than the sensor's resolution, and the sensor may not record instantaneous values.
-            Each repeat lands on the same local time in the sensor's timezone, also across a daylight saving time transition:
-            values whose local time is skipped (spring forward) are left out, and values whose local time occurs twice (fall back) are saved to both instants.
-            Where the sensor's resolution is coarser than the clock change (such as hourly data where clocks shift by 30 minutes), values stay on their local time:
-            a slot only partly skipped starts when the clock resumes, and the repeated part of the clock is filled by one more event of the preceding slot.
+            Each repeat lands on the same local time in the sensor's timezone, also across daylight saving time transitions (¹).
             The response then includes a `report`, which counts the values saved, lists the clock changes that left out, repeated or moved a value, and counts the clock changes checked.
             Repeating is limited to one year after the pattern starts, and to FLEXMEASURES_MAX_REPEATED_SENSOR_VALUES values (100,000 by default).
 
             **Dry run.**
             With `dry-run`, nothing is saved, and the response holds the values that would be saved (`data`), in the sensor's unit and at its resolution, plus the `report` when repeating.
             A dry run is always answered directly, rather than as a job.
-            `data` lists the values in the shape of posted sensor data, as one or more regular series, in time order:
-            usually one, but a new series starts wherever the values are not one resolution apart (around some clock changes), and null values fill the gaps between repeats.
+            `data` lists the values in the shape of posted sensor data, as regular series in time order (¹), with null values filling the gaps between repeats.
+
+            (¹) On a clock change, repeats stay on the local wall-clock time.
+            On fall-back, the repeated hour gets an extra event (reported under `duplicated`).
+            On spring-forward, a value whose slot the clock skips entirely is left out (`omitted`),
+            and a slot the clock skips in part starts when the clock resumes and keeps its full duration, so it may overlap the next slot (`shifted`).
+            In a dry run, `data` is therefore always a list of regular series: usually one, more when an event falls off the sensor's resolution grid (such as around half-hour clock changes).
 
           security:
             - ApiAuthKey: []
