@@ -168,6 +168,12 @@ A plan with ``--max-clients 0`` also prevents granting consultancy roles.
 If an organisation has three assets and its quota drops to two, it keeps all three.
 It can add another asset once it owns fewer than two.
 
+The API returns HTTP 422 when an operation exceeds a quota.
+Plugins and connectors that write through the ORM can get ``flexmeasures.data.services.plan_quotas.PlanQuotaExceeded`` when the session flushes.
+A worker job can catch this exception, roll back the transaction and report the quota error to the operator.
+
+Platform administrators are subject to quotas too. They can raise a quota or assign the organisation a plan with a higher limit.
+
 .. warning:: Assigning a more restrictive plan to an existing organisation, or lowering quotas on its current plan,
              can leave its usage at or above the new limits.
              Existing active users, assets (including sub-assets), client links and consultancy roles remain in place.
