@@ -2222,3 +2222,29 @@ def test_the_status_of_a_partial_forecast_names_the_missing_members(
         db.session.execute(db.delete(TimedBelief).filter_by(sensor_id=aggregate.id))
         db.session.delete(aggregate)
         db.session.commit()
+
+
+def test_aggregator_resamples_to_calendar_days_across_dst():
+    """Hourly energy adds up per local calendar day, so the day DST ends counts 25 hours."""
+    hourly = pd.Series(
+        1.0,
+        index=pd.date_range(
+            "2025-10-25",
+            "2025-10-28",
+            freq="1h",
+            inclusive="left",
+            tz="Europe/Amsterdam",
+        ),
+    )
+    daily = AggregatorReporter._resample(
+        hourly,
+        resolution=timedelta(days=1),
+        sensor_resolution=timedelta(hours=1),
+        unit="kWh",
+    )
+    assert list(daily.index) == list(
+        pd.DatetimeIndex(
+            ["2025-10-25", "2025-10-26", "2025-10-27"], tz="Europe/Amsterdam"
+        )
+    )
+    assert list(daily.values) == [24.0, 25.0, 24.0]

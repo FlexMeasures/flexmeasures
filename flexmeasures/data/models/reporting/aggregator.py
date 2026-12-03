@@ -10,6 +10,7 @@ import timely_beliefs as tb
 from flask import current_app
 from marshmallow import ValidationError
 
+from flexmeasures.data.models.data_sources import source_family
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.models.planning.devices import (
     resolve_group_reference,
@@ -22,7 +23,7 @@ from flexmeasures.data.schemas.reporting.aggregation import (
     AggregatorParametersSchema,
 )
 
-from flexmeasures.utils.time_utils import server_now
+from flexmeasures.utils.time_utils import server_now, to_calendar_offset
 from flexmeasures.utils.unit_utils import convert_units, is_energy_unit
 
 
@@ -664,7 +665,7 @@ class AggregatorReporter(Reporter):
         is_stock = is_energy_unit(unit)
 
         if resolution > sensor_resolution:
-            resampler = values.resample(resolution)
+            resampler = values.resample(to_calendar_offset(resolution))
             # min_count keeps an event with no data missing, rather than reporting it as zero energy
             return resampler.sum(min_count=1) if is_stock else resampler.mean()
 
@@ -682,7 +683,11 @@ class AggregatorReporter(Reporter):
         # The fill is limited to one of the sensor's own events, so a gap in the data stays a gap
         # instead of being filled with the last value before it.
         fill_limit = max(int(sensor_resolution / resolution) - 1, 0)
-        upsampled = extended.resample(resolution).ffill(limit=fill_limit).iloc[:-1]
+        upsampled = (
+            extended.resample(to_calendar_offset(resolution))
+            .ffill(limit=fill_limit)
+            .iloc[:-1]
+        )
         if is_stock:
             upsampled = upsampled * (resolution / sensor_resolution)
         return upsampled
@@ -779,7 +784,7 @@ class AggregatorReporter(Reporter):
             rank_columns.append(ranks.rename(f"{column_name}_{index}"))
             column_sensor_ids[f"{column_name}_{index}"] = sensor.id
 
-        frame = pd.concat(columns, axis=1)
+        frame = pd.concat(columns, axis=1, sort=True)
         aggregated = frame.aggregate(method, axis=1)
         event_types = self._event_source_types(
             pd.concat(rank_columns, axis=1).reindex(frame.index)
@@ -881,9 +886,10 @@ class AggregatorReporter(Reporter):
             for source in output_sensor.search_data_sources(
                 source_types=generator_types
             )
+            # one family (whatever type each event was saved under), and the same version
             if any(
-                (source.name, source.model, source.version)
-                == (complete.name, complete.model, complete.version)
+                (source_family(source), source.version)
+                == (source_family(complete), complete.version)
                 for complete in complete_sources
             )
         ]
