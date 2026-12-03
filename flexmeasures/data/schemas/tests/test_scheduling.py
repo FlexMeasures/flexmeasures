@@ -813,6 +813,32 @@ def test_commodity_context_loads_priorities():
 
 
 @pytest.mark.parametrize(
+    "sensor_name", ["consumption-price in SEK/kWh", "consumption-price in SEK/MWh"]
+)
+def test_flex_context_schema_loads_priority_price_sensors(
+    db, app, setup_price_sensors, sensor_name
+):
+    """A breach price per priority can be a sensor, priced per kWh as well as per MWh, like the other breach prices."""
+    loaded_flex_context = FlexContextSchema().load(
+        {
+            "consumption-price": "1 SEK/MWh",
+            "priorities": [
+                {
+                    "priority": "high",
+                    "soc-minima-breach-price": {
+                        "sensor": setup_price_sensors[sensor_name].id
+                    },
+                }
+            ],
+        }
+    )
+
+    (high,) = loaded_flex_context["priorities"]
+    assert high["soc_minima_breach_price"].id == setup_price_sensors[sensor_name].id
+    assert loaded_flex_context["shared_currency_unit"] == "SEK"
+
+
+@pytest.mark.parametrize(
     "priorities, error",
     [
         (

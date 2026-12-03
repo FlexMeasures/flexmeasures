@@ -739,10 +739,11 @@ class SharedSchema(Schema):
                 if not isinstance(price_field, PriceField) or field not in priority:
                     continue
                 price_unit = price_field._get_unit(priority[field])
+                # In base units, so that a price per kWh (e.g. from a sensor in EUR/kWh) gives the currency, too.
                 currency_unit = str(
-                    (
-                        ur.Quantity(price_unit) / ur.Quantity(f"1{price_field.to_unit}")
-                    ).units
+                    (ur.Quantity(price_unit) / ur.Quantity(f"1{price_field.to_unit}"))
+                    .to_base_units()
+                    .units
                 )
                 if not is_currency_unit(currency_unit):
                     raise ValidationError(
