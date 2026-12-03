@@ -500,6 +500,9 @@ def _convert_time_units(
     if not to_unit[0].isdigit():
         # unit abbreviations passed to pd.Timedelta need a number (so, for example, h becomes 1h)
         to_unit = f"1{to_unit}"
+    if to_unit[-1] == "d" and to_unit[:-1].replace(".", "", 1).isdigit():
+        # Our units write days as d, which pandas deprecates in favour of D
+        to_unit = f"{to_unit[:-1]}D"
     if "datetime" in from_unit:
         dt_data = pd.to_datetime(
             data, dayfirst=True if "dayfirst" in from_unit else False
@@ -510,7 +513,8 @@ def _convert_time_units(
             dt_data = dt_data.dt.tz_localize(timezone)
         return (dt_data - pd.Timestamp("1970-01-01", tz="utc")) // pd.Timedelta(to_unit)
     else:
-        return data / pd.Timedelta(to_unit)
+        # Parse the timedeltas explicitly, because pandas 3 leaves text divided by a Timedelta as an object dtype
+        return pd.to_timedelta(data) / pd.Timedelta(to_unit)
 
 
 def convert_units(

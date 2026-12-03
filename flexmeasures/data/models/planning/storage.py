@@ -63,6 +63,7 @@ from flexmeasures.utils.calculations import (
 )
 from flexmeasures.utils.time_utils import get_max_planning_horizon
 from flexmeasures.utils.time_utils import determine_minimum_resampling_resolution
+from flexmeasures.utils.time_utils import to_calendar_offset
 from flexmeasures.utils.unit_utils import (
     ur,
     convert_units,
@@ -1011,7 +1012,7 @@ class MetaStorageScheduler(Scheduler):
                     penalty = tiny_price_slope
                 else:
                     # Constant penalty
-                    penalty = tiny_price_slope.iloc[0][0]
+                    penalty = tiny_price_slope.iloc[0, 0]
                 commitment = StockCommitment(
                     name=f"prefer a full storage {d} sooner",
                     quantity=(soc_max[d] - soc_at_start[d])
@@ -1646,7 +1647,7 @@ class MetaStorageScheduler(Scheduler):
             if len(all_stock_delta) > 0:
                 all_stock_delta = pd.concat(all_stock_delta, axis=1)
 
-                device_constraints[d]["stock delta"] = all_stock_delta.sum(1)
+                device_constraints[d]["stock delta"] = all_stock_delta.sum(axis=1)
                 device_constraints[d]["stock delta"] *= timedelta(hours=1) / resolution
 
             # Let the scheduler leave part of a forecast soc-usage or soc-gain unapplied, at a price,
@@ -4379,14 +4380,14 @@ class StorageScheduler(MetaStorageScheduler):
         if self.resolution is None:
             storage_schedule = {
                 sensor: storage_schedule[sensor]
-                .resample(sensor.event_resolution)
+                .resample(to_calendar_offset(sensor.event_resolution))
                 .mean()
                 for sensor in storage_schedule.keys()
                 if sensor is not None
             }
             consumption_production_schedule = {
                 sensor: consumption_production_schedule[sensor]
-                .resample(sensor.event_resolution)
+                .resample(to_calendar_offset(sensor.event_resolution))
                 .mean()
                 for sensor in consumption_production_schedule.keys()
             }

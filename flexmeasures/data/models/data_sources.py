@@ -731,6 +731,30 @@ class DataSource(db.Model, tb.BeliefSourceDBMixin):
         self.attributes[attribute] = value
 
 
+#: The source types of data generators. One generator may record under several of them:
+#: an `AggregatorReporter` saves each event under the type of its inputs (a forecast of forecasts is a forecast).
+DATA_GENERATOR_SOURCE_TYPES = ("forecaster", "reporter", "scheduler")
+
+
+def source_family(source) -> tuple:
+    """Tell the family of a source, within which versions are compared and a complete aggregate replaces a partial one.
+
+    A family shares a name, type and model, except that the type of a data generator's source does not split its family,
+    since one generator records under several data generator types (see `DATA_GENERATOR_SOURCE_TYPES`).
+    Otherwise an aggregate saved as a forecast and one saved as a report, by the same reporter,
+    would be compared as unrelated sources: by the order a caller happened to list them in, or by their ids.
+
+        >>> source_family(DataSource("Seita", type="forecaster", model="AggregatorReporter")) == source_family(
+        ...     DataSource("Seita", type="reporter", model="AggregatorReporter"))
+        True
+        >>> source_family(DataSource("Seita", type="CLI script")) == source_family(DataSource("Seita", type="demo script"))
+        False
+    """
+    if source.type in DATA_GENERATOR_SOURCE_TYPES:
+        return (source.name, "data generator", source.model)
+    return (source.name, source.type, source.model)
+
+
 def source_priorities(sources) -> dict:
     """Rank sources by version, then complete over partial, then by id, with a higher rank meaning a more recent version.
 
@@ -755,7 +779,7 @@ def keep_latest_version(
 ) -> tb.BeliefsDataFrame:
     """Filters the BeliefsDataFrame to keep the latest version of each source per event or per belief.
 
-    Sources are grouped by (name, type, model); within each group, only data from
+    Sources are grouped into families (see `source_family`); within each family, only data from
     the latest version (breaking ties in favour of a source naming no missing members, and then by highest id) is kept, per event or per belief.
     Probabilistic beliefs are kept intact.
 
@@ -772,13 +796,14 @@ def keep_latest_version(
     # Sanitize BeliefsDataFrame by removing duplicate indices
     bdf = bdf.loc[~bdf.index.duplicated(keep="first"), :]
 
-    # Group unique sources by (name, type, model)
+    # Group unique sources by family
     source_codes, unique_sources = pd.factorize(bdf.index.get_level_values("source"))
     group_keys: dict = {}
     group_per_source = np.empty(len(unique_sources), dtype=np.int64)
     for i, source in enumerate(unique_sources):
-        key = (source.name, source.type, source.model)
-        group_per_source[i] = group_keys.setdefault(key, len(group_keys))
+        group_per_source[i] = group_keys.setdefault(
+            source_family(source), len(group_keys)
+        )
     if len(group_keys) == len(unique_sources):
         # Every source is the sole member of its group, so nothing can be dropped
         return bdf
