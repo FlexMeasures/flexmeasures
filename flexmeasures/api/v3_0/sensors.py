@@ -976,7 +976,7 @@ class SensorAPI(FlaskView):
             Repeating is limited to one year after the pattern starts, and to FLEXMEASURES_MAX_REPEATED_SENSOR_VALUES values (100,000 by default).
 
             **Dry run.**
-            With `dry-run`, nothing is saved, and the response holds the values that would be saved (`data`), in the posted unit, plus the `report` when repeating.
+            With `dry-run`, nothing is saved, and the response holds the values that would be saved (`data`), in the sensor's unit and at its resolution, plus the `report` when repeating.
             A dry run is always answered directly, rather than as a job.
             `data` lists the values in the shape of posted sensor data, as one or more regular series, in time order:
             usually one, but a new series starts wherever the values are not one resolution apart (around some clock changes), and null values fill the gaps between repeats.
@@ -1060,7 +1060,7 @@ class SensorAPI(FlaskView):
         if dry_run:
             response, code = request_processed()
             response["data"] = [
-                dict(chunk, unit=sensor_data["unit"])
+                dict(chunk, unit=expanded["unit"])
                 for chunk in regular_series(
                     expanded["values"], resolution=sensor.event_resolution
                 )

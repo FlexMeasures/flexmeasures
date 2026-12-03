@@ -866,13 +866,17 @@ class PostSensorDataRequestSchema(PostSensorDataSchema):
         dry_run = data.pop("dry_run", False)
         recurrence = None
         if "repeat" in data or dry_run:
-            # The values in the posted unit, as they would be saved (before unit conversion).
-            expansion_data = self.possibly_upsample_values(dict(data))
+            # The values as they would be saved: in the sensor's unit and at its resolution, resampled by its cell method.
+            method = downsampling_method(data["sensor"], data["unit"])
+            expansion_data = self.possibly_convert_and_upsample_values(dict(data))
             if "repeat" in expansion_data:
                 values, report = self.expand_repeat(expansion_data)
             else:
-                values, report = self.lay_out_values(expansion_data), None
-            recurrence = dict(values=values, report=report)
+                values, report = (
+                    self.lay_out_values(expansion_data, method=method),
+                    None,
+                )
+            recurrence = dict(values=values, report=report, unit=data["sensor"].unit)
         sensor_data = {
             "values": data["values"],
             "start": datetime_isoformat(data["start"]),
@@ -899,8 +903,12 @@ class PostSensorDataRequestSchema(PostSensorDataSchema):
         )
 
     @staticmethod
-    def lay_out_values(data: dict) -> pd.Series:
-        """Index the (upsampled) values by event start, as they would be saved without repeating them."""
+    def lay_out_values(data: dict, method: str = "mean") -> pd.Series:
+        """Index the (converted and upsampled) values by event start, as they would be saved without repeating them.
+
+        Values finer than the sensor's resolution are aggregated as they would be saved (see `possibly_downsample_bdf`):
+        by ``method``, into events starting at multiples of the sensor's resolution.
+        """
         sensor = data["sensor"]
         start = PostSensorDataSchema.align_start_to_sensor(data["start"], sensor)
         resolution = data["duration"] / len(data["values"])
@@ -909,7 +917,13 @@ class PostSensorDataRequestSchema(PostSensorDataSchema):
             if resolution > timedelta(0)
             else pd.DatetimeIndex([start] * len(data["values"]))
         )
-        return pd.Series(data["values"], index=index, dtype=float)
+        values = pd.Series(data["values"], index=index, dtype=float)
+        if timedelta(0) < resolution < sensor.event_resolution:
+            grouped = values.groupby(values.index.floor(sensor.event_resolution))
+            values = (
+                grouped.sum(min_count=1) if method == "sum" else grouped.agg(method)
+            )
+        return values
 
 
 class GetSensorDataSchemaEntityAddress(GetSensorDataSchema):
