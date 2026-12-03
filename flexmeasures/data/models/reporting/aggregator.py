@@ -906,11 +906,21 @@ class AggregatorReporter(Reporter):
             source=family,
             event_starts_after=start,
             event_ends_before=end,
-            one_deterministic_belief_per_event=True,
+            one_deterministic_belief_per_event_per_source=True,
         )
         if stored.empty:
             return pd.DatetimeIndex([])
-        picks = stored.index.to_frame(index=False).set_index("event_start")
+        # Per event, the most recent of these beliefs (then the highest source id), which is the belief a consumer reads.
+        # Not `one_deterministic_belief_per_event`: between sources of different types it keeps the one listed first in `family`,
+        # whose order the database decides, so the complete aggregate saved before could hide a partial one recorded since.
+        picks = stored.index.to_frame(index=False)
+        picks["source_id"] = [source.id for source in picks["source"]]
+        picks = (
+            picks.sort_values(["belief_time", "source_id"])
+            .groupby("event_start")
+            .tail(1)
+            .set_index("event_start")
+        )
         picks = picks[[bool(source.missing_members) for source in picks["source"]]]
 
         # Compared in UTC and by belief time: the report's events are in its inputs' timezone and the stored ones in the output sensor's,
