@@ -427,6 +427,40 @@ export function errorText(answer) {
 }
 
 /**
+ * Show the preview step of the "Draft values" panel instead of its draft step, or the other way around: setVisible for wirePreviewStep.
+ *
+ * The panel is pinned open while the preview step shows.
+ * Back to the draft step with {keepOpen: true}, it stays open while the user edits the draft values on the chart,
+ * until the pointer has been over the panel and leaves it.
+ * Showing a step again drops that, so a pointer leaving the panel later (as its edge moves when the step changes) no longer closes it.
+ *
+ * @param {HTMLElement} panel - The panel, holding data-draft-controls and data-preview-step, inside a .sidepanel-container.
+ * @returns {function(boolean, Object)} setVisible(visible, {keepOpen}).
+ */
+export function panelStepSwitcher(panel) {
+  const container = panel.closest(".sidepanel-container");
+  // Aborts the listeners that unpin the panel after going back, once another step shows.
+  let unpinning = null;
+  return function setVisible(visible, options) {
+    if (unpinning) {
+      unpinning.abort();
+      unpinning = null;
+    }
+    panel.querySelector("[data-draft-controls]").classList.toggle("d-none", visible);
+    panel.querySelector("[data-preview-step]").classList.toggle("d-none", !visible);
+    if (visible || !(options && options.keepOpen)) {
+      container.classList.toggle("sidepanel-pinned", visible);
+      return;
+    }
+    unpinning = new AbortController();
+    const signal = unpinning.signal;
+    container.addEventListener("pointerenter", () => {
+      container.addEventListener("pointerleave", () => container.classList.remove("sidepanel-pinned"), { once: true, signal: signal });
+    }, { once: true, signal: signal });
+  };
+}
+
+/**
  * Wire the preview step of the "Draft values" panel.
  *
  * The step's elements are found by their data attributes inside the root:

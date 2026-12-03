@@ -656,3 +656,45 @@ def test_other_sources_values_are_counted_per_source(assert_js):
         await settle();
         eq("each other source counts", part("alongside").textContent, "10");
         """)
+
+
+def test_after_back_the_next_preview_keeps_the_panel_open(assert_js):
+    """Back keeps the panel open until the pointer has been over it and leaves it; a Preview after that (or after Discard and new draft values) stays open."""
+    assert_js("""
+        import { panelStepSwitcher } from "/js/draft-values-preview.js";
+        document.body.insertAdjacentHTML("beforeend", `
+          <div class="sidepanel-container" id="container">
+            <div id="panel"><div data-draft-controls></div><div data-preview-step class="d-none"></div></div>
+          </div>`);
+        const container = document.getElementById("container");
+        const panel = document.getElementById("panel");
+        const setVisible = panelStepSwitcher(panel);
+        const pointer = (type) => container.dispatchEvent(new PointerEvent(type));
+        const shows = () => [
+          container.classList.contains("sidepanel-pinned"),
+          panel.querySelector("[data-preview-step]").classList.contains("d-none") ? "draft step" : "preview step",
+        ];
+
+        setVisible(true);
+        eq("Preview pins the panel open on the preview step", shows(), [true, "preview step"]);
+        setVisible(false, { keepOpen: true });
+        eq("Back keeps it open, on the draft step", shows(), [true, "draft step"]);
+        pointer("pointerenter");
+        setVisible(true);
+        pointer("pointerleave");
+        eq("the next Preview stays open, also as the pointer leaves the panel", shows(), [true, "preview step"]);
+
+        // Back, Discard (on the draft step, which leaves the panel as it is), new draft values, Preview.
+        setVisible(false, { keepOpen: true });
+        pointer("pointerenter");
+        setVisible(true);
+        pointer("pointerleave");
+        eq("so does a Preview of new draft values after Back and Discard", shows(), [true, "preview step"]);
+
+        setVisible(false, { keepOpen: true });
+        pointer("pointerenter");
+        pointer("pointerleave");
+        eq("after Back, the panel closes once the pointer has been over it and leaves it", shows(), [false, "draft step"]);
+        setVisible(false);
+        eq("closing the step unpins it", shows(), [false, "draft step"]);
+        """)
