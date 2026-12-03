@@ -174,8 +174,8 @@ Sensors shown on this page are the ones relevant for correct functioning of the 
       entity: escapeHtml(job.entity),
       created_via: escapeHtml(job.created_via),
       status: `<span title="${escapeHtml(jobStatusMessage)}">${jobStatusIcon}</span>`,
-      info: `${job.can_rerun ? `<button type="button" class="btn btn-default btn-warning rerun-job me-1" data-job-id="${escapeHtml(job.job_id)}" title="Queue this failed job again">Re-run</button>` : ""}<a href="#" class="btn btn-default btn-success" data-bs-target="#JobMetadataModal-${job.metadata_hash}" data-bs-toggle="modal">Info</a>
-        <div class="modal fade" id="JobMetadataModal-${job.metadata_hash}" tabindex="-1" role="dialog">
+      info: `${job.can_rerun ? `<button type="button" class="btn btn-default btn-warning rerun-job me-1" data-job-id="${escapeHtml(job.job_id)}" data-queue="${escapeHtml(job.queue)}" title="Queue this failed job again">Re-run</button>` : ""}<a href="#" class="btn btn-default btn-success" data-bs-target="#JobMetadataModal-${job.metadata_hash}" data-bs-toggle="modal">Info</a>
+        <div class="modal fade text-start text-wrap" id="JobMetadataModal-${job.metadata_hash}" tabindex="-1" role="dialog">
           <div class="modal-dialog"><div class="modal-content">
             <div class="modal-header">
               <h5 class="modal-title">Info</h5>
@@ -243,7 +243,7 @@ Sensors shown on this page are the ones relevant for correct functioning of the 
         { data: "entity", title: "Entity", orderable: false},
         { data: "created_via", title: "Created Via", orderable: false},
         { data: "status", title: "Status", className: "text-right", orderable: false},
-        { data: "info", title: "Info", className: "text-end text-nowrap", orderable: false},
+        { data: "info", title: "Actions", className: "text-end text-nowrap", orderable: false},
         { data: "url", title: "URL", className: "d-none", orderable: false},
       ],
       ajax: function (data, callback) {
@@ -325,6 +325,14 @@ Sensors shown on this page are the ones relevant for correct functioning of the 
     $(document).on("click", ".rerun-job", function () {
       const button = $(this);
       const jobId = button.data("job-id");
+      // A schedule is planned again with the data known now, from its original start, so it may replace a schedule made since.
+      if (
+        button.data("queue") === "scheduling" &&
+        !confirm(
+          "This plans the schedule again from its original start, with the data known now. " +
+          "It may replace a newer schedule for the same period.\n\nRe-run it?"
+        )
+      ) return;
       button.prop("disabled", true);
       $.ajax({
         url: `/api/v3_0/jobs/${jobId}/rerun`,
@@ -342,6 +350,8 @@ Sensors shown on this page are the ones relevant for correct functioning of the 
           // showToast renders HTML, and the message may name things a user typed.
           showToast(escapeHtml(message), "error");
           button.prop("disabled", false);
+          // The job may have changed since the page loaded, for example when it was re-run elsewhere, so show its current state.
+          if (jobsTable) jobsTable.ajax.reload(null, false);
         },
       });
     });

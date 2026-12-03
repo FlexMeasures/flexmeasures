@@ -10,6 +10,7 @@ from rq.job import Job, JobStatus
 from sqlalchemy import select
 
 from flexmeasures.api.v3_0.tests.utils import report_message
+from flexmeasures.data import db
 from flexmeasures.data.automations import execute_automation_job
 from flexmeasures.data.models.audit_log import AssetAuditLog
 from flexmeasures.data.models.automations import Automation
@@ -122,6 +123,30 @@ def test_rerun_job_that_has_not_failed(
     assert app.queues["scheduling"].job_ids == [job.id], "the job is not queued twice"
 
 
+def failed_report_job(app, sensors, monkeypatch) -> Job:
+    """Queue a report directly, as the report trigger endpoint does, and have a worker fail it."""
+    message = report_message(sensors["input_1"], sensors["input_2"], sensors["output"])
+    reporter = get_data_generator(
+        source=None,
+        model=message["reporter"],
+        config=message["config"],
+        save_config=True,
+        data_generator_type=Reporter,
+    )
+    queued = reporter.compute(as_job=True, parameters=message["parameters"])
+    job = Job.fetch(queued["job_id"], connection=app.queues["reporting"].connection)
+
+    def fail_report(**kwargs):
+        raise ValueError("The report failed.")
+
+    monkeypatch.setattr(
+        "flexmeasures.data.services.reporting.run_report_job", fail_report
+    )
+    work_on_rq(app.queues["reporting"], max_jobs=1)
+    assert job.get_status() == JobStatus.FAILED
+    return job
+
+
 @pytest.mark.parametrize(
     "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
 )
@@ -164,27 +189,7 @@ def test_rerun_failed_report(
     expected_status_code,
     monkeypatch,
 ):
-    sensors = setup_report_sensors
-    # Queue the report directly, as the report trigger endpoint does, so that each requesting user finds the same job.
-    message = report_message(sensors["input_1"], sensors["input_2"], sensors["output"])
-    reporter = get_data_generator(
-        source=None,
-        model=message["reporter"],
-        config=message["config"],
-        save_config=True,
-        data_generator_type=Reporter,
-    )
-    queued = reporter.compute(as_job=True, parameters=message["parameters"])
-    job = Job.fetch(queued["job_id"], connection=app.queues["reporting"].connection)
-
-    def fail_report(**kwargs):
-        raise ValueError("The report failed.")
-
-    monkeypatch.setattr(
-        "flexmeasures.data.services.reporting.run_report_job", fail_report
-    )
-    work_on_rq(app.queues["reporting"], max_jobs=1)
-    assert job.get_status() == JobStatus.FAILED
+    job = failed_report_job(app, setup_report_sensors, monkeypatch)
 
     with app.test_client() as client:
         response = client.post(url_for("JobAPI:rerun_job", uuid=job.id))
@@ -367,3 +372,36 @@ def test_job_list_shows_ingestion_jobs(
     ), "the owner of the battery may re-run both"
     assert response.json["num-records"] == 3
     assert response.json["filtered-records"] == 2
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_report_job_whose_reporter_is_gone(
+    app, setup_report_sensors, clean_redis, requesting_user, monkeypatch
+):
+    """A failed report whose reporter is no longer installed is not offered for a re-run, and the job list still loads."""
+    job = failed_report_job(app, setup_report_sensors, monkeypatch)
+    output_sensor = setup_report_sensors["output"]
+    app.job_map.add(output_sensor.id, job.id, "reporting", "sensor")
+
+    # As if the plugin that brought the reporter had been uninstalled since.
+    source = db.session.get(DataSource, job.kwargs["data_source_id"])
+    source.model = "UninstalledReporter"
+    source._data_generator = None
+    db.session.commit()
+
+    with app.test_client() as client:
+        listing = client.get(
+            url_for("AssetAPI:get_jobs", id=output_sensor.generic_asset.id),
+            query_string={"page": 1, "queue": "reporting"},
+        )
+        rerun = client.post(url_for("JobAPI:rerun_job", uuid=job.id))
+
+    assert listing.status_code == 200
+    assert {j["job_id"]: j["can_rerun"] for j in listing.json["jobs"]} == {
+        job.id: False
+    }
+    assert rerun.status_code == 422
+    assert "not available" in rerun.json["message"]
+    assert job.get_status() == JobStatus.FAILED

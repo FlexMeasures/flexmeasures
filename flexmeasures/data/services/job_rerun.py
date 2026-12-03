@@ -71,7 +71,13 @@ def _check_report_rerun_access(job: Job) -> GenericAsset:
     The reporter's parameters may have been valid when the job was queued, and still be refused now, for example after a change of permissions.
     """
     source = db.session.get(DataSource, job.kwargs.get("data_source_id"))
-    reporter = source.data_generator if source is not None else None
+    try:
+        reporter = source.data_generator if source is not None else None
+    except NotImplementedError as exc:
+        # For example, the plugin that brought the reporter has been uninstalled since.
+        raise JobNotRerunnable(
+            f"The reporter of job {job.id} is not available: {exc}"
+        ) from exc
     if reporter is None:
         raise JobNotRerunnable(f"Job {job.id} names no reporter to run.")
     try:
