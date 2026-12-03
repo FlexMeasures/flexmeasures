@@ -165,8 +165,8 @@ An unset quota is unlimited. To clear a quota, use ``--clear`` with its option n
 Deactivating a user frees a seat. Creating or reactivating an active user requires a free seat.
 New assets and client organisations are refused when their organisation has reached its quota.
 A plan with ``--max-clients 0`` also prevents granting consultancy roles.
-Existing resources remain in place if an administrator lowers a quota below current usage;
-further additions are refused until usage falls below the quota.
+If an organisation has three assets and its quota drops to two, it keeps all three.
+It can add another asset once it owns fewer than two.
 
 .. warning:: Assigning a more restrictive plan to an existing organisation, or lowering quotas on its current plan,
              can leave its usage at or above the new limits.
