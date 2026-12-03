@@ -70,8 +70,8 @@ const QUARTER = HOUR / 4;
 const T0 = Date.UTC(2026, 10, 2, 5, 0); // 2 November 2026, 06:00 in Amsterdam
 const drafts = [0, 1, 2, 3].map((k) => ({ start: new Date(T0 + k * QUARTER), end: new Date(T0 + (k + 1) * QUARTER), value: 80 + k }));
 
-const calls = { preview: [], fetchExisting: [], save: [] };
-const answers = { preview: null, fetchExisting: null, save: null };
+const calls = { preview: [], fetchBeliefs: [], save: [] };
+const answers = { preview: null, fetchBeliefs: null, save: null };
 const api = {};
 for (const name of Object.keys(calls)) {
   api[name] = (arg) => {
@@ -85,8 +85,11 @@ const dryRun = (report) => ok({
   data: [{ start: "2026-11-02T06:00:00+01:00", duration: "P1DT1H", values: [80, 81, 82, 83].concat(new Array(92).fill(null), [80, 81, 82, 83]), unit: "kWh" }],
   report: Object.assign({ "n-values": 8, "n-omitted": 0, "n-duplicated": 0, "n-shifted": 0, "pattern-included": true, "n-transitions-checked": 0, transitions: [] }, report),
 });
-const noExistingData = (query) => ok({ start: query.get("start"), values: [] });
-answers.fetchExisting = noExistingData;
+// The chart data over a range: the values of each data source, at the slots given, counted from the start of the draft values.
+const beliefs = (bySource) => ok(Object.entries(bySource).flatMap(([sourceId, values]) =>
+  values.map((value, k) => ({ event_start: T0 + k * QUARTER, event_value: value, source: { id: Number(sourceId) } }))
+    .filter((b) => b.event_value !== null)));
+answers.fetchBeliefs = () => beliefs({});
 answers.save = ok({ status: "PROCESSED" });
 
 const chart = { previews: [], windows: [], reloads: 0, window: { start: new Date(T0 - 2 * 24 * HOUR), end: new Date(T0 + 24 * HOUR) } };
@@ -182,7 +185,7 @@ def test_daily_draft_values_across_a_clock_change_are_refused(assert_js):
 def test_a_dry_run_in_several_series_becomes_one_list_of_slots(assert_js):
     """A dry run starts a new series where values are not one resolution apart, such as an extra event filling half an hour."""
     assert_js("""
-        import { chunksToPoints, existingDataQuery } from "/js/draft-values-preview.js";
+        import { chunksToPoints } from "/js/draft-values-preview.js";
         const HOUR = 3600 * 1000;
         const points = chunksToPoints([
           { start: "2026-04-04T14:00:00Z", duration: "PT1H", values: [1] },
@@ -191,9 +194,6 @@ def test_a_dry_run_in_several_series_becomes_one_list_of_slots(assert_js):
         ], HOUR);
         eq("the slots of all series, sorted by start, without null values",
            points.map((p) => [p.start.toISOString().slice(11, 16), p.value]), [["14:00", 1], ["14:30", 1], ["15:30", 2]]);
-        eq("the existing values are loaded over all of them",
-           existingDataQuery(points, "kWh").toString(), "start=2026-04-04T14%3A00%3A00Z&duration=PT2H30M&unit=kWh");
-        eq("or over those of one data source", existingDataQuery(points, "kWh", 9).get("source"), "9");
         """)
 
 
@@ -318,7 +318,7 @@ def test_previewing_without_repetition_saves_the_draft_values(assert_js):
         await settle();
         eq("no repetition needs no preview from the server", calls.preview.length, 0);
         eq("the existing values are loaded once, over the draft values",
-           calls.fetchExisting.map((q) => q.toString()), ["start=2026-11-02T05%3A00%3A00Z&duration=PT1H&unit=kWh"]);
+           calls.fetchBeliefs.map((r) => [r.start.getTime(), r.end.getTime()]), [[T0, T0 + HOUR]]);
         eq("the draft values are to be created", part("create").textContent, "4");
         check("and shown on the chart", chart.previews.length === 1 && chart.previews[0].points.length === 4, JSON.stringify(chart.previews));
         eq("and the chart zooms in to them, as they are all that will be saved",
@@ -341,7 +341,7 @@ def test_saving_as_they_are_skips_the_step(assert_js):
         handOver(42, drafts, "save");
         await settle();
         eq("the step is not shown", visible, []);
-        eq("nothing is previewed", [calls.preview.length, calls.fetchExisting.length], [0, 0]);
+        eq("nothing is previewed", [calls.preview.length, calls.fetchBeliefs.length], [0, 0]);
         eq("the draft values are posted as they are", calls.save, [{ start: "2026-11-02T05:00:00Z", duration: "PT1H", values: [80, 81, 82, 83], unit: "kWh" }]);
         check("a refusal is told", notes.length === 1 && notes[0][1] === "error" && notes[0][0].startsWith("Nothing was saved"), JSON.stringify(notes));
         eq("and keeps the draft values", draftStep.discarded, 0);
@@ -360,11 +360,11 @@ def test_previewing_daily_repeats_and_confirming_them(assert_js):
     assert_js(STEP + f"""
         answers.preview = dryRun({{ "n-duplicated": 4, "n-transitions-checked": 1, transitions: [{json.dumps(FALL_BACK)}] }});
         // Existing values at the second draft value, and at the first repeat.
-        answers.fetchExisting = (query) => {{
+        answers.fetchBeliefs = () => {{
           const values = new Array(100).fill(null);
           values[1] = 50;
           values[96] = 60;
-          return ok({{ start: query.get("start"), values: values }});
+          return beliefs({{ 3: values }});
         }};
         answers.save = ok({{ status: "PROCESSED" }}, 202);
         handOver(42, drafts);
@@ -375,7 +375,7 @@ def test_previewing_daily_repeats_and_confirming_them(assert_js):
         const body = {{ start: "2026-11-02T05:00:00Z", duration: "PT1H", values: [80, 81, 82, 83], unit: "kWh", repeat: "daily", until: "2026-11-03" }};
         eq("the pattern is sent with its repetition", calls.preview.slice(-1), [body]);
         eq("the existing values are loaded over the whole range, for the last choice only",
-           calls.fetchExisting.map((q) => q.get("duration")), ["PT1H", "P1DT1H"]);
+           calls.fetchBeliefs.map((r) => r.end - r.start), [HOUR, 25 * HOUR]);
         eq("the counts", ["create", "omitted", "duplicated", "superseded", "alongside"].map((name) => part(name).textContent), ["8", "0", "4", "0", "2"]);
         eq("of which only those that apply are shown",
            ["omitted", "duplicated", "superseded", "alongside"].map((name) => !part(name).parentElement.classList.contains("d-none")), [false, true, false, true]);
@@ -399,13 +399,12 @@ def test_new_values_update_only_the_users_own_earlier_values(assert_js):
     """Values from the user's own data source are superseded; those of other sources, such as a meter, stay alongside."""
     assert_js("window.STEP_SOURCE_ID = 9;\n" + STEP + """
         // The user saved a value at the second draft value before, and a meter has one at the second and the fourth.
-        answers.fetchExisting = (query) => ok({ start: query.get("start"),
-          values: query.get("source") === "9" ? [null, 50, null, null] : [null, 50, null, 70] });
+        answers.fetchBeliefs = () => beliefs({ 9: [null, 50, null, null], 3: [null, 51, null, 70] });
         handOver(42, drafts);
         await settle();
-        eq("the existing values are loaded for all sources, and for the user's own", calls.fetchExisting.map((q) => q.get("source")), [null, "9"]);
-        eq("one earlier value of theirs is updated, and one value of another source stays alongside",
-           [part("superseded").textContent, part("alongside").textContent], ["1", "1"]);
+        eq("the existing values are loaded once, for all sources", calls.fetchBeliefs.length, 1);
+        eq("one earlier value of theirs is updated, and both values of the meter stay alongside, also where they have a value too",
+           [part("superseded").textContent, part("alongside").textContent], ["1", "2"]);
         eq("said as such", part("superseded-label").textContent, "Updating your earlier values");
         eq("only their own earlier value is ringed as superseded", chart.previews[chart.previews.length - 1].superseded.map((o) => o.existing), [50]);
         check("and only about those, they may choose to keep them", !part("existing-group").classList.contains("d-none"), "");
@@ -586,7 +585,7 @@ def test_existing_values_can_be_kept(assert_js):
     """Where values already exist, the user may keep them and only fill the gaps, which saves the rest and redraws the preview."""
     assert_js("window.STEP_SOURCE_ID = 9;\n" + STEP + """
         // The user's own earlier values at the second and fourth draft value.
-        answers.fetchExisting = (query) => ok({ start: query.get("start"), values: [null, 50, null, 70] });
+        answers.fetchBeliefs = () => beliefs({ 9: [null, 50, null, 70] });
         handOver(42, drafts);
         await settle();
         check("the choice shows, as there are existing values", !part("existing-group").classList.contains("d-none"), "");
@@ -597,7 +596,7 @@ def test_existing_values_can_be_kept(assert_js):
         eq("which the counts say", [part("create").textContent, part("superseded-label").textContent], ["2", "Your earlier values, kept"]);
         const shown = chart.previews[chart.previews.length - 1];
         eq("and the chart shows", [shown.points.map((p) => p.value), shown.superseded.length], [[80, 82], 0]);
-        eq("without asking again", calls.fetchExisting.length, 2);
+        eq("without asking again", calls.fetchBeliefs.length, 1);
         await click("confirm");
         eq("only the gaps are saved", calls.save[0].values, [80, null, 82, null]);
         """)
@@ -637,4 +636,23 @@ def test_saving_left_out_values_keeps_draft_values_sketched_since(assert_js):
         handOver(42, drafts, "save");
         await settle();
         eq("draft values saved as they are are cleared", draftStep.discarded, 2);
+        """)
+
+
+def test_other_sources_values_are_counted_per_source(assert_js):
+    """Each other source's value in a slot to save counts, also where the user has a value of their own, and also where several sources have one."""
+    assert_js("window.STEP_SOURCE_ID = 9;\n" + STEP + """
+        const eight = (value) => new Array(8).fill(value);
+        // Meter values in 8 slots, the user's own in 4 of them.
+        const draftsOf8 = eight(null).map((_, k) => ({ start: new Date(T0 + k * QUARTER), end: new Date(T0 + (k + 1) * QUARTER), value: 80 + k }));
+        answers.fetchBeliefs = () => beliefs({ 3: eight(10), 9: [20, 20, 20, 20, null, null, null, null] });
+        handOver(42, draftsOf8);
+        await settle();
+        eq("4 of their own are updated, and all 8 of the meter's stay alongside",
+           [part("superseded").textContent, part("alongside").textContent], ["4", "8"]);
+        // A second other source, in 2 of the slots.
+        answers.fetchBeliefs = () => beliefs({ 3: eight(10), 9: [20, 20, 20, 20, null, null, null, null], 4: [null, null, null, null, null, null, 5, 5] });
+        await step.preview();
+        await settle();
+        eq("each other source counts", part("alongside").textContent, "10");
         """)

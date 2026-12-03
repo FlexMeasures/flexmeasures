@@ -166,25 +166,6 @@ export function chunksToPoints(chunks, resolutionMs) {
 }
 
 /**
- * The query for GET /sensors/data that loads the existing values over the range of the values to save.
- *
- * @param {Object[]} points - The slots to save, sorted by start.
- * @param {string} unit - The unit to load the existing values in.
- * @param {number|null} [sourceId] - Only load the values of this data source.
- * @returns {URLSearchParams} The query.
- */
-export function existingDataQuery(points, unit, sourceId) {
-  const range = rangeOfPoints(points);
-  const query = new URLSearchParams({
-    start: isoInstant(range.start.getTime()),
-    duration: formatIsoDuration(range.end - range.start),
-    unit: unit,
-  });
-  if (sourceId !== null && sourceId !== undefined) query.set("source", String(sourceId));
-  return query;
-}
-
-/**
  * Pair each existing value with the value to save that overlaps it in time.
  *
  * @param {Object[]} newPoints - The slots to save, sorted by start.
@@ -205,20 +186,37 @@ export function findOverlaps(newPoints, existingPoints) {
 }
 
 /**
- * Split the existing values that the values to save overlap by whose they are.
+ * Split the existing values that the values to save overlap by whose they are, counting each data source's value in each slot.
  *
  * New values supersede the user's own earlier values (they come from the same data source),
- * while values from other sources, such as a meter, stay alongside them.
+ * while values from other sources, such as a meter, stay alongside them, also in slots where the user has a value too.
  *
  * @param {Object[]} newPoints - The slots to save, sorted by start.
- * @param {Object[]} ownPoints - The user's own existing slots, sorted by start.
- * @param {Object[]} allPoints - The existing slots of all sources, sorted by start.
- * @returns {{own: Object[], others: Object[]}} The overlapped slots, as from findOverlaps.
+ * @param {Object[]} beliefs - The existing values of every data source, as the chart data has them: {event_start, event_value, source: {id}}.
+ * @param {number|null} sourceId - The user's own data source, if they have one yet.
+ * @param {number} resolutionMs - The sensor's event resolution, in milliseconds.
+ * @returns {{own: Object[], others: Object[]}} The overlapped slots, as from findOverlaps: the user's own, and one per other source and slot.
  */
-export function splitOverlapsBySource(newPoints, ownPoints, allPoints) {
-  const own = findOverlaps(newPoints, ownPoints);
-  const ownStarts = new Set(own.map((o) => o.start.getTime()));
-  const others = findOverlaps(newPoints, allPoints).filter((o) => !ownStarts.has(o.start.getTime()));
+export function splitOverlapsBySource(newPoints, beliefs, sourceId, resolutionMs) {
+  // One value per data source and slot (the chart data holds the most recent belief of each).
+  const bySource = new Map();
+  for (const belief of beliefs) {
+    if (belief.event_value === null || belief.event_value === undefined) continue;
+    const id = belief.source ? belief.source.id : null;
+    if (!bySource.has(id)) bySource.set(id, new Map());
+    bySource.get(id).set(new Date(belief.event_start).getTime(), belief.event_value);
+  }
+  let own = [];
+  const others = [];
+  for (const [id, values] of bySource) {
+    const points = Array.from(values)
+      .sort((a, b) => a[0] - b[0])
+      .map(([start, value]) => ({ start: new Date(start), end: new Date(start + resolutionMs), value: value }));
+    const overlaps = findOverlaps(newPoints, points);
+    if (sourceId !== null && sourceId !== undefined && id === sourceId) own = overlaps;
+    else others.push(...overlaps);
+  }
+  others.sort((a, b) => a.start - b.start);
   return { own: own, others: others };
 }
 
@@ -451,7 +449,8 @@ export function errorText(answer) {
  * @param {string} options.timeZone - The sensor's timezone.
  * @param {number|null} [options.sourceId] - The user's own data source, whose earlier values new ones update, if they have one yet.
  * @param {Object} options.api - The requests, each resolving to {ok, status, body} (see requestJson):
- *   preview(body) for a dry run of POST /sensors/<id>/data, fetchExisting(query) and save(payload).
+ *   preview(body) for a dry run of POST /sensors/<id>/data, fetchBeliefs({start, end}) for the chart data over that range
+ *   (the existing values of every data source, see splitOverlapsBySource), and save(payload).
  * @param {Object} options.chart - How the step drives the chart:
  *   showPreview({points, superseded}|null), getWindow() and setWindow(range) for the visible time range, and reload().
  * @param {Object} options.drafts - The draft step: discard() clears the draft values without asking.
@@ -683,23 +682,13 @@ export function wirePreviewStep(root, options) {
           report = answer.body.report;
         }
         const points = chunksToPoints(chunks, opts.resolutionMs);
-        const [allAnswer, ownAnswer] = await Promise.all([
-          opts.api.fetchExisting(existingDataQuery(points, opts.unit)),
-          opts.sourceId === null || opts.sourceId === undefined
-            ? Promise.resolve(null)
-            : opts.api.fetchExisting(existingDataQuery(points, opts.unit, opts.sourceId)),
-        ]);
+        // The values of every data source, from the chart data, which says whose each value is.
+        const existingAnswer = await opts.api.fetchBeliefs(rangeOfPoints(points));
         if (thisRun !== run) return;
-        for (const existingAnswer of [allAnswer, ownAnswer]) {
-          if (existingAnswer && !existingAnswer.ok) {
-            return fail("The existing data could not be loaded to compare with: " + errorText(existingAnswer), true);
-          }
+        if (!existingAnswer.ok) {
+          return fail("The existing data could not be loaded to compare with: " + errorText(existingAnswer), true);
         }
-        const existing = splitOverlapsBySource(
-          points,
-          ownAnswer ? gridToPoints(ownAnswer.body, opts.resolutionMs) : [],
-          gridToPoints(allAnswer.body, opts.resolutionMs),
-        );
+        const existing = splitOverlapsBySource(points, existingAnswer.body, opts.sourceId, opts.resolutionMs);
         result = {
           body: body,
           chunks: chunks,

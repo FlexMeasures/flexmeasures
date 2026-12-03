@@ -434,7 +434,13 @@
         api: {
             // A dry run says what the same request would save, without saving it.
             preview: function (body) { return requestJson(sensorDataPath, jsonRequest(Object.assign({}, body, { 'dry-run': true }))); },
-            fetchExisting: function (query) { return requestJson(sensorDataPath + '?' + query.toString()); },
+            // The chart data says whose each value is; the window shown is already held, so only data beyond it is fetched.
+            fetchBeliefs: function (range) {
+                return chartDataCache.load(dataPath, { start: range.start, end: range.end, chartType: chartDataChartType() }).then(
+                    function (beliefs) { return { ok: true, status: 200, body: beliefs.filter(function (b) { return b.sensor && b.sensor.id === {{ sensor.id }}; }) }; },
+                    function (e) { return { ok: false, status: 0, body: { message: e.message } }; },
+                );
+            },
             save: function (payload) { return requestJson(sensorDataPath, jsonRequest(payload)); },
         },
         chart: {
