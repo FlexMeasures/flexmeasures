@@ -134,6 +134,9 @@
   .automation-source-results .list-group-item {
     cursor: pointer;
   }
+  .automation-source-results .automation-source-misfit {
+    cursor: default;
+  }
   /* A data generator config can be wide, so it wraps rather than scrolling the modal sideways. */
   #automationSourceConfig {
     white-space: pre-wrap;
@@ -256,11 +259,11 @@ An active automation follows its cron recurrence in the timezone shown below. Th
                 <div class="mb-3 chooses-generator">
                   <label for="automationSourceSearch" class="form-label">Existing data source
                     <i class="fa fa-info-circle ps-2" data-bs-toggle="tooltip" data-bs-placement="right"
-                     title="Optional. Pick a data source to take its data generator and configuration from, instead of setting the two fields below. The automation then records what it computes under that same source, alongside the data it already holds." style="font-size: 16px"></i>
+                     title="Optional. Reuse the data generator and configuration of an existing data source, instead of setting the two fields below. The results are saved on the sensors named in the parameters, under that source or, where the data calls for another source type, under a matching source of the same data generator." style="font-size: 16px"></i>
                   </label>
                   <div class="input-group">
                     <input type="text" class="form-control" id="automationSourceSearch" autocomplete="off"
-                           placeholder="Search by id, name or data generator class ...">
+                           placeholder="Search by id, name or data generator ...">
                     <button type="button" class="btn btn-outline-secondary d-none" id="automationSourceClear">Clear</button>
                   </div>
                   <div class="list-group automation-source-results d-none" id="automationSourceResults"></div>
@@ -586,9 +589,14 @@ An active automation follows its cron recurrence in the timezone shown below. Th
   // A data source stores a data generator and the configuration it runs under, and the results computed under it are recorded on it,
   // so picking one here is an alternative to setting the two fields below by hand.
   // Forecast, report and plugin automations can name one: a schedule automation works its source out from the asset and the flex config on every run.
+  // A forecast or report automation picks sources by the data generator they store rather than by their type,
+  // as a reporter can save under a source of another type, such as a sum of forecasts under a forecaster-type source.
+  const DATA_GENERATOR_PER_AUTOMATION_TYPE = {
+    forecasting: "Forecaster",
+    reporting: "Reporter",
+  };
+  // A plugin type picks sources by the type its generator records under, filled in below.
   const SOURCE_TYPE_PER_AUTOMATION_TYPE = {
-    forecasting: "forecaster",
-    reporting: "reporter",
   };
   /* An example of what each type expects, shown in its empty fields,
      so they hint at the shape of a report when making a report, rather than at a forecast's whatever the type.
@@ -630,6 +638,10 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     const parameters = new URLSearchParams();
     // Every version of a source can be picked, so the listing is not collapsed to the latest one per generator.
     parameters.append("only_latest", "false");
+    const dataGenerator = DATA_GENERATOR_PER_AUTOMATION_TYPE[automationType];
+    if (dataGenerator) {
+      parameters.append("data-generator", dataGenerator);
+    }
     const sourceType = SOURCE_TYPE_PER_AUTOMATION_TYPE[automationType];
     if (sourceType) {
       parameters.append("type", sourceType);
@@ -647,24 +659,71 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     return `/api/v3_0/sources?${parameters.toString()}`;
   }
 
+  /* Sources whose type matches an automation type, but whose data generator runs under another one,
+     such as a sum of forecasts, which is saved under a forecaster-type source by a reporter.
+     They are listed greyed out, rather than left out, so that a user who sees their data does find their source, and learns why it does not fit. */
+  const MISFIT_SOURCES_PER_AUTOMATION_TYPE = {
+    forecasting: {
+      sourceType: "forecaster",
+      data: "forecasts",
+      dataGenerator: "Reporter",
+      generatorKind: "reporter",
+      fittingAutomationType: "reporting",
+    },
+  };
+
+  // The search for the sources an automation type cannot use, though their type suggests it can, or null for a type without such sources.
+  function misfitSourceSearchUrl(automationType, searchTerm) {
+    const misfit = MISFIT_SOURCES_PER_AUTOMATION_TYPE[automationType];
+    if (!misfit) {
+      return null;
+    }
+    const parameters = new URLSearchParams();
+    parameters.append("only_latest", "false");
+    parameters.append("type", misfit.sourceType);
+    parameters.append("data-generator", misfit.dataGenerator);
+    if (searchTerm) {
+      parameters.append("filter", searchTerm);
+    }
+    parameters.append("limit", String(MAX_SOURCE_RESULTS));
+    return `/api/v3_0/sources?${parameters.toString()}`;
+  }
+
+  // Why a source does not fit the automation type, in the words the API refuses it with (see `_source_refusal`).
+  function misfitSourceNote(source, automationType) {
+    const misfit = MISFIT_SOURCES_PER_AUTOMATION_TYPE[automationType];
+    return `Source ${source.id} is not a ${misfit.sourceType}, but a ${misfit.generatorKind} (${source.model})`
+      + ` computing ${misfit.data} from other ${misfit.data}, such as their sum.`
+      + ` To use this source, set the automation type to "${misfit.fittingAutomationType}".`;
+  }
+
   function sourceLabel(source) {
     return `${source.description || source.name} (data source ${source.id})`;
   }
 
-  function sourceResultsHtml(sources) {
-    if (!sources || !sources.length) {
-      return '<div class="list-group-item text-muted">No matching data sources.</div>';
-    }
-    const items = sources.slice(0, MAX_SOURCE_RESULTS).map(source =>
+  function sourceResultsHtml(sources, misfits = [], automationType = null) {
+    const items = (sources || []).slice(0, MAX_SOURCE_RESULTS).map(source =>
       `<button type="button" class="list-group-item list-group-item-action automation-source-option" data-source-id="${source.id}">
         ${esc(sourceLabel(source))}
       </button>`
     );
-    if (sources.length > MAX_SOURCE_RESULTS) {
+    if (sources && sources.length > MAX_SOURCE_RESULTS) {
       // The search asks for one source more than it shows, so this says that there are more, not how many.
       items.push(
         '<div class="list-group-item text-muted">More data sources match; narrow the search to see them.</div>'
       );
+    }
+    // Not a button, so it cannot be picked.
+    for (const source of misfits || []) {
+      items.push(
+        `<div class="list-group-item disabled automation-source-misfit" aria-disabled="true">
+          ${esc(sourceLabel(source))}
+          <div class="small">${esc(misfitSourceNote(source, automationType))}</div>
+        </div>`
+      );
+    }
+    if (!items.length) {
+      return '<div class="list-group-item text-muted">No matching data sources.</div>';
     }
     return items.join("");
   }
@@ -904,7 +963,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
       active: false,
       // Whether failures are worth hearing about is the original's call, and stays so for a variation on it.
       monitored: automation.monitored !== false,
-      sourceId: SOURCE_TYPE_PER_AUTOMATION_TYPE[automation.type] && sourceId ? sourceId : null,
+      sourceId: (DATA_GENERATOR_PER_AUTOMATION_TYPE[automation.type] || SOURCE_TYPE_PER_AUTOMATION_TYPE[automation.type]) && sourceId ? sourceId : null,
       // A copy computes from the same input as its original, so it waits for the same automations.
       dependsOn: automation["depends-on"] || [],
     };
@@ -2071,18 +2130,23 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     function searchSources(searchTerm, delayMs) {
       window.clearTimeout(sourceSearchTimer);
       sourceSearchTimer = window.setTimeout(function () {
-        $.ajax({
-          url: sourceSearchUrl($("#automationType").val(), searchTerm),
-          method: "GET",
-          success: function (res) {
-            $("#automationSourceResults").html(sourceResultsHtml(res.sources)).removeClass("d-none");
+        const automationType = $("#automationType").val();
+        const sourcesFound = Promise.resolve($.ajax({ url: sourceSearchUrl(automationType, searchTerm), method: "GET" }));
+        // The sources that do not fit are only there to explain themselves, so failing to find them leaves the list as it is.
+        const misfitUrl = misfitSourceSearchUrl(automationType, searchTerm);
+        const misfitsFound = misfitUrl
+          ? Promise.resolve($.ajax({ url: misfitUrl, method: "GET" })).then(res => res.sources, () => [])
+          : Promise.resolve([]);
+        Promise.all([sourcesFound, misfitsFound]).then(
+          function ([res, misfits]) {
+            $("#automationSourceResults").html(sourceResultsHtml(res.sources, misfits, automationType)).removeClass("d-none");
           },
-          error: function (xhr) {
+          function (xhr) {
             $("#automationSourceResults")
               .html(`<div class="list-group-item text-danger">Could not search data sources: ${esc(automationAjaxErrorMessage(xhr))}.</div>`)
               .removeClass("d-none");
           },
-        });
+        );
       }, delayMs);
     }
 
