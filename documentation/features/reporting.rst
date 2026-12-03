@@ -224,6 +224,68 @@ anywhere on the site stops the report, even on a device outside the group — a 
 The error says so, and names the asset whose entry does not validate.
 
 
+Example: the forecast of a community, summed from its houses' forecasts
+-------------------------------------------------------------------------
+
+The ``AggregatorReporter`` saves each event under a data source whose type follows the data that went into it, per event:
+
+- if any of its inputs came from a ``forecaster``-type source, the event is a forecast, saved under a ``forecaster``-type source;
+- otherwise, if any came from a ``scheduler``-type source, it is a schedule, saved under a ``scheduler``-type source;
+- otherwise it is a report, saved under a ``reporter``-type source. Any other type of source, such as a user's or a script's, counts as a measurement.
+
+A forecaster predicts and a scheduler prescribes, while a reporter only derives, so a sum takes over the claim its inputs make: a sum that includes a forecast is a forecast.
+No configuration is needed for this. With the reporter's configuration
+
+.. code-block:: json
+
+    {
+        "method" : "sum"
+    }
+
+and parameters that read only the forecasts of each house
+
+.. code-block:: json
+
+    {
+        "input": [
+            {"sensor": 11, "source_types": ["forecaster"]},
+            {"sensor": 12, "source_types": ["forecaster"]}
+        ],
+        "output": [
+            {"sensor": 10}
+        ],
+        "start" : "2026-11-01T00:00:00+01:00",
+        "end" : "2026-11-02T00:00:00+01:00"
+    }
+
+the community's forecast on sensor 10 is saved under a source of type ``forecaster``.
+It then counts as a forecast wherever data is filtered by source type:
+the UI labels it as a forecast, a sensor reference in a flex-config with ``"source-types": ["forecaster"]`` finds it,
+and a forecast of sensor 10 is not trained on it (see :ref:`forecasting`).
+
+Summing the houses' measurements instead saves the sum as a report, as before.
+Where a house's forecast is missing for some event, the sum of that event is made of the other inputs only, so it takes their type.
+If you would rather have a report with a gap than a forecast, leave forecasts out of the inputs.
+
+.. note::
+
+   A forecast of sensor 10 leaves out forecasters only when its config has no ``"auto"`` entry saying which sources of sensor 10 to train on.
+   Such an entry replaces that default, so add ``"exclude-source-types": ["forecaster"]`` to it, if its other filters would let the community's forecast in.
+
+.. note::
+
+   Sums of forecasts saved before FlexMeasures v1.2 are under a ``reporter``-type source, so a forecast of their sensor still trains on them.
+   Delete them, for instance with ``flexmeasures delete beliefs --source <id>``, and compute them again to have them saved as forecasts.
+
+A data source's type says what its data counts as, and its data generator says what computed it, which need not be of the same kind:
+the community's forecast above is saved under a ``forecaster``-type source by an ``AggregatorReporter``.
+To list the sources a data generator computed under, whatever their type, use the ``data-generator`` filter of ``GET /api/v3_0/sources``,
+which matches the class name case-insensitively and includes its subclasses.
+For instance, ``data-generator=AggregatorReporter`` lists only the sums, and ``data-generator=Reporter`` every report.
+Such a source stores a reporter, not a forecaster, so use it to set up a report, for instance with ``flexmeasures add report --source <id>``;
+the forecasting CLI, API and automations don't accept it.
+
+
 Example: Profits & losses
 ---------------------------
 
@@ -276,3 +338,63 @@ Automating reports
 
 Instead of computing reports one at a time, you can set up an *automation*: a recurring task defined on an asset, which queues reporting jobs on a cron schedule.
 See :ref:`automations`.
+
+
+.. _report_templates:
+
+Report templates
+--------------------
+
+FlexMeasures ships with prepared report templates: ready-made report definitions (a reporter class, a complete reporter config and a parameters skeleton),
+so you don't have to author a report definition from scratch. List them with:
+
+.. code-block:: bash
+
+    $ flexmeasures show report-templates
+
+    Name                    Reporter              Description
+    ----------------------  --------------------  -----------------------------------------------------------------------------------------------------------------------
+    aggregate-sensors       AggregatorReporter    Aggregate several power or energy sensors into one total, summing them, or subtracting those weighted -1.
+    clipped-values          PandasReporter        Sensor values clipped to a valid range, with out-of-range values pulled to the nearest bound.
+    daily-energy            PandasReporter        Daily energy total from a single power or energy sensor.
+    dynamic-tariff          PandasReporter        Dynamic electricity tariff, from the day-ahead price plus the energy tax and a supplier surcharge, with VAT added.
+    energy-costs            ProfitOrLossReporter  Energy costs over the reporting window, from a power/energy sensor and a consumption price sensor (costs are positive).
+    meter-readings-to-flow  PandasReporter        Flow per interval from the readings of a cumulative meter, with implausible flows left out.
+    regularise              PandasReporter        Irregular sensor readings put on a regular grid, interpolating between the readings around each grid point.
+    self-consumption        PandasReporter        Share of produced energy consumed on-site, from a production and a consumption sensor.
+    valid-range             PandasReporter        Sensor values within a valid range, with out-of-range values left out.
+
+Print a template in full (e.g. to pipe it to a file and edit it):
+
+.. code-block:: bash
+
+    $ flexmeasures show report-templates --name self-consumption > self-consumption.yml
+
+In a template's parameters skeleton, you fill in your own sensors by replacing the ``FILL_IN`` placeholders
+(a clear validation error points out any placeholders you left unfilled).
+A placeholder usually stands for one of your sensor IDs, but a template can leave another value to you as well,
+such as the bounds of the valid range in ``clipped-values``.
+The templates also recommend a rolling reporting window (``start-offset``/``end-offset`` fields, reporting on the previous day), for recurring use.
+
+You can pass a template directly to ``flexmeasures add report`` or ``flexmeasures add automation --type reporting`` with the ``--template`` option.
+The template then acts as defaults: an explicitly given ``--reporter`` and any top-level keys in your ``--config``/``--parameters`` files override it,
+and if you provide any timing fields yourself (``start``/``end``/offsets, in the parameters or as CLI options), the template's recommended timing fields are dropped.
+An automation only takes offsets, though: a fixed ``start`` or ``end`` would have every run report on the same period, so it is refused (see :ref:`automations`).
+Do not combine ``--template`` with ``--source``: an existing source already determines the reporter and its stored configuration.
+The self-consumption ratio is undefined for a reporting period without production, so the template leaves that period's value missing instead of reporting 0% or 100%.
+For example, this sets up a daily self-consumption report in which only the sensors needed to be filled in:
+
+.. code-block:: bash
+
+    $ echo "
+      input:
+        - name: production
+          sensor: 1
+        - name: consumption
+          sensor: 2
+      output:
+        - name: self-consumption
+          sensor: 3
+      " > parameters.yml
+    $ flexmeasures add automation --asset 3 --name "Daily self-consumption report" \
+        --cron "0 1 * * *" --type reporting --template self-consumption --parameters parameters.yml

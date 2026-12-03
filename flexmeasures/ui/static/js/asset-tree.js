@@ -244,6 +244,8 @@ export function buildAssetTreeOption(rootNodes, assetMap, options) {
   function nodeStyles(node) {
     const isCurrent = node.id === currentAssetId;
     const isAdd = isAddAsset(node);
+    // Asset trees may span organisations: a child of another organisation than its parent's gets a dashed border.
+    const isOtherOrganisation = node.other_organisation === true;
 
     const displayName = wrapName(node.name, charsPerLine, MAX_LINES);
     const rich = {
@@ -256,8 +258,10 @@ export function buildAssetTreeOption(rootNodes, assetMap, options) {
         padding: [2, 0, 0, 0],
       },
     };
+    // ECharts style names allow only letters, digits and _, and a hidden node's id holds hyphens, which would print the tag literally.
+    const iconKey = "icon_" + String(node.id).replace(/\W/g, "_");
     if (node.icon) {
-      rich["icon_" + node.id] = {
+      rich[iconKey] = {
         backgroundColor: { image: node.icon },
         height: ICON_SIZE,
         width: ICON_SIZE,
@@ -279,14 +283,15 @@ export function buildAssetTreeOption(rootNodes, assetMap, options) {
         // so that ECharts does not substitute its template variables ({a}, {b}, {c}) in asset names.
         formatter: () =>
           node.icon
-            ? "{icon_" + node.id + "|}\n{text|" + displayName + "}"
+            ? "{" + iconKey + "|}\n{text|" + displayName + "}"
             : "{text|" + displayName + "}",
         rich: rich,
       },
       itemStyle: {
         color: isCurrent ? "#fcd34d" : isAdd ? "#10b981" : "#ffffff",
-        borderColor: isCurrent ? "#f59e0b" : isAdd ? "#047857" : "#cbd5e1",
-        borderWidth: isCurrent ? 3 : 1,
+        borderColor: isCurrent ? "#f59e0b" : isAdd ? "#047857" : isOtherOrganisation ? "#64748b" : "#cbd5e1",
+        borderWidth: isCurrent ? 3 : isOtherOrganisation ? 2 : 1,
+        borderType: isOtherOrganisation && !isCurrent ? "dashed" : "solid",
         borderRadius: 8,
         shadowColor: "rgba(0, 0, 0, 0.2)",
         shadowBlur: 10,
