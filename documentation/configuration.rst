@@ -389,6 +389,15 @@ If you do not set it, it is the same as ``FLEXMEASURES_MAX_SENSOR_DATA_INGESTION
 Set it yourself to give other requests another limit, or to ``None`` to disable it (e.g. if your reverse proxy limits request bodies already).
 
 Default: ``FLEXMEASURES_MAX_SENSOR_DATA_INGESTION_BYTES``
+FLEXMEASURES_MAX_REPEATED_SENSOR_VALUES
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Maximum number of values that one request to the sensor data API may expand to, when it asks to repeat its values (with ``repeat`` and ``until``).
+Such a request is small, so the request size limit above does not bound what it saves.
+A year of 15-minute values (about 35,000) fits within the default.
+Set to ``None`` to disable this limit (repeating stays limited to one year).
+
+Default: ``100000``
 
 .. _datasource_config:
 
