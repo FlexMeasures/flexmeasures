@@ -596,3 +596,30 @@ def test_stop_drawing_is_highlighted_while_drawing(assert_js):
         await Promise.resolve();
         eq("and no longer once drawing stops", look(), [background, "none"]);
         """)
+
+
+def test_preview_and_save_wait_while_saving(assert_js):
+    """While values are saved in the background, Preview says Saving… and neither Preview nor Save hands the draft values over."""
+    assert_js(
+        PANEL.replace(
+            '<button data-draft-next type="button">Preview</button>',
+            '<button data-draft-next type="button">Preview<i class="fa fa-chevron-right"></i></button>',
+        )
+        + """
+        const handOvers = [];
+        target.addEventListener(DRAFT_VALUES_RECORDED_EVENT, (event) => handOvers.push(event.detail.action));
+        await panel.record();
+        selectOnChart(T0, T0 + QUARTER);
+        typeValue("5");
+        panel.add();
+        panel.setSaving(true);
+        eq("Preview says it is saving", button("next").textContent, "Saving…");
+        check("and neither button can be used", button("next").disabled && button("save").disabled, "");
+        panel.next();
+        panel.save();
+        eq("nothing is handed over", handOvers, []);
+        panel.setSaving(false);
+        eq("once saved, Preview is back", [button("next").textContent, button("next").disabled], ["Preview", false]);
+        check("with its icon", button("next").querySelector("i") !== null, button("next").innerHTML);
+        """
+    )

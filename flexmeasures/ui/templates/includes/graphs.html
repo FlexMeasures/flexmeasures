@@ -442,6 +442,15 @@
                 );
             },
             save: function (payload) { return requestJson(sensorDataPath, jsonRequest(payload)); },
+            jobStatus: function (job) { return requestJson(apiBasePath + '/api/v3_0/jobs/' + encodeURIComponent(job)); },
+            // A user who never saved data before has no data source until their first save.
+            findOwnSource: function () {
+                return requestJson(apiBasePath + '/api/v3_0/sources?type=user').then(function (answer) {
+                    if (!answer.ok) return answer;
+                    const own = ((answer.body && answer.body.sources) || []).find(function (source) { return source.user_id === {{ current_user.id | tojson }}; });
+                    return { ok: true, status: answer.status, body: own ? own.id : null };
+                });
+            },
         },
         chart: {
             showPreview: function (preview) {

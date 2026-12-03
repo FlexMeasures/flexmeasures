@@ -384,6 +384,9 @@ export function wireDraftValuesPanel(root, options) {
   const controls = el("controls");
 
   let drafts = [];
+  // Saving in the background: Preview and Save wait for it, so a new preview sees the values just saved.
+  let saving = false;
+  const nextLabel = nextButton.innerHTML;
   let recording = false;
   let drawing = false;
   let slots = [];
@@ -420,7 +423,10 @@ export function wireDraftValuesPanel(root, options) {
     addButton.classList.toggle("btn-light", !green);
     // A disabled button is faded, which would hide the green.
     addButton.style.opacity = green ? "1" : "";
-    nextButton.disabled = saveButton.disabled = drafts.length === 0 && !pending();
+    nextButton.disabled = saveButton.disabled = saving || (drafts.length === 0 && !pending());
+    nextButton.textContent = "";
+    if (saving) nextButton.textContent = "Saving…";
+    else nextButton.innerHTML = nextLabel;
     cancelButton.classList.toggle("d-none", drafts.length === 0);
     if (!recording) {
       selectionInfo.textContent = "";
@@ -577,8 +583,14 @@ export function wireDraftValuesPanel(root, options) {
     save() {
       controller.handOver("save");
     },
+    // Say that values are being saved (or no longer are), which Preview and Save wait for.
+    setSaving(on) {
+      saving = !!on;
+      render();
+    },
     // A selection with a value that was not added yet is added first, so it is not lost.
     handOver(action) {
+      if (saving) return;
       // The next range proposed after Add was not chosen, so it is left out.
       if (!proposed) controller.add();
       if (drafts.length === 0) return;

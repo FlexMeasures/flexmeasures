@@ -70,8 +70,8 @@ const QUARTER = HOUR / 4;
 const T0 = Date.UTC(2026, 10, 2, 5, 0); // 2 November 2026, 06:00 in Amsterdam
 const drafts = [0, 1, 2, 3].map((k) => ({ start: new Date(T0 + k * QUARTER), end: new Date(T0 + (k + 1) * QUARTER), value: 80 + k }));
 
-const calls = { preview: [], fetchBeliefs: [], save: [] };
-const answers = { preview: null, fetchBeliefs: null, save: null };
+const calls = { preview: [], fetchBeliefs: [], save: [], jobStatus: [], findOwnSource: [] };
+const answers = { preview: null, fetchBeliefs: null, save: null, jobStatus: null, findOwnSource: null };
 const api = {};
 for (const name of Object.keys(calls)) {
   api[name] = (arg) => {
@@ -90,6 +90,8 @@ const beliefs = (bySource) => ok(Object.entries(bySource).flatMap(([sourceId, va
   values.map((value, k) => ({ event_start: T0 + k * QUARTER, event_value: value, source: { id: Number(sourceId) } }))
     .filter((b) => b.event_value !== null)));
 answers.fetchBeliefs = () => beliefs({});
+answers.jobStatus = ok({ status: "FINISHED" });
+answers.findOwnSource = ok(null);
 answers.save = ok({ status: "PROCESSED" });
 
 const chart = { previews: [], windows: [], reloads: 0, window: { start: new Date(T0 - 2 * 24 * HOUR), end: new Date(T0 + 24 * HOUR) } };
@@ -97,7 +99,8 @@ chart.showPreview = (preview) => chart.previews.push(preview);
 chart.getWindow = () => chart.window;
 chart.setWindow = (range) => { chart.windows.push(range); chart.window = range; };
 chart.reload = () => { chart.reloads++; };
-const draftStep = { discarded: 0, discard: () => { draftStep.discarded++; } };
+const draftStep = { discarded: 0, discard: () => { draftStep.discarded++; }, saving: [] };
+draftStep.setSaving = (on) => draftStep.saving.push(on);
 const visible = [];
 const confirmations = [];
 let confirmAnswer = true;
@@ -113,6 +116,7 @@ const step = wirePreviewStep(root, {
   notify: (message, type, options) => notes.push(options ? [message, type, options] : [message, type]),
   formatTime: (date) => date.toISOString(),
   formatDate: (isoDate) => isoDate,
+  pollMs: 1,
 });
 const handOver = (sensorId, handed, action) =>
   target.dispatchEvent(new CustomEvent(DRAFT_VALUES_RECORDED_EVENT, { detail: { sensorId: sensorId, drafts: handed, action: action || "preview" } }));
@@ -697,4 +701,67 @@ def test_after_back_the_next_preview_keeps_the_panel_open(assert_js):
         eq("after Back, the panel closes once the pointer has been over it and leaves it", shows(), [false, "draft step"]);
         setVisible(false);
         eq("closing the step unpins it", shows(), [false, "draft step"]);
+        """)
+
+
+def test_after_a_save_in_the_background_preview_waits_for_it(assert_js):
+    """A 202 means the values are saved by a job: Preview and Save say Saving… until it is done, and then the chart loads the values just saved."""
+    assert_js(STEP + """
+        let jobDone = false;
+        answers.save = ok({ status: "ACCEPTED", job: "job-1" }, 202);
+        answers.jobStatus = () => jobDone ? ok({ status: "FINISHED" }) : ok({ status: "STARTED" }, 202);
+        draftStep.drafts = drafts;
+        handOver(42, drafts, "save");
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        eq("saved, they are told to appear shortly", notes[0], ["Saved, values will appear shortly.", "success"]);
+        eq("Preview and Save wait", draftStep.saving, [true]);
+        check("while the job is asked about", calls.jobStatus.length > 1 && calls.jobStatus.every((job) => job === "job-1"), JSON.stringify(calls.jobStatus));
+        eq("and the chart is not reloaded yet, as the values are not in", chart.reloads, 0);
+        jobDone = true;
+        await step.settled;
+        eq("once the job is done, Preview and Save are back", draftStep.saving, [true, false]);
+        eq("and the chart loads the values just saved", chart.reloads, 1);
+
+        // A failed job is told, and Preview and Save are back too.
+        answers.jobStatus = { ok: false, status: 422, body: { status: "FAILED", message: "Job job-2 failed." } };
+        answers.save = ok({ status: "ACCEPTED", job: "job-2" }, 202);
+        handOver(42, drafts, "save");
+        await settle();
+        await step.settled;
+        eq("a failed job is told", notes.slice(-1), [["Saving failed: Job job-2 failed.", "error"]]);
+        eq("and Preview and Save are back", draftStep.saving, [true, false, true, false]);
+
+        // Saved directly (200), there is nothing to wait for.
+        answers.save = ok({ status: "PROCESSED" });
+        const asked = calls.jobStatus.length;
+        handOver(42, drafts, "save");
+        await settle();
+        await step.settled;
+        eq("a direct save asks about no job", [calls.jobStatus.length, draftStep.saving.length], [asked, 4]);
+        eq("and reloads the chart at once", chart.reloads, 3);
+        """)
+
+
+def test_a_first_time_users_values_are_their_own_after_their_first_save(assert_js):
+    """A user without a data source when the page loaded gets one with their first save: it is looked up, so the values just saved count as theirs."""
+    assert_js(STEP + """
+        answers.save = ok({ status: "ACCEPTED", job: "job-1" }, 202);
+        answers.findOwnSource = ok(9);
+        handOver(42, drafts);
+        await settle();
+        await click("confirm");
+        await step.settled;
+        eq("their data source is looked up once the save is done", [calls.findOwnSource.length, step.sourceId], [1, 9]);
+        // The values just saved, under their new data source, and a meter's.
+        answers.fetchBeliefs = () => beliefs({ 9: [80, 81, 82, 83], 3: [null, 10, null, null] });
+        handOver(42, drafts.map((d) => ({ ...d, value: 90 })));
+        await settle();
+        eq("a new preview counts them as their own, and only the meter's value as another source's",
+           [part("superseded").textContent, part("alongside").textContent], ["4", "1"]);
+        check("so keeping them is offered", !part("existing-group").classList.contains("d-none"), "");
+        handOver(42, []);
+        await click("back");
+        answers.save = ok({ status: "PROCESSED" });
+        await step.saveAsIs(drafts);
+        eq("once known, it is not looked up again", calls.findOwnSource.length, 1);
         """)

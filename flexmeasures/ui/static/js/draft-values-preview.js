@@ -481,13 +481,18 @@ export function panelStepSwitcher(panel) {
  * @param {number} options.resolutionMs - The sensor's event resolution, in milliseconds.
  * @param {string} options.unit - The sensor's unit.
  * @param {string} options.timeZone - The sensor's timezone.
- * @param {number|null} [options.sourceId] - The user's own data source, whose earlier values new ones update, if they have one yet.
+ * @param {number|null} [options.sourceId] - The user's own data source, whose earlier values new ones update, if they have one yet;
+ *   if not, it is looked up after their first save (see api.findOwnSource).
  * @param {Object} options.api - The requests, each resolving to {ok, status, body} (see requestJson):
  *   preview(body) for a dry run of POST /sensors/<id>/data, fetchBeliefs({start, end}) for the chart data over that range
- *   (the existing values of every data source, see splitOverlapsBySource), and save(payload).
+ *   (the existing values of every data source, see splitOverlapsBySource), save(payload),
+ *   jobStatus(job) for GET /jobs/<job>, and findOwnSource(), whose body is the user's own data source, or null.
+ * @param {number} [options.pollMs] - How often to ask whether values saved in the background are saved (every second by default).
+ * @param {number} [options.maxWaitMs] - How long to wait for that at most (five minutes by default).
  * @param {Object} options.chart - How the step drives the chart:
  *   showPreview({points, superseded}|null), getWindow() and setWindow(range) for the visible time range, and reload().
- * @param {Object} options.drafts - The draft step: discard() clears the draft values without asking.
+ * @param {Object} options.drafts - The draft step: discard() clears the draft values without asking,
+ *   and setSaving(on) says values are being saved in the background, which its Preview and Save wait for.
  * @param {function(boolean, Object)} options.setVisible - Shows this step instead of the draft step, or the other way around;
  *   with {keepOpen: true}, the panel stays open on the draft step, as the user goes back to edit the draft values on the chart.
  * @param {function(string): boolean} [options.confirm] - Asks the user to confirm (window.confirm by default).
@@ -507,6 +512,8 @@ export function wirePreviewStep(root, options) {
         month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", timeZoneName: "short",
       }),
       formatDate: defaultFormatDate,
+      pollMs: 1000,
+      maxWaitMs: 5 * 60 * 1000,
     },
     options,
   );
@@ -534,6 +541,10 @@ export function wirePreviewStep(root, options) {
   let leftOut = null;
   // Each run, and each change that makes a run out of date, takes a new number, so a late answer is ignored.
   let run = 0;
+  // The user's own data source, known once they saved values (see settleSave).
+  let sourceId = opts.sourceId === undefined ? null : opts.sourceId;
+  // Done once the values saved last are in, and the chart and the user's own data source know them.
+  let settling = Promise.resolve();
 
   const repeat = () => repeatField.value || "none";
   const existingField = el("existing");
@@ -638,6 +649,54 @@ export function wirePreviewStep(root, options) {
     opts.chart.setWindow(range);
   }
 
+  // Wait for a job that saves values in the background (a 202), asking every pollMs; resolves to the last answer about it.
+  async function waitForJob(job) {
+    const deadline = Date.now() + opts.maxWaitMs;
+    for (;;) {
+      let answer;
+      try {
+        answer = await opts.api.jobStatus(job);
+      } catch (e) {
+        answer = { ok: false, status: 0, body: { message: e.message } };
+      }
+      // 202: queued or being saved; 200: saved; anything else: failed, or not known (anymore).
+      if (answer.status !== 202 || Date.now() >= deadline) return answer;
+      await new Promise((resolve) => setTimeout(resolve, opts.pollMs));
+    }
+  }
+
+  // After a save: wait for any values saved in the background, while Preview and Save say "Saving…",
+  // then let the chart load them, and learn the user's own data source if this was their first save,
+  // so that a new preview sees the values just saved, and counts them as the user's own.
+  function settleSave(answers) {
+    const jobs = answers.filter((a) => a.status === 202 && a.body && a.body.job).map((a) => a.body.job);
+    settling = (async () => {
+      if (jobs.length > 0) opts.drafts.setSaving && opts.drafts.setSaving(true);
+      try {
+        for (const job of jobs) {
+          const outcome = await waitForJob(job);
+          if (outcome.status === 202) {
+            opts.notify("Still saving in the background; the values will appear later.", "info");
+          } else if (!outcome.ok) {
+            opts.notify("Saving failed: " + errorText(outcome), "error");
+          }
+        }
+        if (sourceId === null && opts.api.findOwnSource) {
+          try {
+            const found = await opts.api.findOwnSource();
+            if (found.ok && found.body !== null && found.body !== undefined) sourceId = found.body;
+          } catch (e) {
+            // Without it, the user's values count as another source's, as before the save.
+          }
+        }
+        opts.chart.reload();
+      } finally {
+        if (jobs.length > 0) opts.drafts.setSaving && opts.drafts.setSaving(false);
+      }
+    })();
+    return settling;
+  }
+
   function close(restoreWindow, keepOpen) {
     invalidate();
     if (restoreWindow && windowBefore) opts.chart.setWindow(windowBefore);
@@ -655,6 +714,13 @@ export function wirePreviewStep(root, options) {
     },
     get error() {
       return error;
+    },
+    get sourceId() {
+      return sourceId;
+    },
+    // Done once the values saved last are in (see settleSave).
+    get settled() {
+      return settling;
     },
     // Show the step for these draft values, starting from no repetition, and preview them.
     show(handedOver) {
@@ -722,7 +788,7 @@ export function wirePreviewStep(root, options) {
         if (!existingAnswer.ok) {
           return fail("The existing data could not be loaded to compare with: " + errorText(existingAnswer), true);
         }
-        const existing = splitOverlapsBySource(points, existingAnswer.body, opts.sourceId, opts.resolutionMs);
+        const existing = splitOverlapsBySource(points, existingAnswer.body, sourceId, opts.resolutionMs);
         result = {
           body: body,
           chunks: chunks,
@@ -768,6 +834,8 @@ export function wirePreviewStep(root, options) {
     // Save draft values as they are, without showing the step; a refusal is told in a toast, and keeps the draft values.
     async saveAsIs(handedOver) {
       if (!handedOver || handedOver.length === 0 || open || saving) return;
+      // Such as left-out values saved too, right after the save that left them out.
+      await settling;
       const slots = handedOver.map((d) => ({ start: new Date(d.start), end: new Date(d.end), value: d.value }));
       let payload;
       try {
@@ -791,7 +859,7 @@ export function wirePreviewStep(root, options) {
       opts.notify(savedMessage(answer), "success");
       // Draft values sketched since (such as after the save that left these out) stay in the panel.
       if (holdsOnly(opts.drafts, slots)) opts.drafts.discard();
-      opts.chart.reload();
+      await settleSave([answer]);
     },
     // Save what the preview shows, unchanged.
     async save() {
@@ -801,7 +869,7 @@ export function wirePreviewStep(root, options) {
       render();
       const { payloads } = toSave();
       let answer;
-      let nSaved = 0;
+      const accepted = [];
       for (const payload of payloads) {
         try {
           answer = await opts.api.save(payload);
@@ -809,13 +877,15 @@ export function wirePreviewStep(root, options) {
           answer = { ok: false, status: 0, body: { message: e.message } };
         }
         if (!answer.ok) break;
-        nSaved++;
+        accepted.push(answer);
       }
+      const nSaved = accepted.length;
       saving = false;
       if (thisRun !== run) return;
       if (!answer.ok) {
         error = (nSaved === 0 ? "Nothing was saved: " : "Only part of the values was saved: ") + errorText(answer);
         render();
+        if (nSaved > 0) await settleSave(accepted);
         return;
       }
       const patternLeftOut = !result.summary.patternIncluded;
@@ -832,7 +902,7 @@ export function wirePreviewStep(root, options) {
       }
       opts.drafts.discard();
       close(false);
-      opts.chart.reload();
+      await settleSave(accepted);
     },
     // Save the draft values that the repeat days left out of the last save, as they are.
     async saveLeftOut() {
