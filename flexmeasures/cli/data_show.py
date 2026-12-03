@@ -41,6 +41,7 @@ from flexmeasures.data.schemas.times import (
 from flexmeasures.data.services.automations import (
     AutomationSensorsUnknown,
     describe_cronstr,
+    get_automations_waiting_for,
     resolve_automation_sensors,
 )
 from flexmeasures.data.services.time_series import simplify_index
@@ -535,9 +536,11 @@ def list_automations(
                         else f"{automation.type} (plugin unavailable)"
                     ),
                     "yes" if automation.active else "no",
+                    "yes" if automation.critical else "no",
                     "yes" if automation.monitored else "no",
                     automation.cronstr,
                     automation.timezone,
+                    _runs_as(automation),
                 )
                 for automation in automations
             ],
@@ -547,16 +550,28 @@ def list_automations(
                 "Name",
                 "Type",
                 "Active",
+                "Critical",
                 "Monitored",
                 "Cron",
                 "Timezone",
+                "Runs as",
             ],
         )
     )
 
 
+def _runs_as(automation: Automation) -> str:
+    """Name the user whose access every run of the automation checks."""
+    from flexmeasures.data.services.automations import describe_run_user
+
+    if automation.execution_user_id is None:
+        # Set up through the CLI, which is trusted, so its runs check nobody's access.
+        return "nobody (CLI)"
+    return describe_run_user(automation.execution_user_id)
+
+
 def _show_automation(automation: Automation):
-    """Show one automation in detail, including the sensors it reads from and writes to."""
+    """Show one automation in detail, including the automations it waits for and that wait for it, and the sensors it reads and writes."""
     title = f"Automation {automation.id}: {automation.name}"
     click.echo("=" * len(title))
     click.echo(title)
@@ -569,12 +584,14 @@ def _show_automation(automation: Automation):
                 ("Asset", f"{automation.asset.name} (ID: {automation.asset_id})"),
                 ("Type", automation.type),
                 ("Active", "yes" if automation.active else "no"),
+                ("Critical", "yes" if automation.critical else "no"),
                 ("Monitored", "yes" if automation.monitored else "no"),
                 (
                     "Recurrence",
                     f"{automation.cronstr} ({describe_cronstr(automation.cronstr)})",
                 ),
                 ("Timezone", automation.timezone),
+                ("Runs as", _runs_as(automation)),
                 ("Created at", automation.created_at.isoformat()),
                 ("Cursor", automation.cursor.isoformat()),
                 (
@@ -586,6 +603,24 @@ def _show_automation(automation: Automation):
                     ),
                 ),
                 ("Parameters", json.dumps(automation.parameters, indent=4)),
+                (
+                    "Waits for",
+                    # Their recurrence says which of their runs this automation's runs wait for.
+                    "\n".join(
+                        f"{dependency.upstream.name} (ID: {dependency.upstream_id}, {dependency.upstream.cronstr} in {dependency.upstream.timezone})"
+                        + (", also when it fails" if dependency.allow_failure else "")
+                        for dependency in automation.dependencies
+                    )
+                    or "none",
+                ),
+                (
+                    "Waited for by",
+                    "\n".join(
+                        f"{waiting.name} (ID: {waiting.id})"
+                        for waiting in get_automations_waiting_for(automation)
+                    )
+                    or "none",
+                ),
             ],
             headers=["Field", "Value"],
         )
@@ -609,8 +644,8 @@ def _show_automation(automation: Automation):
         )
         return
     for role, header in (
-        ("input_sensors", "Reads from"),
-        ("output_sensors", "Writes to"),
+        ("input_sensors", "Sensors it reads"),
+        ("output_sensors", "Sensors it writes"),
     ):
         click.echo(f"\n{header}:\n")
         if not sensors[role]:
@@ -1174,6 +1209,56 @@ def list_reporters():
 
     with app.app_context():
         list_data_generators("reporter")
+
+
+@fm_show_data.command("report-templates")
+@with_appcontext
+@click.option(
+    "--name",
+    "name",
+    required=False,
+    type=click.STRING,
+    help="Print the full YAML of the template with this name (e.g. to pipe it to a file).",
+)
+def show_report_templates(name: str | None = None):
+    """
+    Show prepared report templates: ready-made report definitions to start from.
+
+    Fill in your own sensors (replacing the FILL_IN placeholders) and pass a template
+    to `flexmeasures add report` or `flexmeasures add automation --type reporting`
+    using the --template option.
+    """
+    from flexmeasures.data.services.report_templates import (
+        get_report_template_text,
+        list_report_templates,
+    )
+
+    if name is not None:
+        template_text = get_report_template_text(name)
+        if template_text is None:
+            click.secho(
+                f"Unknown report template '{name}'."
+                " Use `flexmeasures show report-templates` to list the available templates.",
+                **MsgStyle.ERROR,
+            )
+            raise click.Abort()
+        click.echo(template_text)
+        return
+
+    click.echo("Prepared report templates:\n")
+    click.echo(
+        tabulate(
+            [
+                (template["name"], template["reporter"], template["description"])
+                for template in list_report_templates()
+            ],
+            headers=["Name", "Reporter", "Description"],
+        )
+    )
+    click.echo(
+        "\nUse `flexmeasures show report-templates --name <name>` to print a template in full,"
+        "\nor pass `--template <name>` to `flexmeasures add report` or `flexmeasures add automation --type reporting`."
+    )
 
 
 @fm_show_data.command("schedulers")
