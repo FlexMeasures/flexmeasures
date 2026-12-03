@@ -24,7 +24,7 @@ import timely_beliefs.utils as tb_utils
 from flexmeasures.auth.policy import AuthModelMixin, ACCOUNT_ADMIN_ROLE, CONSULTANT_ROLE
 from flexmeasures.data import db
 from flexmeasures.data.models.legacy_migration_utils import upgrade_value
-from flexmeasures.data.models.data_sources import keep_latest_version
+from flexmeasures.data.models.data_sources import keep_latest_version, source_family
 from flexmeasures.data.models.parsing_utils import (
     parse_source_arg,
     parse_source_arg_per_entry,
@@ -491,7 +491,7 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
         :param most_recent_beliefs_only: only return the most recent beliefs for each event from each source (minimum belief horizon). Defaults to True.
         :param most_recent_events_only: only return (post knowledge time) beliefs for the most recent event (maximum event start). Defaults to False.
         :param most_recent_only: only return a single belief, the most recent from the most recent event. Fastest method if you only need one. Defaults to False. Setting this to True will turn off usage of most_recent_beliefs_only and most_recent_events_only. Use with care when data uses cumulative probability (more than one belief per event_start and horizon).
-        :param one_deterministic_belief_per_event: only return a single value per event (no probabilistic distribution and only 1 source). Where several sources report an event, the one to keep is chosen by version within a family of sources sharing a name, type and model, and between families by the order the sources were passed in, then by the most recent belief, then by the highest source id.
+        :param one_deterministic_belief_per_event: only return a single value per event (no probabilistic distribution and only 1 source). Where several sources report an event, the one to keep is chosen by version within a family of sources (sharing a name, type and model, see `source_family`), and between families by the order the sources were passed in, then by the most recent belief, then by the highest source id.
         :param one_deterministic_belief_per_event_per_source: only return a single value per event per source (no probabilistic distribution)
         :param as_json: return beliefs in JSON format (e.g. for use in charts) rather than as BeliefsDataFrame
         :param compress_json: return beliefs, sensors and sources as separate datasets to be used for lookups
@@ -863,7 +863,8 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
 
         if check_exists:
             return db.session.execute(select(exists(q))).scalar()
-        return db.session.scalars(q).unique().all()
+        # in id order, so that a caller passing them on (as preferred sources, say) does not depend on the order the database happens to return
+        return db.session.scalars(q.order_by(DataSource.id)).unique().all()
 
     @property
     def data_sources(self) -> list[DataSource]:
@@ -990,7 +991,8 @@ def _select_latest_version_and_belief_per_event(
 
     The choice is made in two steps, because a version number orders the releases of one source,
     and says nothing about a different source.
-    Sources are therefore grouped into families sharing a name, type and model,
+    Sources are therefore grouped into families (see `source_family`): sharing a name, type and model,
+    except that a data generator's sources form one family across the data generator types,
     and versions are only ever compared inside a family.
 
     Within a family, the latest version wins, then the most recent belief,
@@ -1019,7 +1021,7 @@ def _select_latest_version_and_belief_per_event(
     families: dict = {}
     family_per_source = np.array(
         [
-            families.setdefault((source.name, source.type, source.model), len(families))
+            families.setdefault(source_family(source), len(families))
             for source in unique_sources
         ]
     )
@@ -1214,7 +1216,7 @@ class TimedBelief(db.Model, tb.TimedBeliefDBMixin):
         :param most_recent_beliefs_only: only return the most recent beliefs for each event from each source (minimum belief horizon). Defaults to True.
         :param most_recent_events_only: only return (post knowledge time) beliefs for the most recent event (maximum event start)
         :param most_recent_only: only return a single belief, the most recent from the most recent event. Fastest method if you only need one.
-        :param one_deterministic_belief_per_event: only return a single value per event (no probabilistic distribution and only 1 source). Where several sources report an event, the one to keep is chosen by version within a family of sources sharing a name, type and model, and between families by the order the sources were passed in, then by the most recent belief, then by the highest source id.
+        :param one_deterministic_belief_per_event: only return a single value per event (no probabilistic distribution and only 1 source). Where several sources report an event, the one to keep is chosen by version within a family of sources (sharing a name, type and model, see `source_family`), and between families by the order the sources were passed in, then by the most recent belief, then by the highest source id.
         :param one_deterministic_belief_per_event_per_source: only return a single value per event per source (no probabilistic distribution)
         :param resolution: Optional timedelta or pandas freqstr used to resample the results (**)
         :param sum_multiple: if True, sum over multiple sensors; otherwise, return a dictionary with sensors as key, each holding a BeliefsDataFrame as its value

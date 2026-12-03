@@ -10,6 +10,7 @@ import timely_beliefs as tb
 from flask import current_app
 from marshmallow import ValidationError
 
+from flexmeasures.data.models.data_sources import source_family
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.models.planning.devices import (
     resolve_group_reference,
@@ -885,9 +886,10 @@ class AggregatorReporter(Reporter):
             for source in output_sensor.search_data_sources(
                 source_types=generator_types
             )
+            # one family (whatever type each event was saved under), and the same version
             if any(
-                (source.name, source.model, source.version)
-                == (complete.name, complete.model, complete.version)
+                (source_family(source), source.version)
+                == (source_family(complete), complete.version)
                 for complete in complete_sources
             )
         ]
@@ -906,21 +908,11 @@ class AggregatorReporter(Reporter):
             source=family,
             event_starts_after=start,
             event_ends_before=end,
-            one_deterministic_belief_per_event_per_source=True,
+            one_deterministic_belief_per_event=True,
         )
         if stored.empty:
             return pd.DatetimeIndex([])
-        # Per event, the most recent of these beliefs (then the highest source id), which is the belief a consumer reads.
-        # Not `one_deterministic_belief_per_event`: between sources of different types it keeps the one listed first in `family`,
-        # whose order the database decides, so the complete aggregate saved before could hide a partial one recorded since.
-        picks = stored.index.to_frame(index=False)
-        picks["source_id"] = [source.id for source in picks["source"]]
-        picks = (
-            picks.sort_values(["belief_time", "source_id"])
-            .groupby("event_start")
-            .tail(1)
-            .set_index("event_start")
-        )
+        picks = stored.index.to_frame(index=False).set_index("event_start")
         picks = picks[[bool(source.missing_members) for source in picks["source"]]]
 
         # Compared in UTC and by belief time: the report's events are in its inputs' timezone and the stored ones in the output sensor's,
