@@ -431,6 +431,7 @@ def test_draft_values_left_out_by_the_repeat_days_can_still_be_saved(assert_js):
         eq("saving tells it again, with a way to save them too, for longer than a plain message", notes.slice(1).map((n) => [n[1], n[2]]),
            [["info", { delay: 15000 }]]);
         check("by a link", notes[1][0].includes("They were not saved.") && notes[1][0].includes("data-draft-save-left-out"), notes[1][0]);
+        check("which is dark, to stand out on the light toast", notes[1][0].includes('class="link-dark fw-bold"') && !notes[1][0].includes("link-light"), notes[1][0]);
         await step.saveLeftOut();
         eq("which posts the draft values as they are", calls.save.slice(-1),
            [{ start: "2026-10-31T05:00:00Z", duration: "PT1H", values: [80, 81, 82, 83], unit: "kWh" }]);
@@ -607,4 +608,33 @@ def test_no_choice_without_existing_values(assert_js):
         handOver(42, drafts);
         await settle();
         check("the choice is not shown", part("existing-group").classList.contains("d-none"), "");
+        """)
+
+
+def test_saving_left_out_values_keeps_draft_values_sketched_since(assert_js):
+    """Save them too empties the panel only if it still holds the draft values saved, not new ones sketched after the save."""
+    assert_js(STEP + """
+        const saturday = drafts.map((d) => ({ start: new Date(d.start.getTime() - 2 * 24 * HOUR), end: new Date(d.end.getTime() - 2 * 24 * HOUR), value: d.value }));
+        answers.preview = ok({
+          data: [{ start: "2026-11-02T06:00:00+01:00", duration: "PT1H", values: [80, 81, 82, 83], unit: "kWh" }],
+          report: { "n-values": 4, "n-omitted": 0, "n-duplicated": 0, "n-shifted": 0, "pattern-included": false, "n-transitions-checked": 0, transitions: [] },
+        });
+        draftStep.drafts = saturday;
+        handOver(42, saturday);
+        part("repeat").insertAdjacentHTML("beforeend", '<option value="workdays">Every workday</option>');
+        choose("workdays");
+        await settle();
+        await click("confirm");
+        eq("saving the repeats empties the panel", draftStep.discarded, 1);
+        // Within the toast's 15 seconds, the user sketches new draft values.
+        draftStep.drafts = [{ start: new Date(T0 + 7 * 24 * HOUR), end: new Date(T0 + 7 * 24 * HOUR + QUARTER), value: 50 }];
+        await step.saveLeftOut();
+        eq("the left-out values are saved", calls.save.length, 2);
+        eq("but the new draft values stay", draftStep.discarded, 1);
+
+        // Saving as they are, the panel still holds them, so they are cleared.
+        draftStep.drafts = drafts;
+        handOver(42, drafts, "save");
+        await settle();
+        eq("draft values saved as they are are cleared", draftStep.discarded, 2);
         """)

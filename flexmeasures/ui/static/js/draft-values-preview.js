@@ -766,7 +766,8 @@ export function wirePreviewStep(root, options) {
         return;
       }
       opts.notify(savedMessage(answer), "success");
-      opts.drafts.discard();
+      // Draft values sketched since (such as after the save that left these out) stay in the panel.
+      if (holdsOnly(opts.drafts, slots)) opts.drafts.discard();
       opts.chart.reload();
     },
     // Save what the preview shows, unchanged.
@@ -801,7 +802,7 @@ export function wirePreviewStep(root, options) {
         leftOut = savedDrafts;
         opts.notify(
           patternLeftOutMessage(savedDrafts.length, { patternStart: savedDrafts[0].start, timeZone: opts.timeZone }) +
-            ' They were not saved. <a href="#" class="link-light" data-draft-save-left-out>Save them too</a>',
+            ' They were not saved. <a href="#" class="link-dark fw-bold" data-draft-save-left-out>Save them too</a>',
           "info",
           { delay: 15000 },
         );
@@ -864,6 +865,16 @@ export function wirePreviewStep(root, options) {
 
   render();
   return controller;
+}
+
+// Whether the draft step holds just these draft values (or cannot tell, as it does not list them).
+function holdsOnly(draftStep, slots) {
+  const held = draftStep.drafts;
+  if (!Array.isArray(held)) return true;
+  return held.length === slots.length && held.every((d, k) =>
+    new Date(d.start).getTime() === slots[k].start.getTime() &&
+    new Date(d.end).getTime() === slots[k].end.getTime() &&
+    d.value === slots[k].value);
 }
 
 // A 202 means the values are saved in the background.
