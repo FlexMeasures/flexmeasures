@@ -41,6 +41,10 @@ from flexmeasures.data.models.planning.exceptions import (
 )
 from flexmeasures.data.models.planning.process import ProcessScheduler
 from flexmeasures.data.services.scheduling_result import SchedulingJobResult
+from flexmeasures.data.services.forecast_refresh import (
+    FORECAST_REFRESH_KEY,
+    settle_forecast_refreshes,
+)
 from flexmeasures.data.services.automations import (
     record_automation_job_failed_without_running,
     record_outcome_on_automation_run,
@@ -530,7 +534,15 @@ def cb_done_sequential_scheduling_job(jobs_ids: list[str]):
         current_app.logger.info(
             "Sequential scheduling job finished its chain of subjobs."
         )
-        return
+        # The first subjob is the one that waited for any forecast refreshes, so pass on what it said about them.
+        forecast_refresh = [
+            entry
+            for job_id in succeeded_job_ids
+            for entry in Job.fetch(job_id, connection=connection).meta.get(
+                FORECAST_REFRESH_KEY, []
+            )
+        ]
+        return {FORECAST_REFRESH_KEY: forecast_refresh} if forecast_refresh else None
 
     complaints = []
     if failed_devices:
@@ -1224,6 +1236,12 @@ def make_schedule(  # noqa: C901
             % (rq_job.id, asset_or_sensor, start, end)
         )
 
+    # A schedule that waited for its forecasts to be refreshed says how that went,
+    # as it is computed on the forecasts on record either way.
+    forecast_refresh = (
+        settle_forecast_refreshes(rq_job) if isinstance(rq_job, Job) else None
+    )
+
     if scheduler_specs:
         scheduler_class: Type[Scheduler] = load_custom_scheduler(scheduler_specs)
     else:
@@ -1418,6 +1436,9 @@ def make_schedule(  # noqa: C901
     scheduling_result_dict["num-beliefs"] = sum(
         output["num-computed-beliefs"] for output in outputs
     )
+
+    if forecast_refresh is not None:
+        scheduling_result_dict[FORECAST_REFRESH_KEY] = forecast_refresh
 
     if rq_job and reaction_rules:
         rq_job.meta["reaction_rules"] = reaction_rules
