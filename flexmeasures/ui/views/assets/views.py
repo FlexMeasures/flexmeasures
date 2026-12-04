@@ -320,14 +320,17 @@ class AssetCrudUI(FlaskView):
             if automation.type not in registered_types
         }
         # The page opens on the first tab with automations in it, rather than on an empty one next to it.
-        # An asset without any opens on the first tab, and after that the tab stays where the user puts it.
+        # An asset without any opens on the first built-in tab, as a plugin type's tab is hidden while it lists nothing,
+        # and after that the tab stays where the user puts it.
         automation_type_open_at_first = next(
             (
                 type_id
                 for type_id in automation_types
                 if automation_counts_at_first[type_id] > 0
             ),
-            next(iter(automation_types), None),
+            next(
+                iter(always_shown_automation_types), next(iter(automation_types), None)
+            ),
         )
 
         return render_flexmeasures_template(

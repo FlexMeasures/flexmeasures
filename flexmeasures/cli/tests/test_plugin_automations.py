@@ -302,6 +302,47 @@ def test_the_page_renders_each_tab_with_the_count_of_its_first_listing(
     assert tab_count(render(include_child_assets=False), "mock-ingestion") == "1"
 
 
+def test_an_empty_asset_opens_on_a_built_in_tab_when_a_plugin_type_registered_first(
+    app,
+    fresh_db,
+    ingestion_plugin,
+    ingestion_assets,
+    setup_roles_users_fresh_db,
+    monkeypatch,
+):
+    """An asset without automations opens on a tab that is shown, even when a plugin type registered before the built-in types.
+
+    A plugin type's tab is hidden while it lists nothing, so opening on it would leave the page without a tab in front.
+    """
+    from flask_security import login_user, logout_user
+
+    from flexmeasures.data.models.user import User
+    from flexmeasures.ui.views.assets import views
+    from flexmeasures.ui.views.assets.views import AssetCrudUI
+
+    root, _ = ingestion_assets
+    user = fresh_db.session.get(User, setup_roles_users_fresh_db["Test Prosumer User"])
+    root.owner = user.account
+    fresh_db.session.commit()
+
+    registered_types = views.get_automation_types()
+    plugin_first = {"mock-ingestion": registered_types["mock-ingestion"]} | {
+        type_id: handler
+        for type_id, handler in registered_types.items()
+        if type_id != "mock-ingestion"
+    }
+    monkeypatch.setattr(views, "get_automation_types", lambda: plugin_first)
+
+    with app.test_request_context(f"/assets/{root.id}/automations"):
+        login_user(user)
+        try:
+            page = AssetCrudUI().automations(str(root.id))
+        finally:
+            logout_user()
+    assert tab_open_at_first(page) == "forecasting"
+    assert tab_is_rendered_hidden(page, "mock-ingestion")
+
+
 def test_window_options_are_refused_for_a_plugin_type(
     app, fresh_db, ingestion_plugin, ingestion_assets, tmp_path
 ):
