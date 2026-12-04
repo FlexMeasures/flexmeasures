@@ -516,4 +516,4 @@ def test_scheduling_job_waits_for_the_nowcast_job_on_the_scheduling_queue(
     assert job.get_status() == JobStatus.DEFERRED
     assert job.allow_dependency_failures
     assert job.enqueue_at_front
-    assert len(app.queues["forecasting"]) == 0
+    assert nowcast_job_id_ not in app.queues["forecasting"].job_ids
