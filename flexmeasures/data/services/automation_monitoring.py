@@ -15,10 +15,17 @@ from flexmeasures.auth.policy import (
     user_has_scoped_permission,
 )
 from flexmeasures.data import db
-from flexmeasures.data.models.automations import Automation, AutomationRun
+from flexmeasures.data.models.automations import (
+    Automation,
+    AutomationRun,
+    AutomationRunJob,
+)
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.models.user import Role, User
-from flexmeasures.data.services.automations import AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS
+from flexmeasures.data.services.automations import (
+    AUTOMATION_RUN_RETRIED_TYPES,
+    max_dispatch_attempts_criterion,
+)
 from flexmeasures.utils.time_utils import server_now
 
 EXECUTION_FAILED = "execution failed"
@@ -98,8 +105,8 @@ def _dispatch_failed_for_good(now: datetime):
 
     No runner may hold a live claim on it, or it is still being dispatched.
     A run waiting for the runs of other automations has not been dispatched yet, so it has not failed.
-    Only a forecast run is dispatched again, until its attempts are used up (see `get_dispatchable_automation_runs`),
-    so a run of any other type has failed for good after its first attempt.
+    Only a scheduled forecast or schedule run is dispatched again, until its attempts are used up (see `get_dispatchable_automation_runs`),
+    so any other run has failed for good after its first attempt.
     """
     return and_(
         AutomationRun.dispatch_completed_at.is_(None),
@@ -111,8 +118,9 @@ def _dispatch_failed_for_good(now: datetime):
         ),
         not_(
             and_(
-                AutomationRun.automation_type == "forecasting",
-                AutomationRun.attempt_count < AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS,
+                AutomationRun.trigger == "schedule",
+                AutomationRun.automation_type.in_(AUTOMATION_RUN_RETRIED_TYPES),
+                AutomationRun.attempt_count < max_dispatch_attempts_criterion(),
             )
         ),
     )
@@ -129,6 +137,15 @@ def unalerted_failure_criterion(stuck_after: timedelta, now: datetime):
     stuck = and_(
         AutomationRun.execution_state == "running",
         AutomationRun.execution_started_at <= now - stuck_after,
+        # A run whose failed jobs wait to be retried is not stuck, and is reported once its retries end, if they do not make up for the failure.
+        not_(
+            AutomationRun.job_intents.any(
+                and_(
+                    AutomationRunJob.status == "failed",
+                    AutomationRunJob.retry_due_at.is_not(None),
+                )
+            )
+        ),
     )
     return and_(
         AutomationRun.alerted_at.is_(None),
