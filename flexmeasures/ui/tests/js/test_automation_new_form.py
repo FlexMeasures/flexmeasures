@@ -390,4 +390,3 @@ def test_the_template_list_reads_as_words_with_a_summary_on_hover(assert_js):
         eq("or says that none is chosen", page.templateChoiceLabel(""), "None: write the report definition myself");
     """
     )
-
