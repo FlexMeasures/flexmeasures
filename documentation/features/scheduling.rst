@@ -102,7 +102,7 @@ Refreshing forecasts before reacting
 A schedule is only as good as the forecasts of the inflexible devices it plans around.
 A client that triggers a new schedule because the measured load departs from its forecast (see :ref:`reaction_rules`) gains little if the new schedule is computed from the same forecasts.
 So when a device in the flex-model of an asset's schedule reacts (``"react": true``, passed in the trigger or stored on the asset),
-the scheduling job first refreshes the near term of the forecast of each inflexible device in the flex-context
+FlexMeasures first refreshes the near term of the forecast of each inflexible device in the flex-context
 (each sensor listed under ``inflexible-consumption`` or ``inflexible-production``, stored or passed, and also per commodity), with a nowcast:
 
 - The measured level is the mean of the sensor's measurements of the events that ended within the last 15 minutes before ``prior`` (by default, now).
@@ -121,16 +121,25 @@ whose attributes record the durations above as its config.
 The schedule then reads the nowcast where it has a value, and the forecast on record after that.
 Without source filters on the sensor reference, the nowcast is simply the most recent belief.
 With source filters (``sources``, ``source-types``, ``exclude-source-types`` or ``source-account``), the filters still select the forecast the nowcast fades into,
-and the nowcast takes precedence over what they select, though its source passes none of them:
+and the nowcast takes precedence over what they select, though its source need not pass them:
 it refines the very forecast the filters ask for.
 The default forecaster, training on the sensor's history, leaves out sources of type ``forecaster`` (unless the sensor to forecast is given with source filters of its own), so it does not learn from nowcasts.
 
-Nowcasts are only recorded on sensors you may trigger forecasts on.
-The trigger response lists the sensors to be nowcast under ``forecast-refresh``, or why one is not,
-and the result of the scheduling job (see ``GET /api/v3_0/jobs/<uuid>``) says per sensor, under ``forecast-refresh``, whether a nowcast was recorded, and if not, why not.
-A sequential schedule nowcasts once, before its first device.
+The nowcasts are made by a nowcast job, queued with the scheduling job on the scheduling queue, so that it does not wait behind forecasting jobs.
+The scheduling job (for a sequential schedule, the job of its first device) waits for it, and then goes first in the queue.
+If the nowcast job fails, the schedule is still computed, on the forecasts on record.
+
+Nowcasts are only recorded on sensors of assets in the scheduled asset's tree (the asset itself, its ancestors and its descendants)
+that belong to the same organisation as the scheduled asset; sensors of public assets are not nowcast.
+Triggering schedules on an asset and recording data on its organisation's sensors are granted to the same users (the organisation's members and its consultants),
+so this needs no further permission check.
+The organisation is checked as well, as a descendant may belong to another organisation.
+The nowcaster's data source belongs to the organisation of the scheduled asset.
+
+The trigger response lists the sensors to be nowcast under ``forecast-refresh``, with the nowcast job, or why a sensor is not nowcast,
+and the result of the scheduling job (see ``GET /api/v3_0/jobs/<uuid>``) says per sensor, under ``forecast-refresh``, whether a nowcast was recorded, and if not, why not (also if the nowcast job failed).
 Such a trigger always creates a new scheduling job, as the latest measurements may have changed since the same request was made.
-Schedule automations and the deprecated sensor trigger endpoint do not nowcast.
+Schedule automations, the CLI (including its dry runs) and the deprecated sensor trigger endpoint do not nowcast.
 
 
 The schedule
