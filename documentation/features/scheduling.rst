@@ -94,6 +94,37 @@ workflow is available through the CLI and FlexMeasures Client. See
 `asset scheduling endpoint <../api/v3_0.html#post--api-v3_0-assets-id-schedules-trigger>`_
 for all request fields.
 
+.. _scheduling_refresh_forecasts:
+
+Refreshing forecasts before scheduling
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A schedule is only as good as the forecasts of the inflexible devices it plans around.
+A client that triggers a new schedule because the measured load departs from its forecast gains little if the new schedule is computed from the same forecasts.
+Add ``"refresh-forecasts": true`` to the trigger body to have FlexMeasures first update those forecasts with the latest measurements:
+
+.. code-block:: json
+
+   {
+       "start": "2026-08-10T07:00:00+02:00",
+       "duration": "PT4H",
+       "refresh-forecasts": true
+   }
+
+For each sensor listed under ``inflexible-consumption`` or ``inflexible-production`` in the flex-context (stored or passed, and also per commodity),
+FlexMeasures queues a forecasting job that covers the scheduled period, using the data recorded until ``prior`` (by default, until now).
+A sensor with an active forecasting automation is forecast with that automation's forecaster and config,
+so the refreshed forecasts are recorded under the same data source as the regular ones, and simply take precedence as its most recent beliefs.
+Other sensors are forecast with the default forecaster.
+The scheduling job waits for these forecasting jobs to end, and then computes the schedule on the forecasts on record.
+
+The response lists what was done per sensor under ``forecast-refresh``: the forecasting job queued for it, or why none was,
+for instance because you may not trigger forecasts on that sensor.
+If a forecasting job fails, the schedule is still computed, on the forecasts that were already on record,
+and the result of the scheduling job (see ``GET /api/v3_0/jobs/<uuid>``) says so under ``forecast-refresh``.
+Such a trigger always creates a new scheduling job, and counts as one trigger towards the rate limit, however many forecasts it refreshes.
+A schedule automation does not take this option: let it depend on the forecast automations of its inflexible devices instead.
+
 
 The schedule
 ------------
