@@ -2245,3 +2245,12 @@ body.touched [title]:hover:after {
 #runScheduleModal .run-schedule-button-wrapper button:disabled {
   pointer-events: none;
 }
+
+/* "Run schedule" is a submit button: undo the site-wide `button[type="submit"]` sizing, so it looks like "Close" next to it. */
+#runScheduleModal .modal-footer button[type="submit"] {
+  padding: var(--bs-btn-padding-y) var(--bs-btn-padding-x);
+  font-size: var(--bs-btn-font-size);
+  line-height: var(--bs-btn-line-height);
+  border: var(--bs-btn-border-width) solid var(--bs-btn-border-color);
+  margin-top: 0;
+}

@@ -538,3 +538,43 @@ def test_storage_requires_a_starting_soc_but_non_storage_does_not(assert_js):
         await answer({...available, consumption_price: 0, power_capacity: "10 kW", power_capacity_kw: 10, requires_soc: false, is_storage: false});
         check("non-storage asset can run without SoC", !field("run").disabled);
     """)
+
+
+# A stand-in for Bootstrap's `.btn` rule, which the page loads from a CDN:
+# it sizes every button through these custom properties.
+BOOTSTRAP_BTN = """
+    .btn {
+        --bs-btn-padding-x: 0.75rem; --bs-btn-padding-y: 0.375rem; --bs-btn-font-size: 1rem;
+        --bs-btn-line-height: 1.5; --bs-btn-border-width: 1px; --bs-btn-border-color: transparent;
+        display: inline-block; padding: var(--bs-btn-padding-y) var(--bs-btn-padding-x);
+        font-size: var(--bs-btn-font-size); line-height: var(--bs-btn-line-height);
+        border: var(--bs-btn-border-width) solid var(--bs-btn-border-color);
+    }
+"""
+
+
+def test_footer_buttons_look_alike(assert_js):
+    """The site-wide `button[type="submit"]` rule must not make "Run schedule" bigger than "Close"."""
+    css = (
+        Path(__file__).resolve().parents[2] / "static/css/flexmeasures.css"
+    ).read_text()
+    assert_js(
+        f"""
+        const style = document.createElement("style");
+        style.textContent = {json.dumps(BOOTSTRAP_BTN + css)};
+        document.head.append(style);
+        """
+        + modal_setup()
+        + """
+        root.style.display = "block";
+        const close = root.querySelector('.modal-footer [data-bs-dismiss="modal"]');
+        const run = field("run");
+        for (const property of ["font-size", "font-family", "font-weight", "line-height", "padding-top", "padding-right",
+                                "padding-bottom", "padding-left", "border-top-width", "border-radius"]) {
+            eq(`Run schedule has the same ${property} as Close`,
+               getComputedStyle(run).getPropertyValue(property), getComputedStyle(close).getPropertyValue(property));
+        }
+        eq("Run schedule is as tall as Close", run.getBoundingClientRect().height, close.getBoundingClientRect().height);
+        eq("Run schedule lines up with Close", run.getBoundingClientRect().top, close.getBoundingClientRect().top);
+        """
+    )
