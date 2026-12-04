@@ -12,11 +12,12 @@ nearly as much as running the forecasting model again with the latest data.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 import numpy as np
 import pandas as pd
 import timely_beliefs as tb
-from marshmallow import Schema, ValidationError, validates_schema
+from marshmallow import Schema, ValidationError, fields, validates_schema
 
 from flexmeasures.data.models.data_sources import DataGenerator, DataSource
 from flexmeasures.data.models.time_series import (
@@ -25,8 +26,9 @@ from flexmeasures.data.models.time_series import (
     _select_latest_version_and_belief_per_event,
 )
 from flexmeasures.data.queries.utils import simplify_index
-from flexmeasures.data.schemas.sensors import SensorReference
-from flexmeasures.data.schemas.times import DurationField
+from flexmeasures.data.schemas.sensors import InflexibleDeviceSchema, SensorReference
+from flexmeasures.data.schemas.times import AwareDateTimeField, DurationField
+from flexmeasures.utils.time_utils import server_now
 
 
 class PersistenceNowcasterConfigSchema(Schema):
@@ -207,37 +209,105 @@ def _clean(reference: Sensor | SensorReference, values: pd.Series) -> pd.Series:
     return values
 
 
+class PersistenceNowcasterParametersSchema(Schema):
+    """Which sensors to nowcast, for a schedule starting when, as known when."""
+
+    sensors = fields.List(
+        fields.Nested(InflexibleDeviceSchema),
+        required=True,
+        metadata=dict(
+            description="The sensors to nowcast, each as a scheduler reads it (with its source filters and bounds)."
+        ),
+    )
+    start = AwareDateTimeField(
+        required=True,
+        metadata=dict(description="Start of the schedule the nowcast is for."),
+    )
+    prior = AwareDateTimeField(
+        load_default=None,
+        metadata=dict(
+            description="The moment of the nowcast, which is its belief time (by default, now)."
+        ),
+    )
+
+
 class PersistenceNowcaster(DataGenerator):
     """Hold the level measured right before a schedule, and fade it into the forecast on record.
 
     Its data source is of type "forecaster", so a forecaster's training, which leaves out forecasts, leaves out nowcasts, too.
     Its config (see `PersistenceNowcasterConfigSchema`) is recorded on its data source.
-    It is not offered as a forecaster to pick by name, as it only serves schedules that react (see `refresh_forecasts_with_nowcasts`).
+    It is not offered as a forecaster to pick by name, as it only serves schedules that react (see `queue_nowcast_job`).
+
+    Computing returns one result per sensor with a nowcast, and leaves the reason for any other sensor in `report`.
     """
 
     __data_generator_base__ = "forecaster"
     _config_schema = PersistenceNowcasterConfigSchema()
+    _parameters_schema = PersistenceNowcasterParametersSchema()
 
-    def __init__(self, sensor: Sensor, config: dict | None = None):
-        """Set up a nowcaster for one sensor, with a serialized config (by default, the defaults of its schema).
+    #: What the last computation did per sensor: a nowcast, or why not.
+    report: list[dict[str, Any]]
 
-        :param sensor:  The sensor whose forecast to correct, and on which the nowcast is recorded.
-        :param config:  The serialized config.
-        """
-        super().__init__(config=config or {})
-        self._sensor = sensor
+    def __init__(self, config: dict | None = None, save_config: bool = True):
+        """Set up a nowcaster with a serialized config (by default, the defaults of its schema)."""
+        super().__init__(config=config or {}, save_config=save_config)
+        self.report = []
 
     @property
     def input_sensors(self) -> list:
-        """The sensor whose measurements and forecasts the nowcast is made from."""
-        return [self._sensor]
+        """The sensors whose measurements and forecasts the nowcasts are made from."""
+        return self._resolve_sensors((self._parameters or {}).get("sensors"))
 
     @property
     def output_sensors(self) -> list:
-        """The sensor the nowcast is recorded on, whose organisation the data source belongs to."""
-        return [self._sensor]
+        """The sensors the nowcasts are recorded on, whose organisation the data source belongs to."""
+        return self.input_sensors
 
-    def nowcast(
+    def _compute(
+        self,
+        sensors: list[Sensor | SensorReference],
+        start: datetime,
+        prior: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Nowcast each sensor, and say in `report` what was done for each of them.
+
+        :param sensors: The sensors, each as a scheduler reads it.
+        :param start:   Start of the schedule.
+        :param prior:   The moment of the nowcast (by default, now).
+        :returns:       Per sensor with a nowcast, its sensor and data, to be saved even where it repeats the last nowcast,
+                        so that it is the most recent belief as of `prior`.
+        """
+        if prior is None:
+            prior = server_now()
+        results = []
+        self.report = []
+        for reference in sensors:
+            sensor = (
+                reference.sensor
+                if isinstance(reference, SensorReference)
+                else reference
+            )
+            entry: dict[str, Any] = {"sensor": sensor.id}
+            self.report.append(entry)
+            bdf, entry["message"] = self._nowcast(reference, start=start, prior=prior)
+            if bdf is None:
+                entry["status"] = "skipped"
+                continue
+            entry["status"] = "recorded"
+            entry["source"] = self.data_source.id
+            entry["until"] = bdf.event_ends.max().isoformat()
+            results.append(
+                {
+                    "sensor": sensor,
+                    "data": bdf,
+                    "save_even_if_unchanged": bdf.index.get_level_values(
+                        "event_start"
+                    ).unique(),
+                }
+            )
+        return results
+
+    def _nowcast(
         self,
         reference: Sensor | SensorReference,
         start: datetime,
@@ -256,7 +326,9 @@ class PersistenceNowcaster(DataGenerator):
         :returns:           The nowcast, believed at `prior`, and a description of it;
                             or None, and the reason why there is no nowcast.
         """
-        sensor = self._sensor
+        sensor = (
+            reference.sensor if isinstance(reference, SensorReference) else reference
+        )
         resolution = sensor.event_resolution
         if resolution == timedelta(0):
             return (

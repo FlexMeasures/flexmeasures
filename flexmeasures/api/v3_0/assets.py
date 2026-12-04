@@ -110,7 +110,9 @@ from flexmeasures.data.services.scheduling import (
 )
 from flexmeasures.data.services.forecast_refresh import (
     FORECAST_REFRESH_KEY,
+    dependency_on_nowcast_job,
     plan_nowcasts,
+    queue_nowcast_job,
 )
 from flexmeasures.api.common.utils.api_utils import (
     get_accessible_accounts,
@@ -191,28 +193,14 @@ def sensor_term_filter(term: str):
     return or_(*filters)
 
 
-def _plan_nowcasts_before_scheduling(
-    asset: GenericAsset, scheduler_kwargs: dict
-) -> tuple[list[int], list[dict] | None]:
-    """Decide on which inflexible devices a schedule that reacts first records a nowcast.
-
-    Nowcasts are only recorded on sensors the user may read and trigger forecasts on.
-
-    :returns: The ids of the sensors to nowcast, and what is planned per sensor (None if no device in the flex-model reacts).
-    :raises ValidationError: If the effective flex config is invalid.
-    """
-
-    def may_nowcast(sensor: Sensor) -> bool:
-        try:
-            check_access(sensor, "read")
-            check_access(sensor, "trigger-forecasts")
-        except (Forbidden, Unauthorized):
-            return False
-        return True
-
-    return plan_nowcasts(
-        asset, find_scheduler_class(asset), scheduler_kwargs, may_nowcast=may_nowcast
-    )
+def _may_nowcast(sensor: Sensor) -> bool:
+    """Whether the user may read and trigger forecasts on a sensor, which a nowcast on it requires."""
+    try:
+        check_access(sensor, "read")
+        check_access(sensor, "trigger-forecasts")
+    except (Forbidden, Unauthorized):
+        return False
+    return True
 
 
 class AssetTriggerSchemaV3(SupportsLegacyFieldAliases, AssetTriggerSchema):
@@ -3250,10 +3238,11 @@ class AssetAPI(FlaskView):
             > (considering previously scheduled sensors as inflexible).
             > To use sequential scheduling, use ``sequential=true`` in the JSON body.
 
-            If a device in the flex-model reacts (``react=true``), the scheduling job first refreshes the near term of the forecasts of the inflexible devices in the flex-context,
+            If a device in the flex-model reacts (``react=true``), FlexMeasures first refreshes the near term of the forecasts of the inflexible devices in the flex-context,
             fading the level measured over the last minutes into the forecast on record (a nowcast),
             so that the schedule and its reaction rules start from the latest measurements.
-            This takes place only on sensors you may trigger forecasts on, and the response lists, under `forecast-refresh`, which sensors are nowcast, or why not.
+            This takes place only on sensors you may trigger forecasts on,
+            and the response lists, under `forecast-refresh`, which sensors are nowcast, or why not.
             The result of the scheduling job reports per sensor, under `forecast-refresh`, whether a nowcast was recorded, or why not.
             [See refreshing forecasts before reacting](https://flexmeasures.readthedocs.io/stable/features/scheduling.html#scheduling-refresh-forecasts).
 
@@ -3410,11 +3399,24 @@ class AssetAPI(FlaskView):
         else:
             f = create_simultaneous_scheduling_job
         try:
-            nowcast_sensors, forecast_refresh = _plan_nowcasts_before_scheduling(
-                asset, scheduler_kwargs
+            nowcast_references, forecast_refresh = plan_nowcasts(
+                asset,
+                find_scheduler_class(asset),
+                scheduler_kwargs,
+                may_nowcast=_may_nowcast,
             )
-            if nowcast_sensors:
-                scheduler_kwargs["nowcast_sensors"] = nowcast_sensors
+            if nowcast_references:
+                nowcast_job = queue_nowcast_job(
+                    asset,
+                    nowcast_references,
+                    start=start_of_schedule,
+                    prior=belief_time,
+                )
+                for entry in forecast_refresh:
+                    if entry["status"] == "pending":
+                        entry["job"] = nowcast_job.id
+                # For a sequential schedule, this is the first device's job, so the nowcasts are made once.
+                scheduler_kwargs["depends_on"] = dependency_on_nowcast_job(nowcast_job)
                 # The same request made earlier may have been answered from the cache, but not with the latest measurements.
                 force_new_job_creation = True
             job = f(

@@ -11,6 +11,7 @@ from rq.job import Job, JobStatus
 
 from flexmeasures.data import db
 from flexmeasures.data.models.data_sources import DataSource
+from flexmeasures.data.models.forecasting.nowcasting import PersistenceNowcaster
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
 from flexmeasures.data.models.user import User
@@ -37,12 +38,20 @@ def site_with_battery_and_load(
 ) -> dict:
     """A battery next to a household load, whose last measured level (5 kW) is far above its forecasts on record.
 
-    The load sits on a public site, so that any user can read it, though only an admin may record data on it.
+    The house lies in a neighbourhood of the same organisation, and the load is measured by a meter in the house.
     A client posted a forecast (1 kW), and a forecaster recorded a more recent one (2 kW).
     """
     account = setup_accounts_fresh_db["Prosumer"]
     asset_type = GenericAssetType(name="house")
-    site = GenericAsset(name="House", generic_asset_type=asset_type, owner=account)
+    neighbourhood = GenericAsset(
+        name="Neighbourhood", generic_asset_type=asset_type, owner=account
+    )
+    site = GenericAsset(
+        name="House",
+        generic_asset_type=asset_type,
+        owner=account,
+        parent_asset=neighbourhood,
+    )
     battery = Sensor(
         name="battery power",
         unit="kW",
@@ -59,7 +68,12 @@ def site_with_battery_and_load(
         name="household load",
         unit="kW",
         event_resolution=timedelta(minutes=15),
-        generic_asset=GenericAsset(name="Meter", generic_asset_type=asset_type),
+        generic_asset=GenericAsset(
+            name="Meter",
+            generic_asset_type=asset_type,
+            parent_asset=site,
+            owner=account,
+        ),
         attributes={"consumption_is_positive": True},
     )
     meter = DataSource(name="Test meter", type="demo script")
@@ -106,6 +120,8 @@ def site_with_battery_and_load(
     )
     fresh_db.session.commit()
     return dict(
+        neighbourhood=neighbourhood,
+        asset_type=asset_type,
         site=site,
         battery=battery,
         load=load,
@@ -157,6 +173,15 @@ def run_schedule(app, client, site: GenericAsset, message: dict) -> tuple[dict, 
     return response.json, job
 
 
+def nowcast_job_id(app, job: Job) -> str:
+    """The id of the nowcast job a scheduling job (or, for a sequential schedule, its first device's job) depended on."""
+    if job.func_name.endswith("cb_done_sequential_scheduling_job"):
+        [first_job_id, *_] = job.args[0]
+        job = Job.fetch(first_job_id, connection=app.queues["scheduling"].connection)
+    [dependency_id] = job.dependency_ids
+    return dependency_id
+
+
 def planned_battery_power(battery: Sensor) -> list[float]:
     """The planned battery power in the first slots, in kW, consumption positive."""
     schedule = battery.search_beliefs(
@@ -194,7 +219,9 @@ def test_react_trigger_schedules_on_nowcasts(
         response, job = run_schedule(
             app, client, site, trigger_message(battery, {"sensor": load.id})
         )
-    assert response["forecast-refresh"] == [{"sensor": load.id, "status": "pending"}]
+    assert response["forecast-refresh"] == [
+        {"sensor": load.id, "status": "pending", "job": nowcast_job_id(app, job)}
+    ]
 
     [outcome] = job.return_value()["forecast-refresh"]
     assert outcome["status"] == "recorded", outcome
@@ -293,7 +320,13 @@ def test_react_stored_on_the_asset_also_nowcasts_once_in_sequence(
     del message["flex-model"][0]["react"]
     with app.test_client() as client:
         response, wrap_up_job = run_schedule(app, client, site, message)
-    assert response["forecast-refresh"] == [{"sensor": load.id, "status": "pending"}]
+    assert response["forecast-refresh"] == [
+        {
+            "sensor": load.id,
+            "status": "pending",
+            "job": nowcast_job_id(app, wrap_up_job),
+        }
+    ]
     [outcome] = wrap_up_job.return_value()["forecast-refresh"]
     assert outcome["status"] == "recorded", outcome
     assert planned_battery_power(battery) == pytest.approx(
@@ -351,7 +384,7 @@ def test_source_filters_select_the_posted_forecast_and_let_the_nowcast_through(
 ):
     """With a source filter selecting the forecast posted by a client, the nowcast fades into that forecast, and the schedule reads the nowcast.
 
-    The nowcast passes none of these filters, yet takes precedence over what they select, for the events it covers.
+    The nowcast passes none of these filters (except the organisation filter, as the nowcaster records under the organisation of the scheduled asset), yet takes precedence over what they select, for the events it covers.
     """
     site, battery, load, client_source = (
         site_with_battery_and_load[key] for key in ("site", "battery", "load", "client")
@@ -379,23 +412,82 @@ def test_source_filters_select_the_posted_forecast_and_let_the_nowcast_through(
     "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
 )
 def test_no_nowcast_on_sensors_the_user_may_not_forecast(
+    app, fresh_db, site_with_battery_and_load, requesting_user
+):
+    """An inflexible device the user may read but not record data on (here, on a public asset) is not nowcast, and the response says so."""
+    site, battery, load, asset_type = (
+        site_with_battery_and_load[key]
+        for key in ("site", "battery", "load", "asset_type")
+    )
+    public = Sensor(
+        name="public load",
+        unit="kW",
+        event_resolution=timedelta(minutes=15),
+        generic_asset=GenericAsset(name="Public meter", generic_asset_type=asset_type),
+    )
+    fresh_db.session.add(public)
+    fresh_db.session.commit()
+    message = trigger_message(battery, {"sensor": load.id})
+    message["flex-context"]["inflexible-consumption"].append({"sensor": public.id})
+    with app.test_client() as client:
+        response, job = run_schedule(app, client, site, message)
+    assert response["forecast-refresh"] == [
+        {"sensor": load.id, "status": "pending", "job": nowcast_job_id(app, job)},
+        {
+            "sensor": public.id,
+            "status": "skipped",
+            "message": "You may not trigger forecasts on this sensor.",
+        },
+    ]
+    assert [entry["sensor"] for entry in job.return_value()["forecast-refresh"]] == [
+        load.id
+    ]
+
+
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_failed_nowcast_job_is_reported_and_the_schedule_still_runs(
+    app, site_with_battery_and_load, requesting_user, monkeypatch
+):
+    """If the nowcast job fails, the scheduling job runs all the same, on the forecasts on record, and says the nowcast failed."""
+    site, battery, load = (
+        site_with_battery_and_load[key] for key in ("site", "battery", "load")
+    )
+
+    def fail(*args, **kwargs):
+        raise ValueError("No nowcast today.")
+
+    monkeypatch.setattr(PersistenceNowcaster, "_compute", fail)
+    with app.test_client() as client:
+        _, job = run_schedule(
+            app, client, site, trigger_message(battery, {"sensor": load.id})
+        )
+    [outcome] = job.return_value()["forecast-refresh"]
+    assert outcome["sensor"] == load.id
+    assert outcome["status"] == "failed"
+    assert "No nowcast today" in outcome["message"]
+    assert nowcasts(load).empty
+    assert planned_battery_power(battery) == pytest.approx([-NEWER_FORECAST] * 5)
+
+
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_scheduling_job_waits_for_the_nowcast_job_on_the_scheduling_queue(
     app, site_with_battery_and_load, requesting_user
 ):
-    """An inflexible device the user may read but not record data on is not nowcast, and the response says so."""
+    """The nowcast job runs on the scheduling queue, and the scheduling job waits for it, goes ahead if it fails, and then jumps the queue."""
     site, battery, load = (
         site_with_battery_and_load[key] for key in ("site", "battery", "load")
     )
     with app.test_client() as client:
-        response, job = run_schedule(
-            app, client, site, trigger_message(battery, {"sensor": load.id})
+        response = client.post(
+            url_for("AssetAPI:trigger_schedule", id=site.id),
+            json=trigger_message(battery, {"sensor": load.id}),
         )
-    assert response["forecast-refresh"] == [
-        {
-            "sensor": load.id,
-            "status": "skipped",
-            "message": "You may not trigger forecasts on this sensor.",
-        }
-    ]
-    assert "forecast-refresh" not in job.return_value()
-    assert nowcasts(load).empty
-    assert planned_battery_power(battery) == pytest.approx([-NEWER_FORECAST] * 5)
+    assert response.status_code == 202, response.json
+    queue = app.queues["scheduling"]
+    job = Job.fetch(response.json["job"], connection=queue.connection)
+    [nowcast_job_id_] = job.dependency_ids
+    assert queue.job_ids == [nowcast_job_id_]
+    assert job.get_status() == JobStatus.DEFERRED
+    assert job.allow_dependency_failures
+    assert job.enqueue_at_front
+    assert len(app.queues["forecasting"]) == 0
