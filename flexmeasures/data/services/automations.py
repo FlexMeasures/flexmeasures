@@ -2251,18 +2251,7 @@ def prepare_schedule_trigger_message(
     The asset id is injected, and without offsets the (required) schedule start defaults to now,
     floored to the message's resolution (if given, otherwise to the minute),
     so recurring automations produce fresh schedules on each run.
-
-    :raises ValidationError: if the parameters ask to refresh forecasts first, which a schedule automation does by waiting for forecast automations instead.
     """
-    if parameters.get("refresh-forecasts"):
-        raise ValidationError(
-            {
-                "refresh-forecasts": [
-                    "A schedule automation does not refresh forecasts itself:"
-                    " let it depend on the forecast automations of its inflexible devices instead."
-                ]
-            }
-        )
     message = resolve_automation_window(
         parameters,
         "scheduling",

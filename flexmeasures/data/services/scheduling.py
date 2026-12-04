@@ -43,7 +43,8 @@ from flexmeasures.data.models.planning.process import ProcessScheduler
 from flexmeasures.data.services.scheduling_result import SchedulingJobResult
 from flexmeasures.data.services.forecast_refresh import (
     FORECAST_REFRESH_KEY,
-    settle_forecast_refreshes,
+    let_scheduler_read_nowcasts,
+    refresh_forecasts_with_nowcasts,
 )
 from flexmeasures.data.services.automations import (
     record_automation_job_failed_without_running,
@@ -366,6 +367,7 @@ def create_scheduling_job(
     success_callback: Callable | None = None,
     trigger: dict | None = None,
     data_source_config: dict | None = None,
+    nowcast_sensors: list[int] | None = None,
     **scheduler_kwargs,
 ) -> Job:
     """
@@ -393,6 +395,7 @@ def create_scheduling_job(
                                     (this argument is used by the @job_cache decorator).
     :param trigger:                 Optionally, info about how the job got created (e.g. via the CLI,
                                     the API or an automation), stored as job meta data.
+    :param nowcast_sensors:         Optionally, the inflexible devices whose forecasts the job first refreshes with a nowcast (see `plan_nowcasts`).
     :returns:                       The job.
 
     """
@@ -433,6 +436,7 @@ def create_scheduling_job(
             asset_or_sensor=asset_or_sensor,
             scheduler_specs=scheduler_specs,
             data_source_config=data_source_config,
+            nowcast_sensors=nowcast_sensors,
             **scheduler_kwargs,
         ),
         id=job_id,
@@ -534,7 +538,7 @@ def cb_done_sequential_scheduling_job(jobs_ids: list[str]):
         current_app.logger.info(
             "Sequential scheduling job finished its chain of subjobs."
         )
-        # The first subjob is the one that waited for any forecast refreshes, so pass on what it said about them.
+        # The first subjob is the one that refreshed any forecasts, so pass on what it said about them.
         forecast_refresh = [
             entry
             for job_id in succeeded_job_ids
@@ -689,6 +693,7 @@ def create_sequential_scheduling_job(
     depends_on: list[Job] | None = None,
     success_callback: Callable | None = None,
     trigger: dict | None = None,
+    nowcast_sensors: list[int] | None = None,
     **scheduler_kwargs,
 ) -> Job:
     """Create a chain of underlying jobs, one for each device, with one additional job to wrap up.
@@ -707,6 +712,8 @@ def create_sequential_scheduling_job(
     :param success_callback:        Callback function that runs on success
                                     (this argument is used by the @job_cache decorator).
     :param trigger:                 Optional provenance metadata stored on every device job and the wrap-up job.
+    :param nowcast_sensors:         Optionally, the inflexible devices whose forecasts the first device job refreshes with a nowcast (see `plan_nowcasts`),
+                                    once for the whole chain.
     :param scheduler_kwargs:        Dict containing start and end (both deserialized) the flex-context (serialized),
                                     and the flex-model (partially deserialized, see example below).
     :returns:                       The wrap-up job.
@@ -785,6 +792,8 @@ def create_sequential_scheduling_job(
             depends_on=previous_job,
             force_new_job_creation=force_new_job_creation,
             trigger=trigger,
+            # Refresh the forecasts once, before the first device, which every later device's schedule builds on.
+            nowcast_sensors=nowcast_sensors if not jobs else None,
         )
         jobs.append(job)
         previous_sensors.append(sensor)
@@ -850,6 +859,7 @@ def create_simultaneous_scheduling_job(
     depends_on: list[Job] | None = None,
     success_callback: Callable | None = None,
     trigger: dict | None = None,
+    nowcast_sensors: list[int] | None = None,
     **scheduler_kwargs,
 ) -> Job:
     """Create a single job to schedule all devices at once.
@@ -863,6 +873,7 @@ def create_simultaneous_scheduling_job(
     :param success_callback:        Callback function that runs on success
                                     (this argument is used by the @job_cache decorator).
     :param trigger:                 Optional provenance metadata stored on the scheduling job.
+    :param nowcast_sensors:         Optionally, the inflexible devices whose forecasts the job first refreshes with a nowcast (see `plan_nowcasts`).
     :param scheduler_kwargs:        Dict containing start and end (both deserialized) the flex-context (serialized),
                                     and the flex-model (partially deserialized, see example below).
     :returns:                       The scheduling job.
@@ -899,6 +910,7 @@ def create_simultaneous_scheduling_job(
         success_callback=success_callback,
         force_new_job_creation=force_new_job_creation,
         trigger=trigger,
+        nowcast_sensors=nowcast_sensors,
     )
 
     try:
@@ -1200,6 +1212,7 @@ def make_schedule(  # noqa: C901
     scheduler_specs: dict | None = None,
     data_source_config: dict | None = None,
     dry_run: bool = False,
+    nowcast_sensors: list[int] | None = None,
     **scheduler_kwargs: dict,
 ) -> dict:
     """
@@ -1213,7 +1226,11 @@ def make_schedule(  # noqa: C901
     In that case, it will probably run on a different FlexMeasures node than where the job is created.
     In any case, this function expects flex_model and flex_context to not have been deserialized yet.
 
+    If `nowcast_sensors` lists inflexible devices, their forecasts are first refreshed with nowcasts (see `refresh_forecasts_with_nowcasts`),
+    which the schedule then reads, and the dict reports on each of them under ``forecast-refresh``.
+
     This is what this function does:
+    - Refresh forecasts with nowcasts, if asked to
     - Find out which scheduler should be used & compute the schedule
     - Turn scheduled values into beliefs
     - Save the beliefs to the database, unless dry_run is False
@@ -1235,12 +1252,6 @@ def make_schedule(  # noqa: C901
             "Running Scheduling Job %s: %s, from %s to %s"
             % (rq_job.id, asset_or_sensor, start, end)
         )
-
-    # A schedule that waited for its forecasts to be refreshed says how that went,
-    # as it is computed on the forecasts on record either way.
-    forecast_refresh = (
-        settle_forecast_refreshes(rq_job) if isinstance(rq_job, Job) else None
-    )
 
     if scheduler_specs:
         scheduler_class: Type[Scheduler] = load_custom_scheduler(scheduler_specs)
@@ -1271,6 +1282,32 @@ def make_schedule(  # noqa: C901
 
     if flex_config_has_been_deserialized:
         scheduler.config_deserialized = True
+
+    forecast_refresh = None
+    if nowcast_sensors:
+        forecast_refresh, nowcast_sources = refresh_forecasts_with_nowcasts(
+            asset_or_sensor,
+            scheduler_class,
+            start=start,
+            end=end,
+            prior=belief_time,
+            flex_context=flex_context,
+            sensor_ids=nowcast_sensors,
+            dry_run=dry_run,
+        )
+        if nowcast_sources:
+            # Keep the nowcasts, also if the schedule fails, so that a fallback schedule can use them, too.
+            db.session.commit()
+        if nowcast_sources and not let_scheduler_read_nowcasts(
+            scheduler, nowcast_sources
+        ):
+            current_app.logger.warning(
+                f"{scheduler_class.__name__} lists no inflexible devices to point at the nowcasts,"
+                " so it reads them only where no source filter hides them."
+            )
+        if rq_job:
+            rq_job.meta[FORECAST_REFRESH_KEY] = forecast_refresh
+            rq_job.save_meta()
 
     # we get the default scheduler info in case it fails in the compute step
     if rq_job:

@@ -1,79 +1,49 @@
-"""Refresh the forecasts of a schedule's inflexible devices, right before computing the schedule.
+"""Refresh the forecasts of a schedule's inflexible devices with nowcasts, right before computing a schedule that reacts.
 
 A schedule computed from the same forecasts as the one before it is the same schedule.
 So a client that retriggers a schedule because the measured load departs from its forecast
-only gets a better plan if the forecasts first take the latest measurements into account.
-This module queues one forecasting job per inflexible sensor in the schedule's flex-context,
-and hands back a dependency for the scheduling job to wait on.
-
-The scheduling job runs whether or not the forecasting jobs succeed,
-on whichever forecasts are on record by then, and its result says how each refresh went.
+only gets a better plan if the near term of the forecasts first takes the latest measurements into account.
+When a device in the flex-model of an asset's schedule has ``react`` set,
+the scheduling job first records a nowcast on each inflexible device in the flex-context (see `PersistenceNowcaster`),
+and then lets the scheduler read those nowcasts, also through sensor references with source filters.
 """
 
 from __future__ import annotations
 
-from copy import copy, deepcopy
-from datetime import datetime, timedelta
+from copy import deepcopy
+from dataclasses import replace
+from datetime import datetime
 from typing import Any, Callable, Type
 
 from flask import current_app
-from marshmallow import ValidationError
-from rq.exceptions import NoSuchJobError
-from rq.job import Dependency, Job, JobStatus
 
-from flexmeasures.data.models.forecasting import Forecaster
-from flexmeasures.data.models.forecasting.utils import floor_to_resolution
+from flexmeasures.data.models.data_sources import DataSource
+from flexmeasures.data.models.forecasting.nowcasting import PersistenceNowcaster
 from flexmeasures.data.models.generic_assets import GenericAsset as Asset
 from flexmeasures.data.models.planning import Scheduler
 from flexmeasures.data.models.planning.devices import INFLEXIBLE_DEVICE_FIELDS
 from flexmeasures.data.models.time_series import Sensor
-from flexmeasures.data.schemas.scheduling import FlexContextSchema
+from flexmeasures.data.schemas.scheduling import (
+    FlexContextSchema,
+    MultiSensorFlexModelSchema,
+)
 from flexmeasures.data.schemas.sensors import SensorReference
-from flexmeasures.data.services.data_sources import get_data_generator
+from flexmeasures.data.services.generator_results import save_generator_results
 from flexmeasures.data.services.utils import get_scheduler_instance
-from flexmeasures.utils.time_utils import server_now
 
-#: Key under which a scheduling job's result (and meta data) report how its forecast refreshes went.
+#: Key under which a scheduling job's result (and meta data), and the trigger's response, report on the nowcasts.
 FORECAST_REFRESH_KEY = "forecast-refresh"
 
-#: Forecaster parameters that set the window and viewpoint of a forecast.
-#: A refresh replaces them, so that it covers the schedule from the latest data, in one forecasting job.
-WINDOW_PARAMETERS = (
-    "start",
-    "end",
-    "duration",
-    "start-offset",
-    "end-offset",
-    "prior",
-    "max-forecast-horizon",
-    "forecast-frequency",
-)
 
-#: The forecaster used for a sensor without a forecasting automation of its own, as on the forecast trigger endpoint.
-DEFAULT_FORECASTER_MODEL = "TrainPredictPipeline"
-
-
-def find_inflexible_sensors(
+def _collect_flex_config(
     asset_or_sensor: Asset | Sensor,
     scheduler_class: Type[Scheduler],
     start: datetime,
     end: datetime,
-    flex_context: dict | None,
-) -> list[Sensor]:
-    """List the sensors of the inflexible devices in the effective flex-context of a schedule.
-
-    The effective flex-context is the one passed, merged with the one stored on the asset and its ancestors,
-    per commodity, as the scheduler itself merges them (see `Scheduler.collect_flex_config`).
-    Both top-level inflexible devices and those of each commodity context count, each sensor once.
-
-    :param asset_or_sensor: The asset (or, for the deprecated sensor endpoint, the sensor) to be scheduled.
-    :param scheduler_class: The scheduler that is going to compute the schedule.
-    :param start:           Start of the schedule.
-    :param end:             End of the schedule.
-    :param flex_context:    The (serialized) flex-context passed in the trigger message.
-    :returns:               The sensors, in the order the flex-context lists them.
-    :raises ValidationError: If the effective flex-context is invalid.
-    """
+    flex_context: dict | list | None,
+    flex_model: list | dict | None = None,
+) -> Scheduler:
+    """Set up a scheduler and let it merge the passed flex config with the one stored on the asset tree, as it does when computing."""
     scheduler = get_scheduler_instance(
         scheduler_class=scheduler_class,
         asset_or_sensor=asset_or_sensor,
@@ -81,221 +51,214 @@ def find_inflexible_sensors(
             start=start,
             end=end,
             flex_context=deepcopy(flex_context or {}),
-            # Only the flex-context matters here, so leave the flex-model to what is stored.
-            flex_model=[],
+            flex_model=deepcopy(flex_model or []),
         ),
     )
     scheduler.collect_flex_config()
-    effective_flex_context = FlexContextSchema().load(scheduler.flex_context)
+    return scheduler
 
-    sensors: dict[int, Sensor] = {}
-    for context in [
-        effective_flex_context,
-        *effective_flex_context.get("commodity_contexts", []),
-    ]:
+
+def _inflexible_references(flex_context: dict) -> dict[int, Sensor | SensorReference]:
+    """List the inflexible devices of an (effective, serialized) flex-context, top-level and per commodity, each sensor once.
+
+    :returns: Per sensor id, the first reference to it, through which a scheduler reads it.
+    :raises ValidationError: If the flex-context is invalid.
+    """
+    loaded = FlexContextSchema().load(deepcopy(flex_context))
+    references: dict[int, Sensor | SensorReference] = {}
+    for context in [loaded, *loaded.get("commodity_contexts", [])]:
         for field, _ in INFLEXIBLE_DEVICE_FIELDS:
             for entry in context.get(field) or []:
                 sensor = entry.sensor if isinstance(entry, SensorReference) else entry
-                sensors.setdefault(sensor.id, sensor)
-    return list(sensors.values())
+                references.setdefault(sensor.id, entry)
+    return references
 
 
-def find_forecasting_automation(sensor: Sensor):
-    """Find the active forecasting automation that records forecasts on this sensor, if there is one.
-
-    With several, the oldest one wins, so that the choice is stable.
-    """
-    from flexmeasures.data.services.automations import get_automations_feeding_sensor
-
-    automations = [
-        automation
-        for automation in get_automations_feeding_sensor(sensor)
-        if automation.type == "forecasting"
-        and automation.active
-        and automation.generator is not None
-    ]
-    return min(automations, key=lambda a: a.id) if automations else None
-
-
-def _ceil(dt: datetime, resolution: timedelta) -> datetime:
-    """Ceil a timezone-aware datetime to a multiple of the resolution, counted from the epoch (as `floor_to_resolution` floors)."""
-    floored = floor_to_resolution(dt, resolution)
-    return floored if floored == dt else floored + resolution
-
-
-def _prepare_forecaster(
-    sensor: Sensor,
+def find_inflexible_references(
+    asset_or_sensor: Asset | Sensor,
+    scheduler_class: Type[Scheduler],
     start: datetime,
     end: datetime,
-    prior: datetime,
-) -> tuple[Forecaster, dict[str, Any], int | None]:
-    """Set up the forecaster and its parameters for refreshing the forecasts on one sensor.
+    flex_context: dict | None,
+) -> dict[int, Sensor | SensorReference]:
+    """List the inflexible devices in the effective flex-context of a schedule, each sensor once.
 
-    The sensor's own forecasting automation, if it has one, decides the forecaster and its config,
-    so that refreshed forecasts are recorded under the same data source as the regular ones,
-    and rank as more recent beliefs of that same forecaster.
-    Its parameters are kept, too (such as which sensor to train on), except those setting the window and viewpoint.
-    Without such an automation, the default forecaster is used, as on the forecast trigger endpoint.
+    The effective flex-context is the one passed, merged with the one stored on the asset and its ancestors,
+    per commodity, as the scheduler itself merges them (see `Scheduler.collect_flex_config`).
+    Both top-level inflexible devices and those of each commodity context count.
 
-    :returns: The forecaster, its parameters, and the ID of the automation it was taken from (if any).
+    :param asset_or_sensor: The asset (or, for a device of a sequential schedule, the sensor) to be scheduled.
+    :param scheduler_class: The scheduler that is going to compute the schedule.
+    :param start:           Start of the schedule.
+    :param end:             End of the schedule.
+    :param flex_context:    The (serialized) flex-context passed in the trigger message.
+    :returns:               Per sensor id, the first reference to it (a sensor, or a sensor reference with source filters).
+    :raises ValidationError: If the effective flex-context is invalid.
     """
-    resolution = sensor.event_resolution
-    window = {
-        "start": floor_to_resolution(start, resolution).isoformat(),
-        "end": _ceil(end, resolution).isoformat(),
-        "prior": prior.isoformat(),
-    }
-    automation = find_forecasting_automation(sensor)
-    if automation is not None:
-        forecaster = copy(automation.generator.data_generator)
-        if isinstance(forecaster, Forecaster):
-            # Wipe any parameter state the copy inherited, as the automation runner does.
-            forecaster._parameters = None
-            parameters = {
-                key: value
-                for key, value in (automation.parameters or {}).items()
-                if key not in WINDOW_PARAMETERS
-            }
-            parameters.setdefault("sensor", sensor.id)
-            return forecaster, {**parameters, **window}, automation.id
-        current_app.logger.warning(
-            f"Data source {automation.generator.id} of automation {automation.id} does not store a Forecaster,"
-            f" so the forecasts on sensor {sensor.id} are refreshed with the default forecaster instead."
-        )
-    forecaster = get_data_generator(
-        source=None,
-        model=DEFAULT_FORECASTER_MODEL,
-        config={},
-        save_config=True,
-        data_generator_type=Forecaster,
+    scheduler = _collect_flex_config(
+        asset_or_sensor, scheduler_class, start, end, flex_context
     )
-    return forecaster, {"sensor": sensor.id, **window}, None
+    return _inflexible_references(scheduler.flex_context)
 
 
-def queue_forecast_refreshes(
-    sensors: list[Sensor],
-    start: datetime,
-    end: datetime,
-    prior: datetime | None = None,
-    may_forecast: Callable[[Sensor], bool] | None = None,
-) -> tuple[list[str], list[dict[str, Any]]]:
-    """Queue a forecasting job for each sensor, covering the schedule from its start to its end, from the latest data.
+def flex_model_reacts(flex_model: list | dict | None) -> bool:
+    """Tell whether any device in a (serialized) flex-model reacts, that is, has its ``react`` field set."""
+    entries = flex_model if isinstance(flex_model, list) else [flex_model or {}]
+    return any(
+        isinstance(entry, dict) and entry.get("react") is True for entry in entries
+    )
 
-    A sensor is left out, with the reason, if it records instantaneous events (it has no resolution to forecast in),
-    if the caller may not trigger forecasts on it, or if its forecaster refuses the request.
-    Those are not errors, as the schedule can still be computed on the forecasts already on record.
 
-    :param sensors:         The sensors whose forecasts to refresh.
-    :param start:           Start of the schedule, which is where each forecast starts (floored to the sensor's resolution).
-    :param end:             End of the schedule, which is where each forecast ends (ceiled to the sensor's resolution).
-    :param prior:           Only data recorded before this moment is used, and the forecasts are believed at this moment.
-                            Defaults to now, which suits a live schedule; a simulation passes the schedule's own prior.
-    :param may_forecast:    Whether forecasts may be triggered on a sensor, by default on all of them.
-    :returns:               The IDs of the queued forecasting jobs, and one entry per sensor saying what was done.
+def plan_nowcasts(
+    asset: Asset,
+    scheduler_class: Type[Scheduler],
+    scheduler_kwargs: dict,
+    may_nowcast: Callable[[Sensor], bool] | None = None,
+) -> tuple[list[int], list[dict[str, Any]] | None]:
+    """Decide, when a schedule is triggered, on which inflexible devices its job should record a nowcast first.
+
+    A schedule gets nowcasts only if a device in its effective flex-model (passed, and stored on the asset tree) reacts.
+
+    :param asset:               The asset to be scheduled.
+    :param scheduler_class:     The scheduler that is going to compute the schedule.
+    :param scheduler_kwargs:    The start, end, flex-context (serialized) and flex-model (partially deserialized) of the trigger.
+    :param may_nowcast:         Whether a nowcast may be recorded on a sensor, by default on all of them.
+    :returns:                   The ids of the sensors to nowcast, and what is planned per sensor;
+                                or no sensors and None, if no device reacts.
+    :raises ValidationError:    If the effective flex config is invalid.
     """
-    if prior is None:
-        prior = server_now()
-    job_ids: list[str] = []
-    entries: list[dict[str, Any]] = []
-    for sensor in sensors:
-        entry: dict[str, Any] = {"sensor": sensor.id}
-        entries.append(entry)
-        if sensor.event_resolution == timedelta(0):
-            entry["status"] = "skipped"
-            entry["message"] = (
-                "This sensor records instantaneous events, which cannot be forecast."
-            )
-            continue
-        if may_forecast is not None and not may_forecast(sensor):
-            entry["status"] = "skipped"
-            entry["message"] = "You may not trigger forecasts on this sensor."
-            continue
-        try:
-            forecaster, parameters, automation_id = _prepare_forecaster(
-                sensor, start, end, prior
-            )
-            forecaster.set_job_trigger("API")
-            returns = forecaster.compute(parameters=parameters, as_job=True)
-        except (ValidationError, ValueError) as exc:
-            message = exc.messages if isinstance(exc, ValidationError) else str(exc)
-            current_app.logger.warning(
-                f"Could not queue a forecast refresh for sensor {sensor.id}: {message}"
-            )
-            entry["status"] = "not-queued"
-            entry["message"] = f"The forecaster refused to forecast: {message}"
-            continue
-        if automation_id is not None:
-            entry["automation"] = automation_id
-        entry["job"] = returns["job_id"]
-        entry["status"] = "queued"
-        job_ids.append(returns["job_id"])
-    return job_ids, entries
-
-
-def dependency_on_forecast_refreshes(job_ids: list[str]) -> Dependency | None:
-    """Make a scheduling job wait for the forecasting jobs, and still run if any of them fails.
-
-    RQ moves a job to the queue it was created for once its dependencies end,
-    so a scheduling job can wait for jobs on the forecasting queue.
-    """
-    if not job_ids:
-        return None
-    return Dependency(jobs=job_ids, allow_failure=True)
-
-
-def settle_forecast_refreshes(rq_job: Job) -> list[dict[str, Any]] | None:
-    """Say how the forecast refreshes a scheduling job waited for went, and record that on the job.
-
-    The refreshes are recognised as the job's dependencies on the forecasting queue,
-    so that a job without any reports nothing, and every job reports on what it really waited for.
-
-    :returns: One entry per forecasting job, or None if the job did not wait for any.
-    """
-    connection = rq_job.connection
-    entries = []
-    for dependency_id in rq_job.dependency_ids:
-        try:
-            dependency = Job.fetch(dependency_id, connection=connection)
-        except NoSuchJobError:
+    flex_model = scheduler_kwargs.get("flex_model") or []
+    if isinstance(flex_model, list):
+        flex_model = MultiSensorFlexModelSchema(many=True).dump(flex_model)
+    scheduler = _collect_flex_config(
+        asset,
+        scheduler_class,
+        scheduler_kwargs["start"],
+        scheduler_kwargs["end"],
+        scheduler_kwargs.get("flex_context"),
+        flex_model,
+    )
+    if not flex_model_reacts(scheduler.flex_model):
+        return [], None
+    sensor_ids, entries = [], []
+    for sensor_id, reference in _inflexible_references(scheduler.flex_context).items():
+        sensor = (
+            reference.sensor if isinstance(reference, SensorReference) else reference
+        )
+        if may_nowcast is not None and not may_nowcast(sensor):
             entries.append(
                 {
-                    "job": dependency_id,
-                    "status": "unknown",
-                    "message": "This forecasting job is no longer available.",
+                    "sensor": sensor_id,
+                    "status": "skipped",
+                    "message": "You may not trigger forecasts on this sensor.",
                 }
             )
             continue
-        if dependency.origin != "forecasting":
-            continue
-        entry: dict[str, Any] = {
-            "sensor": dependency.meta.get("sensor_id"),
-            "job": dependency_id,
-        }
-        status = dependency.get_status(refresh=True)
-        if status == JobStatus.FINISHED:
-            entry["status"] = "refreshed"
-            data_source_id = (dependency.meta.get("data_source_info") or {}).get("id")
-            if data_source_id is not None:
-                entry["source"] = data_source_id
-        else:
-            entry["status"] = "failed"
-            exception = dependency.meta.get("exception")
-            reason = (
-                exception.get("message")
-                if isinstance(exception, dict) and exception.get("message")
-                else f"The job ended with status {status}."
-            )
-            entry["message"] = (
-                f"{reason.rstrip('.')}. The schedule was computed on the forecasts already on record."
-            )
-            current_app.logger.warning(
-                f"Scheduling job {rq_job.id} computes without refreshed forecasts for sensor {entry['sensor']}: {reason}"
-            )
+        entries.append({"sensor": sensor_id, "status": "pending"})
+        sensor_ids.append(sensor_id)
+    return sensor_ids, entries
+
+
+def refresh_forecasts_with_nowcasts(
+    asset_or_sensor: Asset | Sensor,
+    scheduler_class: Type[Scheduler],
+    start: datetime,
+    end: datetime,
+    prior: datetime,
+    flex_context: dict | None,
+    sensor_ids: list[int],
+    dry_run: bool = False,
+) -> tuple[list[dict[str, Any]], dict[int, DataSource]]:
+    """Record a nowcast on each of the given inflexible devices of a schedule, right before the schedule is computed.
+
+    A sensor that is no longer an inflexible device of the schedule is left alone, as is one without recent measurements.
+    Nowcasts are recorded even where they repeat a nowcast on record, so that they are the most recent beliefs as of `prior`.
+
+    :param asset_or_sensor: The asset (or, for a device of a sequential schedule, the sensor) to be scheduled.
+    :param scheduler_class: The scheduler that is going to compute the schedule.
+    :param start:           Start of the schedule.
+    :param end:             End of the schedule.
+    :param prior:           The belief time of the schedule, which is also that of the nowcasts.
+    :param flex_context:    The (serialized) flex-context of the schedule.
+    :param sensor_ids:      The sensors to nowcast, as decided when the schedule was triggered (see `plan_nowcasts`).
+    :param dry_run:         If True, record nothing, and say so.
+    :returns:               What was done per sensor, and the nowcaster's data source per sensor with a nowcast recorded.
+    """
+    references = find_inflexible_references(
+        asset_or_sensor, scheduler_class, start, end, flex_context
+    )
+    entries: list[dict[str, Any]] = []
+    sources: dict[int, DataSource] = {}
+    for sensor_id in sensor_ids:
+        entry: dict[str, Any] = {"sensor": sensor_id}
         entries.append(entry)
-    if not entries:
-        return None
-    # Redis keeps dependencies as a set, so order them by sensor for a stable report.
-    entries.sort(key=lambda entry: (entry.get("sensor") or 0, entry["job"]))
-    rq_job.meta[FORECAST_REFRESH_KEY] = entries
-    rq_job.save_meta()
-    return entries
+        reference = references.get(sensor_id)
+        if reference is None:
+            entry["status"] = "skipped"
+            entry["message"] = (
+                "This sensor is not an inflexible device of the schedule (anymore)."
+            )
+            continue
+        if dry_run:
+            entry["status"] = "skipped"
+            entry["message"] = "Nothing is recorded on a dry run."
+            continue
+        sensor = (
+            reference.sensor if isinstance(reference, SensorReference) else reference
+        )
+        nowcaster = PersistenceNowcaster(sensor)
+        try:
+            bdf, message = nowcaster.nowcast(reference, start=start, prior=prior)
+        except ValueError as exc:
+            current_app.logger.warning(
+                f"Could not nowcast sensor {sensor_id} before scheduling: {exc}"
+            )
+            bdf, message = None, f"The nowcast failed: {exc}"
+        entry["message"] = message
+        if bdf is None:
+            entry["status"] = "skipped"
+            continue
+        save_generator_results(
+            [
+                {
+                    "sensor": sensor,
+                    "data": bdf,
+                    "save_even_if_unchanged": bdf.index.get_level_values(
+                        "event_start"
+                    ).unique(),
+                }
+            ]
+        )
+        entry["status"] = "recorded"
+        entry["source"] = nowcaster.data_source.id
+        entry["until"] = bdf.event_ends.max().isoformat()
+        sources[sensor_id] = nowcaster.data_source
+    return entries, sources
+
+
+def let_scheduler_read_nowcasts(
+    scheduler: Scheduler, nowcast_sources: dict[int, DataSource]
+) -> bool:
+    """Have the scheduler read the nowcasts on its inflexible devices, whatever source filters their references use.
+
+    A nowcast refines the very forecast that the reference selects, so it takes precedence over it for the events it covers.
+    Without source filters, it would anyway, being the most recent belief;
+    with them, it might not pass the filters (for instance, a ``sources`` filter listing only the sources of posted forecasts).
+    Each inflexible device with a nowcast therefore reads through a copy of its reference that names the nowcaster's source as overriding.
+
+    :returns: Whether the scheduler lists its inflexible devices in a way this can work with (a device inventory, see `StorageScheduler`).
+    """
+    if not scheduler.config_deserialized:
+        scheduler.deserialize_config()
+    inventory = getattr(scheduler, "device_inventory", None)
+    if inventory is None:
+        return False
+    for device in inventory.inflexible_devices:
+        source = nowcast_sources.get(device.sensor_id)
+        if source is None:
+            continue
+        reference = device.sensor_reference or SensorReference(
+            sensor=device.power_sensor
+        )
+        device.sensor_reference = replace(reference, overriding_sources=[source])
+    return True

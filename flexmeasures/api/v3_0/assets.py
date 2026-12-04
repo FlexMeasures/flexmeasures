@@ -5,7 +5,6 @@ from datetime import datetime, timedelta
 from http import HTTPStatus
 
 from flask import abort, request, current_app
-from rq.job import Dependency
 from werkzeug.exceptions import Forbidden, Unauthorized
 from flask_classful import FlaskView, route
 from flask_login import current_user
@@ -110,9 +109,8 @@ from flexmeasures.data.services.scheduling import (
     find_scheduler_class,
 )
 from flexmeasures.data.services.forecast_refresh import (
-    dependency_on_forecast_refreshes,
-    find_inflexible_sensors,
-    queue_forecast_refreshes,
+    FORECAST_REFRESH_KEY,
+    plan_nowcasts,
 )
 from flexmeasures.api.common.utils.api_utils import (
     get_accessible_accounts,
@@ -193,39 +191,28 @@ def sensor_term_filter(term: str):
     return or_(*filters)
 
 
-def _refresh_forecasts_before_scheduling(
+def _plan_nowcasts_before_scheduling(
     asset: GenericAsset, scheduler_kwargs: dict
-) -> tuple[Dependency | None, list[dict]]:
-    """Queue forecasting jobs for the inflexible devices in the flex-context of a schedule, for the scheduling job to wait on.
+) -> tuple[list[int], list[dict] | None]:
+    """Decide on which inflexible devices a schedule that reacts first records a nowcast.
 
-    Forecasts are only refreshed on sensors the user may trigger forecasts on.
+    Nowcasts are only recorded on sensors the user may read and trigger forecasts on.
 
-    :returns: The dependency for the scheduling job (None if no forecasting job was queued), and what was done per sensor.
-    :raises ValidationError: If the effective flex-context is invalid.
+    :returns: The ids of the sensors to nowcast, and what is planned per sensor (None if no device in the flex-model reacts).
+    :raises ValidationError: If the effective flex config is invalid.
     """
 
-    def may_forecast(sensor: Sensor) -> bool:
+    def may_nowcast(sensor: Sensor) -> bool:
         try:
+            check_access(sensor, "read")
             check_access(sensor, "trigger-forecasts")
         except (Forbidden, Unauthorized):
             return False
         return True
 
-    sensors = find_inflexible_sensors(
-        asset,
-        find_scheduler_class(asset),
-        scheduler_kwargs["start"],
-        scheduler_kwargs["end"],
-        scheduler_kwargs.get("flex_context"),
+    return plan_nowcasts(
+        asset, find_scheduler_class(asset), scheduler_kwargs, may_nowcast=may_nowcast
     )
-    job_ids, forecast_refresh = queue_forecast_refreshes(
-        sensors,
-        start=scheduler_kwargs["start"],
-        end=scheduler_kwargs["end"],
-        prior=scheduler_kwargs.get("belief_time"),
-        may_forecast=may_forecast,
-    )
-    return dependency_on_forecast_refreshes(job_ids), forecast_refresh
 
 
 class AssetTriggerSchemaV3(SupportsLegacyFieldAliases, AssetTriggerSchema):
@@ -3236,7 +3223,6 @@ class AssetAPI(FlaskView):
         flex_context: dict | None = None,
         sequential: bool = False,
         force_new_job_creation: bool | None = False,
-        refresh_forecasts: bool = False,
         **kwargs,
     ):
         """
@@ -3264,11 +3250,12 @@ class AssetAPI(FlaskView):
             > (considering previously scheduled sensors as inflexible).
             > To use sequential scheduling, use ``sequential=true`` in the JSON body.
 
-            To compute the schedule on forecasts that take the latest measurements into account, use ``refresh-forecasts=true``.
-            FlexMeasures then first queues a forecasting job for each inflexible device in the flex-context,
-            and the scheduling job waits for those jobs to end.
-            The response lists, under `forecast-refresh`, which forecasting job was queued for which sensor, or why none was.
-            The scheduling job runs also if a forecasting job fails, and its result then says so, under `forecast-refresh`.
+            If a device in the flex-model reacts (``react=true``), the scheduling job first refreshes the near term of the forecasts of the inflexible devices in the flex-context,
+            fading the level measured over the last minutes into the forecast on record (a nowcast),
+            so that the schedule and its reaction rules start from the latest measurements.
+            This takes place only on sensors you may trigger forecasts on, and the response lists, under `forecast-refresh`, which sensors are nowcast, or why not.
+            The result of the scheduling job reports per sensor, under `forecast-refresh`, whether a nowcast was recorded, or why not.
+            [See refreshing forecasts before reacting](https://flexmeasures.readthedocs.io/stable/features/scheduling.html#scheduling-refresh-forecasts).
 
             The length of the schedule can be set explicitly through the 'duration' field.
             Otherwise, it is set by [a config setting](https://flexmeasures.readthedocs.io/stable/configuration.html#flexmeasures-planning-horizon), which defaults to 48 hours.
@@ -3422,14 +3409,13 @@ class AssetAPI(FlaskView):
             f = create_sequential_scheduling_job
         else:
             f = create_simultaneous_scheduling_job
-        forecast_refresh = None
         try:
-            if refresh_forecasts:
-                depends_on, forecast_refresh = _refresh_forecasts_before_scheduling(
-                    asset, scheduler_kwargs
-                )
-                scheduler_kwargs["depends_on"] = depends_on
-                # The same request made earlier may have been answered from the cache, but not with today's forecasts.
+            nowcast_sensors, forecast_refresh = _plan_nowcasts_before_scheduling(
+                asset, scheduler_kwargs
+            )
+            if nowcast_sensors:
+                scheduler_kwargs["nowcast_sensors"] = nowcast_sensors
+                # The same request made earlier may have been answered from the cache, but not with the latest measurements.
                 force_new_job_creation = True
             job = f(
                 asset=asset,
@@ -3449,8 +3435,8 @@ class AssetAPI(FlaskView):
             legacy_key="schedule",
             status_code=200 if use_legacy_job_responses(asset) else 202,
         )
-        if forecast_refresh is not None:
-            response["forecast-refresh"] = forecast_refresh
+        if forecast_refresh:
+            response[FORECAST_REFRESH_KEY] = forecast_refresh
         return response, status_code
 
     @route("/<id>/kpis", methods=["GET"])
