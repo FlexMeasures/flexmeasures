@@ -1163,6 +1163,32 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     return normalised !== "" && Number.isFinite(value) ? value : null;
   }
 
+  /* The path of a placeholder within its section, such as input[0].sensor, to match the keys a form block lists, such as parameters.input[*].sensor. */
+  function placeholderPath(location) {
+    return location.reduce((path, step) => path + (typeof step === "number" ? `[${step}]` : (path ? "." : "") + step), "");
+  }
+
+  /* The sensors picked for the placeholders of one same-unit group (the template's form["same-unit"] lists their keys),
+     and a line naming them and their units when they were picked in different units, else null.
+     A path that bypasses the sensor search, such as the JSON view or a reopened draft, cannot be relied on to keep the unit. */
+  function sameUnitMismatch(template) {
+    const group = (template.form?.["same-unit"] || []).map(key => key.replace(/\[\d+\]/g, "[*]"));
+    if (!group.length) {
+      return null;
+    }
+    const picked = template.placeholders
+      .map((placeholder, index) => [placeholder.section + "." + placeholderPath(placeholder.location).replace(/\[\d+\]/g, "[*]"), index])
+      .filter(([key]) => group.includes(key))
+      .map(([, index]) => {
+        const input = document.getElementById(`automationTemplatePlaceholder-${index}`);
+        return input?.dataset.sensorId ? { label: template.placeholders[index].label, unit: input.dataset.sensorUnit } : null;
+      })
+      .filter(Boolean);
+    return [...new Set(picked.map(p => p.unit))].length > 1
+      ? picked.map(p => `${p.label} (${p.unit})`).join(", ")
+      : null;
+  }
+
   function setAtLocation(content, location, value) {
     let parent = content;
     location.slice(0, -1).forEach(step => { parent = parent[step]; });
@@ -1212,6 +1238,10 @@ An active automation follows its cron recurrence in the timezone shown below. Th
       }
       if (notNumbers.length) {
         throw new Error(`Type a number, such as 37.5, in: ${notNumbers.join(", ")}.`);
+      }
+      const mismatch = sameUnitMismatch(template);
+      if (mismatch) {
+        throw new Error(`Pick sensors in one unit for: ${mismatch}.`);
       }
     }
     // Only weights other than 1 are stored, as 1 is what an input without a weight counts for.

@@ -390,3 +390,39 @@ def test_the_template_list_reads_as_words_with_a_summary_on_hover(assert_js):
         eq("or says that none is chosen", page.templateChoiceLabel(""), "None: write the report definition myself");
     """
     )
+
+
+def test_create_refuses_same_unit_placeholders_picked_in_different_units(assert_js):
+    """A same-unit group whose sensors were picked in different units is refused at Create, naming the fields and units."""
+    assert_js(
+        page_js("startNewAutomation, showTemplateFields, filledInTemplate, reportTemplatesByName")
+        + f"""
+        const base = {json.dumps(CLIPPED_VALUES)};
+        const template = {{...base, form: {{...base.form, "same-unit": ["parameters.input[0].sensor", "parameters.output[0].sensor"]}}}};
+        page.reportTemplatesByName.set(template.name, template);
+        page.startNewAutomation();
+        const option = document.createElement("option");
+        option.value = template.name;
+        field("automationTemplate").appendChild(option);
+        field("automationTemplate").value = template.name;
+        page.showTemplateFields();
+
+        field("automationTemplatePlaceholder-0").value = "0";
+        field("automationTemplatePlaceholder-1").value = "15";
+        field("automationTemplatePlaceholder-2").dataset.sensorId = "37";
+        field("automationTemplatePlaceholder-2").dataset.sensorUnit = "kW";
+        field("automationTemplatePlaceholder-3").dataset.sensorId = "45";
+        field("automationTemplatePlaceholder-3").dataset.sensorUnit = "kWh";
+        let refusal = null;
+        try {{ page.filledInTemplate(template); }} catch (error) {{ refusal = error.message; }}
+        check("different units in one same-unit group are refused, naming both fields and units",
+              refusal !== null && refusal.includes("Input sensor: measurements (kW)")
+              && refusal.includes("Output sensor: clipped (kWh)"), refusal);
+
+        field("automationTemplatePlaceholder-3").dataset.sensorUnit = "kW";
+        let definition = null;
+        try {{ definition = page.filledInTemplate(template); }} catch (error) {{ refusal = error.message; }}
+        eq("one unit for the whole group passes, and the sensor id lands in the definition",
+           definition && definition.parameters.input[0].sensor, 37);
+    """
+    )
