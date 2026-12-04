@@ -37,6 +37,7 @@ from flexmeasures.utils import geo_utils
 from flexmeasures.utils.time_utils import (
     determine_minimum_resampling_resolution,
     truncated_integer_epochs,
+    with_epoch_milliseconds,
 )
 from flexmeasures.utils.unit_utils import find_smallest_common_unit
 
@@ -572,6 +573,20 @@ class GenericAsset(db.Model, AuthModelMixin):
             )
         }
 
+    def _may_show_flex_config_of_asset(self, asset_id) -> bool:
+        """Whether a plot may show flex-config values of the given asset: one in this asset's account, or a public one."""
+        if current_app.config.get("FLEXMEASURES_MODE") == "play":
+            return True
+        try:
+            referenced_asset = db.session.get(GenericAsset, int(asset_id))
+        except (TypeError, ValueError):
+            return True  # not an asset id; left to the schema to refuse
+        if referenced_asset is None:
+            return True  # nothing to show; left to the schema to report
+        return referenced_asset.account_id is None or (
+            referenced_asset.account_id == self.account_id
+        )
+
     def _process_plot_entry(
         self, plot, sensors_list, asset_refs_list, extract_utils, SensorClass
     ):
@@ -583,6 +598,13 @@ class GenericAsset(db.Model, AuthModelMixin):
         if "sensors" in plot:
             sensors_list.extend(plot["sensors"])
         if "asset" in plot:
+            if not self._may_show_flex_config_of_asset(plot.get("asset")):
+                # Like sensors (see _get_accessible_sensor_map), flex-config values may only come from
+                # assets of this asset's own account, or public ones; others would leak another account's values
+                current_app.logger.warning(
+                    f"Cannot include the flex-config of asset {plot.get('asset')} in sensors_to_show on asset {self.id}, as it belongs to another account."
+                )
+                return
             try:
                 extracted_sensors, refs = extract_utils(plot)
             except ValidationError as err:
@@ -1038,13 +1060,17 @@ class GenericAsset(db.Model, AuthModelMixin):
         include_account_annotations: bool = False,
         dataset_name: str | None = None,
         resolution: str | timedelta | None = None,
+        events_occurring_after: datetime | None = None,
+        events_occurring_before: datetime | None = None,
         **kwargs,
     ) -> dict:
         """Create a vega-lite chart showing sensor data.
 
         :param chart_type: currently only "chart_for_multiple_sensors" # todo: where can we properly list the available chart types?
-        :param event_starts_after: only return beliefs about events that start after this datetime (inclusive)
-        :param event_ends_before: only return beliefs about events that end before this datetime (inclusive)
+        :param event_starts_after: only return beliefs about events that occur, at least in part, after this datetime: despite the name, the events that end after it (see https://github.com/FlexMeasures/flexmeasures/issues/484); ``events_occurring_after`` is a clearer name for it
+        :param event_ends_before: only return beliefs about events that occur, at least in part, before this datetime: despite the name, the events that start before it; ``events_occurring_before`` is a clearer name for it
+        :param events_occurring_after: only return beliefs about events that occur, at least in part, after this datetime; a clearer name for ``event_starts_after``, which has this same meaning (see https://github.com/FlexMeasures/flexmeasures/issues/484)
+        :param events_occurring_before: only return beliefs about events that occur, at least in part, before this datetime; a clearer name for ``event_ends_before``, which has this same meaning
         :param beliefs_after: only return beliefs formed after this datetime (inclusive)
         :param beliefs_before: only return beliefs formed before this datetime (inclusive)
         :param combine_legend: show a combined legend of all plots below the chart
@@ -1057,7 +1083,16 @@ class GenericAsset(db.Model, AuthModelMixin):
         :returns: JSON string defining vega-lite chart specs
         """
         from flexmeasures.data.schemas.generic_assets import SensorsToShowSchema
+        from flexmeasures.data.models.time_series import (
+            _resolve_event_window_aliases,
+        )
 
+        event_starts_after, event_ends_before = _resolve_event_window_aliases(
+            event_starts_after,
+            event_ends_before,
+            events_occurring_after,
+            events_occurring_before,
+        )
         processed_sensors_to_show = self.validate_sensors_to_show()
         sensors = SensorsToShowSchema.flatten(processed_sensors_to_show)
 
@@ -1238,14 +1273,18 @@ class GenericAsset(db.Model, AuthModelMixin):
         as_json: bool = False,
         compress_json: bool = False,
         resolution: timedelta | None = None,
+        events_occurring_after: datetime | None = None,
+        events_occurring_before: datetime | None = None,
     ) -> BeliefsDataFrame | str:
         """Search all beliefs about events for all sensors of this asset
 
         If you don't set any filters, you get the most recent beliefs about all events.
 
         :param sensors: only return beliefs about events registered by these sensors
-        :param event_starts_after: only return beliefs about events that start after this datetime (inclusive)
-        :param event_ends_before: only return beliefs about events that end before this datetime (inclusive)
+        :param event_starts_after: only return beliefs about events that occur, at least in part, after this datetime: despite the name, the events that end after it (see https://github.com/FlexMeasures/flexmeasures/issues/484); ``events_occurring_after`` is a clearer name for it
+        :param event_ends_before: only return beliefs about events that occur, at least in part, before this datetime: despite the name, the events that start before it; ``events_occurring_before`` is a clearer name for it
+        :param events_occurring_after: only return beliefs about events that occur, at least in part, after this datetime; a clearer name for ``event_starts_after``, which has this same meaning (see https://github.com/FlexMeasures/flexmeasures/issues/484)
+        :param events_occurring_before: only return beliefs about events that occur, at least in part, before this datetime; a clearer name for ``event_ends_before``, which has this same meaning
         :param beliefs_after: only return beliefs formed after this datetime (inclusive)
         :param beliefs_before: only return beliefs formed before this datetime (inclusive)
         :param horizons_at_least: only return beliefs with a belief horizon equal or greater than this timedelta (for example, use timedelta(0) to get ante knowledge time beliefs)
@@ -1259,7 +1298,17 @@ class GenericAsset(db.Model, AuthModelMixin):
         :param resolution: optionally set the resolution of data being displayed
         :returns: dictionary of BeliefsDataFrames or JSON string (if as_json is True)
         """
-        from flexmeasures.data.models.time_series import TimedBelief
+        from flexmeasures.data.models.time_series import (
+            TimedBelief,
+            _resolve_event_window_aliases,
+        )
+
+        event_starts_after, event_ends_before = _resolve_event_window_aliases(
+            event_starts_after,
+            event_ends_before,
+            events_occurring_after,
+            events_occurring_before,
+        )
 
         if sensors is None:
             sensors = self.sensors
@@ -1355,7 +1404,7 @@ class GenericAsset(db.Model, AuthModelMixin):
                 {source: source.as_dict for source in df["source"].unique()}
             )
 
-            return df.to_json(orient="records")
+            return with_epoch_milliseconds(df).to_json(orient="records")
         elif as_json and compress_json:
             from flexmeasures.data.services.time_series import simplify_index
 
@@ -1430,9 +1479,10 @@ class GenericAsset(db.Model, AuthModelMixin):
                     ).reset_index()
 
                     # VECTORIZED PROCESSING instead of for loops for speed
-                    # Convert timestamps to milliseconds vectorized
+                    # Convert timestamps to milliseconds vectorized,
+                    # from nanoseconds, which pandas 3 no longer uses by default.
                     event_start_ms = (
-                        df["event_start"].astype("int64") // 1_000_000
+                        df["event_start"].dt.as_unit("ns").astype("int64") // 1_000_000
                     ).astype(int)
 
                     # Create base records using DataFrame operations
@@ -1460,7 +1510,8 @@ class GenericAsset(db.Model, AuthModelMixin):
                         bh_values = df["belief_horizon"]
                         bh_mask = bh_values.notna().to_numpy()
                         bh_ms = truncated_integer_epochs(
-                            bh_values.to_numpy().view("int64"), 1_000_000
+                            bh_values.to_numpy(dtype="timedelta64[ns]").view("int64"),
+                            1_000_000,
                         )
                         base_records["bh"] = [
                             int(value) if keep else None

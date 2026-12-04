@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 import json
 from sqlalchemy import select
 from flask import redirect, url_for, current_app, request, session
@@ -11,10 +12,12 @@ from pytz import all_timezones
 
 from flexmeasures.data import db
 from flexmeasures.data.automations import get_automation_types
+from flexmeasures.data.services.automations import user_may_change_monitoring
 from flexmeasures.auth.policy import check_access
 from flexmeasures.auth.error_handling import unauthorized_handler
 from flexmeasures.data.schemas import StartEndTimeSchema
 from flexmeasures.data.services.generic_assets import (
+    check_parent_asset_access,
     create_asset,
     patch_asset,
     get_readable_offspring,
@@ -36,6 +39,7 @@ from flexmeasures.ui.views import (
     ATTRIBUTES_FIELD_DESCRIPTION,
 )
 from flexmeasures.ui.utils.auth_utils import (
+    user_can_access,
     user_can_create_assets,
     user_can_create_children,
     user_can_delete,
@@ -46,6 +50,12 @@ from flexmeasures.ui.views.assets.utils import (
     get_inherited_flex_context,
     get_list_assets_chart,
     add_child_asset,
+    readable_site_asset,
+    schema_example,
+)
+from flexmeasures.ui.utils.breadcrumb_utils import (
+    ANOTHER_ORGANISATION,
+    viewer_may_read,
 )
 from flexmeasures.data.services.sensors import (
     get_asset_sensors_metadata,
@@ -57,7 +67,37 @@ Asset crud view.
 """
 
 asset_schema = AssetSchema()
-patch_asset_schema = AssetSchema(partial=True, exclude=["account_id"])
+
+
+def _account_and_parent_for_new_asset(
+    account_id: str, parent_asset_id: str
+) -> tuple[Account | None, GenericAsset | None, tuple[str, int] | None]:
+    """Look up the account and parent asset given for a new asset, and check that the user may see the parent.
+
+    Returns the account (the parent's owner, if no account is given), the parent asset, and a response if there is a problem.
+    """
+    account = None
+    parent_asset = None
+    if account_id:
+        if not str(account_id).isdigit():
+            return None, None, ("The account_id needs to be a number.", 422)
+        account = db.session.get(Account, int(account_id))
+        if account is None:
+            return None, None, ("Account not found.", 404)
+    if parent_asset_id:
+        if not str(parent_asset_id).isdigit():
+            return None, None, ("The parent_asset_id needs to be a number.", 422)
+        parent_asset = db.session.get(GenericAsset, int(parent_asset_id))
+        if parent_asset is None:
+            return None, None, ("Parent asset not found.", 404)
+        # Do not show anything about a parent asset the user may not see (its name, location or account)
+        check_access(parent_asset, "read")
+        if account is None:
+            account = parent_asset.owner  # None for a public parent asset
+        else:
+            # A parent in another account than the given one is fine, if the user may place assets there
+            check_parent_asset_access(parent_asset, account.id)
+    return account, parent_asset, None
 
 
 class AssetCrudUI(FlaskView):
@@ -127,22 +167,13 @@ class AssetCrudUI(FlaskView):
                 prompt_user_for_location = True
 
             parent_asset_name = ""
-            account = None
-            if account_id:
-                account = db.session.get(Account, account_id)
-            if parent_asset_id:
-                parent_asset = db.session.get(GenericAsset, parent_asset_id)
-                if parent_asset:
-                    parent_asset_name = parent_asset.name
-                if parent_asset.owner:  # public parent asset
-                    if not account_id:
-                        account = parent_asset.owner
-                    else:
-                        if account_id != parent_asset.owner.id:
-                            return (
-                                f"The parent asset needs to be under the specified account ({parent_asset.owner.id}).",
-                                422,
-                            )
+            account, parent_asset, problem = _account_and_parent_for_new_asset(
+                account_id, parent_asset_id
+            )
+            if problem:
+                return problem
+            if parent_asset is not None:
+                parent_asset_name = parent_asset.name
                 if parent_asset.latitude and parent_asset.longitude:
                     asset_form.latitude.data = parent_asset.latitude
                     asset_form.longitude.data = parent_asset.longitude
@@ -198,9 +229,7 @@ class AssetCrudUI(FlaskView):
             for sensor in asset.sensors
         ]
 
-        site_asset = asset
-        while site_asset.parent_asset_id:
-            site_asset = site_asset.parent_asset
+        site_asset = readable_site_asset(asset)
 
         from flexmeasures.data.schemas.scheduling import UI_FLEX_CONTEXT_SCHEMA
 
@@ -213,6 +242,7 @@ class AssetCrudUI(FlaskView):
             current_asset_sensors=current_asset_sensors,
             site_asset=site_asset,
             user_can_create_children=user_can_create_children(asset),
+            user_can_trigger_schedules=user_can_access(asset, "trigger-schedules"),
             mapboxAccessToken=current_app.config.get("MAPBOX_ACCESS_TOKEN", ""),
             current_page="Context",
             available_units=available_units(),
@@ -253,29 +283,91 @@ class AssetCrudUI(FlaskView):
         """GET from /assets/<id>/automations to show the automations defined on the asset."""
         asset = get_asset_by_id_or_raise_notfound(id)
         check_access(asset, "read")
-        # The page's tabs cover every type it can come to list, rather than the types its current scope holds:
+        # The page holds a tab for every type it can come to list, rather than the types its current scope holds:
         # the scope is widened on the page itself, which refreshes the listing without rendering the tabs again,
         # and an automation of a type without a tab would have nowhere to be listed.
+        # The page then hides each plugin type's tab while the listing has none of that type,
+        # so a server with many plugins does not crowd every asset with tabs it has no use for.
         assets_it_can_list = [asset] + get_readable_offspring(asset)
         registered_types = get_automation_types()
+        # The built-in types keep their tab even when empty, as that is where their empty-table hint says how to create one.
+        always_shown_automation_types = [
+            type_id
+            for type_id, handler in registered_types.items()
+            if handler.generator_class is None
+        ]
+        # The page first lists the scope the user last chose, so the tabs of the types it holds are rendered visible rather than popping in once the listing arrives.
+        assets_in_scope = (
+            assets_it_can_list
+            if session.get("automations_page_include_child_assets", True)
+            else [asset]
+        )
+        # Each tab also says how many automations it lists, counted here for the first listing, as the monitoring filter starts at showing all of them.
+        automation_counts_at_first = Counter(
+            automation.type
+            for asset_in_scope in assets_in_scope
+            for automation in asset_in_scope.automations
+        )
+        automation_types_shown_at_first = set(always_shown_automation_types) | set(
+            automation_counts_at_first
+        )
+
+        automation_types = {
+            type_id: handler.display_name
+            for type_id, handler in registered_types.items()
+        } | {
+            automation.type: f"{automation.type} (plugin unavailable)"
+            for asset_it_can_list in assets_it_can_list
+            for automation in asset_it_can_list.automations
+            if automation.type not in registered_types
+        }
+        # The page opens on the first tab with automations in it, rather than on an empty one next to it.
+        # An asset without any opens on the first built-in tab, as a plugin type's tab is hidden while it lists nothing,
+        # and after that the tab stays where the user puts it.
+        automation_type_open_at_first = next(
+            (
+                type_id
+                for type_id in automation_types
+                if automation_counts_at_first[type_id] > 0
+            ),
+            next(
+                iter(always_shown_automation_types), next(iter(automation_types), None)
+            ),
+        )
 
         return render_flexmeasures_template(
             "assets/asset_automations.html",
             asset=asset,
             available_timezones=all_timezones,
-            automation_types={
-                type_id: handler.display_name
+            automation_types=automation_types,
+            always_shown_automation_types=always_shown_automation_types,
+            automation_types_shown_at_first=automation_types_shown_at_first,
+            automation_counts_at_first=automation_counts_at_first,
+            automation_type_open_at_first=automation_type_open_at_first,
+            # Only an installed plugin type can be created, so a type whose plugin is gone gets a tab but no place in the creation form.
+            # Its data sources are recorded under the generator's base, which is what narrows the form's source picker to sources of this type.
+            plugin_automation_types=[
+                dict(
+                    type_id=type_id,
+                    display_name=handler.display_name,
+                    source_type=handler.generator_class.__data_generator_base__,
+                    # A plugin type brings no example of its own, so its empty JSON fields show what its schemas load.
+                    config_example=schema_example(
+                        handler.generator_class._config_schema
+                    ),
+                    parameters_example=schema_example(
+                        handler.generator_class._parameters_schema
+                    ),
+                    # Plugin types can share a generator base, and only a source of the type's own generator class can be reused.
+                    source_model=handler.generator_class.__name__,
+                )
                 for type_id, handler in registered_types.items()
-            }
-            | {
-                automation.type: f"{automation.type} (plugin unavailable)"
-                for asset_it_can_list in assets_it_can_list
-                for automation in asset_it_can_list.automations
-                if automation.type not in registered_types
-            },
+                if handler.generator_class is not None
+            ],
             # Managing an automation is gated like running one, so both follow create-children.
             user_can_manage_automations=user_can_create_children(asset),
             user_can_create_children=user_can_create_children(asset),
+            user_can_change_monitoring=user_may_change_monitoring(current_user, asset),
             current_page="Automations",
         )
 
@@ -345,7 +437,9 @@ class AssetCrudUI(FlaskView):
                 session["msg"] = f"Cannot edit asset: {asset_form.errors}"
                 return redirect(url_for("AssetCrudUI:properties", id=id))
             try:
-                patch_asset_schema.context = {"asset_id": asset.id}
+                # A schema per request, with the asset under the key its validators read (e.g. the parent's account check).
+                patch_asset_schema = AssetSchema(partial=True, exclude=["account_id"])
+                patch_asset_schema.context = {"asset": asset}
                 loaded_asset_data = patch_asset_schema.load(asset_form.to_json())
                 patch_asset(asset, loaded_asset_data)
                 db.session.commit()
@@ -392,7 +486,7 @@ class AssetCrudUI(FlaskView):
         asset_form.with_options()
         asset_form.process(obj=asset)
 
-        site_asset = asset.find_site_asset()
+        site_asset = readable_site_asset(asset)
 
         return render_flexmeasures_template(
             "assets/asset_graph.html",
@@ -427,24 +521,28 @@ class AssetCrudUI(FlaskView):
             asset.sensors_to_show_as_kpis
         )
 
+        # The parent may be in an organisation the viewer may not read (asset trees may span organisations)
+        parent_is_readable = asset.parent_asset is not None and viewer_may_read(
+            asset.parent_asset
+        )
+        if asset.parent_asset is None:
+            parent_summary = "No Parent"
+        elif parent_is_readable:
+            parent_summary = f"{asset.parent_asset.name} ({asset.parent_asset.generic_asset_type.name})"
+        else:
+            parent_summary = ANOTHER_ORGANISATION
         asset_summary = {
             "Name": asset.name,
             "Type": asset.generic_asset_type.name,
             "Description": asset.description or "",
             "Latitude": asset.latitude,
             "Longitude": asset.longitude,
-            "Parent Asset": (
-                f"{asset.parent_asset.name} ({asset.parent_asset.generic_asset_type.name})"
-                if asset.parent_asset
-                else "No Parent"
-            ),
+            "Parent Asset": parent_summary,
         }
         if asset.external_id:
             asset_summary["External ID"] = asset.external_id
 
-        site_asset = asset
-        while site_asset.parent_asset_id:
-            site_asset = site_asset.parent_asset
+        site_asset = readable_site_asset(asset)
 
         from flexmeasures.data.schemas.scheduling import UI_FLEX_MODEL_SCHEMA
 
@@ -455,6 +553,20 @@ class AssetCrudUI(FlaskView):
             .order_by(GenericAsset.id.asc())
             .all()
         )
+        # A parent in another organisation is no suggestion, but stays the selected option, so saving the form keeps it
+        other_organisation_parent = None
+        if (
+            asset.parent_asset is not None
+            and asset.parent_asset.account_id != asset.account_id
+        ):
+            other_organisation_parent = {
+                "id": asset.parent_asset.id,
+                "label": (
+                    f"{asset.parent_asset.name} (ID: {asset.parent_asset.id})"
+                    if parent_is_readable
+                    else ANOTHER_ORGANISATION
+                ),
+            }
 
         # Info to help the user set the `group` field of the flex-model:
         # - if this asset has a parent, suggest referencing the parent as the group
@@ -462,10 +574,10 @@ class AssetCrudUI(FlaskView):
         #   should join that group to count toward the parent's limit
         # - if this asset itself defines a power-capacity and has children, hint
         #   that those children can reference this asset as their group
-        parent_asset_id = asset.parent_asset.id if asset.parent_asset else None
-        parent_asset_name = asset.parent_asset.name if asset.parent_asset else None
+        parent_asset_id = asset.parent_asset.id if parent_is_readable else None
+        parent_asset_name = asset.parent_asset.name if parent_is_readable else None
         parent_has_power_capacity = bool(
-            asset.parent_asset
+            parent_is_readable
             and "power-capacity" in (asset.parent_asset.flex_model or {})
         )
         own_has_power_capacity = "power-capacity" in (asset.flex_model or {})
@@ -499,6 +611,7 @@ class AssetCrudUI(FlaskView):
             "assets/asset_properties.html",
             asset=asset,
             account_assets=account_assets,
+            other_organisation_parent=other_organisation_parent,
             site_asset=site_asset,
             flex_model_schema=UI_FLEX_MODEL_SCHEMA,
             asset_flexmodel=asset.flex_model,

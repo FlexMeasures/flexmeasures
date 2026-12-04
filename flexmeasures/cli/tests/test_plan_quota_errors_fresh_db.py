@@ -22,7 +22,7 @@ def test_add_user_reports_quota_error(
     account.plan = Plan(name="Free", max_users=0)
     fresh_db.session.commit()
     monkeypatch.setattr(
-        "flexmeasures.cli.data_add.getpass.getpass", lambda **_: "password"
+        "flexmeasures.cli.data_add.getpass.getpass", lambda **_: "quota-test-password"
     )
 
     result = app.test_cli_runner().invoke(

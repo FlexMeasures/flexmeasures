@@ -5,7 +5,6 @@ import logging
 import os
 import sys
 
-from packaging import version
 from datetime import date, datetime, timedelta, timezone
 from typing import Iterator, Literal
 
@@ -23,6 +22,7 @@ from flexmeasures.data.schemas.sensors import SensorReference
 
 from flexmeasures.utils.flexmeasures_inflection import capitalize, pluralize
 from flexmeasures.utils.unit_utils import ur, convert_units
+from flexmeasures.utils.time_utils import to_calendar_offset
 
 
 def initialize_df(
@@ -55,22 +55,13 @@ def initialize_index(
     resolution: timedelta | str,
     inclusive: str = "left",
 ) -> pd.DatetimeIndex:
-    if version.parse(pd.__version__) >= version.parse("1.4.0"):
-        return pd.date_range(
-            start=start,
-            end=end,
-            freq=to_offset(resolution),
-            inclusive=inclusive,
-            name="datetime",
-        )
-    else:
-        return pd.date_range(
-            start=start,
-            end=end,
-            freq=to_offset(resolution),
-            closed=inclusive,
-            name="datetime",
-        )
+    return pd.date_range(
+        start=start,
+        end=end,
+        freq=to_calendar_offset(resolution),
+        inclusive=inclusive,
+        name="datetime",
+    )
 
 
 def add_tiny_price_slope(
@@ -347,6 +338,10 @@ def get_series_from_quantity_or_sensor(
                 resolution,
             )
             time_series = time_series.fillna(default_value)
+        if fill_sides and time_series.notna().any():
+            time_series = extend_to_edges(
+                time_series, query_window=query_window, resolution=resolution
+            )
     elif isinstance(variable_quantity, Sensor):
         bdf: tb.BeliefsDataFrame = TimedBelief.search(
             variable_quantity,
@@ -368,6 +363,10 @@ def get_series_from_quantity_or_sensor(
         time_series = convert_units(
             time_series, variable_quantity.unit, unit, resolution
         )
+        if fill_sides and time_series.notna().any():
+            time_series = extend_to_edges(
+                time_series, query_window=query_window, resolution=resolution
+            )
     elif isinstance(variable_quantity, list):
         time_series = process_time_series_segments(
             index=index,
@@ -444,9 +443,7 @@ def process_time_series_segments(
     # Resolve overlaps using the specified method
     if resolve_overlaps == "first":
         # Use backfill to fill NaNs with the first non-NaN value
-        time_series = (
-            time_series_segments.astype(float).fillna(method="bfill", axis=1).iloc[:, 0]
-        )
+        time_series = time_series_segments.astype(float).bfill(axis=1).iloc[:, 0]
     else:
         # Use the specified method to resolve overlaps (e.g., mean, max)
         time_series = getattr(time_series_segments, resolve_overlaps)(axis=1)
