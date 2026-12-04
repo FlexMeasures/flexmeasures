@@ -467,3 +467,27 @@ def test_value_placeholders_are_validated_as_quantities_while_typing_and_at_crea
               refusal !== null && refusal.includes("Upper") && refusal.includes("quantity"), refusal);
     """
     )
+
+
+def test_template_help_text_renders_under_the_field(assert_js):
+    """A placeholder's help text (from the template's form.help) renders as form text under its field."""
+    assert_js(
+        page_js("startNewAutomation, showTemplateFields, reportTemplatesByName")
+        + f"""
+        const base = {json.dumps(CLIPPED_VALUES)};
+        const template = {{...base, placeholders: base.placeholders.map(
+            (p, i) => i === 0 ? {{...p, help: "Lower bound of the valid range."}} : p)}};
+        page.reportTemplatesByName.set(template.name, template);
+        page.startNewAutomation();
+        const option = document.createElement("option");
+        option.value = template.name;
+        field("automationTemplate").appendChild(option);
+        field("automationTemplate").value = template.name;
+        page.showTemplateFields();
+        eq("the help text renders under the field",
+           document.querySelector('.template-placeholder[data-index="0"] .form-text')?.textContent,
+           "Lower bound of the valid range.");
+        check("a field without help has none",
+              !document.querySelector('.template-placeholder[data-index="1"] .form-text'), "shown");
+    """
+    )

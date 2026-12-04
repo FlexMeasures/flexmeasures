@@ -1052,6 +1052,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
   function templatePlaceholderHtml(placeholder, index, template) {
     const id = `automationTemplatePlaceholder-${index}`;
     const label = `<label for="${id}" class="form-label">${esc(placeholder.label)}</label>`;
+    const help = placeholder.help ? `<div class="form-text">${esc(placeholder.help)}</div>` : "";
     if (placeholder.kind === "sensor") {
       const search = `<input type="text" class="form-control template-sensor-search" id="${id}" autocomplete="off"
                  placeholder="Search sensors by name or ID ...">`;
@@ -1068,12 +1069,14 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         : search;
       return `<div class="mb-3 template-placeholder" data-index="${index}"${inputName !== null ? ` data-input-name="${esc(inputName)}"` : ""}>
           ${label}
+          ${help}
           ${field}
           <div class="list-group template-sensor-results d-none"></div>
         </div>`;
     }
     return `<div class="mb-3 template-placeholder" data-index="${index}">
         ${label}
+        ${help}
         <input type="text" inputmode="decimal" class="form-control template-value" id="${id}" placeholder="A number, such as 0 or 37.5">
       </div>`;
   }

@@ -10,6 +10,10 @@ reporter: PandasReporter
 form:
   # A short summary, shown when hovering over the template in the form's list.
   summary: "Totals a sensor's energy per day."
+  # Help text under each field, moved from the comments on the parameters below, which the loaded template no longer carries.
+  help:
+    parameters.input[*].sensor: "The sensor recording the power or energy flow to total; a power sensor is totalled using its event resolution."
+    parameters.output[0].sensor: "The sensor to store the report; its unit must be an energy unit (e.g. kWh or MWh), and its event resolution must match the period totalled (a day, by default)."
   # What each sensor search offers (see the units and dimensions in the energy-costs template):
   # a power or energy sensor to total, and an energy sensor to store the totals.
   units:

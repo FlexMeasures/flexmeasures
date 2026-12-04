@@ -10,6 +10,10 @@ reporter: PandasReporter
 form:
   # A short summary, shown when hovering over the template in the form's list.
   summary: "How much of the energy you produce, you use on site yourself."
+  # Help text under each field, moved from the comments on the parameters below, which the loaded template no longer carries.
+  help:
+    parameters.input[*].sensor: "The sensor recording the produced or consumed power/energy (positive values); both inputs take the same unit."
+    parameters.output[0].sensor: "The sensor to store the report: a dimensionless fraction between 0 and 1."
   # What each sensor search offers (see the units and dimensions in the energy-costs template):
   # power or energy sensors for production and consumption, both in the same unit, and a dimensionless sensor for the share.
   units:
