@@ -193,16 +193,6 @@ def sensor_term_filter(term: str):
     return or_(*filters)
 
 
-def _may_nowcast(sensor: Sensor) -> bool:
-    """Whether the user may read and trigger forecasts on a sensor, which a nowcast on it requires."""
-    try:
-        check_access(sensor, "read")
-        check_access(sensor, "trigger-forecasts")
-    except (Forbidden, Unauthorized):
-        return False
-    return True
-
-
 class AssetTriggerSchemaV3(SupportsLegacyFieldAliases, AssetTriggerSchema):
     """v3_0-only wrapper around the shared `AssetTriggerSchema`.
 
@@ -3241,7 +3231,7 @@ class AssetAPI(FlaskView):
             If a device in the flex-model reacts (``react=true``), FlexMeasures first refreshes the near term of the forecasts of the inflexible devices in the flex-context,
             fading the level measured over the last minutes into the forecast on record (a nowcast),
             so that the schedule and its reaction rules start from the latest measurements.
-            This takes place only on sensors you may trigger forecasts on,
+            This takes place only on sensors of assets in the scheduled asset's tree (the asset, its ancestors and its descendants) that belong to the same organisation,
             and the response lists, under `forecast-refresh`, which sensors are nowcast, or why not.
             The result of the scheduling job reports per sensor, under `forecast-refresh`, whether a nowcast was recorded, or why not.
             [See refreshing forecasts before reacting](https://flexmeasures.readthedocs.io/stable/features/scheduling.html#scheduling-refresh-forecasts).
@@ -3400,10 +3390,7 @@ class AssetAPI(FlaskView):
             f = create_simultaneous_scheduling_job
         try:
             nowcast_references, forecast_refresh = plan_nowcasts(
-                asset,
-                find_scheduler_class(asset),
-                scheduler_kwargs,
-                may_nowcast=_may_nowcast,
+                asset, find_scheduler_class(asset), scheduler_kwargs
             )
             if nowcast_references:
                 nowcast_job = queue_nowcast_job(

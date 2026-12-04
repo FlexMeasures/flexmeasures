@@ -13,7 +13,7 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timedelta
-from typing import Any, Callable, Type
+from typing import Any, Type
 
 from flask import current_app
 from rq import get_current_job
@@ -75,21 +75,49 @@ def _inflexible_entries(flex_context: dict | list | None) -> dict[int, dict]:
     return entries
 
 
+def _asset_tree(asset: Asset) -> set[int]:
+    """The ids of an asset, its ancestors and its descendants."""
+    tree = {asset.id} | {offspring.id for offspring in asset.offspring}
+    parent = asset.parent_asset
+    while parent is not None:
+        tree.add(parent.id)
+        parent = parent.parent_asset
+    return tree
+
+
+def out_of_scope_reason(
+    sensor: Sensor | None, asset: Asset, tree: set[int]
+) -> str | None:
+    """Say why a sensor may not be nowcast for a schedule of the asset, if it may not.
+
+    A sensor is in scope if its asset lies in the scheduled asset's tree (the asset itself, its ancestors and its descendants),
+    and belongs to the same organisation as the scheduled asset.
+    Triggering schedules on an asset and recording data on its organisation's sensors are granted to the same principals
+    (the organisation's members and its consultants), so no further permission check is needed.
+    The organisation is checked as well, as a descendant may belong to another organisation, and public assets belong to none.
+    """
+    if sensor is None:
+        return "This sensor does not exist."
+    if sensor.generic_asset_id not in tree:
+        return "This sensor's asset lies outside the tree of the scheduled asset (the asset, its ancestors and its descendants)."
+    if asset.account_id is None or sensor.generic_asset.account_id != asset.account_id:
+        return "This sensor's asset does not belong to the organisation of the scheduled asset."
+    return None
+
+
 def plan_nowcasts(
     asset: Asset,
     scheduler_class: Type[Scheduler],
     scheduler_kwargs: dict,
-    may_nowcast: Callable[[Sensor], bool] | None = None,
 ) -> tuple[list[dict], list[dict[str, Any]] | None]:
     """Decide, when a schedule is triggered, which inflexible devices to nowcast first.
 
     A schedule gets nowcasts only if a device in its effective flex-model (passed, and stored on the asset tree) reacts.
-    Of the inflexible devices in its effective flex-context, only those the caller may nowcast are.
+    Of the inflexible devices in its effective flex-context, only those in scope are nowcast (see `out_of_scope_reason`).
 
     :param asset:               The asset to be scheduled.
     :param scheduler_class:     The scheduler that is going to compute the schedule.
     :param scheduler_kwargs:    The start, end, flex-context (serialized) and flex-model (partially deserialized) of the trigger.
-    :param may_nowcast:         Whether a nowcast may be recorded on a sensor, by default on all of them.
     :returns:                   The (serialized) references to the sensors to nowcast, as the scheduler reads them, and what is planned per sensor;
                                 or no references and None, if no device reacts.
     """
@@ -109,17 +137,12 @@ def plan_nowcasts(
     scheduler.collect_flex_config()
     if not flex_model_reacts(scheduler.flex_model):
         return [], None
+    tree = _asset_tree(asset)
     references, report = [], []
     for sensor_id, reference in _inflexible_entries(scheduler.flex_context).items():
-        sensor = db.session.get(Sensor, sensor_id)
-        if may_nowcast is not None and not may_nowcast(sensor):
-            report.append(
-                {
-                    "sensor": sensor_id,
-                    "status": "skipped",
-                    "message": "You may not trigger forecasts on this sensor.",
-                }
-            )
+        reason = out_of_scope_reason(db.session.get(Sensor, sensor_id), asset, tree)
+        if reason is not None:
+            report.append({"sensor": sensor_id, "status": "skipped", "message": reason})
             continue
         report.append({"sensor": sensor_id, "status": "pending"})
         references.append(reference)
@@ -134,7 +157,7 @@ def queue_nowcast_job(
 ) -> Job:
     """Queue a job that nowcasts the given sensors, on the scheduling queue, so that it waits for no forecasting job, and needs no forecasting worker.
 
-    The nowcaster's data source belongs to the organisation of the scheduled asset.
+    The nowcaster's data source belongs to the organisation of the scheduled asset, which every nowcast sensor belongs to as well.
     It is committed before the job is queued, as the worker runs in another process.
 
     :param asset:       The scheduled asset.

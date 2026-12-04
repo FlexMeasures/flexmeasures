@@ -408,40 +408,66 @@ def test_source_filters_select_the_posted_forecast_and_let_the_nowcast_through(
     )
 
 
-@pytest.mark.parametrize(
-    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
-)
-def test_no_nowcast_on_sensors_the_user_may_not_forecast(
-    app, fresh_db, site_with_battery_and_load, requesting_user
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_nowcast_only_sensors_in_the_asset_tree_of_the_same_organisation(
+    app, fresh_db, setup_accounts_fresh_db, site_with_battery_and_load, requesting_user
 ):
-    """An inflexible device the user may read but not record data on (here, on a public asset) is not nowcast, and the response says so."""
-    site, battery, load, asset_type = (
+    """Only sensors of the scheduled asset's tree (itself, its ancestors, its descendants) and of its organisation are nowcast.
+
+    A sensor on the neighbourhood (an ancestor) is in scope, while sensors on a descendant of another organisation,
+    on an unrelated asset of the same organisation, and on a public asset are not, and the response says why.
+    """
+    site, battery, load, neighbourhood, asset_type = (
         site_with_battery_and_load[key]
-        for key in ("site", "battery", "load", "asset_type")
+        for key in ("site", "battery", "load", "neighbourhood", "asset_type")
     )
-    public = Sensor(
-        name="public load",
-        unit="kW",
-        event_resolution=timedelta(minutes=15),
-        generic_asset=GenericAsset(name="Public meter", generic_asset_type=asset_type),
+    account = site.owner
+
+    def sensor_on(asset: GenericAsset) -> Sensor:
+        sensor = Sensor(
+            name=f"load of {asset.name}",
+            unit="kW",
+            event_resolution=timedelta(minutes=15),
+            generic_asset=asset,
+        )
+        fresh_db.session.add(sensor)
+        return sensor
+
+    ancestors = sensor_on(neighbourhood)
+    tenants = sensor_on(
+        GenericAsset(
+            name="Tenant's meter",
+            generic_asset_type=asset_type,
+            parent_asset=site,
+            owner=setup_accounts_fresh_db["Supplier"],
+        )
     )
-    fresh_db.session.add(public)
+    other_house = sensor_on(
+        GenericAsset(name="Other house", generic_asset_type=asset_type, owner=account)
+    )
+    public = sensor_on(GenericAsset(name="Public meter", generic_asset_type=asset_type))
     fresh_db.session.commit()
+
     message = trigger_message(battery, {"sensor": load.id})
-    message["flex-context"]["inflexible-consumption"].append({"sensor": public.id})
+    message["flex-context"]["inflexible-consumption"] += [
+        {"sensor": sensor.id} for sensor in (ancestors, tenants, other_house, public)
+    ]
     with app.test_client() as client:
         response, job = run_schedule(app, client, site, message)
+    outside_tree = "This sensor's asset lies outside the tree of the scheduled asset (the asset, its ancestors and its descendants)."
+    other_organisation = "This sensor's asset does not belong to the organisation of the scheduled asset."
+    nowcast_job = nowcast_job_id(app, job)
     assert response["forecast-refresh"] == [
-        {"sensor": load.id, "status": "pending", "job": nowcast_job_id(app, job)},
-        {
-            "sensor": public.id,
-            "status": "skipped",
-            "message": "You may not trigger forecasts on this sensor.",
-        },
+        {"sensor": load.id, "status": "pending", "job": nowcast_job},
+        {"sensor": ancestors.id, "status": "pending", "job": nowcast_job},
+        {"sensor": tenants.id, "status": "skipped", "message": other_organisation},
+        {"sensor": other_house.id, "status": "skipped", "message": outside_tree},
+        {"sensor": public.id, "status": "skipped", "message": outside_tree},
     ]
-    assert [entry["sensor"] for entry in job.return_value()["forecast-refresh"]] == [
-        load.id
-    ]
+    assert [
+        (entry["sensor"], entry["status"])
+        for entry in job.return_value()["forecast-refresh"]
+    ] == [(load.id, "recorded"), (ancestors.id, "skipped")]
 
 
 @pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
