@@ -61,6 +61,15 @@ class Automation(db.Model, AuthModelMixin):
     """
 
     __tablename__ = "automation"
+    __table_args__ = (
+        db.CheckConstraint(
+            "max_dispatch_attempts IS NULL OR max_dispatch_attempts >= 1",
+            name="automation_max_dispatch_attempts_ck",
+        ),
+        db.CheckConstraint(
+            "max_job_retries >= 0", name="automation_max_job_retries_ck"
+        ),
+    )
 
     SUPPORTED_TYPES = ["forecasting", "scheduling", "reporting"]
 
@@ -116,6 +125,15 @@ class Automation(db.Model, AuthModelMixin):
     )
     # When monitoring was last switched back on, which tells the digest which runs failed while it was off.
     monitoring_resumed_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    # How a run of this automation is retried, which only applies to the types whose runs are retried at all (forecasts and schedules).
+    # A dispatch is retried when queueing the run's jobs fails; null keeps the defaults of `AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS` and of `_retry_delay`, which waits longer after each attempt.
+    max_dispatch_attempts = db.Column(db.Integer, nullable=True)
+    dispatch_retry_delay = db.Column(db.Interval, nullable=True)
+    # A job is retried when a worker ran it and it failed; by default it is not, and a set delay is waited before each retry.
+    max_job_retries = db.Column(
+        db.Integer, nullable=False, default=0, server_default="0"
+    )
+    job_retry_delay = db.Column(db.Interval, nullable=True)
     generator_id = db.Column(
         db.Integer, db.ForeignKey("data_source.id"), nullable=False
     )
@@ -459,10 +477,14 @@ class AutomationRunJob(db.Model):
     last_error_message = db.Column(db.Text, nullable=True)
     depends_on = db.Column(MutableList.as_mutable(JSONB), nullable=False, default=list)
     payload = db.Column(MutableDict.as_mutable(JSONB), nullable=False, default=dict)
+    # How often this job was queued again after it failed (see `retry_failed_automation_jobs`).
+    retry_count = db.Column(db.Integer, nullable=False, default=0, server_default="0")
+    # When a failed job is next queued again, which is only set while its run is still retried.
+    retry_due_at = db.Column(db.DateTime(timezone=True), nullable=True)
 
     run = db.relationship("AutomationRun", back_populates="job_intents")
 
-    @validates("enqueued_at", "started_at", "finished_at")
+    @validates("enqueued_at", "started_at", "finished_at", "retry_due_at")
     def validate_datetime_is_aware(
         self, key: str, value: datetime | None
     ) -> datetime | None:
