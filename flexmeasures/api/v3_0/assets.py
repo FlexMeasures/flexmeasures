@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from http import HTTPStatus
 
 from flask import abort, request, current_app
+from rq.job import Dependency
 from werkzeug.exceptions import Forbidden, Unauthorized
 from flask_classful import FlaskView, route
 from flask_login import current_user
@@ -106,6 +107,12 @@ from flexmeasures.data.schemas.utils import SupportsLegacyFieldAliases
 from flexmeasures.data.services.scheduling import (
     create_sequential_scheduling_job,
     create_simultaneous_scheduling_job,
+    find_scheduler_class,
+)
+from flexmeasures.data.services.forecast_refresh import (
+    dependency_on_forecast_refreshes,
+    find_inflexible_sensors,
+    queue_forecast_refreshes,
 )
 from flexmeasures.api.common.utils.api_utils import (
     get_accessible_accounts,
@@ -184,6 +191,41 @@ def sensor_term_filter(term: str):
     if term.isdecimal():
         filters.append(id_prefix_filter(Sensor.id, term))
     return or_(*filters)
+
+
+def _refresh_forecasts_before_scheduling(
+    asset: GenericAsset, scheduler_kwargs: dict
+) -> tuple[Dependency | None, list[dict]]:
+    """Queue forecasting jobs for the inflexible devices in the flex-context of a schedule, for the scheduling job to wait on.
+
+    Forecasts are only refreshed on sensors the user may trigger forecasts on.
+
+    :returns: The dependency for the scheduling job (None if no forecasting job was queued), and what was done per sensor.
+    :raises ValidationError: If the effective flex-context is invalid.
+    """
+
+    def may_forecast(sensor: Sensor) -> bool:
+        try:
+            check_access(sensor, "trigger-forecasts")
+        except (Forbidden, Unauthorized):
+            return False
+        return True
+
+    sensors = find_inflexible_sensors(
+        asset,
+        find_scheduler_class(asset),
+        scheduler_kwargs["start"],
+        scheduler_kwargs["end"],
+        scheduler_kwargs.get("flex_context"),
+    )
+    job_ids, forecast_refresh = queue_forecast_refreshes(
+        sensors,
+        start=scheduler_kwargs["start"],
+        end=scheduler_kwargs["end"],
+        prior=scheduler_kwargs.get("belief_time"),
+        may_forecast=may_forecast,
+    )
+    return dependency_on_forecast_refreshes(job_ids), forecast_refresh
 
 
 class AssetTriggerSchemaV3(SupportsLegacyFieldAliases, AssetTriggerSchema):
@@ -3194,6 +3236,7 @@ class AssetAPI(FlaskView):
         flex_context: dict | None = None,
         sequential: bool = False,
         force_new_job_creation: bool | None = False,
+        refresh_forecasts: bool = False,
         **kwargs,
     ):
         """
@@ -3220,6 +3263,12 @@ class AssetAPI(FlaskView):
             > It can do so jointly (the default) or sequentially
             > (considering previously scheduled sensors as inflexible).
             > To use sequential scheduling, use ``sequential=true`` in the JSON body.
+
+            To compute the schedule on forecasts that take the latest measurements into account, use ``refresh-forecasts=true``.
+            FlexMeasures then first queues a forecasting job for each inflexible device in the flex-context,
+            and the scheduling job waits for those jobs to end.
+            The response lists, under `forecast-refresh`, which forecasting job was queued for which sensor, or why none was.
+            The scheduling job runs also if a forecasting job fails, and its result then says so, under `forecast-refresh`.
 
             The length of the schedule can be set explicitly through the 'duration' field.
             Otherwise, it is set by [a config setting](https://flexmeasures.readthedocs.io/stable/configuration.html#flexmeasures-planning-horizon), which defaults to 48 hours.
@@ -3373,7 +3422,15 @@ class AssetAPI(FlaskView):
             f = create_sequential_scheduling_job
         else:
             f = create_simultaneous_scheduling_job
+        forecast_refresh = None
         try:
+            if refresh_forecasts:
+                depends_on, forecast_refresh = _refresh_forecasts_before_scheduling(
+                    asset, scheduler_kwargs
+                )
+                scheduler_kwargs["depends_on"] = depends_on
+                # The same request made earlier may have been answered from the cache, but not with today's forecasts.
+                force_new_job_creation = True
             job = f(
                 asset=asset,
                 enqueue=True,
@@ -3387,11 +3444,14 @@ class AssetAPI(FlaskView):
             return unprocessable_entity(str(err))
 
         # Keep legacy `schedule` key for backward compatibility; prefer `job`.
-        return request_accepted_for_processing(
+        response, status_code = request_accepted_for_processing(
             job.id,
             legacy_key="schedule",
             status_code=200 if use_legacy_job_responses(asset) else 202,
         )
+        if forecast_refresh is not None:
+            response["forecast-refresh"] = forecast_refresh
+        return response, status_code
 
     @route("/<id>/kpis", methods=["GET"])
     @use_kwargs(

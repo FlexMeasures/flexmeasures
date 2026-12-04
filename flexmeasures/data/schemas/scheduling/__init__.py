@@ -1944,6 +1944,21 @@ class AssetTriggerSchema(Schema):
             description="If True, this bypasses the cache that the server keeps for results of scheduling jobs. This cache helps prevents redundant computation when schedules with the exact same request parameters are triggered.",
         ),
     )
+    refresh_forecasts = fields.Boolean(
+        data_key="refresh-forecasts",
+        load_default=False,
+        metadata=dict(
+            description="If true, the forecasts of the inflexible devices in the flex-context (`inflexible-consumption` and `inflexible-production`, also per commodity) are refreshed first, "
+            "from the data recorded until `prior` (by default, until now), and the schedule is computed once those forecasting jobs have ended. "
+            "Each forecast covers the scheduled period and is recorded on its sensor as usual. "
+            "A sensor with an active forecasting automation is forecast with that automation's forecaster and config, so the refreshed forecasts come from the same data source as the regular ones; "
+            "other sensors are forecast with the default forecaster. "
+            "Sensors you may not trigger forecasts on are skipped, and the response lists what was done per sensor under `forecast-refresh`. "
+            "If a forecasting job fails, the schedule is still computed, on the forecasts already on record, and the result of the scheduling job says so under `forecast-refresh`. "
+            "A trigger with this option always creates a new scheduling job, bypassing the cache, and counts as one trigger towards the rate limit.",
+            example=True,
+        ),
+    )
 
     @validates_schema
     def validate_schedule_durations(self, data, **kwargs):
