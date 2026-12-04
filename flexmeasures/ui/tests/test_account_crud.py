@@ -101,7 +101,8 @@ def test_account_page_lets_admin_change_the_plan(
         b'data-quota-warning="The selected plan allows at most 1 active user. The organisation has 4.'
         in account_page.data
     )
-    assert b"The selected plan allows no client organisations." in account_page.data
+    # The prosumer serves no clients, so a plan without clients takes nothing away
+    assert b"The selected plan allows no client organisations." not in account_page.data
     assert b"The selected plan allows at most 4 active users." in account_page.data
     assert b"The selected plan allows at most 12 assets." not in account_page.data
     assert (

@@ -64,10 +64,14 @@ def get_plan_quota_warning(plan: Plan, usage: Mapping[str, int]) -> str:
     for resource, (label, _, _, limit_field) in QUOTAS.items():
         limit = getattr(plan, limit_field)
         current = usage[resource]
-        if limit is not None and current >= limit:
-            warnings.append(
-                _quota_usage_message("The selected plan", label, limit, current)
-            )
+        if limit is None or current < limit:
+            continue
+        if resource == "clients" and limit == current == 0:
+            # Most organisations serve no clients, so a plan without them takes nothing away.
+            continue
+        warnings.append(
+            _quota_usage_message("The selected plan", label, limit, current)
+        )
     if warnings:
         warnings.append(PLAN_QUOTA_CHANGE_EFFECT)
     return "\n".join(warnings)
