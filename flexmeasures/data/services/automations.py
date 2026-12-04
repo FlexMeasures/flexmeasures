@@ -2773,9 +2773,49 @@ def _prepare_forecast_automation(
     if forecaster is None:
         # With a source, the class and its config come from the source, so the source is what failed.
         if source is not None:
-            raise ValueError(f"Data source {source.id} does not store a forecaster.")
+            raise ValueError(_source_refusal(source, "forecaster"))
         raise ValueError(f"Could not set up forecaster '{model}'.")
     return forecaster, deserialized_parameters, warnings
+
+
+# The automation type that runs each kind of data generator a source can store, to point a user at the type that would accept their source.
+AUTOMATION_TYPE_PER_GENERATOR_KIND = {
+    "forecaster": "forecasting",
+    "reporter": "reporting",
+}
+
+
+def _source_refusal(source, wanted: str) -> str:
+    """Say why a source cannot be used for an automation that needs a data generator of the wanted kind, and what to change.
+
+    A source's type says what its data counts as, which need not be the kind of data generator it stores:
+    a sum of forecasts is saved under a forecaster-type source by a reporter (see `AggregatorReporter.source_type`).
+    So the refusal names what the source stores, and the automation type that would accept it.
+
+    :param wanted:  "forecaster" or "reporter".
+    """
+    try:
+        data_generator = source.data_generator
+    except NotImplementedError:
+        data_generator = None
+    if isinstance(data_generator, Reporter):
+        stored = "reporter"
+    elif isinstance(data_generator, Forecaster):
+        stored = "forecaster"
+    else:
+        return f"Data source {source.id} does not store a {wanted}."
+    if stored == wanted:
+        # Refused for another reason, such as its stored config failing to load.
+        return f"Data source {source.id} stores a {wanted} that could not be set up."
+    what_it_is = f"a {stored} ({source.model})"
+    if source.type == wanted:
+        # Its type is what the user sees, so say why the source is of that type all the same.
+        data = {"forecaster": "forecasts", "reporter": "reports"}[wanted]
+        what_it_is += f" computing {data} from other {data}, such as their sum"
+    return (
+        f"Source {source.id} is not a {wanted}, but {what_it_is}."
+        f' To use this source, set the automation type to "{AUTOMATION_TYPE_PER_GENERATOR_KIND[stored]}".'
+    )
 
 
 def _prepare_report_automation(
@@ -2809,7 +2849,7 @@ def _prepare_report_automation(
     if reporter is None:
         # With a source, the class and its config come from the source, so the source is what failed.
         if source is not None:
-            raise ValueError(f"Data source {source.id} does not store a reporter.")
+            raise ValueError(_source_refusal(source, "reporter"))
         raise ValueError(f"Could not set up reporter '{generator_class}'.")
     # Validate with the chosen reporter's own parameters schema,
     # which may extend the base ReporterParametersSchema.
