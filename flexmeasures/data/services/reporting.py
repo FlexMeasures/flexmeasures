@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
 from flask import current_app
+from marshmallow import Schema
 from rq import get_current_job
 from rq.job import Job
 
@@ -26,7 +28,17 @@ if TYPE_CHECKING:
 def create_reporting_job(reporter: "Reporter", queue: str = "reporting") -> Job:
     """Queue a job that computes a report and stores its results."""
     parameters = reporter._parameters_schema.dump(reporter._parameters)
-    ReporterParametersSchema(only=("input", "output")).load(
+    # Validate the dataflow with the reporter's own input and output fields, which may relax the base schema's
+    # (a reporter that finds its own input, say), and with the base schema's fields where the reporter's schema has none.
+    # Only the fields are taken over, not the schema's own validators, which may need other parameters, such as start.
+    own_fields = getattr(reporter._parameters_schema, "fields", {})
+    base_fields = ReporterParametersSchema().fields
+    Schema.from_dict(
+        {
+            name: deepcopy(own_fields.get(name, base_fields[name]))
+            for name in ("input", "output")
+        }
+    )().load(
         {
             field: parameters[field]
             for field in ("input", "output")
