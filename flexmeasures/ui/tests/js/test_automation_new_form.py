@@ -390,3 +390,33 @@ def test_the_template_list_reads_as_words_with_a_summary_on_hover(assert_js):
         eq("or says that none is chosen", page.templateChoiceLabel(""), "None: write the report definition myself");
     """
     )
+
+
+def test_the_template_timing_fields_explain_the_offset_chain_and_link_to_its_docs(
+    assert_js,
+):
+    """The Start/End offset fields of a report template carry a help icon whose tooltip explains the offset chain and links to the docs."""
+    assert_js(f"""
+        const holder = document.createElement("div");
+        holder.innerHTML = {json.dumps(creation_form_html())};
+        document.body.appendChild(holder);
+        const timing = document.getElementById("automationTemplateTiming");
+        check("the timing block is part of the form", timing !== null, "no #automationTemplateTiming");
+        for (const id of ["automationTemplateStartOffset", "automationTemplateEndOffset"]) {{
+            const label = timing === null ? null : timing.querySelector(`label[for="${{id}}"]`);
+            const icon = label === null ? null : label.querySelector('[data-bs-toggle="tooltip"]');
+            check(`the ${{id}} label carries a help icon`, icon !== null, label === null ? "no label" : label.outerHTML);
+            if (icon === null) continue;
+            const title = icon.getAttribute("title") || "";
+            check("its tooltip renders HTML, so its links work", icon.getAttribute("data-bs-html") === "true", icon.outerHTML);
+            check("its tooltip explains the offset chain, applied left to right",
+                  title.includes("apply_offset_chain") && title.includes("-1D") && title.includes("DB") && title.includes("HB")
+                  && title.includes("-1D,DB"), title);
+            check('its tooltip links to the "Timing each run" section of the automations docs',
+                  title.includes('<a href="https://flexmeasures.readthedocs.io/en/latest/features/automations.html#automation-timing">'),
+                  title);
+            check("its tooltip links to the pandas offset aliases",
+                  title.includes('<a href="https://pandas.pydata.org/pandas-docs/stable/user_guide/timeseries.html#offset-aliases">'),
+                  title);
+        }}
+    """)

@@ -268,14 +268,22 @@ An active automation follows its cron recurrence in the timezone shown below. Th
                   <button type="button" class="btn btn-sm btn-outline-secondary" id="automationTemplateAddInput">Add input</button>
                   <button type="button" class="btn btn-sm btn-outline-secondary" id="automationTemplateRemoveInput" style="display: none">Remove the last added input</button>
                 </div>
+                <!-- The offset-chain syntax is not common knowledge, so both timing fields explain it on a help icon and link to the docs. -->
+                {% set timingOffsetHelp = 'An offset chain is applied left to right by apply_offset_chain(): pandas offset aliases such as <code>-1D</code>, plus the steps FlexMeasures adds, <code>DB</code> (day begin) and <code>HB</code> (hour begin). For example, <code>-1D,DB</code> to <code>DB</code> covers the previous local day. See <a href="https://flexmeasures.readthedocs.io/en/latest/features/automations.html#automation-timing">Timing each run</a> in the automations docs, and the <a href="https://pandas.pydata.org/pandas-docs/stable/user_guide/timeseries.html#offset-aliases">pandas offset aliases</a>.' %}
                 <div class="mb-3 uses-template" id="automationTemplateTiming" style="display: none">
                   <div class="row">
                     <div class="col">
-                      <label for="automationTemplateStartOffset" class="form-label">Start offset</label>
+                      <label for="automationTemplateStartOffset" class="form-label">Start offset
+                        <i class="fa fa-info-circle ps-2" data-bs-toggle="tooltip" data-bs-placement="right" data-bs-html="true"
+                         title="{{ timingOffsetHelp }}" style="font-size: 16px"></i>
+                      </label>
                       <input type="text" class="form-control" id="automationTemplateStartOffset">
                     </div>
                     <div class="col">
-                      <label for="automationTemplateEndOffset" class="form-label">End offset</label>
+                      <label for="automationTemplateEndOffset" class="form-label">End offset
+                        <i class="fa fa-info-circle ps-2" data-bs-toggle="tooltip" data-bs-placement="right" data-bs-html="true"
+                         title="{{ timingOffsetHelp }}" style="font-size: 16px"></i>
+                      </label>
                       <input type="text" class="form-control" id="automationTemplateEndOffset">
                     </div>
                   </div>
