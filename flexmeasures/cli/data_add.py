@@ -64,11 +64,10 @@ from flexmeasures.data.services.automations import (
     RecurringAutomationFixesAMoment,
 )
 from flexmeasures.data.services.report_templates import (
-    PLACEHOLDER,
-    find_placeholders,
     get_report_template,
     list_report_templates,
     merge_template_parameters,
+    refuse_unfilled_placeholders,
 )
 from flexmeasures.data.services.data_sources import (
     get_or_create_source,
@@ -1610,15 +1609,17 @@ def _reject_source_with_report_template(
 
 
 def _abort_on_unfilled_placeholders(config: dict, parameters: dict):
-    """Abort with a clear validation error if template placeholders were left unfilled."""
-    placeholders = [f"config: {path}" for path in find_placeholders(config)] + [
-        f"parameters: {path}" for path in find_placeholders(parameters)
-    ]
-    if placeholders:
+    """Abort if template placeholders were left unfilled, with the message the API and the UI give for them."""
+    try:
+        refuse_unfilled_placeholders(config, parameters)
+    except ValidationError as e:
         click.secho(
-            f"Invalid report definition: replace the '{PLACEHOLDER}' template placeholders"
-            " with your own values (usually sensor IDs) in the following fields:\n- "
-            + "\n- ".join(placeholders),
+            "Invalid report definition:\n- "
+            + "\n- ".join(
+                f"{section}: {message}"
+                for section, messages in e.messages.items()
+                for message in messages
+            ),
             **MsgStyle.ERROR,
         )
         raise click.Abort()
@@ -2110,8 +2111,6 @@ def add_automation(  # noqa: C901
         generator_class, config, parameters = _apply_report_template(
             template_name, generator_class, config, parameters
         )
-    if automation_type == "reporting":
-        _abort_on_unfilled_placeholders(config, parameters)
     if automation_type == "scheduling":
         # Only options actually given on the command line count: the forecaster and the
         # configuration options that were left out still show up here, with their defaults.

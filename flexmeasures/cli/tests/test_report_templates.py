@@ -690,7 +690,7 @@ def test_add_and_run_report_automation_with_template(
 def test_report_template_placeholders_must_be_filled(
     app, fresh_db, setup_dummy_data_fresh_db
 ):
-    """Leaving template placeholders unfilled produces a clear validation error."""
+    """Leaving template placeholders unfilled gives the error that the API and the UI give, naming the part of the definition each one is in."""
     from flexmeasures.cli.data_add import add_automation, add_report
 
     runner = app.test_cli_runner()
@@ -707,14 +707,19 @@ def test_report_template_placeholders_must_be_filled(
         ],
     )  # fmt: skip
     assert result.exit_code != 0
-    assert "FILL_IN" in result.output
-    assert "parameters: input[0].sensor" in result.output
+    assert "'parameters'" in result.output
+    assert (
+        "Replace the 'FILL_IN' template placeholder at input[0].sensor."
+        in result.output
+    )
 
     # add report: same
     result = runner.invoke(add_report, ["--template", "energy-costs"])
     assert result.exit_code != 0
-    assert "FILL_IN" in result.output
-    assert "config: consumption_price_sensor" in result.output
+    assert (
+        "config: Replace the 'FILL_IN' template placeholder at consumption_price_sensor."
+        in result.output
+    )
 
     # unknown templates are rejected, listing the available ones
     result = runner.invoke(
