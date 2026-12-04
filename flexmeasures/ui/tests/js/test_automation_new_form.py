@@ -426,3 +426,44 @@ def test_create_refuses_same_unit_placeholders_picked_in_different_units(assert_
            definition && definition.parameters.input[0].sensor, 37);
     """
     )
+
+
+def test_value_placeholders_are_validated_as_quantities_while_typing_and_at_create(assert_js):
+    """A value placeholder accepts a plain number or a quantity like 37.5 kW; malformed text is marked live and refused at Create."""
+    assert_js(
+        page_js("startNewAutomation, showTemplateFields, filledInTemplate, reportTemplatesByName, parseTemplateQuantity, validateTemplateValue")
+        + f"""
+        const template = {json.dumps(CLIPPED_VALUES)};
+        page.reportTemplatesByName.set(template.name, template);
+        page.startNewAutomation();
+        const option = document.createElement("option");
+        option.value = template.name;
+        field("automationTemplate").appendChild(option);
+        field("automationTemplate").value = template.name;
+        page.showTemplateFields();
+
+        eq("a plain number parses as a number", page.parseTemplateQuantity("15,5"), 15.5);
+        eq("a quantity keeps its unit", page.parseTemplateQuantity("37.5 kW"), "37.5 kW");
+        eq("text is refused", page.parseTemplateQuantity("abc"), null);
+
+        const upper = field("automationTemplatePlaceholder-1");
+        upper.value = "abc";
+        page.validateTemplateValue(upper);
+        check("malformed text is marked while typing", upper.classList.contains("is-invalid"), "not marked");
+        upper.value = "37.5 kW";
+        page.validateTemplateValue(upper);
+        check("a quantity clears the mark", !upper.classList.contains("is-invalid"), "still marked");
+
+        field("automationTemplatePlaceholder-0").value = "0";
+        field("automationTemplatePlaceholder-2").dataset.sensorId = "37";
+        field("automationTemplatePlaceholder-3").dataset.sensorId = "45";
+        const definition = page.filledInTemplate(template);
+        eq("the quantity lands in the definition as text", definition.config.transformations[0].kwargs.upper, "37.5 kW");
+
+        upper.value = "abc";
+        let refusal = null;
+        try {{ page.filledInTemplate(template); }} catch (error) {{ refusal = error.message; }}
+        check("at Create, malformed text is refused by its label",
+              refusal !== null && refusal.includes("Upper") && refusal.includes("quantity"), refusal);
+    """
+    )

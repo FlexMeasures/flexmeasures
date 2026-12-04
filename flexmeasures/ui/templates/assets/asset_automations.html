@@ -1163,6 +1163,27 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     return normalised !== "" && Number.isFinite(value) ? value : null;
   }
 
+  /* A quantity typed into a template value field, such as a bound: a plain number, or a number with a unit, as in 37.5 kW.
+     Returns the number for a plain number, the normalised "number unit" text for a quantity, or null if it reads as neither.
+     The server parses both with pint, so a bound may carry its own unit (review of #2797, requested change 2). */
+  function parseTemplateQuantity(text) {
+    const number = parseTemplateNumber(text);
+    if (number !== null) {
+      return number;
+    }
+    const match = /^\s*([+-]?(?:\d+(?:[.,]\d+)?|\.\d+)(?:[eE][+-]?\d+)?)\s+(\S.*)$/.exec(text);
+    if (!match || parseTemplateNumber(match[1]) === null) {
+      return null;
+    }
+    const unit = match[2].trim();
+    return /^[A-Za-z\u00b0%][A-Za-z0-9\u00b0%\/\^\.\- ]*$/.test(unit) ? `${parseTemplateNumber(match[1])} ${unit}` : null;
+  }
+
+  /* Mark a value placeholder field as invalid while its text is neither empty nor a parseable quantity. */
+  function validateTemplateValue(input) {
+    input.classList.toggle("is-invalid", Boolean(input.value.trim()) && parseTemplateQuantity(input.value) === null);
+  }
+
   /* The path of a placeholder within its section, such as input[0].sensor, to match the keys a form block lists, such as parameters.input[*].sensor. */
   function placeholderPath(location) {
     return location.reduce((path, step) => path + (typeof step === "number" ? `[${step}]` : (path ? "." : "") + step), "");
@@ -1212,7 +1233,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
       if (placeholder.kind === "sensor") {
         value = input?.dataset.sensorId ? Number(input.dataset.sensorId) : null;
       } else if (text) {
-        value = parseTemplateNumber(text);
+        value = parseTemplateQuantity(text);
         if (value === null) {
           notNumbers.push(placeholder.label);
         }
@@ -1237,7 +1258,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         throw new Error(`Fill in every field of the template: ${unfilled.join(", ")}.`);
       }
       if (notNumbers.length) {
-        throw new Error(`Type a number, such as 37.5, in: ${notNumbers.join(", ")}.`);
+        throw new Error(`Type a number or quantity, such as 37.5 or 37.5 kW, in: ${notNumbers.join(", ")}.`);
       }
       const mismatch = sameUnitMismatch(template);
       if (mismatch) {
@@ -2676,6 +2697,11 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         );
       }, delayMs);
     }
+
+    // A value placeholder is validated while typing, so a malformed bound is marked before Create.
+    $(document).on("input", ".template-value", function () {
+      validateTemplateValue(this);
+    });
 
     $(document).on("input", ".template-sensor-search", function () {
       // Typing over a picked sensor starts a new search, so the field holds no sensor until one is picked again.
