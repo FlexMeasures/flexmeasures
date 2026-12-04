@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from io import TextIOBase
-from typing import Any
 
 import click
 import pandas as pd
@@ -75,6 +74,15 @@ def _resolve_secret_path(
 
 # What an option of `OrDefault` gives for the value 'default'.
 DEFAULT = object()
+
+
+def _retry_setting(value):
+    """Turn the value of an `OrDefault` option into what `update_automation` takes: UNCHANGED when it was left out, and None for 'default'."""
+    if value is None:
+        return UNCHANGED
+    if value is DEFAULT:
+        return None
+    return value
 
 
 class OrDefault(click.ParamType):
@@ -294,8 +302,8 @@ def edit_automation(
     else:
         dependencies = None
     # An option left out leaves the setting as it is, and 'default' restores its default.
-    retry_settings: dict[str, Any] = {
-        name: (UNCHANGED if value is None else None if value is DEFAULT else value)
+    retry_settings = {
+        name: _retry_setting(value)
         for name, value in dict(
             max_dispatch_attempts=max_dispatch_attempts,
             dispatch_retry_delay=dispatch_retry_delay,
