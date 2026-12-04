@@ -237,6 +237,10 @@ def _copy_automation(
         # Criticality is inherited: a variation on a critical automation is critical until said otherwise.
         critical=automation.critical,
         monitored=automation.monitored,
+        max_dispatch_attempts=automation.max_dispatch_attempts,
+        dispatch_retry_delay=automation.dispatch_retry_delay,
+        max_job_retries=automation.max_job_retries,
+        job_retry_delay=automation.job_retry_delay,
         generator_id=generator.id,
         parameters=parameters,
         # A fresh cursor, so that the copy does not inherit the original's run history.
