@@ -250,7 +250,7 @@ def test_edit_plan_audits_changes(app, fresh_db, organisation_count):
     for entry in entries:
         assert f"Updated plan 'Pro' (ID: {plan.id})" in entry.event
         assert "max-users from 10 to 5" in entry.event
-        assert "trigger-rate-limit from '60 per 5 minutes' to None" in entry.event
+        assert "trigger-rate-limit from '60 per 5 minutes' to unset" in entry.event
         assert entry.event_datetime is not None
 
 

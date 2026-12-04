@@ -22,6 +22,11 @@ def get_current_user_id_name():
     return current_user_id, current_user_name
 
 
+def _plan_value(value) -> str:
+    """An unset plan field means unlimited, or the server-wide default, rather than Python's None."""
+    return "unset" if value is None else repr(value)
+
+
 class AuditLog(db.Model, AuthModelMixin):
     """
     Model for storing actions that happen to user and tenant accounts
@@ -130,7 +135,7 @@ class AuditLog(db.Model, AuthModelMixin):
             previous = getattr(plan, field)
             if previous != value:
                 changes.append(
-                    f"{field.replace('_', '-')} from {previous!r} to {value!r}"
+                    f"{field.replace('_', '-')} from {_plan_value(previous)} to {_plan_value(value)}"
                 )
         if not changes:
             return
