@@ -4,16 +4,16 @@ import numpy as np
 import pandas as pd
 import timely_beliefs as tb
 from timely_beliefs import BeliefsDataFrame, utils as tb_utils
+from timely_beliefs.beliefs.utils import (
+    _drop_unchanged_beliefs_compared_to as _drop_unchanged_beliefs_compared_to_db,
+)
 import pytest
 from sqlalchemy.exc import IntegrityError
 
 from flexmeasures.data.utils import save_to_db
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.time_series import TimedBelief
-from flexmeasures.data.services.time_series import (
-    _drop_unchanged_beliefs_compared_to_db,
-    drop_unchanged_beliefs,
-)
+from flexmeasures.data.services.time_series import drop_unchanged_beliefs
 from flexmeasures.tests.utils import get_test_sensor
 
 
@@ -324,12 +324,12 @@ def test_drop_unchanged_beliefs_preserves_index_names_with_mixed_groups(
     # This call must not raise KeyError: 'Level source not found'
     result = drop_unchanged_beliefs(bdf_candidate)
 
-    # The result must have all four named index levels
+    # The result must have all four named index levels, in the order given
     assert result.index.names == [
         "event_start",
         "belief_time",
-        "source",
         "cumulative_probability",
+        "source",
     ], f"Index level names were corrupted: {result.index.names}"
 
     # The unchanged belief for T1 must have been dropped; the new T2 belief must remain
@@ -596,7 +596,10 @@ def test_drop_unchanged_compared_to_db_matches_reference():
         stored = random_beliefs(sources, cps)
         candidates = random_beliefs(sources, cps)
         expected = _drop_unchanged_beliefs_compared_to_db_reference(candidates, stored)
-        result = _drop_unchanged_beliefs_compared_to_db(candidates, bdf_db=stored)
+        # The kept rows come back in the candidates' row order, the reference's sorted
+        result = _drop_unchanged_beliefs_compared_to_db(
+            candidates, bdf_db=stored
+        ).sort_index()
         assert result.index.names == expected.index.names
         assert list(result.index) == list(expected.index)
         np.testing.assert_array_equal(
