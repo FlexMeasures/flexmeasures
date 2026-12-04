@@ -440,7 +440,7 @@ export function initializeRunSchedule(root, config) {
             const soc = selectedSoc();
             if (soc) {
                 if (soc.sensor_usable) {
-                    model['state-of-charge'] = {sensor: soc.id};
+                    model['state-of-charge'] = {sensor: soc.id, 'exclude-source-types': ['scheduler']};
                     if (!options.configured_soc_sensor) choices.state_of_charge_sensor = soc.id;
                 } else {
                     model['soc-at-start'] = `${soc.value} ${soc.unit}`;

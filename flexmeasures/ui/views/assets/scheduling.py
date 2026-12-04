@@ -10,6 +10,7 @@ from sqlalchemy import or_, select
 from flask_security import current_user
 
 from flexmeasures.data import db
+from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.models.user import Account
 from flexmeasures.data.models.planning.storage import (
@@ -230,7 +231,10 @@ def schedule_options(asset, start_time, end_time, selected_price_id=None):
 
 
 def soc_options(asset, start_time, lookup_radius):
-    """Offer nearby SoC sensor readings or older snapshots for manual use."""
+    """Offer nearby SoC sensor readings or older snapshots for manual use.
+
+    The scheduler's own plan is left out: after a run it lands on the same sensor, but it is not a reading to start from.
+    """
     soc_sensors = []
     configured_soc = asset.flex_model.get("state-of-charge")
     configured_id = (
@@ -249,7 +253,9 @@ def soc_options(asset, start_time, lookup_radius):
         ):
             continue
         recent = (
-            nearest_soc_belief(sensor, start_time, lookup_radius)
+            nearest_soc_belief(
+                sensor, start_time, lookup_radius, exclude_source_types=["scheduler"]
+            )
             if lookup_radius is not None
             else None
         )
@@ -259,8 +265,10 @@ def soc_options(asset, start_time, lookup_radius):
         else:
             historical = db.session.scalars(
                 select(TimedBelief)
+                .join(DataSource, TimedBelief.source_id == DataSource.id)
                 .where(
                     TimedBelief.sensor_id == sensor.id,
+                    DataSource.type != "scheduler",
                     TimedBelief.event_start >= start_time - timedelta(days=7),
                     TimedBelief.event_start <= start_time,
                 )

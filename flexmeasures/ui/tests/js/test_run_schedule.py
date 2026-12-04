@@ -240,8 +240,8 @@ def test_run_payload_completion_and_explicit_persistence(assert_js):
         eq("browser-local time becomes UTC", payload.start, "2026-10-14T08:00:00.000Z");
         eq("new job flag is sent", payload["force-new-job-creation"], true);
         eq("price belongs to flex-context", payload["flex-context"], {"consumption-price": {sensor: 12}});
-        eq("device overrides carry units", payload["flex-model"], [
-            {sensor: 7, "power-capacity": "10 kW", "soc-min": "0 kWh", "state-of-charge": {sensor: 13}}
+        eq("device overrides carry units, and the scheduler skips its own plan on the SoC sensor", payload["flex-model"], [
+            {sensor: 7, "power-capacity": "10 kW", "soc-min": "0 kWh", "state-of-charge": {sensor: 13, "exclude-source-types": ["scheduler"]}}
         ]);
         await answer({job: "job-42"});
         await tick();

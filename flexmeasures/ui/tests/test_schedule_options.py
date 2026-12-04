@@ -604,3 +604,49 @@ def test_newest_price_sensor_is_suggested_when_more_than_ten_match(
     assert len(selected_ids) == 10
     assert sensors[-1].id == selected_ids[0]
     assert sensors[0].id not in selected_ids
+
+
+def test_soc_suggestions_leave_out_the_schedulers_own_plan(
+    db, client, schedule_assets, setup_sources, as_admin
+):
+    """After a run, the planned state of charge lands on the same sensor, but it is no reading to start from."""
+    asset = schedule_assets["test_battery"]
+    power = Sensor(
+        name="power",
+        unit="kW",
+        generic_asset=asset,
+        event_resolution=timedelta(minutes=15),
+    )
+    soc = Sensor(
+        name="stored energy",
+        unit="kWh",
+        generic_asset=asset,
+        event_resolution=timedelta(0),
+    )
+    db.session.add_all([power, soc])
+    db.session.add(
+        TimedBelief(
+            sensor=soc,
+            source=setup_sources["DummySchedule"],
+            event_start=START,
+            event_value=0,
+            belief_horizon=timedelta(hours=1),
+        )
+    )
+    db.session.commit()
+    assert options(client, asset).get_json()["soc-sensors"] == []
+
+    db.session.add(
+        TimedBelief(
+            sensor=soc,
+            source=setup_sources["Seita"],
+            event_start=START - timedelta(days=1),
+            event_value=4,
+            belief_horizon=timedelta(0),
+        )
+    )
+    db.session.commit()
+    [reading] = options(client, asset).get_json()["soc-sensors"]
+    assert reading["value"] == 4
+    assert reading["event-start"] == (START - timedelta(days=1)).isoformat()
+    assert reading["sensor-usable"] is False
