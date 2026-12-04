@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 import json
 from sqlalchemy import select
 from flask import redirect, url_for, current_app, request, session
@@ -301,28 +302,48 @@ class AssetCrudUI(FlaskView):
             if session.get("automations_page_include_child_assets", True)
             else [asset]
         )
-        automation_types_shown_at_first = set(always_shown_automation_types) | {
+        # Each tab also says how many automations it lists, counted here for the first listing, as the monitoring filter starts at showing all of them.
+        automation_counts_at_first = Counter(
             automation.type
             for asset_in_scope in assets_in_scope
             for automation in asset_in_scope.automations
+        )
+        automation_types_shown_at_first = set(always_shown_automation_types) | set(
+            automation_counts_at_first
+        )
+
+        automation_types = {
+            type_id: handler.display_name
+            for type_id, handler in registered_types.items()
+        } | {
+            automation.type: f"{automation.type} (plugin unavailable)"
+            for asset_it_can_list in assets_it_can_list
+            for automation in asset_it_can_list.automations
+            if automation.type not in registered_types
         }
+        # The page opens on the first tab with automations in it, rather than on an empty one next to it.
+        # An asset without any opens on the first built-in tab, as a plugin type's tab is hidden while it lists nothing,
+        # and after that the tab stays where the user puts it.
+        automation_type_open_at_first = next(
+            (
+                type_id
+                for type_id in automation_types
+                if automation_counts_at_first[type_id] > 0
+            ),
+            next(
+                iter(always_shown_automation_types), next(iter(automation_types), None)
+            ),
+        )
 
         return render_flexmeasures_template(
             "assets/asset_automations.html",
             asset=asset,
             available_timezones=all_timezones,
-            automation_types={
-                type_id: handler.display_name
-                for type_id, handler in registered_types.items()
-            }
-            | {
-                automation.type: f"{automation.type} (plugin unavailable)"
-                for asset_it_can_list in assets_it_can_list
-                for automation in asset_it_can_list.automations
-                if automation.type not in registered_types
-            },
+            automation_types=automation_types,
             always_shown_automation_types=always_shown_automation_types,
             automation_types_shown_at_first=automation_types_shown_at_first,
+            automation_counts_at_first=automation_counts_at_first,
+            automation_type_open_at_first=automation_type_open_at_first,
             # Only an installed plugin type can be created, so a type whose plugin is gone gets a tab but no place in the creation form.
             # Its data sources are recorded under the generator's base, which is what narrows the form's source picker to sources of this type.
             plugin_automation_types=[

@@ -6,7 +6,7 @@ import json
 from flask import current_app, url_for
 import pandas as pd
 import pytest
-from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import ConnectionError as RedisConnectionError, RedisError
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
 
@@ -370,6 +370,42 @@ def test_post_sensor_data_returns_accepted_job(
     assert job.kwargs["sensor_id"] == sensor.id
     assert job.kwargs["sensor_data"] == post_data
     assert "data" not in job.kwargs
+    assert [
+        indexed.id
+        for indexed in current_app.job_map.get(sensor.id, "ingestion", "sensor")
+    ] == [job.id], "the job is indexed under its sensor, so the status page lists it"
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_supplier_user_4@seita.nl"], indirect=True
+)
+def test_post_sensor_data_is_accepted_when_indexing_its_job_fails(
+    client,
+    setup_api_test_data,
+    requesting_user,
+    monkeypatch,
+):
+    """A Redis error while indexing the queued job, after the connection check passed, only hides it from the status page."""
+    monkeypatch.setattr(
+        "flexmeasures.api.common.utils.api_utils.Worker.all",
+        _fake_ingestion_worker,
+    )
+
+    def fail_to_index(*args, **kwargs):
+        raise RedisError("The index could not be written.")
+
+    monkeypatch.setattr(current_app.job_map.connection, "sadd", fail_to_index)
+    current_app.queues["ingestion"].empty()
+    sensor = setup_api_test_data["some gas sensor"]
+
+    response = client.post(
+        url_for("SensorAPI:post_data", id=sensor.id),
+        json=make_sensor_data_request_for_gas_sensor(),
+    )
+
+    assert response.status_code == 202, response.json
+    assert response.json["status"] == "ACCEPTED"
+    assert current_app.queues["ingestion"].fetch_job(response.json["job"]) is not None
 
 
 @pytest.mark.parametrize(
