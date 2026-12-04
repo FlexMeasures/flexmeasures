@@ -96,34 +96,41 @@ for all request fields.
 
 .. _scheduling_refresh_forecasts:
 
-Refreshing forecasts before scheduling
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Refreshing forecasts before reacting
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 A schedule is only as good as the forecasts of the inflexible devices it plans around.
-A client that triggers a new schedule because the measured load departs from its forecast gains little if the new schedule is computed from the same forecasts.
-Add ``"refresh-forecasts": true`` to the trigger body to have FlexMeasures first update those forecasts with the latest measurements:
+A client that triggers a new schedule because the measured load departs from its forecast (see :ref:`reaction_rules`) gains little if the new schedule is computed from the same forecasts.
+So when a device in the flex-model of an asset's schedule reacts (``"react": true``, passed in the trigger or stored on the asset),
+the scheduling job first refreshes the near term of the forecast of each inflexible device in the flex-context
+(each sensor listed under ``inflexible-consumption`` or ``inflexible-production``, stored or passed, and also per commodity), with a nowcast:
 
-.. code-block:: json
+- The measured level is the mean of the sensor's measurements of the events that ended within the last 15 minutes before ``prior`` (by default, now).
+  Measurements are beliefs formed at or after the end of their event, by any source.
+  A sensor without such measurements is not nowcast.
+- The nowcast holds that level for 15 minutes after ``prior``, and fades it linearly into the forecast on record by 60 minutes after ``prior``.
+  The forecast on record is what the scheduler would read for the sensor, through the same reference (with its source filters), as known at ``prior``.
+  It may come from any source: a forecasting automation, a forecast triggered by hand, or a forecast posted by the client.
+- Where that forecast has no value, the measured level holds, up to 2 hours after ``prior``.
 
-   {
-       "start": "2026-08-10T07:00:00+02:00",
-       "duration": "PT4H",
-       "refresh-forecasts": true
-   }
+In a small test on a household load, this took about a third off the error over the next half hour,
+nearly as much as running the forecasting model again with the latest data, at the cost of a few queries.
 
-For each sensor listed under ``inflexible-consumption`` or ``inflexible-production`` in the flex-context (stored or passed, and also per commodity),
-FlexMeasures queues a forecasting job that covers the scheduled period, using the data recorded until ``prior`` (by default, until now).
-A sensor with an active forecasting automation is forecast with that automation's forecaster and config,
-so the refreshed forecasts are recorded under the same data source as the regular ones, and simply take precedence as its most recent beliefs.
-Other sensors are forecast with the default forecaster.
-The scheduling job waits for these forecasting jobs to end, and then computes the schedule on the forecasts on record.
+The nowcast is recorded on the sensor, believed at ``prior``, under a data source of its own, of type ``forecaster`` and model ``PersistenceNowcaster``,
+whose attributes record the durations above as its config.
+The schedule then reads the nowcast where it has a value, and the forecast on record after that.
+Without source filters on the sensor reference, the nowcast is simply the most recent belief.
+With source filters (``sources``, ``source-types``, ``exclude-source-types`` or ``source-account``), the filters still select the forecast the nowcast fades into,
+and the nowcast takes precedence over what they select, though its source passes none of them:
+it refines the very forecast the filters ask for.
+A forecaster that trains on the sensor's history leaves out sources of type ``forecaster``, so it does not learn from nowcasts.
 
-The response lists what was done per sensor under ``forecast-refresh``: the forecasting job queued for it, or why none was,
-for instance because you may not trigger forecasts on that sensor.
-If a forecasting job fails, the schedule is still computed, on the forecasts that were already on record,
-and the result of the scheduling job (see ``GET /api/v3_0/jobs/<uuid>``) says so under ``forecast-refresh``.
-Such a trigger always creates a new scheduling job, and counts as one trigger towards the rate limit, however many forecasts it refreshes.
-A schedule automation does not take this option: let it depend on the forecast automations of its inflexible devices instead.
+Nowcasts are only recorded on sensors you may trigger forecasts on.
+The trigger response lists the sensors to be nowcast under ``forecast-refresh``, or why one is not,
+and the result of the scheduling job (see ``GET /api/v3_0/jobs/<uuid>``) says per sensor, under ``forecast-refresh``, whether a nowcast was recorded, and if not, why not.
+A sequential schedule nowcasts once, before its first device.
+Such a trigger always creates a new scheduling job, as the latest measurements may have changed since the same request was made.
+Schedule automations and the deprecated sensor trigger endpoint do not nowcast.
 
 
 The schedule

@@ -552,6 +552,7 @@ Absorbing a deviation costs the device energy (or adds energy) that nothing in t
 so a controller that follows the rules must trigger a new schedule after absorbing:
 once the state of charge has drifted by a set amount from the plan, and in any case before a target.
 Likewise, when a reaction leaves the band, trigger a new schedule.
+Such a new schedule starts from the latest measurements, as FlexMeasures first refreshes the near term of the forecasts of the inflexible devices (see :ref:`scheduling_refresh_forecasts`).
 
 The rules live in the scheduling job's meta data, and so expire with the job.
 Reading the rules of a schedule from sensor data, after the job has expired, is not supported yet.
