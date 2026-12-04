@@ -395,7 +395,9 @@ def test_the_template_list_reads_as_words_with_a_summary_on_hover(assert_js):
 def test_create_refuses_same_unit_placeholders_picked_in_different_units(assert_js):
     """A same-unit group whose sensors were picked in different units is refused at Create, naming the fields and units."""
     assert_js(
-        page_js("startNewAutomation, showTemplateFields, filledInTemplate, reportTemplatesByName")
+        page_js(
+            "startNewAutomation, showTemplateFields, filledInTemplate, reportTemplatesByName"
+        )
         + f"""
         const base = {json.dumps(CLIPPED_VALUES)};
         const template = {{...base, form: {{...base.form, "same-unit": ["parameters.input[0].sensor", "parameters.output[0].sensor"]}}}};
@@ -428,10 +430,14 @@ def test_create_refuses_same_unit_placeholders_picked_in_different_units(assert_
     )
 
 
-def test_value_placeholders_are_validated_as_quantities_while_typing_and_at_create(assert_js):
+def test_value_placeholders_are_validated_as_quantities_while_typing_and_at_create(
+    assert_js,
+):
     """A value placeholder accepts a plain number or a quantity like 37.5 kW; malformed text is marked live and refused at Create."""
     assert_js(
-        page_js("startNewAutomation, showTemplateFields, filledInTemplate, reportTemplatesByName, parseTemplateQuantity, validateTemplateValue")
+        page_js(
+            "startNewAutomation, showTemplateFields, filledInTemplate, reportTemplatesByName, parseTemplateQuantity, validateTemplateValue"
+        )
         + f"""
         const template = {json.dumps(CLIPPED_VALUES)};
         page.reportTemplatesByName.set(template.name, template);
@@ -472,8 +478,7 @@ def test_value_placeholders_are_validated_as_quantities_while_typing_and_at_crea
 def test_template_help_text_renders_under_the_field(assert_js):
     """A placeholder's help text (from the template's form.help) renders as form text under its field."""
     assert_js(
-        page_js("startNewAutomation, showTemplateFields, reportTemplatesByName")
-        + f"""
+        page_js("startNewAutomation, showTemplateFields, reportTemplatesByName") + f"""
         const base = {json.dumps(CLIPPED_VALUES)};
         const template = {{...base, placeholders: base.placeholders.map(
             (p, i) => i === 0 ? {{...p, help: "Lower bound of the valid range."}} : p)}};

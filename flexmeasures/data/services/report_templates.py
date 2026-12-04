@@ -184,7 +184,14 @@ def describe_placeholders(template: dict) -> list[dict]:
             }
             if description["kind"] == "sensor":
                 description.update(_fitting_sensors(form, f"{section}.{path}"))
-            help_text = next((help_texts[k] for k in _form_keys(f"{section}.{path}") if k in help_texts), None)
+            help_text = next(
+                (
+                    help_texts[k]
+                    for k in _form_keys(f"{section}.{path}")
+                    if k in help_texts
+                ),
+                None,
+            )
             if help_text:
                 description["help"] = help_text
             descriptions.append(description)

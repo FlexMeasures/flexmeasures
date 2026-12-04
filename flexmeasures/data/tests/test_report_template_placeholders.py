@@ -192,9 +192,16 @@ def test_every_template_has_a_short_summary_for_the_form(template):
 
 def test_form_help_text_rides_along_on_the_placeholder():
     """A template's form.help text is carried on the placeholder, so the form can show it under the field;
-    the explanatory comments in the template YAML are lost when the template is loaded (review of #2797, requested change 4)."""
-    placeholders = {p["path"]: p for p in describe_placeholders(get_report_template("self-consumption"))}
+    the explanatory comments in the template YAML are lost when the template is loaded (review of #2797, requested change 4).
+    """
+    placeholders = {
+        p["path"]: p
+        for p in describe_placeholders(get_report_template("self-consumption"))
+    }
     assert "produced or consumed" in placeholders["input[0].sensor"]["help"]
     assert "dimensionless fraction" in placeholders["output[0].sensor"]["help"]
     # a template without form.help gains no help key, so its placeholder descriptions are unchanged
-    assert all("help" not in p for p in describe_placeholders(get_report_template("clipped-values")))
+    assert all(
+        "help" not in p
+        for p in describe_placeholders(get_report_template("clipped-values"))
+    )
