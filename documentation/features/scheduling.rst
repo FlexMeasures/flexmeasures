@@ -123,7 +123,7 @@ Without source filters on the sensor reference, the nowcast is simply the most r
 With source filters (``sources``, ``source-types``, ``exclude-source-types`` or ``source-account``), the filters still select the forecast the nowcast fades into,
 and the nowcast takes precedence over what they select, though its source passes none of them:
 it refines the very forecast the filters ask for.
-A forecaster that trains on the sensor's history leaves out sources of type ``forecaster``, so it does not learn from nowcasts.
+The default forecaster, training on the sensor's history, leaves out sources of type ``forecaster`` (unless the sensor to forecast is given with source filters of its own), so it does not learn from nowcasts.
 
 Nowcasts are only recorded on sensors you may trigger forecasts on.
 The trigger response lists the sensors to be nowcast under ``forecast-refresh``, or why one is not,
