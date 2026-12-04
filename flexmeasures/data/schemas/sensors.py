@@ -1237,6 +1237,12 @@ class SensorReference:
     lower: Any = field(default=None)
     upper: Any = field(default=None)
     snap: dict = field(default_factory=dict)
+    #: Sources whose beliefs take precedence over what the source filters select, for the events they hold a belief about,
+    #: whether or not they pass those filters.
+    #: Not part of the schema, so not something a flex config can say:
+    #: FlexMeasures sets it, so that a schedule reads the nowcasts it recorded right before (see `let_scheduler_read_nowcasts`).
+    #: Only read for inflexible devices (see `get_power_values`).
+    overriding_sources: list[DataSource] | None = field(default=None)
 
     @property
     def has_bounds(self) -> bool:
