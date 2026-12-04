@@ -55,6 +55,36 @@ export function initializeRunSchedule(root, config) {
     function hasSocMin() {
         return el('soc-min').value !== '' && Number(el('soc-min').value) >= 0 && el('soc-min').checkValidity();
     }
+    // One sentence for a single choice; otherwise a question and one line per destination (no bullets).
+    function saveSummaryLines(choices) {
+        const destinations = [
+            ['flex-model', [
+                choices.power_capacity && `power capacity ${choices.power_capacity}`,
+                choices.state_of_charge_sensor && `state-of-charge sensor #${choices.state_of_charge_sensor}`,
+                choices.soc_min && `minimum state of charge ${choices.soc_min}`,
+            ].filter(Boolean)],
+            ['flex-context', [
+                choices.consumption_price_sensor && `consumption price sensor #${choices.consumption_price_sensor}`,
+            ].filter(Boolean)],
+        ].filter(([, items]) => items.length);
+        const line = (text, className) => {
+            const element = document.createElement('div');
+            if (className) element.className = className;
+            element.textContent = text;
+            return element;
+        };
+        const [[firstDestination, firstItems]] = destinations;
+        if (destinations.length === 1 && firstItems.length === 1) {
+            return [line(`Save ${firstItems[0]} to this asset’s ${firstDestination}?`, 'mb-2')];
+        }
+        return [
+            line('Save these choices as defaults for this asset?', 'mb-1'),
+            ...destinations.map(([destination, items], index) => line(
+                `${destination[0].toUpperCase()}${destination.slice(1)}: ${items.join(', ')}`,
+                index === destinations.length - 1 ? 'mb-2' : ''
+            )),
+        ];
+    }
     function selectedPrice() {
         return options?.price_sensors.find(sensor => String(sensor.id) === el('price').value);
     }
@@ -473,12 +503,7 @@ export function initializeRunSchedule(root, config) {
                     show('results', true);
                     if (Object.keys(choices).length && options.can_save) {
                         savedChoices = choices;
-                        const summary = ['Save these temporary choices on this asset for future schedules?'];
-                        if (choices.consumption_price_sensor) summary.push(`Price sensor #${choices.consumption_price_sensor} in flex-context.`);
-                        if (choices.power_capacity) summary.push(`Power capacity of ${choices.power_capacity} in flex-model.`);
-                        if (choices.soc_min) summary.push(`Minimum state of charge of ${choices.soc_min} in flex-model.`);
-                        if (choices.state_of_charge_sensor) summary.push(`State-of-charge sensor #${choices.state_of_charge_sensor} in flex-model.`);
-                        el('save-summary').textContent = summary.join(' ');
+                        el('save-summary').replaceChildren(...saveSummaryLines(choices));
                         show('save-group', true);
                     }
                     return;

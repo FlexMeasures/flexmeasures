@@ -258,9 +258,12 @@ def test_run_payload_completion_and_explicit_persistence(assert_js):
         eq("result shows five hours after the schedule", new URL(link.href).searchParams.get("end_time"), "2026-10-14T15:00:00.000Z");
         check("save is offered after success", !field("save-group").classList.contains("d-none"));
         eq("save button is short; the summary above it says where each choice goes", field("save").textContent, "Save as defaults");
-        check("save prompt names this asset", field("save-summary").textContent.includes("on this asset"));
-        check("save prompt names permanent flex-model", field("save-summary").textContent.includes("in flex-model"));
-        check("save prompt includes the minimum SoC", field("save-summary").textContent.includes("Minimum state of charge of 0 kWh"));
+        eq("save prompt asks once, then has one line per destination", [...field("save-summary").children].map(line => line.textContent), [
+            "Save these choices as defaults for this asset?",
+            "Flex-model: power capacity 10 kW, state-of-charge sensor #13, minimum state of charge 0 kWh",
+            "Flex-context: consumption price sensor #12",
+        ]);
+        check("save prompt has no bullets", !field("save-summary").querySelector("ul, ol, li"));
         eq("success does not save automatically", requests.length, 4);
         field("save").click();
         eq("save reads current asset first", requests[4].url, "/api/v3_0/assets/3");
@@ -537,6 +540,26 @@ def test_storage_requires_a_starting_soc_but_non_storage_does_not(assert_js):
         change("duration");
         await answer({...available, consumption_price: 0, power_capacity: "10 kW", power_capacity_kw: 10, requires_soc: false, is_storage: false});
         check("non-storage asset can run without SoC", !field("run").disabled);
+    """)
+
+
+def test_a_single_choice_is_offered_for_saving_in_one_sentence(assert_js):
+    assert_js(modal_setup() + OPTIONS + """
+        const realTimeout = window.setTimeout;
+        window.setTimeout = (callback, delay) => realTimeout(callback, delay === 3000 ? 0 : delay);
+        open();
+        await answer({...available, consumption_price: 0, power_capacity: "20 kW", power_capacity_kw: 20, soc_min: "0 kWh"});
+        field("soc-source").value = "13";
+        change("soc-source");
+        submit();
+        check("the run is ready with only the SoC reading chosen", requests.length === 2);
+        await answer({job: "job-43"});
+        await tick();
+        await answer({status: "FINISHED"});
+        check("save is offered after success", !field("save-group").classList.contains("d-none"));
+        eq("one choice is one sentence, naming where it goes", [...field("save-summary").children].map(line => line.textContent), [
+            "Save state-of-charge sensor #13 to this asset’s flex-model?",
+        ]);
     """)
 
 
