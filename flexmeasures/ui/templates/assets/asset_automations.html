@@ -4,36 +4,6 @@
 
 {% block title %} {{ asset.name }} - Automations {% endblock %}
 
-{% macro retry_fields(prefix) %}
-                <!-- Only forecast and schedule runs are retried, so the retry settings belong to those types. -->
-                <details class="mb-3 retried-type-only" id="{{ prefix }}Retries">
-                  <summary>Retries</summary>
-                  <div class="form-text mb-2">Leave a field empty to keep its default.</div>
-                  <div class="row g-2">
-                    <div class="col-sm-6">
-                      <label class="form-label" for="{{ prefix }}MaxJobRetries">Retries per failed job</label>
-                      <input type="number" class="form-control" id="{{ prefix }}MaxJobRetries" min="0" max="10" step="1" placeholder="0">
-                      <div class="form-text">A job that fails is queued again, up to this often, until the next run is due. Jobs that succeeded are not run again.</div>
-                    </div>
-                    <div class="col-sm-6">
-                      <label class="form-label" for="{{ prefix }}JobRetryDelay">Wait before a job retry</label>
-                      <input type="text" class="form-control" id="{{ prefix }}JobRetryDelay" placeholder="PT1M">
-                      <div class="form-text">An ISO 8601 duration of at most a day, such as PT10M for 10 minutes.</div>
-                    </div>
-                    <div class="col-sm-6">
-                      <label class="form-label" for="{{ prefix }}MaxDispatchAttempts">Tries to queue a run</label>
-                      <input type="number" class="form-control" id="{{ prefix }}MaxDispatchAttempts" min="1" max="20" step="1" placeholder="5">
-                      <div class="form-text">How often a runner tries to queue the jobs of a run, the first try included.</div>
-                    </div>
-                    <div class="col-sm-6">
-                      <label class="form-label" for="{{ prefix }}DispatchRetryDelay">Wait between tries</label>
-                      <input type="text" class="form-control" id="{{ prefix }}DispatchRetryDelay" placeholder="longer after each try">
-                      <div class="form-text">By default, the wait grows after each try, up to an hour.</div>
-                    </div>
-                  </div>
-                </details>
-{% endmacro %}
-
 {% block divs %}
 {% block breadcrumbs %} {{ super() }} {% endblock %}
 
@@ -353,7 +323,33 @@ An active automation follows its cron recurrence in the timezone shown below. Th
                   <div class="form-text">Only admins can switch monitoring off or on.</div>
                   {% endif %}
                 </div>
-{{ retry_fields("automation") }}
+                <!-- Only forecast and schedule runs are retried, so the retry settings belong to those types. -->
+                <details class="mb-3 retried-type-only" id="automationRetries">
+                  <summary>Retries</summary>
+                  <div class="form-text mb-2">Leave a field empty to keep its default.</div>
+                  <div class="row g-2">
+                    <div class="col-sm-6">
+                      <label class="form-label" for="automationMaxJobRetries">Retries per failed job</label>
+                      <input type="number" class="form-control" id="automationMaxJobRetries" min="0" max="10" step="1" placeholder="0">
+                      <div class="form-text">A job that fails is queued again, up to this often, until the next run is due. Jobs that succeeded are not run again.</div>
+                    </div>
+                    <div class="col-sm-6">
+                      <label class="form-label" for="automationJobRetryDelay">Wait before a job retry</label>
+                      <input type="text" class="form-control" id="automationJobRetryDelay" placeholder="PT1M">
+                      <div class="form-text">An ISO 8601 duration of at most a day, such as PT10M for 10 minutes.</div>
+                    </div>
+                    <div class="col-sm-6">
+                      <label class="form-label" for="automationMaxDispatchAttempts">Tries to queue a run</label>
+                      <input type="number" class="form-control" id="automationMaxDispatchAttempts" min="1" max="20" step="1" placeholder="5">
+                      <div class="form-text">How often a runner tries to queue the jobs of a run, the first try included.</div>
+                    </div>
+                    <div class="col-sm-6">
+                      <label class="form-label" for="automationDispatchRetryDelay">Wait between tries</label>
+                      <input type="text" class="form-control" id="automationDispatchRetryDelay" placeholder="longer after each try">
+                      <div class="form-text">By default, the wait grows after each try, up to an hour.</div>
+                    </div>
+                  </div>
+                </details>
                 <div class="alert alert-danger d-none" id="newAutomationErr"></div>
               </div>
               <div class="modal-footer">
@@ -466,7 +462,33 @@ An active automation follows its cron recurrence in the timezone shown below. Th
                   <div class="form-text">Only admins can switch monitoring off or on.</div>
                   {% endif %}
                 </div>
-{{ retry_fields("editAutomation") }}
+                <!-- Only forecast and schedule runs are retried, so the retry settings belong to those types. -->
+                <details class="mb-3 retried-type-only" id="editAutomationRetries">
+                  <summary>Retries</summary>
+                  <div class="form-text mb-2">Leave a field empty to keep its default.</div>
+                  <div class="row g-2">
+                    <div class="col-sm-6">
+                      <label class="form-label" for="editAutomationMaxJobRetries">Retries per failed job</label>
+                      <input type="number" class="form-control" id="editAutomationMaxJobRetries" min="0" max="10" step="1" placeholder="0">
+                      <div class="form-text">A job that fails is queued again, up to this often, until the next run is due. Jobs that succeeded are not run again.</div>
+                    </div>
+                    <div class="col-sm-6">
+                      <label class="form-label" for="editAutomationJobRetryDelay">Wait before a job retry</label>
+                      <input type="text" class="form-control" id="editAutomationJobRetryDelay" placeholder="PT1M">
+                      <div class="form-text">An ISO 8601 duration of at most a day, such as PT10M for 10 minutes.</div>
+                    </div>
+                    <div class="col-sm-6">
+                      <label class="form-label" for="editAutomationMaxDispatchAttempts">Tries to queue a run</label>
+                      <input type="number" class="form-control" id="editAutomationMaxDispatchAttempts" min="1" max="20" step="1" placeholder="5">
+                      <div class="form-text">How often a runner tries to queue the jobs of a run, the first try included.</div>
+                    </div>
+                    <div class="col-sm-6">
+                      <label class="form-label" for="editAutomationDispatchRetryDelay">Wait between tries</label>
+                      <input type="text" class="form-control" id="editAutomationDispatchRetryDelay" placeholder="longer after each try">
+                      <div class="form-text">By default, the wait grows after each try, up to an hour.</div>
+                    </div>
+                  </div>
+                </details>
                 <div class="alert alert-danger d-none" id="editAutomationErr"></div>
               </div>
               <div class="modal-footer">
