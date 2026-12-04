@@ -41,6 +41,7 @@ from flexmeasures.data.schemas.times import (
 from flexmeasures.data.services.automations import (
     AutomationSensorsUnknown,
     describe_cronstr,
+    describe_retry_settings,
     get_automations_waiting_for,
     resolve_automation_sensors,
 )
@@ -586,6 +587,10 @@ def _show_automation(automation: Automation):
                 ("Active", "yes" if automation.active else "no"),
                 ("Critical", "yes" if automation.critical else "no"),
                 ("Monitored", "yes" if automation.monitored else "no"),
+                *zip(
+                    ("Dispatch retries", "Job retries"),
+                    describe_retry_settings(automation),
+                ),
                 (
                     "Recurrence",
                     f"{automation.cronstr} ({describe_cronstr(automation.cronstr)})",
