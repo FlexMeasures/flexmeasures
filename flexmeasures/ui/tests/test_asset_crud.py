@@ -1057,6 +1057,8 @@ def test_group_field_hints_on_properties_page(
     )
     assert grouped_page.status_code == 200
     assert b"Consider setting" not in grouped_page.data
+    # The page still knows the parent limits the group, for the `group` field's own info panel.
+    assert b"const parentHasPowerCapacity = true;" in grouped_page.data
 
 
 def test_status_page_lists_only_real_sensors(

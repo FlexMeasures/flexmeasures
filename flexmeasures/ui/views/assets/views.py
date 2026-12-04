@@ -555,15 +555,16 @@ class AssetCrudUI(FlaskView):
         #   that those children can reference this asset as their group
         parent_asset_id = asset.parent_asset.id if parent_is_readable else None
         parent_asset_name = asset.parent_asset.name if parent_is_readable else None
-        # No need to suggest joining the parent's group to an asset that has joined it already.
-        own_group = (asset.flex_model or {}).get("group")
-        joined_parent_group = (
-            isinstance(own_group, dict) and own_group.get("asset") == parent_asset_id
-        )
         parent_has_power_capacity = bool(
             parent_is_readable
             and "power-capacity" in (asset.parent_asset.flex_model or {})
-            and not joined_parent_group
+        )
+        # No need to suggest joining the parent's group to an asset that has joined it already.
+        own_group = (asset.flex_model or {}).get("group")
+        joined_parent_group = bool(
+            parent_asset_id is not None
+            and isinstance(own_group, dict)
+            and str(own_group.get("asset")) == str(parent_asset_id)
         )
         own_has_power_capacity = "power-capacity" in (asset.flex_model or {})
         has_child_assets = bool(asset.child_assets)
@@ -626,6 +627,7 @@ class AssetCrudUI(FlaskView):
             parent_asset_id=parent_asset_id,
             parent_asset_name=parent_asset_name,
             parent_has_power_capacity=parent_has_power_capacity,
+            joined_parent_group=joined_parent_group,
             own_has_power_capacity=own_has_power_capacity,
             has_child_assets=has_child_assets,
         )
