@@ -464,6 +464,7 @@ The same goes for the time up to which a forecast uses recorded data, so a resum
 A dispatch which fails is attempted again, each time after a longer wait, and stops being attempted after five attempts.
 A dispatch that keeps failing usually fails for a reason no retry fixes, such as a sensor that was deleted,
 and the run's record says what went wrong on each attempt.
+An automation can set both itself (see :ref:`automation_retry_settings`).
 
 A forecast run and a schedule run are both retried this way.
 Each names its jobs after the run it belongs to, rather than letting them take a fresh identity on every dispatch,
@@ -485,6 +486,56 @@ This is what an operator needs to tell a run which failed before queueing anythi
 
 Editing an automation's cron string, timezone, parameters or data generator config, or reactivating it, counts up its revision.
 Runs from before and after the change therefore stay distinct, even when they fall on the same scheduled UTC time.
+
+.. _automation_retry_settings:
+
+Retrying failed jobs
+^^^^^^^^^^^^^^^^^^^^
+
+A job can fail for a passing reason after it was queued, such as an API call that timed out, or a worker that restarted during a deploy.
+A forecast or schedule automation can retry such jobs, so that the work is not missing until its next run.
+For example, an automation that computes a schedule every hour, with ``max-job-retries`` set to 2 and ``job-retry-delay`` set to ``PT10M``,
+queues a failed scheduling job again 10 minutes after it failed, and once more 10 minutes after that, should it fail again.
+
+- Only the jobs that failed are queued again, under the job ID they had, and with the arguments they had.
+  So are the jobs that failed because they waited for one of them, such as the later devices and the wrap-up job of a sequential schedule,
+  but these are queued only once the job they wait for has succeeded.
+  Jobs that succeeded are not run again.
+- Retries stop once the automation's next run is due, as that run computes the same results anew,
+  and an older schedule must not overwrite a newer one.
+  They also stop when the automation is deactivated, or when a job fails more often than it may be retried.
+- While a failed job is still to be retried, its run counts as running, rather than failed.
+  So the run is neither reported by ``flexmeasures monitor automations`` nor handed to the critical-failure hooks,
+  and the runs that wait for it keep waiting, until its retries succeed, or run out.
+  A run whose retries made up for every failure has succeeded, and each of its jobs records how often it was retried.
+- Runs on demand, and report and plugin runs, are not retried: their jobs take a fresh ID on each dispatch,
+  and running them twice may not be safe.
+
+The runner (``flexmeasures jobs run-automations``) queues the retries on its tick, and a job that succeeds queues the jobs that waited for it right away.
+
+Each automation has four settings for this, in the API, in ``flexmeasures add automation`` and ``flexmeasures edit automation``, and on the Automations page, under *Retries*:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Setting
+     - Default
+     - Meaning
+   * - ``max-job-retries``
+     - 0
+     - How often a failed job is queued again (up to 10). The default does not retry failed jobs.
+   * - ``job-retry-delay``
+     - ``PT1M``
+     - How long a failed job waits before it is queued again, as an ISO 8601 duration of at most a day.
+   * - ``max-dispatch-attempts``
+     - 5
+     - How often a runner tries to queue the jobs of a run, the first try included (up to 20).
+   * - ``dispatch-retry-delay``
+     - growing
+     - How long to wait between two tries to queue a run's jobs. By default, the wait grows after each try: none after the first, then 1, 2, 4 minutes, and so on, up to an hour.
+
+A delay that is set is waited before every retry, so that ``PT10M`` retries 10 minutes apart.
+In ``flexmeasures edit automation``, pass ``default`` to put a setting back to its default.
 
 .. _monitoring_automations:
 
