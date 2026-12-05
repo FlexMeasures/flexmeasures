@@ -206,8 +206,9 @@ def test_keep_last_version():
     )
     s2 = DataSource(id=2, name="s1", model="model 1", type="forecaster")
     s3 = DataSource(id=3, name="s1", model="model 2", type="forecaster")
-    s4 = DataSource(id=4, name="s1", model="model 2", type="scheduler")
-    s5 = DataSource(id=5, name="s1", model="model 2", type="scheduler")
+    # not a data generator's type: a data generator's types don't split its family (see `source_family`), other types do
+    s4 = DataSource(id=4, name="s1", model="model 2", type="script")
+    s5 = DataSource(id=5, name="s1", model="model 2", type="script")
 
     def create_dummy_frame(sources: list[DataSource]) -> tb.BeliefsDataFrame:
         sensor = tb.Sensor("A")
@@ -301,6 +302,38 @@ def test_keep_latest_version_prefers_a_complete_aggregate_of_the_same_belief_tim
         )
         assert list(kept.sources) == [complete]
         assert kept["event_value"].values == pytest.approx([0.12])
+
+
+def test_keep_latest_version_treats_a_reporter_saving_under_several_types_as_one_source():
+    """A complete aggregate saved as a forecast replaces a partial one saved as a report by the same reporter, with the same belief time."""
+    sensor = tb.Sensor("aggregate", event_resolution=timedelta(hours=1))
+    complete = DataSource(
+        name="Seita", model="AggregatorReporter", type="forecaster", id=1
+    )
+    partial = DataSource(
+        name="Seita",
+        model="AggregatorReporter",
+        type="reporter",
+        id=2,
+        attributes={"data_generator": {"config": {"missing-members": [3]}}},
+    )
+    bdf = tb.BeliefsDataFrame(
+        [
+            tb.TimedBelief(
+                sensor=sensor,
+                source=source,
+                event_start="2026-07-01T10:00+00",
+                belief_horizon="PT0H",
+                event_value=value,
+            )
+            for source, value in ((partial, 0.16), (complete, 0.12))
+        ]
+    )
+    for one_deterministic in (False, True):
+        kept = keep_latest_version(
+            bdf, one_deterministic_belief_per_event=one_deterministic
+        )
+        assert list(kept.sources) == [complete]
 
 
 def test_keep_latest_version_preserves_probabilistic_splits():

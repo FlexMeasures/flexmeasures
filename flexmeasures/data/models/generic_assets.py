@@ -37,6 +37,7 @@ from flexmeasures.utils import geo_utils
 from flexmeasures.utils.time_utils import (
     determine_minimum_resampling_resolution,
     truncated_integer_epochs,
+    with_epoch_milliseconds,
 )
 from flexmeasures.utils.unit_utils import find_smallest_common_unit
 
@@ -1403,7 +1404,7 @@ class GenericAsset(db.Model, AuthModelMixin):
                 {source: source.as_dict for source in df["source"].unique()}
             )
 
-            return df.to_json(orient="records")
+            return with_epoch_milliseconds(df).to_json(orient="records")
         elif as_json and compress_json:
             from flexmeasures.data.services.time_series import simplify_index
 
@@ -1478,9 +1479,10 @@ class GenericAsset(db.Model, AuthModelMixin):
                     ).reset_index()
 
                     # VECTORIZED PROCESSING instead of for loops for speed
-                    # Convert timestamps to milliseconds vectorized
+                    # Convert timestamps to milliseconds vectorized,
+                    # from nanoseconds, which pandas 3 no longer uses by default.
                     event_start_ms = (
-                        df["event_start"].astype("int64") // 1_000_000
+                        df["event_start"].dt.as_unit("ns").astype("int64") // 1_000_000
                     ).astype(int)
 
                     # Create base records using DataFrame operations
@@ -1508,7 +1510,8 @@ class GenericAsset(db.Model, AuthModelMixin):
                         bh_values = df["belief_horizon"]
                         bh_mask = bh_values.notna().to_numpy()
                         bh_ms = truncated_integer_epochs(
-                            bh_values.to_numpy().view("int64"), 1_000_000
+                            bh_values.to_numpy(dtype="timedelta64[ns]").view("int64"),
+                            1_000_000,
                         )
                         base_records["bh"] = [
                             int(value) if keep else None
