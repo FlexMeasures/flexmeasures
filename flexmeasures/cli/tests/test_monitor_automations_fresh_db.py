@@ -1,4 +1,4 @@
-"""Tests for `flexmeasures monitor automations`, which emails a digest of failed automation runs."""
+"""Tests for `flexmeasures monitor automations`, which emails a digest of failed automation runs (see `test_monitor_automation_skips_fresh_db` for skipped runs)."""
 
 from __future__ import annotations
 
@@ -463,7 +463,10 @@ def test_users_hear_only_about_the_automations_they_may_read(
         assert f"Automation {public.id} " not in body
         assert "These automations on assets you look after" in body
         assert "check the logs" not in body
-    assert "Sent a digest of failed automation runs to 3 user(s)." in result.output
+    assert (
+        "Sent a digest of failed or skipped automation runs to 3 user(s)."
+        in result.output
+    )
 
 
 def test_user_digests_are_off_by_default(app, fresh_db, automations_per_organisation):
@@ -502,7 +505,10 @@ def test_a_user_digest_that_cannot_be_sent_is_not_sent_again(
         "test_prosumer_user_2@seita.nl",
         "test_consultant_client@seita.nl",
     }
-    assert "Sent a digest of failed automation runs to 2 user(s)." in result.output
+    assert (
+        "Sent a digest of failed or skipped automation runs to 2 user(s)."
+        in result.output
+    )
     assert "Could not send a digest to test_consultant@seita.nl." in result.output
     assert all(
         run.alerted_at is not None
