@@ -2955,6 +2955,25 @@ class RunUserLacksAccess(Forbidden):
         )
 
 
+class UnnameableRunUser(ValueError):
+    """A user named to run an automation who does not exist, is inactive, or is not one the user making the change may see.
+
+    The three are refused alike, so that the refusal tells nothing about users of other organisations;
+    an interface reports it against the field naming the user (`run-as` in the API).
+    """
+
+
+class AssignedRunUserLacksAccess(Forbidden):
+    """An edit refused because the user it names for the automation to run as could not run it, as every run would then be refused.
+
+    The refusal says why (see `run_user_problem`), and leaves it to the interface to say that nothing was changed.
+    """
+
+    def __init__(self, refusal: str):
+        super().__init__(refusal)
+        self.refusal = refusal
+
+
 def describe_run_user(user_id: int | None) -> str:
     """Name the user whom an automation runs as, the way refusals and the audit log name them."""
     from flexmeasures.data.models.user import User
@@ -3423,6 +3442,27 @@ def _take_over_runs(automation: Automation) -> list[str]:
     return _set_run_user(automation, _current_user_id())
 
 
+def _change_run_user(
+    automation: Automation, run_as_editor: bool, run_as_user_id: int | None
+) -> list[str]:
+    """Make the user making a change, or the named user, the one whom the automation runs as, if either was asked for.
+
+    A named user is checked on the edited automation, so against what it computes from now on.
+
+    :returns: a list of (human-readable) changes; empty if nothing changed.
+    :raises AssignedRunUserLacksAccess: if the named user could not run the automation.
+    """
+    if run_as_editor:
+        return _take_over_runs(automation)
+    if run_as_user_id is None:
+        return []
+    changes = _set_run_user(automation, run_as_user_id)
+    problem = run_user_problem(automation, named=True)
+    if problem is not None:
+        raise AssignedRunUserLacksAccess(problem)
+    return changes
+
+
 def _set_run_user(automation: Automation, user_id: int) -> list[str]:
     """Make the given user the one whom the automation runs as.
 
@@ -3458,14 +3498,25 @@ def _validate_automation_edit(
             "Only a user making the change can have the automation run as them."
         )
     if run_as_user_id is not None:
-        if check_permissions or run_as_editor:
+        if run_as_editor:
             raise ValueError(
-                "Only the CLI, which is trusted, can have the automation run as someone else."
+                "Name either the user to run the automation as, or have it run as you, not both."
             )
         run_as_user = db.session.get(User, run_as_user_id)
-        if run_as_user is None or not run_as_user.active:
-            raise ValueError(
-                f"User {run_as_user_id} is missing or inactive, so the automation cannot run as them."
+        # A user whom the editor may not see is refused alike, so that the refusal tells nothing about them.
+        if (
+            run_as_user is None
+            or not run_as_user.active
+            or (check_permissions and not _current_user_may_see_user(run_as_user))
+        ):
+            # The CLI sees every user, so for it the refusal can be precise.
+            why = (
+                "does not exist, is inactive or is not one you may name"
+                if check_permissions
+                else "is missing or inactive"
+            )
+            raise UnnameableRunUser(
+                f"User {run_as_user_id} {why}, so the automation cannot run as them."
             )
     # Taking over the runs alone validates the current definition, as the sensors it names are then checked against someone else.
     if not run_as_editor and all(
@@ -3482,26 +3533,47 @@ def _validate_automation_edit(
         source=source,
         check_permissions=check_permissions,
     )
-    if check_permissions and not run_as_editor:
+    # A newly named run user is checked once the edit is applied (see `update_automation`), so the current one need not pass.
+    if check_permissions and not run_as_editor and run_as_user_id is None:
         _check_run_user_access(automation, prepared)
     return prepared
 
 
-def user_may_change_monitoring(user, asset) -> bool:
-    """Tell whether the user may switch the monitoring of the asset's automations on or off.
+def _current_user_may_see_user(user) -> bool:
+    """Tell whether the user making a change may see the given user, as the users listing would show them."""
+    from flask_security import current_user
 
-    Switching it off silences the digest for whoever receives it, so it is up to admins:
-    the host's admins, and the account-admins of the organisation owning the asset.
-    Members and consultants may not, although they may manage the automations otherwise.
+    from flexmeasures.data.automations import user_has_permission
+
+    return user_has_permission(current_user, user, "read")
+
+
+def user_administers_automations(user, asset) -> bool:
+    """Tell whether the user may make the decisions about the asset's automations that are up to admins.
+
+    These are switching their monitoring on or off, which silences the digest for whoever receives it,
+    and choosing someone else for an automation to run as, whose access its runs then use without them choosing to take it over.
+    They are up to the host's admins, the account-admins of the organisation owning the asset,
+    and the consultants of its consultancy, who may already create and update things in that organisation, users included.
+    Members may not, although they may manage the automations otherwise.
     """
-    from flexmeasures.auth.policy import ACCOUNT_ADMIN_ROLE, user_has_admin_access
+    from flexmeasures.auth.policy import (
+        ACCOUNT_ADMIN_ROLE,
+        CONSULTANT_ROLE,
+        user_has_admin_access,
+    )
 
     if user_has_admin_access(user, "update"):
         return True
+    if asset.account_id is None:
+        return False
+    if user.account_id == asset.account_id and user.has_role(ACCOUNT_ADMIN_ROLE):
+        return True
+    consultancy_id = asset.owner.consultancy_account_id
     return (
-        asset.account_id is not None
-        and user.account_id == asset.account_id
-        and user.has_role(ACCOUNT_ADMIN_ROLE)
+        consultancy_id is not None
+        and user.account_id == consultancy_id
+        and user.has_role(CONSULTANT_ROLE)
     )
 
 
@@ -3541,21 +3613,29 @@ def update_automation(
     who stays the same, so that nobody's access widens without them knowing.
     Set `run_as_editor` as well to make the user making the change the one whom the automation runs as, instead;
     the sensors of the (edited) definition are then checked against that user's access only.
-    The CLI, which is trusted, can instead name the user to run as, with `run_as_user_id`;
-    whether that user may run the automation is up to the caller to check (see `run_user_problem`).
+    Or name another user to run as, with `run_as_user_id`: the CLI, which is trusted, may name anyone,
+    while a user making the change may only name a user they may see, and naming themselves is taking over;
+    whether they may choose for someone else at all is up to the caller to check (see `user_administers_automations`).
+    The edited automation is then checked against the access of the named user, as the CLI did before (see `run_user_problem`).
 
     An audit log record is added to the asset.
+    When an edit is refused, the caller rolls the session back, as some changes may already be made.
 
     :param dependencies:        the automations whose runs this automation's runs wait for, replacing the ones it had; None leaves them as they are.
     :param check_permissions:   whether to check the change against the user making it (see above),
                                 including that they may read the upstream automations named in `dependencies`.
     :returns: a list of (human-readable) changes; empty if nothing changed.
     :raises marshmallow.ValidationError: if the new definition, or the dependencies, are not possible.
+    :raises ValueError: if the named user is missing, inactive, or not one the user making the change may see.
+    :raises AssignedRunUserLacksAccess: if the named user could not run the edited automation.
     :raises werkzeug.exceptions.Forbidden: if a sensor, or the named data source, is not accessible to the user,
                                            or a sensor is not accessible to the user whom the automation runs as.
     """
     from flexmeasures.data.models.audit_log import AssetAuditLog
 
+    # Naming yourself is taking the runs over, which needs no admin, and is checked against your own access only.
+    if check_permissions and run_as_user_id == _current_user_id():
+        run_as_editor, run_as_user_id = True, None
     # Check everything before changing anything, so that a refused update leaves the automation as it was.
     if dependencies is not None:
         validate_automation_dependencies(
@@ -3601,10 +3681,7 @@ def update_automation(
         definition_changes = _apply_automation_edit(automation, prepared)
         changes.extend(definition_changes)
         new_revision = bool(definition_changes)
-    if run_as_editor:
-        changes.extend(_take_over_runs(automation))
-    if run_as_user_id is not None:
-        changes.extend(_set_run_user(automation, run_as_user_id))
+    changes.extend(_change_run_user(automation, run_as_editor, run_as_user_id))
     if reset_cursor or new_revision:
         # A new revision keeps the durable runs of the old and the new schedule (or definition) apart,
         # even where they fall on the same scheduled UTC time.
@@ -3877,10 +3954,12 @@ def check_run_access(
         )
 
 
-def run_user_problem(automation: Automation) -> str | None:
+def run_user_problem(automation: Automation, named: bool = False) -> str | None:
     """Say why the user whom an automation runs as could not run it, as every run would be refused, or None if they could.
 
     The answer says nothing about how to take the runs over, which is up to the interface asking.
+    For a user just named to run it (`named`), whom it does not run as once the edit is refused,
+    the answer speaks of that user alone, e.g. "Ann (user 4) does not have 'read' permission on sensor 10."
     """
     from flexmeasures.data.automations import RunsRefused
 
@@ -3889,7 +3968,7 @@ def run_user_problem(automation: Automation) -> str | None:
     except AutomationSensorsUnknown as exc:
         return str(exc)
     except RunsRefused as exc:
-        return exc.refusal
+        return exc.user_problem if named else exc.refusal
     return None
 
 
