@@ -137,3 +137,26 @@ def test_search_annotations_by_belief_time(db, setup_annotations):
         all_annotations = obj.search_annotations()
         all_contents = {a.content for a in all_annotations}
         assert {"Dutch new year", "Recorded later", "Recorded earlier"} <= all_contents
+
+
+def test_prepare_annotations_for_chart_stacks_annotations_with_the_same_end():
+    """Annotations ending at the same time become one, starting at the earliest start and listing all contents."""
+    from flexmeasures.data.services.annotations import prepare_annotations_for_chart
+
+    end = pd.Timestamp("2020-01-02 00:00+01")
+    df = pd.DataFrame(
+        {
+            "start": [
+                pd.Timestamp("2020-01-01 12:00+01"),
+                pd.Timestamp("2020-01-01 00:00+01"),
+            ],
+            "end": [end, end],
+            "belief_time": [pd.Timestamp("2019-12-01 00:00+01")] * 2,
+            "content": ["Later start", "Earlier start"],
+        }
+    )
+    stacked = prepare_annotations_for_chart(df)
+    assert len(stacked) == 1
+    assert stacked["start"].iloc[0] == pd.Timestamp("2020-01-01 00:00+01")
+    assert stacked["end"].iloc[0] == end
+    assert stacked["content"].iloc[0] == ["Earlier start", "Later start"]

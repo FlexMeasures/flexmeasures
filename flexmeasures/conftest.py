@@ -879,7 +879,7 @@ def add_market_prices_common(
     time_slots = initialize_index(
         start=pd.Timestamp("2015-01-01").tz_localize("Europe/Amsterdam"),
         end=pd.Timestamp("2015-01-02").tz_localize("Europe/Amsterdam"),
-        resolution="1H",
+        resolution="1h",
     )
     seed(42)  # ensure same results over different test runs
     add_beliefs(
@@ -906,7 +906,7 @@ def add_market_prices_common(
     time_slots = initialize_index(
         start=pd.Timestamp("2015-01-02").tz_localize("Europe/Amsterdam"),
         end=pd.Timestamp("2015-01-03").tz_localize("Europe/Amsterdam"),
-        resolution="1H",
+        resolution="1h",
     )
     add_beliefs(
         db=db,
@@ -920,7 +920,7 @@ def add_market_prices_common(
     time_slots = initialize_index(
         start=pd.Timestamp("2015-01-03").tz_localize("Europe/Amsterdam"),
         end=pd.Timestamp("2015-01-04").tz_localize("Europe/Amsterdam"),
-        resolution="1H",
+        resolution="1h",
     )
 
     # consumption prices
@@ -945,7 +945,7 @@ def add_market_prices_common(
     time_slots = initialize_index(
         start=pd.Timestamp("2016-01-01").tz_localize("Europe/Amsterdam"),
         end=pd.Timestamp("2016-01-03").tz_localize("Europe/Amsterdam"),
-        resolution="1H",
+        resolution="1h",
     )
     values_today = [
         random() * (1 + np.sin(x * 2 * np.pi / 24)) for x in range(len(time_slots))
