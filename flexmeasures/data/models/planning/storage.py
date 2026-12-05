@@ -4051,6 +4051,9 @@ class StorageScheduler(MetaStorageScheduler):
 
         Two kinks are returned: the price kink at zero, where the production price is below the consumption price or at or below zero,
         and the capacity kink, where the plan sits at the site capacity (within the float tolerance).
+        A site capacity is a kink whether it is hard or breach-priced (soft), since the cost jumps by the breach price where the connection crosses it.
+        Where the plan breaches a soft capacity on purpose, the capacity kink is still at that capacity.
+        Where both a hard and a soft capacity bind, the capacity kink is at the hard one.
         A plan held just below the capacity by a device's operation modes is not at the capacity kink; it may still be at the price kink.
         """
         n = len(ems_schedule[0])
@@ -4058,9 +4061,26 @@ class StorageScheduler(MetaStorageScheduler):
         # Per-commodity energy prices, as embedded in the net-energy commitments.
         consumption_prices = {}
         production_prices = {}
+        # Per-commodity soft site capacities, as embedded in the breach commitments, NaN where breaching them costs nothing.
+        soft_consumption_capacities = {}
+        soft_production_capacities = {}
         for c in commitments:
             name = getattr(c, "name", None)
-            if isinstance(name, str) and name.endswith(" net energy"):
+            if isinstance(name, str) and name.endswith(" all consumption breaches"):
+                commodity = name[: -len(" all consumption breaches")]
+                quantity = np.asarray(c.quantity, dtype=float)[:n]
+                price = np.asarray(c.upwards_deviation_price, dtype=float)[:n]
+                soft_consumption_capacities[commodity] = np.where(
+                    price > 0, quantity, np.nan
+                )
+            elif isinstance(name, str) and name.endswith(" all production breaches"):
+                commodity = name[: -len(" all production breaches")]
+                quantity = np.asarray(c.quantity, dtype=float)[:n]
+                price = np.asarray(c.downwards_deviation_price, dtype=float)[:n]
+                soft_production_capacities[commodity] = np.where(
+                    price < 0, quantity, np.nan
+                )
+            elif isinstance(name, str) and name.endswith(" net energy"):
                 commodity = name[: -len(" net energy")]
                 consumption_prices[commodity] = np.asarray(
                     c.upwards_deviation_price, dtype=float
@@ -4085,6 +4105,15 @@ class StorageScheduler(MetaStorageScheduler):
             if up is not None and down is not None:
                 production_cheaper = (down < up) & ~np.isclose(down, up)
                 price_kink[production_cheaper | (down <= 0)] = 0.0
+
+            # A soft capacity is a kink where the plan sits at it or beyond it, as the plan may breach it at a price.
+            soft_max = soft_consumption_capacities.get(commodity, np.full(n, np.nan))
+            soft_min = soft_production_capacities.get(commodity, np.full(n, np.nan))
+            with np.errstate(invalid="ignore"):
+                at_soft_max = ~np.isnan(soft_max) & (net >= soft_max - tolerance)
+                at_soft_min = ~np.isnan(soft_min) & (net <= soft_min + tolerance)
+            capacity_kink[at_soft_max] = soft_max[at_soft_max]
+            capacity_kink[at_soft_min] = soft_min[at_soft_min]
 
             for g, group_devices in enumerate(ems_constraint_groups):
                 if set(group_devices) != device_set:
@@ -4124,7 +4153,7 @@ class StorageScheduler(MetaStorageScheduler):
           the device could reach the power that balances the connection at it (regardless of its stock),
           and its band (see below) is more than a single point.
           The plan is at the kink when its connection power equals the intended power (within the float tolerance),
-          when it misses the kink only because of the device's operation modes (see :meth:`_mode_shaped_miss`), or when a capacity binds;
+          when it misses the kink only because of the device's operation modes (see :meth:`_mode_shaped_miss`), or when a capacity binds (hard, or breach-priced and met or breached);
           otherwise it is off the kink.
           A capacity kink out of the device's reach falls back to the price kink, where there is one.
           Shares in between are reserved for a later version.

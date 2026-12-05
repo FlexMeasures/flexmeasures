@@ -1173,3 +1173,177 @@ def test_no_reaction_rules_without_the_opt_in(app, db):
     )
     results = scheduler.compute()
     assert not [r for r in results if r["name"] == "reaction_rule"]
+
+
+def _hourly_kw_sensor(db, site, name: str, values_kw: list[float]) -> Sensor:
+    """A sensor on the site holding one hourly value per slot from START, in MW, given in kW.
+
+    A sensor made before (by the same test under another solver backend) is returned as is.
+    """
+    sensor = (
+        db.session.query(Sensor).filter_by(name=name, generic_asset=site).one_or_none()
+    )
+    if sensor is not None:
+        return sensor
+    sensor = Sensor(
+        name=name, generic_asset=site, unit="MW", event_resolution=RESOLUTION
+    )
+    db.session.add(sensor)
+    db.session.flush()
+    source = get_or_create_model(
+        DataSource, name="reaction test source", type="forecaster"
+    )
+    db.session.add_all(
+        TimedBelief(
+            sensor=sensor,
+            source=source,
+            event_start=START + i * RESOLUTION,
+            belief_time=START,
+            event_value=value / 1000,
+        )
+        for i, value in enumerate(values_kw)
+    )
+    db.session.commit()
+    return sensor
+
+
+def _curtailable_device(power: Sensor, forecast: Sensor, direction: str) -> dict:
+    """A device without a state of charge that may move anything between idle and its forecast, in the given direction.
+
+    For ``"production"`` it is PV that may produce up to its forecast, for ``"consumption"`` a load that may consume up to its forecast.
+    """
+    other = "consumption" if direction == "production" else "production"
+    return {
+        "sensor": power.id,
+        "power-capacity": "10 kW",
+        f"{other}-capacity": "0 kW",
+        f"{direction}-capacity": {"sensor": forecast.id},
+        "react": True,
+    }
+
+
+@pytest.mark.parametrize(
+    "direction, relax",
+    [
+        ("production", None),
+        ("production", False),
+        ("consumption", None),
+        ("consumption", False),
+    ],
+)
+def test_site_capacity_is_a_kink_whether_breach_priced_or_hard(
+    app, db, direction, relax
+):
+    """A site export (import) limit that the plan sits at is a capacity kink, whether it is breach-priced (the default) or hard.
+
+    One hourly slot (powers in kW, consumption positive), a 100 kW site power capacity,
+    and a 5 kW site production (consumption) capacity, breach-priced unless ``relax-site-capacity-constraints`` is false:
+
+    - production: PV may produce up to its forecast of 8 kW next to a 1 kW load, and feed-in pays (50/30 EUR/MWh),
+      so the PV curtails to 6 kW to hold the export at the 5 kW limit;
+    - consumption: a load may consume up to its forecast of 6 kW next to a 2 kW uncontrolled load, and consuming earns money (-20/-30 EUR/MWh),
+      so the load takes 3 kW to hold the import at the 5 kW limit.
+
+    In both, the plan sits at the limit, so the device reacts (react 1) against the uncontrolled forecast,
+    with the band from its forecast to idle, as at a binding hard capacity.
+    Applying the client rule then holds the connection at the limit, such as when the uncontrolled load drops (rises) by 2 kW.
+    """
+    sign = -1 if direction == "production" else 1
+    uncontrolled_kw, forecast_kw, plan_kw = (
+        (1, 8, -6) if direction == "production" else (2, 6, 3)
+    )
+    site, _, load_sensor, price_fields, end = _build_site(
+        db,
+        site_name=f"Reaction site (site {direction} capacity, relax {relax})",
+        consumption_prices=[50] if direction == "production" else [-20],
+        production_prices=[30] if direction == "production" else [-30],
+        load_kw=[uncontrolled_kw],
+        n_hours=1,
+    )
+    power = _hourly_kw_sensor(db, site, f"{direction} device power", [])
+    forecast = _hourly_kw_sensor(
+        db, site, f"{direction} device forecast", [forecast_kw]
+    )
+    flex_context_extra = {f"site-{direction}-capacity": "5 kW"}
+    if relax is not None:
+        flex_context_extra["relax-site-capacity-constraints"] = relax
+    data = _compute_reaction(
+        site,
+        None,
+        load_sensor,
+        price_fields,
+        end,
+        site_power_capacity="100 kW",
+        flex_model=[_curtailable_device(power, forecast, direction)],
+        flex_context_extra=flex_context_extra,
+    )[power.id]["data"]
+
+    np.testing.assert_allclose(data["p"], [plan_kw / 1000], atol=TOLERANCE)
+    np.testing.assert_allclose(
+        data["reference"], [uncontrolled_kw / 1000], atol=TOLERANCE
+    )
+    np.testing.assert_allclose(data["react"], [1], err_msg="react")
+    np.testing.assert_allclose(
+        data["band"].iloc[0], [sorted((0, sign * forecast_kw / 1000))], atol=TOLERANCE
+    )
+    _assert_bands_are_well_formed(data)
+
+    # The uncontrolled power moves 2 kW away from the limit, and 2 kW towards it: the device holds the connection at the limit.
+    row = data.iloc[0]
+    for deviation_kw in (-2 * sign, 2 * sign):
+        m_uncontrolled = (uncontrolled_kw + deviation_kw) / 1000
+        setpoint = _clip_to_band(
+            row["p"] - row["react"] * (m_uncontrolled - row["reference"]),
+            row["band"],
+            row["p"],
+        )
+        assert m_uncontrolled + setpoint == pytest.approx(sign * 0.005, abs=TOLERANCE)
+
+
+def test_planned_breach_of_a_site_capacity_holds_the_planned_connection_power(app, db):
+    """Where the plan breaches a breach-priced site limit on purpose, the limit is still the kink, and the device holds the planned connection power.
+
+    One hourly slot (powers in kW, consumption positive), with a 5 kW site consumption capacity whose breach is priced low,
+    so that consuming beyond it pays (-20/-30 EUR/MWh):
+    a load that may consume up to its forecast of 6 kW, next to a 2 kW uncontrolled load, takes all 6 kW, importing 8 kW.
+    The balancing power at the limit (3 kW) is within the load's reach, so it reacts (react 1) against the 2 kW forecast with the band (0, 6).
+    The client rule then keeps a rise of the uncontrolled load from adding to the breach, and lets the load take up a drop within its band.
+    """
+    site, _, load_sensor, price_fields, end = _build_site(
+        db,
+        site_name="Reaction site (planned site consumption breach)",
+        consumption_prices=[-20],
+        production_prices=[-30],
+        load_kw=[2],
+        n_hours=1,
+    )
+    power = _hourly_kw_sensor(db, site, "consumption device power", [])
+    forecast = _hourly_kw_sensor(db, site, "consumption device forecast", [6])
+    data = _compute_reaction(
+        site,
+        None,
+        load_sensor,
+        price_fields,
+        end,
+        site_power_capacity="100 kW",
+        flex_model=[_curtailable_device(power, forecast, "consumption")],
+        flex_context_extra={
+            "site-consumption-capacity": "5 kW",
+            "site-consumption-breach-price": "0.001 EUR/kW",
+        },
+    )[power.id]["data"]
+
+    np.testing.assert_allclose(data["p"], [0.006], atol=TOLERANCE)
+    np.testing.assert_allclose(data["reference"], [0.002], atol=TOLERANCE)
+    np.testing.assert_allclose(data["react"], [1], err_msg="react")
+    np.testing.assert_allclose(data["band"].iloc[0], [(0, 0.006)], atol=TOLERANCE)
+    _assert_bands_are_well_formed(data)
+
+    row = data.iloc[0]
+    m_uncontrolled = 0.003
+    setpoint = _clip_to_band(
+        row["p"] - row["react"] * (m_uncontrolled - row["reference"]),
+        row["band"],
+        row["p"],
+    )
+    assert m_uncontrolled + setpoint == pytest.approx(0.008, abs=TOLERANCE)
