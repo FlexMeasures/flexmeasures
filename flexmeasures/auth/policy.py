@@ -371,6 +371,14 @@ def check_consultancy_ancestor(user, principal: str) -> bool:
     return False
 
 
+def user_is_consultancy_ancestor_of(user, account) -> bool:
+    """True if the user's home account is a consultancy ancestor of the given account, at any depth."""
+    return any(
+        ancestor.id == user.account.id
+        for ancestor in account.get_consultancy_ancestors()
+    )
+
+
 def can_modify_role(  # noqa: C901
     user,
     roles_to_modify,
@@ -390,7 +398,7 @@ def can_modify_role(  # noqa: C901
     - consultant: can be added and removed by admins and account-admins (in same account);
       account-admins can only add it in an account with the Consultancy account role
     - account-member, account-reader, account-data-integrator: can be changed by admins, account-admins
-      of the user's account, and consultants of its consultancy account
+      of the user's account, and consultants of any of its consultancy accounts (at any depth in the chain)
 
     """
     roles = []
@@ -420,10 +428,8 @@ def can_modify_role(  # noqa: C901
             # admins and consultants can do this
             if user.has_role(ADMIN_ROLE):
                 continue
-            if (
-                modified_user.account.consultancy_account is not None
-                and user.has_role(CONSULTANT_ROLE)
-                and user.account.id == modified_user.account.consultancy_account.id
+            if user.has_role(CONSULTANT_ROLE) and user_is_consultancy_ancestor_of(
+                user, modified_user.account
             ):
                 continue
             return False
@@ -455,9 +461,8 @@ def can_modify_role(  # noqa: C901
                 and user.account.id == modified_user.account.id
             ):
                 continue
-            if (
-                user.has_role(CONSULTANT_ROLE)
-                and modified_user.account.consultancy_account_id == user.account.id
+            if user.has_role(CONSULTANT_ROLE) and user_is_consultancy_ancestor_of(
+                user, modified_user.account
             ):
                 continue
             return False

@@ -26,6 +26,14 @@ class MockAccount:
     def has_role(self, role):
         return role in self.account_roles
 
+    def get_consultancy_ancestors(self):
+        ancestors = []
+        current = self.consultancy_account
+        while current is not None:
+            ancestors.append(current)
+            current = current.consultancy_account
+        return ancestors
+
 
 class MockUser:
 

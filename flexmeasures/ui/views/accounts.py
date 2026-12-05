@@ -44,7 +44,7 @@ class AccountCrudUI(FlaskView):
             accessible_accounts = get_accounts()
         else:
             accessible_accounts = [current_user.account] + (
-                current_user.account.consultancy_client_accounts
+                current_user.account.get_all_client_accounts()
                 if "consultant" in current_user.roles
                 else []
             )

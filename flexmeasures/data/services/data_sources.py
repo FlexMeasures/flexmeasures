@@ -277,8 +277,9 @@ def get_readable_source_account_ids() -> list[int] | None:
         return None  # all sources
     readable_ids = [current_user.account_id]
     if current_user.has_role(CONSULTANT_ROLE):
-        for client_account in current_user.account.consultancy_client_accounts:
-            readable_ids.append(client_account.id)
+        readable_ids.extend(
+            client.id for client in current_user.account.get_all_client_accounts()
+        )
     return readable_ids
 
 
