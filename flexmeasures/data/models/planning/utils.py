@@ -206,21 +206,28 @@ def get_power_values(
     else:
         underlying_sensor = sensor
         source_filters = {}
-    bdf: tb.BeliefsDataFrame = TimedBelief.search(
-        underlying_sensor,
+    search_kwargs = dict(
         event_starts_after=query_window[0],
         event_ends_before=query_window[1],
         resolution=to_offset(resolution).freqstr,
         beliefs_before=beliefs_before,
         most_recent_beliefs_only=True,
         one_deterministic_belief_per_event=True,
-        **source_filters,
     )
+    bdf: tb.BeliefsDataFrame = TimedBelief.search(
+        underlying_sensor, **search_kwargs, **source_filters
+    )
+    index = initialize_index(query_window[0], query_window[1], resolution)
+    df = simplify_index(bdf).reindex(index)
+    if isinstance(sensor, SensorReference) and sensor.overriding_sources:
+        # Overriding beliefs replace what the filters selected, where they hold a value, whether or not they pass the filters.
+        overriding_bdf: tb.BeliefsDataFrame = TimedBelief.search(
+            underlying_sensor, **search_kwargs, source=sensor.overriding_sources
+        )
+        df = simplify_index(overriding_bdf).reindex(index).combine_first(df)
     if isinstance(sensor, SensorReference) and sensor.has_bounds:
         # Clean the readings in the sensor's own unit, before gaps are filled and units are converted.
-        bdf["event_value"] = sensor.apply_bounds(bdf["event_value"].to_numpy())
-    df = simplify_index(bdf)
-    df = df.reindex(initialize_index(query_window[0], query_window[1], resolution))
+        df["event_value"] = sensor.apply_bounds(df["event_value"].to_numpy())
     nan_values = df.isnull().values
     if nan_values.any() or df.empty:
         current_app.logger.warning(
