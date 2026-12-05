@@ -121,7 +121,7 @@ The accepted format is a dictionary with a graph title followed by a plot contai
 As long as no graphs have been chosen for an asset, its `sensors_to_show` is not set (`null`), and two of its sensors are shown as suggested graphs: in one graph if they share a unit, or in a graph each if not.
 The "Edit Graphs" dialogue then starts from these suggested graphs, and only saves them once you edit them.
 An empty list (`[]`), which you get by removing every graph and saving, shows no graphs.
-Set `sensors_to_show` to `null` through the API to go back to suggested graphs.
+To go back to suggested graphs, click "Use suggested graphs" under the graphs in the "Edit Graphs" dialogue, or set `sensors_to_show` to `null` through the API.
 
 
 Showing daily KPIs

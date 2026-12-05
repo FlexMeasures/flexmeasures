@@ -341,7 +341,10 @@ def test_graphs_page_preserves_saved_y_axis_setting_in_editor(
 def test_graphs_page_starts_editor_from_suggested_graphs_when_none_are_chosen(
     db, client, setup_assets, as_admin, sensors_to_show, stored
 ):
-    """The graph editor starts from the suggested graphs (marked as such) only when sensors_to_show is not set, and does not save them unedited."""
+    """The graph editor starts from the suggested graphs (marked as such) only when sensors_to_show is not set, and does not save them unedited.
+
+    Once graphs have been chosen, it offers to go back to suggested graphs.
+    """
     asset = setup_assets["wind-asset-1"]
     asset.sensors_to_show = sensors_to_show
     db.session.commit()
@@ -362,6 +365,8 @@ def test_graphs_page_starts_editor_from_suggested_graphs_when_none_are_chosen(
     )
     assert b"if (graphsAreSuggested) {" in page.data
     assert b"Nothing to save: these graphs are suggested." in page.data
+    # the subtle option to go back to suggested graphs shows only once graphs have been chosen
+    assert (b'id="useSuggestedGraphsBtn"' in page.data) == (sensors_to_show is not None)
 
 
 def test_add_asset(db, client, setup_assets, as_admin):

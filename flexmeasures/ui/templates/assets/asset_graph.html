@@ -278,6 +278,13 @@
                             </button>
 
                             <div id="graphList" class="row"></div>
+                            {% if asset.sensors_to_show is not none %}
+                            <button type="button" id="useSuggestedGraphsBtn"
+                                class="btn btn-link btn-sm p-0 mt-2 text-secondary text-decoration-none small opacity-75"
+                                title="Forget the chosen graphs, so this asset shows suggested graphs again">
+                                Use suggested graphs
+                            </button>
+                            {% endif %}
                         </div>
 
                         <div class="col">
@@ -528,6 +535,30 @@
             }
             await updateAssetSensorsToShow();
         };
+        // Only rendered once graphs have been chosen: unsets sensors_to_show, so the asset shows suggested graphs again.
+        const useSuggestedGraphsBtn = document.getElementById("useSuggestedGraphsBtn");
+        if (useSuggestedGraphsBtn) {
+            useSuggestedGraphsBtn.onclick = async function () {
+                if (!confirm("Forget the chosen graphs, and show suggested graphs for this asset?")) {
+                    return;
+                }
+                const response = await fetch(apiBasePath + "/api/v3_0/assets/{{ asset.id }}", {
+                    method: "PATCH",
+                    headers: {
+                        "Content-Type": "application/json",
+                    },
+                    body: JSON.stringify({ sensors_to_show: null }),
+                });
+                if (!response.ok) {
+                    const errorData = await response.json();
+                    const errorMessage = errorData?.message?.json || errorData?.error || response.statusText;
+                    showToast(`Failed to update the asset: ${errorMessage}`, "error");
+                    return;
+                }
+                // Reload, so the page and this dialogue start from the suggested graphs.
+                window.location.reload();
+            };
+        }
         addPlotBtn.onclick = async function () {
             if (activeCard()) {
                 const index = parseInt(activeCard().id.split("_")[1]);
