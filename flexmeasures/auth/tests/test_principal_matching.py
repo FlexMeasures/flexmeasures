@@ -275,3 +275,26 @@ def test_can_modify_role_denies_unexplicit_role_changes(
     db, setup_roles_users, mock_user, modified_user, roles_to_modify
 ):
     assert can_modify_role(mock_user, roles_to_modify, modified_user) is False
+
+
+def test_consultant_can_modify_roles_at_any_depth_in_the_consultancy_chain():
+    top = MockAccount(1, ["Consultancy"])
+    mid = MockAccount(2, ["Consultancy"], consultancy_account=top)
+    leaf = MockAccount(3, [], consultancy_account=mid)
+    consultant = MockUser(19, "Tester", ["consultant"], top)
+    leaf_user = MockUser(20, "Leaf user", ["account-admin"], leaf)
+
+    # two levels down: the top consultancy's consultant may manage the leaf account's users
+    assert can_modify_role(
+        consultant, [SimpleNamespace(name="account-admin")], leaf_user
+    )
+    assert can_modify_role(
+        consultant, [SimpleNamespace(name="account-member")], leaf_user
+    )
+
+    # a user of an unrelated account is not a consultancy ancestor
+    other = MockAccount(9, [])
+    other_user = MockUser(21, "Other user", ["account-member"], other)
+    assert not can_modify_role(
+        consultant, [SimpleNamespace(name="account-member")], other_user
+    )

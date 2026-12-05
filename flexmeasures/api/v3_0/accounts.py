@@ -390,7 +390,10 @@ class AccountAPI(FlaskView):
         # Prevent consultancy cycles: the new consultancy must not be the account
         # itself or one of its current client accounts (at any depth).
         new_consultancy_id = account_data.get("consultancy_account_id")
-        if new_consultancy_id is not None and new_consultancy_id != account.consultancy_account_id:
+        if (
+            new_consultancy_id is not None
+            and new_consultancy_id != account.consultancy_account_id
+        ):
             new_consultancy = db.session.get(Account, new_consultancy_id)
             if new_consultancy is not None and (
                 new_consultancy.id == account.id
