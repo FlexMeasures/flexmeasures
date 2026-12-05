@@ -120,6 +120,10 @@ class AuthModelMixin(object):
             <context>:<identification>.
 
         Supported contexts are user and account IDs, as well as user and account roles. All of them feature in the example above.
+        There is also ``consultancy-ancestor-of:<account_id>``, which matches users whose home account is a consultancy
+        ancestor of the given account at any depth (e.g. ``consultancy-ancestor-of:5`` matches users of the consultancy of
+        Account 5, but also users of that consultancy's own consultancy). This lets consultants work in client accounts
+        of their clients, not just in their direct clients.
 
         Iterable principal descriptors should be treated as follows:
         - a list contains OR-connected items, which can be principal or tuples of principals (one of the items in the list is sufficient to grant the permission)
@@ -293,6 +297,7 @@ def user_matches_principals(user, principals: PRINCIPALS_TYPE) -> bool:
                     or check_user_role(user, principal)
                     or check_account_membership(user, principal)
                     or check_account_role(user, principal)
+                    or check_consultancy_ancestor(user, principal)
                 )
                 for principal in matchable_principals
             ]
@@ -338,6 +343,31 @@ def check_account_role(user, principal: str) -> bool:
         account_role = principal.split("account-role:")[1]
         if user.account.has_role(account_role):
             return True
+    return False
+
+
+def check_consultancy_ancestor(user, principal: str) -> bool:
+    """Match ``consultancy-ancestor-of:<account_id>``.
+
+    True if the user's home account is a consultancy ancestor of the given account at any depth:
+    the account's own consultancy, that consultancy's consultancy, and so on.
+    """
+    if principal.startswith("consultancy-ancestor-of:"):
+        account_id = principal.split("consultancy-ancestor-of:")[1]
+        if not account_id.isdigit():
+            current_app.logger.warning(
+                f"Cannot match principal for account ID {account_id} ― no digit."
+            )
+            return False
+        from flexmeasures.data.models.user import Account
+
+        account = current_app.db.session.get(Account, int(account_id))
+        if account is None:
+            return False
+        return any(
+            ancestor.id == user.account.id
+            for ancestor in account.get_consultancy_ancestors()
+        )
     return False
 
 

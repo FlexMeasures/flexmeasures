@@ -263,12 +263,34 @@ class Account(db.Model, AuthModelMixin):
             select(func.count()).where(User.account_id == self.id)
         ).scalar_one_or_none()
 
+    def get_consultancy_ancestors(self) -> list[Account]:
+        """Get all consultancy accounts above this one, nearest first.
+
+        Walks up the consultancy chain, so it returns the direct consultancy, its consultancy, and so on.
+        The walk is cycle-safe: a consultancy loop is cut off at the first repeated account.
+        """
+        ancestors = []
+        seen_ids = {self.id}
+        ancestor = self.consultancy_account
+        while ancestor is not None and ancestor.id not in seen_ids:
+            ancestors.append(ancestor)
+            seen_ids.add(ancestor.id)
+            ancestor = ancestor.consultancy_account
+        return ancestors
+
     def get_all_client_accounts(self) -> list[Account]:
-        """Get all consultancy client accounts for this account, recursively."""
+        """Get all consultancy client accounts for this account, recursively.
+
+        The walk is cycle-safe: a consultancy loop is cut off at the first repeated account.
+        """
         all_clients = []
+        seen_ids = {self.id}
 
         def _get_clients(account: Account):
             for client in account.consultancy_client_accounts:
+                if client.id in seen_ids:
+                    continue
+                seen_ids.add(client.id)
                 all_clients.append(client)
                 _get_clients(client)
 
