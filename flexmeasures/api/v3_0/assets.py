@@ -140,6 +140,7 @@ from flexmeasures.data.schemas.sensors import (
 )
 from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.utils import get_downsample_function_and_value
+from flexmeasures.utils.time_utils import with_epoch_milliseconds
 
 asset_type_schema = AssetTypeSchema()
 asset_schema = AssetSchema()
@@ -430,7 +431,7 @@ class AssetJobsQuerySchema(Schema):
         load_default=None,
         validate=validate.OneOf(ASSET_JOB_QUEUES),
         metadata={
-            "description": "Only list the jobs of this queue: forecasting, scheduling or reporting.",
+            "description": "Only list the jobs of this queue: forecasting, scheduling, reporting or ingestion.",
         },
     )
 
@@ -1501,7 +1502,7 @@ class AssetAPI(FlaskView):
         # Return JSON records
         df = df.reset_index()
         df["source"] = df["source"].astype(str)
-        return json_text_response(df.to_json(orient="records"))
+        return json_text_response(with_epoch_milliseconds(df).to_json(orient="records"))
 
     @route("/<id>/auditlog")
     @use_kwargs(
@@ -2909,8 +2910,10 @@ class AssetAPI(FlaskView):
             Pass `include-child-assets=false` to list only the jobs of the asset itself and of its own sensors.
             Only the assets below it which you may read are included.
             Each job names the asset it happened on, in `asset_id` and `asset_name`.
+            Each job also says in `can_rerun` whether you may re-run it now with [POST /api/v3_0/jobs/<uuid>/rerun](#/Jobs/post_api_v3_0_jobs__uuid__rerun), which requires it to have failed.
 
-            Pass `queue` to only list the jobs of one queue: `forecasting`, `scheduling` or `reporting`.
+            Pass `queue` to only list the jobs of one queue: `forecasting`, `scheduling`, `reporting` or `ingestion`.
+            The `ingestion` queue holds sensor data uploads and, by default, the jobs of automations defined by plugins.
             On a paginated response, `num-records` still counts all jobs, and `filtered-records` counts the jobs of that queue.
           security:
             - ApiKeyAuth: []
@@ -2983,6 +2986,7 @@ class AssetAPI(FlaskView):
                             enqueued_at: "2023-10-01T00:00:00"
                             created_via: API
                             metadata_hash: abc123
+                            can_rerun: false
                         redis-connection-err: null
             400:
               description: INVALID_REQUEST, REQUIRED_INFO_MISSING, UNEXPECTED_PARAMS

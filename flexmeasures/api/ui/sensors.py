@@ -28,6 +28,7 @@ from flexmeasures.data.schemas.charts import (
     describe_sensor_chart_types,
 )
 from flexmeasures.data.services.annotations import prepare_annotations_for_chart
+from flexmeasures.utils.time_utils import with_epoch_milliseconds
 from flexmeasures.ui.utils.view_utils import set_session_variables
 
 
@@ -264,7 +265,7 @@ class SensorAPI(FlaskView):
         # Return JSON records
         df = df.reset_index()
         df["source"] = df["source"].astype(str)
-        return json_text_response(df.to_json(orient="records"))
+        return json_text_response(with_epoch_milliseconds(df).to_json(orient="records"))
 
     @route("/<id>", strict_slashes=False)
     @use_kwargs(

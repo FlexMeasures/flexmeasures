@@ -33,7 +33,7 @@ def test_get_status_data_recorded_ahead_of_its_knowledge_time(
     event_starts = initialize_index(
         start=pd.Timestamp("2016-01-05").tz_localize("Europe/Amsterdam"),
         end=pd.Timestamp("2016-01-06").tz_localize("Europe/Amsterdam"),
-        resolution="1H",
+        resolution="1h",
     )
     fresh_db.session.add_all(
         [
@@ -113,7 +113,7 @@ def test_get_status_unknown_source_type(
     event_starts = initialize_index(
         start=pd.Timestamp("2016-01-05").tz_localize("Europe/Amsterdam"),
         end=pd.Timestamp("2016-01-06").tz_localize("Europe/Amsterdam"),
-        resolution="1H",
+        resolution="1h",
     )
     fresh_db.session.add_all(
         [
