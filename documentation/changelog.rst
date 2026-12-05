@@ -7,7 +7,7 @@ FlexMeasures Changelog
 v1.2.0 | December xx, 2026
 ============================
 
-.. warning:: Python 3.10 is no longer supported. Upgrade to Python 3.11 or 3.12 before upgrading FlexMeasures.
+.. warning:: Python 3.10 is no longer supported. Upgrade to Python 3.11 or newer (3.11 to 3.14 are supported) before upgrading FlexMeasures.
 
 .. warning:: Upgrading to this version requires running ``flexmeasures db upgrade`` (you can create a backup first with ``flexmeasures db-ops dump``).
              The migrations add automation dependencies, rename the automation's ``schedule_revision`` to ``revision``, flag automations as critical or not monitored,
@@ -38,6 +38,7 @@ New features
 
 Infrastructure / Support
 -------------------------
+* Support Python 3.13 and 3.14 [see `PR #2962 <https://www.github.com/FlexMeasures/flexmeasures/pull/2962>`_]
 * Upgrade to pandas 3 (pandas 2 remains supported), with daily data still following local calendar days across DST changes [see `PR #2955 <https://www.github.com/FlexMeasures/flexmeasures/pull/2955>`_ and `PR #2932 <https://www.github.com/FlexMeasures/flexmeasures/pull/2932>`_]
 * A plugin which registers no Blueprint is no longer dropped before its other registrations run, so a plugin can exist only to register automation types, data generators or critical-automation-failure hooks [see `PR #2856 <https://www.github.com/FlexMeasures/flexmeasures/pull/2856>`_]
 * ``StorageScheduler`` now also stores a ``commodity_costs`` breakdown in the job's ``scheduler_info``, for schedules with several commodities or a commodity other than electricity [see `PR #2448 <https://www.github.com/FlexMeasures/flexmeasures/pull/2448>`_]
