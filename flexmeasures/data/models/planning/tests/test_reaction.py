@@ -728,16 +728,17 @@ def test_idle_plan_with_a_surplus(app, db, soc_maxima, expected_react, expected_
         np.testing.assert_allclose(row["reference"], -0.0012, atol=TOLERANCE)
 
 
-def test_plan_just_below_the_fuse_holds_the_price_kink(app, db):
-    """A plan that the modes keep less than a step below the fuse is not at the capacity kink; it holds the price kink.
+def test_plan_just_below_the_fuse_defends_the_fuse(app, db):
+    """A plan that the modes keep less than a step below the fuse is not at the capacity kink, but the fuse within the charger's reach is defended.
 
     A one-phase connection of 5.75 kW, 2 kW of surplus sun, feed-in below import, and a charger (idle or 1.4 to 7.4 kW)
     that must hold 13 kWh after two hours. Import is cheaper in the first hour, so the charger takes its full 7.4 kW then
     (importing 5.4 kW, 0.35 kW below the fuse) and the remaining 5.6 kW in the second hour.
     Balancing the connection at the fuse would take 7.75 kW, beyond the charger's reach, but balancing it at zero takes 2 kW:
-    the first slot holds the price kink, against the forecast.
-    Its plan imports 5.4 kW, off the kink and at the charger's limit, so the side of the band at or above the plan is a point and it does not react;
-    were the plan taken to be at the capacity kink, the slot would react with every range the target leaves feasible.
+    the first slot holds the price kink, against the forecast, and its plan imports 5.4 kW, off the kink and at the charger's limit.
+    The side of the band at or above the plan is a point, but the fuse is 0.35 kW above the plan,
+    closer than the 1.8 kW the target still lets the charger give up, so the slot reacts with every range the target leaves feasible,
+    and 0.5 kW less sun than forecast lowers the setpoint to 6.9 kW instead of blowing the fuse.
     The second slot's range is pinned by the target, so it does not react.
     """
     site, battery_power, load_sensor, price_fields, end = _build_site(
@@ -768,12 +769,17 @@ def test_plan_just_below_the_fuse_holds_the_price_kink(app, db):
     np.testing.assert_allclose(
         data["p"], [0.0074, 0.0056], atol=TOLERANCE, err_msg="plan"
     )
-    np.testing.assert_allclose(data["react"], [0, 0], err_msg="react")
+    np.testing.assert_allclose(data["react"], [1, 0], err_msg="react")
     np.testing.assert_allclose(
         data["reference"], -0.002, atol=TOLERANCE, err_msg="forecast"
     )
-    np.testing.assert_allclose(data["band"].iloc[0], [(0.0074, 0.0074)], atol=TOLERANCE)
+    np.testing.assert_allclose(data["band"].iloc[0], [(0.0056, 0.0074)], atol=TOLERANCE)
     np.testing.assert_allclose(data["band"].iloc[1], [(0.0056, 0.0056)], atol=TOLERANCE)
+    _assert_bands_are_well_formed(data)
+
+    (setpoint,) = _apply_the_chain([data.iloc[0]], 0.0005)
+    assert setpoint == pytest.approx(0.0069, abs=TOLERANCE)
+    assert -0.0015 + setpoint == pytest.approx(0.0054, abs=TOLERANCE)
 
 
 def test_off_the_kink_at_the_power_limit_follows_the_plan(app, db):
@@ -1347,3 +1353,196 @@ def test_planned_breach_of_a_site_capacity_holds_the_planned_connection_power(ap
         row["p"],
     )
     assert m_uncontrolled + setpoint == pytest.approx(0.008, abs=TOLERANCE)
+
+
+def _apply_the_chain(rows: list[pd.Series], deviation: float) -> list[float]:
+    """The client rule for reacting devices in series, in flex-model order, given each device's rule for one slot.
+
+    Each device absorbs what the devices before it could not:
+    it moves from its plan by the share its react gives of the deviation still left, within its band,
+    and passes on what its band could not take.
+    """
+    setpoints = []
+    for row in rows:
+        setpoint = _clip_to_band(
+            row["p"] - row["react"] * deviation, row["band"], row["p"]
+        )
+        deviation -= row["p"] - setpoint
+        setpoints.append(setpoint)
+    return setpoints
+
+
+def _site_near_its_import_limit(
+    db,
+    site_name: str,
+    soc_at_start_kwh: list[float],
+    site_power_capacity: str,
+    flex_context_extra: dict,
+) -> tuple[list[Sensor], dict[int, dict]]:
+    """Schedule a site that imports just below a site capacity in its first hour, and return its batteries and its reaction rules by sensor ID.
+
+    Two hourly slots (powers in kW, consumption positive), with feed-in below import (100 and 101 EUR/MWh against 10),
+    and an uncontrolled load of 1.5 kW, then 11 kW.
+    An EV (listed first, reacting) must charge 11 kWh in the first hour, so it charges at its 11 kW limit, and cannot discharge.
+    Each battery (5 kW, holding the given energy and room for 20 kWh) discharges into the dearer second hour first, as far as its power capacity allows,
+    and the rest into the first hour, so the first hour imports 12.5 kW minus what is left.
+    """
+    site, battery_power, load_sensor, price_fields, end = _build_site(
+        db,
+        site_name=site_name,
+        consumption_prices=[100, 101],
+        production_prices=[10, 10],
+        load_kw=[1.5, 11],
+        n_hours=2,
+    )
+    ev_power = _hourly_kw_sensor(db, site, "EV power", [])
+    batteries = [battery_power] + [
+        _hourly_kw_sensor(db, site, f"battery {b + 1} power", [])
+        for b in range(1, len(soc_at_start_kwh))
+    ]
+    ev = {
+        "sensor": ev_power.id,
+        "power-capacity": "11 kW",
+        "production-capacity": "0 kW",
+        "soc-at-start": "0 MWh",
+        "soc-min": "0 MWh",
+        "soc-max": "0.011 MWh",
+        "soc-targets": [
+            {"datetime": (START + RESOLUTION).isoformat(), "value": "0.011 MWh"}
+        ],
+        "react": True,
+    }
+    flex_model = [ev] + [
+        _battery_flex_model(
+            battery,
+            **{"power-capacity": "5 kW", "soc-at-start": f"{soc / 1000} MWh"},
+        )
+        for battery, soc in zip(batteries, soc_at_start_kwh)
+    ]
+    rules = _compute_reaction(
+        site,
+        None,
+        load_sensor,
+        price_fields,
+        end,
+        site_power_capacity=site_power_capacity,
+        flex_model=flex_model,
+        flex_context_extra=flex_context_extra,
+    )
+    np.testing.assert_allclose(
+        rules[ev_power.id]["data"]["p"].iloc[0], 0.011, atol=TOLERANCE, err_msg="EV"
+    )
+    np.testing.assert_allclose(rules[ev_power.id]["data"]["react"].iloc[0], 0)
+    return batteries, rules
+
+
+#: A breach-priced site import limit of 12 kW (site-power-capacity 17 kW), or a hard one.
+SITE_IMPORT_LIMITS = {
+    "breach-priced": ("17 kW", {"site-consumption-capacity": "12 kW"}),
+    "hard": ("12 kW", {}),
+}
+
+
+@pytest.mark.parametrize("limit", SITE_IMPORT_LIMITS)
+@pytest.mark.parametrize("battery_kwh, plan_kw", [(6.137, -1.137), (5.513, -0.513)])
+def test_site_capacity_within_reach_beyond_the_plan_is_defended(
+    app, db, limit, battery_kwh, plan_kw
+):
+    """A site import limit just above an off-kink plan, within a battery's reach, makes the battery hold the planned connection power both ways.
+
+    The first hour imports 12.5 kW minus the battery's discharge (see :func:`_site_near_its_import_limit`):
+    with 6.137 kWh, the battery discharges 1.137 kW then, importing 11.363 kW, 637 W below the 12 kW limit;
+    with 5.513 kWh, it discharges 0.513 kW, importing 11.987 kW, 13 W below it, outside the float tolerance.
+    The plan is off the price kink at zero, so without a limit nearby its band would keep only the side at or above the plan.
+    The limit is closer than the battery could still discharge (down to 5 kW), so its band also extends down to -5 kW, and it reacts.
+    A 2 kW rise of the uncontrolled load then keeps the site at its planned import, below the limit, and so does a 2 kW drop.
+    """
+    site_power_capacity, flex_context_extra = SITE_IMPORT_LIMITS[limit]
+    (battery,), rules = _site_near_its_import_limit(
+        db,
+        f"Reaction site (limit within reach, {limit}, {battery_kwh} kWh)",
+        [battery_kwh],
+        site_power_capacity,
+        flex_context_extra,
+    )
+    data = rules[battery.id]["data"]
+    np.testing.assert_allclose(data["p"].iloc[0], plan_kw / 1000, atol=TOLERANCE)
+    np.testing.assert_allclose(data["react"].iloc[0], 1, err_msg="react")
+    np.testing.assert_allclose(
+        data["reference"].iloc[0], 0.0015, atol=TOLERANCE, err_msg="forecast"
+    )
+    np.testing.assert_allclose(data["band"].iloc[0], [(-0.005, 0.005)], atol=TOLERANCE)
+    _assert_bands_are_well_formed(data)
+
+    planned_import = 0.0125 + plan_kw / 1000
+    row = data.iloc[0]
+    for deviation in (0.002, -0.002):
+        (setpoint,) = _apply_the_chain([row], deviation)
+        site_import = 0.0015 + deviation + 0.011 + setpoint
+        assert site_import == pytest.approx(planned_import, abs=TOLERANCE)
+        assert site_import <= 0.012 + TOLERANCE
+
+
+@pytest.mark.parametrize(
+    "site_power_capacity, flex_context_extra",
+    [
+        ("17 kW", {"site-consumption-capacity": "16 kW"}),
+        ("100 kW", {}),
+    ],
+    ids=["just out of reach", "far away"],
+)
+def test_site_capacity_out_of_reach_keeps_the_kink_side(
+    app, db, site_power_capacity, flex_context_extra
+):
+    """A site import limit further from the plan than the battery could still discharge leaves the band at the price kink's side.
+
+    The battery discharges 1.137 kW in the first hour, importing 11.363 kW (see :func:`_site_near_its_import_limit`).
+    A limit of 16 kW is 4.637 kW away, beyond the 3.863 kW the battery could still discharge, and one of 100 kW is far away,
+    so the band keeps only the side at or above the plan, as off the kink anywhere.
+    """
+    (battery,), rules = _site_near_its_import_limit(
+        db,
+        f"Reaction site (limit out of reach, {site_power_capacity})",
+        [6.137],
+        site_power_capacity,
+        flex_context_extra,
+    )
+    data = rules[battery.id]["data"]
+    np.testing.assert_allclose(data["p"].iloc[0], -0.001137, atol=TOLERANCE)
+    np.testing.assert_allclose(data["react"].iloc[0], 1, err_msg="react")
+    np.testing.assert_allclose(
+        data["band"].iloc[0], [(-0.001137, 0.005)], atol=TOLERANCE
+    )
+    _assert_bands_are_well_formed(data)
+
+
+@pytest.mark.parametrize("limit", SITE_IMPORT_LIMITS)
+def test_site_capacity_within_reach_is_defended_by_a_chain(app, db, limit):
+    """Two batteries in series defend a site import limit within their reach, the second taking over where the first's band runs out.
+
+    The first battery holds 6.137 kWh and the second 5 kWh (see :func:`_site_near_its_import_limit`):
+    both discharge 5 kW into the dearer second hour, so only the first discharges in the first hour, 1.137 kW, importing 11.363 kW.
+    The 12 kW limit is within each battery's reach, so both bands extend down to -5 kW, and both react.
+    A 5 kW rise of the uncontrolled load takes the first battery to its -5 kW end, absorbing 3.863 kW,
+    and the second absorbs the remaining 1.137 kW, so the site keeps its planned import, below the limit.
+    """
+    site_power_capacity, flex_context_extra = SITE_IMPORT_LIMITS[limit]
+    batteries, rules = _site_near_its_import_limit(
+        db,
+        f"Reaction site (limit within reach of a chain, {limit})",
+        [6.137, 5],
+        site_power_capacity,
+        flex_context_extra,
+    )
+    rows = [rules[battery.id]["data"].iloc[0] for battery in batteries]
+    np.testing.assert_allclose(
+        [row["p"] for row in rows], [-0.001137, 0], atol=TOLERANCE
+    )
+    np.testing.assert_allclose([row["react"] for row in rows], [1, 1])
+    for row in rows:
+        np.testing.assert_allclose(row["band"], [(-0.005, 0.005)], atol=TOLERANCE)
+
+    setpoints = _apply_the_chain(rows, 0.005)
+    np.testing.assert_allclose(setpoints, [-0.005, -0.001137], atol=TOLERANCE)
+    site_import = 0.0015 + 0.005 + 0.011 + sum(setpoints)
+    assert site_import == pytest.approx(0.011363, abs=TOLERANCE)

@@ -3983,6 +3983,36 @@ class StorageScheduler(MetaStorageScheduler):
                 return True
         return False
 
+    @staticmethod
+    def _guards_site_capacity(
+        ranges: list[tuple[float, float]],
+        p: float,
+        connection_power: float,
+        away_up: bool,
+        upper_capacity: float,
+        lower_capacity: float,
+    ) -> bool:
+        """Whether a device off the kink should defend a site capacity beyond the plan, keeping its whole band rather than just the kink's side.
+
+        That is the case when the site capacity in the direction away from the kink (the consumption capacity where the connection power is above the kink, the production capacity where it is below)
+        is closer to the planned connection power than the device could still move against a deviation in that direction, within its band.
+        The device then holds the planned connection power both ways, and so also absorbs deviations that would not have crossed the capacity.
+
+        :param ranges:           The device's band ranges, before cutting them to the kink's side.
+        :param p:                The device's planned power.
+        :param connection_power: The planned connection power.
+        :param away_up:          Whether the direction away from the kink is up (towards more consumption at the connection).
+        :param upper_capacity:   The nearest site capacity above, hard or breach-priced, NaN if there is none.
+        :param lower_capacity:   The nearest site capacity below, hard or breach-priced, NaN if there is none.
+        """
+        if away_up:
+            distance = upper_capacity - connection_power
+            room = p - ranges[0][0]
+        else:
+            distance = connection_power - lower_capacity
+            room = ranges[-1][1] - p
+        return bool(not np.isnan(distance) and distance < room)
+
     def _device_band_ranges(
         self,
         d: int,
@@ -4210,6 +4240,8 @@ class StorageScheduler(MetaStorageScheduler):
           Off the kink, the band only keeps the kink's side of the plan (the ranges at or above ``p`` where the connection power is above the intended power, at or below ``p`` where it is below),
           so the device absorbs deviations that would push the connection across the kink, and follows the plan against deviations that push it further away;
           where that leaves a single point, such as at the device's power limit, the device gets react 0.
+          Except where a site capacity (hard or breach-priced) lies beyond the plan, away from the kink, and within the device's reach (see :meth:`_guards_site_capacity`):
+          there the band keeps both sides, so the device holds the planned connection power both ways and defends the capacity.
           Whether and when the device changes mode is the controller's policy;
           a reacting device rounds a value that falls in a hole to the edge on the side of its current mode,
           which at the start of a slot is the plan's range, so the house as forecast returns the plan.
@@ -4297,6 +4329,18 @@ class StorageScheduler(MetaStorageScheduler):
         price_kink, capacity_kink = self._intended_connection_power(
             commodity_to_devices, ems_schedule, ems_constraints, commitments, tolerance
         )
+        # Per commodity, the nearest site capacity above and below the connection power, hard or breach-priced.
+        site_capacities = self._site_capacities(
+            commodity_to_devices, ems_constraints, commitments, len(ems_schedule), n
+        )
+        upper_capacity = {
+            c: np.fmin(caps["hard max"], caps["soft max"])
+            for c, caps in site_capacities.items()
+        }
+        lower_capacity = {
+            c: np.fmax(caps["hard min"], caps["soft min"])
+            for c, caps in site_capacities.items()
+        }
 
         entries = []
         for d in range(num_flexible):
@@ -4349,7 +4393,18 @@ class StorageScheduler(MetaStorageScheduler):
                     or mode_shaped_miss
                     or not np.isnan(kinks[0][t])
                 )
-                if not at_kink:
+                if not at_kink and not self._guards_site_capacity(
+                    ranges,
+                    float(p[t]),
+                    connection_power,
+                    away_up=connection_power > intended_power,
+                    upper_capacity=float(
+                        upper_capacity.get(commodity, np.full(n, np.nan))[t]
+                    ),
+                    lower_capacity=float(
+                        lower_capacity.get(commodity, np.full(n, np.nan))[t]
+                    ),
+                ):
                     # Off the kink, the band only keeps the kink's side of the plan:
                     # the device absorbs deviations that would push the connection across the kink, and follows the plan against deviations that push it further away.
                     kink_side = (
