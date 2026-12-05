@@ -202,7 +202,7 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
             f"account:{self.generic_asset.account_id}",
             (
                 (
-                    f"consultancy-ancestor-of:{self.generic_asset.owner.id}",
+                    f"consultancy-of:{self.generic_asset.owner.id}",
                     f"role:{CONSULTANT_ROLE}",
                 )
                 if self.generic_asset.owner is not None
@@ -216,7 +216,7 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
             ),
             (
                 (
-                    f"consultancy-ancestor-of:{self.generic_asset.owner.id}",
+                    f"consultancy-of:{self.generic_asset.owner.id}",
                     f"role:{CONSULTANT_ROLE}",
                 )
                 if self.generic_asset.owner is not None

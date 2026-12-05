@@ -356,7 +356,7 @@ class GenericAsset(db.Model, AuthModelMixin):
             f"account:{self.account_id}",
             (
                 (
-                    f"consultancy-ancestor-of:{self.owner.id}",
+                    f"consultancy-of:{self.owner.id}",
                     f"role:{CONSULTANT_ROLE}",
                 )
                 if self.owner is not None
@@ -372,7 +372,7 @@ class GenericAsset(db.Model, AuthModelMixin):
             (f"account:{self.account_id}", f"role:{ACCOUNT_ADMIN_ROLE}"),
             (
                 (
-                    f"consultancy-ancestor-of:{self.owner.id}",
+                    f"consultancy-of:{self.owner.id}",
                     f"role:{CONSULTANT_ROLE}",
                 )
                 if self.owner is not None

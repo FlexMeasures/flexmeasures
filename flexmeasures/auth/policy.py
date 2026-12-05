@@ -120,8 +120,8 @@ class AuthModelMixin(object):
             <context>:<identification>.
 
         Supported contexts are user and account IDs, as well as user and account roles. All of them feature in the example above.
-        There is also ``consultancy-ancestor-of:<account_id>``, which matches users whose home account is a consultancy
-        ancestor of the given account at any depth (e.g. ``consultancy-ancestor-of:5`` matches users of the consultancy of
+        There is also ``consultancy-of:<account_id>``, which matches users whose home account is a consultancy
+        ancestor of the given account at any depth (e.g. ``consultancy-of:5`` matches users of the consultancy of
         Account 5, but also users of that consultancy's own consultancy). This lets consultants work in client accounts
         of their clients, not just in their direct clients.
 
@@ -347,13 +347,13 @@ def check_account_role(user, principal: str) -> bool:
 
 
 def check_consultancy_ancestor(user, principal: str) -> bool:
-    """Match ``consultancy-ancestor-of:<account_id>``.
+    """Match ``consultancy-of:<account_id>``.
 
     True if the user's home account is a consultancy ancestor of the given account at any depth:
     the account's own consultancy, that consultancy's consultancy, and so on.
     """
-    if principal.startswith("consultancy-ancestor-of:"):
-        account_id = principal.split("consultancy-ancestor-of:")[1]
+    if principal.startswith("consultancy-of:"):
+        account_id = principal.split("consultancy-of:")[1]
         if not account_id.isdigit():
             current_app.logger.warning(
                 f"Cannot match principal for account ID {account_id} ― no digit."

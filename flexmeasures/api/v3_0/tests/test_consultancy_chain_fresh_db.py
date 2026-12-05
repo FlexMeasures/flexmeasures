@@ -1,7 +1,7 @@
 """
 Consultants can work in client accounts of their clients, at any depth in the consultancy chain.
 
-Row-level access follows the ``consultancy-ancestor-of:<account_id>`` principal, listings follow the
+Row-level access follows the ``consultancy-of:<account_id>`` principal, listings follow the
 recursive client walk, and a top-level consultancy can create new client accounts under a client
 that is itself a consultancy.
 """
@@ -65,7 +65,7 @@ def test_consultancy_ancestor_of_principal_matches_at_any_depth(
     prosumer = find_user_by_email("test_prosumer_user@seita.nl")
     client = _account(fresh_db, "Test ConsultancyClient Account")
 
-    principal = f"consultancy-ancestor-of:{level2_account.id}"
+    principal = f"consultancy-of:{level2_account.id}"
     # the home account is an ancestor, and the user has the consultant role
     assert user_matches_principals(consultant, (principal, f"role:{CONSULTANT_ROLE}"))
     # the ancestor matches, but the consultant role does not
@@ -78,7 +78,7 @@ def test_consultancy_ancestor_of_principal_matches_at_any_depth(
     # the direct client still matches
     assert user_matches_principals(
         consultant,
-        (f"consultancy-ancestor-of:{client.id}", f"role:{CONSULTANT_ROLE}"),
+        (f"consultancy-of:{client.id}", f"role:{CONSULTANT_ROLE}"),
     )
 
 

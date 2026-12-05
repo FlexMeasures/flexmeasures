@@ -140,7 +140,7 @@ class AuditLog(db.Model, AuthModelMixin):
                         f"user:{self.user_id}",
                         (f"account:{self.account_id}", f"role:{ACCOUNT_ADMIN_ROLE}"),
                         (
-                            f"consultancy-ancestor-of:{self.account_id}",
+                            f"consultancy-of:{self.account_id}",
                             f"role:{CONSULTANT_ROLE}",
                         ),
                     ],
@@ -170,7 +170,7 @@ class AuditLog(db.Model, AuthModelMixin):
                     "read": [
                         (f"account:{self.account_id}", f"role:{ACCOUNT_ADMIN_ROLE}"),
                         (
-                            f"consultancy-ancestor-of:{self.account_id}",
+                            f"consultancy-of:{self.account_id}",
                             f"role:{CONSULTANT_ROLE}",
                         ),
                     ],

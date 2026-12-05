@@ -149,7 +149,7 @@ class Account(db.Model, AuthModelMixin):
         """
 
         consultant_access = (
-            f"consultancy-ancestor-of:{self.id}",
+            f"consultancy-of:{self.id}",
             f"role:{CONSULTANT_ROLE}",
         )
         read_access = [f"account:{self.id}", consultant_access]
@@ -379,7 +379,7 @@ class User(db.Model, UserMixin, AuthModelMixin):
         Creation and deletion are left to site admins in CLI.
         """
         consultant_access = (
-            f"consultancy-ancestor-of:{self.account_id}",
+            f"consultancy-of:{self.account_id}",
             f"role:{CONSULTANT_ROLE}",
         )
         admin_access = [

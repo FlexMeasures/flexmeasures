@@ -175,7 +175,7 @@ def test_named_asset_and_sensor_acls_keep_existing_scopes():
     assert asset_acl["delete-data"] == asset_acl["delete"]
     assert asset_acl["delete-data"] == [
         ("account:10", f"role:{ACCOUNT_ADMIN_ROLE}"),
-        ("consultancy-ancestor-of:10", f"role:{CONSULTANT_ROLE}"),
+        ("consultancy-of:10", f"role:{CONSULTANT_ROLE}"),
     ]
 
     asset.__acl__ = lambda: asset_acl
