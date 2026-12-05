@@ -390,3 +390,177 @@ def test_the_template_list_reads_as_words_with_a_summary_on_hover(assert_js):
         eq("or says that none is chosen", page.templateChoiceLabel(""), "None: write the report definition myself");
     """
     )
+
+
+def test_create_refuses_same_unit_placeholders_picked_in_different_units(assert_js):
+    """A same-unit group whose sensors were picked in different units is refused at Create, naming the fields and units."""
+    assert_js(
+        page_js(
+            "startNewAutomation, showTemplateFields, filledInTemplate, reportTemplatesByName"
+        )
+        + f"""
+        const base = {json.dumps(CLIPPED_VALUES)};
+        const template = {{...base, form: {{...base.form, "same-unit": ["parameters.input[0].sensor", "parameters.output[0].sensor"]}}}};
+        page.reportTemplatesByName.set(template.name, template);
+        page.startNewAutomation();
+        const option = document.createElement("option");
+        option.value = template.name;
+        field("automationTemplate").appendChild(option);
+        field("automationTemplate").value = template.name;
+        page.showTemplateFields();
+
+        field("automationTemplatePlaceholder-0").value = "0";
+        field("automationTemplatePlaceholder-1").value = "15";
+        field("automationTemplatePlaceholder-2").dataset.sensorId = "37";
+        field("automationTemplatePlaceholder-2").dataset.sensorUnit = "kW";
+        field("automationTemplatePlaceholder-3").dataset.sensorId = "45";
+        field("automationTemplatePlaceholder-3").dataset.sensorUnit = "kWh";
+        let refusal = null;
+        try {{ page.filledInTemplate(template); }} catch (error) {{ refusal = error.message; }}
+        check("different units in one same-unit group are refused, naming both fields and units",
+              refusal !== null && refusal.includes("Input sensor: measurements (kW)")
+              && refusal.includes("Output sensor: clipped (kWh)"), refusal);
+
+        field("automationTemplatePlaceholder-3").dataset.sensorUnit = "kW";
+        let definition = null;
+        try {{ definition = page.filledInTemplate(template); }} catch (error) {{ refusal = error.message; }}
+        eq("one unit for the whole group passes, and the sensor id lands in the definition",
+           definition && definition.parameters.input[0].sensor, 37);
+    """
+    )
+
+
+def test_value_placeholders_are_validated_as_quantities_while_typing_and_at_create(
+    assert_js,
+):
+    """A value placeholder accepts a plain number or a quantity like 37.5 kW; malformed text is marked live and refused at Create."""
+    assert_js(
+        page_js(
+            "startNewAutomation, showTemplateFields, filledInTemplate, reportTemplatesByName, parseTemplateQuantity, validateTemplateValue"
+        )
+        + f"""
+        const template = {json.dumps(CLIPPED_VALUES)};
+        page.reportTemplatesByName.set(template.name, template);
+        page.startNewAutomation();
+        const option = document.createElement("option");
+        option.value = template.name;
+        field("automationTemplate").appendChild(option);
+        field("automationTemplate").value = template.name;
+        page.showTemplateFields();
+
+        eq("a plain number parses as a number", page.parseTemplateQuantity("15,5"), 15.5);
+        eq("a quantity keeps its unit", page.parseTemplateQuantity("37.5 kW"), "37.5 kW");
+        eq("text is refused", page.parseTemplateQuantity("abc"), null);
+
+        const upper = field("automationTemplatePlaceholder-1");
+        upper.value = "abc";
+        page.validateTemplateValue(upper);
+        check("malformed text is marked while typing", upper.classList.contains("is-invalid"), "not marked");
+        upper.value = "37.5 kW";
+        page.validateTemplateValue(upper);
+        check("a quantity clears the mark", !upper.classList.contains("is-invalid"), "still marked");
+
+        field("automationTemplatePlaceholder-0").value = "0";
+        field("automationTemplatePlaceholder-2").dataset.sensorId = "37";
+        field("automationTemplatePlaceholder-3").dataset.sensorId = "45";
+        const definition = page.filledInTemplate(template);
+        eq("the quantity lands in the definition as text", definition.config.transformations[0].kwargs.upper, "37.5 kW");
+
+        upper.value = "abc";
+        let refusal = null;
+        try {{ page.filledInTemplate(template); }} catch (error) {{ refusal = error.message; }}
+        check("at Create, malformed text is refused by its label",
+              refusal !== null && refusal.includes("Upper") && refusal.includes("quantity"), refusal);
+    """
+    )
+
+
+def test_template_help_text_renders_under_the_field(assert_js):
+    """A placeholder's help text (from the template's form.help) renders as form text under its field."""
+    assert_js(
+        page_js("startNewAutomation, showTemplateFields, reportTemplatesByName") + f"""
+        const base = {json.dumps(CLIPPED_VALUES)};
+        const template = {{...base, placeholders: base.placeholders.map(
+            (p, i) => i === 0 ? {{...p, help: "Lower bound of the valid range."}} : p)}};
+        page.reportTemplatesByName.set(template.name, template);
+        page.startNewAutomation();
+        const option = document.createElement("option");
+        option.value = template.name;
+        field("automationTemplate").appendChild(option);
+        field("automationTemplate").value = template.name;
+        page.showTemplateFields();
+        eq("the help text renders under the field",
+           document.querySelector('.template-placeholder[data-index="0"] .form-text')?.textContent,
+           "Lower bound of the valid range.");
+        check("a field without help has none",
+              !document.querySelector('.template-placeholder[data-index="1"] .form-text'), "shown");
+    """
+    )
+
+
+def test_a_draft_outlives_the_page_until_cleared_or_created(assert_js):
+    """A draft is stored for the next visit to the page, with its template, picked sensors, added inputs and weights, and forgotten once the form is emptied."""
+    assert_js(
+        page_js(
+            "startNewAutomation, showTemplateFields, addTemplateInput, setNewAutomationDraft, saveNewAutomationDraft, "
+            "savedNewAutomationDraft, restoreNewAutomationDraft, filledInTemplate, selectedReportTemplate, reportTemplatesByName"
+        )
+        + f"""
+        sessionStorage.clear();
+        const loaded = {json.dumps(AGGREGATE_SENSORS)};
+        page.reportTemplatesByName.set(loaded.name, loaded);
+        const option = document.createElement("option");
+        option.value = loaded.name;
+        field("automationTemplate").appendChild(option);
+
+        // Fill in a report from the template, with an added input weighed -1, a typed name and window, and a few other fields.
+        page.startNewAutomation();
+        field("automationTemplate").value = loaded.name;
+        page.showTemplateFields();
+        page.addTemplateInput();
+        const pick = (index, id, label) => {{
+            const input = field(`automationTemplatePlaceholder-${{index}}`);
+            input.value = label;
+            input.dataset.sensorId = id;
+            input.dataset.sensorUnit = "kW";
+        }};
+        pick(0, "11", "PV (11)");
+        pick(2, "20", "Total (20)");
+        pick(3, "13", "Battery (13)");
+        document.querySelector('.template-weight[data-input-name="part-3"]').value = "-1";
+        field("automationName").value = "Site balance";
+        field("automationTemplateEndOffset").value = "DB,1h";
+        field("automationCron").value = "15 6 * * *";
+        field("automationCritical").checked = true;
+        page.setNewAutomationDraft(true);
+        page.saveNewAutomationDraft();
+        const before = page.filledInTemplate(page.selectedReportTemplate(), {{allowUnfilled: true}});
+
+        // The page is left: what is in memory is gone, and a fresh form is all that is left of it.
+        page.startNewAutomation();
+        eq("a fresh form holds nothing of the draft", field("automationName").value, "");
+
+        page.restoreNewAutomationDraft(page.savedNewAutomationDraft());
+        eq("the template is chosen again", field("automationTemplate").value, loaded.name);
+        eq("the typed name stays, rather than the template's", field("automationName").value, "Site balance");
+        eq("the typed window stays, rather than the template's", field("automationTemplateEndOffset").value, "DB,1h");
+        eq("the other fields come back", [field("automationCron").value, field("automationCritical").checked], ["15 6 * * *", true]);
+        eq("a picked sensor shows its label", field("automationTemplatePlaceholder-3").value, "Battery (13)");
+        eq("an unpicked sensor stays empty", field("automationTemplatePlaceholder-1").dataset.sensorId, undefined);
+        eq("the report it adds up to is the same, added input and weight included",
+           page.filledInTemplate(page.selectedReportTemplate(), {{allowUnfilled: true}}), before);
+        check("a restored draft can be cleared", !field("newAutomationClear").classList.contains("d-none"), "hidden");
+
+        // A template that is no longer offered is left out, while the rest of the draft still comes back.
+        page.reportTemplatesByName.delete(loaded.name);
+        page.restoreNewAutomationDraft(page.savedNewAutomationDraft());
+        eq("without its template, the draft has no template", page.selectedReportTemplate(), null);
+        eq("but keeps the rest", field("automationName").value, "Site balance");
+
+        // Clearing the form, or creating the automation, ends the draft, which is then forgotten.
+        page.startNewAutomation();
+        page.saveNewAutomationDraft();
+        eq("an emptied form leaves no stored draft", page.savedNewAutomationDraft(), null);
+        sessionStorage.clear();
+    """
+    )

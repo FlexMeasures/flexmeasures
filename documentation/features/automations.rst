@@ -18,7 +18,8 @@ Creating an automation
 In the UI, the *New automation* button on the asset's *Automations* page opens a form for a new automation on that asset.
 It asks for the same things as the CLI below: a name, the type, the recurrence and its timezone, the task's parameters, and either an existing data source to reuse or the data generator and its configuration.
 The type starts as that of the tab in front, so the button on the *Reporting* tab starts a report.
-Closing the form keeps what was typed into it, and the button opens that draft again, until *Clear form* empties it.
+Closing the form keeps what was typed into it, and the button opens that draft again, until *Clear form* empties it or the automation is created.
+The draft also outlasts a reload or a visit to another page, for as long as the browser tab stays open, except for a picked data source.
 A report can also start from one of the :ref:`report_templates`, which leaves only its sensors and a few values to fill in.
 
 .. image:: https://github.com/FlexMeasures/screenshots/raw/main/screenshot_automation_new.png
@@ -453,6 +454,9 @@ Runs and retries
 ----------------
 
 Every scheduled run a runner picks up gets a record in the database, which outlives the jobs it creates (jobs in Redis expire).
+These records expire, too, though much later: once an hour, the runner deletes the runs that are older than their automation type's time-to-live (by default 14 days for ingestion, 90 days for scheduling and 60 days for other types).
+It always keeps the latest run of each automation, and a failure that monitoring has not reported yet.
+See :ref:`automation_dblogs_ttl`.
 The runner claims the run before doing any work, and the database allows only one record per automation, scheduled time and revision, so two runners started in the same minute cannot both execute it.
 A claim comes with a lease: while one runner holds a live lease on a run, no other runner touches it, and once that lease expires the run is up for grabs again, which is how a runner that died mid-queueing hands its work over.
 

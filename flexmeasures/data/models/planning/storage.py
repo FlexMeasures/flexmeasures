@@ -63,6 +63,7 @@ from flexmeasures.utils.calculations import (
 )
 from flexmeasures.utils.time_utils import get_max_planning_horizon
 from flexmeasures.utils.time_utils import determine_minimum_resampling_resolution
+from flexmeasures.utils.time_utils import to_calendar_offset
 from flexmeasures.utils.unit_utils import (
     ur,
     convert_units,
@@ -99,6 +100,33 @@ SCHEDULING_RESULT_KEY = "scheduling_result"
 #: The reaction directions that move a device's power up (consumption-up, production-down) or down (consumption-down, production-up).
 REACTION_DIRECTIONS_UP = {"consumption-up", "production-down"}
 REACTION_DIRECTIONS_DOWN = {"consumption-down", "production-up"}
+
+SOC_LOOKUP_STEPS = 4
+
+
+def soc_lookup_radius(
+    resolution: timedelta, slack_steps: int = SOC_LOOKUP_STEPS
+) -> timedelta:
+    """Return the time allowed on either side of the schedule start for an SoC reading."""
+    return slack_steps * resolution
+
+
+def nearest_soc_belief(
+    sensor: Sensor, start: datetime, lookup_radius: timedelta, **source_filters
+) -> pd.Series | None:
+    """Find the nearest deterministic SoC reading, favoring the later one on a tie."""
+    beliefs = sensor.search_beliefs(
+        event_starts_after=start - lookup_radius,
+        event_ends_before=start + lookup_radius,
+        one_deterministic_belief_per_event=True,
+        **source_filters,
+    )
+    if beliefs.empty:
+        return None
+    readings = beliefs.reset_index()
+    distances = (readings["event_start"] - pd.Timestamp(start)).abs()
+    nearest = readings[distances == distances.min()]
+    return nearest.loc[nearest["event_start"].idxmax()]
 
 
 class MetaStorageScheduler(Scheduler):
@@ -374,6 +402,8 @@ class MetaStorageScheduler(Scheduler):
                     soc_at_start[d0] = resolved_soc_at_start
             soc_targets[d0] = stock_model.get("soc_targets")
             soc_min[d0] = stock_model.get("soc_min")
+            if soc_min[d0] is None and soc_at_start[d0] is not None:
+                soc_min[d0] = default_soc_min(stock_model)
             soc_max[d0] = stock_model.get("soc_max")
             soc_minima[d0] = stock_model.get("soc_minima")
             soc_maxima[d0] = stock_model.get("soc_maxima")
@@ -1009,7 +1039,7 @@ class MetaStorageScheduler(Scheduler):
                     penalty = tiny_price_slope
                 else:
                     # Constant penalty
-                    penalty = tiny_price_slope.iloc[0][0]
+                    penalty = tiny_price_slope.iloc[0, 0]
                 commitment = StockCommitment(
                     name=f"prefer a full storage {d} sooner",
                     quantity=(soc_max[d] - soc_at_start[d])
@@ -1336,14 +1366,17 @@ class MetaStorageScheduler(Scheduler):
             # a reaction must not breach a limit the plan may breach at a price, so the band narrowing sees these.
             unrelaxed_soc_limits = (soc_targets[d], soc_maxima[d], soc_minima[d])
 
+            # The SoC breach prices of this device (those of its priority, if it names one, or else those of its commodity).
             soc_minima_breach_price = self._soc_breach_price(
                 commodity_contexts,
                 inventory.by_index(d).commodity,
+                flex_model[d],
                 "soc_minima_breach_price",
             )
             soc_maxima_breach_price = self._soc_breach_price(
                 commodity_contexts,
                 inventory.by_index(d).commodity,
+                flex_model[d],
                 "soc_maxima_breach_price",
             )
 
@@ -1644,7 +1677,7 @@ class MetaStorageScheduler(Scheduler):
             if len(all_stock_delta) > 0:
                 all_stock_delta = pd.concat(all_stock_delta, axis=1)
 
-                device_constraints[d]["stock delta"] = all_stock_delta.sum(1)
+                device_constraints[d]["stock delta"] = all_stock_delta.sum(axis=1)
                 device_constraints[d]["stock delta"] *= timedelta(hours=1) / resolution
 
             # Let the scheduler leave part of a forecast soc-usage or soc-gain unapplied, at a price,
@@ -1652,6 +1685,7 @@ class MetaStorageScheduler(Scheduler):
             soc_delta_breach_price = self._soc_breach_price(
                 commodity_contexts,
                 inventory.by_index(d).commodity,
+                flex_model[d],
                 "soc_delta_breach_price",
             )
             if (
@@ -2059,6 +2093,7 @@ class MetaStorageScheduler(Scheduler):
         self.device_inventory = DeviceInventory.from_flex_config(
             self.flex_model, self.flex_context, sensor=self.sensor
         )
+        self._validate_priorities()
 
     def _deserialize_flex_context(self):
         if isinstance(self.flex_context, dict):
@@ -2227,7 +2262,7 @@ class MetaStorageScheduler(Scheduler):
     def _soc_relaxation_user_enabled(self) -> bool:
         """Whether the user's own (serialized) flex-context already softens SoC constraints.
 
-        That is the case when any context defines a SoC breach price explicitly,
+        That is the case when any context defines a SoC breach price explicitly (also for one of its ``priorities``),
         sets ``relax-soc-constraints`` to ``True``, or leaves relaxation to the
         general ``relax-constraints`` flag (which defaults to ``True``).
         The top level only counts as a context when it serves as the electricity context,
@@ -2245,11 +2280,12 @@ class MetaStorageScheduler(Scheduler):
         else:
             return True
         for context in contexts:
-            if (
-                context.get("soc-minima-breach-price") is not None
-                or context.get("soc-maxima-breach-price") is not None
-            ):
-                return True
+            for priced in [context, *(context.get("priorities") or [])]:
+                if (
+                    priced.get("soc-minima-breach-price") is not None
+                    or priced.get("soc-maxima-breach-price") is not None
+                ):
+                    return True
             if context.get("relax-soc-constraints") is True:
                 return True
             if context.get("relax-soc-constraints") is None and context.get(
@@ -2259,16 +2295,63 @@ class MetaStorageScheduler(Scheduler):
         return False
 
     def _soc_breach_price(
-        self, commodity_contexts: dict[str, dict], commodity: str, field: str
+        self,
+        commodity_contexts: dict[str, dict],
+        commodity: str,
+        flex_model_d: dict,
+        field: str,
     ):
-        """Look up a SoC breach price for a device of the given commodity, in the context of that commodity.
+        """Look up a SoC breach price for a device, in the context of its commodity.
+
+        In order of precedence, the price comes from:
+
+        1. the device's priority, if its flex-model names one, and the ``priorities`` of the device's commodity context set the price for it,
+        2. the device's commodity context, which also holds the default breach prices, unless it keeps its SoC constraints hard.
 
         :param commodity_contexts:  The commodity contexts, as returned by `_get_commodity_contexts`.
         :param commodity:           The commodity of the device.
+        :param flex_model_d:        The flex-model of the device.
         :param field:               One of "soc_minima_breach_price", "soc_maxima_breach_price" and "soc_delta_breach_price".
         :returns:                   The breach price, or None if the SoC constraints stay hard.
         """
-        return commodity_contexts.get(commodity, self.flex_context).get(field)
+        commodity_context = commodity_contexts.get(commodity, self.flex_context)
+        priority = flex_model_d.get("priority")
+        if priority is not None:
+            for priority_context in commodity_context.get("priorities", []) or []:
+                if priority_context["priority"] != priority:
+                    continue
+                if priority_context.get(field) is not None:
+                    return priority_context[field]
+                break
+        return commodity_context.get(field)
+
+    def _validate_priorities(self):
+        """Check that each priority named in the flex-model is listed in the ``priorities`` of the device's commodity context.
+
+        A misspelled priority would otherwise silently fall back to the breach prices of the commodity context.
+        """
+        commodity_contexts = self._get_commodity_contexts()
+        for device in self.device_inventory.devices:
+            priority = (device.flex_model or {}).get("priority")
+            if priority is None:
+                continue
+            known_priorities = {
+                priority_context["priority"]
+                for priority_context in commodity_contexts.get(
+                    device.commodity, {}
+                ).get("priorities", [])
+                or []
+            }
+            if priority not in known_priorities:
+                listed = (
+                    f"Listed priorities: {sorted(known_priorities)}."
+                    if known_priorities
+                    else "It lists no `priorities`."
+                )
+                raise ValidationError(
+                    f"The flex-model names priority '{priority}', which is not listed in the `priorities` of the flex-context for {device.commodity}. {listed}",
+                    field_name="priority",
+                )
 
     def _soc_relaxation_applies_to(
         self, stock_key, sensor_d: Sensor | None = None
@@ -2355,7 +2438,7 @@ class MetaStorageScheduler(Scheduler):
         self.soc_at_start_datetimes[stock_key] = soc_datetime
 
     def _get_soc_lookup_radius(
-        self, sensor: Sensor | None = None, slack_steps: int = 4
+        self, sensor: Sensor | None = None, slack_steps: int = SOC_LOOKUP_STEPS
     ) -> timedelta:
         """Return the half-width of the SoC lookup interval.
 
@@ -2366,8 +2449,7 @@ class MetaStorageScheduler(Scheduler):
         resolution yields a 1-hour lookup radius.
 
         :param sensor:      Optional sensor whose resolution should be used.
-        :param slack_steps: Number of resolution steps accepted on either side of
-                            the schedule start.
+        :param slack_steps: Number of resolution steps accepted on either side of the schedule start.
         :returns:           Half-width of the SoC lookup interval.
         """
         resolution = self.resolution
@@ -2375,7 +2457,7 @@ class MetaStorageScheduler(Scheduler):
             resolution = sensor.event_resolution
         if resolution is None:
             resolution = self.default_resolution
-        return slack_steps * resolution
+        return soc_lookup_radius(resolution, slack_steps)
 
     def _get_soc_capacity_for_percent_conversion(
         self, flex_model: dict, sensor: Sensor | None = None
@@ -2456,37 +2538,28 @@ class MetaStorageScheduler(Scheduler):
             soc_sensor = state_of_charge_sensor
 
         lookup_radius = self._get_soc_lookup_radius(sensor)
-        beliefs = soc_sensor.search_beliefs(
-            event_starts_after=self.start - lookup_radius,
-            event_ends_before=self.start + lookup_radius,
-            one_deterministic_belief_per_event=True,
+        nearest_belief = nearest_soc_belief(
+            soc_sensor,
+            self.start,
+            lookup_radius,
             source_types=source_types,
             exclude_source_types=exclude_source_types,
             source=sources,
             source_account_ids=source_account_ids,
         )
-        if beliefs.empty:
+        if nearest_belief is None:
             raise ValueError(
                 f"No recent state-of-charge value found for sensor {soc_sensor.id} "
                 f"within {lookup_radius} of schedule start {self.start.isoformat()}."
             )
 
-        beliefs_df = beliefs.reset_index()
+        value = nearest_belief["event_value"]
         if isinstance(state_of_charge_sensor, SensorReference):
-            beliefs_df["event_value"] = state_of_charge_sensor.apply_bounds(
-                beliefs_df["event_value"].to_numpy()
-            )
-        beliefs_df["time_distance"] = (
-            beliefs_df["event_start"] - pd.Timestamp(self.start)
-        ).abs()
-        nearest_beliefs = beliefs_df[
-            beliefs_df["time_distance"] == beliefs_df["time_distance"].min()
-        ]
-        nearest_belief = nearest_beliefs.loc[nearest_beliefs["event_start"].idxmax()]
+            value = state_of_charge_sensor.apply_bounds(np.array([value]))[0]
         self._record_soc_at_start_datetime(soc_sensor.id, nearest_belief["event_start"])
 
         return self._convert_soc_value_to_mwh(
-            value=nearest_belief["event_value"],
+            value=value,
             from_unit=soc_sensor.unit,
             flex_model=flex_model,
             sensor=sensor,
@@ -2872,7 +2945,7 @@ class MetaStorageScheduler(Scheduler):
 
 
 class StorageScheduler(MetaStorageScheduler):
-    __version__ = "9"
+    __version__ = "10"
     __author__ = "Seita"
 
     @staticmethod
@@ -4377,14 +4450,14 @@ class StorageScheduler(MetaStorageScheduler):
         if self.resolution is None:
             storage_schedule = {
                 sensor: storage_schedule[sensor]
-                .resample(sensor.event_resolution)
+                .resample(to_calendar_offset(sensor.event_resolution))
                 .mean()
                 for sensor in storage_schedule.keys()
                 if sensor is not None
             }
             consumption_production_schedule = {
                 sensor: consumption_production_schedule[sensor]
-                .resample(sensor.event_resolution)
+                .resample(to_calendar_offset(sensor.event_resolution))
                 .mean()
                 for sensor in consumption_production_schedule.keys()
             }
@@ -4693,6 +4766,21 @@ def build_device_soc_values(
     ) - soc_at_start * (timedelta(hours=1) / resolution)
 
     return device_values
+
+
+def default_soc_min(stock_model: dict) -> float | None:
+    """Return the lower SoC bound to assume for a stock whose flex-model sets no ``soc-min``.
+
+    An energy stock cannot hold less than nothing, so its default lower bound is 0.
+    That reasoning only holds for energy (and shares of a capacity):
+    once fill levels may come in other units (see issue #2847), such as degrees Celsius for a freezer,
+    0 is no longer a physical boundary, and this function should return ``None`` for those units.
+    For now, all stocks are converted to MWh, so the default is always 0.
+
+    :param stock_model: The deserialized flex-model entry that holds the stock's SoC parameters.
+    :returns:           The default lower bound in the stock's unit (currently MWh), or ``None`` for no lower bound.
+    """
+    return 0.0
 
 
 def add_storage_constraints(

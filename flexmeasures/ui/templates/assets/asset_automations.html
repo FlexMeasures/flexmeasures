@@ -153,6 +153,9 @@
   .template-sensor-results .list-group-item {
     cursor: pointer;
   }
+  .automation-source-results .automation-source-misfit {
+    cursor: default;
+  }
   /* A data generator config can be wide, so it wraps rather than scrolling the modal sideways. */
   #automationSourceConfig {
     white-space: pre-wrap;
@@ -268,14 +271,22 @@ An active automation follows its cron recurrence in the timezone shown below. Th
                   <button type="button" class="btn btn-sm btn-outline-secondary" id="automationTemplateAddInput">Add input</button>
                   <button type="button" class="btn btn-sm btn-outline-secondary" id="automationTemplateRemoveInput" style="display: none">Remove the last added input</button>
                 </div>
+                <!-- The offset-chain syntax is not common knowledge, so both timing fields explain it on a help icon and link to the docs. -->
+                {% set timingOffsetHelp = 'An offset chain is applied left to right by apply_offset_chain(): pandas offset aliases such as <code>-1D</code>, plus the steps FlexMeasures adds, <code>DB</code> (day begin) and <code>HB</code> (hour begin). For example, <code>-1D,DB</code> to <code>DB</code> covers the previous local day. See <a href="https://flexmeasures.readthedocs.io/latest/features/automations.html#automation-timing">Timing each run</a> in the automations docs, and the <a href="https://pandas.pydata.org/pandas-docs/stable/user_guide/timeseries.html#offset-aliases">pandas offset aliases</a>.' %}
                 <div class="mb-3 uses-template" id="automationTemplateTiming" style="display: none">
                   <div class="row">
                     <div class="col">
-                      <label for="automationTemplateStartOffset" class="form-label">Start offset</label>
+                      <label for="automationTemplateStartOffset" class="form-label">Start offset
+                        <i class="fa fa-info-circle ps-2" data-bs-toggle="tooltip" data-bs-placement="right" data-bs-html="true"
+                         title="{{ timingOffsetHelp }}" style="font-size: 16px"></i>
+                      </label>
                       <input type="text" class="form-control" id="automationTemplateStartOffset">
                     </div>
                     <div class="col">
-                      <label for="automationTemplateEndOffset" class="form-label">End offset</label>
+                      <label for="automationTemplateEndOffset" class="form-label">End offset
+                        <i class="fa fa-info-circle ps-2" data-bs-toggle="tooltip" data-bs-placement="right" data-bs-html="true"
+                         title="{{ timingOffsetHelp }}" style="font-size: 16px"></i>
+                      </label>
                       <input type="text" class="form-control" id="automationTemplateEndOffset">
                     </div>
                   </div>
@@ -320,11 +331,11 @@ An active automation follows its cron recurrence in the timezone shown below. Th
                 <div class="mb-3 chooses-generator">
                   <label for="automationSourceSearch" class="form-label">Existing data source
                     <i class="fa fa-info-circle ps-2" data-bs-toggle="tooltip" data-bs-placement="right"
-                     title="Optional. Pick a data source to take its data generator and configuration from, instead of setting the two fields below. The automation then records what it computes under that same source, alongside the data it already holds." style="font-size: 16px"></i>
+                     title="Optional. Reuse the data generator and configuration of an existing data source, instead of setting the two fields below. The results are saved on the sensors named in the parameters, under that source or, where the data calls for another source type, under a matching source of the same data generator." style="font-size: 16px"></i>
                   </label>
                   <div class="input-group">
                     <input type="text" class="form-control" id="automationSourceSearch" autocomplete="off"
-                           placeholder="Search by id, name or data generator class ...">
+                           placeholder="Search by id, name or data generator ...">
                     <button type="button" class="btn btn-outline-secondary d-none" id="automationSourceClear">Clear</button>
                   </div>
                   <div class="list-group automation-source-results d-none" id="automationSourceResults"></div>
@@ -518,13 +529,13 @@ An active automation follows its cron recurrence in the timezone shown below. Th
              A hidden tab is disabled too, as Bootstrap's arrow keys, Home and End skip disabled tabs, not hidden ones. #}
           {% set shown_at_first = type_id in automation_types_shown_at_first %}
           <li class="nav-item{% if not shown_at_first %} d-none{% endif %}" role="presentation">
-            <button class="nav-link{% if loop.first %} active{% endif %}"{% if not shown_at_first %} disabled{% endif %} id="{{ type_id }}-tab" data-bs-toggle="tab" data-bs-target="#{{ type_id }}-tab-pane" type="button" role="tab" aria-controls="{{ type_id }}-tab-pane" aria-selected="{{ 'true' if loop.first else 'false' }}">{{ display_name }}</button>
+            <button class="nav-link{% if type_id == automation_type_open_at_first %} active{% endif %}"{% if not shown_at_first %} disabled{% endif %} id="{{ type_id }}-tab" data-bs-toggle="tab" data-bs-target="#{{ type_id }}-tab-pane" type="button" role="tab" aria-controls="{{ type_id }}-tab-pane" aria-selected="{{ 'true' if type_id == automation_type_open_at_first else 'false' }}">{{ display_name }} <span class="automation-count">({{ automation_counts_at_first.get(type_id, 0) }})</span></button>
           </li>
           {% endfor %}
         </ul>
         <div class="tab-content">
           {% for type_id in automation_types %}
-          <div class="tab-pane fade{% if loop.first %} show active{% endif %}" id="{{ type_id }}-tab-pane" role="tabpanel">
+          <div class="tab-pane fade{% if type_id == automation_type_open_at_first %} show active{% endif %}" id="{{ type_id }}-tab-pane" role="tabpanel">
             <div class="table-responsive">
               <table id="automationsTable-{{ type_id }}" class="table table-striped w-100"></table>
             </div>
@@ -538,7 +549,8 @@ An active automation follows its cron recurrence in the timezone shown below. Th
   </div>
 </div>
 
-<script>
+<script type="module">
+  import { errorWithRetryAfter } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
   const assetId = "{{ asset.id }}";
   // Jobs are counted from Redis, which keeps them for FLEXMEASURES_JOB_TTL and no longer.
   const jobRetention = "{{ config.FLEXMEASURES_JOB_TTL | naturalized_timedelta }}";
@@ -623,16 +635,21 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     return String(message);
   }
 
-  // Callers end the message with their own period, so the one a message may already end in is dropped.
+  // Trim the full stop from plain errors and retry times, since callers add their own.
   function automationAjaxErrorMessage(xhr) {
     const responseMessage = xhr.responseJSON?.message;
+    let message;
     if (typeof responseMessage === "string" && responseMessage) {
-      return responseMessage.replace(/\.+$/, "");
+      message = responseMessage;
+    } else if (responseMessage) {
+      message = readableApiMessage(responseMessage);
+    } else {
+      message = xhr.status ? `HTTP ${xhr.status}` : "unknown error";
     }
-    if (responseMessage) {
-      return readableApiMessage(responseMessage);
+    if (xhr.status === 429) {
+      return errorWithRetryAfter(message, xhr.getResponseHeader("Retry-After")).replace(/\.+$/, "");
     }
-    return xhr.status ? `HTTP ${xhr.status}` : "unknown error";
+    return typeof responseMessage === "string" ? message.replace(/\.+$/, "") : message;
   }
 
   function showAutomationsError(message) {
@@ -652,9 +669,14 @@ An active automation follows its cron recurrence in the timezone shown below. Th
   // A data source stores a data generator and the configuration it runs under, and the results computed under it are recorded on it,
   // so picking one here is an alternative to setting the two fields below by hand.
   // Forecast, report and plugin automations can name one: a schedule automation works its source out from the asset and the flex config on every run.
+  // A forecast or report automation picks sources by the data generator they store rather than by their type,
+  // as a reporter can save under a source of another type, such as a sum of forecasts under a forecaster-type source.
+  const DATA_GENERATOR_PER_AUTOMATION_TYPE = {
+    forecasting: "Forecaster",
+    reporting: "Reporter",
+  };
+  // A plugin type picks sources by the type its generator records under, filled in below.
   const SOURCE_TYPE_PER_AUTOMATION_TYPE = {
-    forecasting: "forecaster",
-    reporting: "reporter",
   };
   /* An example of what each type expects, shown in its empty fields,
      so they hint at the shape of a report when making a report, rather than at a forecast's whatever the type.
@@ -696,6 +718,10 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     const parameters = new URLSearchParams();
     // Every version of a source can be picked, so the listing is not collapsed to the latest one per generator.
     parameters.append("only_latest", "false");
+    const dataGenerator = DATA_GENERATOR_PER_AUTOMATION_TYPE[automationType];
+    if (dataGenerator) {
+      parameters.append("data-generator", dataGenerator);
+    }
     const sourceType = SOURCE_TYPE_PER_AUTOMATION_TYPE[automationType];
     if (sourceType) {
       parameters.append("type", sourceType);
@@ -713,24 +739,71 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     return `/api/v3_0/sources?${parameters.toString()}`;
   }
 
+  /* Sources whose type matches an automation type, but whose data generator runs under another one,
+     such as a sum of forecasts, which is saved under a forecaster-type source by a reporter.
+     They are listed greyed out, rather than left out, so that a user who sees their data does find their source, and learns why it does not fit. */
+  const MISFIT_SOURCES_PER_AUTOMATION_TYPE = {
+    forecasting: {
+      sourceType: "forecaster",
+      data: "forecasts",
+      dataGenerator: "Reporter",
+      generatorKind: "reporter",
+      fittingAutomationType: "reporting",
+    },
+  };
+
+  // The search for the sources an automation type cannot use, though their type suggests it can, or null for a type without such sources.
+  function misfitSourceSearchUrl(automationType, searchTerm) {
+    const misfit = MISFIT_SOURCES_PER_AUTOMATION_TYPE[automationType];
+    if (!misfit) {
+      return null;
+    }
+    const parameters = new URLSearchParams();
+    parameters.append("only_latest", "false");
+    parameters.append("type", misfit.sourceType);
+    parameters.append("data-generator", misfit.dataGenerator);
+    if (searchTerm) {
+      parameters.append("filter", searchTerm);
+    }
+    parameters.append("limit", String(MAX_SOURCE_RESULTS));
+    return `/api/v3_0/sources?${parameters.toString()}`;
+  }
+
+  // Why a source does not fit the automation type, in the words the API refuses it with (see `_source_refusal`).
+  function misfitSourceNote(source, automationType) {
+    const misfit = MISFIT_SOURCES_PER_AUTOMATION_TYPE[automationType];
+    return `Source ${source.id} is not a ${misfit.sourceType}, but a ${misfit.generatorKind} (${source.model})`
+      + ` computing ${misfit.data} from other ${misfit.data}, such as their sum.`
+      + ` To use this source, set the automation type to "${misfit.fittingAutomationType}".`;
+  }
+
   function sourceLabel(source) {
     return `${source.description || source.name} (data source ${source.id})`;
   }
 
-  function sourceResultsHtml(sources) {
-    if (!sources || !sources.length) {
-      return '<div class="list-group-item text-muted">No matching data sources.</div>';
-    }
-    const items = sources.slice(0, MAX_SOURCE_RESULTS).map(source =>
+  function sourceResultsHtml(sources, misfits = [], automationType = null) {
+    const items = (sources || []).slice(0, MAX_SOURCE_RESULTS).map(source =>
       `<button type="button" class="list-group-item list-group-item-action automation-source-option" data-source-id="${source.id}">
         ${esc(sourceLabel(source))}
       </button>`
     );
-    if (sources.length > MAX_SOURCE_RESULTS) {
+    if (sources && sources.length > MAX_SOURCE_RESULTS) {
       // The search asks for one source more than it shows, so this says that there are more, not how many.
       items.push(
         '<div class="list-group-item text-muted">More data sources match; narrow the search to see them.</div>'
       );
+    }
+    // Not a button, so it cannot be picked.
+    for (const source of misfits || []) {
+      items.push(
+        `<div class="list-group-item disabled automation-source-misfit" aria-disabled="true">
+          ${esc(sourceLabel(source))}
+          <div class="small">${esc(misfitSourceNote(source, automationType))}</div>
+        </div>`
+      );
+    }
+    if (!items.length) {
+      return '<div class="list-group-item text-muted">No matching data sources.</div>';
     }
     return items.join("");
   }
@@ -985,6 +1058,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
   function templatePlaceholderHtml(placeholder, index, template) {
     const id = `automationTemplatePlaceholder-${index}`;
     const label = `<label for="${id}" class="form-label">${esc(placeholder.label)}</label>`;
+    const help = placeholder.help ? `<div class="form-text">${esc(placeholder.help)}</div>` : "";
     if (placeholder.kind === "sensor") {
       const search = `<input type="text" class="form-control template-sensor-search" id="${id}" autocomplete="off"
                  placeholder="Search sensors by name or ID ...">`;
@@ -1001,12 +1075,14 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         : search;
       return `<div class="mb-3 template-placeholder" data-index="${index}"${inputName !== null ? ` data-input-name="${esc(inputName)}"` : ""}>
           ${label}
+          ${help}
           ${field}
           <div class="list-group template-sensor-results d-none"></div>
         </div>`;
     }
     return `<div class="mb-3 template-placeholder" data-index="${index}">
         ${label}
+        ${help}
         <input type="text" inputmode="decimal" class="form-control template-value" id="${id}" placeholder="A number, such as 0 or 37.5">
       </div>`;
   }
@@ -1096,6 +1172,53 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     return normalised !== "" && Number.isFinite(value) ? value : null;
   }
 
+  /* A quantity typed into a template value field, such as a bound: a plain number, or a number with a unit, as in 37.5 kW.
+     Returns the number for a plain number, the normalised "number unit" text for a quantity, or null if it reads as neither.
+     The server parses both with pint, so a bound may carry its own unit (review of #2797, requested change 2). */
+  function parseTemplateQuantity(text) {
+    const number = parseTemplateNumber(text);
+    if (number !== null) {
+      return number;
+    }
+    const match = /^\s*([+-]?(?:\d+(?:[.,]\d+)?|\.\d+)(?:[eE][+-]?\d+)?)\s+(\S.*)$/.exec(text);
+    if (!match || parseTemplateNumber(match[1]) === null) {
+      return null;
+    }
+    const unit = match[2].trim();
+    return /^[A-Za-z\u00b0%][A-Za-z0-9\u00b0%\/\^\.\- ]*$/.test(unit) ? `${parseTemplateNumber(match[1])} ${unit}` : null;
+  }
+
+  /* Mark a value placeholder field as invalid while its text is neither empty nor a parseable quantity. */
+  function validateTemplateValue(input) {
+    input.classList.toggle("is-invalid", Boolean(input.value.trim()) && parseTemplateQuantity(input.value) === null);
+  }
+
+  /* The path of a placeholder within its section, such as input[0].sensor, to match the keys a form block lists, such as parameters.input[*].sensor. */
+  function placeholderPath(location) {
+    return location.reduce((path, step) => path + (typeof step === "number" ? `[${step}]` : (path ? "." : "") + step), "");
+  }
+
+  /* The sensors picked for the placeholders of one same-unit group (the template's form["same-unit"] lists their keys),
+     and a line naming them and their units when they were picked in different units, else null.
+     A path that bypasses the sensor search, such as the JSON view or a reopened draft, cannot be relied on to keep the unit. */
+  function sameUnitMismatch(template) {
+    const group = (template.form?.["same-unit"] || []).map(key => key.replace(/\[\d+\]/g, "[*]"));
+    if (!group.length) {
+      return null;
+    }
+    const picked = template.placeholders
+      .map((placeholder, index) => [placeholder.section + "." + placeholderPath(placeholder.location).replace(/\[\d+\]/g, "[*]"), index])
+      .filter(([key]) => group.includes(key))
+      .map(([, index]) => {
+        const input = document.getElementById(`automationTemplatePlaceholder-${index}`);
+        return input?.dataset.sensorId ? { label: template.placeholders[index].label, unit: input.dataset.sensorUnit } : null;
+      })
+      .filter(Boolean);
+    return [...new Set(picked.map(p => p.unit))].length > 1
+      ? picked.map(p => `${p.label} (${p.unit})`).join(", ")
+      : null;
+  }
+
   function setAtLocation(content, location, value) {
     let parent = content;
     location.slice(0, -1).forEach(step => { parent = parent[step]; });
@@ -1119,7 +1242,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
       if (placeholder.kind === "sensor") {
         value = input?.dataset.sensorId ? Number(input.dataset.sensorId) : null;
       } else if (text) {
-        value = parseTemplateNumber(text);
+        value = parseTemplateQuantity(text);
         if (value === null) {
           notNumbers.push(placeholder.label);
         }
@@ -1144,7 +1267,11 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         throw new Error(`Fill in every field of the template: ${unfilled.join(", ")}.`);
       }
       if (notNumbers.length) {
-        throw new Error(`Type a number, such as 37.5, in: ${notNumbers.join(", ")}.`);
+        throw new Error(`Type a number or quantity, such as 37.5 or 37.5 kW, in: ${notNumbers.join(", ")}.`);
+      }
+      const mismatch = sameUnitMismatch(template);
+      if (mismatch) {
+        throw new Error(`Pick sensors in one unit for: ${mismatch}.`);
       }
     }
     // Only weights other than 1 are stored, as 1 is what an input without a weight counts for.
@@ -1272,6 +1399,118 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     $("#newAutomationClear").toggleClass("d-none", !isDraft);
   }
 
+  /* The draft also outlives the page, for as long as the browser tab stays open,
+     so that going to another page of the asset, or reloading this one, does not lose what was typed.
+     It is kept per asset in session storage, and holds what was typed or picked in the form,
+     except a picked data source, which closing the form lets go of as well. */
+  const NEW_AUTOMATION_DRAFT_KEY = `automationsPageNewAutomationDraft-${assetId}`;
+  const NEW_AUTOMATION_DRAFT_FIELDS = [
+    "automationName", "automationType", "automationCron", "automationTimezone",
+    "automationGenerator", "automationConfig", "automationParameters",
+    "automationTemplateStartOffset", "automationTemplateEndOffset",
+  ];
+  const NEW_AUTOMATION_DRAFT_BOXES = ["automationActive", "automationCritical", "automationMonitored", "automationAllowFailure"];
+
+  // What the creation form holds, as a plain object that can be stored and laid out again.
+  function newAutomationDraftValues() {
+    const template = selectedReportTemplate();
+    return {
+      fields: Object.fromEntries(NEW_AUTOMATION_DRAFT_FIELDS.map(id => [id, document.getElementById(id).value])),
+      boxes: Object.fromEntries(NEW_AUTOMATION_DRAFT_BOXES.map(id => [id, document.getElementById(id).checked])),
+      dependsOn: [...document.querySelectorAll("#automationDependsOn input:checked")].map(box => ({ automation: Number(box.value) })),
+      template: template === null ? null : {
+        name: $("#automationTemplate").val(),
+        addedInputs: template.placeholders.filter(placeholder => placeholder.added).length,
+        // Each field by the index of its placeholder, with a picked sensor's ID and unit along with the label shown for it.
+        placeholders: [...document.querySelectorAll("#automationTemplateFields .template-placeholder")].map(field => {
+          const input = field.querySelector(".template-sensor-search, .template-value");
+          return {
+            index: Number(field.dataset.index),
+            text: input.value,
+            sensorId: input.dataset.sensorId ?? null,
+            sensorUnit: input.dataset.sensorUnit ?? null,
+          };
+        }),
+        weights: Object.fromEntries([...document.querySelectorAll("#automationTemplateFields .template-weight")]
+          .map(weight => [weight.dataset.inputName, weight.value])),
+      },
+    };
+  }
+
+  // Store the draft, or forget a stored one once the form holds none, such as after Clear form or Create.
+  function saveNewAutomationDraft() {
+    try {
+      if (newAutomationDraft) {
+        sessionStorage.setItem(NEW_AUTOMATION_DRAFT_KEY, JSON.stringify(newAutomationDraftValues()));
+      } else {
+        sessionStorage.removeItem(NEW_AUTOMATION_DRAFT_KEY);
+      }
+    } catch (e) {
+      // Without session storage, the draft lasts as long as the page, as it did before.
+    }
+  }
+
+  function savedNewAutomationDraft() {
+    try {
+      const saved = sessionStorage.getItem(NEW_AUTOMATION_DRAFT_KEY);
+      return saved ? JSON.parse(saved) : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /* Lay a stored draft out in the creation form again, which then opens on it from the New automation button.
+     A template is chosen again before its fields are filled in, so that the template's own window and name make way for the ones in the draft.
+     A type or template no longer on offer is left out, and the rest of the draft is still filled in. */
+  function restoreNewAutomationDraft(draft) {
+    resetNewAutomationForm();
+    if (formOffersType(draft.fields.automationType)) {
+      $("#automationType").val(draft.fields.automationType);
+    }
+    showFieldsForType();
+    if (draft.template && $("#automationType").val() === "reporting" && reportTemplatesByName.has(draft.template.name)) {
+      $("#automationTemplate").val(draft.template.name);
+      showTemplateFields();
+      for (let added = 0; added < draft.template.addedInputs; added++) {
+        addTemplateInput();
+      }
+      for (const saved of draft.template.placeholders) {
+        const input = document.querySelector(
+          `#automationTemplateFields .template-placeholder[data-index="${saved.index}"] .template-sensor-search, ` +
+          `#automationTemplateFields .template-placeholder[data-index="${saved.index}"] .template-value`
+        );
+        if (!input) {
+          continue;
+        }
+        input.value = saved.text;
+        if (saved.sensorId !== null) {
+          input.dataset.sensorId = saved.sensorId;
+          input.dataset.sensorUnit = saved.sensorUnit ?? "";
+        }
+        if (input.classList.contains("template-value") && saved.text) {
+          validateTemplateValue(input);
+        }
+      }
+      for (const [inputName, weight] of Object.entries(draft.template.weights || {})) {
+        $(`#automationTemplateFields .template-weight[data-input-name="${CSS.escape(inputName)}"]`).val(weight);
+      }
+    }
+    for (const id of NEW_AUTOMATION_DRAFT_FIELDS.filter(id => id !== "automationType")) {
+      if (id in draft.fields) {
+        document.getElementById(id).value = draft.fields[id];
+      }
+    }
+    for (const [id, checked] of Object.entries(draft.boxes)) {
+      const box = document.getElementById(id);
+      // Someone who may not switch monitoring off keeps a monitored automation, as when copying one.
+      if (box && !box.disabled) {
+        box.checked = checked;
+      }
+    }
+    fillDependsOnPicker("#automationDependsOn", null, draft.dependsOn || []);
+    setNewAutomationDraft(true);
+  }
+
   /* Empty the creation form for a new automation of the type whose tab is in front, when the form offers that type,
      so that New automation on the Reporting tab starts a report. */
   function startNewAutomation() {
@@ -1328,7 +1567,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
       active: false,
       // Whether failures are worth hearing about is the original's call, and stays so for a variation on it.
       monitored: automation.monitored !== false,
-      sourceId: SOURCE_TYPE_PER_AUTOMATION_TYPE[automation.type] && sourceId ? sourceId : null,
+      sourceId: (DATA_GENERATOR_PER_AUTOMATION_TYPE[automation.type] || SOURCE_TYPE_PER_AUTOMATION_TYPE[automation.type]) && sourceId ? sourceId : null,
       // A copy computes from the same input as its original, so it waits for the same automations.
       dependsOn: automation["depends-on"] || [],
     };
@@ -2024,8 +2263,23 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     }
   }
 
+  /* Say on each tab how many automations its table lists, so what an asset has shows without opening every tab.
+     Unlike which tabs are shown, the count follows the monitoring filter, as it counts the rows the table holds. */
+  function showTabCounts() {
+    for (const automationType of AUTOMATION_TYPES) {
+      const count = document.getElementById(`${automationType}-tab`)?.querySelector(".automation-count");
+      if (count) {
+        const listed = lastListedAutomations.filter(
+          automation => automation.type === automationType && matchesMonitoringFilter(automation)
+        );
+        count.textContent = `(${listed.length})`;
+      }
+    }
+  }
+
   function renderAutomationsTables({ rebuild = false } = {}) {
     showTabsInUse();
+    showTabCounts();
     for (const automationType of AUTOMATION_TYPES) {
       $(`#automationsTable-${automationType}`).show();
       const ofThisType = lastListedAutomations.filter(
@@ -2351,6 +2605,9 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     $("#newAutomationButton").on("click", function () {
       if (!newAutomationDraft) {
         startNewAutomation();
+      } else {
+        // A draft laid out before the automations were listed names what it waits for by ID only, so the list is filled in afresh, keeping its ticks.
+        refillDependsOnPicker("#automationDependsOn", null);
       }
     });
     $("#newAutomationClear").on("click", () => startNewAutomation());
@@ -2517,6 +2774,14 @@ An active automation follows its cron recurrence in the timezone shown below. Th
             `Could not load the report templates: ${automationAjaxErrorMessage(xhr)}. The report can still be defined below.`
           );
         },
+        // A stored draft may have started from a template, so it is laid out once the templates are known, or known to be missing,
+        // unless something was already typed into the form in the meantime.
+        complete: function () {
+          const draft = savedNewAutomationDraft();
+          if (draft && !newAutomationDraft) {
+            restoreNewAutomationDraft(draft);
+          }
+        },
       });
     }
 
@@ -2565,6 +2830,11 @@ An active automation follows its cron recurrence in the timezone shown below. Th
       }, delayMs);
     }
 
+    // A value placeholder is validated while typing, so a malformed bound is marked before Create.
+    $(document).on("input", ".template-value", function () {
+      validateTemplateValue(this);
+    });
+
     $(document).on("input", ".template-sensor-search", function () {
       // Typing over a picked sensor starts a new search, so the field holds no sensor until one is picked again.
       delete this.dataset.sensorId;
@@ -2603,18 +2873,23 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     function searchSources(searchTerm, delayMs) {
       window.clearTimeout(sourceSearchTimer);
       sourceSearchTimer = window.setTimeout(function () {
-        $.ajax({
-          url: sourceSearchUrl($("#automationType").val(), searchTerm),
-          method: "GET",
-          success: function (res) {
-            $("#automationSourceResults").html(sourceResultsHtml(res.sources)).removeClass("d-none");
+        const automationType = $("#automationType").val();
+        const sourcesFound = Promise.resolve($.ajax({ url: sourceSearchUrl(automationType, searchTerm), method: "GET" }));
+        // The sources that do not fit are only there to explain themselves, so failing to find them leaves the list as it is.
+        const misfitUrl = misfitSourceSearchUrl(automationType, searchTerm);
+        const misfitsFound = misfitUrl
+          ? Promise.resolve($.ajax({ url: misfitUrl, method: "GET" })).then(res => res.sources, () => [])
+          : Promise.resolve([]);
+        Promise.all([sourcesFound, misfitsFound]).then(
+          function ([res, misfits]) {
+            $("#automationSourceResults").html(sourceResultsHtml(res.sources, misfits, automationType)).removeClass("d-none");
           },
-          error: function (xhr) {
+          function (xhr) {
             $("#automationSourceResults")
               .html(`<div class="list-group-item text-danger">Could not search data sources: ${esc(automationAjaxErrorMessage(xhr))}.</div>`)
               .removeClass("d-none");
           },
-        });
+        );
       }, delayMs);
     }
 
@@ -2661,7 +2936,12 @@ An active automation follows its cron recurrence in the timezone shown below. Th
 
     // A source picked and then left behind by closing the form would still disable the generator fields when the form is opened again,
     // with nothing on screen to say why, so the form opens on a clean slate.
-    $("#newAutomationModal").on("hidden.bs.modal", () => clearSelectedSource());
+    $("#newAutomationModal").on("hidden.bs.modal", () => {
+      clearSelectedSource();
+      saveNewAutomationDraft();
+    });
+    // Leaving the page or reloading it keeps the draft for when the page is back.
+    window.addEventListener("pagehide", () => saveNewAutomationDraft());
 
     // Create an automation
     $("#newAutomationForm").submit(function (event) {
@@ -2709,7 +2989,12 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         method: "POST",
         contentType: "application/json",
         data: JSON.stringify(automationData),
-        success: () => location.reload(),
+        success: function () {
+          // The automation is made, so the draft it came from is not kept for the reloaded page.
+          setNewAutomationDraft(false);
+          saveNewAutomationDraft();
+          location.reload();
+        },
         error: function (xhr) {
           $("#newAutomationErr").removeClass("d-none").text(apiError(xhr, "Could not create the automation."));
         },
