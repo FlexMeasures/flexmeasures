@@ -549,7 +549,8 @@ An active automation follows its cron recurrence in the timezone shown below. Th
   </div>
 </div>
 
-<script>
+<script type="module">
+  import { errorWithRetryAfter } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
   const assetId = "{{ asset.id }}";
   // Jobs are counted from Redis, which keeps them for FLEXMEASURES_JOB_TTL and no longer.
   const jobRetention = "{{ config.FLEXMEASURES_JOB_TTL | naturalized_timedelta }}";
@@ -634,16 +635,21 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     return String(message);
   }
 
-  // Callers end the message with their own period, so the one a message may already end in is dropped.
+  // Trim the full stop from plain errors and retry times, since callers add their own.
   function automationAjaxErrorMessage(xhr) {
     const responseMessage = xhr.responseJSON?.message;
+    let message;
     if (typeof responseMessage === "string" && responseMessage) {
-      return responseMessage.replace(/\.+$/, "");
+      message = responseMessage;
+    } else if (responseMessage) {
+      message = readableApiMessage(responseMessage);
+    } else {
+      message = xhr.status ? `HTTP ${xhr.status}` : "unknown error";
     }
-    if (responseMessage) {
-      return readableApiMessage(responseMessage);
+    if (xhr.status === 429) {
+      return errorWithRetryAfter(message, xhr.getResponseHeader("Retry-After")).replace(/\.+$/, "");
     }
-    return xhr.status ? `HTTP ${xhr.status}` : "unknown error";
+    return typeof responseMessage === "string" ? message.replace(/\.+$/, "") : message;
   }
 
   function showAutomationsError(message) {
