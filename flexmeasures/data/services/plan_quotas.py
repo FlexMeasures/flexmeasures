@@ -77,6 +77,26 @@ def get_plan_quota_warning(plan: Plan, usage: Mapping[str, int]) -> str:
     return "\n".join(warnings)
 
 
+def get_organisations_over_plan_quotas(
+    session: Session, plan: Plan, limits: Mapping[str, int]
+) -> list[str]:
+    """Name each organisation on the plan whose usage is above one of the given limits, one line per organisation and quota.
+
+    The limits are keyed by resource (users, assets or clients), so that a tightened plan can say whom it puts over a quota.
+    """
+    lines = []
+    for account in plan.accounts:
+        usage = get_plan_usage(session, account.id, *limits)
+        for resource, limit in limits.items():
+            if usage[resource] > limit:
+                label = QUOTAS[resource][0]
+                message = _quota_usage_message(
+                    "the plan", label, limit, usage[resource]
+                )
+                lines.append(f"{account.name} (ID: {account.id}): {message}")
+    return lines
+
+
 def _quota_error(label: str, limit: int, current: int) -> PlanQuotaExceeded:
     message = _quota_usage_message("This organisation's plan", label, limit, current)
     if limit == 0:

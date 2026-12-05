@@ -221,6 +221,31 @@ def test_edit_plan_clear_field(app, fresh_db):
     assert "Warning:" not in result.output
 
 
+def test_edit_plan_names_organisations_over_a_tightened_quota(
+    app, fresh_db, setup_accounts_fresh_db, setup_roles_users_fresh_db
+):
+    """Tightening a shared plan names only the organisations it puts above the new limit."""
+    from flexmeasures.cli.data_edit import edit_plan
+
+    plan = Plan(name="Shared", max_users=10)
+    prosumer = setup_accounts_fresh_db["Prosumer"]  # 3 active users
+    supplier = setup_accounts_fresh_db["Supplier"]  # 1 active user
+    prosumer.plan = plan
+    supplier.plan = plan
+    fresh_db.session.commit()
+
+    runner = app.test_cli_runner()
+    result = runner.invoke(edit_plan, ["--id", str(plan.id), "--max-users", "2"])
+
+    check_command_ran_without_error(result)
+    assert "organisations already on it immediately" in result.output
+    assert (
+        f"Warning: Test Prosumer Account (ID: {prosumer.id}): the plan allows at most 2 active users."
+        " The organisation has 3." in result.output
+    )
+    assert "Test Supplier Account" not in result.output
+
+
 @pytest.mark.parametrize("organisation_count", [0, 2])
 def test_edit_plan_audits_changes(app, fresh_db, organisation_count):
     from flexmeasures.cli.data_edit import edit_plan

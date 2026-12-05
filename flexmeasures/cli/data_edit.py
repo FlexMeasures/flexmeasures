@@ -37,6 +37,7 @@ from flexmeasures.data.services.automations import (
     update_automation,
 )
 from flexmeasures.data.services.generic_assets import cross_account_parent_warning
+from flexmeasures.data.services.plan_quotas import get_organisations_over_plan_quotas
 from flexmeasures.data.models.time_series import TimedBelief
 from flexmeasures.data.utils import save_to_db
 from flexmeasures.cli.utils import (
@@ -412,6 +413,12 @@ def edit_plan(
     }
     if tightened_quotas:
         warn_plan_quota_restrictions(editing=True)
+        new_limits = {
+            field.removeprefix("max_"): limit
+            for field, limit in tightened_quotas.items()
+        }
+        for line in get_organisations_over_plan_quotas(db.session, plan, new_limits):
+            click.secho(f"Warning: {line}", **MsgStyle.WARN)
     AuditLog.add_records_for_plan_update(plan, updates)
     for field, value in updates.items():
         setattr(plan, field, value)
