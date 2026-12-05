@@ -10,6 +10,7 @@ from rq import SimpleWorker
 from sqlalchemy import text
 
 from flexmeasures.data import db
+from flexmeasures.tests.utils import math_sqrt_error_message
 
 
 @pytest.fixture
@@ -61,10 +62,11 @@ def test_inspect_failed_job_uses_rq_result_exception_info(app, clean_job_redis):
     assert result.exit_code == 0, result.output
 
     output = result.output
+    message = math_sqrt_error_message()
     assert "Status       FAILED" in output
-    assert "Scheduling job failed with ValueError: math domain error." in output
+    assert f"Scheduling job failed with ValueError: {message}." in output
     assert "Exception Info:" in output
-    assert "ValueError: math domain error" in output
+    assert f"ValueError: {message}" in output
     assert "does not state why it failed" not in output
 
 
