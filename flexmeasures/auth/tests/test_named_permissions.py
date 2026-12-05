@@ -164,7 +164,7 @@ def test_new_permission_is_not_granted_to_existing_roles(monkeypatch):
 
 def test_named_asset_and_sensor_acls_keep_existing_scopes():
     owner = SimpleNamespace(
-        consultancy_account_id=20,
+        id=10,
         __acl__=lambda: {"read": ["account:10"]},
     )
     asset = SimpleNamespace(account_id=10, owner=owner)
@@ -175,7 +175,7 @@ def test_named_asset_and_sensor_acls_keep_existing_scopes():
     assert asset_acl["delete-data"] == asset_acl["delete"]
     assert asset_acl["delete-data"] == [
         ("account:10", f"role:{ACCOUNT_ADMIN_ROLE}"),
-        ("account:20", f"role:{CONSULTANT_ROLE}"),
+        ("consultancy-ancestor-of:10", f"role:{CONSULTANT_ROLE}"),
     ]
 
     asset.__acl__ = lambda: asset_acl

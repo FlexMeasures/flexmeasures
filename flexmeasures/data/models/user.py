@@ -142,22 +142,20 @@ class Account(db.Model, AuthModelMixin):
         Only account admins and consultants can create things in the account (e.g. users or assets),
         and edit the account itself (e.g. its name, colors, logo or attributes).
         Consultants (i.e. users with the consultant role) can read and update things in the account,
-        but only if their organization is set as a consultancy for the given account.
+        but only if their organization is a consultancy of the given account, at any depth in the consultancy chain
+        (so consultants can also work in client accounts of their clients).
         Within same account, everyone can read.
         Deletion of accounts is left to site admins, using the CLI.
         """
 
-        read_access = [f"account:{self.id}"]
-        if self.consultancy_account_id is not None:
-            read_access.append(
-                (f"account:{self.consultancy_account_id}", f"role:{CONSULTANT_ROLE}")
-            )
+        consultant_access = (
+            f"consultancy-ancestor-of:{self.id}",
+            f"role:{CONSULTANT_ROLE}",
+        )
+        read_access = [f"account:{self.id}", consultant_access]
         create_access = [
             (f"account:{self.id}", f"role:{ACCOUNT_ADMIN_ROLE}"),
-            (
-                f"account:{self.consultancy_account_id}",
-                f"role:{CONSULTANT_ROLE}",
-            ),
+            consultant_access,
         ]
         update_access = create_access
         return {
@@ -380,20 +378,18 @@ class User(db.Model, UserMixin, AuthModelMixin):
         Check policy.can_modify_role() for special treatment of roles.
         Creation and deletion are left to site admins in CLI.
         """
+        consultant_access = (
+            f"consultancy-ancestor-of:{self.account_id}",
+            f"role:{CONSULTANT_ROLE}",
+        )
         admin_access = [
             (f"account:{self.account_id}", f"role:{ACCOUNT_ADMIN_ROLE}"),
-            (
-                f"account:{self.account.consultancy_account_id}",
-                f"role:{CONSULTANT_ROLE}",
-            ),
+            consultant_access,
         ]
         return {
             "read": [
                 f"account:{self.account_id}",
-                (
-                    f"account:{self.account.consultancy_account_id}",
-                    f"role:{CONSULTANT_ROLE}",
-                ),
+                consultant_access,
             ],
             "edit-profile": f"user:{self.id}",
             "manage-users": admin_access,

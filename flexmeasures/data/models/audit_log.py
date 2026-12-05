@@ -131,7 +131,6 @@ class AuditLog(db.Model, AuthModelMixin):
                 if user:
                     self.user_id = user.id
                     self.account_id = user.account_id
-                    self.consultancy_account_id = user.account.consultancy_account_id
 
             def __acl__(self):
                 if not self.user_id:
@@ -141,7 +140,7 @@ class AuditLog(db.Model, AuthModelMixin):
                         f"user:{self.user_id}",
                         (f"account:{self.account_id}", f"role:{ACCOUNT_ADMIN_ROLE}"),
                         (
-                            f"account:{self.consultancy_account_id}",
+                            f"consultancy-ancestor-of:{self.account_id}",
                             f"role:{CONSULTANT_ROLE}",
                         ),
                     ],
@@ -163,7 +162,6 @@ class AuditLog(db.Model, AuthModelMixin):
             def __init__(self, account: Account):
                 if account:
                     self.account_id = account.id
-                    self.consultancy_account_id = account.consultancy_account_id
 
             def __acl__(self):
                 if not self.account_id:
@@ -172,7 +170,7 @@ class AuditLog(db.Model, AuthModelMixin):
                     "read": [
                         (f"account:{self.account_id}", f"role:{ACCOUNT_ADMIN_ROLE}"),
                         (
-                            f"account:{self.consultancy_account_id}",
+                            f"consultancy-ancestor-of:{self.account_id}",
                             f"role:{CONSULTANT_ROLE}",
                         ),
                     ],
