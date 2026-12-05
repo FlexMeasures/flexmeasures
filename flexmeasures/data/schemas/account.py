@@ -108,7 +108,9 @@ def _validate_consultancy_account_id_permissions(value, allow_clearing: bool = F
         - Non-admins need both:
           - Account role: Consultancy
           - User role: consultant OR account-admin
-        - Non-admins can only set it to their own account
+        - Non-admins can only set it to their own account, or to one of their client accounts
+          (at any depth in the consultancy chain) that itself has the Consultancy account role,
+          so a consultancy can also add clients to its clients
     """
     # Admins can do anything
     if user_has_admin_access(current_user, "update"):
@@ -139,9 +141,20 @@ def _validate_consultancy_account_id_permissions(value, allow_clearing: bool = F
     if consultancy_account is None:
         raise FMValidationError(f"No account found with id {value}.")
 
-    # Non-admins can only set their own account
-    if value != current_user.account.id:
-        raise Forbidden("You can only set consultancy_account_id to your own account.")
+    if value == current_user.account.id:
+        return
+
+    # Non-admins may also attach the account to one of their own client accounts,
+    # so a top-level consultancy can add clients to its clients (level 2 and deeper).
+    # The client account must be a consultancy itself.
+    if consultancy_account.has_role(CONSULTANCY_ACCOUNT_ROLE) and any(
+        client.id == value for client in current_user.account.get_all_client_accounts()
+    ):
+        return
+    raise Forbidden(
+        "You can only set consultancy_account_id to your own account, or to one of "
+        f"your client accounts that has the '{CONSULTANCY_ACCOUNT_ROLE}' account role."
+    )
 
 
 class AccountCreateSchema(Schema):

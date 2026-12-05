@@ -319,8 +319,9 @@ class AccountAPI(FlaskView):
             **Restrictions on Fields:**
             - The **id** field is read-only and cannot be updated.
             - The **consultancy_account_id** field can be edited by admins. Non-admin users can only set it to their
-              own account, and only if their account has the {{CONSULTANCY_ACCOUNT_ROLE}} account role and they have
-              the consultant or account-admin user role.
+              own account, or to one of their client accounts (at any depth) with the {{CONSULTANCY_ACCOUNT_ROLE}}
+              account role, and only if their own account has the {{CONSULTANCY_ACCOUNT_ROLE}} account role and they
+              have the consultant or account-admin user role.
             - The **plan_id** field can only be edited by admins, and cannot be set to a legacy plan.
             - The **account_roles** field can only be changed by admins.
 
@@ -382,6 +383,26 @@ class AccountAPI(FlaskView):
                     {
                         "plan_id": [
                             f"Plan '{new_plan.name}' has been retired and can no longer be assigned."
+                        ]
+                    }
+                )
+
+        # Prevent consultancy cycles: the new consultancy must not be the account
+        # itself or one of its current client accounts (at any depth).
+        new_consultancy_id = account_data.get("consultancy_account_id")
+        if new_consultancy_id is not None and new_consultancy_id != account.consultancy_account_id:
+            new_consultancy = db.session.get(Account, new_consultancy_id)
+            if new_consultancy is not None and (
+                new_consultancy.id == account.id
+                or any(
+                    client.id == new_consultancy.id
+                    for client in account.get_all_client_accounts()
+                )
+            ):
+                return unprocessable_entity(
+                    {
+                        "consultancy_account_id": [
+                            "Setting this consultancy would create a cycle in the consultancy chain."
                         ]
                     }
                 )
