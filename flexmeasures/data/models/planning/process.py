@@ -14,13 +14,17 @@ from flexmeasures.data.schemas.scheduling.process import (
     ProcessType,
     OptimizationDirection,
 )
+from flexmeasures.data.models.planning.utils import (
+    ensure_prices_are_not_empty,
+    get_continuous_series_sensor_or_quantity,
+)
 from flexmeasures.data.schemas.scheduling import FlexContextSchema
 from flexmeasures.utils.time_utils import to_calendar_offset
 
 
 class ProcessScheduler(Scheduler):
 
-    __version__ = "2"
+    __version__ = "3"
     __author__ = "Seita"
 
     def compute(self) -> pd.Series | None:
@@ -73,15 +77,31 @@ class ProcessScheduler(Scheduler):
         process_type: ProcessType = self.flex_model.get("process_type")
         time_restrictions = self.flex_model.get("time_restrictions")
 
-        # get cost data
-        cost = consumption_price.search_beliefs(
-            event_starts_after=start,
-            event_ends_before=end,
+        # Get cost data the way the StorageScheduler does, so that a process
+        # inherits the same price handling: a fixed quantity or a time series
+        # specification is accepted next to a sensor, and the last known price
+        # is assumed to hold where the series stops short of the window.
+        cost = get_continuous_series_sensor_or_quantity(
+            variable_quantity=consumption_price,
+            unit=self.flex_context["shared_currency_unit"] + "/MWh",
+            query_window=(start, end),
             resolution=resolution,
-            one_deterministic_belief_per_event=True,
             beliefs_before=belief_time,
-        )
-        cost = simplify_index(cost)
+            fill_sides=True,
+        ).to_frame(name="event_value")
+        # The helper names its index "datetime", while the ranking in
+        # compute_breakable and the simplify_index call in compute_shiftable
+        # both address it as "event_start".
+        cost.index.name = "event_start"
+
+        # An INFLEXIBLE process is placed as early as possible and never reads
+        # the cost series, so it stays schedulable without any prices. The
+        # other two rank candidate blocks by cost, and without prices there is
+        # nothing to rank: SHIFTABLE used to die inside pandas with "argmin of
+        # an empty sequence", BREAKABLE to return an all-zero schedule and
+        # report success.
+        if process_type is not ProcessType.INFLEXIBLE:
+            ensure_prices_are_not_empty(cost, consumption_price)
 
         # create an empty schedule
         schedule = pd.Series(
@@ -216,6 +236,17 @@ class ProcessScheduler(Scheduler):
 
         return start_time_restrictions
 
+    def _priced_by(self) -> str:
+        """Where the prices come from, for an error message.
+
+        Returns something like " on sensor 12", or an empty string when the
+        flex-context states a price that is not a sensor.
+        """
+        consumption_price = self.flex_context.get("consumption_price")
+        if isinstance(consumption_price, Sensor):
+            return f" on sensor {consumption_price.id}"
+        return ""
+
     def compute_inflexible(
         self,
         schedule: pd.Series,
@@ -238,7 +269,19 @@ class ProcessScheduler(Scheduler):
         power: float,
     ) -> None:
         """Break up schedule and divide it over the time slots with the largest utility (max/min cost depending on optimization_direction)."""
-        cost = cost[~time_restrictions].reset_index()
+        # Only a period that carries a price can be ranked. Unpriced periods
+        # sort last rather than being left out, so without this they would be
+        # filled once the priced ones run out -- a schedule that looks chosen
+        # and was not. The time restrictions were already checked to leave
+        # enough room, so a shortfall here is a shortfall of prices.
+        cost = cost[~time_restrictions].dropna(subset=["event_value"])
+        if len(cost) < rows_to_fill:
+            raise ValueError(
+                f"Only {len(cost)} of the {rows_to_fill} periods the process "
+                f"needs are priced{self._priced_by()} within the scheduling "
+                "window, so no process schedule can be computed."
+            )
+        cost = cost.reset_index()
 
         if optimization_direction == OptimizationDirection.MIN:
             cost_ranking = cost.sort_values(
@@ -264,11 +307,22 @@ class ProcessScheduler(Scheduler):
         block_cost = simplify_index(
             cost.rolling(rows_to_fill).sum().shift(-rows_to_fill + 1)
         )
+        candidate_cost = block_cost[~time_restrictions]
+
+        # A block is a candidate only if every period in it carries a price.
+        # Where the prices have a gap, no block need be fully priced at all,
+        # and idxmin would then return NaT and leave the schedule at zero.
+        if not candidate_cost.notna().values.any():
+            raise ValueError(
+                f"No block of {rows_to_fill * self.resolution} is fully priced"
+                f"{self._priced_by()} within the scheduling window, so no "
+                "process schedule can be computed."
+            )
 
         if optimization_direction == OptimizationDirection.MIN:
-            start = block_cost[~time_restrictions].idxmin()
+            start = candidate_cost.idxmin()
         else:
-            start = block_cost[~time_restrictions].idxmax()
+            start = candidate_cost.idxmax()
 
         start = start.iloc[0]
 
