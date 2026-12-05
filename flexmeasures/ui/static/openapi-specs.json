@@ -7,7 +7,7 @@
     },
     "termsOfService": null,
     "title": "FlexMeasures",
-    "version": "1.1.1"
+    "version": "1.2.0"
   },
   "externalDocs": {
     "description": "FlexMeasures runs on the open source FlexMeasures technology. Read the docs here.",
@@ -1301,7 +1301,7 @@
     "/api/v3_0/sensors": {
       "get": {
         "summary": "Get list of sensors",
-        "description": "This endpoint returns all accessible sensors.\nBy default, \"accessible sensors\" means all sensors in the same account as the current user (if they have read permission to the account).\n\nYou can also specify an `account` (an ID parameter), if the user has read access to that account. In this case, all assets under the\nspecified account will be retrieved, and the sensors associated with these assets will be returned.\n\nAlternatively, you can filter by asset hierarchy by providing the `asset` parameter (ID). When this is set, all sensors on the specified\nasset and its sub-assets are retrieved, provided the user has read access to the asset.\n\n> <strong>Note:</strong> You can't set both account and asset at the same time, you can only have one set. The only exception is if the asset being specified is\n> part of the account that was set, then we allow to see sensors under that asset but then ignore the account (account = None).\n\nFinally, you can use the `include_consultancy_clients` parameter to include sensors from accounts for which the current user account is a consultant.\nThis is only possible if the user has the role of a consultant.\n\nOnly admins can use this endpoint to fetch sensors from a different account (by using the `account` query parameter, legacy alias: `account_id`).\n\nThe `filter` parameter allows you to search for sensors by name, account name, asset name, or sensor ID prefix.\nThe `unit` parameter allows you to filter by unit.\n\nFor the pagination of the sensor list, you can use the `page` and `per-page` query parameters (legacy alias: `per_page`). If `page` is omitted,\nall accessible sensors are returned, without pagination. If `page` is provided, the response is paginated, using `per-page` (default 10) to\nspecify the number of records per page.\n",
+        "description": "This endpoint returns all accessible sensors.\nBy default, \"accessible sensors\" means all sensors in the same account as the current user (if they have read permission to the account).\n\nYou can also specify an `account` (an ID parameter), if the user has read access to that account. In this case, all assets under the\nspecified account will be retrieved, and the sensors associated with these assets will be returned.\n\nAlternatively, you can filter by asset hierarchy by providing the `asset` parameter (ID). When this is set, all sensors on the specified\nasset and its sub-assets are retrieved, provided the user has read access to the asset.\n\n> <strong>Note:</strong> You can't set both account and asset at the same time, you can only have one set. The only exception is if the asset being specified is\n> part of the account that was set, then we allow to see sensors under that asset but then ignore the account (account = None).\n\nFinally, you can use the `include_consultancy_clients` parameter to include sensors from accounts for which the current user account is a consultant.\nThis is only possible if the user has the role of a consultant.\n\nOnly admins can use this endpoint to fetch sensors from a different account (by using the `account` query parameter, legacy alias: `account_id`).\n\nThe `filter` parameter allows you to search for sensors by name, account name, asset name, or sensor ID prefix.\nThe `unit` parameter allows you to filter by unit.\nThe `compatible-unit` parameter returns only sensors whose unit converts to the given unit (for instance, `kW` also returns sensors in `MW` or `kWh`),\nand the `unit-dimension` parameter only those whose unit has the given dimension, such as `energy price`.\n\nFor the pagination of the sensor list, you can use the `page` and `per-page` query parameters (legacy alias: `per_page`). If `page` is omitted,\nall accessible sensors are returned, without pagination. If `page` is provided, the response is paginated, using `per-page` (default 10) to\nspecify the number of records per page.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -1373,6 +1373,24 @@
           {
             "in": "query",
             "name": "unit",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "compatible-unit",
+            "description": "Return only sensors whose unit converts to this unit: for instance, kW also returns sensors in MW or in kWh. A sensor without a unit counts as dimensionless.",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "unit-dimension",
+            "description": "Return only sensors whose unit has this dimension, such as power, energy, energy price, currency or percentage.",
             "schema": {
               "type": "string"
             },
@@ -6176,6 +6194,150 @@
         },
         "tags": [
           "Sources"
+        ]
+      }
+    },
+    "/api/v3_0/report-templates/{name}": {
+      "get": {
+        "summary": "Get one prepared report template.",
+        "description": "Returns one of the report templates packaged with FlexMeasures,\nin the same shape as each template in the listing, including the description of its placeholders.\n",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "description": "Name of the report template, such as <code>self-consumption</code>.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "PROCESSED"
+          },
+          "401": {
+            "description": "UNAUTHORIZED"
+          },
+          "404": {
+            "description": "RESOURCE_NOT_FOUND"
+          },
+          "429": {
+            "description": "TOO_MANY_REQUESTS - You called the API more often than your rate limit allows. Wait for as long as the Retry-After header says, then try again."
+          }
+        },
+        "tags": [
+          "Reports"
+        ]
+      }
+    },
+    "/api/v3_0/report-templates": {
+      "get": {
+        "summary": "List the prepared report templates.",
+        "description": "Returns the report templates packaged with FlexMeasures, sorted by name.\nEach template is a ready-made report definition: a reporter, its config and a parameters skeleton.\nThe values to fill in, mostly sensor IDs, are left as <code>FILL_IN</code> placeholders,\nand the <code>placeholders</code> list describes each of them, so that a form can offer one field per placeholder:\n\n- <code>section</code>: whether the placeholder is in the <code>config</code> or in the <code>parameters</code>.\n- <code>path</code> and <code>location</code>: where it sits in that section, as a path and as the keys and indexes leading to it.\n- <code>kind</code>: <code>sensor</code> for a placeholder taking a sensor ID, <code>value</code> for any other.\n- <code>label</code>: a short label for the field.\n\nFill in every placeholder before creating a reporting automation from a template;\nan automation with a placeholder left in is refused.\nThe templates are the same for every user, so any logged-in user may list them.\n",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "PROCESSED",
+            "content": {
+              "application/json": {
+                "example": {
+                  "report-templates": [
+                    {
+                      "name": "daily-energy",
+                      "description": "Daily energy total from a single power or energy sensor.",
+                      "reporter": "PandasReporter",
+                      "config": {
+                        "required_input": [
+                          {
+                            "name": "energy",
+                            "unit": "kWh"
+                          }
+                        ],
+                        "required_output": [
+                          {
+                            "name": "daily-energy",
+                            "unit": "kWh"
+                          }
+                        ],
+                        "transformations": [
+                          {
+                            "df_input": "energy",
+                            "df_output": "daily-energy",
+                            "method": "resample_events",
+                            "args": [
+                              "1D"
+                            ],
+                            "kwargs": {
+                              "method": "sum"
+                            }
+                          }
+                        ]
+                      },
+                      "parameters": {
+                        "input": [
+                          {
+                            "name": "energy",
+                            "sensor": "FILL_IN"
+                          }
+                        ],
+                        "output": [
+                          {
+                            "name": "daily-energy",
+                            "sensor": "FILL_IN"
+                          }
+                        ],
+                        "start-offset": "-1D,DB",
+                        "end-offset": "DB"
+                      },
+                      "placeholders": [
+                        {
+                          "section": "parameters",
+                          "path": "input[0].sensor",
+                          "location": [
+                            "input",
+                            0,
+                            "sensor"
+                          ],
+                          "kind": "sensor",
+                          "label": "Input sensor: energy"
+                        },
+                        {
+                          "section": "parameters",
+                          "path": "output[0].sensor",
+                          "location": [
+                            "output",
+                            0,
+                            "sensor"
+                          ],
+                          "kind": "sensor",
+                          "label": "Output sensor: daily-energy"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UNAUTHORIZED"
+          },
+          "429": {
+            "description": "TOO_MANY_REQUESTS - You called the API more often than your rate limit allows. Wait for as long as the Retry-After header says, then try again."
+          }
+        },
+        "tags": [
+          "Reports"
         ]
       }
     },
