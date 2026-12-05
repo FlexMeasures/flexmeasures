@@ -4039,6 +4039,64 @@ class StorageScheduler(MetaStorageScheduler):
 
         return ranges(lo, hi), ranges(lo_reach, hi_reach)
 
+    def _site_capacities(
+        self,
+        commodity_to_devices: dict[str, list[int]],
+        ems_constraints: list[pd.DataFrame],
+        commitments: list,
+        num_devices: int,
+        n: int,
+    ) -> dict[str, dict[str, np.ndarray]]:
+        """Per commodity and slot, the site capacities: hard ones from the EMS constraints, and soft (breach-priced) ones from the breach commitments.
+
+        Each commodity maps to the arrays ``"hard max"``, ``"hard min"``, ``"soft max"`` and ``"soft min"`` (MW, consumption positive),
+        NaN where there is no such capacity, or where breaching a soft one costs nothing.
+        """
+        # Per-commodity soft site capacities, as embedded in the breach commitments, NaN where breaching them costs nothing.
+        soft_consumption_capacities = {}
+        soft_production_capacities = {}
+        for c in commitments:
+            name = getattr(c, "name", None)
+            if isinstance(name, str) and name.endswith(" all consumption breaches"):
+                commodity = name[: -len(" all consumption breaches")]
+                quantity = np.asarray(c.quantity, dtype=float)[:n]
+                price = np.asarray(c.upwards_deviation_price, dtype=float)[:n]
+                soft_consumption_capacities[commodity] = np.where(
+                    price > 0, quantity, np.nan
+                )
+            elif isinstance(name, str) and name.endswith(" all production breaches"):
+                commodity = name[: -len(" all production breaches")]
+                quantity = np.asarray(c.quantity, dtype=float)[:n]
+                price = np.asarray(c.downwards_deviation_price, dtype=float)[:n]
+                soft_production_capacities[commodity] = np.where(
+                    price < 0, quantity, np.nan
+                )
+
+        ems_constraint_groups = self.ems_constraint_groups or []
+        capacities = {}
+        for commodity, devices in commodity_to_devices.items():
+            device_set = {k for k in devices if k < num_devices}
+            hard_max = np.full(n, np.nan)
+            hard_min = np.full(n, np.nan)
+            for g, group_devices in enumerate(ems_constraint_groups):
+                # The site capacity of a commodity constrains the group of all its devices.
+                if set(group_devices) != device_set:
+                    continue
+                hard_max = ems_constraints[g]["derivative max"].astype(float).to_numpy()
+                hard_min = ems_constraints[g]["derivative min"].astype(float).to_numpy()
+                break
+            capacities[commodity] = {
+                "hard max": hard_max,
+                "hard min": hard_min,
+                "soft max": soft_consumption_capacities.get(
+                    commodity, np.full(n, np.nan)
+                ),
+                "soft min": soft_production_capacities.get(
+                    commodity, np.full(n, np.nan)
+                ),
+            }
+        return capacities
+
     def _intended_connection_power(
         self,
         commodity_to_devices: dict[str, list[int]],
@@ -4061,26 +4119,9 @@ class StorageScheduler(MetaStorageScheduler):
         # Per-commodity energy prices, as embedded in the net-energy commitments.
         consumption_prices = {}
         production_prices = {}
-        # Per-commodity soft site capacities, as embedded in the breach commitments, NaN where breaching them costs nothing.
-        soft_consumption_capacities = {}
-        soft_production_capacities = {}
         for c in commitments:
             name = getattr(c, "name", None)
-            if isinstance(name, str) and name.endswith(" all consumption breaches"):
-                commodity = name[: -len(" all consumption breaches")]
-                quantity = np.asarray(c.quantity, dtype=float)[:n]
-                price = np.asarray(c.upwards_deviation_price, dtype=float)[:n]
-                soft_consumption_capacities[commodity] = np.where(
-                    price > 0, quantity, np.nan
-                )
-            elif isinstance(name, str) and name.endswith(" all production breaches"):
-                commodity = name[: -len(" all production breaches")]
-                quantity = np.asarray(c.quantity, dtype=float)[:n]
-                price = np.asarray(c.downwards_deviation_price, dtype=float)[:n]
-                soft_production_capacities[commodity] = np.where(
-                    price < 0, quantity, np.nan
-                )
-            elif isinstance(name, str) and name.endswith(" net energy"):
+            if isinstance(name, str) and name.endswith(" net energy"):
                 commodity = name[: -len(" net energy")]
                 consumption_prices[commodity] = np.asarray(
                     c.upwards_deviation_price, dtype=float
@@ -4089,7 +4130,9 @@ class StorageScheduler(MetaStorageScheduler):
                     c.downwards_deviation_price, dtype=float
                 )[:n]
 
-        ems_constraint_groups = self.ems_constraint_groups or []
+        site_capacities = self._site_capacities(
+            commodity_to_devices, ems_constraints, commitments, len(ems_schedule), n
+        )
         price_kink_by_commodity = {}
         capacity_kink_by_commodity = {}
         for commodity, devices in commodity_to_devices.items():
@@ -4107,25 +4150,22 @@ class StorageScheduler(MetaStorageScheduler):
                 price_kink[production_cheaper | (down <= 0)] = 0.0
 
             # A soft capacity is a kink where the plan sits at it or beyond it, as the plan may breach it at a price.
-            soft_max = soft_consumption_capacities.get(commodity, np.full(n, np.nan))
-            soft_min = soft_production_capacities.get(commodity, np.full(n, np.nan))
+            capacities = site_capacities[commodity]
+            soft_max = capacities["soft max"]
+            soft_min = capacities["soft min"]
             with np.errstate(invalid="ignore"):
                 at_soft_max = ~np.isnan(soft_max) & (net >= soft_max - tolerance)
                 at_soft_min = ~np.isnan(soft_min) & (net <= soft_min + tolerance)
             capacity_kink[at_soft_max] = soft_max[at_soft_max]
             capacity_kink[at_soft_min] = soft_min[at_soft_min]
 
-            for g, group_devices in enumerate(ems_constraint_groups):
-                if set(group_devices) != device_set:
-                    continue
-                emax = ems_constraints[g]["derivative max"].astype(float).to_numpy()
-                emin = ems_constraints[g]["derivative min"].astype(float).to_numpy()
-                with np.errstate(invalid="ignore"):
-                    binding_max = ~np.isnan(emax) & (net >= emax - tolerance)
-                    binding_min = ~np.isnan(emin) & (net <= emin + tolerance)
-                capacity_kink[binding_max] = emax[binding_max]
-                capacity_kink[binding_min] = emin[binding_min]
-                break
+            emax = capacities["hard max"]
+            emin = capacities["hard min"]
+            with np.errstate(invalid="ignore"):
+                binding_max = ~np.isnan(emax) & (net >= emax - tolerance)
+                binding_min = ~np.isnan(emin) & (net <= emin + tolerance)
+            capacity_kink[binding_max] = emax[binding_max]
+            capacity_kink[binding_min] = emin[binding_min]
             price_kink_by_commodity[commodity] = price_kink
             capacity_kink_by_commodity[commodity] = capacity_kink
         return price_kink_by_commodity, capacity_kink_by_commodity
