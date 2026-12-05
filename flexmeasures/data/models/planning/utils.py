@@ -222,7 +222,10 @@ def get_power_values(
     if isinstance(sensor, SensorReference) and sensor.overriding_sources:
         # Overriding beliefs replace what the filters selected, where they hold a value, whether or not they pass the filters.
         overriding_bdf: tb.BeliefsDataFrame = TimedBelief.search(
-            underlying_sensor, **search_kwargs, source=sensor.overriding_sources
+            underlying_sensor,
+            **search_kwargs,
+            source=sensor.overriding_sources,
+            beliefs_after=sensor.overriding_beliefs_after,
         )
         df = simplify_index(overriding_bdf).reindex(index).combine_first(df)
     if isinstance(sensor, SensorReference) and sensor.has_bounds:

@@ -517,3 +517,116 @@ def test_scheduling_job_waits_for_the_nowcast_job_on_the_scheduling_queue(
     assert job.allow_dependency_failures
     assert job.enqueue_at_front
     assert nowcast_job_id_ not in app.queues["forecasting"].job_ids
+
+
+def load_seen_by(battery: Sensor, since, n: int) -> list[float]:
+    """The load a battery offsets (all of it, here), read back from its latest schedule, from `since`.
+
+    A schedule leaves out the values it repeats from the one before (they are not saved again), so this reads the latest belief per event.
+    """
+    bdf = battery.search_beliefs(
+        event_starts_after=since,
+        source_types=["scheduler"],
+        most_recent_beliefs_only=True,
+    )
+    return [-value for value in bdf.event_value.to_list()[:n]]
+
+
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_every_device_in_a_sequence_reads_the_nowcasts(
+    app, fresh_db, site_with_battery_and_load, requesting_user
+):
+    """In a sequence of two devices, the second device reads the nowcasts too, also through a source filter that leaves them out.
+
+    The first device cannot move (0 kW), so the second offsets all of the load it reads.
+    """
+    site, battery, load, client_source, asset_type = (
+        site_with_battery_and_load[key]
+        for key in ("site", "battery", "load", "client", "asset_type")
+    )
+    idle = Sensor(
+        name="idle battery power",
+        unit="kW",
+        event_resolution=timedelta(minutes=15),
+        generic_asset=GenericAsset(
+            name="Idle battery",
+            generic_asset_type=asset_type,
+            parent_asset=site,
+            owner=site.owner,
+        ),
+        attributes={"consumption_is_positive": True},
+    )
+    fresh_db.session.add(idle)
+    fresh_db.session.commit()
+    message = trigger_message(
+        battery, {"sensor": load.id, "sources": [client_source.id]}, sequential=True
+    )
+    first_device = dict(message["flex-model"][0], sensor=idle.id)
+    first_device["power-capacity"] = "0 kW"
+    message["flex-model"].insert(0, first_device)
+    with app.test_client() as client:
+        _, wrap_up_job = run_schedule(app, client, site, message)
+    [outcome] = wrap_up_job.return_value()["forecast-refresh"]
+    assert outcome["status"] == "recorded", outcome
+    assert load_seen_by(battery, PRIOR, 5) == pytest.approx(
+        NOWCAST_INTO_POSTED + [POSTED_FORECAST]
+    )
+
+
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_an_earlier_nowcast_does_not_override_a_forecast_recorded_since(
+    app, fresh_db, site_with_battery_and_load, requesting_user
+):
+    """A nowcast that filled a gap in the posted forecast stays on record, but the next schedule reads the forecast posted there since.
+
+    The client's forecast ends an hour after the first schedule, so its nowcast keeps the measured level for the hour after.
+    Ten minutes later, the client posts a forecast for the hours after that, and a quarter of an hour on, the site reschedules.
+    """
+    site, battery, load, client_source, meter = (
+        site_with_battery_and_load[key]
+        for key in ("site", "battery", "load", "client", "meter")
+    )
+    for belief in (
+        fresh_db.session.query(TimedBelief).filter_by(source=client_source).all()
+    ):
+        if belief.event_start >= PRIOR + timedelta(hours=1):
+            fresh_db.session.delete(belief)
+    fresh_db.session.commit()
+    reference = {"sensor": load.id, "sources": [client_source.id]}
+    later = PRIOR + timedelta(minutes=15)
+    with app.test_client() as client:
+        run_schedule(app, client, site, trigger_message(battery, reference))
+        # The nowcast filled the gap with the measured level.
+        assert load_seen_by(battery, PRIOR, 8) == pytest.approx(
+            NOWCAST_INTO_POSTED + [MEASURED] * 4
+        )
+        fresh_db.session.add_all(
+            [
+                TimedBelief(
+                    sensor=load,
+                    source=client_source,
+                    event_start=event_start,
+                    belief_time=PRIOR + timedelta(minutes=10),
+                    event_value=POSTED_FORECAST,
+                )
+                for event_start in pd.date_range(
+                    PRIOR + timedelta(hours=1), periods=12, freq="15min"
+                )
+            ]
+            + [
+                TimedBelief(
+                    sensor=load,
+                    source=meter,
+                    event_start=PRIOR,
+                    belief_time=later,
+                    event_value=MEASURED,
+                )
+            ]
+        )
+        fresh_db.session.commit()
+        message = trigger_message(battery, reference)
+        message["start"] = message["prior"] = later.isoformat()
+        run_schedule(app, client, site, message)
+    assert load_seen_by(battery, later, 8) == pytest.approx(
+        NOWCAST_INTO_POSTED + [POSTED_FORECAST] * 4
+    )

@@ -32,12 +32,17 @@ from flexmeasures.data.services.generator_results import (
     save_generator_results,
 )
 from flexmeasures.data.services.utils import failed_job_reason, get_scheduler_instance
+from flexmeasures.utils.time_utils import server_now
 
 #: Key under which a scheduling job's result (and meta data), the nowcast job's result, and the trigger's response report on the nowcasts.
 FORECAST_REFRESH_KEY = "forecast-refresh"
 
 #: Meta data key marking a job as a nowcast job, listing the sensors it nowcasts.
 NOWCAST_SENSORS_KEY = "nowcast_sensor_ids"
+
+#: Meta data key on a scheduling job that read nowcasts: per sensor, the nowcaster's source id and the nowcast's belief time,
+#: by which the next device's job in a sequential schedule reads them, too.
+NOWCASTS_READ_KEY = "nowcasts_read"
 
 #: The serialized flex-context fields listing inflexible devices.
 INFLEXIBLE_DEVICE_KEYS = (
@@ -206,8 +211,14 @@ def dependency_on_nowcast_job(job: Job) -> Dependency:
 def run_nowcast_job(data_source_id: int, parameters: dict) -> dict:
     """Compute and record nowcasts in a scheduling worker.
 
-    :returns: Per sensor, under ``forecast-refresh``, whether a nowcast was recorded, or why not, and, under ``outputs``, what was saved.
+    :returns: Per sensor, under ``forecast-refresh``, whether a nowcast was recorded, or why not, under ``outputs``, what was saved,
+              and, under ``belief-time``, the moment of the nowcast.
     """
+    # Fix the moment of the nowcast here, so that the scheduling job can tell the nowcasts just made from earlier ones.
+    parameters = {
+        **parameters,
+        "prior": parameters.get("prior") or server_now().isoformat(),
+    }
     source = db.session.get(DataSource, data_source_id)
     if source is None:
         raise ValueError(f"Data source {data_source_id} no longer exists.")
@@ -221,27 +232,55 @@ def run_nowcast_job(data_source_id: int, parameters: dict) -> dict:
     return {
         FORECAST_REFRESH_KEY: nowcaster.report,
         "outputs": outputs_of_job_result(saved),
+        "belief-time": parameters["prior"],
     }
+
+
+def _nowcasts_read_by(job: Job) -> dict[int, tuple[DataSource, datetime]]:
+    """The nowcasts a scheduling job read, as recorded on it: per sensor, the nowcaster's data source and the nowcast's belief time."""
+    nowcasts = {}
+    for sensor_id, (source_id, belief_time) in job.meta.get(
+        NOWCASTS_READ_KEY, {}
+    ).items():
+        source = db.session.get(DataSource, source_id)
+        if source is not None:
+            nowcasts[int(sensor_id)] = (source, datetime.fromisoformat(belief_time))
+    return nowcasts
+
+
+def _nowcasts_recorded_by(result: dict) -> dict[int, tuple[DataSource, datetime]]:
+    """The nowcasts a nowcast job recorded, from its result: per sensor, the nowcaster's data source and the nowcast's belief time."""
+    belief_time = datetime.fromisoformat(result["belief-time"])
+    nowcasts = {}
+    for entry in result[FORECAST_REFRESH_KEY]:
+        if entry.get("source") is not None:
+            source = db.session.get(DataSource, entry["source"])
+            if source is not None:
+                nowcasts[entry["sensor"]] = (source, belief_time)
+    return nowcasts
 
 
 def settle_nowcasts(
     rq_job: Job | None = None,
-) -> tuple[list[dict[str, Any]] | None, dict[int, DataSource]]:
+) -> tuple[list[dict[str, Any]] | None, dict[int, tuple[DataSource, datetime]]]:
     """Say how the nowcast job a scheduling job depends on went, and record that on the scheduling job.
 
     The nowcast job is recognised among the job's dependencies by its meta data,
     so that a job without one reports nothing.
     A nowcast job that failed is reported for each of its sensors, and the schedule is computed on the forecasts on record.
+    In a sequential schedule, only the first device's job depends on the nowcast job;
+    each next device's job reads the nowcasts its predecessor read (as recorded on that job), and reports nothing.
 
     :param rq_job:  The scheduling job (by default, the current job).
-    :returns:       One entry per sensor (or None, without a nowcast job), and the nowcaster's data source per sensor with a nowcast recorded.
+    :returns:       One entry per sensor (or None, without a nowcast job),
+                    and per sensor with a nowcast recorded, the nowcaster's data source and the belief time of the nowcast.
     """
     if rq_job is None:
         rq_job = get_current_job()
     if not isinstance(rq_job, Job):
         return None, {}
     entries: list[dict[str, Any]] | None = None
-    sources: dict[int, DataSource] = {}
+    sources: dict[int, tuple[DataSource, datetime]] = {}
     for dependency_id in rq_job.dependency_ids:
         try:
             dependency = Job.fetch(dependency_id, connection=rq_job.connection)
@@ -249,15 +288,14 @@ def settle_nowcasts(
             continue
         sensor_ids = dependency.meta.get(NOWCAST_SENSORS_KEY)
         if sensor_ids is None:
+            # The previous device's job in a sequential schedule: read the nowcasts it read.
+            sources.update(_nowcasts_read_by(dependency))
             continue
         entries = entries or []
         if dependency.get_status(refresh=True) == JobStatus.FINISHED:
-            for entry in dependency.return_value()[FORECAST_REFRESH_KEY]:
-                entries.append(entry)
-                if entry.get("source") is not None:
-                    source = db.session.get(DataSource, entry["source"])
-                    if source is not None:
-                        sources[entry["sensor"]] = source
+            result = dependency.return_value()
+            entries.extend(result[FORECAST_REFRESH_KEY])
+            sources.update(_nowcasts_recorded_by(result))
             continue
         reason = failed_job_reason(dependency) or (
             f"The nowcast job ended with status {dependency.get_status()}."
@@ -275,19 +313,26 @@ def settle_nowcasts(
         )
     if entries is not None:
         rq_job.meta[FORECAST_REFRESH_KEY] = entries
+    if sources:
+        rq_job.meta[NOWCASTS_READ_KEY] = {
+            str(sensor_id): [source.id, belief_time.isoformat()]
+            for sensor_id, (source, belief_time) in sources.items()
+        }
+    if entries is not None or sources:
         rq_job.save_meta()
     return entries, sources
 
 
 def let_scheduler_read_nowcasts(
-    scheduler: Scheduler, nowcast_sources: dict[int, DataSource]
+    scheduler: Scheduler, nowcast_sources: dict[int, tuple[DataSource, datetime]]
 ) -> bool:
     """Have the scheduler read the nowcasts on its inflexible devices, whatever source filters their references use.
 
     A nowcast refines the very forecast that the reference selects, so it takes precedence over it for the events it covers.
     Without source filters, it would anyway, being the most recent belief;
     with them, it might not pass the filters (for instance, a ``sources`` filter listing only the sources of posted forecasts).
-    Each inflexible device with a nowcast therefore reads through a copy of its reference that names the nowcaster's source as overriding.
+    Each inflexible device with a nowcast therefore reads through a copy of its reference that names the nowcaster's source as overriding,
+    for the beliefs formed at the nowcast's belief time or later: an earlier nowcast still on record does not override.
 
     :returns: Whether the scheduler lists its inflexible devices in a way this can work with (a device inventory, see `StorageScheduler`).
     """
@@ -299,11 +344,15 @@ def let_scheduler_read_nowcasts(
     if inventory is None:
         return False
     for device in inventory.inflexible_devices:
-        source = nowcast_sources.get(device.sensor_id)
-        if source is None:
+        if device.sensor_id not in nowcast_sources:
             continue
+        source, belief_time = nowcast_sources[device.sensor_id]
         reference = device.sensor_reference or SensorReference(
             sensor=device.power_sensor
         )
-        device.sensor_reference = replace(reference, overriding_sources=[source])
+        device.sensor_reference = replace(
+            reference,
+            overriding_sources=[source],
+            overriding_beliefs_after=belief_time,
+        )
     return True

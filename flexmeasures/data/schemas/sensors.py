@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from functools import cached_property
-from datetime import timedelta
+from datetime import datetime, timedelta
 from difflib import get_close_matches
 import numbers
 import pytz
@@ -1243,6 +1243,9 @@ class SensorReference:
     #: FlexMeasures sets it, so that a schedule reads the nowcasts it recorded right before (see `let_scheduler_read_nowcasts`).
     #: Only read for inflexible devices (see `get_power_values`).
     overriding_sources: list[DataSource] | None = field(default=None)
+    #: Only the beliefs of the overriding sources formed at or after this moment take precedence: the nowcasts recorded right before the schedule.
+    #: An earlier nowcast does not, so that it never outweighs a forecast recorded since, on events the latest nowcast leaves out.
+    overriding_beliefs_after: datetime | None = field(default=None)
 
     @property
     def has_bounds(self) -> bool:
