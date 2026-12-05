@@ -20,7 +20,7 @@ from flexmeasures.data.schemas.sensors import SensorSchema
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.tests.utils import QueryCounter
 from flexmeasures.utils.time_utils import server_now
-from flexmeasures.utils.unit_utils import is_valid_unit
+from flexmeasures.utils.unit_utils import is_valid_unit, unit_fits
 
 sensor_schema = SensorSchema()
 
@@ -222,6 +222,50 @@ def test_fetch_sensors(
 
             if search_by == "unit":
                 assert response.json[0]["unit"] == search_value
+
+
+@pytest.mark.parametrize(
+    "requesting_user, unit_filter",
+    [
+        ("test_prosumer_user@seita.nl", {"compatible-unit": "kW"}),
+        ("test_prosumer_user@seita.nl", {"unit-dimension": "energy price"}),
+        ("test_supplier_user_4@seita.nl", {"unit-dimension": "temperature"}),
+    ],
+    indirect=["requesting_user"],
+)
+def test_fetch_sensors_in_a_fitting_unit(
+    client, setup_api_test_data, add_battery_assets, requesting_user, unit_filter
+):
+    """Narrowing the sensors to a compatible unit or a unit dimension returns exactly the sensors whose unit fits, from those listed without it."""
+    all_sensors = client.get(url_for("SensorAPI:index")).json
+    response = client.get(url_for("SensorAPI:index"), query_string=unit_filter)
+    assert response.status_code == 200, response.json
+
+    expected = [
+        sensor["id"]
+        for sensor in all_sensors
+        if unit_fits(
+            sensor["unit"],
+            compatible_unit=unit_filter.get("compatible-unit"),
+            dimension=unit_filter.get("unit-dimension"),
+        )
+    ]
+    assert [sensor["id"] for sensor in response.json] == expected
+    assert (
+        0 < len(expected) < len(all_sensors)
+    ), "the filter is meant to leave some sensors out, and keep others"
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_fetch_sensors_refuses_an_unknown_compatible_unit(
+    client, setup_api_test_data, requesting_user
+):
+    response = client.get(
+        url_for("SensorAPI:index"), query_string={"compatible-unit": "not a unit"}
+    )
+    assert response.status_code == 422, response.json
 
 
 @pytest.mark.parametrize(
