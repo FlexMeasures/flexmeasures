@@ -1393,6 +1393,118 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     $("#newAutomationClear").toggleClass("d-none", !isDraft);
   }
 
+  /* The draft also outlives the page, for as long as the browser tab stays open,
+     so that going to another page of the asset, or reloading this one, does not lose what was typed.
+     It is kept per asset in session storage, and holds what was typed or picked in the form,
+     except a picked data source, which closing the form lets go of as well. */
+  const NEW_AUTOMATION_DRAFT_KEY = `automationsPageNewAutomationDraft-${assetId}`;
+  const NEW_AUTOMATION_DRAFT_FIELDS = [
+    "automationName", "automationType", "automationCron", "automationTimezone",
+    "automationGenerator", "automationConfig", "automationParameters",
+    "automationTemplateStartOffset", "automationTemplateEndOffset",
+  ];
+  const NEW_AUTOMATION_DRAFT_BOXES = ["automationActive", "automationCritical", "automationMonitored", "automationAllowFailure"];
+
+  // What the creation form holds, as a plain object that can be stored and laid out again.
+  function newAutomationDraftValues() {
+    const template = selectedReportTemplate();
+    return {
+      fields: Object.fromEntries(NEW_AUTOMATION_DRAFT_FIELDS.map(id => [id, document.getElementById(id).value])),
+      boxes: Object.fromEntries(NEW_AUTOMATION_DRAFT_BOXES.map(id => [id, document.getElementById(id).checked])),
+      dependsOn: [...document.querySelectorAll("#automationDependsOn input:checked")].map(box => ({ automation: Number(box.value) })),
+      template: template === null ? null : {
+        name: $("#automationTemplate").val(),
+        addedInputs: template.placeholders.filter(placeholder => placeholder.added).length,
+        // Each field by the index of its placeholder, with a picked sensor's ID and unit along with the label shown for it.
+        placeholders: [...document.querySelectorAll("#automationTemplateFields .template-placeholder")].map(field => {
+          const input = field.querySelector(".template-sensor-search, .template-value");
+          return {
+            index: Number(field.dataset.index),
+            text: input.value,
+            sensorId: input.dataset.sensorId ?? null,
+            sensorUnit: input.dataset.sensorUnit ?? null,
+          };
+        }),
+        weights: Object.fromEntries([...document.querySelectorAll("#automationTemplateFields .template-weight")]
+          .map(weight => [weight.dataset.inputName, weight.value])),
+      },
+    };
+  }
+
+  // Store the draft, or forget a stored one once the form holds none, such as after Clear form or Create.
+  function saveNewAutomationDraft() {
+    try {
+      if (newAutomationDraft) {
+        sessionStorage.setItem(NEW_AUTOMATION_DRAFT_KEY, JSON.stringify(newAutomationDraftValues()));
+      } else {
+        sessionStorage.removeItem(NEW_AUTOMATION_DRAFT_KEY);
+      }
+    } catch (e) {
+      // Without session storage, the draft lasts as long as the page, as it did before.
+    }
+  }
+
+  function savedNewAutomationDraft() {
+    try {
+      const saved = sessionStorage.getItem(NEW_AUTOMATION_DRAFT_KEY);
+      return saved ? JSON.parse(saved) : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /* Lay a stored draft out in the creation form again, which then opens on it from the New automation button.
+     A template is chosen again before its fields are filled in, so that the template's own window and name make way for the ones in the draft.
+     A type or template no longer on offer is left out, and the rest of the draft is still filled in. */
+  function restoreNewAutomationDraft(draft) {
+    resetNewAutomationForm();
+    if (formOffersType(draft.fields.automationType)) {
+      $("#automationType").val(draft.fields.automationType);
+    }
+    showFieldsForType();
+    if (draft.template && $("#automationType").val() === "reporting" && reportTemplatesByName.has(draft.template.name)) {
+      $("#automationTemplate").val(draft.template.name);
+      showTemplateFields();
+      for (let added = 0; added < draft.template.addedInputs; added++) {
+        addTemplateInput();
+      }
+      for (const saved of draft.template.placeholders) {
+        const input = document.querySelector(
+          `#automationTemplateFields .template-placeholder[data-index="${saved.index}"] .template-sensor-search, ` +
+          `#automationTemplateFields .template-placeholder[data-index="${saved.index}"] .template-value`
+        );
+        if (!input) {
+          continue;
+        }
+        input.value = saved.text;
+        if (saved.sensorId !== null) {
+          input.dataset.sensorId = saved.sensorId;
+          input.dataset.sensorUnit = saved.sensorUnit ?? "";
+        }
+        if (input.classList.contains("template-value") && saved.text) {
+          validateTemplateValue(input);
+        }
+      }
+      for (const [inputName, weight] of Object.entries(draft.template.weights || {})) {
+        $(`#automationTemplateFields .template-weight[data-input-name="${CSS.escape(inputName)}"]`).val(weight);
+      }
+    }
+    for (const id of NEW_AUTOMATION_DRAFT_FIELDS.filter(id => id !== "automationType")) {
+      if (id in draft.fields) {
+        document.getElementById(id).value = draft.fields[id];
+      }
+    }
+    for (const [id, checked] of Object.entries(draft.boxes)) {
+      const box = document.getElementById(id);
+      // Someone who may not switch monitoring off keeps a monitored automation, as when copying one.
+      if (box && !box.disabled) {
+        box.checked = checked;
+      }
+    }
+    fillDependsOnPicker("#automationDependsOn", null, draft.dependsOn || []);
+    setNewAutomationDraft(true);
+  }
+
   /* Empty the creation form for a new automation of the type whose tab is in front, when the form offers that type,
      so that New automation on the Reporting tab starts a report. */
   function startNewAutomation() {
@@ -2487,6 +2599,9 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     $("#newAutomationButton").on("click", function () {
       if (!newAutomationDraft) {
         startNewAutomation();
+      } else {
+        // A draft laid out before the automations were listed names what it waits for by ID only, so the list is filled in afresh, keeping its ticks.
+        refillDependsOnPicker("#automationDependsOn", null);
       }
     });
     $("#newAutomationClear").on("click", () => startNewAutomation());
@@ -2653,6 +2768,14 @@ An active automation follows its cron recurrence in the timezone shown below. Th
             `Could not load the report templates: ${automationAjaxErrorMessage(xhr)}. The report can still be defined below.`
           );
         },
+        // A stored draft may have started from a template, so it is laid out once the templates are known, or known to be missing,
+        // unless something was already typed into the form in the meantime.
+        complete: function () {
+          const draft = savedNewAutomationDraft();
+          if (draft && !newAutomationDraft) {
+            restoreNewAutomationDraft(draft);
+          }
+        },
       });
     }
 
@@ -2807,7 +2930,12 @@ An active automation follows its cron recurrence in the timezone shown below. Th
 
     // A source picked and then left behind by closing the form would still disable the generator fields when the form is opened again,
     // with nothing on screen to say why, so the form opens on a clean slate.
-    $("#newAutomationModal").on("hidden.bs.modal", () => clearSelectedSource());
+    $("#newAutomationModal").on("hidden.bs.modal", () => {
+      clearSelectedSource();
+      saveNewAutomationDraft();
+    });
+    // Leaving the page or reloading it keeps the draft for when the page is back.
+    window.addEventListener("pagehide", () => saveNewAutomationDraft());
 
     // Create an automation
     $("#newAutomationForm").submit(function (event) {
@@ -2855,7 +2983,12 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         method: "POST",
         contentType: "application/json",
         data: JSON.stringify(automationData),
-        success: () => location.reload(),
+        success: function () {
+          // The automation is made, so the draft it came from is not kept for the reloaded page.
+          setNewAutomationDraft(false);
+          saveNewAutomationDraft();
+          location.reload();
+        },
         error: function (xhr) {
           $("#newAutomationErr").removeClass("d-none").text(apiError(xhr, "Could not create the automation."));
         },

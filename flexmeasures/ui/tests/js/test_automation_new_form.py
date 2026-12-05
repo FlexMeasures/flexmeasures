@@ -496,3 +496,71 @@ def test_template_help_text_renders_under_the_field(assert_js):
               !document.querySelector('.template-placeholder[data-index="1"] .form-text'), "shown");
     """
     )
+
+
+def test_a_draft_outlives_the_page_until_cleared_or_created(assert_js):
+    """A draft is stored for the next visit to the page, with its template, picked sensors, added inputs and weights, and forgotten once the form is emptied."""
+    assert_js(
+        page_js(
+            "startNewAutomation, showTemplateFields, addTemplateInput, setNewAutomationDraft, saveNewAutomationDraft, "
+            "savedNewAutomationDraft, restoreNewAutomationDraft, filledInTemplate, selectedReportTemplate, reportTemplatesByName"
+        )
+        + f"""
+        sessionStorage.clear();
+        const loaded = {json.dumps(AGGREGATE_SENSORS)};
+        page.reportTemplatesByName.set(loaded.name, loaded);
+        const option = document.createElement("option");
+        option.value = loaded.name;
+        field("automationTemplate").appendChild(option);
+
+        // Fill in a report from the template, with an added input weighed -1, a typed name and window, and a few other fields.
+        page.startNewAutomation();
+        field("automationTemplate").value = loaded.name;
+        page.showTemplateFields();
+        page.addTemplateInput();
+        const pick = (index, id, label) => {{
+            const input = field(`automationTemplatePlaceholder-${{index}}`);
+            input.value = label;
+            input.dataset.sensorId = id;
+            input.dataset.sensorUnit = "kW";
+        }};
+        pick(0, "11", "PV (11)");
+        pick(2, "20", "Total (20)");
+        pick(3, "13", "Battery (13)");
+        document.querySelector('.template-weight[data-input-name="part-3"]').value = "-1";
+        field("automationName").value = "Site balance";
+        field("automationTemplateEndOffset").value = "DB,1h";
+        field("automationCron").value = "15 6 * * *";
+        field("automationCritical").checked = true;
+        page.setNewAutomationDraft(true);
+        page.saveNewAutomationDraft();
+        const before = page.filledInTemplate(page.selectedReportTemplate(), {{allowUnfilled: true}});
+
+        // The page is left: what is in memory is gone, and a fresh form is all that is left of it.
+        page.startNewAutomation();
+        eq("a fresh form holds nothing of the draft", field("automationName").value, "");
+
+        page.restoreNewAutomationDraft(page.savedNewAutomationDraft());
+        eq("the template is chosen again", field("automationTemplate").value, loaded.name);
+        eq("the typed name stays, rather than the template's", field("automationName").value, "Site balance");
+        eq("the typed window stays, rather than the template's", field("automationTemplateEndOffset").value, "DB,1h");
+        eq("the other fields come back", [field("automationCron").value, field("automationCritical").checked], ["15 6 * * *", true]);
+        eq("a picked sensor shows its label", field("automationTemplatePlaceholder-3").value, "Battery (13)");
+        eq("an unpicked sensor stays empty", field("automationTemplatePlaceholder-1").dataset.sensorId, undefined);
+        eq("the report it adds up to is the same, added input and weight included",
+           page.filledInTemplate(page.selectedReportTemplate(), {{allowUnfilled: true}}), before);
+        check("a restored draft can be cleared", !field("newAutomationClear").classList.contains("d-none"), "hidden");
+
+        // A template that is no longer offered is left out, while the rest of the draft still comes back.
+        page.reportTemplatesByName.delete(loaded.name);
+        page.restoreNewAutomationDraft(page.savedNewAutomationDraft());
+        eq("without its template, the draft has no template", page.selectedReportTemplate(), null);
+        eq("but keeps the rest", field("automationName").value, "Site balance");
+
+        // Clearing the form, or creating the automation, ends the draft, which is then forgotten.
+        page.startNewAutomation();
+        page.saveNewAutomationDraft();
+        eq("an emptied form leaves no stored draft", page.savedNewAutomationDraft(), null);
+        sessionStorage.clear();
+    """
+    )
