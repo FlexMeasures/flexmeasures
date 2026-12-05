@@ -3994,8 +3994,8 @@ class StorageScheduler(MetaStorageScheduler):
     ) -> bool:
         """Whether a device off the kink should defend a site capacity beyond the plan, keeping its whole band rather than just the kink's side.
 
-        That is the case when the site capacity in the direction away from the kink (the consumption capacity where the connection power is above the kink, the production capacity where it is below)
-        is closer to the planned connection power than the device could still move against a deviation in that direction, within its band.
+        That is the case when the site capacity in the direction away from the kink is closer to the planned connection power than the device could still move against a deviation in that direction, within its band.
+        That capacity is the consumption capacity where the connection power is above the kink, and the production capacity where it is below.
         The device then holds the planned connection power both ways, and so also absorbs deviations that would not have crossed the capacity.
 
         :param ranges:           The device's band ranges, before cutting them to the kink's side.
