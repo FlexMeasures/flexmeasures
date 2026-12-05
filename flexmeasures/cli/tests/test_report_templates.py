@@ -707,9 +707,9 @@ def test_report_template_placeholders_must_be_filled(
         ],
     )  # fmt: skip
     assert result.exit_code != 0
-    assert "'parameters'" in result.output
+    assert "Invalid report automation:" in result.output
     assert (
-        "Replace the 'FILL_IN' template placeholder at input[0].sensor."
+        "- parameters: Replace the 'FILL_IN' template placeholder at input[0].sensor."
         in result.output
     )
 

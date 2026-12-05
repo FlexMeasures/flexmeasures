@@ -1048,9 +1048,7 @@ def test_add_schedule_automation(app, fresh_db, setup_dummy_data_fresh_db, tmp_p
     assert result.exit_code != 0
     # The error names the part of the request at fault, which for a schedule automation is always the parameters.
     assert "Invalid schedule automation" in result.output
-    assert (
-        "{'parameters': {'not-a-trigger-field': ['Unknown field.']}}" in result.output
-    )
+    assert "- parameters.not-a-trigger-field: Unknown field." in result.output
 
     # minimal valid parameters (flex config can live on the asset)
     parameters_file.write_text('duration: "PT12H"\n')
@@ -1166,7 +1164,7 @@ def test_add_schedule_automation_rejects_unsupported_durations(
 
     assert result.exit_code != 0
     assert "Invalid schedule automation" in result.output
-    assert "'parameters'" in result.output
+    assert "- parameters" in result.output
 
 
 def test_add_schedule_automation_rejects_forecast_config(
@@ -1241,10 +1239,7 @@ def test_add_forecast_automation_still_requires_sensor(app, setup_dummy_data_fre
 
     assert result.exit_code != 0
     assert "Invalid forecast automation" in result.output
-    assert (
-        "{'parameters': {'sensor': ['Missing data for required field.']}}"
-        in result.output
-    )
+    assert "- parameters.sensor: Missing data for required field." in result.output
 
 
 def test_add_forecast_automation_reports_a_config_error_against_the_config(
@@ -1272,7 +1267,7 @@ def test_add_forecast_automation_reports_a_config_error_against_the_config(
 
     assert result.exit_code != 0
     assert "Invalid forecast automation" in result.output
-    assert "{'config': {'not-a-config-field': ['Unknown field.']}}" in result.output
+    assert "- config.not-a-config-field: Unknown field." in result.output
     assert (
         fresh_db.session.execute(
             select(Automation).filter_by(name="Bad forecaster config")
@@ -3826,3 +3821,25 @@ def test_add_automation_allow_failure_of_needs_depends_on(
         ).one_or_none()
         is None
     )
+
+
+@pytest.mark.parametrize(
+    "messages, lines",
+    [
+        ("Not a report.", ["Not a report."]),
+        ({"parameters": ["Missing input."]}, ["parameters: Missing input."]),
+        (
+            {"parameters": {"input": {0: {"sensor": ["Unknown field."]}}}},
+            ["parameters.input[0].sensor: Unknown field."],
+        ),
+        (
+            {"config": {"_schema": ["Pick one."]}, "cron": ["Bad.", "Worse."]},
+            ["config: Pick one.", "cron: Bad.", "cron: Worse."],
+        ),
+    ],
+)
+def test_list_validation_messages(messages, lines):
+    """Each message of a validation error gets a line of its own, after the part of the definition it is about."""
+    from flexmeasures.cli.data_add import _list_validation_messages
+
+    assert _list_validation_messages(messages) == lines
