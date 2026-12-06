@@ -840,3 +840,27 @@ def test_session_cannot_replace_password_for_token_issuance(
     assert response.status_code == 200
     assert "auth_token" in response.json
     assert ("refresh-token" in response.json) == include_refresh_token
+
+
+@pytest.mark.parametrize("include_refresh_token", [False, True])
+def test_two_factor_user_can_request_tokens_from_a_signed_in_session(
+    app, client, token_user, monkeypatch, include_refresh_token
+):
+    monkeypatch.setitem(app.config, "SECURITY_TWO_FACTOR", True)
+    monkeypatch.setitem(
+        app.config, "FLEXMEASURES_ALLOW_PASSWORD_TOKENS_WITH_2FA", False
+    )
+    assert token_user.tf_primary_method
+    assert token_user.tf_totp_secret
+
+    # Represent a browser session after the second factor has been completed.
+    with client.session_transaction() as session:
+        session["_user_id"] = token_user.get_id()
+        session["_fresh"] = True
+    clear_auth()
+
+    response = login(client, include_refresh_token=include_refresh_token)
+    assert response.status_code == 200, response.json
+    assert response.json["user_id"] == token_user.id
+    assert response.json["auth_token"]
+    assert ("refresh-token" in response.json) == include_refresh_token
