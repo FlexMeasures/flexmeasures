@@ -49,8 +49,8 @@ def register_at(app: Flask):
         db.session, User, Role, refresh_tracker_model=RefreshTokenTracker
     )
     # API token issuance opts in explicitly and uses the tracker helpers directly.
-    # Keep Flask-Security's global REFRESH_TOKEN flag at its default: enabling it
-    # also changes browser login/logout and exposes its own refresh endpoint.
+    # Leave Flask-Security's global REFRESH_TOKEN flag at its default.
+    # Enabling it would change browser login and logout and expose Flask-Security's own refresh endpoint.
     app.security = Security(
         app,
         user_datastore,

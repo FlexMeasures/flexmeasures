@@ -51,8 +51,8 @@ def _issue_api_token(
         # Flask-Security would refuse the token anyway; do not issue it
         return {"errors": ["This user is deactivated."]}, 401
     if include_refresh_token:
-        # Serialize issuance with deactivation/password changes, then verify
-        # credentials again against the locked, up-to-date user record.
+        # Lock the user row to serialize issuance with deactivation and password changes.
+        # Recheck the credentials using the locked, up-to-date record.
         from flexmeasures.auth.tokens import issue_refresh_token
 
         user = db.session.scalar(
