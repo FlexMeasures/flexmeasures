@@ -218,12 +218,19 @@ def clear_failed_authentications(sender, user=None, **kwargs):
 
 
 def clear_after_issuing_a_token(response):
-    """Start the counts afresh once a token was issued (the token endpoint does not log the user in)."""
-    if (
-        request.method == "POST"
-        and request.endpoint == TOKEN_ENDPOINT
-        and response.status_code == 200
-    ):
+    """Clear failures once the token request's credentials have been verified."""
+    if request.method != "POST" or request.endpoint != TOKEN_ENDPOINT:
+        return response
+
+    credentials_verified = response.status_code == 200
+    if response.status_code == 409:
+        # A family-limit conflict can only occur after the password was verified.
+        payload = response.get_json(silent=True)
+        credentials_verified = (
+            isinstance(payload, dict)
+            and payload.get("error") == "refresh_token_family_limit"
+        )
+    if credentials_verified:
         _clear(_submitted_email())
     return response
 

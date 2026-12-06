@@ -36,6 +36,8 @@ New features
 * ``search_beliefs`` (on sensors and assets), ``TimedBelief.search`` and the ``chart`` methods of sensors and assets accept ``events_occurring_after`` and ``events_occurring_before``, clearer names for ``event_starts_after`` and ``event_ends_before`` with the same meaning: events that occur, at least in part, after or before the given time [see `PR #2925 <https://www.github.com/FlexMeasures/flexmeasures/pull/2925>`_ and `issue #484 <https://www.github.com/FlexMeasures/flexmeasures/issues/484>`_]
 * The ``AggregatorReporter`` saves a sum that includes a forecast as a forecast, under a ``forecaster``-type source (or one that includes a schedule as a schedule), so that, for instance, a forecast of a community's sum is not trained on the sum of its members' forecasts; a reporter can be set up again from such a source, and the sources a data generator computed under can be listed with the new ``data-generator`` filter of ``GET /api/v3_0/sources`` [see `PR #2804 <https://www.github.com/FlexMeasures/flexmeasures/pull/2804>`_]
 
+* Add opt-in rotating refresh tokens for API clients, with expiry, revocation and a configurable per-user family limit while preserving existing access-token authentication [see `PR #2849 <https://github.com/FlexMeasures/flexmeasures/pull/2849>`_]
+
 Infrastructure / Support
 -------------------------
 * Upgrade to pandas 3 (pandas 2 remains supported), with daily data still following local calendar days across DST changes [see `PR #2955 <https://www.github.com/FlexMeasures/flexmeasures/pull/2955>`_ and `PR #2932 <https://www.github.com/FlexMeasures/flexmeasures/pull/2932>`_]
