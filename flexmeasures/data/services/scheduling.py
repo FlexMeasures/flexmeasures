@@ -1425,10 +1425,6 @@ def make_schedule(  # noqa: C901
         output["num-computed-beliefs"] for output in outputs
     )
 
-    if reaction_rules:
-        # The devices that got reaction rules, in the order in which they react in series (the flex-model's order),
-        # so that a client learns which power to subtract from the meter, and its own place in the series, from the job it already waits for.
-        scheduling_result_dict["reaction-sensors"] = list(reaction_rules)
     if rq_job and reaction_rules:
         rq_job.meta["reaction_rules"] = reaction_rules
         rq_job.save_meta()

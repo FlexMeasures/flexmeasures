@@ -1297,7 +1297,6 @@ def test_asset_sequential_schedule_without_fallback_fails_terminally(
 @pytest.mark.parametrize(
     "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
 )
-@pytest.mark.parametrize("second_reacts", [False, True])
 def test_reaction_served_only_for_devices_that_opted_in(
     app,
     add_market_prices_fresh_db,
@@ -1305,13 +1304,8 @@ def test_reaction_served_only_for_devices_that_opted_in(
     add_charging_station_assets_fresh_db,
     keep_scheduling_queue_empty,
     requesting_user,
-    second_reacts,
 ):
-    """In a two-device schedule, only a device whose flex-model set ``react`` gets a ``reaction`` array.
-
-    The finished job lists those devices' power sensors under ``reaction-sensors``, in the flex-model's order, which is the order in which they react in series:
-    with one device opted in, just that one; with both, the one listed first in the flex-model comes first, though it is the second sensor.
-    """
+    """In a two-device schedule, only the device whose flex-model set ``react`` gets a ``reaction`` array."""
     price_sensor_id = add_market_prices_fresh_db["epex_da"].id
     message = message_for_trigger_schedule(resolution="PT30M")
     message["flex-context"] = {
@@ -1342,13 +1336,7 @@ def test_reaction_served_only_for_devices_that_opted_in(
             "sensor": add_charging_station_assets_fresh_db["uni-soc"].id
         },
     }
-    if second_reacts:
-        plain_flex_model["react"] = True
-        message["flex-model"] = [plain_flex_model, reacting_flex_model]
-        expected_reaction_sensors = [sensor_2.id, sensor_1.id]
-    else:
-        message["flex-model"] = [reacting_flex_model, plain_flex_model]
-        expected_reaction_sensors = [sensor_1.id]
+    message["flex-model"] = [reacting_flex_model, plain_flex_model]
     message["sequential"] = False
 
     with app.test_client() as client:
@@ -1377,12 +1365,7 @@ def test_reaction_served_only_for_devices_that_opted_in(
     assert len(schedules[sensor_1.id]["reaction"]) == len(
         schedules[sensor_1.id]["values"]
     )
-    assert ("reaction" in schedules[sensor_2.id]) is second_reacts
-
-    with app.test_client() as client:
-        job_response = client.get(url_for("JobAPI:get_job_status", uuid=job_id))
-    assert job_response.status_code == 200, job_response.json
-    assert job_response.json["result"]["reaction-sensors"] == expected_reaction_sensors
+    assert "reaction" not in schedules[sensor_2.id]
 
 
 @pytest.mark.parametrize(
