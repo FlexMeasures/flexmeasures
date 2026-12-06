@@ -3984,34 +3984,36 @@ class StorageScheduler(MetaStorageScheduler):
         return False
 
     @staticmethod
-    def _guards_site_capacity(
-        ranges: list[tuple[float, float]],
-        p: float,
-        connection_power: float,
-        away_up: bool,
-        upper_capacity: float,
-        lower_capacity: float,
-    ) -> bool:
-        """Whether a device off the kink should defend a site capacity beyond the plan, keeping its whole band rather than just the kink's side.
+    def _defended_capacities(
+        connection_power: np.ndarray,
+        price_kink: np.ndarray,
+        upper_capacity: np.ndarray,
+        lower_capacity: np.ndarray,
+        room_down: np.ndarray,
+        room_up: np.ndarray,
+        tolerance: float,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Per slot, whether the reacting devices of a commodity defend the site capacity above the plan, and the one below it.
 
-        That is the case when the site capacity in the direction away from the kink is closer to the planned connection power than the device could still move against a deviation in that direction, within its band.
+        A site capacity is defended where it lies beyond the plan in the direction away from the price kink,
+        and is closer to the planned connection power than the chain of reacting devices could still move against a deviation in that direction, together, within their bands.
         That capacity is the consumption capacity where the connection power is above the kink, and the production capacity where it is below.
-        The device then holds the planned connection power both ways, and so also absorbs deviations that would not have crossed the capacity.
+        The devices defending it then hold the planned connection power both ways, and so also absorb deviations that would not have crossed the capacity.
 
-        :param ranges:           The device's band ranges, before cutting them to the kink's side.
-        :param p:                The device's planned power.
         :param connection_power: The planned connection power.
-        :param away_up:          Whether the direction away from the kink is up (towards more consumption at the connection).
-        :param upper_capacity:   The nearest site capacity above, hard or breach-priced, NaN if there is none.
-        :param lower_capacity:   The nearest site capacity below, hard or breach-priced, NaN if there is none.
+        :param price_kink:       The price kink, NaN where there is none.
+        :param upper_capacity:   The nearest site capacity above, hard or breach-priced, NaN where there is none.
+        :param lower_capacity:   The nearest site capacity below, hard or breach-priced, NaN where there is none.
+        :param room_down:        How far the reacting devices could still move down within their bands, together.
+        :param room_up:          How far the reacting devices could still move up within their bands, together.
+        :returns:                Whether the capacity above is defended (by moving down), and whether the one below is (by moving up).
         """
-        if away_up:
-            distance = upper_capacity - connection_power
-            room = p - ranges[0][0]
-        else:
-            distance = connection_power - lower_capacity
-            room = ranges[-1][1] - p
-        return bool(not np.isnan(distance) and distance < room)
+        with np.errstate(invalid="ignore"):
+            away_up = connection_power > price_kink + tolerance
+            away_down = connection_power < price_kink - tolerance
+            defend_upper = away_up & (upper_capacity - connection_power < room_down)
+            defend_lower = away_down & (connection_power - lower_capacity < room_up)
+        return defend_upper, defend_lower
 
     def _device_band_ranges(
         self,
@@ -4240,8 +4242,9 @@ class StorageScheduler(MetaStorageScheduler):
           Off the kink, the band only keeps the kink's side of the plan (the ranges at or above ``p`` where the connection power is above the intended power, at or below ``p`` where it is below),
           so the device absorbs deviations that would push the connection across the kink, and follows the plan against deviations that push it further away;
           where that leaves a single point, such as at the device's power limit, the device gets react 0.
-          Except where a site capacity (hard or breach-priced) lies beyond the plan, away from the kink, and within the device's reach (see :meth:`_guards_site_capacity`):
-          there the band keeps both sides, so the device holds the planned connection power both ways and defends the capacity.
+          Except where a site capacity (hard or breach-priced) lies beyond the plan, away from the kink, and within the combined reach of the chain of reacting devices (see :meth:`_defended_capacities`):
+          there the band of each reacting device with room to move against a deviation towards the capacity keeps both sides,
+          so together they hold the planned connection power both ways and defend the capacity.
           Whether and when the device changes mode is the controller's policy;
           a reacting device rounds a value that falls in a hole to the edge on the side of its current mode,
           which at the start of a slot is the plan's range, so the house as forecast returns the plan.
@@ -4342,6 +4345,62 @@ class StorageScheduler(MetaStorageScheduler):
             for c, caps in site_capacities.items()
         }
 
+        # Per device and slot, the kink to hold: the capacity where the plan sits on it, else the price kink,
+        # taking the first whose balancing power (what the reacting devices would need to balance the connection there)
+        # lies within what this device could reach regardless of its stock; NaN where none does.
+        intended: dict[int, np.ndarray] = {}
+        for d in range(num_flexible):
+            commodity = device_commodity[d]
+            kinks = (
+                capacity_kink.get(commodity, np.full(n, np.nan)),
+                price_kink.get(commodity, np.full(n, np.nan)),
+            )
+            uncontrolled_plan = planned_net.get(
+                commodity, np.zeros(n)
+            ) - reacting_plan.get(commodity, np.zeros(n))
+            intended[d] = np.array(
+                [
+                    next(
+                        (
+                            kink[t]
+                            for kink in kinks
+                            if not np.isnan(kink[t])
+                            and device_reach[d][t][0][0] - tolerance
+                            <= kink[t] - uncontrolled_plan[t]
+                            <= device_reach[d][t][-1][1] + tolerance
+                        ),
+                        np.nan,
+                    )
+                    for t in range(n)
+                ]
+            )
+
+        # Per commodity and slot, how far its reacting devices could still move down and up within their bands, together.
+        room_down = {c: np.zeros(n) for c in commodity_to_devices}
+        room_up = {c: np.zeros(n) for c in commodity_to_devices}
+        for d in range(num_flexible):
+            commodity = device_commodity[d]
+            if not can_react[d] or commodity not in room_down:
+                continue
+            p = ems_schedule[d].to_numpy(dtype=float)
+            for t in range(n):
+                ranges = device_ranges[d][t]
+                room_down[commodity][t] += p[t] - ranges[0][0]
+                room_up[commodity][t] += ranges[-1][1] - p[t]
+        # Per commodity and slot, whether the reacting devices defend the site capacity above and below the plan.
+        defended = {
+            c: self._defended_capacities(
+                planned_net[c],
+                price_kink.get(c, np.full(n, np.nan)),
+                upper_capacity[c],
+                lower_capacity[c],
+                room_down[c],
+                room_up[c],
+                tolerance,
+            )
+            for c in commodity_to_devices
+        }
+
         entries = []
         for d in range(num_flexible):
             # Only a device that opted in gets reaction rules; the others get no entry, and so no `reaction` array.
@@ -4356,29 +4415,30 @@ class StorageScheduler(MetaStorageScheduler):
             uncontrolled_plan = planned_net.get(
                 commodity, np.zeros(n)
             ) - reacting_plan.get(commodity, np.zeros(n))
+            defend_upper, defend_lower = defended.get(
+                commodity, (np.zeros(n, dtype=bool), np.zeros(n, dtype=bool))
+            )
             reference = forecasts.get(commodity, np.zeros(n)).copy()
             reacts = np.zeros(n)
             bands = []
             for t in range(n):
                 ranges = device_ranges[d][t]
                 room = len(ranges) > 1 or ranges[0][1] - ranges[0][0] > tolerance
-                # The kink to hold: the capacity where the plan sits on it, else the price kink,
-                # taking the first whose balancing power (what the reacting devices would need to balance the connection there)
-                # lies within what this device could reach regardless of its stock.
-                reach = device_reach[d][t]
-                intended_power = next(
-                    (
-                        kink[t]
-                        for kink in kinks
-                        if not np.isnan(kink[t])
-                        and reach[0][0] - tolerance
-                        <= kink[t] - uncontrolled_plan[t]
-                        <= reach[-1][1] + tolerance
-                    ),
-                    np.nan,
-                )
-                if not (can_react[d] and not np.isnan(intended_power) and room):
+                intended_power = intended[d][t]
+                # Whether this device helps defend a site capacity beyond the plan, having room to move against a deviation towards it.
+                defends_capacity = (
+                    defend_upper[t] and p[t] - ranges[0][0] > tolerance
+                ) or (defend_lower[t] and ranges[-1][1] - p[t] > tolerance)
+                if not (can_react[d] and room):
                     bands.append([(float(p[t]), float(p[t]))])
+                    continue
+                if np.isnan(intended_power):
+                    # No kink within this device's reach: it only reacts to help defend a site capacity, with its whole band.
+                    if defends_capacity:
+                        reacts[t] = 1.0
+                        bands.append(ranges)
+                    else:
+                        bands.append([(float(p[t]), float(p[t]))])
                     continue
                 balancing_power = intended_power - uncontrolled_plan[t]
                 mode_shaped_miss = self._mode_shaped_miss(
@@ -4393,18 +4453,7 @@ class StorageScheduler(MetaStorageScheduler):
                     or mode_shaped_miss
                     or not np.isnan(kinks[0][t])
                 )
-                if not at_kink and not self._guards_site_capacity(
-                    ranges,
-                    float(p[t]),
-                    connection_power,
-                    away_up=connection_power > intended_power,
-                    upper_capacity=float(
-                        upper_capacity.get(commodity, np.full(n, np.nan))[t]
-                    ),
-                    lower_capacity=float(
-                        lower_capacity.get(commodity, np.full(n, np.nan))[t]
-                    ),
-                ):
+                if not at_kink and not defends_capacity:
                     # Off the kink, the band only keeps the kink's side of the plan:
                     # the device absorbs deviations that would push the connection across the kink, and follows the plan against deviations that push it further away.
                     kink_side = (

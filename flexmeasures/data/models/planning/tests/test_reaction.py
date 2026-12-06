@@ -1378,13 +1378,14 @@ def _site_near_its_import_limit(
     soc_at_start_kwh: list[float],
     site_power_capacity: str,
     flex_context_extra: dict,
+    battery_power_kw: list[float] | None = None,
 ) -> tuple[list[Sensor], dict[int, dict]]:
     """Schedule a site that imports just below a site capacity in its first hour, and return its batteries and its reaction rules by sensor ID.
 
     Two hourly slots (powers in kW, consumption positive), with feed-in below import (100 and 101 EUR/MWh against 10),
     and an uncontrolled load of 1.5 kW, then 11 kW.
     An EV (listed first, reacting) must charge 11 kWh in the first hour, so it charges at its 11 kW limit, and cannot discharge.
-    Each battery (5 kW, holding the given energy and room for 20 kWh) discharges into the dearer second hour first, as far as its power capacity allows,
+    Each battery (5 kW unless given otherwise, holding the given energy and room for 20 kWh) discharges into the dearer second hour first, as far as its power capacity allows,
     and the rest into the first hour, so the first hour imports 12.5 kW minus what is left.
     """
     site, battery_power, load_sensor, price_fields, end = _build_site(
@@ -1415,9 +1416,13 @@ def _site_near_its_import_limit(
     flex_model = [ev] + [
         _battery_flex_model(
             battery,
-            **{"power-capacity": "5 kW", "soc-at-start": f"{soc / 1000} MWh"},
+            **{"power-capacity": f"{power} kW", "soc-at-start": f"{soc / 1000} MWh"},
         )
-        for battery, soc in zip(batteries, soc_at_start_kwh)
+        for battery, soc, power in zip(
+            batteries,
+            soc_at_start_kwh,
+            battery_power_kw or [5] * len(soc_at_start_kwh),
+        )
     ]
     rules = _compute_reaction(
         site,
@@ -1545,4 +1550,38 @@ def test_site_capacity_within_reach_is_defended_by_a_chain(app, db, limit):
     setpoints = _apply_the_chain(rows, 0.005)
     np.testing.assert_allclose(setpoints, [-0.005, -0.001137], atol=TOLERANCE)
     site_import = 0.0015 + 0.005 + 0.011 + sum(setpoints)
+    assert site_import == pytest.approx(0.011363, abs=TOLERANCE)
+
+
+@pytest.mark.parametrize("limit", SITE_IMPORT_LIMITS)
+def test_site_capacity_within_the_combined_reach_of_a_chain_is_defended(app, db, limit):
+    """A site import limit that no single battery can reach, but the chain of reacting batteries can together, is defended by both.
+
+    A 1.5 kW battery holds 2.637 kWh and a 0.5 kW battery 0.5 kWh (see :func:`_site_near_its_import_limit`):
+    both discharge at their limit into the dearer second hour, so only the first discharges in the first hour, 1.137 kW, importing 11.363 kW.
+    The 12 kW limit is 0.637 kW away, more than either battery could still discharge (0.363 and 0.5 kW), but less than both together (0.863 kW),
+    so both bands extend to both sides of the plan, and both react.
+    A 0.8 kW rise of the uncontrolled load takes the first battery to its -1.5 kW end, and the second absorbs the remaining 0.437 kW,
+    so the site keeps its planned import, below the limit.
+    """
+    site_power_capacity, flex_context_extra = SITE_IMPORT_LIMITS[limit]
+    batteries, rules = _site_near_its_import_limit(
+        db,
+        f"Reaction site (limit within combined reach, {limit})",
+        [2.637, 0.5],
+        site_power_capacity,
+        flex_context_extra,
+        battery_power_kw=[1.5, 0.5],
+    )
+    rows = [rules[battery.id]["data"].iloc[0] for battery in batteries]
+    np.testing.assert_allclose(
+        [row["p"] for row in rows], [-0.001137, 0], atol=TOLERANCE
+    )
+    np.testing.assert_allclose([row["react"] for row in rows], [1, 1])
+    np.testing.assert_allclose(rows[0]["band"], [(-0.0015, 0.0015)], atol=TOLERANCE)
+    np.testing.assert_allclose(rows[1]["band"], [(-0.0005, 0.0005)], atol=TOLERANCE)
+
+    setpoints = _apply_the_chain(rows, 0.0008)
+    np.testing.assert_allclose(setpoints, [-0.0015, -0.000437], atol=TOLERANCE)
+    site_import = 0.0015 + 0.0008 + 0.011 + sum(setpoints)
     assert site_import == pytest.approx(0.011363, abs=TOLERANCE)

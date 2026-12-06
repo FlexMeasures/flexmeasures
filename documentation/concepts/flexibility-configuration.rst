@@ -552,10 +552,11 @@ A reacting slot is off the kink when the plan's connection power is not at the k
 Off the kink, the band only extends from the plan to the side that absorbs deviations towards the kink,
 so the device absorbs deviations that would push the connection across the kink, and follows the plan against deviations that push it further away.
 A deviation away from the kink then leaves a residual outside the band, which a controller may treat as a reason to re-plan: an expected band exit, not a failed rule.
-There is one exception: a site capacity (hard, or breach-priced like ``site-consumption-capacity`` and ``site-production-capacity``) on the side away from the kink, within the device's reach.
-It is within reach when it lies closer to the plan's connection power than the device could still move against a deviation in that direction, within its band.
-The band then extends to both sides of the plan, and the device reacts (react ``1``) against the same reference,
-so it holds the plan's connection power in both directions, and a deviation away from the kink does not push the connection across that capacity.
+There is one exception: a site capacity (hard, or breach-priced like ``site-consumption-capacity`` and ``site-production-capacity``) on the side away from the kink, within the reach of the reacting devices.
+It is within reach when it lies closer to the plan's connection power than the reacting devices of that commodity could still move against a deviation in that direction, together, within their bands,
+since devices react in series, and each takes what the devices before it could not.
+The band of each reacting device that could still move in that direction then extends to both sides of the plan, and the device reacts (react ``1``) against the same reference, also where no kink is within its own reach,
+so together they hold the plan's connection power in both directions, and a deviation away from the kink does not push the connection across that capacity.
 The price of that guarantee is that the device also absorbs deviations that would not have crossed the capacity;
 the state-of-charge drift this causes is handled by triggering a new schedule, as for any absorbed deviation (see below).
 Where no site capacity is within reach, the band keeps just the kink's side.
