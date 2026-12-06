@@ -546,7 +546,7 @@ In a slot where the operation modes shape the plan, the deviation is expected to
 the setpoint then falls in a hole of the band, and the client's rounding brings it back to the plan.
 Devices react in series, in the order of the flex-model, each absorbing what the devices before it could not.
 The react share is ``1`` in the slots where the price kink is within the device's reach: the production price is below the consumption price or at or below zero, or a site capacity binds (hard or breach-priced),
-and the device could reach the power that balances the connection at that kink; it is ``0`` elsewhere, and wherever the band is a single point, with a band of just the scheduled value.
+and the device could reach the power that balances the connection at that kink, and where the device helps defend a site capacity within reach (see below); it is ``0`` elsewhere, and wherever the band is a single point, with a band of just the scheduled value.
 The band only reflects the device's own limits (its power capacity, operation modes and the state of charge it must still reach).
 A reacting slot is off the kink when the plan's connection power is not at the kink, the plan's miss is not shaped by operation modes, and no capacity binds.
 Off the kink, the band only extends from the plan to the side that absorbs deviations towards the kink,
@@ -560,6 +560,8 @@ so together they hold the plan's connection power in both directions, and a devi
 The price of that guarantee is that the device also absorbs deviations that would not have crossed the capacity;
 the state-of-charge drift this causes is handled by triggering a new schedule, as for any absorbed deviation (see below).
 Where no site capacity is within reach, the band keeps just the kink's side.
+Where there is no price kink at all (the production price equals the consumption price, above zero) and no site capacity binds, a device does not react,
+except to defend a site capacity on either side of the plan within the reach of the reacting devices, in the same way: with react ``1``, its whole band, and the forecast as reference.
 
 The rules are computed at the scheduling resolution.
 A sensor with a coarser resolution keeps a slot's rule only where the rules of all its sub-slots agree (the same react share, the same reference and identical bands) and the served value lies within that band;

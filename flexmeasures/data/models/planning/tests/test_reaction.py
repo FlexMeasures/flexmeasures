@@ -251,11 +251,12 @@ def test_reaction_band_reference_and_react_hand_verified(app, db):
     Hand-derived reaction values:
 
     - reference: the uncontrolled load, [8, 8, 8, 8], without the battery's own plan;
-    - react: the site capacity binds at the optimum in slots 0 and 2 (net flow exactly 15, the capacity kink), so the battery gets 1 there and 0 elsewhere;
-    - band in the reacting slots, from the device's own limits only (the site headroom does not narrow it):
-      the device cap (±10) and the stock reachability given the planned SoC at the start of the slot (5 and 2 kWh),
-      so slot 0 gets [-5, 10] and slot 2 gets [-2, 10];
-    - band in the other slots: just the planned power.
+    - react: the site capacity binds at the optimum in slots 0 and 2 (net flow exactly 15, the capacity kink), so the battery gets 1 there;
+      in slots 1 and 3, the symmetric prices make no price kink, but the site's export limit (-15) is 13 and 14 kW from the connection power (-2 and -1),
+      within the 18 and 19 kW the battery could still move up, so it defends that limit and gets 1 there too;
+    - band, from the device's own limits only (the site headroom does not narrow it):
+      the device cap (±10) and the stock reachability given the planned SoC at the start of the slot (5, 12, 2 and 9 kWh),
+      so slot 0 gets [-5, 10], slot 1 [-10, 8], slot 2 [-2, 10] and slot 3 [-9, 10].
     """
     site, battery_power, load_sensor, price_fields, end = _build_site(
         db,
@@ -274,12 +275,12 @@ def test_reaction_band_reference_and_react_hand_verified(app, db):
     np.testing.assert_allclose(
         data["reference"], [0.008, 0.008, 0.008, 0.008], atol=TOLERANCE, err_msg="L̂"
     )
-    np.testing.assert_allclose(data["react"], [1, 0, 1, 0], err_msg="react")
+    np.testing.assert_allclose(data["react"], [1, 1, 1, 1], err_msg="react")
     bands = data["band"].tolist()
     np.testing.assert_allclose(bands[0], [(-0.005, 0.010)], atol=TOLERANCE)
     np.testing.assert_allclose(bands[2], [(-0.002, 0.010)], atol=TOLERANCE)
-    np.testing.assert_allclose(bands[1], [(-0.010, -0.010)], atol=TOLERANCE)
-    np.testing.assert_allclose(bands[3], [(-0.009, -0.009)], atol=TOLERANCE)
+    np.testing.assert_allclose(bands[1], [(-0.010, 0.008)], atol=TOLERANCE)
+    np.testing.assert_allclose(bands[3], [(-0.009, 0.010)], atol=TOLERANCE)
 
 
 @pytest.mark.parametrize("load_kw", [8, None])
@@ -315,15 +316,15 @@ def test_house_as_forecast_keeps_the_plan(app, db, load_kw):
 
 
 def test_react_classes_on_a_mixed_day(app, db):
-    """The react share is classified per slot, following the three rules of the reaction rules.
+    """The react share is classified per slot, following the rules of the reaction rules.
 
     Four hourly slots (prices in EUR/MWh as consumption/production, powers in kW):
 
-    - slot 0, cheap night (30/30, nothing uncontrolled): the battery charges 4 kW to cover the evening, so react 0;
+    - slot 0, cheap night (30/30, nothing uncontrolled): the battery charges 4 kW to cover the evening, and its stock leaves it no room to move, so react 0;
     - slot 1, sunny midday (50/5, 6 kW of PV): the battery absorbs all PV, so the planned connection power is zero
       while the production price is below the consumption price, so react 1;
-    - slot 2, expensive evening (100/100, nothing uncontrolled): the battery discharges its full 10 kW,
-      well within the 15 kW site capacity, so react 0;
+    - slot 2, expensive evening (100/100, nothing uncontrolled): the battery discharges its full 10 kW, with no price kink,
+      but the 15 kW site capacity is 5 kW beyond that export, within the 15 kW the battery could still move up, so it defends it: react 1;
     - slot 3, fuse-binding (20/20, 20 kW of load): the battery must discharge 5 kW to keep the connection at 15 kW, so react 1.
     """
     site, battery_power, load_sensor, price_fields, end = _build_site(
@@ -343,7 +344,7 @@ def test_react_classes_on_a_mixed_day(app, db):
     np.testing.assert_allclose(
         data["reference"], [0, -0.006, 0, 0.020], atol=TOLERANCE, err_msg="L̂"
     )
-    np.testing.assert_allclose(data["react"], [0, 1, 0, 1], err_msg="react per slot")
+    np.testing.assert_allclose(data["react"], [0, 1, 1, 1], err_msg="react per slot")
     _assert_bands_are_well_formed(data)
 
 
@@ -1379,10 +1380,11 @@ def _site_near_its_import_limit(
     site_power_capacity: str,
     flex_context_extra: dict,
     battery_power_kw: list[float] | None = None,
+    production_prices: list[float] | None = None,
 ) -> tuple[list[Sensor], dict[int, dict]]:
     """Schedule a site that imports just below a site capacity in its first hour, and return its batteries and its reaction rules by sensor ID.
 
-    Two hourly slots (powers in kW, consumption positive), with feed-in below import (100 and 101 EUR/MWh against 10),
+    Two hourly slots (powers in kW, consumption positive), with import at 100 and 101 EUR/MWh, and feed-in at 10 EUR/MWh unless given otherwise,
     and an uncontrolled load of 1.5 kW, then 11 kW.
     An EV (listed first, reacting) must charge 11 kWh in the first hour, so it charges at its 11 kW limit, and cannot discharge.
     Each battery (5 kW unless given otherwise, holding the given energy and room for 20 kWh) discharges into the dearer second hour first, as far as its power capacity allows,
@@ -1392,7 +1394,7 @@ def _site_near_its_import_limit(
         db,
         site_name=site_name,
         consumption_prices=[100, 101],
-        production_prices=[10, 10],
+        production_prices=production_prices or [10, 10],
         load_kw=[1.5, 11],
         n_hours=2,
     )
@@ -1584,4 +1586,50 @@ def test_site_capacity_within_the_combined_reach_of_a_chain_is_defended(app, db,
     setpoints = _apply_the_chain(rows, 0.0008)
     np.testing.assert_allclose(setpoints, [-0.0015, -0.000437], atol=TOLERANCE)
     site_import = 0.0015 + 0.0008 + 0.011 + sum(setpoints)
+    assert site_import == pytest.approx(0.011363, abs=TOLERANCE)
+
+
+@pytest.mark.parametrize(
+    "site_power_capacity, flex_context_extra, defended",
+    [
+        *((*SITE_IMPORT_LIMITS[limit], True) for limit in SITE_IMPORT_LIMITS),
+        ("100 kW", {}, False),
+    ],
+    ids=["breach-priced", "hard", "far away"],
+)
+def test_site_capacity_within_reach_is_defended_without_a_price_kink(
+    app, db, site_power_capacity, flex_context_extra, defended
+):
+    """Where feed-in pays as much as import, there is no price kink, yet a site capacity within reach is still defended.
+
+    The battery discharges 1.137 kW in the first hour, importing 11.363 kW (see :func:`_site_near_its_import_limit`),
+    now with feed-in priced like import (100 and 101 EUR/MWh), so no kink is within its reach.
+    With the 12 kW limit 0.637 kW away, within the 3.863 kW it could still discharge, it reacts with its whole band against the forecast,
+    and a 2 kW rise of the uncontrolled load keeps the site at its planned import, below the limit.
+    With the limit far away, it follows the plan (react 0).
+    """
+    (battery,), rules = _site_near_its_import_limit(
+        db,
+        f"Reaction site (no price kink, {site_power_capacity}, {len(flex_context_extra)})",
+        [6.137],
+        site_power_capacity,
+        flex_context_extra,
+        production_prices=[100, 101],
+    )
+    data = rules[battery.id]["data"]
+    np.testing.assert_allclose(data["p"].iloc[0], -0.001137, atol=TOLERANCE)
+    np.testing.assert_allclose(
+        data["reference"].iloc[0], 0.0015, atol=TOLERANCE, err_msg="forecast"
+    )
+    _assert_bands_are_well_formed(data)
+    if not defended:
+        np.testing.assert_allclose(data["react"].iloc[0], 0, err_msg="react")
+        np.testing.assert_allclose(
+            data["band"].iloc[0], [(-0.001137, -0.001137)], atol=TOLERANCE
+        )
+        return
+    np.testing.assert_allclose(data["react"].iloc[0], 1, err_msg="react")
+    np.testing.assert_allclose(data["band"].iloc[0], [(-0.005, 0.005)], atol=TOLERANCE)
+    (setpoint,) = _apply_the_chain([data.iloc[0]], 0.002)
+    site_import = 0.0015 + 0.002 + 0.011 + setpoint
     assert site_import == pytest.approx(0.011363, abs=TOLERANCE)

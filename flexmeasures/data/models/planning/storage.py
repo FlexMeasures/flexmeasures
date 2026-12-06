@@ -3995,7 +3995,7 @@ class StorageScheduler(MetaStorageScheduler):
     ) -> tuple[np.ndarray, np.ndarray]:
         """Per slot, whether the reacting devices of a commodity defend the site capacity above the plan, and the one below it.
 
-        A site capacity is defended where it lies beyond the plan in the direction away from the price kink,
+        A site capacity is defended where it lies beyond the plan in the direction away from the price kink (in either direction, where there is no price kink),
         and is closer to the planned connection power than the chain of reacting devices could still move against a deviation in that direction, together, within their bands.
         That capacity is the consumption capacity where the connection power is above the kink, and the production capacity where it is below.
         The devices defending it then hold the planned connection power both ways, and so also absorb deviations that would not have crossed the capacity.
@@ -4008,9 +4008,11 @@ class StorageScheduler(MetaStorageScheduler):
         :param room_up:          How far the reacting devices could still move up within their bands, together.
         :returns:                Whether the capacity above is defended (by moving down), and whether the one below is (by moving up).
         """
+        # Without a price kink, both directions count as away from it.
+        no_kink = np.isnan(price_kink)
         with np.errstate(invalid="ignore"):
-            away_up = connection_power > price_kink + tolerance
-            away_down = connection_power < price_kink - tolerance
+            away_up = no_kink | (connection_power > price_kink + tolerance)
+            away_down = no_kink | (connection_power < price_kink - tolerance)
             defend_upper = away_up & (upper_capacity - connection_power < room_down)
             defend_lower = away_down & (connection_power - lower_capacity < room_up)
         return defend_upper, defend_lower
@@ -4220,7 +4222,7 @@ class StorageScheduler(MetaStorageScheduler):
         Per flexible device and slot, this returns:
 
         - ``p``: the planned power (MW, consumption positive), the schedule itself;
-        - ``react``: the share of the deviation from the balance point (``m_uncontrolled - reference``) the device absorbs, 1 where the price kink is within the device's reach, 0 otherwise.
+        - ``react``: the share of the deviation from the balance point (``m_uncontrolled - reference``) the device absorbs, 1 where the price kink is within the device's reach or the device helps defend a site capacity (see ``band``), 0 otherwise.
           The kink is within reach when the plan sits on a kink (see :meth:`_intended_connection_power`),
           the device could reach the power that balances the connection at it (regardless of its stock),
           and its band (see below) is more than a single point.
@@ -4242,7 +4244,7 @@ class StorageScheduler(MetaStorageScheduler):
           Off the kink, the band only keeps the kink's side of the plan (the ranges at or above ``p`` where the connection power is above the intended power, at or below ``p`` where it is below),
           so the device absorbs deviations that would push the connection across the kink, and follows the plan against deviations that push it further away;
           where that leaves a single point, such as at the device's power limit, the device gets react 0.
-          Except where a site capacity (hard or breach-priced) lies beyond the plan, away from the kink, and within the combined reach of the chain of reacting devices (see :meth:`_defended_capacities`):
+          Except where a site capacity (hard or breach-priced) lies beyond the plan, away from the kink (on either side, where there is no price kink), and within the combined reach of the chain of reacting devices (see :meth:`_defended_capacities`):
           there the band of each reacting device with room to move against a deviation towards the capacity keeps both sides,
           so together they hold the planned connection power both ways and defend the capacity.
           Whether and when the device changes mode is the controller's policy;
