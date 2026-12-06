@@ -458,6 +458,19 @@ def test_family_limit_is_per_user(app, client, token_user, monkeypatch):
     assert login(client, include_refresh_token=True).status_code == 409
 
 
+def test_family_limit_counts_only_api_families(
+    app, client, fresh_db, token_user, monkeypatch
+):
+    monkeypatch.setitem(app.config, "FLEXMEASURES_REFRESH_TOKEN_FAMILY_LIMIT", 1)
+    browser_family, _ = new_refresh_tracker(token_user, name="browser")
+    fresh_db.session.commit()
+    browser_family_id = browser_family.id
+
+    assert_pair(login(client, include_refresh_token=True), token_user.id)
+    assert login(client, include_refresh_token=True).status_code == 409
+    assert fresh_db.session.get(RefreshTokenTracker, browser_family_id) is not None
+
+
 @pytest.mark.parametrize("expiry", ["absolute", "idle"])
 def test_cleanup_preserves_family_at_exact_expiry_boundary(
     app, client, fresh_db, token_user, token_clock, monkeypatch, expiry
