@@ -150,14 +150,11 @@ def request_auth_token(args) -> tuple[dict, int]:
         if "password" not in request.json:
             return {"errors": ["Please provide the 'password' parameter."]}, 400
 
-        email = request.json["email"]
+        email = args["email"]
+        password = args["password"]
         if current_user.is_authenticated and current_user.email == email:
             user = current_user
             issued_by = "session"
-            # A session alone does not get a token: that would turn a copied session cookie into a portable credential
-            if not verify_password(request.json["password"], user.password):
-                user.track_failed_authn("password")
-                return {"errors": ["User password does not match."]}, 401
         else:
             issued_by = "password"
             user = db.session.execute(
@@ -165,35 +162,38 @@ def request_auth_token(args) -> tuple[dict, int]:
             ).scalar_one_or_none()
             if not user:
                 log_authentication_event(
-                    f"token requested for an unknown email address (hash {email_fingerprint(str(email))})",
+                    f"token requested for an unknown email address (hash {email_fingerprint(email)})",
                     failed=True,
                 )
-                # Answer as for a wrong password, and take as long, so the answer does not tell which email addresses have an account
-                hash_password(str(request.json["password"]))
+                # Take as long as a wrong password so the response does not reveal which email addresses have a user.
+                hash_password(password)
                 return {"errors": ["User password does not match."]}, 401
-            if not verify_password(request.json["password"], user.password):
-                # Counts against the user's failed attempts, and is logged, through Flask-Security's user_failed_authn signal
-                # (see flexmeasures.auth.login_throttling and flexmeasures.auth.event_logging)
-                user.track_failed_authn("password")
-                return {"errors": ["User password does not match."]}, 401
-            if _requires_second_factor(user) and not current_app.config.get(
+
+        # A session alone does not get a token: that would turn a copied session cookie into a portable credential.
+        if not verify_password(password, user.password):
+            # The user_failed_authn signal records the failed attempt in the authentication log.
+            user.track_failed_authn("password")
+            return {"errors": ["User password does not match."]}, 401
+
+        if (
+            issued_by == "password"
+            and _requires_second_factor(user)
+            and not current_app.config.get(
                 "FLEXMEASURES_ALLOW_PASSWORD_TOKENS_WITH_2FA", False
-            ):
-                return (
-                    {
-                        "errors": [
-                            "This user logs in with two-factor authentication, so a password alone cannot get a token."
-                            " Log in (with your second factor) and request a token from that session."
-                        ]
-                    },
-                    401,
-                )
-            if "password" not in request.json:
-                return {"errors": ["Please provide the 'password' parameter."]}, 400
-            if not verify_password(request.json["password"], user.password):
-                return {"errors": ["User password does not match."]}, 401
+            )
+        ):
+            return (
+                {
+                    "errors": [
+                        "This user logs in with two-factor authentication, so a password alone cannot get a token."
+                        " Log in (with your second factor) and request a token from that session."
+                    ]
+                },
+                401,
+            )
+
         return _issue_api_token(
-            user, args["password"], args["include-refresh-token"], issued_by
+            user, password, args["include-refresh-token"], issued_by
         )
     except SQLAlchemyError as e:
         db.session.rollback()
