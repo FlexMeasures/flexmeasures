@@ -556,6 +556,10 @@ In a slot where the operation modes shape the plan, the deviation is expected to
 the setpoint then falls in a hole of the band, and the client's rounding brings it back to the plan.
 Devices react in series, in the order of the flex-model, each absorbing what the devices before it could not:
 the deviation handed to the next device is the deviation minus what the devices before it moved, and that device absorbs the part of it that is still outside the headroom.
+So a client needs to know every device that set ``react``, and their order: the flex-model it sent with the trigger says so.
+Where ``react`` is set in a flex-model stored on the asset instead, the client finds those devices among the sensors the finished job lists in its result's ``outputs`` (``GET /api/v3_0/jobs/<uuid>``):
+they are the ones whose schedule comes with a ``reaction`` array; their order is that of the stored flex-model.
+A client that cannot measure one of them, or knows no plan for it, cannot compute the deviation, and should follow the plan.
 
 The band only reflects the device's own limits (its power capacity, operation modes and the state of charge it must still reach);
 the headroom says which deviations the device reacts to.
