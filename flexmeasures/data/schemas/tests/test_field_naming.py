@@ -112,10 +112,9 @@ KNOWN_SNAKE_CASE_WIRE_NAMES = frozenset(
     }
 )
 
-# requestAuthToken has always returned these keys; its old OpenAPI description
-# incorrectly called the token authentication_token and omitted user_id. Keep
-# the real legacy response contract (also used by refreshAuthToken), without
-# allowing these spellings on new domain APIs or expanding the global debt list.
+# requestAuthToken has always returned these keys.
+# Its old OpenAPI description incorrectly called the token authentication_token and omitted user_id.
+# Scope these exceptions to the token endpoints that use the legacy response fields.
 LEGACY_AUTH_RESPONSE_FIELDS = {
     "auth_token": {"/api/requestAuthToken", "/api/refreshAuthToken"},
     "user_id": {"/api/requestAuthToken", "/api/refreshAuthToken"},

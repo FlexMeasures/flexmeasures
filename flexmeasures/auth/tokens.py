@@ -67,8 +67,8 @@ def exchange_refresh_token(token: str, *, revoke: bool = False) -> tuple[dict, i
     security = current_app.extensions["security"]
     datastore = security.datastore
     tracker, error, uid = verify_refresh_token(token)
-    # Revocation is immediate. Upstream compares revoked_at < now, which permits
-    # reuse at the same clock instant (or when worker clocks differ slightly).
+    # Treat a family as revoked as soon as revoked_at is set.
+    # The upstream time comparison can miss revocation at the same instant or on a worker with a slower clock.
     if tracker is not None and tracker.revoked_at is not None:
         error = RefreshTokenErrors.REVOKED
     user = (

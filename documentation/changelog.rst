@@ -12,6 +12,7 @@ v1.2.0 | December xx, 2026
 .. warning:: Upgrading to this version requires running ``flexmeasures db upgrade`` (you can create a backup first with ``flexmeasures db-ops dump``).
              The migrations add automation dependencies, rename the automation's ``schedule_revision`` to ``revision``, flag automations as critical or not monitored,
              and record runs started on demand, when each automation's recurrence started, and when a failed run was reported by ``flexmeasures monitor automations``.
+             They also create the ``refresh_token_tracker`` table for API refresh-token families.
 
 New features
 -------------

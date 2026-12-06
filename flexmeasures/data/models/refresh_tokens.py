@@ -40,8 +40,8 @@ class RefreshTokenTracker(db.Model, RefreshTrackerMixin):
 @event.listens_for(User, "after_update")
 def revoke_refresh_tokens_on_identity_change(mapper, connection, user):
     """Do not revive refresh access when a disabled user is reactivated."""
-    # The user UPDATE already holds the user-row lock. Token endpoints acquire
-    # this same lock before touching families, so issuance cannot race this sweep.
+    # The user UPDATE already holds the user-row lock.
+    # Token endpoints also lock the user row before touching families, which serializes issuance with this sweep.
     state = inspect(user)
     disabled = state.attrs.active.history.has_changes() and not user.active
     credentials_changed = any(

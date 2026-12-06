@@ -31,8 +31,9 @@ def refresh_auth_token(args):
     post:
       summary: Rotate a refresh token and obtain a new access token.
       description: |
-        No access token or password is required. Save the returned refresh token
-        atomically and serialize refresh requests. Reuse revokes the token family.
+        No access token or password is required.
+        Save the returned refresh token atomically and serialize refresh requests.
+        Reuse revokes the token family.
       requestBody:
         required: true
         content:
