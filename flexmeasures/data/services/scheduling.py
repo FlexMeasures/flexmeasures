@@ -5,6 +5,7 @@ Logic around scheduling (jobs)
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import math
 import os
 import sys
 import importlib.util
@@ -1356,6 +1357,11 @@ def make_schedule(  # noqa: C901
                         for power_range in power_ranges
                     ]
                     for power_ranges in df["band"]
+                ],
+                # A side where the device never reacts is infinite in the rule data, and None (JSON null) here.
+                "headroom": [
+                    [float(side) if math.isfinite(side) else None for side in headroom]
+                    for headroom in df["headroom"]
                 ],
             }
             continue
