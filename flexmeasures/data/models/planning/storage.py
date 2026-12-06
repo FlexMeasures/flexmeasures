@@ -4255,10 +4255,12 @@ class StorageScheduler(MetaStorageScheduler):
           Shares in between are reserved for a later version.
           Reacting devices form a chain in flex-model order, each absorbing what the devices before it could not; the client walks that chain.
           A device whose reaction time exceeds the scheduling resolution gets 0;
-        - ``reference``: the uncontrolled power the plan is balanced against.
-          Normally the uncontrolled forecast the plan assumed: the inflexible device forecasts of the commodity, without any flexible device's plan.
+        - ``reference``: the uncontrolled power the plan is balanced against, uncontrolled as the client sees it:
+          everything at the connection but the devices that get reaction rules, whose power the client subtracts from the meter.
+          Normally the power the plan assumed for it: the inflexible device forecasts of the commodity, plus the plans of the flexible devices that did not set ``react``,
+          so that a departure from such a device's plan counts as a deviation, while following its plan does not.
           Only where the device's operation modes keep the plan from balancing the connection exactly (see :meth:`_mode_shaped_miss`),
-          it is the intended connection power minus the planned power of the reacting devices, i.e. the forecast shifted by the plan's miss:
+          it is the intended connection power minus the planned power of the devices that set ``react``, i.e. that reference shifted by the plan's miss:
           where the plan holds the connection at zero, the negative of the planned device power, and where a capacity binds, the capacity minus it;
         - ``band``: where the device reacts, every range the plan leaves feasible (see :meth:`_device_band_ranges`):
           the device's operation modes cut to its own limits, each narrowed by state-of-charge reachability under hard and soft limits alike,
@@ -4304,14 +4306,6 @@ class StorageScheduler(MetaStorageScheduler):
             for d in range(num_flexible)
         }
 
-        # The uncontrolled forecast per commodity: the inflexible devices' forecasts, without any flexible device's plan.
-        forecasts = {}
-        for commodity, devices in commodity_to_devices.items():
-            forecast = np.zeros(n)
-            for k in devices:
-                if num_flexible <= k < len(ems_schedule):
-                    forecast += ems_schedule[k].to_numpy(dtype=float)
-            forecasts[commodity] = forecast
         flex_context = self.flex_context if isinstance(self.flex_context, dict) else {}
         # Not yet exposed through the public schema: the flex-context key `retrigger_on_band_exit` (default True).
         retrigger_on_band_exit = bool(flex_context.get("retrigger_on_band_exit", True))
@@ -4339,12 +4333,13 @@ class StorageScheduler(MetaStorageScheduler):
                 tolerance,
             )
 
-        # Per commodity: the planned power of the reacting devices (what the client subtracts from the meter),
-        # whose complement in the planned net power is the uncontrolled power as planned.
+        # Per commodity: the planned power of the devices that set `react` and so get reaction rules (whose power the client subtracts from the meter),
+        # whose complement in the planned net power is the uncontrolled power as planned, the plans of the flexible devices without `react` included.
         reacting_plan = {c: np.zeros(n) for c in commodity_to_devices}
         for d in range(num_flexible):
             commodity = device_commodity[d]
-            if not can_react[d] or commodity not in reacting_plan:
+            opted_in = d < len(device_models) and device_models[d].get("react")
+            if not opted_in or commodity not in reacting_plan:
                 continue
             reacting_plan[commodity] += ems_schedule[d].to_numpy(dtype=float)
         planned_net = {}
@@ -4398,8 +4393,7 @@ class StorageScheduler(MetaStorageScheduler):
             uncontrolled_plan = planned_net.get(
                 commodity, np.zeros(n)
             ) - reacting_plan.get(commodity, np.zeros(n))
-            forecast = forecasts.get(commodity, np.zeros(n))
-            reference = forecast.copy()
+            reference = uncontrolled_plan.copy()
             reacts = np.zeros(n)
             bands = []
             headrooms = []
@@ -4436,7 +4430,7 @@ class StorageScheduler(MetaStorageScheduler):
                     continue
                 # Off the kink, the device absorbs only the part of a deviation beyond its headroom, measured from the connection power the reference implies.
                 low, high = self._headroom(
-                    connection_power + reference[t] - forecast[t],
+                    connection_power + reference[t] - uncontrolled_plan[t],
                     kinks[1][t],
                     upper_capacity[commodity][t],
                     lower_capacity[commodity][t],
@@ -4444,7 +4438,9 @@ class StorageScheduler(MetaStorageScheduler):
                 )
                 # Where the price kink is the nearest kink on a side, a device that must cross a hole between its modes to absorb that way
                 # starts that much before the connection reaches the kink, so it is in its next mode by the time the connection would cross it.
-                reference_connection = connection_power + reference[t] - forecast[t]
+                reference_connection = (
+                    connection_power + reference[t] - uncontrolled_plan[t]
+                )
                 if abs(low - (kinks[1][t] - reference_connection)) <= tolerance:
                     low = min(
                         low + self._step_towards(ranges, float(p[t]), True, tolerance),

@@ -1423,12 +1423,13 @@ def _site_near_its_import_limit(
     flex_context_extra: dict,
     battery_power_kw: list[float] | None = None,
     production_prices: list[float] | None = None,
+    ev_reacts: bool = True,
 ) -> tuple[list[Sensor], dict[int, dict]]:
     """Schedule a site that imports just below a site capacity in its first hour, and return its batteries and its reaction rules by sensor ID.
 
     Two hourly slots (powers in kW, consumption positive), with import at 100 and 101 EUR/MWh, and feed-in at 10 EUR/MWh unless given otherwise,
     and an uncontrolled load of 1.5 kW, then 11 kW.
-    An EV (listed first, reacting) must charge 11 kWh in the first hour, so it charges at its 11 kW limit, and cannot discharge.
+    An EV (listed first, reacting unless told otherwise) must charge 11 kWh in the first hour, so it charges at its 11 kW limit, and cannot discharge.
     Each battery (5 kW unless given otherwise, holding the given energy and room for 20 kWh) discharges into the dearer second hour first, as far as its power capacity allows,
     and the rest into the first hour, so the first hour imports 12.5 kW minus what is left.
     """
@@ -1455,7 +1456,7 @@ def _site_near_its_import_limit(
         "soc-targets": [
             {"datetime": (START + RESOLUTION).isoformat(), "value": "0.011 MWh"}
         ],
-        "react": True,
+        "react": ev_reacts,
     }
     flex_model = [ev] + [
         _battery_flex_model(
@@ -1478,6 +1479,9 @@ def _site_near_its_import_limit(
         flex_model=flex_model,
         flex_context_extra=flex_context_extra,
     )
+    if not ev_reacts:
+        assert ev_power.id not in rules
+        return batteries, rules
     np.testing.assert_allclose(
         rules[ev_power.id]["data"]["p"].iloc[0], 0.011, atol=TOLERANCE, err_msg="EV"
     )
@@ -1537,6 +1541,49 @@ def test_site_capacity_beyond_the_plan_is_defended_beyond_the_headroom(
     ):
         (setpoint,) = _apply_the_chain([row], deviation)
         site_import = 0.0015 + deviation + 0.011 + setpoint
+        assert site_import == pytest.approx(expected_import, abs=TOLERANCE)
+
+
+@pytest.mark.parametrize("limit", SITE_IMPORT_LIMITS)
+def test_flexible_device_without_react_is_part_of_the_reference(app, db, limit):
+    """A flexible device without ``react`` is uncontrolled as the client sees it, so its plan is part of the reference.
+
+    The site of :func:`test_site_capacity_beyond_the_plan_is_defended_beyond_the_headroom`, but with an EV that did not set ``react``:
+    the client subtracts only the battery's power from the meter, so what it calls uncontrolled holds the EV too.
+    The battery's reference is then the 1.5 kW load plus the EV's planned 11 kW, and its rule is otherwise the same.
+    With the house as forecast and the EV as planned, the deviation is zero and the battery follows its plan.
+    A 2 kW rise of the load takes the site to its limit and no further, as with a reacting EV.
+    The EV stopping is a deviation of -11 kW, which keeps the connection above the price kink, so the battery lets it pass.
+    """
+    site_power_capacity, flex_context_extra = SITE_IMPORT_LIMITS[limit]
+    (battery,), rules = _site_near_its_import_limit(
+        db,
+        f"Reaction site (EV without react, {limit})",
+        [6.137],
+        site_power_capacity,
+        flex_context_extra,
+        ev_reacts=False,
+    )
+    row = rules[battery.id]["data"].iloc[0]
+    planned_import = 0.0125 - 0.001137
+    np.testing.assert_allclose(row["p"], -0.001137, atol=TOLERANCE)
+    np.testing.assert_allclose(row["react"], 1, err_msg="react")
+    np.testing.assert_allclose(
+        row["reference"], 0.0015 + 0.011, atol=TOLERANCE, err_msg="load and EV plan"
+    )
+    np.testing.assert_allclose(
+        row["headroom"], (-planned_import, 0.012 - planned_import), atol=TOLERANCE
+    )
+
+    for load_rise, ev_power, expected_import in (
+        (0, 0.011, planned_import),
+        (0.002, 0.011, 0.012),
+        (0, 0, planned_import - 0.011),
+    ):
+        # What the client measures as uncontrolled: the meter minus the battery's power.
+        m_uncontrolled = 0.0015 + load_rise + ev_power
+        (setpoint,) = _apply_the_chain([row], m_uncontrolled - row["reference"])
+        site_import = m_uncontrolled + setpoint
         assert site_import == pytest.approx(expected_import, abs=TOLERANCE)
 
 
