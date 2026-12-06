@@ -4031,6 +4031,25 @@ class StorageScheduler(MetaStorageScheduler):
         )
         return low, high
 
+    @staticmethod
+    def _step_towards(
+        ranges: list[tuple[float, float]], p: float, up: bool, tolerance: float
+    ) -> float:
+        """The width of the hole a device must cross to move up (or down) from its planned power ``p``, 0 where it can move that way continuously.
+
+        That is the gap between the range holding ``p`` and the next range that way, where ``p`` sits at that range's edge,
+        such as 1.4 kW for a charger that is idle and can charge between 1.4 and 7.4 kW.
+        """
+        for i, (range_lo, range_hi) in enumerate(ranges):
+            if not range_lo - tolerance <= p <= range_hi + tolerance:
+                continue
+            if up and abs(p - range_hi) <= tolerance and i + 1 < len(ranges):
+                return ranges[i + 1][0] - p
+            if not up and abs(p - range_lo) <= tolerance and i > 0:
+                return p - ranges[i - 1][1]
+            return 0.0
+        return 0.0
+
     def _device_band_ranges(
         self,
         d: int,
@@ -4257,6 +4276,9 @@ class StorageScheduler(MetaStorageScheduler):
           and absorbs what would cross one.
           The headroom is a distance at the connection, the same for every device of the chain, so each device absorbs what is still beyond it after the devices before it;
           its band limits what it can do, and the chain passes the rest on.
+          One exception: where the price kink is the nearest kink on a side, and the device must cross a hole between its modes to absorb a deviation that way (see :meth:`_step_towards`),
+          that side is shrunk by the hole's width (floored at 0), so the device starts moving before the connection crosses the kink rather than after;
+          a device without such a hole, such as a battery without operation modes, keeps the site's headroom.
           A device that has no room to move against a deviation it reacts to gets react 0, and a device with react 0 gets ``(0, 0)``.
 
         All values are in MW (consumption positive).
@@ -4420,6 +4442,20 @@ class StorageScheduler(MetaStorageScheduler):
                     lower_capacity[commodity][t],
                     tolerance,
                 )
+                # Where the price kink is the nearest kink on a side, a device that must cross a hole between its modes to absorb that way
+                # starts that much before the connection reaches the kink, so it is in its next mode by the time the connection would cross it.
+                reference_connection = connection_power + reference[t] - forecast[t]
+                if abs(low - (kinks[1][t] - reference_connection)) <= tolerance:
+                    low = min(
+                        low + self._step_towards(ranges, float(p[t]), True, tolerance),
+                        0.0,
+                    )
+                if abs(high - (kinks[1][t] - reference_connection)) <= tolerance:
+                    high = max(
+                        high
+                        - self._step_towards(ranges, float(p[t]), False, tolerance),
+                        0.0,
+                    )
                 # A deviation beyond the high side makes the device move down, and one beyond the low side makes it move up.
                 moves_down = np.isfinite(high) and p[t] - ranges[0][0] > tolerance
                 moves_up = np.isfinite(low) and ranges[-1][1] - p[t] > tolerance

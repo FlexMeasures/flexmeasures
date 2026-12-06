@@ -1773,3 +1773,77 @@ def test_headroom_without_capacities():
         -5,
         np.inf,
     )
+
+
+@pytest.mark.parametrize(
+    "load_kw, expected_low_kw",
+    [
+        # 3 kW from the price kink, shrunk by the 1.4 kW step from idle to charging.
+        (3, -1.6),
+        # 1 kW from the price kink, less than the step: floored at 0, so any extra sun is absorbed.
+        (1, 0),
+    ],
+)
+def test_idle_charger_starts_charging_before_the_connection_crosses_the_kink(
+    app, db, load_kw, expected_low_kw
+):
+    """An idle charger off the kink gets the headroom towards the price kink shrunk by its step to charging, so it is charging by the time the site would export.
+
+    A load imports at 50 EUR/MWh with feed-in at 5, and nothing pays the charger (idle or 1.4 to 7.4 kW) to charge, so it idles.
+    The nearest kink below the planned import is the price kink at zero, ``load_kw`` away, but the charger cannot charge less than 1.4 kW:
+    with the headroom shrunk by that step, extra sun that would make the site export raises the raw setpoint into the charging range as the connection reaches zero, not 1.4 kW later.
+    Less extra sun leaves the raw setpoint in the hole, which the client rounds to idle, the plan's side.
+    Where the step is wider than the distance to the kink, the headroom is 0 that way.
+    """
+    site, battery_power, load_sensor, price_fields, end = _build_site(
+        db,
+        site_name=f"Reaction site (idle charger off the kink, {load_kw} kW)",
+        consumption_prices="50 EUR/MWh",
+        production_prices="5 EUR/MWh",
+        load_kw=load_kw,
+        n_hours=1,
+    )
+    data = _compute_reaction(
+        site,
+        battery_power,
+        load_sensor,
+        price_fields,
+        end,
+        site_power_capacity="100 kW",
+        flex_model=[_charger(battery_power)],
+    )[battery_power.id]["data"]
+    row = data.iloc[0]
+    np.testing.assert_allclose(row["p"], 0, atol=TOLERANCE, err_msg="plan")
+    assert row["react"] == 1
+    np.testing.assert_allclose(row["band"], [(0, 0), (0.0014, 0.0074)], atol=TOLERANCE)
+    np.testing.assert_allclose(
+        row["headroom"],
+        (expected_low_kw / 1000, 0.1 - load_kw / 1000),
+        atol=TOLERANCE,
+    )
+    _assert_bands_are_well_formed(data)
+    # Extra sun 0.1 kW beyond what brings the connection to zero has the charger charge 1.5 kW where the step fits within the distance to the kink,
+    # so the site imports 1.4 kW rather than exporting 0.1 kW.
+    # Where it does not fit, the charger starts on 1.4 kW of extra sun, still less than the distance to the kink plus the step.
+    extra_sun = -(load_kw + 0.1) / 1000 if expected_low_kw else -0.0015
+    assert _react(row, extra_sun) == pytest.approx(0.0015, abs=TOLERANCE)
+    # Less extra sun leaves the raw setpoint in the hole, rounded to idle, the plan's side.
+    assert _react(row, -0.0012 if expected_low_kw else -0.0009) == 0
+
+
+@pytest.mark.parametrize(
+    "ranges, p, up, expected",
+    [
+        ([(0, 0), (1.4, 7.4)], 0, True, 1.4),
+        ([(0, 0), (1.4, 7.4)], 0, False, 0),
+        ([(-7.4, -1.4), (0, 0), (1.4, 7.4)], 0, False, 1.4),
+        ([(0, 0), (1.4, 7.4)], 3, True, 0),
+        ([(0, 0), (1.4, 7.4)], 1.4, False, 1.4),
+        ([(-5, 5)], 0, True, 0),
+    ],
+)
+def test_step_towards(ranges, p, up, expected):
+    """The hole a device must cross from its planned power, up or down; 0 where it can move continuously or not at all."""
+    assert StorageScheduler._step_towards(ranges, p, up, TOLERANCE) == pytest.approx(
+        expected
+    )
