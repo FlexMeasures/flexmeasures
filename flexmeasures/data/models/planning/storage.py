@@ -4348,8 +4348,8 @@ class StorageScheduler(MetaStorageScheduler):
         }
 
         # Per device and slot, the kink to hold: the capacity where the plan sits on it, else the price kink,
-        # taking the first whose balancing power (what the reacting devices would need to balance the connection there)
-        # lies within what this device could reach regardless of its stock; NaN where none does.
+        # taking the first whose balancing power (what the reacting devices would need to balance the connection there) lies within what this device could reach regardless of its stock;
+        # NaN where none does.
         intended: dict[int, np.ndarray] = {}
         for d in range(num_flexible):
             commodity = device_commodity[d]
