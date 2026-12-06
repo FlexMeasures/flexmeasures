@@ -763,15 +763,23 @@ def test_revocation_at_same_instant(client, token_user, token_clock):
     assert refresh(client, pair["refresh-token"]).status_code == 401
 
 
-def test_session_cannot_replace_password_for_refresh_issuance(client, token_user):
+@pytest.mark.parametrize("include_refresh_token", [False, True])
+def test_session_cannot_replace_password_for_token_issuance(
+    client, token_user, include_refresh_token
+):
     with client.session_transaction() as session:
         session["_user_id"] = token_user.get_id()
         session["_fresh"] = True
     clear_auth()
-    # Preserve the existing signed-in access-token flow, but require the password
-    # before issuing a new long-lived refresh credential.
-    assert login(client, password="incorrect").status_code == 200
-    clear_auth()
-    response = login(client, password="incorrect", include_refresh_token=True)
+    response = login(
+        client, password="incorrect", include_refresh_token=include_refresh_token
+    )
     assert response.status_code == 401
+    assert "auth_token" not in response.json
     assert "refresh-token" not in response.json
+
+    clear_auth()
+    response = login(client, include_refresh_token=include_refresh_token)
+    assert response.status_code == 200
+    assert "auth_token" in response.json
+    assert ("refresh-token" in response.json) == include_refresh_token
