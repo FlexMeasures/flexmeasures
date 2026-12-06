@@ -564,6 +564,9 @@ the device lets it pass, and absorbs only the part that would cross a kink.
 Where there is no kink on a side, the headroom side is ``null``, and the device never reacts that way.
 The headroom is a distance at the connection, the same for every reacting device of the site, whatever each device could reach itself:
 a device's band limits what it can do, and the devices after it take the rest, so a chain of devices absorbs together exactly what would cross a kink, as far as their bands allow.
+One exception: where the price kink is the nearest kink on a side, and the device must cross a hole between its operation modes to absorb that way
+(an idle charger that charges from 1.4 kW, say), that side is shrunk by the hole's width, floored at 0,
+so the device is in its next mode by the time the connection would cross the kink, rather than only after crossing it by the whole step.
 A device keeps react ``1`` however large its headroom is.
 A deviation within the headroom is not absorbed, so it causes no drift and no retrigger.
 
