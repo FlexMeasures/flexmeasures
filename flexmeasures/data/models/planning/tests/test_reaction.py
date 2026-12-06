@@ -766,8 +766,8 @@ def test_idle_plan_with_a_surplus(app, db, soc_maxima, expected_react, expected_
         np.testing.assert_allclose(row["reference"], -0.0012, atol=TOLERANCE)
 
 
-def test_plan_just_below_the_fuse_defends_the_fuse(app, db):
-    """A plan that the modes keep less than a step below the fuse is not at the capacity kink, but the charger defends the fuse beyond its headroom.
+def test_plan_just_below_the_fuse_absorbs_what_would_cross_it(app, db):
+    """A plan that the modes keep less than a step below the fuse is not at the capacity kink, but the charger absorbs what would cross the fuse, beyond its headroom.
 
     A one-phase connection of 5.75 kW, 2 kW of surplus sun, feed-in below import, and a charger (idle or 1.4 to 7.4 kW)
     that must hold 13 kWh after two hours. Import is cheaper in the first hour, so the charger takes its full 7.4 kW then
@@ -1305,7 +1305,7 @@ def test_site_capacity_is_a_kink_whether_breach_priced_or_hard(
 
     In both, the plan sits at the limit, so the device reacts (react 1) against the uncontrolled forecast,
     with the band from its forecast to idle, as at a binding hard capacity.
-    Applying the client rule then holds the connection at the limit, such as when the uncontrolled load drops (rises) by 2 kW.
+    Applying the client rule then brings the connection back to the limit, such as when the uncontrolled load drops (rises) by 2 kW.
     """
     sign = -1 if direction == "production" else 1
     uncontrolled_kw, forecast_kw, plan_kw = (
@@ -1347,7 +1347,7 @@ def test_site_capacity_is_a_kink_whether_breach_priced_or_hard(
     )
     _assert_bands_are_well_formed(data)
 
-    # The uncontrolled power moves 2 kW away from the limit, and 2 kW towards it: the device holds the connection at the limit.
+    # The uncontrolled power moves 2 kW away from the limit, and 2 kW towards it: the rule's setpoint brings the connection back to the limit.
     row = data.iloc[0]
     for deviation_kw in (-2 * sign, 2 * sign):
         m_uncontrolled = (uncontrolled_kw + deviation_kw) / 1000
@@ -1355,8 +1355,10 @@ def test_site_capacity_is_a_kink_whether_breach_priced_or_hard(
         assert m_uncontrolled + setpoint == pytest.approx(sign * 0.005, abs=TOLERANCE)
 
 
-def test_planned_breach_of_a_site_capacity_holds_the_planned_connection_power(app, db):
-    """Where the plan breaches a breach-priced site limit on purpose, the limit is still the kink, and the device holds the planned connection power.
+def test_planned_breach_of_a_site_capacity_absorbs_deviations_from_the_planned_connection_power(
+    app, db
+):
+    """Where the plan breaches a breach-priced site limit on purpose, the limit is still the kink, and the device absorbs deviations from the planned connection power.
 
     One hourly slot (powers in kW, consumption positive), with a 5 kW site consumption capacity whose breach is priced low,
     so that consuming beyond it pays (-20/-30 EUR/MWh):
@@ -1498,7 +1500,7 @@ SITE_IMPORT_LIMITS = {
 
 @pytest.mark.parametrize("limit", SITE_IMPORT_LIMITS)
 @pytest.mark.parametrize("battery_kwh, plan_kw", [(6.137, -1.137), (5.513, -0.513)])
-def test_site_capacity_beyond_the_plan_is_defended_beyond_the_headroom(
+def test_site_capacity_beyond_the_plan_absorbs_beyond_the_headroom(
     app, db, limit, battery_kwh, plan_kw
 ):
     """A site import limit just above an off-kink plan makes the battery absorb what a rise of the load would take beyond it.
@@ -1548,7 +1550,7 @@ def test_site_capacity_beyond_the_plan_is_defended_beyond_the_headroom(
 def test_flexible_device_without_react_is_part_of_the_reference(app, db, limit):
     """A flexible device without ``react`` is uncontrolled as the client sees it, so its plan is part of the reference.
 
-    The site of :func:`test_site_capacity_beyond_the_plan_is_defended_beyond_the_headroom`, but with an EV that did not set ``react``:
+    The site of :func:`test_site_capacity_beyond_the_plan_absorbs_beyond_the_headroom`, but with an EV that did not set ``react``:
     the client subtracts only the battery's power from the meter, so what it calls uncontrolled holds the EV too.
     The battery's reference is then the 1.5 kW load plus the EV's planned 11 kW, and its rule is otherwise the same.
     With the house as forecast and the EV as planned, the deviation is zero and the battery follows its plan.
@@ -1595,7 +1597,7 @@ def test_flexible_device_without_react_is_part_of_the_reference(app, db, limit):
     ],
     ids=["just out of reach", "far away"],
 )
-def test_far_site_capacity_is_defended_only_beyond_its_distance(
+def test_far_site_capacity_absorbs_only_beyond_its_distance(
     app, db, site_power_capacity, flex_context_extra, headroom_kw
 ):
     """A site import limit further from the plan than the battery could still discharge only matters to a rise of the load that would cross it.
@@ -1629,8 +1631,8 @@ def test_far_site_capacity_is_defended_only_beyond_its_distance(
 
 
 @pytest.mark.parametrize("limit", SITE_IMPORT_LIMITS)
-def test_site_capacity_is_defended_by_a_chain(app, db, limit):
-    """Two batteries in series defend a site import limit, the second taking what lies beyond the headroom after the first's band runs out.
+def test_chain_absorbs_what_would_cross_a_site_capacity(app, db, limit):
+    """Two batteries in series absorb what would cross a site import limit, the second taking what lies beyond the headroom after the first's band runs out.
 
     The first battery holds 6.137 kWh and the second 5 kWh (see :func:`_site_near_its_import_limit`):
     both discharge 5 kW into the dearer second hour, so only the first discharges in the first hour, 1.137 kW, importing 11.363 kW.
@@ -1668,8 +1670,10 @@ def test_site_capacity_is_defended_by_a_chain(app, db, limit):
 
 
 @pytest.mark.parametrize("limit", SITE_IMPORT_LIMITS)
-def test_site_capacity_beyond_each_battery_is_defended_by_the_chain(app, db, limit):
-    """A site import limit beyond what either battery could still discharge, but not beyond both together, is defended by both.
+def test_chain_absorbs_what_would_cross_a_site_capacity_beyond_each_battery(
+    app, db, limit
+):
+    """A site import limit beyond what either battery could still discharge, but not beyond both together, makes both absorb what would cross it.
 
     A 1.5 kW battery holds 2.637 kWh and a 0.5 kW battery 0.5 kWh (see :func:`_site_near_its_import_limit`):
     both discharge at their limit into the dearer second hour, so only the first discharges in the first hour, 1.137 kW, importing 11.363 kW.
@@ -1714,7 +1718,7 @@ def test_site_capacity_beyond_each_battery_is_defended_by_the_chain(app, db, lim
     ],
     ids=["breach-priced", "hard", "far away"],
 )
-def test_site_capacity_is_defended_without_a_price_kink(
+def test_absorbs_what_would_cross_a_site_capacity_without_a_price_kink(
     app, db, site_power_capacity, flex_context_extra, headroom_kw
 ):
     """Where feed-in pays as much as import, there is no price kink, and the site capacities on both sides set the headroom.
