@@ -556,6 +556,10 @@ In a slot where the operation modes shape the plan, the deviation is expected to
 the setpoint then falls in a hole of the band, and the client's rounding brings it back to the plan.
 Devices react in series, in the order of the flex-model, each absorbing what the devices before it could not:
 the deviation handed to the next device is the deviation minus what the devices before it moved, and that device absorbs the part of it that is still outside the headroom.
+The finished scheduling job (``GET /api/v3_0/jobs/<uuid>``) lists the power sensors of the devices that got reaction rules in its result's ``reaction-sensors``, in the order in which they react in series.
+That tells a client which devices to subtract from the meter, and where each one stands in the series,
+also where a device's ``react`` was set in a flex-model stored on the asset rather than in the trigger.
+A client that cannot measure, or knows no plan for, one of those devices cannot compute the deviation, and should follow the plan instead.
 
 The band only reflects the device's own limits (its power capacity, operation modes and the state of charge it must still reach);
 the headroom says which deviations the device reacts to.
