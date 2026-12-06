@@ -3,6 +3,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from threading import Barrier, Event, local
+from types import SimpleNamespace
+from unittest.mock import Mock
 import time
 from uuid import uuid4
 
@@ -12,6 +14,7 @@ from flask_security.tokens import new_refresh_tracker
 from flask_security.utils import hash_password
 from sqlalchemy import event, select
 
+from flexmeasures.api import _issue_api_token
 from flexmeasures.auth import tokens as auth_tokens
 from flexmeasures.data.models.refresh_tokens import RefreshTokenTracker
 from flexmeasures.data.models.user import User
@@ -101,6 +104,21 @@ def test_issue_and_rotate_tokens(client, token_user):
         ).status_code
         == 200
     )
+
+
+def test_refresh_issuance_requires_an_active_locked_user(
+    fresh_db, token_user, monkeypatch
+):
+    inactive_user = SimpleNamespace(active=False, password=token_user.password)
+    monkeypatch.setattr(fresh_db.session, "scalar", lambda query: inactive_user)
+    issue_refresh_token = Mock(return_value=({}, 200))
+    monkeypatch.setattr(auth_tokens, "issue_refresh_token", issue_refresh_token)
+
+    payload, status = _issue_api_token(token_user, "testtest", True, "password")
+
+    assert status == 401
+    assert payload == {"errors": ["This user is deactivated."]}
+    issue_refresh_token.assert_not_called()
 
 
 def test_refresh_token_cannot_authenticate_api_request(client, token_user):

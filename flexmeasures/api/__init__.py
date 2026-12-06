@@ -63,6 +63,8 @@ def _issue_api_token(
         )
         if not user or not verify_password(password, user.password):
             return {"errors": ["User password does not match."]}, 401
+        if not user.active:
+            return {"errors": ["This user is deactivated."]}, 401
         return issue_refresh_token(user)
 
     token = user.get_auth_token()
