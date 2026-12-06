@@ -4,7 +4,6 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 import logging
 from threading import Barrier, Event, local
-from types import SimpleNamespace
 from unittest.mock import Mock
 import time
 from uuid import uuid4
@@ -14,6 +13,7 @@ from flask import g, url_for
 from flask_security.tokens import new_refresh_tracker
 from flask_security.utils import hash_password
 from sqlalchemy import event, select
+from sqlalchemy.orm.attributes import set_committed_value
 
 from flexmeasures.api import _issue_api_token
 from flexmeasures.auth import tokens as auth_tokens
@@ -124,18 +124,44 @@ def test_successful_refresh_token_issuance_is_logged(
     assert all(event not in message for message in caplog.messages)
 
 
-def test_refresh_issuance_requires_an_active_locked_user(
-    fresh_db, token_user, monkeypatch
+@pytest.mark.parametrize(
+    "changed_field, expected_error",
+    [
+        ("active", "This user is deactivated."),
+        ("password", "User password does not match."),
+    ],
+)
+def test_refresh_issuance_checks_the_current_locked_user(
+    fresh_db, token_user, monkeypatch, changed_field, expected_error
 ):
-    inactive_user = SimpleNamespace(active=False, password=token_user.password)
-    monkeypatch.setattr(fresh_db.session, "scalar", lambda query: inactive_user)
-    issue_refresh_token = Mock(return_value=({}, 200))
+    previous_value = getattr(token_user, changed_field)
+    current_value = (
+        False if changed_field == "active" else hash_password("new test password")
+    )
+    setattr(token_user, changed_field, current_value)
+    fresh_db.session.commit()
+    fresh_db.session.refresh(token_user)
+
+    # Seed a stale value in the identity map without writing it to PostgreSQL.
+    set_committed_value(token_user, changed_field, previous_value)
+    issue_refresh_token = Mock(side_effect=AssertionError("Unexpected token issuance"))
     monkeypatch.setattr(auth_tokens, "issue_refresh_token", issue_refresh_token)
+    locked_reads = []
 
-    payload, status = _issue_api_token(token_user, "testtest", True, "password")
+    def observe_user_lock(conn, cursor, statement, parameters, context, executemany):
+        if "FROM fm_user" in statement and "FOR UPDATE" in statement:
+            locked_reads.append(statement)
 
+    connection = fresh_db.session.connection()
+    event.listen(connection, "before_cursor_execute", observe_user_lock)
+    try:
+        payload, status = _issue_api_token(token_user, "testtest", True, "password")
+    finally:
+        event.remove(connection, "before_cursor_execute", observe_user_lock)
+
+    assert len(locked_reads) == 1
     assert status == 401
-    assert payload == {"errors": ["This user is deactivated."]}
+    assert payload == {"errors": [expected_error]}
     issue_refresh_token.assert_not_called()
 
 
