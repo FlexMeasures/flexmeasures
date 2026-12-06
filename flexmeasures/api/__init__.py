@@ -65,7 +65,12 @@ def _issue_api_token(
             return {"errors": ["User password does not match."]}, 401
         if not user.active:
             return {"errors": ["This user is deactivated."]}, 401
-        return issue_refresh_token(user)
+        payload, status = issue_refresh_token(user)
+        if status == 200:
+            log_authentication_event(
+                f"access and refresh tokens issued to user {payload['user_id']} (by {issued_by})"
+            )
+        return payload, status
 
     token = user.get_auth_token()
     log_authentication_event(f"auth token issued to user {user.id} (by {issued_by})")

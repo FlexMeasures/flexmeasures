@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+import logging
 from threading import Barrier, Event, local
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -104,6 +105,23 @@ def test_issue_and_rotate_tokens(client, token_user):
         ).status_code
         == 200
     )
+
+
+def test_successful_refresh_token_issuance_is_logged(
+    app, client, token_user, monkeypatch, caplog
+):
+    monkeypatch.setitem(app.config, "FLEXMEASURES_REFRESH_TOKEN_FAMILY_LIMIT", 1)
+    caplog.set_level(logging.INFO, logger=app.logger.name)
+    event = f"access and refresh tokens issued to user {token_user.id} (by password)"
+
+    pair = assert_pair(login(client, include_refresh_token=True), token_user.id)
+    assert sum(event in message for message in caplog.messages) == 1
+    assert pair["refresh-token"] not in caplog.text
+    assert pair["auth_token"] not in caplog.text
+
+    caplog.clear()
+    assert login(client, include_refresh_token=True).status_code == 409
+    assert all(event not in message for message in caplog.messages)
 
 
 def test_refresh_issuance_requires_an_active_locked_user(
