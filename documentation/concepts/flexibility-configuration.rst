@@ -522,6 +522,13 @@ A schedule plans each device's power against a forecast of the uncontrolled powe
 For a device whose flex-model sets ``react`` to true, the scheduler also tells the client how the device should react locally when the meter deviates from that forecast,
 so the site keeps to the plan's intent between two schedule triggers.
 
+Reaction rules carry the economic intent of the plan; they are not a protection function.
+They rest on forecasts, on a schedule that may be out of date, on the devices that opted in and their bands,
+and on the controller's own measurements, timing and communication.
+Keeping a connection, fuse or other physical limit within its rating remains the job of the installation's own protection and local load balancing (such as a charger's dynamic load balancing),
+which should work independently of FlexMeasures and of these rules.
+A site capacity in the flex-context is a limit the plan respects and the rules lean against, not one FlexMeasures enforces.
+
 Where it pays to react hinges on the price kink.
 The price kink is the bend in the cost of the connection as a function of its net power:
 at 0 kW where importing costs the consumption price and exporting earns only the lower production price, or at a capacity that binds.
