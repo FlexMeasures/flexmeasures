@@ -32,6 +32,8 @@ KNOWN_SNAKE_CASE_WIRE_NAMES = frozenset(
         "account_roles",
         "active_user_id",
         "all_accessible",
+        "auth_token",
+        "user_id",
         "asset_type",
         "belief_horizon",
         "belief_time",

@@ -9,6 +9,7 @@ import random
 import string
 import sys
 from datetime import datetime, timedelta
+from traceback import StackSummary
 from types import TracebackType
 from typing import Callable, Type
 
@@ -27,7 +28,9 @@ from rq.registry import (
     StartedJobRegistry,
 )
 from marshmallow import ValidationError
+from redis.exceptions import RedisError
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import configure_mappers
 from tabulate import tabulate
 import pandas as pd
@@ -40,13 +43,19 @@ from flexmeasures.data.schemas import AssetIdField, SensorIdField
 from flexmeasures.data.schemas.automations import AutomationIdField
 from werkzeug.exceptions import Forbidden
 
+from flexmeasures.data.automations import RunsRefused
 from flexmeasures.data.services.automations import (
     AutomationSensorsUnknown,
     AutomationRunClaimLost,
     dispatch_automation_run,
     floor_to_minute,
+    format_automation_time,
     get_dispatchable_automation_runs,
-    run_automation,
+    run_automation_chain,
+    skip_stale_automation_runs,
+)
+from flexmeasures.data.services.automation_pruning import (
+    prune_automation_runs_if_due,
 )
 from flexmeasures.data.services.data_sources import (
     find_duplicate_sources,
@@ -56,7 +65,10 @@ from flexmeasures.data.services.scheduling import handle_scheduling_exception
 from flexmeasures.data.services.forecasting import handle_forecasting_exception
 from flexmeasures.utils.job_utils import work_on_rq
 from flexmeasures.cli.utils import LoggedClickExceptionGroup, MsgStyle
-from flexmeasures.utils.flexmeasures_inflection import join_words_into_a_list
+from flexmeasures.utils.flexmeasures_inflection import (
+    join_words_into_a_list,
+    pluralize,
+)
 from flexmeasures.utils.time_utils import server_now
 from flexmeasures.data.services.utils import (
     failed_job_exc_info,
@@ -80,6 +92,10 @@ QUEUE_EXCEPTION_HANDLERS = dict(
 )
 
 
+# The largest --max-catchup, which keeps the bound within the range of a datetime.
+MAX_CATCHUP_MINUTES = 60 * 24 * 366
+
+
 @click.group("jobs", cls=LoggedClickExceptionGroup)
 def fm_jobs():
     """FlexMeasures: Job queueing."""
@@ -87,12 +103,23 @@ def fm_jobs():
 
 @fm_jobs.command("run-automations")
 @with_appcontext
-def run_automations():
+@click.option(
+    "--max-catchup",
+    "max_catchup",
+    type=click.IntRange(min=0, max=MAX_CATCHUP_MINUTES),
+    default=None,
+    help="Only catch up on a missed run scheduled at most this many minutes ago, counted in real minutes (at most a year)."
+    " Older missed runs, and older runs a runner left before queueing any job, are skipped and recorded as such,"
+    " and their automations resume on their next scheduled run. Critical automations are always caught up."
+    " By default, missed runs are caught up however old they are.",
+)
+def run_automations(max_catchup: int | None):
     """
     Queue jobs for all automations that are due to run this minute.
 
     Each cron string is interpreted in the automation's timezone.
-    Missed forecast runs are caught up once, with several missed runs coalesced into the latest useful forecast.
+    Missed runs are caught up once, with several missed runs of the same automation coalesced into the latest one.
+    Use --max-catchup to bound how old a missed run may be to still be caught up.
     Run this command once per minute (e.g. via cron):
 
     \b
@@ -100,13 +127,68 @@ def run_automations():
 
     Durable automation run records claim each scheduled run and make queueing resumable.
     Failed dispatch attempts are retried safely by reusing the original run plan and deterministic job IDs.
+
+    A run of an automation that depends on other automations waits for their latest runs due at or before its own scheduled time,
+    and queues its jobs as soon as the last of them ended, or is skipped if one of them failed.
+    This command also dispatches the waiting runs whose upstream runs ended without them being released.
+
+    Once an hour, it also deletes the records of runs older than the FLEXMEASURES_AUTOMATION_DBLOGS_TTL setting allows.
     """
     now = floor_to_minute(server_now())
-    claimed_runs = get_dispatchable_automation_runs(now)
-    if not claimed_runs:
+    if max_catchup is not None:
+        for skipped in skip_stale_automation_runs(timedelta(minutes=max_catchup), now):
+            automation = skipped.automation
+            click.secho(
+                f"Automation {automation.id} ('{automation.name}') run {skipped.id}, scheduled for {format_automation_time(automation, skipped.scheduled_at)}, is skipped, as it is more than {pluralize('minute', max_catchup, include_count=True)} old.",
+                **MsgStyle.WARN,
+            )
+    report: list[dict] = []
+    claimed_runs = get_dispatchable_automation_runs(now, report=report)
+    # A killed job's run, or an abandoned run on demand, is failed here, which can skip or set off the runs waiting for it, too.
+    for event in report:
+        run = event["run"]
+        failed = run.execution_state in ("failed", "skipped", "canceled")
+        click.secho(
+            f"Automation {run.automation_id} ('{run.automation.name}') run {run.id}, scheduled for {format_automation_time(run.automation, run.scheduled_at)}, is {run.execution_state if failed else run.dispatch_state}"
+            + {
+                "reconciled": ", as its job ended without saying so",
+                "abandoned": ", as its dispatch was abandoned",
+                "released": ", as the runs it waits for ended",
+            }[event["event"]]
+            + "."
+            + (f" {event['message']}" if event["message"] else ""),
+            **(MsgStyle.WARN if failed else MsgStyle.SUCCESS),
+        )
+    if not claimed_runs and not report:
         click.secho(f"No automations due at {now}.", **MsgStyle.SUCCESS)
-        return
+    n_run, n_failed = _dispatch_claimed_runs(claimed_runs)
+    _prune_automation_runs(now)
+    if n_failed:
+        click.secho(f"{n_run} automation(s) ran, {n_failed} failed.", **MsgStyle.ERROR)
+        raise click.exceptions.Exit(1)
 
+
+def _prune_automation_runs(now: datetime):
+    """Delete the records of expired automation runs, if that is due.
+
+    Dispatching went first, so that pruning never holds up a run;
+    a pruning that fails is reported, and does not fail the command, as the runs it left are pruned on a later try.
+    """
+    try:
+        n_pruned = prune_automation_runs_if_due(now)
+    except (SQLAlchemyError, RedisError) as e:
+        db.session.rollback()
+        click.secho(f"Could not prune old automation runs: {e}", **MsgStyle.WARN)
+        return
+    if n_pruned:
+        click.secho(
+            f"Deleted the records of {n_pruned} automation run(s) older than their time-to-live.",
+            **MsgStyle.SUCCESS,
+        )
+
+
+def _dispatch_claimed_runs(claimed_runs) -> tuple[int, int]:
+    """Queue the jobs of each claimed run, and return how many runs were queued and how many failed."""
     n_run = 0
     n_failed = 0
     for claimed_run in claimed_runs:
@@ -114,8 +196,19 @@ def run_automations():
         try:
             returns = dispatch_automation_run(claimed_run)
             n_jobs = returns["n_jobs"]
+            if returns.get("dispatch_state") in ("waiting", "skipped"):
+                click.secho(
+                    f"Automation {automation.id} ('{automation.name}') run {claimed_run.run.id}, scheduled for {format_automation_time(automation, claimed_run.run.scheduled_at)}, queued no jobs. {returns['message']}",
+                    **(
+                        MsgStyle.WARN
+                        if returns["dispatch_state"] == "skipped"
+                        else MsgStyle.SUCCESS
+                    ),
+                )
+                n_run += 1
+                continue
             click.secho(
-                f"Automation {automation.id} ('{automation.name}') run {claimed_run.run.id} queued {n_jobs} {automation.type} job(s) for asset {automation.asset_id}, scheduled for {claimed_run.run.scheduled_at}.",
+                f"Automation {automation.id} ('{automation.name}') run {claimed_run.run.id} queued {n_jobs} {automation.type} job(s) for asset {automation.asset_id}, scheduled for {format_automation_time(automation, claimed_run.run.scheduled_at)}.",
                 **MsgStyle.SUCCESS,
             )
             n_run += 1
@@ -125,14 +218,22 @@ def run_automations():
             click.secho(str(e), **MsgStyle.WARN)
         except Exception as e:
             db.session.rollback()
+            # The run records the refusal as it is; only this terminal hears how to take the runs over.
+            reason = _with_run_as_hint(e) if isinstance(e, RunsRefused) else e
             click.secho(
-                f"Automation {automation.id} ('{automation.name}') run {claimed_run.run.id} failed while dispatching attempt {claimed_run.attempt.attempt_no}: {e}",
+                f"Automation {automation.id} ('{automation.name}') run {claimed_run.run.id} failed while dispatching attempt {claimed_run.attempt.attempt_no}: {reason}",
                 **MsgStyle.ERROR,
             )
             n_failed += 1
-    if n_failed:
-        click.secho(f"{n_run} automation(s) ran, {n_failed} failed.", **MsgStyle.ERROR)
-        raise click.exceptions.Exit(1)
+    return n_run, n_failed
+
+
+def _with_run_as_hint(refused: RunsRefused) -> str:
+    """Add to a refused run how to take the runs over from the CLI, which only a terminal needs to hear."""
+    return (
+        f"{refused.refusal} Run it as someone who may with"
+        f" `flexmeasures edit automation --id {refused.automation_id} --run-as <user id>`."
+    )
 
 
 @fm_jobs.command("run-automation")
@@ -144,7 +245,34 @@ def run_automations():
     required=True,
     help="ID of the automation to run.",
 )
-def run_one_automation(automation: Automation):
+@click.option(
+    "--with-upstream",
+    "with_upstream",
+    is_flag=True,
+    help="First run the active automations upstream of this one, which it waits for, directly or through others, and then this one,"
+    " each once the runs it waits for ended, for instance to bring it up to date with what its results are based on.",
+)
+@click.option(
+    "--with-downstream",
+    "with_downstream",
+    is_flag=True,
+    help="Also run the active automations downstream of this one, which wait for it, directly or through others,"
+    " each once the runs it waits for ended, for instance to re-run a chain after backfilling the data at its start.",
+)
+@click.option(
+    "--exclude",
+    "exclude",
+    type=int,
+    multiple=True,
+    help="With --with-upstream or --with-downstream, the ID of an automation not to run, along with what can only be reached through it."
+    " Use multiple times to exclude several.",
+)
+def run_one_automation(
+    automation: Automation,
+    with_upstream: bool = False,
+    with_downstream: bool = False,
+    exclude: tuple[int, ...] = (),
+):
     """
     Queue the jobs for a single run of one automation, now.
 
@@ -159,9 +287,39 @@ def run_one_automation(automation: Automation):
     This does not affect the automation's recurrence: its cursor stays where it was,
     so the next recurring run still happens as scheduled (see `flexmeasures jobs run-automations`).
     Inactive automations can be run this way, too, which is how you can try one out before activating it.
+    A run on demand does not wait for the automations this one depends on, as it is meant to run now.
+
+    With --with-upstream, the automations this one waits for run first, and this one runs once they ended;
+    with --with-downstream, the automations that wait for this one run, too, once it ended.
+    The included automations run in chain order: each waits for the runs asked for along with it,
+    and is skipped if one of those failed, unless its dependency allows for failure:
+
+    \b
+        flexmeasures jobs run-automation --automation 4 --with-upstream
+        flexmeasures jobs run-automation --automation 4 --with-upstream --exclude 2
+        flexmeasures jobs run-automation --automation 4 --with-downstream
     """
+    if with_upstream and with_downstream:
+        raise click.UsageError("Use either --with-upstream or --with-downstream.")
+    if exclude and not (with_upstream or with_downstream):
+        raise click.UsageError(
+            "--exclude goes along with --with-upstream or --with-downstream."
+        )
+    if with_upstream or with_downstream:
+        _run_automation_chain(
+            automation, "upstream" if with_upstream else "downstream", exclude
+        )
+        return
     try:
-        returns = run_automation(automation)
+        # Recorded as a run on demand, so that it shows in the run history and counts for when the automation last succeeded.
+        _, returns, _ = run_automation_chain(automation, None)
+    except RunsRefused as e:
+        db.session.rollback()
+        click.secho(
+            f"Automation {automation.id} ('{automation.name}') failed to queue jobs: {_with_run_as_hint(e)}",
+            **MsgStyle.ERROR,
+        )
+        raise click.Abort()
     except (
         NotImplementedError,
         ValueError,
@@ -193,6 +351,68 @@ def run_one_automation(automation: Automation):
         f"Automation {automation.id} ('{automation.name}') queued {n_jobs} {automation.type} job(s) for asset {automation.asset_id}.",
         **MsgStyle.SUCCESS,
     )
+
+
+def _run_automation_chain(
+    automation: Automation, include: str, exclude: tuple[int, ...]
+):
+    """Run an automation along with what is upstream or downstream of it, and say what each of them does."""
+    try:
+        runs, returns, excluded = run_automation_chain(automation, include, exclude)
+    except RunsRefused as e:
+        db.session.rollback()
+        click.secho(
+            f"Automation {automation.id} ('{automation.name}') failed to queue jobs, so the automations waiting for it are skipped: {_with_run_as_hint(e)}",
+            **MsgStyle.ERROR,
+        )
+        raise click.Abort()
+    except (
+        NotImplementedError,
+        ValueError,
+        ValidationError,
+        AutomationSensorsUnknown,
+        Forbidden,
+    ) as e:
+        db.session.rollback()
+        click.secho(
+            f"Automation {automation.id} ('{automation.name}') failed to queue jobs, so the automations waiting for it are skipped: {e}",
+            **MsgStyle.ERROR,
+        )
+        raise click.Abort()
+    for run in runs:
+        AssetAuditLog.add_record(
+            run.automation.asset,
+            (
+                f"Triggered a run of automation '{run.automation.name}' ({run.automation_id}) and of the automations {include} of it, via CLI."
+                if run.automation_id == automation.id
+                else f"Triggered a run of automation '{run.automation.name}' ({run.automation_id}), {include} of automation {automation.id}, via CLI."
+            ),
+        )
+    db.session.commit()
+    for run in runs:
+        db.session.refresh(run)
+        n_jobs = (
+            f", with {pluralize('job', len(run.job_intents), include_count=True)}"
+            if run.dispatch_state != "waiting"
+            else ""
+        )
+        click.secho(
+            f"Automation {run.automation_id} ('{run.automation.name}') run {run.id} is {run.dispatch_state}{n_jobs}"
+            + (f" ({run.execution_state})" if run.execution_state == "skipped" else "")
+            + ".",
+            **(MsgStyle.WARN if run.execution_state == "skipped" else MsgStyle.SUCCESS),
+        )
+    if returns is not None and returns.get("job_id") is None and returns.get("message"):
+        click.secho(returns["message"], **MsgStyle.WARN)
+    for step, reason in excluded:
+        click.secho(
+            f"Automation {step.id} ('{step.name}') does not run. {reason}",
+            **MsgStyle.WARN,
+        )
+    if len(runs) == 1 and not excluded:
+        click.secho(
+            f"No active automations are {include} of this one.", **MsgStyle.WARN
+        )
 
 
 @fm_jobs.command("stats")
@@ -1013,7 +1233,7 @@ def handle_exception_by_queue(
     job: Job,
     exc_type: Type[Exception],
     exc_value: Exception,
-    traceback: TracebackType,
+    traceback: TracebackType | StackSummary | None,
 ) -> bool | None:
     """Handle a failed job with the exception handler of the queue the job came from.
 

@@ -184,7 +184,8 @@ def test_asset_page(db, client, setup_assets, as_prosumer_user1, view):
         )
         # A schedule automation's generator follows from the asset, so it is not offered one.
         assert (
-            b'$(".chooses-generator").toggle(typeChoosesGenerator())' in asset_page.data
+            b'$(".chooses-generator").toggle(typeChoosesGenerator() && template === null)'
+            in asset_page.data
         )
         assert b'$("#automationType").val() !== "scheduling"' in asset_page.data
         # The per-automation panel is called Info, and reports the data source's configuration.
@@ -235,6 +236,30 @@ def test_automations_page_manager_can_set_timezones(client, setup_assets, as_adm
     assert b"The local clock the recurrence is read in." in response.data
     assert b'timezone: $("#automationTimezone").val()' in response.data
     assert b'timezone: $("#editAutomationTimezone").val()' in response.data
+
+
+def test_automations_page_offers_installed_plugin_types_for_creation(
+    app, client, setup_assets, as_admin, monkeypatch
+):
+    """An installed plugin type can be created from the form, and its source picker searches the sources of its own generator class."""
+    from flexmeasures.data.automations import register_automation_handler
+    from flexmeasures.data.tests.plugins.mock_ingestion import __automation_types__
+
+    asset = setup_assets["wind-asset-1"]
+    response = client.get(url_for("AssetCrudUI:automations", id=asset.id))
+    assert b'<optgroup label="Plugin types">' not in response.data
+
+    monkeypatch.setattr(app, "automation_handlers", dict(app.automation_handlers))
+    register_automation_handler(app, __automation_types__[0])
+    response = client.get(url_for("AssetCrudUI:automations", id=asset.id))
+
+    assert response.status_code == 200
+    assert b'<optgroup label="Plugin types">' in response.data
+    assert b'<option value="mock-ingestion">Mock ingestion</option>' in response.data
+    assert (
+        b'"display_name": "Mock ingestion", "parameters_example": "{\\"value\\": 42.0}", "source_model": "MockIngestionGenerator", "source_type": "ingestor", "type_id": "mock-ingestion"}'
+        in response.data
+    )
 
 
 @pytest.mark.parametrize(
@@ -970,6 +995,19 @@ def test_group_field_hints_on_properties_page(
         parent_asset_id=parent_with_capacity.id,
     )
     db.session.add(child)
+    db.session.flush()
+
+    # A second child, which has joined its parent's group already.
+    grouped_child = GenericAsset(
+        name="child-in-parent-group",
+        generic_asset_type=setup_generic_asset_types["battery"],
+        owner=setup_accounts["Prosumer"],
+        latitude=10,
+        longitude=100,
+        parent_asset_id=parent_with_capacity.id,
+        flex_model={"group": {"asset": parent_with_capacity.id}},
+    )
+    db.session.add(grouped_child)
 
     # Parent without children with power-capacity and without children (no hints).
     lone_asset = GenericAsset(
@@ -1012,6 +1050,16 @@ def test_group_field_hints_on_properties_page(
     assert lone_page.status_code == 200
     assert b"Consider setting" not in lone_page.data
     assert b"Child assets can" not in lone_page.data
+
+    # (d) a child that has joined its parent's group already: no hint to join it.
+    grouped_page = client.get(
+        url_for("AssetCrudUI:properties", id=grouped_child.id),
+        follow_redirects=True,
+    )
+    assert grouped_page.status_code == 200
+    assert b"Consider setting" not in grouped_page.data
+    # The page still knows the parent limits the group, for the `group` field's own info panel.
+    assert b"const parentHasPowerCapacity = true;" in grouped_page.data
 
 
 def test_status_page_lists_only_real_sensors(

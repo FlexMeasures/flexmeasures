@@ -25,7 +25,9 @@ from flexmeasures.api.common.utils.args_parsing import (
 )
 from flexmeasures.api.common.responses import invalid_sender
 from flexmeasures.data.schemas.utils import FMValidationError
-from werkzeug.exceptions import RequestEntityTooLarge
+from werkzeug.exceptions import RequestEntityTooLarge, UnprocessableEntity
+from flexmeasures.data.services.plan_quotas import PlanQuotaExceeded
+from flexmeasures.utils.error_utils import error_handling_router
 from flexmeasures.api.v3_0.users import AuthRequestSchema
 from flexmeasures.auth.event_logging import email_fingerprint, log_authentication_event
 
@@ -40,6 +42,32 @@ def _requires_second_factor(user: User) -> bool:
         and user.tf_primary_method
         and user.tf_totp_secret
     )
+
+
+def _issue_api_token(
+    user: User, password: str, include_refresh_token: bool, issued_by: str
+) -> tuple[dict, int]:
+    if not user.active:
+        # Flask-Security would refuse the token anyway; do not issue it
+        return {"errors": ["This user is deactivated."]}, 401
+    if include_refresh_token:
+        # Serialize issuance with deactivation/password changes, then verify
+        # credentials again against the locked, up-to-date user record.
+        from flexmeasures.auth.tokens import issue_refresh_token
+
+        user = db.session.scalar(
+            select(User)
+            .where(User.id == user.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if not user or not verify_password(password, user.password):
+            return {"errors": ["User password does not match."]}, 401
+        return issue_refresh_token(user)
+
+    token = user.get_auth_token()
+    log_authentication_event(f"auth token issued to user {user.id} (by {issued_by})")
+    return {"auth_token": token, "user_id": user.id}
 
 
 @flexmeasures_api.route("/requestAuthToken", methods=["POST"])
@@ -78,9 +106,10 @@ def request_auth_token(args) -> tuple[dict, int]:
                   auth_token:
                     type: string
                     description: |
-                      Short-lived access token, used as `{"Authorization": auth_token}`.
+                      Short-lived authentication token, which can be used in request headers using `{"Authorization": auth_token}`.
                   user_id:
                     type: integer
+                    description: The ID of the authenticated user.
                   refresh-token:
                     type: string
                     description: Returned only when include-refresh-token is true.
@@ -116,20 +145,19 @@ def request_auth_token(args) -> tuple[dict, int]:
         if "email" not in request.json:
             return {"errors": ["Please provide the 'email' parameter."]}, 400
 
+        if "password" not in request.json:
+            return {"errors": ["Please provide the 'password' parameter."]}, 400
+
         email = request.json["email"]
         if current_user.is_authenticated and current_user.email == email:
             user = current_user
             issued_by = "session"
             # A session alone does not get a token: that would turn a copied session cookie into a portable credential
-            if "password" not in request.json:
-                return {"errors": ["Please provide the 'password' parameter."]}, 400
             if not verify_password(request.json["password"], user.password):
                 user.track_failed_authn("password")
                 return {"errors": ["User password does not match."]}, 401
         else:
             issued_by = "password"
-            if "password" not in request.json:
-                return {"errors": ["Please provide the 'password' parameter."]}, 400
             user = db.session.execute(
                 select(User).filter_by(email=email)
             ).scalar_one_or_none()
@@ -162,29 +190,9 @@ def request_auth_token(args) -> tuple[dict, int]:
                 return {"errors": ["Please provide the 'password' parameter."]}, 400
             if not verify_password(request.json["password"], user.password):
                 return {"errors": ["User password does not match."]}, 401
-        if not user.active:
-            # Flask-Security would refuse the token anyway; do not issue it
-            return {"errors": ["This user is deactivated."]}, 401
-        if args["include-refresh-token"]:
-            # Serialize issuance with deactivation/password changes, then verify
-            # credentials again against the locked, up-to-date user record.
-            from flexmeasures.auth.tokens import issue_refresh_token
-
-            user = db.session.scalar(
-                select(User)
-                .where(User.id == user.id)
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
-            if not user or not verify_password(args["password"], user.password):
-                return {"errors": ["User password does not match."]}, 401
-            return issue_refresh_token(user)
-
-        token = user.get_auth_token()
-        log_authentication_event(
-            f"auth token issued to user {user.id} (by {issued_by})"
+        return _issue_api_token(
+            user, args["password"], args["include-refresh-token"], issued_by
         )
-        return {"auth_token": token, "user_id": user.id}
     except SQLAlchemyError as e:
         db.session.rollback()
         current_app.logger.error(f"Exception in /requestAuthToken endpoint: {e}")
@@ -244,6 +252,10 @@ def register_at(app: Flask):
 
     # handle API specific errors
     app.register_error_handler(FMValidationError, validation_error_handler)
+    app.register_error_handler(
+        PlanQuotaExceeded,
+        lambda error: error_handling_router(UnprocessableEntity(str(error))),
+    )
     app.register_error_handler(RequestEntityTooLarge, request_entity_too_large_handler)
     app.register_error_handler(IntegrityError, catch_timed_belief_replacements)
     app.register_error_handler(

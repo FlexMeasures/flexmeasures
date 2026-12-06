@@ -8,6 +8,36 @@
 {% block breadcrumbs %} {{ super() }} {% endblock %}
 
 <style>
+  /* A list of tick boxes, as a multiple select needs Ctrl-clicks and cuts long names off.
+     Dragging its corner enlarges it, for a page listing many automations. */
+  .depends-on-picker {
+    height: 9rem;
+    min-height: 5rem;
+    overflow-y: auto;
+    resize: vertical;
+    border: 1px solid var(--bs-border-color);
+    border-radius: var(--bs-border-radius);
+  }
+  .depends-on-option {
+    display: flex;
+    gap: .5rem;
+    margin: 0;
+    padding: .35rem .6rem;
+    cursor: pointer;
+  }
+  .depends-on-option:hover {
+    background-color: var(--bs-tertiary-bg);
+  }
+  .depends-on-option:has(input:checked) {
+    background-color: var(--bs-primary-bg-subtle);
+  }
+  .depends-on-option input {
+    flex-shrink: 0;
+  }
+  .depends-on-option small {
+    display: block;
+    color: var(--bs-secondary-color);
+  }
   /* One Actions menu per row, so the listing carries two controls instead of five. */
   .automation-actions {
     display: inline-block;
@@ -104,6 +134,28 @@
   .automation-source-results .list-group-item {
     cursor: pointer;
   }
+  /* The theme paints dropdown menus dark, which suits a navigation bar more than a form field, so the template list takes the form's colours. */
+  #automationTemplateMenu {
+    background-color: var(--bs-body-bg);
+  }
+  #automationTemplateMenu .dropdown-item {
+    color: var(--bs-body-color);
+    text-align: left;
+  }
+  #automationTemplateMenu .dropdown-item:hover,
+  #automationTemplateMenu .dropdown-item:focus {
+    background-color: var(--bs-tertiary-bg);
+  }
+  .template-sensor-results {
+    max-height: 12rem;
+    overflow-y: auto;
+  }
+  .template-sensor-results .list-group-item {
+    cursor: pointer;
+  }
+  .automation-source-results .automation-source-misfit {
+    cursor: default;
+  }
   /* A data generator config can be wide, so it wraps rather than scrolling the modal sideways. */
   #automationSourceConfig {
     white-space: pre-wrap;
@@ -179,13 +231,73 @@ An active automation follows its cron recurrence in the timezone shown below. Th
                 <div class="mb-3">
                   <label for="automationType" class="form-label">Type
                     <i class="fa fa-info-circle ps-2" data-bs-toggle="tooltip" data-bs-placement="right"
-                     title="Create plugin-defined automation types with the CLI. They can be viewed and managed here." style="font-size: 16px"></i>
+                     title="What the automation computes. Besides forecasts, schedules and reports, installed plugins can add types of their own, listed under Plugin types." style="font-size: 16px"></i>
                   </label>
                   <select class="form-select" id="automationType">
                     <option value="forecasting" selected>forecasting</option>
                     <option value="scheduling">scheduling</option>
                     <option value="reporting">reporting</option>
+                    {% if plugin_automation_types %}
+                    <optgroup label="Plugin types">
+                      {% for plugin_type in plugin_automation_types %}
+                      <option value="{{ plugin_type.type_id }}">{{ plugin_type.display_name }}</option>
+                      {% endfor %}
+                    </optgroup>
+                    {% endif %}
                   </select>
+                </div>
+                <!-- A report can start from a prepared template, which leaves only its sensors and a few values to fill in. -->
+                <div class="mb-3 picks-template" style="display: none">
+                  <label for="automationTemplate" class="form-label">Report template
+                    <i class="fa fa-info-circle ps-2" data-bs-toggle="tooltip" data-bs-placement="right"
+                     title="Start from a prepared report, and fill in only its sensors and the values it leaves open. Choose none to write the reporter, its config and its parameters yourself." style="font-size: 16px"></i>
+                  </label>
+                  <!-- The list shows each template's summary when hovered over, which the options of a native select cannot,
+                       so the select only holds the choice, and the list sets it. -->
+                  <select class="d-none" id="automationTemplate" aria-hidden="true">
+                    <option value="">None: write the report definition myself</option>
+                  </select>
+                  <div class="dropdown">
+                    <button type="button" class="form-select text-start" id="automationTemplateMenuButton"
+                            data-bs-toggle="dropdown" aria-expanded="false">None: write the report definition myself</button>
+                    <ul class="dropdown-menu w-100" id="automationTemplateMenu">
+                      <li><button type="button" class="dropdown-item template-choice" data-template="">None: write the report definition myself</button></li>
+                    </ul>
+                  </div>
+                  <div class="form-text" id="automationTemplateDescription"></div>
+                </div>
+                <div class="uses-template" id="automationTemplateFields" style="display: none"></div>
+                <div class="mb-3 adds-template-inputs" style="display: none">
+                  <button type="button" class="btn btn-sm btn-outline-secondary" id="automationTemplateAddInput">Add input</button>
+                  <button type="button" class="btn btn-sm btn-outline-secondary" id="automationTemplateRemoveInput" style="display: none">Remove the last added input</button>
+                </div>
+                <!-- The offset-chain syntax is not common knowledge, so both timing fields explain it on a help icon and link to the docs. -->
+                {% set timingOffsetHelp = 'An offset chain is applied left to right by apply_offset_chain(): pandas offset aliases such as <code>-1D</code>, plus the steps FlexMeasures adds, <code>DB</code> (day begin) and <code>HB</code> (hour begin). For example, <code>-1D,DB</code> to <code>DB</code> covers the previous local day. See <a href="https://flexmeasures.readthedocs.io/latest/features/automations.html#automation-timing">Timing each run</a> in the automations docs, and the <a href="https://pandas.pydata.org/pandas-docs/stable/user_guide/timeseries.html#offset-aliases">pandas offset aliases</a>.' %}
+                <div class="mb-3 uses-template" id="automationTemplateTiming" style="display: none">
+                  <div class="row">
+                    <div class="col">
+                      <label for="automationTemplateStartOffset" class="form-label">Start offset
+                        <i class="fa fa-info-circle ps-2" data-bs-toggle="tooltip" data-bs-placement="right" data-bs-html="true"
+                         title="{{ timingOffsetHelp }}" style="font-size: 16px"></i>
+                      </label>
+                      <input type="text" class="form-control" id="automationTemplateStartOffset">
+                    </div>
+                    <div class="col">
+                      <label for="automationTemplateEndOffset" class="form-label">End offset
+                        <i class="fa fa-info-circle ps-2" data-bs-toggle="tooltip" data-bs-placement="right" data-bs-html="true"
+                         title="{{ timingOffsetHelp }}" style="font-size: 16px"></i>
+                      </label>
+                      <input type="text" class="form-control" id="automationTemplateEndOffset">
+                    </div>
+                  </div>
+                  <div class="form-text">
+                    The period each run reports on, relative to the time the run was due:
+                    <code>-1D,DB</code> to <code>DB</code> is the whole of the previous day.
+                  </div>
+                </div>
+                <div class="mb-3 uses-template" style="display: none">
+                  <button type="button" class="btn btn-sm btn-outline-secondary" id="automationTemplateToJson"
+                          title="Copy the template, as filled in so far, into the data generator, config and parameters fields, to edit it there.">Edit as JSON instead</button>
                 </div>
                 <div class="mb-3">
                   <label for="automationCron" class="form-label">Schedule (cron expression)
@@ -201,15 +313,29 @@ An active automation follows its cron recurrence in the timezone shown below. Th
                   </label>
                   <input type="text" class="form-control" id="automationTimezone" list="automationTimezones" value="{{ asset.timezone }}" required>
                 </div>
+                <div class="mb-3">
+                  <label id="automationDependsOnLabel" class="form-label">Waits for
+                    <i class="fa fa-info-circle ps-2" data-bs-toggle="tooltip" data-bs-placement="right"
+                     title="Optional. Automations whose results this one uses. Each run waits for their latest runs due at or before its own time, and queues its jobs once those ended, or is skipped if one of them failed. They may recur on another schedule." style="font-size: 16px"></i>
+                  </label>
+                  <select class="form-select form-select-sm mb-1 automation-scope" aria-label="Which automations to list"></select>
+                  <div class="depends-on-picker" id="automationDependsOn" role="group" aria-labelledby="automationDependsOnLabel"></div>
+                  <div class="form-text">Choose above which automations to list. Drag the corner of the list to enlarge it.</div>
+                  <div class="form-check mt-1">
+                    <input class="form-check-input" type="checkbox" id="automationAllowFailure">
+                    <label class="form-check-label" for="automationAllowFailure">Run even when a run it waits for failed</label>
+                    <div class="form-text d-none" id="automationAllowFailureMixed"></div>
+                  </div>
+                </div>
                 <!-- A schedule automation's generator follows from the asset and its flex config, so it is not chosen here. -->
                 <div class="mb-3 chooses-generator">
                   <label for="automationSourceSearch" class="form-label">Existing data source
                     <i class="fa fa-info-circle ps-2" data-bs-toggle="tooltip" data-bs-placement="right"
-                     title="Optional. Pick a data source to take its data generator and configuration from, instead of setting the two fields below. The automation then records what it computes under that same source, alongside the data it already holds." style="font-size: 16px"></i>
+                     title="Optional. Reuse the data generator and configuration of an existing data source, instead of setting the two fields below. The results are saved on the sensors named in the parameters, under that source or, where the data calls for another source type, under a matching source of the same data generator." style="font-size: 16px"></i>
                   </label>
                   <div class="input-group">
                     <input type="text" class="form-control" id="automationSourceSearch" autocomplete="off"
-                           placeholder="Search by id, name or data generator class ...">
+                           placeholder="Search by id, name or data generator ...">
                     <button type="button" class="btn btn-outline-secondary d-none" id="automationSourceClear">Clear</button>
                   </div>
                   <div class="list-group automation-source-results d-none" id="automationSourceResults"></div>
@@ -222,28 +348,30 @@ An active automation follows its cron recurrence in the timezone shown below. Th
                     </div>
                   </div>
                 </div>
-                <div class="mb-3 chooses-generator">
+                <!-- A plugin type declares its own data generator, so only a forecast or report automation names one. -->
+                <div class="mb-3 chooses-generator names-generator-class">
                   <label for="automationGenerator" class="form-label">Data generator
                     <i class="fa fa-info-circle ps-2" data-bs-toggle="tooltip" data-bs-placement="right"
                      title="Forecaster class (defaults to TrainPredictPipeline) or reporter class (required for type reporting, e.g. PandasReporter)." style="font-size: 16px"></i>
                   </label>
-                  <input type="text" class="form-control" id="automationGenerator" placeholder="TrainPredictPipeline">
+                  <input type="text" class="form-control" id="automationGenerator">
                 </div>
                 <div class="mb-3 chooses-generator">
                   <label for="automationConfig" class="form-label">Data generator config (JSON)
                     <i class="fa fa-info-circle ps-2" data-bs-toggle="tooltip" data-bs-placement="right"
-                     title="How the generator is set up: for a forecaster, its model, training period and regressors. These settings are what distinguish one data source from another, so the results record under a data source of their own. They cannot be changed afterwards." style="font-size: 16px"></i>
+                     title="How the generator is set up: for a forecaster, its model, training period and regressors. These settings are what distinguish one data source from another, so the results record under a data source of their own. Changing them afterwards moves the automation to the data source storing the new settings." style="font-size: 16px"></i>
                   </label>
-                  <textarea class="form-control" id="automationConfig" rows="3" placeholder='{"model": "CustomLGBM", "train-period": "P30D", "future-regressors": [{"sensor": 2093}]}'></textarea>
+                  <textarea class="form-control" id="automationConfig" rows="3"></textarea>
                   <div class="form-text">Leave empty for the generator's defaults.</div>
                 </div>
-                <div class="mb-3">
+                <div class="mb-3" id="automationParametersField">
                   <label for="automationParameters" class="form-label">Parameters (JSON)
                     <i class="fa fa-info-circle ps-2" data-bs-toggle="tooltip" data-bs-placement="right"
-                     title="Forecast parameters (for type forecasting), a schedule trigger message (for type scheduling), or report parameters (for type reporting). A fixed start, end or prior is refused, as every run would share that moment. Leave the timing out to start a forecast or schedule at the run time, and to continue a report from the last successful one." style="font-size: 16px"></i>
+                     title="Forecast parameters (for type forecasting), a schedule trigger message (for type scheduling), report parameters (for type reporting), or the parameters a plugin type defines. A fixed start, end or prior is refused, as every run would share that moment. Leave the timing out to start a forecast or schedule at the run time, and to continue a report from the last successful one." style="font-size: 16px"></i>
                   </label>
-                  <textarea class="form-control" id="automationParameters" rows="4" placeholder='{"sensor": 2092}'></textarea>
-                  <div class="form-text">
+                  <textarea class="form-control" id="automationParameters" rows="4"></textarea>
+                  <!-- The run period options belong to the built-in types; a plugin type's parameters follow its own schema. -->
+                  <div class="form-text builtin-type-only">
                     Say the period each run covers with two of "start-offset", "end-offset" and "duration",
                     such as <code>{"start-offset": "1D,DB", "duration": "P1D"}</code> for the whole of the next day.
                   </div>
@@ -251,6 +379,11 @@ An active automation follows its cron recurrence in the timezone shown below. Th
                 <div class="form-check mb-3">
                   <input class="form-check-input" type="checkbox" id="automationActive" checked>
                   <label class="form-check-label" for="automationActive">Active</label>
+                </div>
+                <div class="form-check mb-3">
+                  <input class="form-check-input" type="checkbox" id="automationCritical">
+                  <label class="form-check-label" for="automationCritical">Critical</label>
+                  <div class="form-text">A failed run of a critical automation is handed to this server's critical-automation-failure hooks, where your organisation decides what happens next. It changes nothing about how the automation runs.</div>
                 </div>
                 <div class="form-check mb-3">
                   <input class="form-check-input" type="checkbox" id="automationMonitored" checked{% if not user_can_change_monitoring %} disabled{% endif %}>
@@ -265,6 +398,8 @@ An active automation follows its cron recurrence in the timezone shown below. Th
                 <div class="alert alert-danger d-none" id="newAutomationErr"></div>
               </div>
               <div class="modal-footer">
+                <button type="button" class="btn btn-outline-secondary me-auto d-none" id="newAutomationClear"
+                        title="Empty the form, to start a new automation from the defaults.">Clear form</button>
                 <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
                 <button type="submit" class="btn btn-primary">Create</button>
               </div>
@@ -273,6 +408,20 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         </div>
 
         <!-- EDIT AUTOMATION MODAL -->
+        <div class="modal fade" id="runPlanModal" tabindex="-1" role="dialog">
+          <div class="modal-dialog"><div class="modal-content">
+            <div class="modal-header">
+              <h5 class="modal-title" id="runPlanTitle"></h5>
+              <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body" id="runPlanBody"></div>
+            <div class="modal-footer">
+              <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+              <button type="button" class="btn btn-primary" id="runPlanConfirm"></button>
+            </div>
+          </div></div>
+        </div>
+
         <div class="modal fade" id="editAutomationModal" tabindex="-1" role="dialog">
           <div class="modal-dialog"><div class="modal-content">
             <div class="modal-header">
@@ -300,9 +449,55 @@ An active automation follows its cron recurrence in the timezone shown below. Th
                   </label>
                   <input type="text" class="form-control" id="editAutomationTimezone" list="automationTimezones" required>
                 </div>
+                <div class="mb-3">
+                  <label id="editAutomationDependsOnLabel" class="form-label">Waits for
+                    <i class="fa fa-info-circle ps-2" data-bs-toggle="tooltip" data-bs-placement="right"
+                     title="Optional. Automations whose results this one uses. Each run waits for their latest runs due at or before its own time, and queues its jobs once those ended, or is skipped if one of them failed. They may recur on another schedule." style="font-size: 16px"></i>
+                  </label>
+                  <select class="form-select form-select-sm mb-1 automation-scope" aria-label="Which automations to list"></select>
+                  <div class="depends-on-picker" id="editAutomationDependsOn" role="group" aria-labelledby="editAutomationDependsOnLabel"></div>
+                  <div class="form-text">Choose above which automations to list. Drag the corner of the list to enlarge it.</div>
+                  <div class="form-check mt-1">
+                    <input class="form-check-input" type="checkbox" id="editAutomationAllowFailure">
+                    <label class="form-check-label" for="editAutomationAllowFailure">Run even when a run it waits for failed</label>
+                    <div class="form-text d-none" id="editAutomationAllowFailureMixed"></div>
+                  </div>
+                </div>
+                <!-- What an automation computes is loaded when the form opens, as the listing does not carry it. -->
+                <div class="mb-3 d-none" id="editAutomationConfigGroup">
+                  <label for="editAutomationConfig" class="form-label">Data generator config (JSON)
+                    <i class="fa fa-info-circle ps-2" data-bs-toggle="tooltip" data-bs-placement="right"
+                     title="How the data generator is set up. Changing it moves the automation to the data source storing the new config, leaving the current data source, and what was computed under it, as it is." style="font-size: 16px"></i>
+                  </label>
+                  <textarea class="form-control" id="editAutomationConfig" rows="4" disabled></textarea>
+                  <div class="form-text" id="editAutomationGenerator"></div>
+                </div>
+                <div class="mb-3">
+                  <label for="editAutomationParameters" class="form-label">Parameters (JSON)
+                    <i class="fa fa-info-circle ps-2" data-bs-toggle="tooltip" data-bs-placement="right"
+                     title="Forecast parameters, a schedule trigger message, or report parameters, checked as on creation. A fixed start, end or prior is refused, as every run would share that moment." style="font-size: 16px"></i>
+                  </label>
+                  <textarea class="form-control" id="editAutomationParameters" rows="4" disabled></textarea>
+                  <div class="form-text">
+                    Changes to the parameters or the config are checked against your access, and against that of the user this automation runs as.
+                    Runs already planned still compute what they were planned with.
+                  </div>
+                </div>
+                <div class="form-text mb-2" id="editAutomationRunsAs"></div>
+                <div class="form-check mb-3" id="editAutomationRunAsMeGroup">
+                  <input class="form-check-input" type="checkbox" id="editAutomationRunAsMe" disabled>
+                  <label class="form-check-label" for="editAutomationRunAsMe">Run as me
+                    <i class="fa fa-info-circle ps-2" data-bs-toggle="tooltip" data-bs-placement="right"
+                     title="From now on, every run of this automation checks your access, instead of that of the user it runs as now. Use this to take over an automation whose runs are refused, for instance because that user's account was deactivated, or they no longer have access to one of its sensors." style="font-size: 16px"></i>
+                  </label>
+                </div>
                 <div class="form-check mb-3">
                   <input class="form-check-input" type="checkbox" id="editAutomationActive">
                   <label class="form-check-label" for="editAutomationActive">Active</label>
+                </div>
+                <div class="form-check mb-3">
+                  <input class="form-check-input" type="checkbox" id="editAutomationCritical">
+                  <label class="form-check-label" for="editAutomationCritical">Critical</label>
                 </div>
                 <div class="form-check mb-3">
                   <input class="form-check-input" type="checkbox" id="editAutomationMonitored"{% if not user_can_change_monitoring %} disabled{% endif %}>
@@ -328,16 +523,19 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         <div class="text-muted small mb-1" id="automationsRefreshedAt"
           title="This page brings itself up to date about once a minute, while it is the tab in front and nothing is open over it."></div>
 
-        <ul class="nav nav-tabs" role="tablist">
+        <ul class="nav nav-tabs" id="automationTypeTabs" role="tablist">
           {% for type_id, display_name in automation_types.items() %}
-          <li class="nav-item" role="presentation">
-            <button class="nav-link{% if loop.first %} active{% endif %}" id="{{ type_id }}-tab" data-bs-toggle="tab" data-bs-target="#{{ type_id }}-tab-pane" type="button" role="tab" aria-controls="{{ type_id }}-tab-pane" aria-selected="{{ 'true' if loop.first else 'false' }}">{{ display_name }}</button>
+          {# A plugin type's tab starts hidden unless the scope first listed holds one of its automations; the script keeps it in step with the listing after that.
+             A hidden tab is disabled too, as Bootstrap's arrow keys, Home and End skip disabled tabs, not hidden ones. #}
+          {% set shown_at_first = type_id in automation_types_shown_at_first %}
+          <li class="nav-item{% if not shown_at_first %} d-none{% endif %}" role="presentation">
+            <button class="nav-link{% if type_id == automation_type_open_at_first %} active{% endif %}"{% if not shown_at_first %} disabled{% endif %} id="{{ type_id }}-tab" data-bs-toggle="tab" data-bs-target="#{{ type_id }}-tab-pane" type="button" role="tab" aria-controls="{{ type_id }}-tab-pane" aria-selected="{{ 'true' if type_id == automation_type_open_at_first else 'false' }}">{{ display_name }} <span class="automation-count">({{ automation_counts_at_first.get(type_id, 0) }})</span></button>
           </li>
           {% endfor %}
         </ul>
         <div class="tab-content">
           {% for type_id in automation_types %}
-          <div class="tab-pane fade{% if loop.first %} show active{% endif %}" id="{{ type_id }}-tab-pane" role="tabpanel">
+          <div class="tab-pane fade{% if type_id == automation_type_open_at_first %} show active{% endif %}" id="{{ type_id }}-tab-pane" role="tabpanel">
             <div class="table-responsive">
               <table id="automationsTable-{{ type_id }}" class="table table-striped w-100"></table>
             </div>
@@ -345,26 +543,42 @@ An active automation follows its cron recurrence in the timezone shown below. Th
           {% endfor %}
         </div>
 
-        <div class="alert alert-success d-none mt-2" id="automations_msg"></div>
         <div class="alert alert-warning d-none mt-2" id="automations_err"></div>
       </div>
     </div>
   </div>
 </div>
 
-<script>
+<script type="module">
+  import { errorWithRetryAfter } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
   const assetId = "{{ asset.id }}";
   // Jobs are counted from Redis, which keeps them for FLEXMEASURES_JOB_TTL and no longer.
   const jobRetention = "{{ config.FLEXMEASURES_JOB_TTL | naturalized_timedelta }}";
   // Phrased to read for either form the value takes, "a day" as much as "7 days".
   const jobsAreKeptFor = `Jobs are only kept for ${jobRetention}, so an automation older than that has run more often than this shows.`;
   const userCanManage = {{ user_can_manage_automations | tojson }};
+  // Whether you already are the user an automation runs as decides whether the edit form offers to take it over.
+  const currentUserId = {{ current_user.id | tojson }};
   // Running an automation writes data under the asset, so the same permission gates the button and the endpoint.
   const userCanRunAutomations = {{ user_can_create_children | tojson }};
   // Switching monitoring off silences the digest for whoever receives it, so only admins may, and the forms leave the field out for everyone else.
   const userCanChangeMonitoring = {{ user_can_change_monitoring | tojson }};
   const automationTypes = {{ automation_types | tojson }};
+  // The types whose tab shows even while it lists nothing; any other type's tab shows only while the listing holds one of its automations.
+  const alwaysShownAutomationTypes = new Set({{ always_shown_automation_types | tojson }});
   const automationsById = new Map();
+  // Which automations the Waits for lists and the chains go by, and those fetched for a scope beyond this page.
+  // Named by what they hold; the first two only differ while the automations of the assets below this one are listed.
+  const AUTOMATION_SCOPES = {
+    listed: "This asset and the assets below it",
+    asset: "This asset only",
+    public: "Automations on public assets",
+    all: "Every automation you can see",
+  };
+  let automationScope = "listed";
+  // Whether a chain drawing shows every automation in scope, rather than only those linked to the automation being read.
+  let chainShowsAll = false;
+  const scopedAutomations = new Map();
   // What the details endpoint said about each automation, kept so that copying one does not have to ask again.
   const automationDetailsById = new Map();
   let includeChildAssets = {{ 'true' if include_child_assets else 'false' }};
@@ -405,15 +619,37 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     return type === "display" ? data.display : data.order;
   }
 
+  /* Turn what the API says went wrong into a sentence, as a validation error comes as lists of messages per field.
+     A field is named, unless its messages say enough by themselves. */
+  function readableApiMessage(message) {
+    if (Array.isArray(message)) {
+      return message.map(readableApiMessage).join(" ");
+    }
+    if (message && typeof message === "object") {
+      return Object.entries(message).map(([field, messages]) => (
+        ["json", "query", "depends-on"].includes(field)
+          ? readableApiMessage(messages)
+          : `${field}: ${readableApiMessage(messages)}`
+      )).join(" ");
+    }
+    return String(message);
+  }
+
+  // Trim the full stop from plain errors and retry times, since callers add their own.
   function automationAjaxErrorMessage(xhr) {
     const responseMessage = xhr.responseJSON?.message;
+    let message;
     if (typeof responseMessage === "string" && responseMessage) {
-      return responseMessage;
+      message = responseMessage;
+    } else if (responseMessage) {
+      message = readableApiMessage(responseMessage);
+    } else {
+      message = xhr.status ? `HTTP ${xhr.status}` : "unknown error";
     }
-    if (responseMessage) {
-      return JSON.stringify(responseMessage);
+    if (xhr.status === 429) {
+      return errorWithRetryAfter(message, xhr.getResponseHeader("Retry-After")).replace(/\.+$/, "");
     }
-    return xhr.status ? `HTTP ${xhr.status}` : "unknown error";
+    return typeof responseMessage === "string" ? message.replace(/\.+$/, "") : message;
   }
 
   function showAutomationsError(message) {
@@ -430,17 +666,47 @@ An active automation follows its cron recurrence in the timezone shown below. Th
       : "none";
   }
 
-  function showAutomationsMessage(message) {
-    $("#automations_msg").removeClass("d-none").text(message);
-  }
-
   // A data source stores a data generator and the configuration it runs under, and the results computed under it are recorded on it,
   // so picking one here is an alternative to setting the two fields below by hand.
-  // Only forecast and report automations can name one: a schedule automation works its source out from the asset and the flex config on every run.
-  const SOURCE_TYPE_PER_AUTOMATION_TYPE = {
-    forecasting: "forecaster",
-    reporting: "reporter",
+  // Forecast, report and plugin automations can name one: a schedule automation works its source out from the asset and the flex config on every run.
+  // A forecast or report automation picks sources by the data generator they store rather than by their type,
+  // as a reporter can save under a source of another type, such as a sum of forecasts under a forecaster-type source.
+  const DATA_GENERATOR_PER_AUTOMATION_TYPE = {
+    forecasting: "Forecaster",
+    reporting: "Reporter",
   };
+  // A plugin type picks sources by the type its generator records under, filled in below.
+  const SOURCE_TYPE_PER_AUTOMATION_TYPE = {
+  };
+  /* An example of what each type expects, shown in its empty fields,
+     so they hint at the shape of a report when making a report, rather than at a forecast's whatever the type.
+     A plugin type brings no example of its own, so its fields show what its config and parameters schemas load. */
+  const EXAMPLES_PER_TYPE = {
+    forecasting: {
+      generator: "TrainPredictPipeline",
+      config: '{"model": "CustomLGBM", "train-period": "P30D", "future-regressors": [{"sensor": 2093}]}',
+      parameters: '{"sensor": 2092}',
+    },
+    scheduling: {
+      parameters: '{"start-offset": "1D,DB", "duration": "P1D"}',
+    },
+    reporting: {
+      generator: "PandasReporter",
+      config: '{"required_input": [{"name": "energy"}], "required_output": [{"name": "daily-energy"}], '
+        + '"transformations": [{"df_input": "energy", "df_output": "daily-energy", "method": "resample_events", "args": ["1D"], "kwargs": {"method": "sum"}}]}',
+      parameters: '{"input": [{"name": "energy", "sensor": 2092}], "output": [{"name": "daily-energy", "sensor": 2093}], "start-offset": "-1D,DB", "end-offset": "DB"}',
+    },
+  };
+  // A plugin type only accepts a source of its own generator class, and several plugin types can share a source type.
+  const SOURCE_MODEL_PER_AUTOMATION_TYPE = {};
+  for (const pluginType of {{ plugin_automation_types | tojson }}) {
+    SOURCE_TYPE_PER_AUTOMATION_TYPE[pluginType.type_id] = pluginType.source_type;
+    SOURCE_MODEL_PER_AUTOMATION_TYPE[pluginType.type_id] = pluginType.source_model;
+    EXAMPLES_PER_TYPE[pluginType.type_id] = { config: pluginType.config_example, parameters: pluginType.parameters_example };
+  }
+
+  // The types FlexMeasures itself defines; any other type comes from a plugin, which declares its own data generator.
+  const BUILTIN_AUTOMATION_TYPES = ["forecasting", "scheduling", "reporting"];
 
   // How many search results the list shows at once, so that a broad search stays readable.
   const MAX_SOURCE_RESULTS = 25;
@@ -452,9 +718,17 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     const parameters = new URLSearchParams();
     // Every version of a source can be picked, so the listing is not collapsed to the latest one per generator.
     parameters.append("only_latest", "false");
+    const dataGenerator = DATA_GENERATOR_PER_AUTOMATION_TYPE[automationType];
+    if (dataGenerator) {
+      parameters.append("data-generator", dataGenerator);
+    }
     const sourceType = SOURCE_TYPE_PER_AUTOMATION_TYPE[automationType];
     if (sourceType) {
       parameters.append("type", sourceType);
+    }
+    const sourceModel = SOURCE_MODEL_PER_AUTOMATION_TYPE[automationType];
+    if (sourceModel) {
+      parameters.append("model", sourceModel);
     }
     if (searchTerm) {
       parameters.append("filter", searchTerm);
@@ -465,24 +739,71 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     return `/api/v3_0/sources?${parameters.toString()}`;
   }
 
+  /* Sources whose type matches an automation type, but whose data generator runs under another one,
+     such as a sum of forecasts, which is saved under a forecaster-type source by a reporter.
+     They are listed greyed out, rather than left out, so that a user who sees their data does find their source, and learns why it does not fit. */
+  const MISFIT_SOURCES_PER_AUTOMATION_TYPE = {
+    forecasting: {
+      sourceType: "forecaster",
+      data: "forecasts",
+      dataGenerator: "Reporter",
+      generatorKind: "reporter",
+      fittingAutomationType: "reporting",
+    },
+  };
+
+  // The search for the sources an automation type cannot use, though their type suggests it can, or null for a type without such sources.
+  function misfitSourceSearchUrl(automationType, searchTerm) {
+    const misfit = MISFIT_SOURCES_PER_AUTOMATION_TYPE[automationType];
+    if (!misfit) {
+      return null;
+    }
+    const parameters = new URLSearchParams();
+    parameters.append("only_latest", "false");
+    parameters.append("type", misfit.sourceType);
+    parameters.append("data-generator", misfit.dataGenerator);
+    if (searchTerm) {
+      parameters.append("filter", searchTerm);
+    }
+    parameters.append("limit", String(MAX_SOURCE_RESULTS));
+    return `/api/v3_0/sources?${parameters.toString()}`;
+  }
+
+  // Why a source does not fit the automation type, in the words the API refuses it with (see `_source_refusal`).
+  function misfitSourceNote(source, automationType) {
+    const misfit = MISFIT_SOURCES_PER_AUTOMATION_TYPE[automationType];
+    return `Source ${source.id} is not a ${misfit.sourceType}, but a ${misfit.generatorKind} (${source.model})`
+      + ` computing ${misfit.data} from other ${misfit.data}, such as their sum.`
+      + ` To use this source, set the automation type to "${misfit.fittingAutomationType}".`;
+  }
+
   function sourceLabel(source) {
     return `${source.description || source.name} (data source ${source.id})`;
   }
 
-  function sourceResultsHtml(sources) {
-    if (!sources || !sources.length) {
-      return '<div class="list-group-item text-muted">No matching data sources.</div>';
-    }
-    const items = sources.slice(0, MAX_SOURCE_RESULTS).map(source =>
+  function sourceResultsHtml(sources, misfits = [], automationType = null) {
+    const items = (sources || []).slice(0, MAX_SOURCE_RESULTS).map(source =>
       `<button type="button" class="list-group-item list-group-item-action automation-source-option" data-source-id="${source.id}">
         ${esc(sourceLabel(source))}
       </button>`
     );
-    if (sources.length > MAX_SOURCE_RESULTS) {
+    if (sources && sources.length > MAX_SOURCE_RESULTS) {
       // The search asks for one source more than it shows, so this says that there are more, not how many.
       items.push(
         '<div class="list-group-item text-muted">More data sources match; narrow the search to see them.</div>'
       );
+    }
+    // Not a button, so it cannot be picked.
+    for (const source of misfits || []) {
+      items.push(
+        `<div class="list-group-item disabled automation-source-misfit" aria-disabled="true">
+          ${esc(sourceLabel(source))}
+          <div class="small">${esc(misfitSourceNote(source, automationType))}</div>
+        </div>`
+      );
+    }
+    if (!items.length) {
+      return '<div class="list-group-item text-muted">No matching data sources.</div>';
     }
     return items.join("");
   }
@@ -530,19 +851,675 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     return $("#automationType").val() !== "scheduling";
   }
 
-  function showGeneratorFields() {
-    $(".chooses-generator").toggle(typeChoosesGenerator());
+  // A plugin type declares its data generator, so only a forecast or a report automation names the generator class.
+  function typeNamesGeneratorClass() {
+    return typeChoosesGenerator() && BUILTIN_AUTOMATION_TYPES.includes($("#automationType").val());
+  }
+
+  // The prepared report templates, by name, once they are loaded.
+  const reportTemplatesByName = new Map();
+
+  /* A copy of the chosen template, which inputs can be added to, so that the template as loaded stays as it is for the next time it is chosen.
+     It is null while no template is chosen. */
+  let activeReportTemplate = null;
+
+  // The template the new report starts from, or null while none is chosen, or while the type is not reporting.
+  function selectedReportTemplate() {
+    if ($("#automationType").val() !== "reporting") {
+      return null;
+    }
+    return activeReportTemplate;
+  }
+
+  /* Show the fields the chosen type uses, each with that type's own example.
+     A report started from a template is defined by the template and the fields filling it in,
+     so it hides the fields that define a report by hand. */
+  function showFieldsForType() {
+    const template = selectedReportTemplate();
+    $(".picks-template").toggle($("#automationType").val() === "reporting");
+    $("#automationTemplateMenuButton").text(templateChoiceLabel($("#automationTemplate").val()));
+    $(".uses-template").toggle(template !== null);
+    if (template !== null && !("start-offset" in template.parameters || "end-offset" in template.parameters)) {
+      $("#automationTemplateTiming").toggle(false);
+    }
+    $(".adds-template-inputs").toggle(Boolean(template?.form?.["add-inputs"]));
+    $(".chooses-generator").toggle(typeChoosesGenerator() && template === null);
+    $(".names-generator-class").toggle(typeNamesGeneratorClass() && template === null);
+    $(".builtin-type-only").toggle(BUILTIN_AUTOMATION_TYPES.includes($("#automationType").val()));
+    $("#automationParametersField").toggle(template === null);
+    // Each field shows the chosen type's own example.
+    const examples = EXAMPLES_PER_TYPE[$("#automationType").val()] || {};
+    $("#automationGenerator").attr("placeholder", examples.generator || "");
+    $("#automationConfig").attr("placeholder", examples.config || "");
+    $("#automationParameters").attr("placeholder", examples.parameters || "");
+  }
+
+  // Whether the creation form offers a type, which a type whose plugin is gone it does not.
+  function formOffersType(automationType) {
+    return Array.from(document.getElementById("automationType")?.options ?? []).some(option => option.value === automationType);
+  }
+
+  // The type of the tab in front, so that a new automation starts out as the kind the user is looking at.
+  function typeOfTabInFront() {
+    const activeTab = document.querySelector('#automationTypeTabs button[data-bs-toggle="tab"].active');
+    return activeTab ? activeTab.id.replace(/-tab$/, "") : null;
   }
 
   /* Empty the creation form, so that the next automation starts from the defaults the form was rendered with.
      The form is shared with the Copy action, which leaves the previous automation's settings in it,
      so opening it blank has to clear them rather than trust that they were never there. */
+  /* Fill a "Waits for" picker with the automations on this page, leaving out the one being edited, as it cannot wait for itself.
+     An automation it already waits for that is not on this page, such as one on another asset, is kept as an option of its own,
+     so that saving the form does not drop it. */
+  function automationsInScope() {
+    if (automationScope === "asset") {
+      return [...automationsById.values()].filter((automation) => automation.asset === Number(assetId));
+    }
+    return scopedAutomations.get(automationScope) || [...automationsById.values()];
+  }
+
+  // Without the assets below it, what is listed is this asset only, which is then offered once.
+  function automationScopeOptions() {
+    const listsBelow = includeChildAssets && assetHasChildren;
+    return Object.entries(AUTOMATION_SCOPES)
+      .filter(([scope]) => listsBelow || scope !== "asset")
+      .map(([scope, label]) => [scope, !listsBelow && scope === "listed" ? AUTOMATION_SCOPES.asset : label])
+      .map(([scope, label]) => `<option value="${scope}"${scope === automationScope ? " selected" : ""}>${label}</option>`)
+      .join("");
+  }
+
+  function fillDependsOnPicker(selector, excludedId = null, selected = []) {
+    const picker = document.querySelector(selector);
+    const selectedIds = new Set(selected.map((dependency) => dependency.automation));
+    const inScope = automationsInScope().filter((automation) => automation.id !== excludedId);
+    const options = inScope.map((automation) => dependsOnOption(
+      automation.id,
+      `${automation.id}: ${automation.name}`,
+      `${automation["asset-name"]}, ${automation["cron"]}, ${automation.timezone}`,
+      selectedIds.has(automation.id),
+    ));
+    // What it already waits for stays on offer, wherever the list is looking.
+    const shown = new Set(inScope.map((automation) => automation.id));
+    for (const dependency of selected) {
+      if (!shown.has(dependency.automation)) {
+        const known = chainAutomation(dependency.automation);
+        options.push(dependsOnOption(
+          dependency.automation,
+          known ? `${dependency.automation}: ${known.name}` : `${dependency.automation} (not on this page)`,
+          known ? `${known["asset-name"]}, not in this list` : "",
+          true,
+        ));
+      }
+    }
+    if (!options.length) {
+      const empty = document.createElement("p");
+      empty.className = "text-muted small p-2 mb-0";
+      empty.textContent = "No automations to wait for in this list. Choose other automations above.";
+      options.push(empty);
+    }
+    picker.replaceChildren(...options);
+  }
+
+  // The whole row is a label, so a click anywhere on it ticks the box.
+  function dependsOnOption(automationId, name, details, checked) {
+    const option = document.createElement("label");
+    option.className = "depends-on-option";
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.className = "form-check-input";
+    box.value = automationId;
+    box.checked = checked;
+    const text = document.createElement("span");
+    text.textContent = name;
+    const detail = document.createElement("small");
+    detail.textContent = details;
+    text.append(detail);
+    option.append(box, text);
+    return option;
+  }
+
+  // Whether to allow for failure, as the checkbox says it, or for each dependency as it was, while the checkbox still says "some of them".
+  function dependsOnValues(selector, allowFailureSelector, previous = []) {
+    const allowFailureBox = document.querySelector(allowFailureSelector);
+    const previouslyAllowed = new Map(previous.map((dependency) => [dependency.automation, dependency["allow-failure"]]));
+    return [...document.querySelectorAll(`${selector} input:checked`)].map((box) => {
+      const automationId = Number(box.value);
+      return {
+        automation: automationId,
+        "allow-failure": allowFailureBox.indeterminate
+          ? Boolean(previouslyAllowed.get(automationId))
+          : allowFailureBox.checked,
+      };
+    });
+  }
+
+  // One checkbox stands for every dependency, so where they differ, it says neither, until it is clicked.
+  function showAllowFailure(allowFailureSelector, dependencies) {
+    const allowFailureBox = document.querySelector(allowFailureSelector);
+    const allowed = dependencies.filter((dependency) => dependency["allow-failure"]).length;
+    allowFailureBox.checked = dependencies.length > 0 && allowed === dependencies.length;
+    allowFailureBox.indeterminate = allowed > 0 && allowed < dependencies.length;
+    // Its mixed state looks much like an unticked box, so a line under it says what it stands for.
+    const explanation = document.querySelector(`${allowFailureSelector}Mixed`);
+    if (explanation) {
+      explanation.textContent = allowFailureBox.indeterminate ? allowFailureMixedText(dependencies) : "";
+      explanation.classList.toggle("d-none", !allowFailureBox.indeterminate);
+    }
+  }
+
+  function allowFailureMixedText(dependencies) {
+    const each = dependencies.map((dependency) => {
+      const upstream = chainAutomation(dependency.automation);
+      return `${upstream ? upstream.name : `Automation ${dependency.automation}`}: ${dependency["allow-failure"] ? "yes" : "no"}`;
+    });
+    return `Differs per automation it waits for (${each.join("; ")}). Ticking or unticking sets all of them.`;
+  }
+
   function resetNewAutomationForm() {
     document.getElementById("newAutomationForm").reset();
+    setNewAutomationDraft(false);
+    fillDependsOnPicker("#automationDependsOn");
+    showAllowFailure("#automationAllowFailure", []);
     // Resetting restores the type the form was rendered with, and the generator fields follow whichever type that is.
     clearSelectedSource();
-    showGeneratorFields();
+    clearTemplateFields();
+    showFieldsForType();
     $("#newAutomationErr").addClass("d-none").text("");
+  }
+
+  // A template's name as people read it, such as "Self consumption" for "self-consumption", which also names the automation.
+  function templateDisplayName(template) {
+    const words = template.name.replace(/-/g, " ");
+    return words.charAt(0).toUpperCase() + words.slice(1);
+  }
+
+  // What the template list shows for a choice, for none as much as for a template.
+  function templateChoiceLabel(name) {
+    const template = reportTemplatesByName.get(name);
+    return template ? templateDisplayName(template) : "None: write the report definition myself";
+  }
+
+  // One choice in the template list, with the template's short summary on hover.
+  function templateChoiceHtml(template) {
+    const summary = template.form?.summary || template.description;
+    return `<li><button type="button" class="dropdown-item template-choice" data-template="${esc(template.name)}"
+              data-bs-toggle="tooltip" data-bs-placement="right" title="${esc(summary)}">${esc(templateDisplayName(template))}</button></li>`;
+  }
+
+  // The name of the input a placeholder fills the sensor of, or null for any other placeholder.
+  function placeholderInputName(template, placeholder) {
+    const [key, index, field] = placeholder.location;
+    if (placeholder.section !== "parameters" || key !== "input" || field !== "sensor") {
+      return null;
+    }
+    return template.parameters.input[index]?.name ?? null;
+  }
+
+  function templatePlaceholderHtml(placeholder, index, template) {
+    const id = `automationTemplatePlaceholder-${index}`;
+    const label = `<label for="${id}" class="form-label">${esc(placeholder.label)}</label>`;
+    const help = placeholder.help ? `<div class="form-text">${esc(placeholder.help)}</div>` : "";
+    if (placeholder.kind === "sensor") {
+      const search = `<input type="text" class="form-control template-sensor-search" id="${id}" autocomplete="off"
+                 placeholder="Search sensors by name or ID ...">`;
+      const inputName = placeholderInputName(template, placeholder);
+      // A weight of -1 subtracts the input rather than adding it.
+      const weighed = inputName !== null && template.form?.["input-weights"];
+      const field = weighed
+        ? `<div class="input-group">
+            ${search}
+            <span class="input-group-text" title="1 adds this sensor, -1 subtracts it.">weight</span>
+            <input type="number" step="any" class="form-control template-weight" value="1" style="max-width: 6rem"
+                   data-input-name="${esc(inputName)}" aria-label="Weight of ${esc(inputName)}">
+          </div>`
+        : search;
+      return `<div class="mb-3 template-placeholder" data-index="${index}"${inputName !== null ? ` data-input-name="${esc(inputName)}"` : ""}>
+          ${label}
+          ${help}
+          ${field}
+          <div class="list-group template-sensor-results d-none"></div>
+        </div>`;
+    }
+    return `<div class="mb-3 template-placeholder" data-index="${index}">
+        ${label}
+        ${help}
+        <input type="text" inputmode="decimal" class="form-control template-value" id="${id}" placeholder="A number, such as 0 or 37.5">
+      </div>`;
+  }
+
+  function clearTemplateFields() {
+    activeReportTemplate = null;
+    $("#automationTemplateFields").empty();
+    $("#automationTemplateRemoveInput").toggle(false);
+    $("#automationTemplateDescription").text("");
+    $("#automationTemplateStartOffset").val("");
+    $("#automationTemplateEndOffset").val("");
+  }
+
+  // Lay out one field per placeholder of the chosen template, and the rolling window it recommends.
+  function showTemplateFields() {
+    clearTemplateFields();
+    const chosen = reportTemplatesByName.get($("#automationTemplate").val());
+    if ($("#automationType").val() === "reporting" && chosen) {
+      activeReportTemplate = JSON.parse(JSON.stringify(chosen));
+    }
+    const template = selectedReportTemplate();
+    if (template !== null) {
+      $("#automationTemplateDescription").text(`${template.description} Reporter: ${template.reporter}.`);
+      document.getElementById("automationTemplateFields").innerHTML = template.placeholders
+        .map((placeholder, index) => templatePlaceholderHtml(placeholder, index, template)).join("");
+      $("#automationTemplateStartOffset").val(template.parameters["start-offset"] || "");
+      $("#automationTemplateEndOffset").val(template.parameters["end-offset"] || "");
+      // A name filled in from an earlier choice of template follows the new one, while a name the user typed stays.
+      const name = $("#automationName").val();
+      if (!name || [...reportTemplatesByName.values()].some(other => templateDisplayName(other) === name)) {
+        $("#automationName").val(templateDisplayName(template));
+      }
+    }
+    showFieldsForType();
+  }
+
+  /* Add an input to a template that allows more, such as a sensor to add to a sum, named after the template's prefix, such as part-3.
+     Its field goes after the other inputs, so the output still comes last. */
+  function addTemplateInput() {
+    const template = selectedReportTemplate();
+    const prefix = template.form["add-inputs"];
+    const names = new Set(template.parameters.input.map(input => input.name));
+    let number = template.parameters.input.length + 1;
+    while (names.has(`${prefix}-${number}`)) {
+      number += 1;
+    }
+    const name = `${prefix}-${number}`;
+    const inputIndex = template.parameters.input.push({ name: name, sensor: "FILL_IN" }) - 1;
+    // An added input takes the sensors the template's own inputs take, which the template states for any input.
+    const firstInput = template.placeholders.find(other => other.section === "parameters" && other.location[0] === "input");
+    const fitting = Object.fromEntries(["unit", "dimension", "same-unit", "compatible-units"]
+      .filter(field => firstInput && field in firstInput).map(field => [field, firstInput[field]]));
+    const placeholder = {
+      section: "parameters",
+      path: `input[${inputIndex}].sensor`,
+      location: ["input", inputIndex, "sensor"],
+      kind: "sensor",
+      label: `Input sensor: ${name}`,
+      ...fitting,
+      added: true,
+    };
+    const index = template.placeholders.push(placeholder) - 1;
+    const inputFields = document.querySelectorAll("#automationTemplateFields .template-placeholder[data-input-name]");
+    inputFields[inputFields.length - 1].insertAdjacentHTML("afterend", templatePlaceholderHtml(placeholder, index, template));
+    $("#automationTemplateRemoveInput").toggle(true);
+  }
+
+  // Remove the input added last, which is the last placeholder, so the others keep their place.
+  function removeTemplateInput() {
+    const template = selectedReportTemplate();
+    const placeholder = template.placeholders[template.placeholders.length - 1];
+    if (!placeholder?.added) {
+      return;
+    }
+    template.placeholders.pop();
+    template.parameters.input.pop();
+    document.querySelector(`#automationTemplateFields .template-placeholder[data-index="${template.placeholders.length}"]`).remove();
+    $("#automationTemplateRemoveInput").toggle(Boolean(template.placeholders[template.placeholders.length - 1]?.added));
+  }
+
+  /* A number typed into a template field, or null if it does not read as one.
+     A decimal comma, as in 37,5, counts as a decimal point.
+     Every value a template leaves open is a number, such as a bound, and text in its place would only fail once the report runs. */
+  function parseTemplateNumber(text) {
+    const normalised = /^-?\d*,\d+$/.test(text) ? text.replace(",", ".") : text;
+    const value = Number(normalised);
+    return normalised !== "" && Number.isFinite(value) ? value : null;
+  }
+
+  /* A quantity typed into a template value field, such as a bound: a plain number, or a number with a unit, as in 37.5 kW.
+     Returns the number for a plain number, the normalised "number unit" text for a quantity, or null if it reads as neither.
+     The server parses both with pint, so a bound may carry its own unit (review of #2797, requested change 2). */
+  function parseTemplateQuantity(text) {
+    const number = parseTemplateNumber(text);
+    if (number !== null) {
+      return number;
+    }
+    const match = /^\s*([+-]?(?:\d+(?:[.,]\d+)?|\.\d+)(?:[eE][+-]?\d+)?)\s+(\S.*)$/.exec(text);
+    if (!match || parseTemplateNumber(match[1]) === null) {
+      return null;
+    }
+    const unit = match[2].trim();
+    return /^[A-Za-z\u00b0%][A-Za-z0-9\u00b0%\/\^\.\- ]*$/.test(unit) ? `${parseTemplateNumber(match[1])} ${unit}` : null;
+  }
+
+  /* Mark a value placeholder field as invalid while its text is neither empty nor a parseable quantity. */
+  function validateTemplateValue(input) {
+    input.classList.toggle("is-invalid", Boolean(input.value.trim()) && parseTemplateQuantity(input.value) === null);
+  }
+
+  /* The path of a placeholder within its section, such as input[0].sensor, to match the keys a form block lists, such as parameters.input[*].sensor. */
+  function placeholderPath(location) {
+    return location.reduce((path, step) => path + (typeof step === "number" ? `[${step}]` : (path ? "." : "") + step), "");
+  }
+
+  /* The sensors picked for the placeholders of one same-unit group (the template's form["same-unit"] lists their keys),
+     and a line naming them and their units when they were picked in different units, else null.
+     A path that bypasses the sensor search, such as the JSON view or a reopened draft, cannot be relied on to keep the unit. */
+  function sameUnitMismatch(template) {
+    const group = (template.form?.["same-unit"] || []).map(key => key.replace(/\[\d+\]/g, "[*]"));
+    if (!group.length) {
+      return null;
+    }
+    const picked = template.placeholders
+      .map((placeholder, index) => [placeholder.section + "." + placeholderPath(placeholder.location).replace(/\[\d+\]/g, "[*]"), index])
+      .filter(([key]) => group.includes(key))
+      .map(([, index]) => {
+        const input = document.getElementById(`automationTemplatePlaceholder-${index}`);
+        return input?.dataset.sensorId ? { label: template.placeholders[index].label, unit: input.dataset.sensorUnit } : null;
+      })
+      .filter(Boolean);
+    return [...new Set(picked.map(p => p.unit))].length > 1
+      ? picked.map(p => `${p.label} (${p.unit})`).join(", ")
+      : null;
+  }
+
+  function setAtLocation(content, location, value) {
+    let parent = content;
+    location.slice(0, -1).forEach(step => { parent = parent[step]; });
+    parent[location[location.length - 1]] = value;
+  }
+
+  /* The report definition the template and its fields add up to.
+     Unless allowUnfilled is set, a field left empty is refused, naming each one;
+     with it set, an empty field keeps the template's placeholder, for the server to name when the report is created. */
+  function filledInTemplate(template, { allowUnfilled = false } = {}) {
+    const definition = {
+      config: JSON.parse(JSON.stringify(template.config || {})),
+      parameters: JSON.parse(JSON.stringify(template.parameters || {})),
+    };
+    const unfilled = [];
+    const notNumbers = [];
+    template.placeholders.forEach((placeholder, index) => {
+      const input = document.getElementById(`automationTemplatePlaceholder-${index}`);
+      const text = input?.value.trim() ?? "";
+      let value = null;
+      if (placeholder.kind === "sensor") {
+        value = input?.dataset.sensorId ? Number(input.dataset.sensorId) : null;
+      } else if (text) {
+        value = parseTemplateQuantity(text);
+        if (value === null) {
+          notNumbers.push(placeholder.label);
+        }
+      }
+      if (value === null) {
+        if (placeholder.kind === "sensor" || !text) {
+          unfilled.push(placeholder.label);
+        }
+      } else {
+        setAtLocation(definition[placeholder.section], placeholder.location, value);
+      }
+    });
+    // A report automation runs over a rolling window, so it cannot do without either end of it.
+    const offsets = [["start-offset", "#automationTemplateStartOffset", "Start offset"], ["end-offset", "#automationTemplateEndOffset", "End offset"]];
+    offsets.forEach(([field, selector, label]) => {
+      if (!$(selector).val().trim()) {
+        unfilled.push(label);
+      }
+    });
+    if (!allowUnfilled) {
+      if (unfilled.length) {
+        throw new Error(`Fill in every field of the template: ${unfilled.join(", ")}.`);
+      }
+      if (notNumbers.length) {
+        throw new Error(`Type a number or quantity, such as 37.5 or 37.5 kW, in: ${notNumbers.join(", ")}.`);
+      }
+      const mismatch = sameUnitMismatch(template);
+      if (mismatch) {
+        throw new Error(`Pick sensors in one unit for: ${mismatch}.`);
+      }
+    }
+    // Only weights other than 1 are stored, as 1 is what an input without a weight counts for.
+    if (template.form?.["input-weights"]) {
+      const weights = {};
+      document.querySelectorAll(".template-weight").forEach(input => {
+        const weight = input.value.trim() === "" ? 1 : Number(input.value);
+        if (Number.isNaN(weight)) {
+          throw new Error(`The weight of ${input.dataset.inputName} is not a number.`);
+        }
+        if (weight !== 1) {
+          weights[input.dataset.inputName] = weight;
+        }
+      });
+      if (Object.keys(weights).length) {
+        definition.config.weights = weights;
+      }
+    }
+    for (const [field, selector] of offsets) {
+      const offset = $(selector).val().trim();
+      if (offset) {
+        definition.parameters[field] = offset;
+      } else {
+        delete definition.parameters[field];
+      }
+    }
+    return definition;
+  }
+
+  // How many sensors each sensor search lists at once.
+  const MAX_SENSOR_RESULTS = 10;
+
+  // The unit of the sensor picked for a template field, or undefined while none is picked; a sensor without a unit gives "".
+  function pickedSensorUnit(index) {
+    return document.getElementById(`automationTemplatePlaceholder-${index}`)?.dataset.sensorUnit;
+  }
+
+  /* Which sensors the search of a template field offers, as the filters to add to its query.
+     A field whose sensor shares a unit with other fields follows the sensor picked for one of them:
+     in the same unit, for a reporter that takes values as they are, or in a unit converting to it, for one that converts.
+     Until one is picked, and for any other field, it follows the unit or dimension the template says the field takes. */
+  function sensorUnitFilter(template, index) {
+    const placeholder = template.placeholders[index];
+    for (const group of ["same-unit", "compatible-units"]) {
+      if (!placeholder[group]) {
+        continue;
+      }
+      const pickedUnit = template.placeholders
+        .map((other, otherIndex) => (otherIndex !== index && other[group] ? pickedSensorUnit(otherIndex) : undefined))
+        .find(unit => unit !== undefined);
+      if (pickedUnit !== undefined) {
+        // A sensor without a unit cannot be searched for by its unit, so it is matched as dimensionless.
+        return group === "same-unit" && pickedUnit ? { unit: pickedUnit } : { "compatible-unit": pickedUnit || "dimensionless" };
+      }
+    }
+    const unitFilter = {};
+    if (placeholder.unit) {
+      unitFilter["compatible-unit"] = placeholder.unit;
+    }
+    if (placeholder.dimension) {
+      unitFilter["unit-dimension"] = placeholder.dimension;
+    }
+    return unitFilter;
+  }
+
+  // How a sensor search is narrowed, in words, for when it finds nothing, such as "in a unit like kW".
+  function unitFilterText(unitFilter) {
+    const parts = [];
+    if (unitFilter.unit) {
+      parts.push(`in ${unitFilter.unit}`);
+    }
+    if (unitFilter["compatible-unit"]) {
+      parts.push(`in a unit like ${unitFilter["compatible-unit"]}`);
+    }
+    if (unitFilter["unit-dimension"]) {
+      parts.push(`in a unit of ${unitFilter["unit-dimension"]}`);
+    }
+    return parts.join(" and ");
+  }
+
+  // The filters narrowing a sensor search to the sensors whose unit fits, such as {"compatible-unit": "kW"}, are added to its query as they are.
+  function sensorSearchUrl(searchTerm, onThisAsset, unitFilter = {}) {
+    const parameters = new URLSearchParams({ page: "1", "per-page": String(MAX_SENSOR_RESULTS), ...unitFilter });
+    if (onThisAsset) {
+      parameters.append("asset", assetId);
+    } else {
+      parameters.append("include_public_assets", "true");
+    }
+    if (searchTerm) {
+      parameters.append("filter", searchTerm);
+    }
+    return `/api/v3_0/sensors?${parameters.toString()}`;
+  }
+
+  function sensorLabel(sensor) {
+    return `${sensor.name} (sensor ${sensor.id}${sensor.unit ? `, ${sensor.unit}` : ""})`;
+  }
+
+  /* The sensors on this asset and below come first, as a report mostly reads and writes those,
+     followed by the others the user may read, such as a public price sensor. */
+  function sensorResultsHtml(onThisAsset, elsewhere, unitFilter = {}) {
+    const seen = new Set(onThisAsset.map(sensor => sensor.id));
+    const sensors = onThisAsset.map(sensor => [sensor, true])
+      .concat(elsewhere.filter(sensor => !seen.has(sensor.id)).map(sensor => [sensor, false]))
+      .slice(0, MAX_SENSOR_RESULTS);
+    if (!sensors.length) {
+      const fit = unitFilterText(unitFilter);
+      return `<div class="list-group-item text-muted">No matching sensors${fit ? ` ${esc(fit)}` : ""}.</div>`;
+    }
+    return sensors.map(([sensor, isOnThisAsset]) =>
+      `<button type="button" class="list-group-item list-group-item-action template-sensor-option"
+               data-sensor-id="${sensor.id}" data-label="${esc(sensorLabel(sensor))}" data-unit="${esc(sensor.unit ?? "")}">
+        ${esc(sensorLabel(sensor))}${isOnThisAsset ? ' <small class="text-muted">on this asset</small>' : ""}
+      </button>`
+    ).join("");
+  }
+
+  /* Whether the creation form holds something typed into it since it was last emptied.
+     Closing the form keeps what was typed, and opening it again from the New automation button carries on with that draft,
+     rather than throwing it away. Clear form empties it. */
+  let newAutomationDraft = false;
+
+  function setNewAutomationDraft(isDraft) {
+    newAutomationDraft = isDraft;
+    $("#newAutomationClear").toggleClass("d-none", !isDraft);
+  }
+
+  /* The draft also outlives the page, for as long as the browser tab stays open,
+     so that going to another page of the asset, or reloading this one, does not lose what was typed.
+     It is kept per asset in session storage, and holds what was typed or picked in the form,
+     except a picked data source, which closing the form lets go of as well. */
+  const NEW_AUTOMATION_DRAFT_KEY = `automationsPageNewAutomationDraft-${assetId}`;
+  const NEW_AUTOMATION_DRAFT_FIELDS = [
+    "automationName", "automationType", "automationCron", "automationTimezone",
+    "automationGenerator", "automationConfig", "automationParameters",
+    "automationTemplateStartOffset", "automationTemplateEndOffset",
+  ];
+  const NEW_AUTOMATION_DRAFT_BOXES = ["automationActive", "automationCritical", "automationMonitored", "automationAllowFailure"];
+
+  // What the creation form holds, as a plain object that can be stored and laid out again.
+  function newAutomationDraftValues() {
+    const template = selectedReportTemplate();
+    return {
+      fields: Object.fromEntries(NEW_AUTOMATION_DRAFT_FIELDS.map(id => [id, document.getElementById(id).value])),
+      boxes: Object.fromEntries(NEW_AUTOMATION_DRAFT_BOXES.map(id => [id, document.getElementById(id).checked])),
+      dependsOn: [...document.querySelectorAll("#automationDependsOn input:checked")].map(box => ({ automation: Number(box.value) })),
+      template: template === null ? null : {
+        name: $("#automationTemplate").val(),
+        addedInputs: template.placeholders.filter(placeholder => placeholder.added).length,
+        // Each field by the index of its placeholder, with a picked sensor's ID and unit along with the label shown for it.
+        placeholders: [...document.querySelectorAll("#automationTemplateFields .template-placeholder")].map(field => {
+          const input = field.querySelector(".template-sensor-search, .template-value");
+          return {
+            index: Number(field.dataset.index),
+            text: input.value,
+            sensorId: input.dataset.sensorId ?? null,
+            sensorUnit: input.dataset.sensorUnit ?? null,
+          };
+        }),
+        weights: Object.fromEntries([...document.querySelectorAll("#automationTemplateFields .template-weight")]
+          .map(weight => [weight.dataset.inputName, weight.value])),
+      },
+    };
+  }
+
+  // Store the draft, or forget a stored one once the form holds none, such as after Clear form or Create.
+  function saveNewAutomationDraft() {
+    try {
+      if (newAutomationDraft) {
+        sessionStorage.setItem(NEW_AUTOMATION_DRAFT_KEY, JSON.stringify(newAutomationDraftValues()));
+      } else {
+        sessionStorage.removeItem(NEW_AUTOMATION_DRAFT_KEY);
+      }
+    } catch (e) {
+      // Without session storage, the draft lasts as long as the page, as it did before.
+    }
+  }
+
+  function savedNewAutomationDraft() {
+    try {
+      const saved = sessionStorage.getItem(NEW_AUTOMATION_DRAFT_KEY);
+      return saved ? JSON.parse(saved) : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /* Lay a stored draft out in the creation form again, which then opens on it from the New automation button.
+     A template is chosen again before its fields are filled in, so that the template's own window and name make way for the ones in the draft.
+     A type or template no longer on offer is left out, and the rest of the draft is still filled in. */
+  function restoreNewAutomationDraft(draft) {
+    resetNewAutomationForm();
+    if (formOffersType(draft.fields.automationType)) {
+      $("#automationType").val(draft.fields.automationType);
+    }
+    showFieldsForType();
+    if (draft.template && $("#automationType").val() === "reporting" && reportTemplatesByName.has(draft.template.name)) {
+      $("#automationTemplate").val(draft.template.name);
+      showTemplateFields();
+      for (let added = 0; added < draft.template.addedInputs; added++) {
+        addTemplateInput();
+      }
+      for (const saved of draft.template.placeholders) {
+        const input = document.querySelector(
+          `#automationTemplateFields .template-placeholder[data-index="${saved.index}"] .template-sensor-search, ` +
+          `#automationTemplateFields .template-placeholder[data-index="${saved.index}"] .template-value`
+        );
+        if (!input) {
+          continue;
+        }
+        input.value = saved.text;
+        if (saved.sensorId !== null) {
+          input.dataset.sensorId = saved.sensorId;
+          input.dataset.sensorUnit = saved.sensorUnit ?? "";
+        }
+        if (input.classList.contains("template-value") && saved.text) {
+          validateTemplateValue(input);
+        }
+      }
+      for (const [inputName, weight] of Object.entries(draft.template.weights || {})) {
+        $(`#automationTemplateFields .template-weight[data-input-name="${CSS.escape(inputName)}"]`).val(weight);
+      }
+    }
+    for (const id of NEW_AUTOMATION_DRAFT_FIELDS.filter(id => id !== "automationType")) {
+      if (id in draft.fields) {
+        document.getElementById(id).value = draft.fields[id];
+      }
+    }
+    for (const [id, checked] of Object.entries(draft.boxes)) {
+      const box = document.getElementById(id);
+      // Someone who may not switch monitoring off keeps a monitored automation, as when copying one.
+      if (box && !box.disabled) {
+        box.checked = checked;
+      }
+    }
+    fillDependsOnPicker("#automationDependsOn", null, draft.dependsOn || []);
+    setNewAutomationDraft(true);
+  }
+
+  /* Empty the creation form for a new automation of the type whose tab is in front, when the form offers that type,
+     so that New automation on the Reporting tab starts a report. */
+  function startNewAutomation() {
+    resetNewAutomationForm();
+    const automationType = typeOfTabInFront();
+    if (automationType && formOffersType(automationType)) {
+      $("#automationType").val(automationType);
+      showFieldsForType();
+    }
   }
 
   function prefillNewAutomationForm(values) {
@@ -550,11 +1527,14 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     $("#automationName").val(values.name);
     $("#automationType").val(values.type);
     // The type decides whether a data generator can be named at all, so the fields follow it before anything is filled in.
-    showGeneratorFields();
+    showFieldsForType();
     $("#automationCron").val(values.cron);
     $("#automationTimezone").val(values.timezone);
     $("#automationParameters").val(values.parameters);
     $("#automationActive").prop("checked", values.active);
+    fillDependsOnPicker("#automationDependsOn", null, values.dependsOn);
+    showAllowFailure("#automationAllowFailure", values.dependsOn);
+    $("#automationCritical").prop("checked", values.critical);
     // Someone who may not switch monitoring off gets a monitored automation, also when copying an unmonitored one.
     $("#automationMonitored").prop("checked", userCanChangeMonitoring ? values.monitored : true);
   }
@@ -579,14 +1559,95 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     return {
       name: copiedAutomationName(automation.name),
       type: automation.type,
+      // A copy inherits criticality: a variation on a critical automation is critical until said otherwise.
+      critical: automation.critical,
       cron: automation["cron"],
       timezone: automation.timezone,
       parameters: JSON.stringify(details?.parameters ?? {}, null, 4),
       active: false,
       // Whether failures are worth hearing about is the original's call, and stays so for a variation on it.
       monitored: automation.monitored !== false,
-      sourceId: SOURCE_TYPE_PER_AUTOMATION_TYPE[automation.type] && sourceId ? sourceId : null,
+      sourceId: (DATA_GENERATOR_PER_AUTOMATION_TYPE[automation.type] || SOURCE_TYPE_PER_AUTOMATION_TYPE[automation.type]) && sourceId ? sourceId : null,
+      // A copy computes from the same input as its original, so it waits for the same automations.
+      dependsOn: automation["depends-on"] || [],
     };
+  }
+
+  // Read a JSON textarea, reporting where it is malformed rather than failing silently.
+  function readJsonField(selector, label) {
+    const text = $(selector).val().trim();
+    if (!text) {
+      return {};
+    }
+    try {
+      return JSON.parse(text);
+    } catch (e) {
+      throw new Error(`${label} is not valid JSON: ${e.message}`);
+    }
+  }
+
+  /* What the edit form starts from: the automation's parameters, and its data generator's config, where it has one to edit.
+     A schedule automation's data source follows from the asset, so it has none. */
+  function loadedEditDefinition(automation, details) {
+    const source = automation.type !== "scheduling" ? details?.source : null;
+    return {
+      parameters: details?.parameters ?? {},
+      config: source ? source.config ?? {} : null,
+      source: source ?? null,
+      runsAs: details?.["runs-as"] ?? null,
+    };
+  }
+
+  // Whom the automation runs as, as the edit form says it; an automation set up through the CLI runs as nobody.
+  function runsAsText(runsAs) {
+    if (runsAs === null) {
+      return "Runs as nobody: it was set up through the CLI, so its runs check no one's access.";
+    }
+    const name = runsAs.name ?? `user ${runsAs.id}, who no longer exists`;
+    return runsAs.id === currentUserId ? `Runs as you (${name}).` : `Runs as ${name}.`;
+  }
+
+  function resetEditAutomationDefinition() {
+    $("#editAutomationParameters, #editAutomationConfig").val("").prop("disabled", true);
+    $("#editAutomationRunAsMe").prop("checked", false).prop("disabled", true);
+    $("#editAutomationRunAsMeGroup").removeClass("d-none");
+    $("#editAutomationRunsAs").text("");
+    $("#editAutomationGenerator").text("");
+    $("#editAutomationConfigGroup").addClass("d-none");
+  }
+
+  function fillEditAutomationDefinition(loaded) {
+    $("#editAutomationParameters").val(JSON.stringify(loaded.parameters, null, 4)).prop("disabled", false);
+    $("#editAutomationRunAsMe").prop("disabled", false);
+    $("#editAutomationRunsAs").text(runsAsText(loaded.runsAs));
+    // There is nothing to take over from yourself.
+    $("#editAutomationRunAsMeGroup").toggleClass("d-none", loaded.runsAs?.id === currentUserId);
+    if (loaded.config !== null) {
+      $("#editAutomationConfig").val(JSON.stringify(loaded.config, null, 4)).prop("disabled", false);
+      $("#editAutomationGenerator").text(`Currently computed under data source ${loaded.source.id}: ${loaded.source.description}.`);
+      $("#editAutomationConfigGroup").removeClass("d-none");
+    }
+  }
+
+  /* The parameters and config the edit form changed, compared with what it loaded, and whether to take over the automation's runs.
+     Sending only those keeps a rename from checking parameters again which may no longer hold, such as ones naming a since deleted sensor.
+     The fields were filled in from the loaded values as they are, so an unchanged field reads back to the same JSON. */
+  function editedDefinition(loaded) {
+    const edited = {};
+    const parameters = readJsonField("#editAutomationParameters", "Parameters");
+    if (JSON.stringify(parameters) !== JSON.stringify(loaded.parameters)) {
+      edited.parameters = parameters;
+    }
+    if (loaded.config !== null) {
+      const config = readJsonField("#editAutomationConfig", "Data generator config");
+      if (JSON.stringify(config) !== JSON.stringify(loaded.config)) {
+        edited.config = config;
+      }
+    }
+    if ($("#editAutomationRunAsMe").is(":checked")) {
+      edited["run-as-me"] = true;
+    }
+    return edited;
   }
 
   // Run this automation once, now, on top of its recurring runs.
@@ -598,10 +1659,27 @@ An active automation follows its cron recurrence in the timezone shown below. Th
       title="Run this automation once, now. Its recurrence is not affected: the next recurring run still happens as scheduled.">Run now</button>`;
   }
 
+  // Whether an automation listed here waits for this one, which is when running it along with what is downstream of it does more than running it.
+  function hasListedDependents(automation) {
+    return [...automationsById.values()].some(
+      (other) => (other["depends-on"] || []).some((dependency) => dependency.automation === automation.id)
+    );
+  }
+
   function actionButtons(automation) {
+    const runWithUpstreamItem = (automation["depends-on"] || []).length ? `
+      <li><button type="button" class="dropdown-item run-automation" data-automation-id="${automation.id}" data-include="upstream"
+        title="Run the automation chain up to this automation: the automations it waits for, directly or through others, and then this one, to bring it up to date. What waits for it does not run. You get to see what runs first.">Run up to here</button></li>
+    ` : "";
+    const runWithDownstreamItem = hasListedDependents(automation) ? `
+      <li><button type="button" class="dropdown-item run-automation" data-automation-id="${automation.id}" data-include="downstream"
+        title="Run the automation chain from this automation: this one, now, and then the active automations that wait for it, directly or through others. Each of them runs once the runs it waits for ended, and is skipped if one of those failed. Their recurrence is not affected. You get to see what runs first.">Run from here</button></li>
+    ` : "";
     const runItem = userCanRunAutomations ? `
       <li><button type="button" class="dropdown-item run-automation" data-automation-id="${automation.id}"
         title="Run this automation once, now. Its recurrence is not affected: the next recurring run still happens as scheduled.">Run now</button></li>
+      ${runWithUpstreamItem}
+      ${runWithDownstreamItem}
     ` : "";
     const manageItems = userCanManage ? `
       <li><button type="button" class="dropdown-item automation-edit" data-id="${automation.id}">Edit</button></li>
@@ -690,7 +1768,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
   function AutomationRow(automation) {
     return {
       id: automation.id,
-      name: esc(automation.name),
+      name: esc(automation.name) + (automation.critical ? ' <span class="badge bg-danger" title="Critical: a failed run is handed to this server\'s critical-automation-failure hooks.">critical</span>' : ""),
       "asset-name": `<a href="/assets/${encodeURIComponent(automation.asset)}/automations">${esc(automation["asset-name"] || "")}</a>`,
       "created-at": createdAt(automation),
       // Sorted by activity first, then with the unmonitored ones of each kind together.
@@ -730,7 +1808,9 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     }
     const sourceParam = generator ? `?source=${encodeURIComponent(generator.id)}` : "";
     return sensors.map(sensor =>
-      `<a href="/sensors/${encodeURIComponent(sensor.id)}${sourceParam}">${esc(sensor.name)} (${esc(sensor.id)})</a>`
+      sensor.readable === false
+        ? `sensor ${esc(sensor.id)}: not readable for you`
+        : `<a href="/sensors/${encodeURIComponent(sensor.id)}${sourceParam}">${esc(sensor.name)} (${esc(sensor.id)})</a>`
     ).join(", ");
   }
 
@@ -742,6 +1822,252 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     return `/api/v3_0/assets/${encodeURIComponent(owningAssetId)}/automations/${encodeURIComponent(automationId)}${suffix}`;
   }
 
+  // Which automations of a run plan run, in the order they run, as the server says.
+  function runPlanSelection(plan) {
+    return plan.steps.map((step) => step.automation);
+  }
+
+  // The IDs that run, as a line from first to last, with those that can run side by side next to each other.
+  function runPlanStructure(plan) {
+    const steps = new Map(plan.steps.map((step) => [step.automation, step]));
+    const depthOf = (id) => Math.max(0, ...steps.get(id)["waits-for"].filter((upstream) => steps.has(upstream)).map((upstream) => 1 + depthOf(upstream)));
+    const levels = [];
+    for (const id of steps.keys()) {
+      (levels[depthOf(id)] ||= []).push(id);
+    }
+    return levels.map((level) => level.join(", ")).join(" → ");
+  }
+
+  /* The automations to choose between: upstream, those that come together in an automation waiting for several of them,
+     and downstream, those that branch off from an automation several of them wait for.
+     One left out stays among them, so it can be ticked again. */
+  function runPlanBranches(plan) {
+    const branches = new Set(plan.exclude);
+    const ids = new Set(runPlanSelection(plan));
+    for (const step of plan.steps) {
+      // A step also waits for what does not run, of which only what was left out on purpose can be ticked again.
+      const together = (plan.include === "upstream"
+        ? step["waits-for"]
+        : plan.steps.filter((other) => other["waits-for"].includes(step.automation)).map((other) => other.automation)
+      ).filter((id) => ids.has(id) || plan.exclude.has(id));
+      if (together.length > 1) {
+        together.filter((id) => ids.has(id) && id !== plan.automationId).forEach((id) => branches.add(id));
+      }
+    }
+    return branches;
+  }
+
+  function runPlanName(step) {
+    return step.name ? `${step.automation}: ${esc(step.name)}` : `Automation ${step.automation}`;
+  }
+
+  function runPlanHtml(plan) {
+    const branches = runPlanBranches(plan);
+    const mark = (id, running) => branches.has(id)
+      ? `<input type="checkbox" class="form-check-input me-2 run-plan-branch" value="${id}"${running ? " checked" : ""}>`
+      : `<span class="me-2">${running ? "✓" : "✗"}</span>`;
+    const row = (id, running, name, details) => `<li class="list-group-item${running ? "" : " text-muted"}" data-automation-id="${id}">
+        <label class="d-block">${mark(id, running)}${name}<div class="small text-muted">${details.join(" · ")}</div></label>
+      </li>`;
+    const rows = plan.steps.map((step) => row(step.automation, true, runPlanName(step), [
+      ...(step["asset-name"] ? [esc(step["asset-name"])] : []),
+      ...(step.automation === plan.automationId ? ["This automation"] : []),
+      ...(step["waits-for"].length ? [`Waits for ${step["waits-for"].join(", ")}`] : []),
+    ]));
+    const stepNames = new Map(plan.steps.map((step) => [step.automation, step.name || `Automation ${step.automation}`]));
+    const waitedForBy = (step) => {
+      const names = (step["waited-for-by"] || []).map((id) => esc(stepNames.get(id)));
+      return names.length ? [`${names.join(" and ")} ${names.length === 1 ? "waits" : "wait"} for it`] : [];
+    };
+    const excludedRows = plan.excluded.map((step) => row(step.automation, false, runPlanName(step), [
+      ...(step["asset-name"] ? [esc(step["asset-name"])] : []),
+      `Won't run. ${esc(step.reason)}`,
+      ...waitedForBy(step),
+      ...(step["last-succeeded-at"] ? [`Last succeeded ${esc(new Date(step["last-succeeded-at"]).toLocaleString())}`] : []),
+      ...(step["last-succeeded-at"] === null ? ["Never ran successfully"] : []),
+    ]));
+    const warnings = runPlanWarnings(plan).map((warning) => `<p class="text-warning-emphasis mt-2 mb-0">${warning}</p>`);
+    return `<p class="fs-5 mb-2" id="runPlanStructure">${runPlanStructure(plan)}</p>
+      ${branches.size ? `<p class="small text-muted mb-2">Untick a branch to leave it out, along with what can only be reached through it.</p>` : ""}
+      <ul class="list-group">${[...rows, ...excludedRows].join("")}</ul>${warnings.join("")}`;
+  }
+
+  /* A warning for each automation that won't run and has never succeeded, while steps that do run wait for it,
+     as those would compute without its results. It does not keep the plan from running. */
+  function runPlanWarnings(plan) {
+    const names = new Map(plan.steps.map((step) => [step.automation, step.name || `Automation ${step.automation}`]));
+    return plan.excluded
+      .filter((step) => step["last-succeeded-at"] === null && (step["waited-for-by"] || []).length)
+      .map((step) => `${esc(step.name)} has never run successfully, so ${step["waited-for-by"].map((id) => esc(names.get(id))).join(" and ")} will likely fail.`);
+  }
+
+  // A count with the word for what is counted, such as "1 job" or "2 jobs".
+  function countOf(count, word, words = `${word}s`) {
+    return `${count} ${count === 1 ? word : words}`;
+  }
+
+  // What came of asking for a run, in which an automation with nothing to do can still set off the ones waiting for it.
+  function runMessage(automationId, res) {
+    if (res.runs) {
+      const excluded = (res.excluded || []).map((step) => step.automation);
+      return res.message + (excluded.length === 1 ? ` Automation ${excluded[0]} does not run.`
+        : excluded.length ? ` Automations ${excluded.join(", ")} do not run.` : "");
+    }
+    const nJobs = res["n-jobs"];
+    return nJobs === 0 ? `Automation ${automationId} had nothing to queue.`
+      : `${nJobs == null ? "Queued the jobs" : `Queued ${countOf(nJobs, "job")}`} for automation ${automationId}.`;
+  }
+
+  // The query that asks for what a run plan shows.
+  function runPlanQuery(plan) {
+    return [`with-${plan.include}=true`, ...[...plan.exclude].map((id) => `exclude=${id}`)].join("&");
+  }
+
+  // The query that asks the server what a run plan comes down to.
+  function runPlanLookupQuery(plan) {
+    return [`include=${plan.include}`, ...[...plan.exclude].map((id) => `exclude=${id}`)].join("&");
+  }
+
+  function dependsOnText(dependencies) {
+    if (!dependencies || !dependencies.length) {
+      return "No other automations";
+    }
+    return dependencies.map((dependency) => {
+      const upstream = chainAutomation(dependency.automation);
+      const name = upstream ? `${dependency.automation}: ${upstream.name}` : `${dependency.automation}`;
+      return esc(name + (dependency["allow-failure"] ? " (also when it fails)" : ""));
+    }).join("<br>");
+  }
+
+  /* Draw the chain an automation is part of, among the automations listed on this page,
+     with the automations that run first on the left, and an arrow from each automation to the ones that wait for it.
+     An automation waited for that is not listed here is drawn too, without what it waits for in turn.
+     A dashed arrow means the waiting automation runs even when the one it waits for failed. */
+  function chainGraph(automationId) {
+    const automations = new Map(automationsInScope().map((automation) => [automation.id, automation]));
+    // The automation being read belongs to its own chain, even if it falls outside the scope.
+    if (automationsById.has(automationId)) {
+      automations.set(automationId, automationsById.get(automationId));
+    }
+    const upstreamOf = (id) => automations.get(id)?.["depends-on"] || [];
+    const downstreamOf = (id) => [...automations.values()]
+      .filter((other) => upstreamOf(other.id).some((dependency) => dependency.automation === id))
+      .map((other) => other.id);
+    const nodes = new Set(chainShowsAll ? [automationId, ...automations.keys()] : [automationId]);
+    const queue = [...nodes];
+    while (queue.length) {
+      const id = queue.shift();
+      for (const next of [...upstreamOf(id).map((dependency) => dependency.automation), ...downstreamOf(id)]) {
+        if (!nodes.has(next)) {
+          nodes.add(next);
+          queue.push(next);
+        }
+      }
+    }
+    if (nodes.size === 1) {
+      return `<p class="text-muted">No automation listed here waits for this one, or is waited for by it.</p>`;
+    }
+    // An automation's column is the number of automations on the longest path of upstream automations leading to it.
+    const columns = new Map();
+    const columnOf = (id, visiting = new Set()) => {
+      if (columns.has(id)) {
+        return columns.get(id);
+      }
+      // The server refuses cycles; this only keeps a stale listing from looping.
+      if (visiting.has(id)) {
+        return 0;
+      }
+      visiting.add(id);
+      const upstreamColumns = upstreamOf(id).map((dependency) => columnOf(dependency.automation, visiting));
+      const column = upstreamColumns.length ? 1 + Math.max(...upstreamColumns) : 0;
+      columns.set(id, column);
+      return column;
+    };
+    nodes.forEach((id) => columnOf(id));
+    const [boxWidth, boxHeight, gapX, gapY] = [180, 36, 48, 14];
+    const rowsPerColumn = new Map();
+    const positions = new Map();
+    [...nodes].sort((a, b) => a - b).forEach((id) => {
+      const column = columns.get(id);
+      const row = rowsPerColumn.get(column) || 0;
+      rowsPerColumn.set(column, row + 1);
+      positions.set(id, { x: column * (boxWidth + gapX), y: row * (boxHeight + gapY) });
+    });
+    const width = (Math.max(...columns.values()) + 1) * (boxWidth + gapX) - gapX + 2;
+    const height = Math.max(...rowsPerColumn.values()) * (boxHeight + gapY) - gapY + 2;
+    const arrows = [...nodes].flatMap((id) => upstreamOf(id).map((dependency) => {
+      const from = positions.get(dependency.automation);
+      const to = positions.get(id);
+      const curve = `M ${from.x + boxWidth} ${from.y + boxHeight / 2} C ${from.x + boxWidth + gapX / 2} ${from.y + boxHeight / 2}, ${to.x - gapX / 2} ${to.y + boxHeight / 2}, ${to.x} ${to.y + boxHeight / 2}`;
+      return `<g><title>${esc(chainArrowText(id, dependency))}</title>
+        <path class="chain-arrow" d="${curve}"
+          fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#chain-arrowhead)"${dependency["allow-failure"] ? ` stroke-dasharray="5 4"` : ""}/>
+        <path d="${curve}" fill="none" stroke="transparent" stroke-width="12"/>
+      </g>`;
+    }));
+    const boxes = [...nodes].map((id) => {
+      const { x, y } = positions.get(id);
+      const automation = chainAutomation(id);
+      const label = automation ? `${id}: ${automation.name}` : `${id} (not listed here)`;
+      const shown = label.length > 24 ? `${label.slice(0, 23)}…` : label;
+      const current = id === automationId;
+      const box = `<rect x="${x + 1}" y="${y + 1}" width="${boxWidth}" height="${boxHeight}" rx="6"
+          fill="${current ? "var(--bs-primary)" : "var(--bs-body-bg)"}" stroke="var(--bs-primary)" stroke-width="1.5"/>
+        <text x="${x + 1 + boxWidth / 2}" y="${y + 1 + boxHeight / 2}" text-anchor="middle" dominant-baseline="central"
+          font-size="13" fill="${current ? "var(--bs-white)" : "var(--bs-body-color)"}">${esc(shown)}</text>`;
+      // An automation's own asset always lists it, whatever scope that page was left in.
+      const linked = automation && !current;
+      return `<g class="chain-node${current ? " chain-node-current" : ""}" data-automation-id="${id}">
+        <title>${esc(chainNodeText(id))}</title>
+        ${linked ? `<a href="/assets/${automation.asset}/automations?automation=${id}">${box}</a>` : box}
+      </g>`;
+    });
+    return `<div style="overflow-x: auto"><svg class="automation-chain" width="${width + 8}" height="${height}" role="img"
+      aria-label="The automations this one waits for, and those that wait for it">
+      <defs><marker id="chain-arrowhead" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor"/></marker></defs>
+      ${arrows.join("")}${boxes.join("")}
+    </svg></div>
+    <p class="text-muted small mt-1">An automation runs once those with an arrow to it ended, and is skipped if one of them failed, unless that arrow is dashed. Hover over an automation for more about it, or click it to open it.</p>`;
+  }
+
+  // An automation of a chain, of which one that is not listed here is known by what the automations waiting for it were told.
+  function chainAutomation(id) {
+    const fetched = [...scopedAutomations.values()].flat();
+    return automationsById.get(id) || fetched.find((automation) => automation.id === id)
+      || [...automationsById.values(), ...fetched]
+        .flatMap((automation) => automation["depends-on"] || [])
+        .find((dependency) => dependency.automation === id && dependency.name);
+  }
+
+  // What hovering over an automation in a chain tells about it.
+  function chainNodeText(id) {
+    const automation = chainAutomation(id);
+    if (!automation) {
+      return `${id} (not listed here)`;
+    }
+    const where = `On ${automation["asset-name"]} (asset ${automation.asset})`;
+    if (!automation.type) {
+      return [`${id}: ${automation.name}`, where, "Not listed here"].join("\n");
+    }
+    return [
+      `${id}: ${automation.name}`,
+      automationTypes[automation.type] || automation.type,
+      where,
+      `${automation["recurrence-description"]}, ${automation.timezone}`,
+      automation.active ? "Active" : "Inactive",
+    ].join("\n");
+  }
+
+  // What hovering over an arrow in a chain tells about the automation it points at.
+  function chainArrowText(id, dependency) {
+    const nameOf = (automationId) => chainAutomation(automationId)?.name || `Automation ${automationId}`;
+    const outcome = dependency["allow-failure"] ? "runs even if" : "is skipped if";
+    return `${nameOf(id)} ${outcome} ${nameOf(dependency.automation)} fails`;
+  }
+
+  /* Open the details of the automation a link from a chain points at.
+     Its panel sits in the tab of its type, and cannot open while that tab is hidden. */
   function loadAutomationInfo(automationId) {
     $.ajax({
       url: automationUrl(automationId),
@@ -768,6 +2094,8 @@ An active automation follows its cron recurrence in the timezone shown below. Th
               "attempt-count": latestRun["attempt-count"],
               "intended-job-count": latestRun["intended-job-count"],
               "queued-job-count": latestRun["queued-job-count"],
+              // What became of the runs it waits for, in a sentence each.
+              "upstream-runs": (latestRun["upstream-runs"] || []).map((upstream) => upstream.summary || upstream.state),
               "last-error": latestRun["last-error"],
             }
           : null;
@@ -795,6 +2123,14 @@ An active automation follows its cron recurrence in the timezone shown below. Th
           <p>${sensorLinks(res["output-sensors"], res.source)}</p>
           <h6>Parameters</h6>
           <pre>${esc(JSON.stringify(res.parameters, null, 4))}</pre>
+          <h6 title="Each run waits for the latest runs of these automations that are due at or before its own time.">Waits for</h6>
+          <p>${dependsOnText(res["depends-on"])}</p>
+          <h6 title="The automations listed here that this one waits for, and those that wait for it, directly or through others. A dashed arrow means the waiting automation runs even when the one it waits for failed.">Chain</h6>
+          <select class="form-select form-select-sm w-auto mb-1 automation-scope" aria-label="Which automations to draw">${automationScopeOptions()}</select>
+          <div class="form-check mb-2">
+            <label class="form-check-label"><input type="checkbox" class="form-check-input automation-chain-all"${chainShowsAll ? " checked" : ""}> Show all of these automations, not only this chain</label>
+          </div>
+          <div class="automation-chain-holder" data-automation-id="${automationId}">${chainGraph(Number(automationId))}</div>
           <h6>Durable runs</h6>
           <pre>${esc(JSON.stringify({ total: runStats.total || 0, dispatch: runStats.dispatch || {}, execution: runStats.execution || {}, "latest-run": latestRunSummary }, null, 4))}</pre>
           <h6>Recently created jobs
@@ -818,6 +2154,13 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         );
       },
     });
+  }
+
+  // A plugin type is created from the form like any other, so only a built-in type's hint mentions the CLI as well.
+  function createOneHint(automationType) {
+    return BUILTIN_AUTOMATION_TYPES.includes(automationType)
+      ? " Create one with the 'New automation' button, or with the CLI command `flexmeasures add automation`."
+      : " Create one with the 'New automation' button.";
   }
 
   function makeAutomationsTable(automationType, automations) {
@@ -852,9 +2195,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         emptyTable: monitoringFilter !== "all"
           ? `No ${monitoringFilter} automations of type '${esc(automationTypes[automationType] || automationType)}' ${scope}.`
           : `No automations of type '${esc(automationTypes[automationType] || automationType)}' have been defined ${scope} yet.`
-          + (userCanManage ? (["forecasting", "scheduling", "reporting"].includes(automationType)
-            ? " Create one with the 'New automation' button, or with the CLI command `flexmeasures add automation`."
-            : " Create one with the CLI command `flexmeasures add automation`.") : ""),
+          + (userCanManage ? createOneHint(automationType) : ""),
       },
       columns: columns,
       data: automations.map(AutomationRow),
@@ -879,14 +2220,14 @@ An active automation follows its cron recurrence in the timezone shown below. Th
   // The types the page keeps a tab and a table for.
   const AUTOMATION_TYPES = Object.keys(automationTypes);
 
-  /* A link can point at one automation (?automation=<id>), as the monitoring digest's links do.
+  /* A link can point at one automation (?automation=<id>), as the monitoring digest's links and the chain drawing do.
      Once the listing is in, its tab and its info panel are opened, which show its latest run, its error and its jobs. */
   let automationToOpen = Number(new URLSearchParams(window.location.search).get("automation")) || null;
 
-  function openLinkedAutomation() {
-    const automation = automationToOpen === null ? undefined : automationsById.get(automationToOpen);
-    automationToOpen = null;  // only on the first load, not on every refresh
+  function openLinkedAutomation(automationId) {
+    const automation = automationsById.get(automationId);
     if (automation === undefined) {
+      showAutomationsError(`Automation ${automationId} is not listed here.`);
       return;
     }
     const tab = document.getElementById(`${automation.type}-tab`);
@@ -899,7 +2240,46 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     }
   }
 
+  /* Show the tab of each type that is always shown or that the listing holds, and hide the rest.
+     The monitoring filter does not count here: filtering a tab empty should not take the tab away.
+     When the tab in front gets hidden, as narrowing the scope can do, the first tab still shown takes its place. */
+  function showTabsInUse() {
+    const typesListed = new Set(lastListedAutomations.map(automation => automation.type));
+    for (const automationType of AUTOMATION_TYPES) {
+      const shown = alwaysShownAutomationTypes.has(automationType) || typesListed.has(automationType);
+      const tab = document.getElementById(`${automationType}-tab`);
+      if (tab) {
+        tab.closest(".nav-item").classList.toggle("d-none", !shown);
+        tab.disabled = !shown;  // Bootstrap's arrow keys, Home and End skip disabled tabs, not hidden ones
+      }
+    }
+    // Only this tab list: the attributes editor has tabs of its own.
+    const activeTab = document.querySelector('#automationTypeTabs button[data-bs-toggle="tab"].active');
+    if (activeTab && activeTab.closest(".nav-item").classList.contains("d-none")) {
+      const firstShownTab = document.querySelector('#automationTypeTabs .nav-item:not(.d-none) > button[data-bs-toggle="tab"]');
+      if (firstShownTab) {
+        bootstrap.Tab.getOrCreateInstance(firstShownTab).show();
+      }
+    }
+  }
+
+  /* Say on each tab how many automations its table lists, so what an asset has shows without opening every tab.
+     Unlike which tabs are shown, the count follows the monitoring filter, as it counts the rows the table holds. */
+  function showTabCounts() {
+    for (const automationType of AUTOMATION_TYPES) {
+      const count = document.getElementById(`${automationType}-tab`)?.querySelector(".automation-count");
+      if (count) {
+        const listed = lastListedAutomations.filter(
+          automation => automation.type === automationType && matchesMonitoringFilter(automation)
+        );
+        count.textContent = `(${listed.length})`;
+      }
+    }
+  }
+
   function renderAutomationsTables({ rebuild = false } = {}) {
+    showTabsInUse();
+    showTabCounts();
     for (const automationType of AUTOMATION_TYPES) {
       $(`#automationsTable-${automationType}`).show();
       const ofThisType = lastListedAutomations.filter(
@@ -928,12 +2308,15 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         lastListedAutomations = res.automations;
         renderAutomationsTables({ rebuild });
         markAutomationsRefreshed();
-        openLinkedAutomation();
         // The listing counts the jobs itself, so it is also where it says when Redis could not be reached.
         if (res["redis-connection-err"]) {
           showAutomationsError(res["redis-connection-err"]);
         } else {
           clearAutomationsError();
+        }
+        if (automationToOpen !== null) {
+          openLinkedAutomation(automationToOpen);
+          automationToOpen = null;  // only on the first load, not on every refresh
         }
       },
       error: function (xhr) {
@@ -990,19 +2373,86 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     });
   }
 
+  /* Why an edit was refused, as the edit form says it.
+     A refusal for the user the automation runs as tells API clients to send run-as-me, while the form has a checkbox for that. */
+  function editRefusalText(xhr) {
+    const response = xhr.responseJSON;
+    if (xhr.status === 403 && response?.reason === "run-user-lacks-access") {
+      return `${response.refusal} Tick Run as me and save again to take over.`;
+    }
+    return apiError(xhr, "Could not update the automation.");
+  }
+
   function apiError(xhr, fallbackMessage) {
     try {
       const response = JSON.parse(xhr.responseText);
       const message = response.message || response;
       // A message is usually a plain string, which JSON.stringify would hand back in quotes.
-      return typeof message === "string" ? message : JSON.stringify(message);
+      return readableApiMessage(message);
     } catch (e) {
       return fallbackMessage;
     }
   }
 
+  // A toast raised just before the page reloads would vanish with it, so it waits in session storage until the page is back.
+  const TOAST_AFTER_RELOAD_KEY = "automationsPageToastAfterReload";
+
+  function rememberToastAfterReload(message) {
+    if (!message) {
+      return;
+    }
+    try {
+      sessionStorage.setItem(TOAST_AFTER_RELOAD_KEY, message);
+    } catch (e) {
+      // Without session storage, the toast is skipped; the deletion itself went through.
+    }
+  }
+
+  function showToastLeftBeforeReload() {
+    let message = null;
+    try {
+      message = sessionStorage.getItem(TOAST_AFTER_RELOAD_KEY);
+      sessionStorage.removeItem(TOAST_AFTER_RELOAD_KEY);
+    } catch (e) {
+      return;
+    }
+    if (message) {
+      showToast(message, "info");
+    }
+  }
+
+  /* Deleting the last automation of a plugin type takes its tab away, which can look as if the type itself is gone,
+     so the user is told where to make one again. A type whose tab always shows, or whose plugin is gone, needs no such word. */
+  function lastOfItsTypeDeletedMessage(automationId) {
+    const automation = automationsById.get(Number(automationId));
+    if (!automation || alwaysShownAutomationTypes.has(automation.type) || !formOffersType(automation.type)) {
+      return null;
+    }
+    const othersOfItsType = lastListedAutomations.filter(
+      other => other.type === automation.type && other.id !== automation.id
+    );
+    if (othersOfItsType.length) {
+      return null;
+    }
+    const displayName = automationTypes[automation.type] || automation.type;
+    return `That was the last ${displayName} automation here. To make a new one, use New automation.`;
+  }
+
+  // Deleting an automation does not touch what waits for it, which is what its user should know first.
+  function deleteQuestion(name, waitingAutomations) {
+    const question = `Delete automation '${name}'?`;
+    if (!waitingAutomations?.length) {
+      return question;
+    }
+    const waiting = waitingAutomations.map((waitingAutomation) => (
+      `- ${waitingAutomation.name ? `${waitingAutomation.automation}: ${waitingAutomation.name}` : `Automation ${waitingAutomation.automation}`}`
+    ));
+    return `${question}\n\nThese wait for it, and will run without it from now on:\n${waiting.join("\n")}`;
+  }
+
   $(document).ready(function () {
     $.fn.dataTable.ext.errMode = 'none';
+    showToastLeftBeforeReload();
     // The field labels carry their reference text on an info icon, which Bootstrap only turns into a tooltip once asked.
     // A tooltip is appended to the body by default, at a z-index far below the one the theme gives a modal,
     // so one raised from inside a modal is painted behind it. Anchor it to the modal to put it in the same stacking context.
@@ -1027,6 +2477,10 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     $("#includeChildAssets").on("change", function () {
       includeChildAssets = this.checked;
       rememberIncludeChildAssets(includeChildAssets);
+      if (!includeChildAssets && automationScope === "asset") {
+        automationScope = "listed";
+      }
+      $(".automation-scope").html(automationScopeOptions());
       loadAutomations({ rebuild: true });
     });
 
@@ -1050,6 +2504,9 @@ An active automation follows its cron recurrence in the timezone shown below. Th
       loadAutomationInfo($(this).attr("id").replace("AutomationInfoModal-", ""));
     });
 
+    // What the edit form loaded (see `loadedEditDefinition`); null until it is loaded, and the form then sends no parameters or config.
+    let editAutomationLoaded = null;
+
     $(document).on("click", ".automation-edit", function () {
       const automation = automationsById.get(Number($(this).data("id")));
       if (!automation) {
@@ -1061,9 +2518,34 @@ An active automation follows its cron recurrence in the timezone shown below. Th
       $("#editAutomationCron").val(automation["cron"]);
       $("#editAutomationTimezone").val(automation.timezone);
       $("#editAutomationActive").prop("checked", automation.active);
+      fillDependsOnPicker("#editAutomationDependsOn", automation.id, automation["depends-on"] || []);
+      showAllowFailure("#editAutomationAllowFailure", automation["depends-on"] || []);
+      $("#editAutomationCritical").prop("checked", automation.critical);
       $("#editAutomationMonitored").prop("checked", automation.monitored);
       $("#editAutomationErr").addClass("d-none").text("");
+      editAutomationLoaded = null;
+      resetEditAutomationDefinition();
       bootstrap.Modal.getOrCreateInstance(document.getElementById("editAutomationModal")).show();
+      // Read afresh rather than from an opened panel, so that the form starts from what the automation computes now.
+      $.ajax({
+        url: automationUrl(automation.id),
+        method: "GET",
+        success: function (res) {
+          // The form may have been opened on another automation while this loaded.
+          if (Number($("#editAutomationId").val()) === automation.id) {
+            editAutomationLoaded = loadedEditDefinition(automation, res);
+            fillEditAutomationDefinition(editAutomationLoaded);
+          }
+        },
+        error: function (xhr) {
+          if (Number($("#editAutomationId").val()) === automation.id) {
+            $("#editAutomationErr").removeClass("d-none").text(
+              `Could not read this automation's parameters and config: ${automationAjaxErrorMessage(xhr)}.`
+              + " Its name, schedule and activation can still be changed."
+            );
+          }
+        },
+      });
     });
 
     // Open the creation form filled in from an existing automation, to create a variation on it.
@@ -1119,26 +2601,58 @@ An active automation follows its cron recurrence in the timezone shown below. Th
       });
     });
 
-    // Opening the form from the New automation button starts from the defaults, not from whatever a copy left in it.
-    $("#newAutomationButton").on("click", () => resetNewAutomationForm());
+    // Opening the form from the New automation button carries on with a draft, and otherwise starts afresh, rather than from whatever a copy left in it.
+    $("#newAutomationButton").on("click", function () {
+      if (!newAutomationDraft) {
+        startNewAutomation();
+      } else {
+        // A draft laid out before the automations were listed names what it waits for by ID only, so the list is filled in afresh, keeping its ticks.
+        refillDependsOnPicker("#automationDependsOn", null);
+      }
+    });
+    $("#newAutomationClear").on("click", () => startNewAutomation());
+
+    // Typing into the form makes it a draft; choosing only a type does not, so the next tab's type can still replace it.
+    // An error about what was submitted no longer applies once the form is changed, so it makes way.
+    $("#newAutomationForm").on("input change", "input, textarea, select", function () {
+      if (this.id !== "automationType") {
+        setNewAutomationDraft(true);
+      }
+      $("#newAutomationErr").addClass("d-none");
+    });
 
     $("#editAutomationForm").submit(function (event) {
       event.preventDefault();
       const automationId = $("#editAutomationId").val();
+      const automationData = {
+        name: $("#editAutomationName").val(),
+        cron: $("#editAutomationCron").val(),
+        timezone: $("#editAutomationTimezone").val(),
+        active: $("#editAutomationActive").is(":checked"),
+        "depends-on": dependsOnValues(
+          "#editAutomationDependsOn",
+          "#editAutomationAllowFailure",
+          automationsById.get(Number(automationId))?.["depends-on"] || [],
+        ),
+        critical: $("#editAutomationCritical").is(":checked"),
+        ...(userCanChangeMonitoring ? { monitored: $("#editAutomationMonitored").is(":checked") } : {}),
+      };
+      if (editAutomationLoaded !== null) {
+        try {
+          Object.assign(automationData, editedDefinition(editAutomationLoaded));
+        } catch (error) {
+          $("#editAutomationErr").removeClass("d-none").text(error.message);
+          return;
+        }
+      }
       $.ajax({
         url: automationUrl(automationId),
         method: "PATCH",
         contentType: "application/json",
-        data: JSON.stringify({
-          name: $("#editAutomationName").val(),
-          cron: $("#editAutomationCron").val(),
-          timezone: $("#editAutomationTimezone").val(),
-          active: $("#editAutomationActive").is(":checked"),
-          ...(userCanChangeMonitoring ? { monitored: $("#editAutomationMonitored").is(":checked") } : {}),
-        }),
+        data: JSON.stringify(automationData),
         success: () => location.reload(),
         error: function (xhr) {
-          $("#editAutomationErr").removeClass("d-none").text(apiError(xhr, "Could not update the automation."));
+          $("#editAutomationErr").removeClass("d-none").text(editRefusalText(xhr));
         },
       });
     });
@@ -1161,39 +2675,221 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     $(document).on("click", ".automation-delete", function () {
       const automationId = $(this).data("id");
       const name = $(this).data("name");
-      if (!confirm(`Delete automation '${name}'?`)) return;
+      const lastOfItsTypeMessage = lastOfItsTypeDeletedMessage(automationId);
+      const askAndDelete = (waitingAutomations) => {
+        if (!confirm(deleteQuestion(name, waitingAutomations))) return;
+        $.ajax({
+          url: automationUrl(automationId),
+          method: "DELETE",
+          success: () => {
+            rememberToastAfterReload(lastOfItsTypeMessage);
+            location.reload();
+          },
+          error: (xhr) => showToast(apiError(xhr, "Could not delete the automation."), "error"),
+        });
+      };
+      // What waits for it can be on other assets, so the server says.
+      // The details can be out of reach, such as for a sensor one may not read, which is no reason not to be able to delete it.
       $.ajax({
-        url: automationUrl(automationId),
-        method: "DELETE",
-        success: () => location.reload(),
-        error: (xhr) => showToast(apiError(xhr, "Could not delete the automation."), "error"),
+        url: automationUrl(automationId, "?include=waited-for-by"),
+        method: "GET",
+        success: (res) => askAndDelete(res["waited-for-by"]),
+        error: () => askAndDelete(null),
+      });
+    });
+
+    $(".automation-scope").html(automationScopeOptions());
+
+    function refillDependsOnPicker(selector, excludedId) {
+      const ticked = [...document.querySelectorAll(`${selector} input:checked`)]
+        .map((box) => ({ automation: Number(box.value) }));
+      fillDependsOnPicker(selector, excludedId, ticked);
+    }
+
+    function redrawChains() {
+      $(".automation-chain-holder").each(function () {
+        $(this).html(chainGraph(Number(this.dataset.automationId)));
+      });
+    }
+
+    function applyAutomationScope(scope) {
+      automationScope = scope;
+      $(".automation-scope").val(scope);
+      refillDependsOnPicker("#automationDependsOn", null);
+      refillDependsOnPicker("#editAutomationDependsOn", Number($("#editAutomationId").val()) || null);
+      redrawChains();
+    }
+
+    $(document).on("change", ".automation-chain-all", function () {
+      chainShowsAll = this.checked;
+      $(".automation-chain-all").prop("checked", chainShowsAll);
+      redrawChains();
+    });
+
+    $(document).on("change", ".automation-scope", function () {
+      const scope = this.value;
+      if (!["public", "all"].includes(scope) || scopedAutomations.has(scope)) {
+        applyAutomationScope(scope);
+        return;
+      }
+      $.ajax({
+        url: `/api/v3_0/assets/automations?scope=${scope}`,
+        method: "GET",
+        success: function (res) {
+          scopedAutomations.set(scope, res.automations);
+          applyAutomationScope(scope);
+        },
+        error: function (xhr) {
+          $(".automation-scope").val(automationScope);
+          showToast(apiError(xhr, "Could not list these automations."), "error");
+        },
       });
     });
 
     $("#automationType").on("change", function () {
-      showGeneratorFields();
+      showFieldsForType();
       // The sources offered are of the automation's own type, so a selection made for another type no longer applies.
       clearSelectedSource();
     });
-    showGeneratorFields();
+    showFieldsForType();
+
+    // Offer the prepared report templates, which only someone who may create an automation gets to use.
+    if (userCanManage) {
+      $.ajax({
+        url: "/api/v3_0/report-templates",
+        method: "GET",
+        success: function (res) {
+          for (const template of res["report-templates"]) {
+            reportTemplatesByName.set(template.name, template);
+            $("#automationTemplate").append(`<option value="${esc(template.name)}"></option>`);
+            $("#automationTemplateMenu").append(templateChoiceHtml(template));
+          }
+          // Tooltips sit in the modal, so they are painted above it rather than behind it.
+          document.querySelectorAll("#automationTemplateMenu [data-bs-toggle='tooltip']").forEach(function (el) {
+            new bootstrap.Tooltip(el, { container: el.closest(".modal") });
+          });
+        },
+        error: function (xhr) {
+          $("#automationTemplateDescription").text(
+            `Could not load the report templates: ${automationAjaxErrorMessage(xhr)}. The report can still be defined below.`
+          );
+        },
+        // A stored draft may have started from a template, so it is laid out once the templates are known, or known to be missing,
+        // unless something was already typed into the form in the meantime.
+        complete: function () {
+          const draft = savedNewAutomationDraft();
+          if (draft && !newAutomationDraft) {
+            restoreNewAutomationDraft(draft);
+          }
+        },
+      });
+    }
+
+    $("#automationTemplate").on("change", () => showTemplateFields());
+    // Choosing from the list sets the select, whose change lays out the template's fields and makes the form a draft.
+    $(document).on("click", ".template-choice", function () {
+      bootstrap.Tooltip.getInstance(this)?.hide();
+      $("#automationTemplate").val(String($(this).data("template"))).trigger("change");
+    });
+    $("#automationTemplateAddInput").on("click", function () {
+      addTemplateInput();
+      setNewAutomationDraft(true);
+    });
+    $("#automationTemplateRemoveInput").on("click", () => removeTemplateInput());
+
+    // Copy the template, as filled in so far, into the fields that define a report by hand, and leave the template behind.
+    $("#automationTemplateToJson").on("click", function () {
+      const template = selectedReportTemplate();
+      const definition = filledInTemplate(template, { allowUnfilled: true });
+      $("#automationGenerator").val(template.reporter);
+      $("#automationConfig").val(JSON.stringify(definition.config, null, 2));
+      $("#automationParameters").val(JSON.stringify(definition.parameters, null, 2));
+      $("#automationTemplate").val("");
+      clearTemplateFields();
+      showFieldsForType();
+    });
+
+    // Search the sensors to fill a template field with
+    let sensorSearchTimer = null;
+    function searchSensors(input, delayMs) {
+      window.clearTimeout(sensorSearchTimer);
+      sensorSearchTimer = window.setTimeout(function () {
+        const searchTerm = input.value.trim();
+        const field = $(input).closest(".template-placeholder");
+        const results = field.find(".template-sensor-results");
+        const unitFilter = sensorUnitFilter(selectedReportTemplate(), Number(field.data("index")));
+        $.when(
+          $.ajax({ url: sensorSearchUrl(searchTerm, true, unitFilter), method: "GET" }),
+          $.ajax({ url: sensorSearchUrl(searchTerm, false, unitFilter), method: "GET" }),
+        ).then(
+          (onThisAsset, elsewhere) => results.html(sensorResultsHtml(onThisAsset[0].data, elsewhere[0].data, unitFilter)).removeClass("d-none"),
+          (xhr) => results
+            .html(`<div class="list-group-item text-danger">Could not search sensors: ${esc(automationAjaxErrorMessage(xhr))}.</div>`)
+            .removeClass("d-none"),
+        );
+      }, delayMs);
+    }
+
+    // A value placeholder is validated while typing, so a malformed bound is marked before Create.
+    $(document).on("input", ".template-value", function () {
+      validateTemplateValue(this);
+    });
+
+    $(document).on("input", ".template-sensor-search", function () {
+      // Typing over a picked sensor starts a new search, so the field holds no sensor until one is picked again.
+      delete this.dataset.sensorId;
+      delete this.dataset.sensorUnit;
+      searchSensors(this, 250);
+    });
+
+    // Clicking into an empty field lists sensors to pick from, starting with those on this asset.
+    $(document).on("focus", ".template-sensor-search", function () {
+      if (!this.dataset.sensorId) {
+        searchSensors(this, 0);
+      }
+    });
+
+    $(document).on("click", ".template-sensor-option", function () {
+      const input = $(this).closest(".template-placeholder").find(".template-sensor-search")[0];
+      input.value = $(this).data("label");
+      input.dataset.sensorId = $(this).data("sensor-id");
+      // The unit as it is, not as jQuery would read it, so that a field sharing a unit with this one can search by it.
+      input.dataset.sensorUnit = this.dataset.unit;
+      $(this).closest(".template-sensor-results").addClass("d-none").empty();
+      // Picking a sensor fills a field as much as typing does, so it makes the form a draft.
+      setNewAutomationDraft(true);
+      $("#newAutomationErr").addClass("d-none");
+    });
+
+    // Clicking away closes the sensor results, which are otherwise left hanging over the rest of the form.
+    $(document).on("click", function (event) {
+      if (!$(event.target).closest(".template-sensor-search, .template-sensor-results").length) {
+        $(".template-sensor-results").addClass("d-none");
+      }
+    });
 
     // Search the data sources whose data generator a new automation can reuse
     let sourceSearchTimer = null;
     function searchSources(searchTerm, delayMs) {
       window.clearTimeout(sourceSearchTimer);
       sourceSearchTimer = window.setTimeout(function () {
-        $.ajax({
-          url: sourceSearchUrl($("#automationType").val(), searchTerm),
-          method: "GET",
-          success: function (res) {
-            $("#automationSourceResults").html(sourceResultsHtml(res.sources)).removeClass("d-none");
+        const automationType = $("#automationType").val();
+        const sourcesFound = Promise.resolve($.ajax({ url: sourceSearchUrl(automationType, searchTerm), method: "GET" }));
+        // The sources that do not fit are only there to explain themselves, so failing to find them leaves the list as it is.
+        const misfitUrl = misfitSourceSearchUrl(automationType, searchTerm);
+        const misfitsFound = misfitUrl
+          ? Promise.resolve($.ajax({ url: misfitUrl, method: "GET" })).then(res => res.sources, () => [])
+          : Promise.resolve([]);
+        Promise.all([sourcesFound, misfitsFound]).then(
+          function ([res, misfits]) {
+            $("#automationSourceResults").html(sourceResultsHtml(res.sources, misfits, automationType)).removeClass("d-none");
           },
-          error: function (xhr) {
+          function (xhr) {
             $("#automationSourceResults")
               .html(`<div class="list-group-item text-danger">Could not search data sources: ${esc(automationAjaxErrorMessage(xhr))}.</div>`)
               .removeClass("d-none");
           },
-        });
+        );
       }, delayMs);
     }
 
@@ -1240,44 +2936,46 @@ An active automation follows its cron recurrence in the timezone shown below. Th
 
     // A source picked and then left behind by closing the form would still disable the generator fields when the form is opened again,
     // with nothing on screen to say why, so the form opens on a clean slate.
-    $("#newAutomationModal").on("hidden.bs.modal", () => clearSelectedSource());
-
-    // Read a JSON textarea, reporting where it is malformed rather than failing silently.
-    function readJsonField(selector, label) {
-      const text = $(selector).val().trim();
-      if (!text) {
-        return {};
-      }
-      try {
-        return JSON.parse(text);
-      } catch (e) {
-        throw new Error(`${label} is not valid JSON: ${e.message}`);
-      }
-    }
+    $("#newAutomationModal").on("hidden.bs.modal", () => {
+      clearSelectedSource();
+      saveNewAutomationDraft();
+    });
+    // Leaving the page or reloading it keeps the draft for when the page is back.
+    window.addEventListener("pagehide", () => saveNewAutomationDraft());
 
     // Create an automation
     $("#newAutomationForm").submit(function (event) {
       event.preventDefault();
       const choosesGenerator = typeChoosesGenerator();
+      // A report started from a template takes its reporter, config and parameters from the template and the fields filling it in.
+      const template = selectedReportTemplate();
       // A picked data source already stores the generator and its config, which is why those two fields are disabled while it is picked.
-      const reusesSource = choosesGenerator && selectedAutomationSource !== null;
+      const reusesSource = choosesGenerator && template === null && selectedAutomationSource !== null;
       let parameters, config;
       try {
-        parameters = readJsonField("#automationParameters", "Parameters");
-        config = choosesGenerator && !reusesSource ? readJsonField("#automationConfig", "Data generator config") : {};
+        if (template !== null) {
+          ({ config, parameters } = filledInTemplate(template));
+        } else {
+          parameters = readJsonField("#automationParameters", "Parameters");
+          config = choosesGenerator && !reusesSource ? readJsonField("#automationConfig", "Data generator config") : {};
+        }
       } catch (error) {
         $("#newAutomationErr").removeClass("d-none").text(error.message);
         return;
       }
-      const generator = choosesGenerator && !reusesSource ? $("#automationGenerator").val().trim() : "";
+      const generator = template !== null
+        ? template.reporter
+        : (typeNamesGeneratorClass() && !reusesSource ? $("#automationGenerator").val().trim() : "");
       const automationData = {
         name: $("#automationName").val(),
         type: $("#automationType").val(),
         cron: $("#automationCron").val(),
         timezone: $("#automationTimezone").val(),
         active: $("#automationActive").is(":checked"),
+        critical: $("#automationCritical").is(":checked"),
         ...(userCanChangeMonitoring ? { monitored: $("#automationMonitored").is(":checked") } : {}),
         parameters: parameters,
+        "depends-on": dependsOnValues("#automationDependsOn", "#automationAllowFailure"),
       };
       if (reusesSource) {
         automationData.source = selectedAutomationSource.id;
@@ -1291,40 +2989,101 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         method: "POST",
         contentType: "application/json",
         data: JSON.stringify(automationData),
-        success: () => location.reload(),
+        success: function () {
+          // The automation is made, so the draft it came from is not kept for the reloaded page.
+          setNewAutomationDraft(false);
+          saveNewAutomationDraft();
+          location.reload();
+        },
         error: function (xhr) {
           $("#newAutomationErr").removeClass("d-none").text(apiError(xhr, "Could not create the automation."));
         },
       });
     });
 
+    // Once ticked or unticked, the box sets all of them alike, so the line about them differing goes.
+    $(document).on("change", "#automationAllowFailure, #editAutomationAllowFailure", function () {
+      $(`#${this.id}Mixed`).addClass("d-none");
+    });
+
+    let runPlan = null;
+
+    function showRunPlan() {
+      const count = runPlanSelection(runPlan).length;
+      $("#runPlanBody").html(runPlanHtml(runPlan));
+      $("#runPlanConfirm").text(`Run ${count} automation${count === 1 ? "" : "s"}`);
+    }
+
+    // What a chain comes down to can reach beyond this page, so the server says, before anything runs.
+    function loadRunPlan(plan, onLoaded) {
+      $.ajax({
+        url: automationUrl(plan.automationId, `/run-plan?${runPlanLookupQuery(plan)}`),
+        method: "GET",
+        success: function (res) {
+          runPlan = { ...plan, steps: res.steps, excluded: res.excluded };
+          showRunPlan();
+          onLoaded?.();
+        },
+        error: function (xhr) {
+          showAutomationsError(`Could not look up what would run: ${automationAjaxErrorMessage(xhr)}.`);
+        },
+      });
+    }
+
+    $(document).on("change", ".run-plan-branch", function () {
+      const id = Number(this.value);
+      const exclude = new Set(runPlan.exclude);
+      if (this.checked) {
+        exclude.delete(id);
+      } else {
+        exclude.add(id);
+      }
+      loadRunPlan({ ...runPlan, exclude });
+    });
+
+    $("#runPlanConfirm").on("click", function () {
+      bootstrap.Modal.getOrCreateInstance(document.getElementById("runPlanModal")).hide();
+      triggerAutomation(runPlan.automationId, `?${runPlanQuery(runPlan)}`, $(this));
+    });
+
     $(document).on("click", ".run-automation", function () {
       const button = $(this);
-      const automationId = button.data("automation-id");
+      const automationId = Number(button.data("automation-id"));
+      const include = button.data("include");
+      if (!include) {
+        triggerAutomation(automationId, "", button);
+        return;
+      }
+      loadRunPlan({ automationId, include, exclude: new Set() }, () => {
+        $("#runPlanTitle").text(include === "upstream" ? "Run up to here" : "Run from here");
+        bootstrap.Modal.getOrCreateInstance(document.getElementById("runPlanModal")).show();
+      });
+    });
+
+    function triggerAutomation(automationId, query, button) {
+      const label = button.text();
       button.prop("disabled", true).text("Queueing ...");
       $.ajax({
-        url: automationUrl(automationId, "/trigger"),
+        url: automationUrl(automationId, `/trigger${query}`),
         method: "POST",
         success: function (res) {
           $("#automations_err").addClass("d-none");
-          const nJobs = res["n-jobs"];
-          const queued = nJobs == null ? "Queued the jobs" : `Queued ${nJobs} job(s)`;
-          showAutomationsMessage(
-            `${queued} for automation ${automationId}. Recent jobs are listed on the status page.`
-          );
+          showToast(`${runMessage(automationId, res)} Recent jobs are listed on the status page.`, "success", { delay: 8000 });
           loadAutomations({ rebuild: false });  // the listing carries the job counts
         },
         error: function (xhr) {
-          $("#automations_msg").addClass("d-none");
-          showAutomationsError(
-            `Could not run automation ${automationId}: ${automationAjaxErrorMessage(xhr)}.`
-          );
+          // The API tells its clients to send run-as-me, while on this page that is the Run as me box in the edit form.
+          const response = xhr.responseJSON;
+          const reason = xhr.status === 403 && response?.reason === "run-user-lacks-access"
+            ? `${response.refusal.replace(/\.+$/, "")}. Open Edit, tick Run as me and save to take it over`
+            : automationAjaxErrorMessage(xhr);
+          showAutomationsError(`Could not run automation ${automationId}: ${reason}.`);
         },
         complete: function () {
-          button.prop("disabled", false).text("Run now");
+          button.prop("disabled", false).text(label);
         },
       });
-    });
+    }
   });
 </script>
 {% endblock %}

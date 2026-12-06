@@ -517,10 +517,8 @@ class BasePipeline:
             df = _resolve_source_collisions(df, regressor_or_sensor)
             df_filtered = df[
                 ["event_start", "belief_time", "event_value", "is_realized"]
-            ].copy()
-            df_filtered.rename(
+            ].rename(
                 columns={"event_value": name, "is_realized": _realized_column(name)},
-                inplace=True,
             )
 
             sensor_dfs.append(df_filtered)
