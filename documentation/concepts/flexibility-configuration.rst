@@ -533,44 +533,47 @@ The plan sits on such a kink, so a deviation there is best absorbed by the devic
 Each schedule value of such a device then comes with an entry of the ``reaction`` array, served by ``GET /api/v3_0/sensors/<id>/schedules/<uuid>``, holding:
 
 - ``reference``: the uncontrolled power the plan is balanced against, in the schedule's unit. Usually this is the uncontrolled forecast the plan assumed. Where a device's operation modes make the plan miss the price kink (the power that would balance the connection falls in a gap between two of its ranges, and the plan sits at the gap's edge), it is the balance point instead: the forecast shifted by the plan's miss, which is the negative of the planned device power where the plan holds the connection at zero, and the capacity minus the planned device power where a capacity binds;
-- ``react``: the share of the deviation from the balance point the device should absorb, ``1`` to absorb it one to one and ``0`` to stick to the plan (this version emits ``0`` or ``1``; shares in between are reserved for a later version);
-- ``band``: the power ranges the device may move within during the slot, as a list of ``[min, max]`` pairs of numbers, in the schedule's unit: every range the plan leaves feasible (the device's operation modes cut to its own limits), each narrowed by its state-of-charge limits, hard and soft alike. Whether and when a device changes mode is the controller's policy; a reacting device rounds a value that falls in a hole between two ranges to the edge on the side of its current mode, so the house as forecast returns the plan. A deviation beyond the band leaves a residual, which is what the retrigger is for. A device whose whole band is a single point does not react, and gets just the plan as band.
+- ``react``: the share of the excess (the part of the deviation from the balance point outside the headroom, see below) the device should absorb, ``1`` to absorb it one to one and ``0`` to stick to the plan (this version emits ``0`` or ``1``; shares in between are reserved for a later version);
+- ``band``: the power ranges the device may move within during the slot, as a list of ``[min, max]`` pairs of numbers, in the schedule's unit: every range the plan leaves feasible (the device's operation modes cut to its own limits), each narrowed by its state-of-charge limits, hard and soft alike. Whether and when a device changes mode is the controller's policy; a reacting device rounds a value that falls in a hole between two ranges to the edge on the side of its current mode, so the house as forecast returns the plan. A deviation beyond the band leaves a residual, which is what the retrigger is for. A device whose whole band is a single point does not react, and gets just the plan as band;
+- ``headroom``: the deviations the device lets pass, as one ``[low, high]`` pair in the schedule's unit, with ``low`` at most 0 and ``high`` at least 0, and ``null`` on a side where the device never reacts. A client that finds no headroom (from an older server) uses ``[0, 0]``.
 
 The client evaluates the reaction itself.
 Writing ``p`` for the scheduled value, ``meter`` for the measured net power at the connection and ``m_uncontrolled`` for ``meter - Σ device power``,
 with ``Σ device power`` the realised power of the reacting devices,
 the deviation from the balance point is ``m_uncontrolled - reference``,
-and the device's setpoint for the slot is the clip of ``p - react * (m_uncontrolled - reference)`` to the band.
+its excess is the part outside the headroom, ``excess = deviation - clip(deviation, low, high)``,
+and the device's setpoint for the slot is the clip of ``p - react * excess`` to the band.
 Where the reference is the forecast, the deviation is zero when the connection behaves as forecast, and the setpoint equals the plan.
 In a slot where the operation modes shape the plan, the deviation is expected to be non-zero even for a house exactly as forecast:
 the setpoint then falls in a hole of the band, and the client's rounding brings it back to the plan.
-Devices react in series, in the order of the flex-model, each absorbing what the devices before it could not.
-The react share is ``1`` in the slots where the price kink is within the device's reach: the production price is below the consumption price or at or below zero, or a site capacity binds (hard or breach-priced),
-and the device could reach the power that balances the connection at that kink, and where the device helps defend a site capacity within reach (see below); it is ``0`` elsewhere, and wherever the band is a single point, with a band of just the scheduled value.
-The band only reflects the device's own limits (its power capacity, operation modes and the state of charge it must still reach).
+Devices react in series, in the order of the flex-model, each absorbing what the devices before it could not:
+the deviation handed to the next device is the deviation minus what the devices before it moved, and that device absorbs the part of it that is still outside the headroom.
+
+The band only reflects the device's own limits (its power capacity, operation modes and the state of charge it must still reach);
+the headroom says which deviations the device reacts to.
+The react share is ``1`` where the device has room in its band to move against a deviation it reacts to, and ``0`` elsewhere, with a band of just the scheduled value and a headroom of ``[0, 0]``.
+On the kink, the headroom is ``[0, 0]``: the device absorbs every deviation, within its band.
+This holds where the price kink is within the device's reach (the production price is below the consumption price or at or below zero, and the device could reach the power that balances the connection there) and the plan sits on it,
+where the plan's miss is shaped by operation modes (the headroom then stands around the balance point the reference stands for),
+and where a site capacity binds (hard or breach-priced).
 A reacting slot is off the kink when the plan's connection power is not at the kink, the plan's miss is not shaped by operation modes, and no capacity binds.
-Off the kink, the band only extends from the plan to the side that absorbs deviations towards the kink,
-so the device absorbs deviations that would push the connection across the kink, and follows the plan against deviations that push it further away.
-A deviation away from the kink then leaves a residual outside the band, which a controller may treat as a reason to re-plan: an expected band exit, not a failed rule.
-There is one exception: a site capacity (hard, or breach-priced like ``site-consumption-capacity`` and ``site-production-capacity``) on the side away from the kink, within the reach of the reacting devices.
-It is within reach when it lies closer to the plan's connection power than the reacting devices of that commodity could still move against a deviation in that direction, together, within their bands,
-since devices react in series, and each takes what the devices before it could not.
-The band of each reacting device that could still move in that direction then extends to both sides of the plan, and the device reacts (react ``1``) against the same reference, also where no kink is within its own reach,
-so together they hold the plan's connection power in both directions, and a deviation away from the kink does not push the connection across that capacity.
-The price of that guarantee is that the device also absorbs deviations that would not have crossed the capacity;
-the state-of-charge drift this causes is handled by triggering a new schedule, as for any absorbed deviation (see below).
-Where no site capacity is within reach, the band keeps just the kink's side.
-Where there is no price kink at all (the production price equals the consumption price, above zero) and no site capacity binds, a device does not react,
-except to defend a site capacity on either side of the plan within the reach of the reacting devices, in the same way: with react ``1``, its whole band, and the forecast as reference.
+Off the kink, the headroom is 0 towards the price kink, so the device absorbs deviations that would push the connection towards and across the kink (or none, if the kink is out of the device's reach),
+and away from the price kink it is the distance from the plan's connection power to the nearest site capacity on that side (hard, or breach-priced like ``site-consumption-capacity`` and ``site-production-capacity``),
+so the device lets deviations away from the kink pass until they would cross that capacity, and absorbs only what lies beyond it.
+Where there is no site capacity on that side, the headroom side is ``null``, and the device never reacts that way.
+Where there is no price kink at all (the production price equals the consumption price, above zero) and no site capacity binds, both sides of the headroom are the distances to the site capacities.
+Since the headroom is a distance at the connection, it is the same for every reacting device of the site (except a ``null`` towards a price kink out of one device's reach),
+so a chain of devices absorbs together exactly what would cross the capacity, as far as their bands allow.
 
 The rules are computed at the scheduling resolution.
-A sensor with a coarser resolution keeps a slot's rule only where the rules of all its sub-slots agree (the same react share, the same reference and identical bands) and the served value lies within that band;
-any other slot gets react ``0``, the mean of the sub-slot references, and the served value as its band.
+A sensor with a coarser resolution keeps a slot's rule only where the rules of all its sub-slots agree (the same react share, the same reference, identical bands and identical headrooms) and the served value lies within that band;
+any other slot gets react ``0``, the mean of the sub-slot references, the served value as its band, and a headroom of ``[0, 0]``.
 
 Absorbing a deviation costs the device energy (or adds energy) that nothing in the rules makes up for, so its state of charge drifts from the plan;
 so a controller that follows the rules must trigger a new schedule after absorbing:
 once the state of charge has drifted by a set amount from the plan, and in any case before a target.
 Likewise, when a reaction leaves the band, trigger a new schedule.
+A deviation the headroom lets pass costs the device nothing, so it causes no drift and no retrigger.
 
 The rules live in the scheduling job's meta data, and so expire with the job.
 Reading the rules of a schedule from sensor data, after the job has expired, is not supported yet.
