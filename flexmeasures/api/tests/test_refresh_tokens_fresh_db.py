@@ -181,11 +181,25 @@ def test_access_token_cannot_be_refreshed(client, token_user):
     assert refresh(client, pair["auth_token"]).status_code == 401
 
 
-def test_reuse_revokes_rotated_token_family(client, token_user):
-    pair = assert_pair(login(client, include_refresh_token=True), token_user.id)
-    rotated = assert_pair(refresh(client, pair["refresh-token"]), token_user.id)
+def test_reuse_revokes_rotated_token_family(app, client, token_user, caplog):
+    caplog.set_level(logging.INFO, logger=app.logger.name)
+    user_id = token_user.id
+    pair = assert_pair(login(client, include_refresh_token=True), user_id)
+    rotated = assert_pair(refresh(client, pair["refresh-token"]), user_id)
     assert refresh(client, pair["refresh-token"]).status_code == 401
     assert refresh(client, rotated["refresh-token"]).status_code == 401
+
+    rotation = f"refresh token rotated for user {user_id}"
+    reuse = f"refresh token reuse revoked a family for user {user_id}"
+    assert [r.levelno for r in caplog.records if rotation in r.getMessage()] == [
+        logging.INFO
+    ]
+    assert [r.levelno for r in caplog.records if reuse in r.getMessage()] == [
+        logging.WARNING
+    ]
+    for tokens in (pair, rotated):
+        assert tokens["auth_token"] not in caplog.text
+        assert tokens["refresh-token"] not in caplog.text
 
 
 def test_revoke_refresh_token(client, token_user):

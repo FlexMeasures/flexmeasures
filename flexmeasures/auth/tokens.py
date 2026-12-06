@@ -12,6 +12,7 @@ from flask_security.tokens import (
 from flask_security.signals import refresh_tracker_revoked
 from sqlalchemy import func, select
 
+from flexmeasures.auth.event_logging import log_authentication_event
 from flexmeasures.data import db
 from flexmeasures.data.models.refresh_tokens import RefreshTokenTracker
 
@@ -86,8 +87,18 @@ def exchange_refresh_token(token: str, *, revoke: bool = False) -> tuple[dict, i
             refresh_errors=error,
         )
     if error or user is None or not user.active:
+        reuse_user_id = (
+            tracker.user_id
+            if tracker is not None and error == RefreshTokenErrors.GEN_MISMATCH
+            else None
+        )
         # Commit replay revocation even though authentication failed.
         db.session.commit()
+        if reuse_user_id is not None:
+            log_authentication_event(
+                f"refresh token reuse revoked a family for user {reuse_user_id}",
+                failed=True,
+            )
         return {
             "error": "invalid_refresh_token",
             "errors": ["Refresh token is invalid or expired. Authenticate again."],
@@ -98,4 +109,5 @@ def exchange_refresh_token(token: str, *, revoke: bool = False) -> tuple[dict, i
     datastore.exchange_refresh_tracker(tracker)
     payload = token_response(user, get_refresh_token(tracker, user))
     db.session.commit()
+    log_authentication_event(f"refresh token rotated for user {payload['user_id']}")
     return payload, 200
