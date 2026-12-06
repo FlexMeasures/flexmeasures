@@ -52,7 +52,8 @@ def issue_refresh_token(user) -> tuple[dict, int]:
         return {
             "error": "refresh_token_family_limit",
             "errors": [
-                "Refresh-token family limit reached. Revoke an unused family before signing in again."
+                "Refresh-token family limit reached. Request an access token without "
+                "include-refresh-token, or wait for an unused family to expire after inactivity."
             ],
         }, 409
     _, refresh_token = new_refresh_tracker(user, name="api")
