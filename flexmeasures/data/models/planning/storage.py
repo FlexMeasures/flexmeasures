@@ -3984,7 +3984,6 @@ class StorageScheduler(MetaStorageScheduler):
     def _headroom(
         connection_power: float,
         price_kink: float,
-        kink_within_reach: bool,
         upper_capacity: float,
         lower_capacity: float,
         tolerance: float,
@@ -3993,33 +3992,43 @@ class StorageScheduler(MetaStorageScheduler):
 
         Returned as the range ``(low, high)`` of deviations the device lets pass, with ``low <= 0 <= high``;
         the device absorbs only the part of a deviation outside it.
-        Towards the price kink, the headroom is 0 if the kink is within the device's reach, so the device absorbs every deviation that way;
-        if the kink is out of its reach, the device never reacts that way (``-inf`` or ``inf``).
-        Away from the price kink (both ways, where there is none), the headroom is the distance from the connection power to the nearest site capacity on that side,
-        so the device absorbs only what would cross that capacity, and never reacts that way if there is no capacity on that side.
+        Each side is the distance from the connection power to the nearest kink in that direction:
+        the price kink, where there is one on that side, or the nearest site capacity on that side, whichever is nearer.
+        A side without a kink is infinite (``-inf`` or ``inf``): the device never reacts that way.
+        A connection power on a kink, or beyond a capacity, leaves no headroom towards it.
 
-        :param connection_power:  The connection power the reference implies, normally the planned connection power.
-        :param price_kink:        The price kink, NaN where there is none.
-        :param kink_within_reach: Whether the device could reach the power that balances the connection at the price kink.
-        :param upper_capacity:    The nearest site capacity above, hard or breach-priced, NaN where there is none.
-        :param lower_capacity:    The nearest site capacity below, hard or breach-priced, NaN where there is none.
-        :returns:                 The deviations the device lets pass, as ``(low, high)``, infinite on a side where it never reacts.
+        :param connection_power: The connection power the reference implies, normally the planned connection power.
+        :param price_kink:       The price kink, NaN where there is none.
+        :param upper_capacity:   The nearest site capacity above, hard or breach-priced, NaN where there is none.
+        :param lower_capacity:   The nearest site capacity below, hard or breach-priced, NaN where there is none.
+        :returns:                The deviations the device lets pass, as ``(low, high)``, infinite on a side where it never reacts.
         """
-        low = (
-            min(lower_capacity - connection_power, 0.0)
-            if np.isfinite(lower_capacity)
-            else -np.inf
-        )
-        high = (
-            max(upper_capacity - connection_power, 0.0)
-            if np.isfinite(upper_capacity)
-            else np.inf
-        )
+        kinks_above = [upper_capacity]
+        kinks_below = [lower_capacity]
         if not np.isnan(price_kink):
-            if connection_power > price_kink + tolerance:
-                low = 0.0 if kink_within_reach else -np.inf
-            elif connection_power < price_kink - tolerance:
-                high = 0.0 if kink_within_reach else np.inf
+            if price_kink > connection_power + tolerance:
+                kinks_above.append(price_kink)
+            elif price_kink < connection_power - tolerance:
+                kinks_below.append(price_kink)
+            else:
+                # On the price kink, nothing passes either way.
+                return 0.0, 0.0
+        high = min(
+            (
+                max(kink - connection_power, 0.0)
+                for kink in kinks_above
+                if np.isfinite(kink)
+            ),
+            default=np.inf,
+        )
+        low = max(
+            (
+                min(kink - connection_power, 0.0)
+                for kink in kinks_below
+                if np.isfinite(kink)
+            ),
+            default=-np.inf,
+        )
         return low, high
 
     def _device_band_ranges(
@@ -4030,12 +4039,11 @@ class StorageScheduler(MetaStorageScheduler):
         initial_stock: list[float],
         directions: set[str],
         tolerance: float,
-    ) -> tuple[list[list[tuple[float, float]]], list[list[tuple[float, float]]]]:
-        """Per slot, all the ranges device ``d`` may move within, with and without the stock narrowing.
+    ) -> list[list[tuple[float, float]]]:
+        """Per slot, all the ranges device ``d`` may move within.
 
-        Both start from the device's own bounds, cut to its reaction directions and split by its operation modes (see :meth:`_response_band`);
-        the first list is also narrowed so that the stock constraints stay reachable (see :meth:`_stock_reachability_band`),
-        the second says how far the device could reach regardless of its stock.
+        They start from the device's own bounds, cut to its reaction directions and split by its operation modes (see :meth:`_response_band`),
+        and are narrowed so that the stock constraints stay reachable (see :meth:`_stock_reachability_band`).
         """
         p = ems_schedule[d].to_numpy(dtype=float)
         dc = device_constraints[d]
@@ -4048,10 +4056,6 @@ class StorageScheduler(MetaStorageScheduler):
         lo = np.where(np.isnan(dmin), -np.inf, dmin)
         hi = np.where(np.isnan(deq), hi, np.fmin(hi, deq))
         lo = np.where(np.isnan(deq), lo, np.fmax(lo, deq))
-        # Guarantee the planned power lies within the bounds, despite numerical noise.
-        hi_reach = np.fmax(hi, p)
-        lo_reach = np.fmin(lo, p)
-
         # Stock reachability under a one-slot deviation, with the device's own bounds as its re-planning room.
         lo_s, hi_s = self._stock_reachability_band(
             d, ems_schedule, device_constraints, initial_stock, lo, hi
@@ -4061,22 +4065,17 @@ class StorageScheduler(MetaStorageScheduler):
 
         modes = dc.attrs.get("operation_modes")
 
-        def ranges(
-            lower: np.ndarray, upper: np.ndarray
-        ) -> list[list[tuple[float, float]]]:
-            return [
-                self._response_band(
-                    float(p[t]),
-                    float(lower[t]),
-                    float(upper[t]),
-                    modes,
-                    directions,
-                    tolerance,
-                )
-                for t in range(len(p))
-            ]
-
-        return ranges(lo, hi), ranges(lo_reach, hi_reach)
+        return [
+            self._response_band(
+                float(p[t]),
+                float(lo[t]),
+                float(hi[t]),
+                modes,
+                directions,
+                tolerance,
+            )
+            for t in range(len(p))
+        ]
 
     def _site_capacities(
         self,
@@ -4229,12 +4228,11 @@ class StorageScheduler(MetaStorageScheduler):
 
         - ``p``: the planned power (MW, consumption positive), the schedule itself;
         - ``react``: the share of the excess the device absorbs, 1 where the device has room to move against a deviation it reacts to (see ``headroom``), 0 otherwise.
-          The kink is within reach when the plan sits on a kink (see :meth:`_intended_connection_power`),
-          and the device could reach the power that balances the connection at it (regardless of its stock).
+          The intended power is the capacity where a capacity binds (hard, or breach-priced and met or breached), else the price kink (see :meth:`_intended_connection_power`),
+          the same for every reacting device, whatever it could reach itself.
           The plan is at the kink when its connection power equals the intended power (within the float tolerance),
-          when it misses the kink only because of the device's operation modes (see :meth:`_mode_shaped_miss`), or when a capacity binds (hard, or breach-priced and met or breached);
+          when it misses the kink only because of the device's operation modes (see :meth:`_mode_shaped_miss`), or when a capacity binds;
           otherwise it is off the kink.
-          A capacity kink out of the device's reach falls back to the price kink, where there is one.
           Shares in between are reserved for a later version.
           Reacting devices form a chain in flex-model order, each absorbing what the devices before it could not; the client walks that chain.
           A device whose reaction time exceeds the scheduling resolution gets 0;
@@ -4253,11 +4251,12 @@ class StorageScheduler(MetaStorageScheduler):
           A device with react 0 gets the single range (p, p);
         - ``headroom``: the deviations the device lets pass, as ``(low, high)`` with ``low <= 0 <= high``, ``-inf`` or ``inf`` on a side where it never reacts.
           On the kink, it is ``(0, 0)``, so the device absorbs every deviation.
-          Off the kink, it is 0 towards a price kink within the device's reach, and the distance to the nearest site capacity (hard or breach-priced) away from it, or on both sides where there is no price kink (see :meth:`_headroom`),
+          Off the kink, each side is the distance to the nearest kink that way, the price kink or a site capacity (hard or breach-priced), whichever is nearer (see :meth:`_headroom`),
           measured from the connection power the reference implies, which off the kink is the planned connection power.
-          So the device holds the connection at its planned power against deviations towards the kink, and keeps it within the site capacities against deviations away from it,
-          letting pass what crosses neither.
-          The headroom is a distance at the connection, the same for every device of the chain, so each device absorbs what is still beyond it after the devices before it.
+          So the device lets pass every deviation that keeps the connection between its neighbouring kinks, where the cost of the connection is linear and absorbing gains nothing,
+          and absorbs what would cross one.
+          The headroom is a distance at the connection, the same for every device of the chain, so each device absorbs what is still beyond it after the devices before it;
+          its band limits what it can do, and the chain passes the rest on.
           A device that has no room to move against a deviation it reacts to gets react 0, and a device with react 0 gets ``(0, 0)``.
 
         All values are in MW (consumption positive).
@@ -4295,11 +4294,9 @@ class StorageScheduler(MetaStorageScheduler):
         # Not yet exposed through the public schema: the flex-context key `retrigger_on_band_exit` (default True).
         retrigger_on_band_exit = bool(flex_context.get("retrigger_on_band_exit", True))
 
-        # Each device's full band (narrowed by its stock, and its reach regardless of its stock), and whether it can react at all.
+        # Each device's full band (narrowed by its stock), and whether it can react at all.
         device_ranges: dict[int, list[list[tuple[float, float]]]] = {}
-        device_reach: dict[int, list[list[tuple[float, float]]]] = {}
         can_react: dict[int, bool] = {}
-        device_directions: dict[int, set[str]] = {}
         for d in range(num_flexible):
             device_model = device_models[d] if d < len(device_models) else {}
             # Not yet exposed through the public schema: the flex-model keys `reaction_directions`
@@ -4307,12 +4304,11 @@ class StorageScheduler(MetaStorageScheduler):
             directions = set(
                 device_model.get("reaction_directions") or REACTION_DIRECTIONS
             )
-            device_directions[d] = directions
             reaction_time = device_model.get("reaction_time") or timedelta(0)
             can_react[d] = (
                 bool(device_model.get("react")) and reaction_time <= resolution
             )
-            device_ranges[d], device_reach[d] = self._device_band_ranges(
+            device_ranges[d] = self._device_band_ranges(
                 d,
                 ems_schedule,
                 device_constraints,
@@ -4355,35 +4351,16 @@ class StorageScheduler(MetaStorageScheduler):
             for c, caps in site_capacities.items()
         }
 
-        # Per device and slot, the kink to hold: the capacity where the plan sits on it, else the price kink,
-        # taking the first whose balancing power (what the reacting devices would need to balance the connection there) lies within what this device could reach regardless of its stock;
-        # NaN where none does.
-        intended: dict[int, np.ndarray] = {}
-        for d in range(num_flexible):
-            commodity = device_commodity[d]
-            kinks = (
-                capacity_kink.get(commodity, np.full(n, np.nan)),
-                price_kink.get(commodity, np.full(n, np.nan)),
+        # Per commodity and slot, the kink to hold: the capacity where the plan sits on it, else the price kink; NaN where there is none.
+        # It is the same for every reacting device: a device's band limits what it can do, and the chain passes the rest on.
+        intended = {
+            c: np.where(
+                np.isnan(capacity_kink.get(c, np.full(n, np.nan))),
+                price_kink.get(c, np.full(n, np.nan)),
+                capacity_kink.get(c, np.full(n, np.nan)),
             )
-            uncontrolled_plan = planned_net.get(
-                commodity, np.zeros(n)
-            ) - reacting_plan.get(commodity, np.zeros(n))
-            intended[d] = np.array(
-                [
-                    next(
-                        (
-                            kink[t]
-                            for kink in kinks
-                            if not np.isnan(kink[t])
-                            and device_reach[d][t][0][0] - tolerance
-                            <= kink[t] - uncontrolled_plan[t]
-                            <= device_reach[d][t][-1][1] + tolerance
-                        ),
-                        np.nan,
-                    )
-                    for t in range(n)
-                ]
-            )
+            for c in commodity_to_devices
+        }
 
         entries = []
         for d in range(num_flexible):
@@ -4411,7 +4388,7 @@ class StorageScheduler(MetaStorageScheduler):
                     bands.append([(float(p[t]), float(p[t]))])
                     headrooms.append((0.0, 0.0))
                     continue
-                intended_power = intended[d][t]
+                intended_power = intended[commodity][t]
                 connection_power = planned_net[commodity][t]
                 mode_shaped_miss = False
                 at_kink = False
@@ -4439,7 +4416,6 @@ class StorageScheduler(MetaStorageScheduler):
                 low, high = self._headroom(
                     connection_power + reference[t] - forecast[t],
                     kinks[1][t],
-                    not np.isnan(intended_power),
                     upper_capacity[commodity][t],
                     lower_capacity[commodity][t],
                     tolerance,

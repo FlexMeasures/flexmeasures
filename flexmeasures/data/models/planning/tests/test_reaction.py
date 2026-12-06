@@ -460,11 +460,13 @@ def test_mode_shaped_plan_is_balanced_at_its_miss(app, db):
 
 
 def test_miss_beyond_the_dead_zone_is_not_classified(app, db):
-    """A device at its capacity while the house still exports cannot reach the price kink, so it does not react.
+    """A device at its capacity while the house still exports misses the price kink not because of its modes, so it reacts against the forecast.
 
     With 5 kW of surplus sun, the battery charges its full 2 kW to serve the second slot's load,
-    leaving 3 kW of export: balancing the connection would take 5 kW, beyond the device's 2 kW reach,
-    so the reference is the forecast and the band is just the plan.
+    leaving 3 kW of export: balancing the connection would take 5 kW, beyond the device's 2 kW range, not in a hole between its modes,
+    so the reference is the forecast.
+    The battery reacts with the headroom of the site, whatever it could reach itself:
+    a rise of the load beyond the 3 kW up to the price kink makes it charge less, and nothing short of the 100 kW export limit makes it charge more.
     """
     site, battery_power, load_sensor, price_fields, end = _build_site(
         db,
@@ -484,11 +486,19 @@ def test_miss_beyond_the_dead_zone_is_not_classified(app, db):
         flex_model=[_mode_battery(battery_power)],
     )[battery_power.id]["data"]
     np.testing.assert_allclose(data["p"].iloc[0], 0.002, atol=TOLERANCE, err_msg="plan")
-    assert data["react"].iloc[0] == 0
+    assert data["react"].iloc[0] == 1
     np.testing.assert_allclose(
         data["reference"].iloc[0], -0.005, atol=TOLERANCE, err_msg="forecast"
     )
-    np.testing.assert_allclose(data["band"].iloc[0], [(0.002, 0.002)], atol=TOLERANCE)
+    np.testing.assert_allclose(
+        data["band"].iloc[0], [(0, 0), (0.0014, 0.002)], atol=TOLERANCE
+    )
+    np.testing.assert_allclose(
+        data["headroom"].iloc[0], (-0.097, 0.003), atol=TOLERANCE
+    )
+    row = data.iloc[0]
+    assert _react(row, 0.002) == pytest.approx(0.002, abs=TOLERANCE), "within"
+    assert _react(row, 0.0035) == pytest.approx(0.0015, abs=TOLERANCE), "beyond"
 
 
 def _charger(sensor: Sensor, **extra) -> dict:
@@ -518,7 +528,7 @@ def test_clouds_where_sun_was_planned_with_a_target_this_evening(app, db):
     and the reference stays the forecast of -4.4 kW. The band lists every feasible range: idle and the charging range at first,
     then only the charging range with its lower bound rising as the (hard) target comes within reach,
     and in the last slot a single point, so the charger does not react there.
-    In the third slot, 1 kW of extra sun must be absorbed on top of the planned import: the client rule gives 6.0 kW.
+    In the third slot, the plan imports 0.6 kW, so of 1 kW of extra sun the charger lets 0.6 kW pass, up to the price kink, and absorbs the rest: the client rule gives 5.4 kW.
     """
     site, battery_power, load_sensor, price_fields, end = _build_site(
         db,
@@ -567,9 +577,11 @@ def test_clouds_where_sun_was_planned_with_a_target_this_evening(app, db):
     row = data.iloc[2]
     p, reference = row["p"], row["reference"]
     extra_sun = -0.0054
-    assert _react(row, extra_sun - reference) == pytest.approx(0.0060, abs=TOLERANCE)
+    # The third slot imports 0.6 kW, so the charger lets 0.6 kW of extra sun pass and absorbs the rest.
+    np.testing.assert_allclose(row["headroom"], (-0.0006, 0.0994), atol=TOLERANCE)
+    assert _react(row, extra_sun - reference) == pytest.approx(0.0054, abs=TOLERANCE)
     assert _react(row, -0.0044 - reference) == p
-    # The third slot imports, off the kink, so a cloud is not absorbed: the setpoint stays at the plan.
+    # A cloud pushes the connection away from the price kink, far from the site capacity: the setpoint stays at the plan.
     cloud = -0.0034
     assert _react(row, cloud - reference) == pytest.approx(0.0050, abs=TOLERANCE)
 
@@ -654,8 +666,8 @@ def test_negative_feed_in_without_a_forecast(app, db):
     """Without any uncontrolled device the reference is 0.0, and a negative feed-in price puts the price kink at zero.
 
     Paid to consume, the charger fills its 4.4 kWh in the first slot (4.4 kW, within its 1.4 to 7.4 kW range) and idles in the second.
-    In the first slot the plan imports 4.4 kW, off the kink, so the charger absorbs every deviation towards the kink (headroom 0 below),
-    but the full stock leaves no room to charge more, so extra production leaves the setpoint at the plan;
+    In the first slot the plan imports 4.4 kW, off the kink, so the charger lets extra production pass down to the price kink, 4.4 kW below,
+    and the full stock leaves it no room to charge more beyond that;
     a rise of the load is let pass up to the site capacity, 95.6 kW above the plan, and only beyond it would the charger charge less.
     In the second slot its range is a point, so it does not react there.
     """
@@ -686,7 +698,7 @@ def test_negative_feed_in_without_a_forecast(app, db):
     )
     np.testing.assert_allclose(data["band"].iloc[1], [(0, 0)], atol=TOLERANCE)
     np.testing.assert_allclose(
-        data["headroom"].tolist(), [(0, 0.0956), (0, 0)], atol=TOLERANCE
+        data["headroom"].tolist(), [(-0.0044, 0.0956), (0, 0)], atol=TOLERANCE
     )
     _assert_bands_are_well_formed(data)
     row = data.iloc[0]
@@ -763,7 +775,7 @@ def test_plan_just_below_the_fuse_defends_the_fuse(app, db):
     Balancing the connection at the fuse would take 7.75 kW, beyond the charger's reach, but balancing it at zero takes 2 kW:
     the first slot holds the price kink, against the forecast, and its plan imports 5.4 kW, off the kink and at the charger's limit.
     The charger cannot charge more, but the target still lets it give up 1.8 kW, and the fuse is 0.35 kW above the plan:
-    the slot reacts with every range the target leaves feasible, with headroom 0 below (towards the kink) and 0.35 kW above (to the fuse),
+    the slot reacts with every range the target leaves feasible, with a headroom of 5.4 kW below (to the price kink) and 0.35 kW above (to the fuse),
     so 0.5 kW less sun than forecast lowers the setpoint by the 0.15 kW beyond the headroom, to 7.25 kW, holding the connection at the fuse instead of blowing it,
     and 0.3 kW less sun stays within the headroom and leaves the plan alone.
     The second slot's range is pinned by the target, so it does not react.
@@ -803,7 +815,7 @@ def test_plan_just_below_the_fuse_defends_the_fuse(app, db):
     np.testing.assert_allclose(data["band"].iloc[0], [(0.0056, 0.0074)], atol=TOLERANCE)
     np.testing.assert_allclose(data["band"].iloc[1], [(0.0056, 0.0056)], atol=TOLERANCE)
     np.testing.assert_allclose(
-        data["headroom"].tolist(), [(0, 0.00035), (0, 0)], atol=TOLERANCE
+        data["headroom"].tolist(), [(-0.0054, 0.00035), (0, 0)], atol=TOLERANCE
     )
     _assert_bands_are_well_formed(data)
 
@@ -822,7 +834,7 @@ def test_off_the_kink_at_the_power_limit_follows_the_plan(app, db):
     Absorbing clouds in the first slot would cut charging, to be bought back later at a higher price,
     and absorbing extra sun would take charging beyond the charger's limit.
     So the charger reacts (react 1, with every range the target leaves feasible), but its headroom lets clouds pass up to the 100 kW site capacity, 94.6 kW above the plan,
-    and extra sun, which it would absorb, finds no room above the plan: a cloud and extra sun both leave the setpoint at 7.4 kW.
+    and extra sun down to the price kink, 5.4 kW below it; beyond that, it finds no room above the plan: a cloud and extra sun both leave the setpoint at 7.4 kW.
     """
     site, battery_power, load_sensor, price_fields, end = _build_site(
         db,
@@ -855,7 +867,7 @@ def test_off_the_kink_at_the_power_limit_follows_the_plan(app, db):
     np.testing.assert_allclose(data["react"], [1, 0], err_msg="react")
     np.testing.assert_allclose(data["band"].iloc[0], [(0.0056, 0.0074)], atol=TOLERANCE)
     np.testing.assert_allclose(
-        data["headroom"].iloc[0], (0, 0.0946), atol=TOLERANCE, err_msg="headroom"
+        data["headroom"].iloc[0], (-0.0054, 0.0946), atol=TOLERANCE, err_msg="headroom"
     )
     _assert_bands_are_well_formed(data)
 
@@ -867,14 +879,14 @@ def test_off_the_kink_at_the_power_limit_follows_the_plan(app, db):
     assert _react(row, extra_sun - reference) == pytest.approx(0.0074, abs=TOLERANCE)
 
 
-def test_off_the_kink_importing_absorbs_towards_the_kink(app, db):
-    """A charger inside its range while importing, with feed-in below import, absorbs extra sun but follows the plan against clouds.
+def test_off_the_kink_importing_absorbs_what_crosses_the_kink(app, db):
+    """A charger inside its range while importing, with feed-in below import, absorbs only the extra sun that would make the site export, and follows the plan against clouds.
 
     The charger (idle or 1.4 to 7.4 kW) meets 2 kW of surplus sun in each of two hourly slots and must hold 6 kWh after them.
     Import is cheaper in the first hour, so it charges 4 kW then, importing 2 kW, and absorbs just the sun in the second hour.
     The first slot is off the kink: its band keeps every range the target leaves feasible, idle and [1.4, 7.4] kW,
-    and its headroom is 0 towards the kink and the 98 kW up to the site capacity away from it:
-    1 kW of extra sun raises the setpoint to 5 kW, and a 1 kW cloud leaves it at 4 kW.
+    and its headroom is the 2 kW down to the price kink and the 98 kW up to the site capacity:
+    1 kW of extra sun leaves the setpoint at 4 kW, 3 kW of extra sun raise it to 5 kW, holding the connection at zero, and a 1 kW cloud leaves it at 4 kW.
     """
     site, battery_power, load_sensor, price_fields, end = _build_site(
         db,
@@ -912,28 +924,30 @@ def test_off_the_kink_importing_absorbs_towards_the_kink(app, db):
         data["band"].iloc[0], [(0, 0), (0.0014, 0.0074)], atol=TOLERANCE
     )
     np.testing.assert_allclose(
-        data["headroom"].iloc[0], (0, 0.098), atol=TOLERANCE, err_msg="headroom"
+        data["headroom"].iloc[0], (-0.002, 0.098), atol=TOLERANCE, err_msg="headroom"
     )
     _assert_bands_are_well_formed(data)
 
     row = data.iloc[0]
     reference = row["reference"]
     extra_sun = -0.003
-    assert _react(row, extra_sun - reference) == pytest.approx(0.005, abs=TOLERANCE)
+    assert _react(row, extra_sun - reference) == pytest.approx(0.004, abs=TOLERANCE)
+    more_sun = -0.005
+    assert _react(row, more_sun - reference) == pytest.approx(0.005, abs=TOLERANCE)
     cloud = -0.001
     assert _react(row, cloud - reference) == pytest.approx(0.004, abs=TOLERANCE)
     # Not a ratchet: the rule is fixed around the plan, so once the extra sun is gone the setpoint is the plan again.
     assert _react(row, reference - reference) == pytest.approx(0.004, abs=TOLERANCE)
 
 
-def test_off_the_kink_exporting_absorbs_towards_the_kink(app, db):
-    """A battery discharging while exporting, with feed-in below import, absorbs extra load but follows the plan against extra production.
+def test_off_the_kink_exporting_absorbs_what_crosses_the_kink(app, db):
+    """A battery discharging while exporting, with feed-in below import, absorbs only the extra load that would make the site import, and follows the plan against extra production.
 
     The battery starts with 8 kWh. Feed-in pays 90 in the first hour, and a 3 kW load meets an import price of 100 in the second,
     so the battery discharges 5 kW in the first slot, all exported, and serves the load with the remaining 3 kWh in the second.
     The first slot is off the kink: its band is [-8, 10] kW, where the empty battery caps it below,
-    and its headroom is 0 towards the kink and the 95 kW down to the site capacity away from it:
-    1 kW of extra load lowers the setpoint to -6 kW, and 1 kW of extra production leaves it at -5 kW.
+    and its headroom is the 5 kW up to the price kink and the 95 kW down to the site capacity:
+    1 kW of extra load leaves the setpoint at -5 kW, 6 kW of extra load lower it to -6 kW, and 1 kW of extra production leaves it at -5 kW.
     The second slot holds the connection at zero, so it is at the kink and keeps its full band.
     """
     site, battery_power, load_sensor, price_fields, end = _build_site(
@@ -962,14 +976,16 @@ def test_off_the_kink_exporting_absorbs_towards_the_kink(app, db):
     np.testing.assert_allclose(data["band"].iloc[0], [(-0.008, 0.010)], atol=TOLERANCE)
     np.testing.assert_allclose(data["band"].iloc[1], [(-0.003, 0.010)], atol=TOLERANCE)
     np.testing.assert_allclose(
-        data["headroom"].tolist(), [(-0.095, 0), (0, 0)], atol=TOLERANCE
+        data["headroom"].tolist(), [(-0.095, 0.005), (0, 0)], atol=TOLERANCE
     )
     _assert_bands_are_well_formed(data)
 
     row = data.iloc[0]
     reference = row["reference"]
     extra_load = 0.001
-    assert _react(row, extra_load - reference) == pytest.approx(-0.006, abs=TOLERANCE)
+    assert _react(row, extra_load - reference) == pytest.approx(-0.005, abs=TOLERANCE)
+    more_load = 0.006
+    assert _react(row, more_load - reference) == pytest.approx(-0.006, abs=TOLERANCE)
     extra_production = -0.001
     assert _react(row, extra_production - reference) == pytest.approx(
         -0.005, abs=TOLERANCE
@@ -986,7 +1002,7 @@ def test_off_the_kink_exporting_at_the_power_limit_follows_the_plan(app, db):
     Absorbing extra production would cut discharging, energy that then earns less later,
     and absorbing extra load would take discharging beyond the battery's limit.
     So the battery reacts, but its headroom lets extra production pass down to the site capacity, 90 kW below the plan in the first slot,
-    and extra load, which it would absorb, finds no room below the plan: extra production and extra load both leave the setpoint at -10 kW.
+    and extra load up to the price kink, 10 kW above it in the first slot; beyond that, it finds no room below the plan: extra production and extra load both leave the setpoint at -10 kW.
     """
     site, battery_power, load_sensor, price_fields, end = _build_site(
         db,
@@ -1012,7 +1028,7 @@ def test_off_the_kink_exporting_at_the_power_limit_follows_the_plan(app, db):
     np.testing.assert_allclose(data["band"].iloc[0], [(-0.010, 0)], atol=TOLERANCE)
     np.testing.assert_allclose(data["band"].iloc[1], [(-0.010, 0.010)], atol=TOLERANCE)
     np.testing.assert_allclose(
-        data["headroom"].tolist(), [(-0.090, 0), (-0.093, 0)], atol=TOLERANCE
+        data["headroom"].tolist(), [(-0.090, 0.010), (-0.093, 0.007)], atol=TOLERANCE
     )
     _assert_bands_are_well_formed(data)
 
@@ -1486,9 +1502,9 @@ def test_site_capacity_beyond_the_plan_is_defended_beyond_the_headroom(
     The first hour imports 12.5 kW minus the battery's discharge (see :func:`_site_near_its_import_limit`):
     with 6.137 kWh, the battery discharges 1.137 kW then, importing 11.363 kW, 637 W below the 12 kW limit;
     with 5.513 kWh, it discharges 0.513 kW, importing 11.987 kW, 13 W below it, outside the float tolerance.
-    The plan is off the price kink at zero, so the battery absorbs every deviation towards it (headroom 0 below),
-    and lets a rise of the load pass up to the limit (headroom 637 or 13 W above), absorbing only what lies beyond it, within its whole band.
-    A 2 kW rise of the uncontrolled load then takes the site to its limit and no further, and a 2 kW drop keeps the site at its planned import.
+    The plan is off the price kink at zero, so the battery lets a drop of the load pass down to it (the planned import below),
+    and a rise up to the limit (headroom 637 or 13 W above), absorbing only what lies beyond either, within its whole band.
+    A 2 kW rise of the uncontrolled load then takes the site to its limit and no further, and a 2 kW drop lowers its import by 2 kW.
     """
     site_power_capacity, flex_context_extra = SITE_IMPORT_LIMITS[limit]
     (battery,), rules = _site_near_its_import_limit(
@@ -1507,14 +1523,16 @@ def test_site_capacity_beyond_the_plan_is_defended_beyond_the_headroom(
     np.testing.assert_allclose(data["band"].iloc[0], [(-0.005, 0.005)], atol=TOLERANCE)
     planned_import = 0.0125 + plan_kw / 1000
     np.testing.assert_allclose(
-        data["headroom"].iloc[0], (0, 0.012 - planned_import), atol=TOLERANCE
+        data["headroom"].iloc[0],
+        (-planned_import, 0.012 - planned_import),
+        atol=TOLERANCE,
     )
     _assert_bands_are_well_formed(data)
 
     row = data.iloc[0]
     for deviation, expected_import in (
         (0.002, 0.012),
-        (-0.002, planned_import),
+        (-0.002, planned_import - 0.002),
         (0.0005, min(planned_import + 0.0005, 0.012)),
     ):
         (setpoint,) = _apply_the_chain([row], deviation)
@@ -1537,7 +1555,7 @@ def test_far_site_capacity_is_defended_only_beyond_its_distance(
 
     The battery discharges 1.137 kW in the first hour, importing 11.363 kW (see :func:`_site_near_its_import_limit`).
     A limit of 16 kW is 4.637 kW away, beyond the 3.863 kW the battery could still discharge, and one of 100 kW is 88.637 kW away.
-    The battery gets its whole band and react 1, with headroom 0 towards the kink and the limit's distance away from it:
+    The battery gets its whole band and react 1, with the 11.363 kW to the price kink as headroom below and the limit's distance above:
     a 2 kW rise of the load leaves the battery at its plan, and only a rise beyond the limit's distance makes it discharge more.
     """
     (battery,), rules = _site_near_its_import_limit(
@@ -1552,7 +1570,7 @@ def test_far_site_capacity_is_defended_only_beyond_its_distance(
     np.testing.assert_allclose(data["react"].iloc[0], 1, err_msg="react")
     np.testing.assert_allclose(data["band"].iloc[0], [(-0.005, 0.005)], atol=TOLERANCE)
     np.testing.assert_allclose(
-        data["headroom"].iloc[0], (0, headroom_kw / 1000), atol=TOLERANCE
+        data["headroom"].iloc[0], (-0.011363, headroom_kw / 1000), atol=TOLERANCE
     )
     _assert_bands_are_well_formed(data)
 
@@ -1569,7 +1587,7 @@ def test_site_capacity_is_defended_by_a_chain(app, db, limit):
 
     The first battery holds 6.137 kWh and the second 5 kWh (see :func:`_site_near_its_import_limit`):
     both discharge 5 kW into the dearer second hour, so only the first discharges in the first hour, 1.137 kW, importing 11.363 kW.
-    Both get their whole band and the same headroom, 637 W up to the 12 kW limit.
+    Both get their whole band and the same headroom, 11.363 kW down to the price kink and 637 W up to the 12 kW limit.
     A 5 kW rise of the uncontrolled load lies 4.363 kW beyond the headroom: it takes the first battery to its -5 kW end, absorbing 3.863 kW,
     and the second gets the rest of the deviation, of which the 0.5 kW beyond the headroom it absorbs, so the site imports 12 kW, at the limit.
     A 0.5 kW rise stays within the headroom, so neither battery moves.
@@ -1589,7 +1607,9 @@ def test_site_capacity_is_defended_by_a_chain(app, db, limit):
     np.testing.assert_allclose([row["react"] for row in rows], [1, 1])
     for row in rows:
         np.testing.assert_allclose(row["band"], [(-0.005, 0.005)], atol=TOLERANCE)
-        np.testing.assert_allclose(row["headroom"], (0, 0.000637), atol=TOLERANCE)
+        np.testing.assert_allclose(
+            row["headroom"], (-0.011363, 0.000637), atol=TOLERANCE
+        )
 
     setpoints = _apply_the_chain(rows, 0.005)
     np.testing.assert_allclose(setpoints, [-0.005, -0.0005], atol=TOLERANCE)
@@ -1607,9 +1627,7 @@ def test_site_capacity_beyond_each_battery_is_defended_by_the_chain(app, db, lim
     A 1.5 kW battery holds 2.637 kWh and a 0.5 kW battery 0.5 kWh (see :func:`_site_near_its_import_limit`):
     both discharge at their limit into the dearer second hour, so only the first discharges in the first hour, 1.137 kW, importing 11.363 kW.
     The 12 kW limit is 0.637 kW away, more than either battery could still discharge (0.363 and 0.5 kW), but less than both together (0.863 kW).
-    Both get the same headroom up to the limit.
-    Balancing the connection at the price kink would take more than the second battery's reach, so it does not react towards the kink (no lower headroom),
-    where the first absorbs every deviation (headroom 0 below).
+    Both get the same headroom, down to the price kink and up to the limit, whatever each could reach itself.
     A 1.2 kW rise of the uncontrolled load lies 0.563 kW beyond the headroom: it takes the first battery to its -1.5 kW end, absorbing 0.363 kW,
     and the second absorbs the remaining 0.2 kW, so the site imports 12 kW, at the limit.
     """
@@ -1629,8 +1647,10 @@ def test_site_capacity_beyond_each_battery_is_defended_by_the_chain(app, db, lim
     np.testing.assert_allclose([row["react"] for row in rows], [1, 1])
     np.testing.assert_allclose(rows[0]["band"], [(-0.0015, 0.0015)], atol=TOLERANCE)
     np.testing.assert_allclose(rows[1]["band"], [(-0.0005, 0.0005)], atol=TOLERANCE)
-    np.testing.assert_allclose(rows[0]["headroom"], (0, 0.000637), atol=TOLERANCE)
-    np.testing.assert_allclose(rows[1]["headroom"], (-np.inf, 0.000637), atol=TOLERANCE)
+    for row in rows:
+        np.testing.assert_allclose(
+            row["headroom"], (-0.011363, 0.000637), atol=TOLERANCE
+        )
 
     setpoints = _apply_the_chain(rows, 0.0012)
     np.testing.assert_allclose(setpoints, [-0.0015, -0.0002], atol=TOLERANCE)
@@ -1653,7 +1673,7 @@ def test_site_capacity_is_defended_without_a_price_kink(
     """Where feed-in pays as much as import, there is no price kink, and the site capacities on both sides set the headroom.
 
     The battery discharges 1.137 kW in the first hour, importing 11.363 kW (see :func:`_site_near_its_import_limit`),
-    now with feed-in priced like import (100 and 101 EUR/MWh), so no kink is within its reach.
+    now with feed-in priced like import (100 and 101 EUR/MWh), so there is no price kink.
     It reacts with its whole band against the forecast, letting pass every deviation that keeps the connection within the site capacities:
     the import limit above (12 kW, 0.637 kW away, or 100 kW) and the export limit below (the 17 kW site power capacity, or the 12 or 100 kW one).
     A 2 kW rise of the uncontrolled load takes the site up to a 12 kW limit and no further, or leaves the battery at its plan with the limit far away,
@@ -1720,35 +1740,36 @@ def test_big_battery_lets_a_far_site_capacity_pass(app, db):
 
 
 @pytest.mark.parametrize(
-    "connection_power, price_kink, kink_within_reach, expected",
+    "connection_power, price_kink, expected",
     [
-        # Above the price kink: 0 towards it (below), the distance to the upper capacity away from it.
-        (5, 0, True, (0, 7)),
-        # Above a kink out of reach: never towards it.
-        (5, 0, False, (-np.inf, 7)),
-        # Below the price kink: 0 towards it (above), the distance to the lower capacity away from it.
-        (-5, 0, True, (-5, 0)),
-        (-5, 0, False, (-5, np.inf)),
+        # Above the price kink: the price kink is the nearest kink below, the upper capacity the nearest above.
+        (5, 0, (-5, 7)),
+        # Below the price kink: the lower capacity is nearer than the price kink is far.
+        (-5, 0, (-5, 5)),
+        # A price kink beyond the capacity on its side: the capacity is nearer.
+        (5, 20, (-15, 7)),
         # Without a price kink: the distances to both capacities.
-        (5, np.nan, False, (-15, 7)),
+        (5, np.nan, (-15, 7)),
         # A plan beyond a capacity (a planned breach) has no headroom left towards it.
-        (13, np.nan, False, (-23, 0)),
+        (13, np.nan, (-23, 0)),
+        # On the price kink, nothing passes.
+        (0, 0, (0, 0)),
     ],
 )
-def test_headroom_per_side(connection_power, price_kink, kink_within_reach, expected):
-    """The headroom per side, from a connection power, the price kink and site capacities of 12 (above) and -10 (below)."""
+def test_headroom_per_side(connection_power, price_kink, expected):
+    """The headroom per side is the distance to the nearest kink that way, with site capacities of 12 (above) and -10 (below)."""
     assert StorageScheduler._headroom(
-        connection_power, price_kink, kink_within_reach, 12, -10, TOLERANCE
+        connection_power, price_kink, 12, -10, TOLERANCE
     ) == pytest.approx(expected)
 
 
 def test_headroom_without_capacities():
-    """Without a site capacity on a side, the device never reacts that way, unless the price kink lies there."""
-    assert StorageScheduler._headroom(5, np.nan, False, np.nan, np.nan, TOLERANCE) == (
+    """Without a kink on a side, the device never reacts that way."""
+    assert StorageScheduler._headroom(5, np.nan, np.nan, np.nan, TOLERANCE) == (
         -np.inf,
         np.inf,
     )
-    assert StorageScheduler._headroom(5, 0, True, np.nan, np.nan, TOLERANCE) == (
-        0,
+    assert StorageScheduler._headroom(5, 0, np.nan, np.nan, TOLERANCE) == (
+        -5,
         np.inf,
     )
