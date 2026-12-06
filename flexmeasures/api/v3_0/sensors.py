@@ -1564,7 +1564,8 @@ class SensorAPI(FlaskView):
                                 The range [low, high] of deviations from the balance point that the device lets pass, with low <= 0 <= high; the device absorbs only the part of a deviation outside it.
                                 A side is null where the device never reacts that way.
                                 On the kink (the plan's connection power is at the kink, the plan's miss is shaped by operation modes, or a capacity binds), it is [0, 0], so the device absorbs every deviation.
-                                Off the kink, it is 0 towards a price kink within the device's reach, and the distance from the planned connection power to the nearest site capacity (hard or breach-priced) away from it, or on both sides where there is no price kink, null without such a capacity.
+                                Off the kink, each side is the distance from the planned connection power to the nearest kink in that direction, the price kink or a site capacity (hard or breach-priced), whichever is nearer, null without one.
+                                A deviation within the headroom is not absorbed, so it causes no drift and no retrigger.
                                 It is a distance at the connection, so it is the same for each reacting device of the site, each absorbing what lies beyond it after the devices before it.
                                 A device with react 0 gets [0, 0]. A client that finds no headroom should use [0, 0].
                               items:

@@ -553,17 +553,19 @@ The band only reflects the device's own limits (its power capacity, operation mo
 the headroom says which deviations the device reacts to.
 The react share is ``1`` where the device has room in its band to move against a deviation it reacts to, and ``0`` elsewhere, with a band of just the scheduled value and a headroom of ``[0, 0]``.
 On the kink, the headroom is ``[0, 0]``: the device absorbs every deviation, within its band.
-This holds where the price kink is within the device's reach (the production price is below the consumption price or at or below zero, and the device could reach the power that balances the connection there) and the plan sits on it,
+This holds where the plan sits on the price kink (the production price is below the consumption price or at or below zero),
 where the plan's miss is shaped by operation modes (the headroom then stands around the balance point the reference stands for),
 and where a site capacity binds (hard or breach-priced).
 A reacting slot is off the kink when the plan's connection power is not at the kink, the plan's miss is not shaped by operation modes, and no capacity binds.
-Off the kink, the headroom is 0 towards the price kink, so the device absorbs deviations that would push the connection towards and across the kink (or none, if the kink is out of the device's reach),
-and away from the price kink it is the distance from the plan's connection power to the nearest site capacity on that side (hard, or breach-priced like ``site-consumption-capacity`` and ``site-production-capacity``),
-so the device lets deviations away from the kink pass until they would cross that capacity, and absorbs only what lies beyond it.
-Where there is no site capacity on that side, the headroom side is ``null``, and the device never reacts that way.
-Where there is no price kink at all (the production price equals the consumption price, above zero) and no site capacity binds, both sides of the headroom are the distances to the site capacities.
-Since the headroom is a distance at the connection, it is the same for every reacting device of the site (except a ``null`` towards a price kink out of one device's reach),
-so a chain of devices absorbs together exactly what would cross the capacity, as far as their bands allow.
+Off the kink, each side of the headroom is the distance from the plan's connection power to the nearest kink in that direction:
+the price kink, where it lies on that side, or the nearest site capacity on that side (hard, or breach-priced like ``site-consumption-capacity`` and ``site-production-capacity``), whichever is nearer.
+Between two neighbouring kinks the cost of the connection is linear, so absorbing a deviation there gains nothing;
+the device lets it pass, and absorbs only the part that would cross a kink.
+Where there is no kink on a side, the headroom side is ``null``, and the device never reacts that way.
+The headroom is a distance at the connection, the same for every reacting device of the site, whatever each device could reach itself:
+a device's band limits what it can do, and the devices after it take the rest, so a chain of devices absorbs together exactly what would cross a kink, as far as their bands allow.
+A device keeps react ``1`` however large its headroom is.
+A deviation within the headroom is not absorbed, so it causes no drift and no retrigger.
 
 The rules are computed at the scheduling resolution.
 A sensor with a coarser resolution keeps a slot's rule only where the rules of all its sub-slots agree (the same react share, the same reference, identical bands and identical headrooms) and the served value lies within that band;
@@ -573,7 +575,6 @@ Absorbing a deviation costs the device energy (or adds energy) that nothing in t
 so a controller that follows the rules must trigger a new schedule after absorbing:
 once the state of charge has drifted by a set amount from the plan, and in any case before a target.
 Likewise, when a reaction leaves the band, trigger a new schedule.
-A deviation the headroom lets pass costs the device nothing, so it causes no drift and no retrigger.
 
 The rules live in the scheduling job's meta data, and so expire with the job.
 Reading the rules of a schedule from sensor data, after the job has expired, is not supported yet.
