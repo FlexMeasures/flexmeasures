@@ -1203,8 +1203,9 @@ def test_trigger_and_get_schedule_with_reaction(
     """The GET schedule payload gains per-slot "reaction" objects when the flex-model sets ``react``,
     and is exactly today's payload otherwise.
 
-    The reaction objects describe the rule ``setpoint = clip(p - react * (m_uncontrolled - reference), band)``,
-    in the same unit and sign convention as the schedule values, with the band as a list of [min, max] ranges.
+    The reaction objects describe the rule ``setpoint = clip(p - react * excess, band)``,
+    with ``excess`` the part of the deviation ``m_uncontrolled - reference`` outside the headroom,
+    in the same unit and sign convention as the schedule values, with the band as a list of [min, max] ranges and the headroom as one [low, high] pair.
     """
     price_sensor_id = add_market_prices_fresh_db["epex_da"].id
     sensor = (
@@ -1258,7 +1259,10 @@ def test_trigger_and_get_schedule_with_reaction(
     assert schedule["values"] == schedule_without["values"]
     assert len(response_objects) == len(schedule["values"])
     for value, response_object in zip(schedule["values"], response_objects):
-        assert set(response_object.keys()) == {"reference", "react", "band"}
+        assert set(response_object.keys()) == {"reference", "react", "band", "headroom"}
+        # The headroom holds zero, and a side is null only where the device never reacts that way.
+        low, high = response_object["headroom"]
+        assert (low is None or low <= 0) and (high is None or high >= 0)
         assert response_object["react"] in (0, 1)
         # Nothing uncontrolled is scheduled alongside the battery, so the reference is 0 (not null).
         assert response_object["reference"] == 0

@@ -133,13 +133,16 @@ def _build_reaction_response(
 
     The rules are stored at the scheduling resolution, while the values are served at the sensor's resolution.
     Per served slot, the rules whose slots overlap it are gathered.
-    Where they all agree (the same react share, the same reference and identical bands) and the served value lies within that band,
+    Where they all agree (the same react share, the same reference, identical bands and identical headrooms) and the served value lies within that band,
     that rule is served, with any band side within the rounding tolerance of the served value set to that value,
-    so the served value lies in its band exactly (a react-0 band becomes ``[v, v]``, a one-sided band starts at ``v``); otherwise the slot gets react 0, the mean of the gathered references, and the served value as its band,
+    so the served value lies in its band exactly (a react-0 band becomes ``[v, v]``, a one-sided band starts at ``v``); otherwise the slot gets react 0, the mean of the gathered references, the served value as its band, and a headroom of ``[0, 0]``,
     since a mean of sub-slot plans has no single band to move within.
     A sensor finer than the scheduling resolution gathers one rule per served slot, so only the band check applies.
-    Power values are converted from the stored unit to the unit of the served values, with their sign convention.
+    Power values are converted from the stored unit to the unit of the served values, with their sign convention;
+    a production-positive convention swaps the sides of each band range and of the headroom.
     Every value is a finite number: the scheduler requires a power capacity for each device, so each band side is bounded.
+    The only exception is a headroom side where the device never reacts, which is ``None`` (JSON null).
+    Rules stored without a headroom get ``[0, 0]``, under which the device absorbs every deviation, as before the headroom existed.
 
     :param reaction_meta:  Reaction rules of one device, as stored in the job meta.
     :param values:         The served schedule values, indexed by slot start.
@@ -161,6 +164,12 @@ def _build_reaction_response(
             "react": reaction_meta["react"],
             "reference": reaction_meta["reference"],
             "band": pd.Series(reaction_meta["band"], index=rule_index, dtype=object),
+            "headroom": pd.Series(
+                reaction_meta.get("headroom")
+                or [[0.0, 0.0]] * len(reaction_meta["react"]),
+                index=rule_index,
+                dtype=object,
+            ),
         },
         index=rule_index,
     )
@@ -181,6 +190,17 @@ def _build_reaction_response(
                 )
         return [sign * float(value) for value in converted]
 
+    def convert_headroom(
+        headroom: list[float | None], slot: pd.Timestamp
+    ) -> list[float | None]:
+        """Convert a headroom ``[low, high]`` to the served unit and sign, keeping a side without a limit as ``None``."""
+        low, high = (
+            None if side is None else convert([side], slot)[0] + 0.0
+            for side in headroom
+        )
+        # A production-positive sign convention swaps the sides.
+        return [low, high] if sign > 0 else [high, low]
+
     response_objects = []
     for slot, value in values.items():
         # The scheduler rounds the stored plan (to 6 decimals in the sensor's unit), while the rules keep full precision,
@@ -200,6 +220,7 @@ def _build_reaction_response(
             bool((window["react"] == first["react"]).all())
             and bool(np.allclose(window["reference"], first["reference"]))
             and all(band == first["band"] for band in window["band"])
+            and all(headroom == first["headroom"] for headroom in window["headroom"])
         )
         if agree:
             # A production-positive sign convention swaps the sides.
@@ -220,6 +241,7 @@ def _build_reaction_response(
                         "reference": convert([first["reference"]], slot)[0],
                         "react": float(first["react"]),
                         "band": band,
+                        "headroom": convert_headroom(first["headroom"], slot),
                     }
                 )
                 continue
@@ -228,6 +250,7 @@ def _build_reaction_response(
                 "reference": convert([float(window["reference"].mean())], slot)[0],
                 "react": 0.0,
                 "band": [[float(value), float(value)]],
+                "headroom": [0.0, 0.0],
             }
         )
     return response_objects
@@ -1510,11 +1533,11 @@ class SensorAPI(FlaskView):
                           Per-slot reaction rules, only present when the device's flex-model set ``react`` to true.
                           Each object corresponds to one schedule value and describes how the device should react locally to a deviation at the connection.
                           The price kink is the bend in the cost of the connection as a function of its net power, at 0 kW where importing costs the consumption price and exporting earns only the lower production price, or at a capacity that binds; the plan sits there, so a deviation there is best absorbed by the device.
-                          The client evaluates ``setpoint = clip(p - react * (m_uncontrolled - reference), band)``, with ``p`` the scheduled value and ``m_uncontrolled = meter - sum of the reacting devices' power``;
-                          ``m_uncontrolled - reference`` is the deviation from the balance point.
+                          The client evaluates ``setpoint = clip(p - react * excess, band)``, with ``p`` the scheduled value, ``m_uncontrolled = meter - sum of the reacting devices' power``,
+                          ``m_uncontrolled - reference`` the deviation from the balance point, and ``excess`` the part of that deviation outside the headroom: ``excess = deviation - clip(deviation, low, high)``.
                           Absorbing a deviation costs the device energy that nothing in the rules makes up for, so a controller following the rules must trigger a new schedule after absorbing, once the state of charge has drifted by a set amount from the plan, and in any case before a target.
-                          On a sensor coarser than the scheduling resolution, a slot whose sub-slot rules disagree, or whose value lies outside their band, gets react 0, the mean of the sub-slot references, and the value as its band.
-                          Values share the schedule's unit and sign convention, and every value is a finite number.
+                          On a sensor coarser than the scheduling resolution, a slot whose sub-slot rules disagree, or whose value lies outside their band, gets react 0, the mean of the sub-slot references, the value as its band, and a headroom of [0, 0].
+                          Values share the schedule's unit and sign convention, and every value is a finite number, except a headroom side that is null.
                         items:
                           type: object
                           properties:
@@ -1523,20 +1546,32 @@ class SensorAPI(FlaskView):
                               description: The uncontrolled power the plan is balanced against. Usually the uncontrolled forecast the plan assumed; where a device's operation modes make the plan miss the price kink, the balance point, being the forecast shifted by the plan's miss (the negative of the planned device power where the plan holds the connection at zero, the capacity minus the planned device power where a capacity binds).
                             react:
                               type: number
-                              description: The share of the deviation from the balance point the device absorbs, from 0 (follow the plan) to 1 (absorb it one to one); 1 where the price kink is within the device's reach and its band is more than a single point. In a slot where the operation modes shape the plan, the deviation is non-zero even for a house exactly as forecast, and rounding the setpoint into the band brings it back to the plan. This version emits 0 or 1, shares in between are reserved for a later version.
+                              description: The share of the excess (the part of the deviation from the balance point outside the headroom) the device absorbs, from 0 (follow the plan) to 1 (absorb it one to one); 1 where the device has room in its band to move against a deviation it reacts to. In a slot where the operation modes shape the plan, the deviation is non-zero even for a house exactly as forecast, and rounding the setpoint into the band brings it back to the plan. This version emits 0 or 1, shares in between are reserved for a later version.
                             band:
                               type: array
                               description: |
                                 The power ranges the device may move within during this slot, as [min, max] pairs, being every range the plan leaves feasible, narrowed by the device's state-of-charge limits, hard and soft alike.
                                 Whether and when the device changes mode is the controller's policy; a reacting device rounds a value in a hole between two ranges to the edge on the side of its current mode.
-                                Off the kink (the plan's connection power is not at the kink, the plan's miss is not shaped by operation modes, and no capacity binds), the band only extends from the plan to the side that absorbs deviations towards the kink,
-                                so the device absorbs deviations that would push the connection across the kink, and follows the plan against deviations that push it further away.
-                                A deviation away from the kink then leaves a residual outside the band, which a controller may treat as a reason to re-plan (an expected band exit, not a failed rule).
-                                A band of a single point gives react 0, and a device with react 0 gets the single range [p, p].
+                                The band says where the device may move; the headroom says which deviations it reacts to.
+                                A device with react 0 gets the single range [p, p].
                               items:
                                 type: array
                                 items:
                                   type: number
+                            headroom:
+                              type: array
+                              description: |
+                                The range [low, high] of deviations from the balance point that the device lets pass, with low <= 0 <= high; the device absorbs only the part of a deviation outside it.
+                                A side is null where the device never reacts that way.
+                                On the kink (the plan's connection power is at the kink, the plan's miss is shaped by operation modes, or a capacity binds), it is [0, 0], so the device absorbs every deviation.
+                                Off the kink, it is 0 towards a price kink within the device's reach, and the distance from the planned connection power to the nearest site capacity (hard or breach-priced) away from it, or on both sides where there is no price kink, null without such a capacity.
+                                It is a distance at the connection, so it is the same for each reacting device of the site, each absorbing what lies beyond it after the devices before it.
+                                A device with react 0 gets [0, 0]. A client that finds no headroom should use [0, 0].
+                              items:
+                                type: number
+                                nullable: true
+                              minItems: 2
+                              maxItems: 2
 
                       status:
                         type: string
