@@ -25,6 +25,7 @@ class SchedulingJobResult:
         and ``"num-recorded-beliefs"`` (those recorded, which leaves out beliefs that repeat what is already on record or have no value).
       - On a dry run, nothing is recorded, so each entry's ``"num-recorded-beliefs"`` is 0.
     - ``num-beliefs``: Total number of beliefs (scheduled values) computed, i.e. the total of ``"num-computed-beliefs"`` across ``outputs``.
+    - ``reaction-sensors``: Only when a device set ``react``: the power sensor IDs of the devices that got reaction rules, in the order in which they react in series.
 
     **Important:** ``soc-targets`` (hard constraints) are never included since they are strictly enforced by the scheduler.
     Only hard constraint failures cause job failure.

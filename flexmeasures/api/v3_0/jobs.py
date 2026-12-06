@@ -120,6 +120,9 @@ class JobAPI(FlaskView):
             the ``sensor`` (its ID), the number of beliefs (scheduled values) the scheduler computed for it (``num-computed-beliefs``),
             and the number recorded in the database (``num-recorded-beliefs``), which leaves out beliefs that were already on record or had no value.
             The ``num-beliefs`` field holds the total of ``num-computed-beliefs`` across ``outputs``.
+            Where a device's flex-model set ``react``, the ``reaction-sensors`` field lists the power sensors of the devices that got reaction rules,
+            in the order in which they react in series:
+            a client subtracts the power of each of them from the meter, and fetches their rules from the sensor schedule endpoint.
 
             For a finished reporting job, ``result`` is an object holding the same ``outputs`` field, with one entry per output sensor of the report.
           security:
@@ -164,6 +167,7 @@ class JobAPI(FlaskView):
                           Its ``outputs`` field lists, per sensor the schedule records on, the ``sensor`` (its ID),
                           ``num-computed-beliefs`` and ``num-recorded-beliefs``,
                           and its ``num-beliefs`` field holds the total of ``num-computed-beliefs`` across ``outputs``.
+                          Where a device's flex-model set ``react``, its ``reaction-sensors`` field lists the power sensors of the devices that got reaction rules, in the order in which they react in series.
                           For a finished reporting job, this is an object holding the same ``outputs`` field.
                         nullable: true
                       func-name:
