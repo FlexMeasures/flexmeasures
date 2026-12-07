@@ -275,6 +275,26 @@ def test_process_without_prices_names_the_price_sensor(
         scheduler.compute()
 
 
+@pytest.mark.parametrize("process_type", ["SHIFTABLE", "BREAKABLE"])
+def test_process_filling_the_window_without_prices(
+    add_battery_assets, process, process_type, db
+):
+    """A process at least as long as the window fills all of it, so it needs no prices to be placed."""
+    epex_da = get_test_sensor(db)
+
+    scheduler = ProcessScheduler(
+        process,
+        start_without_prices,
+        end_without_prices,
+        resolution,
+        flex_model={"duration": "PT30H", "process-type": process_type, "power": 4},
+        flex_context={"consumption-price": {"sensor": epex_da.id}},
+    )
+    schedule = scheduler.compute()
+
+    assert (schedule == 4).all()
+
+
 def test_inflexible_process_without_prices(add_battery_assets, process, db):
     """An INFLEXIBLE process never reads prices, so it is scheduled without them."""
     epex_da = get_test_sensor(db)

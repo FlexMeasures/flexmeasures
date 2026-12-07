@@ -94,15 +94,6 @@ class ProcessScheduler(Scheduler):
         # both address it as "event_start".
         cost.index.name = "event_start"
 
-        # An INFLEXIBLE process is placed as early as possible and never reads
-        # the cost series, so it stays schedulable without any prices. The
-        # other two rank candidate blocks by cost, and without prices there is
-        # nothing to rank: SHIFTABLE used to die inside pandas with "argmin of
-        # an empty sequence", BREAKABLE to return an all-zero schedule and
-        # report success.
-        if process_type is not ProcessType.INFLEXIBLE:
-            ensure_prices_are_not_empty(cost, consumption_price)
-
         # create an empty schedule
         schedule = pd.Series(
             index=pd.date_range(
@@ -139,6 +130,16 @@ class ProcessScheduler(Scheduler):
                 ]
             else:
                 return schedule
+
+        # An INFLEXIBLE process is placed as early as possible and never reads
+        # the cost series, so it stays schedulable without any prices, as does
+        # a process that fills the whole window (above). The other two rank
+        # candidate blocks by cost, and without prices there is nothing to
+        # rank: SHIFTABLE used to die inside pandas with "argmin of an empty
+        # sequence", BREAKABLE to return an all-zero schedule and report
+        # success.
+        if process_type is not ProcessType.INFLEXIBLE:
+            ensure_prices_are_not_empty(cost, consumption_price)
 
         if process_type in [ProcessType.INFLEXIBLE, ProcessType.SHIFTABLE]:
             start_time_restrictions = (
