@@ -525,8 +525,13 @@ so the site keeps to the plan's intent between two schedule triggers.
 Reaction rules carry the economic intent of the plan; they are not a protection function.
 They rest on forecasts, on a schedule that may be out of date, on the devices that opted in and their bands,
 and on the controller's own measurements, timing and communication.
-Keeping a connection, fuse or other physical limit within its rating remains the job of the installation's own protection and local load balancing (such as a charger's dynamic load balancing),
+Keeping a connection, fuse or other physical limit within its rating remains the job of the installation's own protection,
 which should work independently of FlexMeasures and of these rules.
+A local load balancer, such as a charger's dynamic load balancing, holds a limit of its own by curtailing loads,
+usually set with a margin below the physical rating or at a contracted capacity: in effect a soft limit, enforced locally.
+Keep it in place; where its limit is also a site capacity in the flex-context, the plan avoids it, and the rules and the load balancer lean against the same limit.
+What the load balancer curtails shows to the rules as a deviation from the plan (or from the forecast, for a load FlexMeasures does not schedule),
+which lowers what the reacting devices are asked to absorb; so whichever of the two reacts first takes the rise.
 A site capacity in the flex-context is a limit the plan respects and the rules lean against, not one FlexMeasures enforces.
 
 Where it pays to react hinges on the price kink.
