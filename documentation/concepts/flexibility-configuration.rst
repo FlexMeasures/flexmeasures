@@ -527,7 +527,7 @@ The price kink is the bend in the cost of the connection as a function of its ne
 at 0 kW where importing costs the consumption price and exporting earns only the lower production price, or at a capacity that binds.
 A site capacity binds where the plan sits at it, whether it is a hard limit or a breach-priced one (as ``site-consumption-capacity`` and ``site-production-capacity`` are by default),
 since crossing a breach-priced limit costs the breach price.
-Where the plan breaches such a limit on purpose, the kink is still at that limit, and the device holds the connection at the planned power, so a deviation does not add to the planned breach.
+Where the plan breaches such a limit on purpose, it is off that kink: beyond the limit, each kW costs the breach price on top of the energy price, which the plan found worth paying, so a deviation there is left to the plan's own trade-off.
 The plan sits on such a kink, so a deviation there is best absorbed by the device.
 
 Each schedule value of such a device then comes with an entry of the ``reaction`` array, served by ``GET /api/v3_0/sensors/<id>/schedules/<uuid>``, holding:

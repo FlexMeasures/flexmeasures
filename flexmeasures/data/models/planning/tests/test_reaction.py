@@ -1300,14 +1300,15 @@ def test_site_capacity_is_a_kink_whether_breach_priced_or_hard(
         assert m_uncontrolled + setpoint == pytest.approx(sign * 0.005, abs=TOLERANCE)
 
 
-def test_planned_breach_of_a_site_capacity_holds_the_planned_connection_power(app, db):
-    """Where the plan breaches a breach-priced site limit on purpose, the limit is still the kink, and the device holds the planned connection power.
+def test_planned_breach_of_a_site_capacity_is_off_the_kink(app, db):
+    """Where the plan breaches a breach-priced site limit on purpose, it is off that capacity kink, so the device keeps to the plan's trade-off.
 
     One hourly slot (powers in kW, consumption positive), with a 5 kW site consumption capacity whose breach is priced low,
     so that consuming beyond it pays (-20/-30 EUR/MWh):
     a load that may consume up to its forecast of 6 kW, next to a 2 kW uncontrolled load, takes all 6 kW, importing 8 kW.
-    The balancing power at the limit (3 kW) is within the load's reach, so it reacts (react 1) against the 2 kW forecast with the band (0, 6).
-    The client rule then keeps a rise of the uncontrolled load from adding to the breach, and lets the load take up a drop within its band.
+    Beyond the limit each kW costs the breach price on top of the energy price, and still pays, so there is no kink at the planned 8 kW:
+    a rise of the uncontrolled load by 1 kW should not make the load curtail (a re-plan keeps it at 6 kW, importing 9 kW).
+    Off the kink, the band only extends towards the price kink at 0 kW, which the load (at its forecast) cannot move towards, so it does not react.
     """
     site, _, load_sensor, price_fields, end = _build_site(
         db,
@@ -1334,9 +1335,8 @@ def test_planned_breach_of_a_site_capacity_holds_the_planned_connection_power(ap
     )[power.id]["data"]
 
     np.testing.assert_allclose(data["p"], [0.006], atol=TOLERANCE)
-    np.testing.assert_allclose(data["reference"], [0.002], atol=TOLERANCE)
-    np.testing.assert_allclose(data["react"], [1], err_msg="react")
-    np.testing.assert_allclose(data["band"].iloc[0], [(0, 0.006)], atol=TOLERANCE)
+    np.testing.assert_allclose(data["react"], [0], err_msg="react")
+    np.testing.assert_allclose(data["band"].iloc[0], [(0.006, 0.006)], atol=TOLERANCE)
     _assert_bands_are_well_formed(data)
 
     row = data.iloc[0]
@@ -1346,4 +1346,4 @@ def test_planned_breach_of_a_site_capacity_holds_the_planned_connection_power(ap
         row["band"],
         row["p"],
     )
-    assert m_uncontrolled + setpoint == pytest.approx(0.008, abs=TOLERANCE)
+    assert m_uncontrolled + setpoint == pytest.approx(0.009, abs=TOLERANCE)
