@@ -4,14 +4,18 @@ from flask import current_app
 from flask_classful import FlaskView, route
 from flask_json import as_json
 from flask_security import auth_required
-from marshmallow import fields, Schema, validate
+from marshmallow import fields, Schema, validate, validates, ValidationError
 from packaging.version import Version, InvalidVersion
-from sqlalchemy import select, or_
+from sqlalchemy import and_, func, select, or_
 from webargs.flaskparser import use_kwargs
 
 from flexmeasures.api.common.schemas.search import SearchFilterField
 from flexmeasures.data import db
-from flexmeasures.data.models.data_sources import DataSource, DEFAULT_DATASOURCE_TYPES
+from flexmeasures.data.models.data_sources import (
+    DataGenerator,
+    DataSource,
+    DEFAULT_DATASOURCE_TYPES,
+)
 from flexmeasures.data.queries.utils import id_prefix_filter
 from flexmeasures.data.services.data_sources import (
     usable_source_filter,
@@ -57,6 +61,19 @@ class SourceQuerySchema(Schema):
             "example": "TrainPredictPipeline",
         },
     )
+    data_generator = fields.Str(
+        required=False,
+        data_key="data-generator",
+        metadata={
+            "description": "Only return sources whose data generator is of this class, or of a subclass of it, matched case-insensitively,"
+            " such as AggregatorReporter for the sums, or Reporter (or reporter) for every report, whatever type of source it saves under."
+            " A source's type says what its data counts as, and its data generator what computed it:"
+            " a sum of forecasts is saved under a forecaster-type source by an AggregatorReporter, for instance."
+            " A name that is neither an installed data generator nor the model of a source you can list is refused with a 422.",
+            "example": "AggregatorReporter",
+        },
+    )
+
     limit = fields.Int(
         required=False,
         validate=validate.Range(min=1),
@@ -67,6 +84,23 @@ class SourceQuerySchema(Schema):
             "example": 25,
         },
     )
+
+    @validates("data_generator")
+    def validate_data_generator(self, name: str, **kwargs):
+        """Refuse a name that is neither an installed data generator nor the model of a source the user can list, such as a typo.
+
+        An uninstalled data generator's sources are still found by its name, and an installed one without sources lists none.
+        """
+        if installed_data_generator_models(name):
+            return
+        usable_sources = usable_source_filter()
+        query = select(DataSource.id).where(data_generator_source_filter(name))
+        if usable_sources is not None:
+            query = query.where(usable_sources)
+        if db.session.scalar(query.limit(1)) is None:
+            raise ValidationError(
+                f"Unknown data generator '{name}': no installed data generator or existing source has that name."
+            )
 
 
 def source_search_term_filter(term: str):
@@ -117,6 +151,39 @@ def _filter_sources_to_latest(sources: list[DataSource]) -> list[DataSource]:
     return list(best.values())
 
 
+def installed_data_generator_models(name: str) -> set[str]:
+    """List the models of the installed data generators of the named class or of a subclass of it, lowercased, as sources record them.
+
+    The name is matched case-insensitively against each registered data generator and the classes it inherits from,
+    so ``reporter`` names the base class ``Reporter``, and with it every reporter.
+    """
+    name = name.lower()
+    models = set()
+    for generators in current_app.data_generators.values():
+        for model, generator_class in generators.items():
+            if any(
+                base.__name__.lower() == name
+                for base in generator_class.__mro__
+                if issubclass(base, DataGenerator)
+            ):
+                models.add(model.lower())
+    return models
+
+
+def data_generator_source_filter(name: str):
+    """Match the sources computed by the named data generator, or by a subclass of it (see `installed_data_generator_models`).
+
+    Which data generator made a source is told by its model, as its type follows the data (see `AggregatorReporter.source_type`).
+    The name itself is matched, too, so the sources of a data generator whose plugin is no longer installed are still found by its own name.
+    The type still has to be a kind of data generator, as a source of another type (e.g. a script) can carry such a model name, too.
+    """
+    models = installed_data_generator_models(name) | {name.lower()}
+    return and_(
+        func.lower(DataSource.model).in_(sorted(models)),
+        DataSource.type.in_(list(current_app.data_generators)),
+    )
+
+
 class SourceAPI(FlaskView):
     route_base = "/sources"
     trailing_slash = False
@@ -131,6 +198,7 @@ class SourceAPI(FlaskView):
         filter: list[str] | None = None,
         type: str | None = None,
         model: str | None = None,
+        data_generator: str | None = None,
         limit: int | None = None,
     ):
         """List accessible data sources and defined source types.
@@ -146,6 +214,7 @@ class SourceAPI(FlaskView):
 
             The ``filter`` parameter searches the sources by name, by model and by id prefix,
             the ``type`` parameter narrows the list to one source type, such as ``forecaster``,
+            the ``data-generator`` parameter to the sources whose data generator is of one class or a subclass of it, such as ``Reporter``,
             and the ``limit`` parameter returns only the most recently created ones.
 
             The ``types`` in the response are those of every source this listing can hold,
@@ -194,6 +263,8 @@ class SourceAPI(FlaskView):
               description: UNAUTHORIZED
             403:
               description: INVALID_SENDER
+            422:
+              description: UNPROCESSABLE_ENTITY
           tags:
             - Sources
         """
@@ -208,6 +279,8 @@ class SourceAPI(FlaskView):
             query = query.where(DataSource.type == type)
         if model is not None:
             query = query.where(DataSource.model == model)
+        if data_generator is not None:
+            query = query.where(data_generator_source_filter(data_generator))
         if filter is not None:
             query = query.where(
                 or_(*(source_search_term_filter(term) for term in filter))
