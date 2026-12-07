@@ -4331,9 +4331,15 @@
           {
             "in": "query",
             "name": "chart-type",
-            "description": "The chart to draw; leave it out for the asset's default chart.",
+            "description": "Which chart to draw (default: 'default'): 'default' (a graph for each entry in the asset's sensors_to_show, except the charging sessions, which only 'charge-point-sessions' draws); 'charge-point-sessions' (the charging sessions of the asset's charge points, with its prices and charge points power below them). The legacy values 'chart_for_multiple_sensors' (for 'default') and 'chart_for_chargepoint_sessions' (for 'charge-point-sessions') are deprecated, but still accepted. Plugins may register more chart types.",
             "schema": {
-              "type": "string"
+              "type": "string",
+              "default": "default",
+              "enum": [
+                "default",
+                "charge-point-sessions"
+              ],
+              "example": "default"
             },
             "required": false
           }
@@ -4550,6 +4556,20 @@
             "description": "If true, compress the JSON response.",
             "schema": {
               "type": "boolean"
+            },
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "chart-type",
+            "description": "Return only the data of the sensors that this chart type draws: 'default' (a graph for each entry in the asset's sensors_to_show, except the charging sessions, which only 'charge-point-sessions' draws); 'charge-point-sessions' (the charging sessions of the asset's charge points, with its prices and charge points power below them). The legacy values 'chart_for_multiple_sensors' (for 'default') and 'chart_for_chargepoint_sessions' (for 'charge-point-sessions') are deprecated, but still accepted. Without it, or with an empty value, return the data of every sensor in the asset's sensors_to_show.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "default",
+                "charge-point-sessions"
+              ],
+              "example": "default"
             },
             "required": false
           }
@@ -7406,7 +7426,9 @@
               "$ref": "#/components/schemas/Sensor"
             }
           },
-          "sensors_to_show": {},
+          "sensors_to_show": {
+            "description": "The graphs to show for this asset. Set it to null (the default for a new asset) to show suggested graphs, which are two of the asset's sensors, or to an empty list to show no graphs."
+          },
           "flex_context": {},
           "flex_model": {},
           "sensors_to_show_as_kpis": {},
