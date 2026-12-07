@@ -3,6 +3,7 @@ FlexMeasures API routes and implementations.
 """
 
 from flask import Flask, Blueprint, request, current_app
+from flask_security import get_request_attr
 from flask_security.utils import hash_password, verify_password
 from flask_json import as_json
 from flask_login import current_user
@@ -157,7 +158,11 @@ def request_auth_token(args) -> tuple[dict, int]:
 
         email = args["email"]
         password = args["password"]
-        if current_user.is_authenticated and current_user.email == email:
+        if (
+            current_user.is_authenticated
+            and get_request_attr("fs_authn_via") == "session"
+            and current_user.email == email
+        ):
             user = current_user
             issued_by = "session"
         else:

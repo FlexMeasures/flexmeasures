@@ -15,6 +15,7 @@ from flask_security.utils import hash_password
 from sqlalchemy import event, select
 from sqlalchemy.orm.attributes import set_committed_value
 
+import flexmeasures.api as auth_api
 from flexmeasures.api import _issue_api_token
 from flexmeasures.auth import tokens as auth_tokens
 from flexmeasures.data.models.refresh_tokens import RefreshTokenTracker
@@ -879,3 +880,26 @@ def test_two_factor_user_can_request_tokens_from_a_signed_in_session(
     assert response.json["user_id"] == token_user.id
     assert response.json["auth_token"]
     assert ("refresh-token" in response.json) == include_refresh_token
+
+
+@pytest.mark.parametrize("include_refresh_token", [False, True])
+def test_two_factor_session_exception_requires_session_authentication(
+    app, client, token_user, monkeypatch, include_refresh_token
+):
+    monkeypatch.setitem(app.config, "SECURITY_TWO_FACTOR", True)
+    monkeypatch.setitem(
+        app.config, "FLEXMEASURES_ALLOW_PASSWORD_TOKENS_WITH_2FA", False
+    )
+    issue_token = Mock(side_effect=AssertionError("Unexpected token issuance"))
+    monkeypatch.setattr(auth_api, "_issue_api_token", issue_token)
+
+    clear_auth()
+    # Supply the authentication state that the token loader would set.
+    with monkeypatch.context() as auth_context:
+        auth_context.setattr(g, "_login_user", token_user, raising=False)
+        auth_context.setattr(g, "fs_authn_via", "token", raising=False)
+        response = login(client, include_refresh_token=include_refresh_token)
+
+    assert response.status_code == 401, response.json
+    assert "two-factor" in response.json["errors"][0]
+    issue_token.assert_not_called()
