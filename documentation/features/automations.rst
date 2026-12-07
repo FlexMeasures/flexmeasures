@@ -502,7 +502,7 @@ Retrying failed jobs
 A job can fail for a passing reason after it was queued, such as an API call that timed out, or a worker that restarted during a deploy.
 A forecast or schedule automation can retry such jobs, so that the work is not missing until its next run.
 For example, an automation that computes a schedule every hour, with ``max-job-retries`` set to 2 and ``job-retry-delay`` set to ``PT10M``,
-queues a failed scheduling job again 10 minutes after it failed, and once more 10 minutes after that, should it fail again.
+queues a failed scheduling job again at least 10 minutes after it failed, and once more at least 10 minutes after that, should it fail again.
 
 - Only the jobs that failed are queued again, under the job ID they had, and with the arguments they had.
   So are the jobs that failed because they waited for one of them, such as the later devices and the wrap-up job of a sequential schedule,
@@ -519,6 +519,7 @@ queues a failed scheduling job again 10 minutes after it failed, and once more 1
   and running them twice may not be safe.
 
 The runner (``flexmeasures jobs run-automations``) queues the retries on its tick, and a job that succeeds queues the jobs that waited for it right away.
+So a retry is queued on the first tick once its delay has passed: with the runner ticking every minute, a ``PT10M`` retry comes 10 to 11 minutes after the failure, never sooner.
 
 Each automation has four settings for this, in the API, in ``flexmeasures add automation`` and ``flexmeasures edit automation``, and on the Automations page, under *Retries*:
 
@@ -541,7 +542,7 @@ Each automation has four settings for this, in the API, in ``flexmeasures add au
      - growing
      - How long to wait between two tries to queue a run's jobs. By default, the wait grows after each try: none after the first, then 1, 2, 4 minutes, and so on, up to an hour.
 
-A delay that is set is waited before every retry, so that ``PT10M`` retries 10 minutes apart.
+A delay that is set is waited before every retry, so that ``PT10M`` retries at least 10 minutes apart.
 In ``flexmeasures edit automation``, pass ``default`` to put a setting back to its default.
 
 .. _monitoring_automations:
