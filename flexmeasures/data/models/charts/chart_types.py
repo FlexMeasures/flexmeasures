@@ -14,7 +14,10 @@ from dataclasses import dataclass
 from typing import Callable, Generic, TypeVar
 
 from flexmeasures.data.models.charts.belief_charts import (
+    CHARGE_POINT_COMPANION_TITLES,
+    CHARGE_POINT_POWER_SENSOR_NAME,
     CHARGE_POINT_SESSIONS_TITLE,
+    POWER_FLOW_BY_TYPE_TITLE,
     bar_chart,
     charge_point_session_sensors,
     charge_point_companion_graph,
@@ -132,6 +135,8 @@ class AssetChartType(ChartType):
     :param applies_to: whether the chart type is meant for this asset.
     :param layout: the graphs the chart draws, given the asset's validated ``sensors_to_show``.
     :param builder: the function that builds the chart's Vega-Lite specs from the asset's validated ``sensors_to_show``.
+                    The layout must hold every sensor the builder draws: the chart's data (``chart_data``) is loaded for the layout's sensors only,
+                    so a graph the builder draws outside the layout comes up empty.
     :param legacy_name: the name of the builder, which the chart endpoint took before the chart types had public names.
     """
 
@@ -202,6 +207,16 @@ def charge_point_sessions_layout(sensors_to_show: list[dict]) -> list[dict]:
         if (graph := charge_point_companion_graph(entry)) is not None
     ]
     return [sessions_graph, *companion_graphs]
+
+
+# The names that the layout of the Charge Points chart goes by, for the fast chart in the browser (handed to it by includes/graphs.html).
+# The fast chart still lays out the graphs itself, by these names, so that it draws what charge_point_sessions_layout holds.
+CHARGE_POINT_CHART_NAMES = {
+    "sessionsTitle": CHARGE_POINT_SESSIONS_TITLE,
+    "companionTitles": list(CHARGE_POINT_COMPANION_TITLES),
+    "powerFlowTitle": POWER_FLOW_BY_TYPE_TITLE,
+    "powerSensorName": CHARGE_POINT_POWER_SENSOR_NAME,
+}
 
 
 def has_charge_points(asset: "GenericAsset") -> bool:  # noqa F821

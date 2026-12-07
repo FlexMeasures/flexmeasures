@@ -510,6 +510,8 @@ A plugin can add its own chart type by registering it when the plugin is set up,
 
 Prefix the name with your plugin's name, so it does not clash with chart types FlexMeasures may add later; a name that is already taken is refused.
 
+The layout must hold every sensor the builder draws: the chart's data (``chart_data``) is loaded for the layout's sensors only, so a graph the builder draws outside the layout comes up empty.
+
 A sensor's data can likewise be drawn as different chart types, which the sensor page offers in a picker, and which the sensor chart endpoint (``/api/ui/sensor/<id>/chart``) takes as ``chart-type``.
 The built-in ones are ``bar-chart``, ``histogram``, ``daily-heatmap`` and ``weekly-heatmap``.
 A plugin registers its own sensor chart type in the same way:
