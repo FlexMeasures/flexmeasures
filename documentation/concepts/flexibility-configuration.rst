@@ -587,6 +587,22 @@ so the device is in its next mode by the time the connection would cross the kin
 A device keeps react ``1`` however large its headroom is.
 A deviation within the headroom is not absorbed, so it causes no drift and no retrigger.
 
+For example, take a slot in which the site imports 11.363 kW: 1.5 kW of base load, an EV that does not react charging at 11 kW,
+and a battery discharging 1.137 kW of the 5 kW it could.
+Import costs 100 EUR/MWh in this hour and 101 EUR/MWh in the next, feed-in pays 10 EUR/MWh,
+and a breach-priced import limit (``site-consumption-capacity``) stands at 12 kW.
+The connection's cost bends at 0 kW, the price kink, and at 12 kW, the limit; in between, every kWh costs the import price.
+So the battery's rule gets its whole band, ``[[-5, 5]]`` kW, react ``1``, and the headroom ``[-11.363, 0.637]`` kW:
+the distance from the planned 11.363 kW down to the price kink, and up to the limit.
+The client measures how far the base load deviates from its forecast:
+
+- A rise of 2 kW lies 1.363 kW beyond the headroom: that is the excess.
+  The setpoint is the plan minus the excess, ``-1.137 - 1.363 = -2.5`` kW, so the battery discharges 2.5 kW,
+  and the site imports ``11.363 + 2 - 1.363 = 12`` kW: at the limit, and no further.
+- A rise of 0.5 kW lies within the headroom, so the battery keeps to its plan, and the site imports 11.863 kW.
+  Absorbing it would only move the battery's energy from the dearer next hour into this one.
+- A drop of 2 kW lies within the headroom too, far from the price kink, so the battery keeps to its plan, and the site imports 9.363 kW.
+
 The rules are computed at the scheduling resolution.
 A sensor with a coarser resolution keeps a slot's rule only where the rules of all its sub-slots agree (the same react share, the same reference, identical bands and identical headrooms) and the served value lies within that band;
 any other slot gets react ``0``, the mean of the sub-slot references, the served value as its band, and a headroom of ``[0, 0]``.
