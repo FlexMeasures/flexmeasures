@@ -146,20 +146,21 @@ def test_refresh_issuance_checks_the_current_locked_user(
     set_committed_value(token_user, changed_field, previous_value)
     issue_refresh_token = Mock(side_effect=AssertionError("Unexpected token issuance"))
     monkeypatch.setattr(auth_tokens, "issue_refresh_token", issue_refresh_token)
-    locked_reads = []
+    user_reads = []
 
-    def observe_user_lock(conn, cursor, statement, parameters, context, executemany):
-        if "FROM fm_user" in statement and "FOR UPDATE" in statement:
-            locked_reads.append(statement)
+    def observe_user_reads(conn, cursor, statement, parameters, context, executemany):
+        if "FROM fm_user" in statement:
+            user_reads.append(statement)
 
     connection = fresh_db.session.connection()
-    event.listen(connection, "before_cursor_execute", observe_user_lock)
+    event.listen(connection, "before_cursor_execute", observe_user_reads)
     try:
         payload, status = _issue_api_token(token_user, "testtest", True, "password")
     finally:
-        event.remove(connection, "before_cursor_execute", observe_user_lock)
+        event.remove(connection, "before_cursor_execute", observe_user_reads)
 
-    assert len(locked_reads) == 1
+    assert user_reads
+    assert "FOR UPDATE" in user_reads[0], "The first user read must acquire the lock."
     assert status == 401
     assert payload == {"errors": [expected_error]}
     issue_refresh_token.assert_not_called()
