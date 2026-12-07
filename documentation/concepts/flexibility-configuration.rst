@@ -539,7 +539,7 @@ The price kink is the bend in the cost of the connection as a function of its ne
 at 0 kW where importing costs the consumption price and exporting earns only the lower production price, or at a capacity that binds.
 A site capacity binds where the plan sits at it, whether it is a hard limit or a breach-priced one (as ``site-consumption-capacity`` and ``site-production-capacity`` are by default),
 since crossing a breach-priced limit costs the breach price.
-Where the plan breaches such a limit on purpose, the kink is still at that limit, and the device absorbs deviations from the planned connection power, within its band, so that a deviation adds as little as it can to the planned breach.
+Where the plan breaches such a limit on purpose, it is off that kink: beyond the limit, each kW costs the breach price on top of the energy price, which the plan found worth paying, so the breached limit is no kink, and the headroom (below) reaches past it.
 The plan sits on such a kink, so a deviation there is best absorbed by the device.
 
 Each schedule value of such a device then comes with an entry of the ``reaction`` array, served by ``GET /api/v3_0/sensors/<id>/schedules/<uuid>``, holding:
@@ -575,7 +575,7 @@ where the plan's miss is shaped by operation modes (the headroom then stands aro
 and where a site capacity binds (hard or breach-priced).
 A reacting slot is off the kink when the plan's connection power is not at the kink, the plan's miss is not shaped by operation modes, and no capacity binds.
 Off the kink, each side of the headroom is the distance from the plan's connection power to the nearest kink in that direction:
-the price kink, where it lies on that side, or the nearest site capacity on that side (hard, or breach-priced like ``site-consumption-capacity`` and ``site-production-capacity``), whichever is nearer.
+the price kink, where it lies on that side, or the nearest site capacity on that side (hard, or breach-priced like ``site-consumption-capacity`` and ``site-production-capacity``, unless the plan already breaches it), whichever is nearer.
 Between two neighbouring kinks the cost of the connection is linear, so absorbing a deviation there gains nothing;
 the device lets it pass, and absorbs only the part that would cross a kink.
 Where there is no kink on a side, the headroom side is ``null``, and the device never reacts that way.

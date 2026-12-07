@@ -3999,8 +3999,8 @@ class StorageScheduler(MetaStorageScheduler):
 
         :param connection_power: The connection power the reference implies, normally the planned connection power.
         :param price_kink:       The price kink, NaN where there is none.
-        :param upper_capacity:   The nearest site capacity above, hard or breach-priced, NaN where there is none.
-        :param lower_capacity:   The nearest site capacity below, hard or breach-priced, NaN where there is none.
+        :param upper_capacity:   The nearest site capacity above, hard or breach-priced (one the plan does not breach), NaN where there is none.
+        :param lower_capacity:   The nearest site capacity below, hard or breach-priced (one the plan does not breach), NaN where there is none.
         :returns:                The deviations the device lets pass, as ``(low, high)``, infinite on a side where it never reacts.
         """
         kinks_above = [upper_capacity]
@@ -4167,7 +4167,8 @@ class StorageScheduler(MetaStorageScheduler):
         Two kinks are returned: the price kink at zero, where the production price is below the consumption price or at or below zero,
         and the capacity kink, where the plan sits at the site capacity (within the float tolerance).
         A site capacity is a kink whether it is hard or breach-priced (soft), since the cost jumps by the breach price where the connection crosses it.
-        Where the plan breaches a soft capacity on purpose, the capacity kink is still at that capacity.
+        Where the plan breaches a soft capacity on purpose, it is not at that capacity kink:
+        the cost of the connection beyond it rises linearly (by the energy and breach prices), so the plan's own trade-off holds there.
         Where both a hard and a soft capacity bind, the capacity kink is at the hard one.
         A plan held just below the capacity by a device's operation modes is not at the capacity kink; it may still be at the price kink.
         """
@@ -4206,13 +4207,17 @@ class StorageScheduler(MetaStorageScheduler):
                 production_cheaper = (down < up) & ~np.isclose(down, up)
                 price_kink[production_cheaper | (down <= 0)] = 0.0
 
-            # A soft capacity is a kink where the plan sits at it or beyond it, as the plan may breach it at a price.
+            # A soft capacity is a kink where the plan sits at it. Beyond it (a planned breach) the cost is linear, so no kink there.
             capacities = site_capacities[commodity]
             soft_max = capacities["soft max"]
             soft_min = capacities["soft min"]
             with np.errstate(invalid="ignore"):
-                at_soft_max = ~np.isnan(soft_max) & (net >= soft_max - tolerance)
-                at_soft_min = ~np.isnan(soft_min) & (net <= soft_min + tolerance)
+                at_soft_max = ~np.isnan(soft_max) & (
+                    np.abs(net - soft_max) <= tolerance
+                )
+                at_soft_min = ~np.isnan(soft_min) & (
+                    np.abs(net - soft_min) <= tolerance
+                )
             capacity_kink[at_soft_max] = soft_max[at_soft_max]
             capacity_kink[at_soft_min] = soft_min[at_soft_min]
 
@@ -4247,10 +4252,10 @@ class StorageScheduler(MetaStorageScheduler):
 
         - ``p``: the planned power (MW, consumption positive), the schedule itself;
         - ``react``: the share of the excess the device absorbs, 1 where the device has room to move against a deviation it reacts to (see ``headroom``), 0 otherwise.
-          The intended power is the capacity where a capacity binds (hard, or breach-priced and met or breached), else the price kink (see :meth:`_intended_connection_power`),
+          The intended power is the capacity where a capacity binds (hard, or breach-priced and met), else the price kink (see :meth:`_intended_connection_power`),
           the same for every reacting device, whatever it could reach itself.
           The plan is at the kink when its connection power equals the intended power (within the float tolerance),
-          when it misses the kink only because of the device's operation modes (see :meth:`_mode_shaped_miss`), or when a capacity binds;
+          when it misses the kink only because of the device's operation modes (see :meth:`_mode_shaped_miss`), or when a capacity binds (hard, or breach-priced and met);
           otherwise it is off the kink.
           Shares in between are reserved for a later version.
           Reacting devices form a chain in flex-model order, each absorbing what the devices before it could not; the client walks that chain.
@@ -4359,14 +4364,30 @@ class StorageScheduler(MetaStorageScheduler):
         site_capacities = self._site_capacities(
             commodity_to_devices, ems_constraints, commitments, len(ems_schedule), n
         )
-        upper_capacity = {
-            c: np.fmin(caps["hard max"], caps["soft max"])
-            for c, caps in site_capacities.items()
-        }
-        lower_capacity = {
-            c: np.fmax(caps["hard min"], caps["soft min"])
-            for c, caps in site_capacities.items()
-        }
+        # A breach-priced capacity the plan already breaches is no kink (beyond it the cost is linear), so it caps no headroom.
+        with np.errstate(invalid="ignore"):
+            upper_capacity = {
+                c: np.fmin(
+                    caps["hard max"],
+                    np.where(
+                        planned_net[c] > caps["soft max"] + tolerance,
+                        np.nan,
+                        caps["soft max"],
+                    ),
+                )
+                for c, caps in site_capacities.items()
+            }
+            lower_capacity = {
+                c: np.fmax(
+                    caps["hard min"],
+                    np.where(
+                        planned_net[c] < caps["soft min"] - tolerance,
+                        np.nan,
+                        caps["soft min"],
+                    ),
+                )
+                for c, caps in site_capacities.items()
+            }
 
         # Per commodity and slot, the kink to hold: the capacity where the plan sits on it, else the price kink; NaN where there is none.
         # It is the same for every reacting device: a device's band limits what it can do, and the chain passes the rest on.
