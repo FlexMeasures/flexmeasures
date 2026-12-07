@@ -547,7 +547,7 @@ Each schedule value of such a device then comes with an entry of the ``reaction`
 The client evaluates the reaction itself.
 Writing ``p`` for the scheduled value, ``meter`` for the measured net power at the connection and ``m_uncontrolled`` for ``meter - Σ device power``,
 with ``Σ device power`` the power of the devices that set ``react``: the measured power of each one whose react share is above 0 in the slot, and the planned power of the others,
-so that a departure from the plan by a device that does not react in that slot counts as a deviation (flexible devices that did not set ``react`` are part of the reference, so the same holds for them),
+so that a device deviating from its plan while it does not react in that slot counts as a deviation (flexible devices that did not set ``react`` are part of the reference, so the same holds for them),
 the deviation from the balance point is ``m_uncontrolled - reference``,
 its excess is the part outside the headroom, ``excess = deviation - clip(deviation, low, high)``,
 and the device's setpoint for the slot is the clip of ``p - react * excess`` to the band.

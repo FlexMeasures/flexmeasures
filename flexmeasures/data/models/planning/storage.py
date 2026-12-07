@@ -4258,7 +4258,7 @@ class StorageScheduler(MetaStorageScheduler):
         - ``reference``: the uncontrolled power the plan is balanced against, uncontrolled as the client sees it:
           everything at the connection but the devices that get reaction rules, whose power the client subtracts from the meter.
           Normally the power the plan assumed for it: the inflexible device forecasts of the commodity, plus the plans of the flexible devices that did not set ``react``,
-          so that a departure from such a device's plan counts as a deviation, while following its plan does not.
+          so that such a device deviating from its plan counts as a deviation, while following its plan does not.
           Only where the device's operation modes keep the plan from balancing the connection exactly (see :meth:`_mode_shaped_miss`),
           it is the intended connection power minus the planned power of the devices that set ``react``, i.e. that reference shifted by the plan's miss:
           where the plan holds the connection at zero, the negative of the planned device power, and where a capacity binds, the capacity minus it;
