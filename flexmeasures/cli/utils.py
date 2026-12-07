@@ -18,6 +18,10 @@ from click_default_group import DefaultGroup
 from marshmallow import fields
 
 from flexmeasures.data.schemas.utils import MarshmallowClickMixin
+from flexmeasures.data.services.plan_quotas import (
+    PLAN_QUOTA_CHANGE_EFFECT,
+    PlanQuotaExceeded,
+)
 from flexmeasures.utils.time_utils import get_most_recent_hour, get_timezone
 from flexmeasures.utils.validation_utils import (
     validate_color_hex,
@@ -38,6 +42,19 @@ class MsgStyle(object):
     SUCCESS: dict[str, Any] = {"fg": "green"}
     WARN: dict[str, Any] = {"fg": "yellow"}
     ERROR: dict[str, Any] = {"fg": "red"}
+
+
+def warn_plan_quota_restrictions(*, editing: bool) -> None:
+    """Explain the effect of assigning or tightening a plan's quotas."""
+    prefix = (
+        "Tightening this plan affects organisations already on it immediately."
+        if editing
+        else "Assigning this plan can put an organisation at or above its quotas."
+    )
+    click.secho(
+        f"Warning: {prefix} {PLAN_QUOTA_CHANGE_EFFECT}",
+        **MsgStyle.WARN,
+    )
 
 
 class LogsClickExceptions:
@@ -79,6 +96,10 @@ class LogsClickExceptions:
     def invoke(self, ctx: click.Context):
         try:
             return super().invoke(ctx)  # type: ignore[misc]
+        except PlanQuotaExceeded as exc:
+            error = click.ClickException(str(exc))
+            self._log_click_exception(ctx, error)
+            raise error from exc
         except click.ClickException as exc:
             self._log_click_exception(ctx, exc)
             raise
