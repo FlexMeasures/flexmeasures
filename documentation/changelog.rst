@@ -43,6 +43,7 @@ New features
 Infrastructure / Support
 -------------------------
 * Support Python 3.13 and 3.14 [see `PR #2962 <https://www.github.com/FlexMeasures/flexmeasures/pull/2962>`_]
+* The footer's *Get Support* link keeps the referrer when ``FLEXMEASURES_SUPPORT_PAGE`` is a page on the same site, so that a plugin's support form can tell which page the user came from; an external support page still gets no referrer [see `PR #2949 <https://www.github.com/FlexMeasures/flexmeasures/pull/2949>`_]
 * Saving beliefs leaves out the unchanged ones with ``drop_unchanged_beliefs`` from timely-beliefs, which FlexMeasures' own ``drop_unchanged_beliefs`` now calls, so the frame no longer switches between belief times and belief horizons on its way to the database [see `PR #2967 <https://www.github.com/FlexMeasures/flexmeasures/pull/2967>`_ and `timely-beliefs PR #214 <https://www.github.com/SeitaBV/timely-beliefs/pull/214>`_]
 * Upgrade to pandas 3 (pandas 2 remains supported), with daily data still following local calendar days across DST changes [see `PR #2955 <https://www.github.com/FlexMeasures/flexmeasures/pull/2955>`_ and `PR #2932 <https://www.github.com/FlexMeasures/flexmeasures/pull/2932>`_]
 * A plugin which registers no Blueprint is no longer dropped before its other registrations run, so a plugin can exist only to register automation types, data generators or critical-automation-failure hooks [see `PR #2856 <https://www.github.com/FlexMeasures/flexmeasures/pull/2856>`_]
