@@ -41,6 +41,7 @@ from flexmeasures.data.services.automations import (
     update_automation,
 )
 from flexmeasures.data.services.generic_assets import cross_account_parent_warning
+from flexmeasures.data.services.plan_quotas import get_organisations_over_plan_quotas
 from flexmeasures.data.models.time_series import TimedBelief
 from flexmeasures.data.utils import save_to_db
 from flexmeasures.cli.utils import (
@@ -51,6 +52,7 @@ from flexmeasures.cli.utils import (
     abort,
     assemble_automation_dependencies,
     validate_rate_limit_cli,
+    warn_plan_quota_restrictions,
 )
 from flexmeasures.utils.flexmeasures_inflection import pluralize
 from flexmeasures.utils.secrets_utils import store_account_secret, store_asset_secret
@@ -404,15 +406,19 @@ CLEARABLE_PLAN_FIELDS = [
     " Pass 'unlimited' to exempt them.",
 )
 @click.option(
-    "--max-users", type=int, help="How many users an account on this plan may have."
+    "--max-users",
+    type=click.IntRange(min=0),
+    help="How many active users an account on this plan may have.",
 )
 @click.option(
-    "--max-assets", type=int, help="How many assets an account on this plan may have."
+    "--max-assets",
+    type=click.IntRange(min=0),
+    help="How many assets an account on this plan may have.",
 )
 @click.option(
     "--max-clients",
-    type=int,
-    help="How many client accounts a consultancy account on this plan may have.",
+    type=click.IntRange(min=0),
+    help="How many client organisations a consultancy organisation on this plan may have.",
 )
 @click.option(
     "--legacy/--no-legacy",
@@ -446,7 +452,10 @@ def edit_plan(
     so consider retiring a plan (--legacy) and creating a new one, rather than editing one
     on which there are already accounts.
     """
-    plan = db.session.get(Plan, plan_id)
+    # Serialise plan edits so the audit record reflects the values being replaced.
+    plan = db.session.get(
+        Plan, plan_id, populate_existing=True, with_for_update={"key_share": True}
+    )
     if plan is None:
         abort(f"Plan with ID {plan_id} does not exist.")
     if name is not None and name != plan.name:
@@ -473,6 +482,22 @@ def edit_plan(
         updates[field_attr] = None
     if not updates:
         abort("Nothing to edit. Pass at least one field to change.")
+    tightened_quotas = {
+        field: updates[field]
+        for field in ("max_users", "max_assets", "max_clients")
+        if field in updates
+        and updates[field] is not None
+        and (getattr(plan, field) is None or updates[field] < getattr(plan, field))
+    }
+    if tightened_quotas:
+        warn_plan_quota_restrictions(editing=True)
+        new_limits = {
+            field.removeprefix("max_"): limit
+            for field, limit in tightened_quotas.items()
+        }
+        for line in get_organisations_over_plan_quotas(db.session, plan, new_limits):
+            click.secho(f"Warning: {line}", **MsgStyle.WARN)
+    AuditLog.add_records_for_plan_update(plan, updates)
     for field, value in updates.items():
         setattr(plan, field, value)
     db.session.commit()
@@ -903,12 +928,11 @@ def transfer_ownership(asset: Asset, new_owner: Account):
     warning = cross_account_parent_warning(asset, asset.parent_asset, new_owner.id)
     if warning:
         click.secho(warning, **MsgStyle.WARN)
+    db.session.commit()
     click.secho(
         f"Success! Asset `{asset}` ownership was transferred to account `{new_owner}`.",
         **MsgStyle.SUCCESS,
     )
-
-    db.session.commit()
 
 
 @fm_edit_data.command("transfer-parenthood")

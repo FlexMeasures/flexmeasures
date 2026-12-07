@@ -1,7 +1,7 @@
 """Let an automation choose how its failed dispatches and failed jobs are retried
 
 Revision ID: a6e2c9d4f183
-Revises: d5b8f3a1c962
+Revises: a56d565a6037
 Create Date: 2026-12-03 12:00:00.000000
 
 An automation gets four optional retry settings.
@@ -15,7 +15,7 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision = "a6e2c9d4f183"
-down_revision = "d5b8f3a1c962"
+down_revision = "a56d565a6037"
 branch_labels = None
 depends_on = None
 

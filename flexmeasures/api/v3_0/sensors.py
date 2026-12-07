@@ -103,7 +103,7 @@ from flexmeasures.data.services.scheduling import (
 )
 from flexmeasures.utils.time_utils import duration_isoformat, server_now
 from flexmeasures.utils.flexmeasures_inflection import join_words_into_a_list
-from flexmeasures.utils.unit_utils import convert_units
+from flexmeasures.utils.unit_utils import convert_units, unit_fits
 from flexmeasures.data.models.forecasting import Forecaster
 from flexmeasures.data.services.data_sources import get_data_generator
 from flexmeasures.data.services.data_generators import (
@@ -469,6 +469,20 @@ class SensorKwargsSchema(SupportsLegacyFieldAliases, Schema):
         ),
     )
     unit = UnitField(required=False)
+    compatible_unit = UnitField(
+        data_key="compatible-unit",
+        required=False,
+        metadata=dict(
+            description="Return only sensors whose unit converts to this unit: for instance, kW also returns sensors in MW or in kWh. A sensor without a unit counts as dimensionless.",
+        ),
+    )
+    unit_dimension = fields.Str(
+        data_key="unit-dimension",
+        required=False,
+        metadata=dict(
+            description="Return only sensors whose unit has this dimension, such as power, energy, energy price, currency or percentage.",
+        ),
+    )
 
 
 class TriggerScheduleKwargsSchema(SupportsLegacyFieldAliases, Schema):
@@ -533,6 +547,26 @@ class TriggerScheduleKwargsSchema(SupportsLegacyFieldAliases, Schema):
     )
 
 
+def _only_sensors_in_fitting_units(
+    sensor_query, compatible_unit: str | None, unit_dimension: str | None
+):
+    """Narrow a sensor query to the sensors whose unit converts to the compatible unit, and has the unit dimension, for whichever is given.
+
+    Units are free text, which the database cannot convert between, so the units in use are checked here, each once.
+    """
+    if compatible_unit is None and unit_dimension is None:
+        return sensor_query
+    units_in_use = db.session.scalars(
+        sensor_query.with_only_columns(Sensor.unit).distinct().order_by(None)
+    ).all()
+    fitting_units = [
+        unit
+        for unit in units_in_use
+        if unit_fits(unit, compatible_unit=compatible_unit, dimension=unit_dimension)
+    ]
+    return sensor_query.filter(Sensor.unit.in_(fitting_units))
+
+
 class SensorAPI(FlaskView):
     route_base = "/sensors"
     trailing_slash = False
@@ -551,6 +585,8 @@ class SensorAPI(FlaskView):
         per_page: int | None = None,
         filter: list[str] | None = None,
         unit: str | None = None,
+        compatible_unit: str | None = None,
+        unit_dimension: str | None = None,
     ):
         """
         .. :quickref: Sensors; Get list of sensors
@@ -577,6 +613,8 @@ class SensorAPI(FlaskView):
 
             The `filter` parameter allows you to search for sensors by name, account name, asset name, or sensor ID prefix.
             The `unit` parameter allows you to filter by unit.
+            The `compatible-unit` parameter returns only sensors whose unit converts to the given unit (for instance, `kW` also returns sensors in `MW` or `kWh`),
+            and the `unit-dimension` parameter only those whose unit has the given dimension, such as `energy price`.
 
             For the pagination of the sensor list, you can use the `page` and `per-page` query parameters (legacy alias: `per_page`). If `page` is omitted,
             all accessible sensors are returned, without pagination. If `page` is provided, the response is paginated, using `per-page` (default 10) to
@@ -723,6 +761,10 @@ class SensorAPI(FlaskView):
 
         if unit:
             sensor_query = sensor_query.filter(Sensor.unit == unit)
+
+        sensor_query = _only_sensors_in_fitting_units(
+            sensor_query, compatible_unit, unit_dimension
+        )
 
         sensors = (
             db.session.scalars(sensor_query).all()
