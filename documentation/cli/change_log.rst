@@ -17,6 +17,7 @@ since v1.2.0 | December xx, 2026
 * ``flexmeasures add toy-account --kind reporter --shell-vars`` also prints the IDs of the three process cost sensors and of the ``ProfitOrLossReporter``'s data source (``FM_TOY_PROCESS_INFLEXIBLE_COST_SENSOR_ID`` and its two siblings, and ``FM_TOY_PROFIT_OR_LOSS_REPORTER_SOURCE_ID``), so the reporter tutorial needs no IDs that depend on what was made before.
 * ``flexmeasures edit automation`` gets ``--parameters``, ``--data-generator``, ``--config`` and ``--source``, to change what an automation computes, and ``--run-as`` to change the user it runs as; it refuses such an edit when that user could not run the automation, naming ``--run-as`` [see `PR #2779 <https://www.github.com/FlexMeasures/flexmeasures/pull/2779>`_]
 * ``flexmeasures show automations`` says which user each automation runs as, and ``flexmeasures jobs run-automation`` names ``--run-as`` when that user may not run it [see `PR #2779 <https://www.github.com/FlexMeasures/flexmeasures/pull/2779>`_]
+* ``flexmeasures jobs run-automations`` also deletes, once an hour, the records of automation runs older than the ``FLEXMEASURES_AUTOMATION_DBLOGS_TTL`` setting allows.
 
 since v1.1.2 | November 23, 2026
 =================================

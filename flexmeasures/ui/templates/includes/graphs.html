@@ -115,8 +115,7 @@
     chartAttributesPath = '/api/ui/asset/' + {{ asset.id }};
     datasetName = 'asset_' + {{ asset.id }};
     // Mirror the Vega-Lite chart's subplot structure (one entry per subplot, in order).
-    // Entries from validate_sensors_to_show() hold their sensors in a "plots" list,
-    // except the default-suggestion path, which uses top-level "sensor(s)" keys.
+    // Entries from validate_sensors_to_show() hold their sensors in a "plots" list (suggested graphs too).
     fastChartGroupSpec = [
         {% for item in asset.validate_sensors_to_show() %}
         {% set entry = namespace(sensors=[]) %}
@@ -154,7 +153,7 @@
         }{% if not loop.last %},{% endif %}
         {% endfor %}
     ];
-    {% set total_sensors = asset.sensors_to_show | map(attribute = 'sensors') | map('length') | sum %}
+    {% set total_sensors = (asset.sensors_to_show or []) | map(attribute = 'sensors') | map('length') | sum %}
     {% if total_sensors > 7 %}
     {% if session.get("keep_legends_below_graphs") %}
     combineLegend = 'true';

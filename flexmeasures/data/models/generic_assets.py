@@ -253,8 +253,10 @@ class GenericAsset(db.Model, AuthModelMixin):
     longitude = db.Column(db.Float, nullable=True)
     attributes = db.Column(MutableDict.as_mutable(JSONB), nullable=False, default={})
     secrets = db.Column(MutableDict.as_mutable(JSONB), nullable=False, default={})
+    # NULL means no graphs were chosen, so graphs are suggested (see validate_sensors_to_show); [] means no graphs.
+    # none_as_null stores None as SQL NULL, rather than as the JSON value null, which an IS NULL query would miss.
     sensors_to_show = db.Column(
-        MutableList.as_mutable(JSONB), nullable=False, default=[]
+        MutableList.as_mutable(JSONB(none_as_null=True)), nullable=True, default=None
     )
     flex_context = db.Column(MutableDict.as_mutable(JSONB), nullable=False, default={})
     flex_model = db.Column(MutableDict.as_mutable(JSONB), nullable=False, default={})
@@ -436,8 +438,9 @@ class GenericAsset(db.Model, AuthModelMixin):
             ]
 
         Parameters:
-        - suggest_default_sensors: If True, the function will suggest default sensors if 'sensors_to_show' is not set.
+        - suggest_default_sensors: If True, the function will suggest default sensors if 'sensors_to_show' is not set (None).
         - If False, the function will return an empty list if 'sensors_to_show' is not set.
+        An empty list (no graphs) is never replaced by suggestions.
 
         Returned structure:
         - The function returns a list of dictionaries, with each dictionary containing either a 'sensor' (for individual sensors) or 'sensors' (for groups of sensors), and an optional 'title'.
@@ -450,15 +453,18 @@ class GenericAsset(db.Model, AuthModelMixin):
                 {"title": None, "sensor": <Sensor object for sensor 46>}
             ]
 
-        If the 'sensors_to_show' attribute is missing, the function defaults to showing two of the asset's sensors, grouped together if they share the same unit, or separately if not.
+        If the 'sensors_to_show' attribute is not set (None), the function defaults to showing two of the asset's sensors, grouped together if they share the same unit, or separately if not (see suggested_sensors_to_show).
         If the suggest_default_sensors flag is set to False, the function will not suggest default sensors and will return an empty list if 'sensors_to_show' is not set.
+        If 'sensors_to_show' is an empty list, no graphs were chosen on purpose, so the function returns an empty list.
 
         Note:
         Unauthorized sensors are filtered out, and a warning is logged. Only sensors the user has permission to access are included in the final result.
         """
         # If not set, use defaults (show first 2 sensors)
-        if not self.sensors_to_show and suggest_default_sensors:
-            return self._suggest_default_sensors_to_show()
+        if self.sensors_to_show is None:
+            if suggest_default_sensors:
+                return self._suggest_default_sensors_to_show()
+            return []
 
         sensor_ids_to_show = self.sensors_to_show
         # Import the schema for validation
@@ -540,17 +546,32 @@ class GenericAsset(db.Model, AuthModelMixin):
 
         return sensors_to_show
 
-    def _suggest_default_sensors_to_show(self):
-        """Helper to return default sensors if none are configured."""
-        sensors_to_show = self.sensors[:2]
-        if (
-            len(sensors_to_show) == 2
-            and sensors_to_show[0].unit == sensors_to_show[1].unit
-        ):
-            # Sensors are shown together (e.g. they can share the same y-axis)
-            return [{"title": None, "sensors": sensors_to_show}]
-        # Otherwise, show separately
-        return [{"title": None, "sensors": [sensor]} for sensor in sensors_to_show]
+    def _suggested_sensor_groups(self) -> list[list["Sensor"]]:  # noqa: F821
+        """The sensors suggested for the graphs of an asset without sensors_to_show, one list per graph.
+
+        These are the asset's first two sensors: shown together if they share a unit (e.g. they can share the same y-axis), or separately if not.
+        """
+        sensors = self.sensors[:2]
+        if len(sensors) == 2 and sensors[0].unit == sensors[1].unit:
+            return [sensors]
+        return [[sensor] for sensor in sensors]
+
+    def suggested_sensors_to_show(self) -> list[dict]:
+        """The graphs suggested for an asset without sensors_to_show, in the form it is stored in (with sensor IDs).
+
+        The UI's graph editor starts from these, so that saving them keeps what was shown.
+        """
+        return [
+            {"title": None, "plots": [{"sensors": [sensor.id for sensor in group]}]}
+            for group in self._suggested_sensor_groups()
+        ]
+
+    def _suggest_default_sensors_to_show(self) -> list[dict]:
+        """The suggested graphs, in the form validate_sensors_to_show returns (with Sensor objects), so the chart draws them."""
+        return [
+            {"title": None, "plots": [{"sensors": group}]}
+            for group in self._suggested_sensor_groups()
+        ]
 
     def _get_accessible_sensor_map(self, sensor_id_allowlist: list[int]) -> dict:
         """Helper to fetch and map accessible sensors."""

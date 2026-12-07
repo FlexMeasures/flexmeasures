@@ -1375,7 +1375,7 @@
     "/api/v3_0/sensors": {
       "get": {
         "summary": "Get list of sensors",
-        "description": "This endpoint returns all accessible sensors.\nBy default, \"accessible sensors\" means all sensors in the same account as the current user (if they have read permission to the account).\n\nYou can also specify an `account` (an ID parameter), if the user has read access to that account. In this case, all assets under the\nspecified account will be retrieved, and the sensors associated with these assets will be returned.\n\nAlternatively, you can filter by asset hierarchy by providing the `asset` parameter (ID). When this is set, all sensors on the specified\nasset and its sub-assets are retrieved, provided the user has read access to the asset.\n\n> <strong>Note:</strong> You can't set both account and asset at the same time, you can only have one set. The only exception is if the asset being specified is\n> part of the account that was set, then we allow to see sensors under that asset but then ignore the account (account = None).\n\nFinally, you can use the `include_consultancy_clients` parameter to include sensors from accounts for which the current user account is a consultant.\nThis is only possible if the user has the role of a consultant.\n\nOnly admins can use this endpoint to fetch sensors from a different account (by using the `account` query parameter, legacy alias: `account_id`).\n\nThe `filter` parameter allows you to search for sensors by name, account name, asset name, or sensor ID prefix.\nThe `unit` parameter allows you to filter by unit.\n\nFor the pagination of the sensor list, you can use the `page` and `per-page` query parameters (legacy alias: `per_page`). If `page` is omitted,\nall accessible sensors are returned, without pagination. If `page` is provided, the response is paginated, using `per-page` (default 10) to\nspecify the number of records per page.\n",
+        "description": "This endpoint returns all accessible sensors.\nBy default, \"accessible sensors\" means all sensors in the same account as the current user (if they have read permission to the account).\n\nYou can also specify an `account` (an ID parameter), if the user has read access to that account. In this case, all assets under the\nspecified account will be retrieved, and the sensors associated with these assets will be returned.\n\nAlternatively, you can filter by asset hierarchy by providing the `asset` parameter (ID). When this is set, all sensors on the specified\nasset and its sub-assets are retrieved, provided the user has read access to the asset.\n\n> <strong>Note:</strong> You can't set both account and asset at the same time, you can only have one set. The only exception is if the asset being specified is\n> part of the account that was set, then we allow to see sensors under that asset but then ignore the account (account = None).\n\nFinally, you can use the `include_consultancy_clients` parameter to include sensors from accounts for which the current user account is a consultant.\nThis is only possible if the user has the role of a consultant.\n\nOnly admins can use this endpoint to fetch sensors from a different account (by using the `account` query parameter, legacy alias: `account_id`).\n\nThe `filter` parameter allows you to search for sensors by name, account name, asset name, or sensor ID prefix.\nThe `unit` parameter allows you to filter by unit.\nThe `compatible-unit` parameter returns only sensors whose unit converts to the given unit (for instance, `kW` also returns sensors in `MW` or `kWh`),\nand the `unit-dimension` parameter only those whose unit has the given dimension, such as `energy price`.\n\nFor the pagination of the sensor list, you can use the `page` and `per-page` query parameters (legacy alias: `per_page`). If `page` is omitted,\nall accessible sensors are returned, without pagination. If `page` is provided, the response is paginated, using `per-page` (default 10) to\nspecify the number of records per page.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -1447,6 +1447,24 @@
           {
             "in": "query",
             "name": "unit",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "compatible-unit",
+            "description": "Return only sensors whose unit converts to this unit: for instance, kW also returns sensors in MW or in kWh. A sensor without a unit counts as dimensionless.",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "unit-dimension",
+            "description": "Return only sensors whose unit has this dimension, such as power, energy, energy price, currency or percentage.",
             "schema": {
               "type": "string"
             },
@@ -4645,7 +4663,7 @@
     "/api/v3_0/assets/{id}/jobs": {
       "get": {
         "summary": "Get all background jobs related to an asset.",
-        "description": "The response will be a list of jobs. Pass `page` and optionally `per-page` (default 10) to paginate the list, newest first. Use `sort-by=enqueued_at` or `sort-by=queue` with `sort-dir=asc` or `sort-dir=desc` to order paginated results. Paginated responses also contain `num-records` and `filtered-records`. Without `page`, the existing complete list and response format are preserved.\nNote that jobs in Redis have a limited TTL, so not all past jobs will be listed.\n\nBy default, the jobs of the assets below it are included as well, at any depth, so that a site asset reports everything that happened below it.\nPass `include-child-assets=false` to list only the jobs of the asset itself and of its own sensors.\nOnly the assets below it which you may read are included.\nEach job names the asset it happened on, in `asset_id` and `asset_name`.\nEach job also says in `can_rerun` whether you may re-run it now with [POST /api/v3_0/jobs/<uuid>/rerun](#/Jobs/post_api_v3_0_jobs__uuid__rerun), which requires it to have failed.\n\nPass `queue` to only list the jobs of one queue: `forecasting`, `scheduling` or `reporting`.\nOn a paginated response, `num-records` still counts all jobs, and `filtered-records` counts the jobs of that queue.\n",
+        "description": "The response will be a list of jobs. Pass `page` and optionally `per-page` (default 10) to paginate the list, newest first. Use `sort-by=enqueued_at` or `sort-by=queue` with `sort-dir=asc` or `sort-dir=desc` to order paginated results. Paginated responses also contain `num-records` and `filtered-records`. Without `page`, the existing complete list and response format are preserved.\nNote that jobs in Redis have a limited TTL, so not all past jobs will be listed.\n\nBy default, the jobs of the assets below it are included as well, at any depth, so that a site asset reports everything that happened below it.\nPass `include-child-assets=false` to list only the jobs of the asset itself and of its own sensors.\nOnly the assets below it which you may read are included.\nEach job names the asset it happened on, in `asset_id` and `asset_name`.\nEach job also says in `can_rerun` whether you may re-run it now with [POST /api/v3_0/jobs/<uuid>/rerun](#/Jobs/post_api_v3_0_jobs__uuid__rerun), which requires it to have failed.\n\nPass `queue` to only list the jobs of one queue: `forecasting`, `scheduling`, `reporting` or `ingestion`.\nThe `ingestion` queue holds sensor data uploads and, by default, the jobs of automations defined by plugins.\nOn a paginated response, `num-records` still counts all jobs, and `filtered-records` counts the jobs of that queue.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -6004,7 +6022,7 @@
     "/api/v3_0/jobs/{uuid}/rerun": {
       "post": {
         "summary": "Re-run a failed background job",
-        "description": "Queue a failed forecasting, scheduling or reporting job again.\n\nThe job keeps its UUID, so it stays listed under its assets and sensors,\nand the jobs waiting on it stay attached.\nIt runs with the same parameters as before.\n\nOnly failed jobs can be re-run.\nThe permission needed follows the type of job, as when triggering one:\n<code>trigger-schedules</code> for a schedule, <code>trigger-forecasts</code> on the sensor for a forecast,\nand <code>trigger-reports</code> on the asset of each output sensor for a report.\nA report also needs read access to its input sensors, and the right to record data on its output sensors.\n\nRe-running a job counts against the trigger rate limit.\n",
+        "description": "Queue a failed forecasting, scheduling, reporting or ingestion job again.\n\nThe job keeps its UUID, so it stays listed under its assets and sensors,\nand the jobs waiting on it stay attached.\nIt runs with the same parameters as before.\n\nOnly failed jobs can be re-run.\nThe permission needed follows the type of job, as when triggering one:\n<code>trigger-schedules</code> for a schedule, <code>trigger-forecasts</code> on the sensor for a forecast,\n<code>trigger-reports</code> on the asset of each output sensor for a report,\nand <code>post-data</code> on the sensor for a sensor data upload.\nA report also needs read access to its input sensors, and the right to record data on its output sensors.\nA job of an automation defined by a plugin needs <code>manage-automations</code> on the automation's asset, whichever queue it runs on.\n\nRe-running a job counts against the trigger rate limit.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -6253,6 +6271,150 @@
         ]
       }
     },
+    "/api/v3_0/report-templates/{name}": {
+      "get": {
+        "summary": "Get one prepared report template.",
+        "description": "Returns one of the report templates packaged with FlexMeasures,\nin the same shape as each template in the listing, including the description of its placeholders.\n",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "description": "Name of the report template, such as <code>self-consumption</code>.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "PROCESSED"
+          },
+          "401": {
+            "description": "UNAUTHORIZED"
+          },
+          "404": {
+            "description": "RESOURCE_NOT_FOUND"
+          },
+          "429": {
+            "description": "TOO_MANY_REQUESTS - You called the API more often than your rate limit allows. Wait for as long as the Retry-After header says, then try again."
+          }
+        },
+        "tags": [
+          "Reports"
+        ]
+      }
+    },
+    "/api/v3_0/report-templates": {
+      "get": {
+        "summary": "List the prepared report templates.",
+        "description": "Returns the report templates packaged with FlexMeasures, sorted by name.\nEach template is a ready-made report definition: a reporter, its config and a parameters skeleton.\nThe values to fill in, mostly sensor IDs, are left as <code>FILL_IN</code> placeholders,\nand the <code>placeholders</code> list describes each of them, so that a form can offer one field per placeholder:\n\n- <code>section</code>: whether the placeholder is in the <code>config</code> or in the <code>parameters</code>.\n- <code>path</code> and <code>location</code>: where it sits in that section, as a path and as the keys and indexes leading to it.\n- <code>kind</code>: <code>sensor</code> for a placeholder taking a sensor ID, <code>value</code> for any other.\n- <code>label</code>: a short label for the field.\n\nFill in every placeholder before creating a reporting automation from a template;\nan automation with a placeholder left in is refused.\nThe templates are the same for every user, so any logged-in user may list them.\n",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "PROCESSED",
+            "content": {
+              "application/json": {
+                "example": {
+                  "report-templates": [
+                    {
+                      "name": "daily-energy",
+                      "description": "Daily energy total from a single power or energy sensor.",
+                      "reporter": "PandasReporter",
+                      "config": {
+                        "required_input": [
+                          {
+                            "name": "energy",
+                            "unit": "kWh"
+                          }
+                        ],
+                        "required_output": [
+                          {
+                            "name": "daily-energy",
+                            "unit": "kWh"
+                          }
+                        ],
+                        "transformations": [
+                          {
+                            "df_input": "energy",
+                            "df_output": "daily-energy",
+                            "method": "resample_events",
+                            "args": [
+                              "1D"
+                            ],
+                            "kwargs": {
+                              "method": "sum"
+                            }
+                          }
+                        ]
+                      },
+                      "parameters": {
+                        "input": [
+                          {
+                            "name": "energy",
+                            "sensor": "FILL_IN"
+                          }
+                        ],
+                        "output": [
+                          {
+                            "name": "daily-energy",
+                            "sensor": "FILL_IN"
+                          }
+                        ],
+                        "start-offset": "-1D,DB",
+                        "end-offset": "DB"
+                      },
+                      "placeholders": [
+                        {
+                          "section": "parameters",
+                          "path": "input[0].sensor",
+                          "location": [
+                            "input",
+                            0,
+                            "sensor"
+                          ],
+                          "kind": "sensor",
+                          "label": "Input sensor: energy"
+                        },
+                        {
+                          "section": "parameters",
+                          "path": "output[0].sensor",
+                          "location": [
+                            "output",
+                            0,
+                            "sensor"
+                          ],
+                          "kind": "sensor",
+                          "label": "Output sensor: daily-energy"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UNAUTHORIZED"
+          },
+          "429": {
+            "description": "TOO_MANY_REQUESTS - You called the API more often than your rate limit allows. Wait for as long as the Retry-After header says, then try again."
+          }
+        },
+        "tags": [
+          "Reports"
+        ]
+      }
+    },
     "/api/v3_0/docs/{path}": {},
     "/api/v2_0/user/{id}/password-reset": {},
     "/": {}
@@ -6412,6 +6574,27 @@
             "timeseries_specs": "#/components/schemas/TimeSeries"
           }
         }
+      },
+      "Priority": {
+        "type": "object",
+        "properties": {
+          "priority": {
+            "type": "string",
+            "description": "Name of the priority, as referred to by the flex-model's ``priority`` field."
+          },
+          "soc-minima-breach-price": {
+            "description": "This **penalty value** is used to discourage the violation of ``soc-minima`` constraints in the flex-model, which the scheduler will attempt to minimize.\nTogether with ``soc-maxima-breach-price``, it also prices ``soc-targets``: falling short of a target is priced like a ``soc-minima`` breach.\nIt must use the same currency as the other price settings and cannot be negative.\nWhile it's an internal nudge to steer the scheduler\u2014and doesn't represent a real-life cost\u2014it should still be chosen in proportion to the actual energy prices at your site.\nIf it's too high, it will overly dominate other constraints; if it's too low, it will have no effect.\nWithout this value, the soc-minima become hard constraints, which means that any infeasible state-of-charge minima would prevent a complete schedule from being computed.\nThe same goes for the soc-targets, which need both breach prices to become soft. [#penalty_field]_ [#breach_field]_\n",
+            "example": "120 EUR/kWh"
+          },
+          "soc-maxima-breach-price": {
+            "description": "This **penalty value** is used to discourage the violation of ``soc-maxima`` constraints in the flex-model, which the scheduler will attempt to minimize.\nTogether with ``soc-minima-breach-price``, it also prices ``soc-targets``: overshooting a target is priced like a ``soc-maxima`` breach.\nIt must use the same currency as the other price settings and cannot be negative.\nWhile it's an **internal nudge** to steer the scheduler\u2014and doesn't represent a real-life cost\u2014it should still be chosen in proportion to the actual energy prices at your site.\nIf it's too high, it will overly dominate other constraints; if it's too low, it will have no effect.\nWithout this value, the soc-maxima become hard constraints, which means that any infeasible state-of-charge maxima would prevent a complete schedule from being computed.\nThe same goes for the soc-targets, which need both breach prices to become soft. [#penalty_field]_ [#breach_field]_\n",
+            "example": "120 EUR/kWh"
+          }
+        },
+        "required": [
+          "priority"
+        ],
+        "additionalProperties": false
       },
       "GroupReference": {
         "type": "object",
@@ -6660,6 +6843,23 @@
             "description": "This <strong>penalty value</strong> lets the scheduler leave part of the forecast <code>soc-usage</code> or <code>soc-gain</code> in the flex-model unapplied, priced per unit of energy left out.\nSuch forecasts can outrun what a device is able to deliver, for example when a heat demand forecast exceeds what a heat pump can supply.\nApplying them in full would then push the state of charge past <code>soc-min</code> or <code>soc-max</code>, which are hard constraints, so no schedule could be computed at all.\nWith this price, the scheduler can instead leave forecast usage unserved, or forecast gain unabsorbed, but never more than was forecast, so it cannot create energy.\nThe state-of-charge schedule then shows the stock the plan expects, and the scheduler logs a warning stating how much it left out.\nIt must use the same currency as the other price settings and cannot be negative.\nLike the other breach prices, it is an internal nudge rather than a real-life cost.\nIt is meant as a last resort, so it should be well above the <code>soc-minima-breach-price</code> and <code>soc-maxima-breach-price</code>.\nNote that those breaches are also priced per hour of breach, so a breach lasting long enough costs more than leaving the same energy out.\nWith the default prices, that only happens for breaches lasting more than about two days.\nWithout this value, the forecast <code>soc-usage</code> and <code>soc-gain</code> are applied in full.\n",
             "example": "50000 EUR/kWh",
             "$ref": "#/components/schemas/VariableQuantityOpenAPI"
+          },
+          "priorities": {
+            "description": "Breach prices per priority, overriding the <code>soc-minima-breach-price</code> and <code>soc-maxima-breach-price</code> for the devices that name that priority in their flex-model (see the flex-model's <code>priority</code> field).\nEach entry names a <code>priority</code> and sets one or both of the SoC breach prices; a breach price an entry leaves out falls back to the one set in the same context.\nIn a multi-commodity flex-context, each commodity context lists the priorities of its own devices.\nUse this to decide who gives way when not all SoC constraints can be met.\nFor example, give the EVs of one fleet a lower <code>soc-minima-breach-price</code>, so an unavoidable shortfall lands on them first, or rank individual EVs with slightly different prices, so a shortfall lands on one EV rather than being spread over several.\nDevices that share a priority are priced alike, so how a shortfall is divided among them is not defined: it may land on any one of them, or be spread over several, and is not guaranteed to be fair.\nPriority names must be unique, and the prices must use the same currency as the other price settings.\n",
+            "example": [
+              {
+                "priority": "high",
+                "soc-minima-breach-price": "1500 EUR/kWh"
+              },
+              {
+                "priority": "low",
+                "soc-minima-breach-price": "900 EUR/kWh"
+              }
+            ],
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Priority"
+            }
           },
           "relax-constraints": {
             "type": "boolean",
@@ -7280,7 +7480,9 @@
               "$ref": "#/components/schemas/Sensor"
             }
           },
-          "sensors_to_show": {},
+          "sensors_to_show": {
+            "description": "The graphs to show for this asset. Set it to null (the default for a new asset) to show suggested graphs, which are two of the asset's sensors, or to an empty list to show no graphs."
+          },
           "flex_context": {},
           "flex_model": {},
           "sensors_to_show_as_kpis": {},
@@ -8794,6 +8996,15 @@
             "minimum": 0.0,
             "description": "Positive coupling magnitude for this device within its coupling group.\nThe scheduler couples the power flows of all devices in the group: each device's power is its coupling coefficient times the group's common flow level.\nThe flow direction of each device is inferred from which directional capacity is set: a device given only a <code>production-capacity</code> is an output (producing) device, and a device given only a <code>consumption-capacity</code> is an input (consuming) device.\nThe unspecified direction is assumed to be zero (mirroring how a missing directional site capacity defaults to zero), so there is no need to set the opposite direction to a fixed 0 (though setting it explicitly still works).\nFor example, a CHP unit with 50% thermal and 30% electrical efficiency uses a gas input device (coefficient 1), a heat output device (coefficient 0.5) and an electricity output device (coefficient 0.3).\nDefaults to 1.\n",
             "example": 0.5
+          },
+          "priority": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null,
+            "description": "Name of the priority this device belongs to.\nIts SoC constraints are then priced using the breach prices set for this priority in the flex-context's <code>priorities</code> field, rather than the flex-context's own <code>soc-minima-breach-price</code> and <code>soc-maxima-breach-price</code>.\nIn a multi-commodity flex-context, the priority is looked up in the context of the device's commodity, where the name must be listed in <code>priorities</code>.\nDevices that share a priority are priced alike, so no fair division of a shortfall among them is guaranteed.\n",
+            "example": "high"
           },
           "sensor": {
             "type": "integer",
