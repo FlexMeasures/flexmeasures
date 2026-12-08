@@ -195,3 +195,28 @@ def test_scheduler_serves_the_response_curve_of_an_idle_charger_near_an_export_l
     assert evaluate(curve, -0.005) == pytest.approx(0.003, abs=1e-9)
     for deviation in np.linspace(-0.0094, 0.005, 300):
         assert -0.01 + deviation + evaluate(curve, deviation) >= -0.012 - 1e-9
+
+
+@pytest.mark.parametrize("deviation", np.linspace(-18, 3, 85))
+def test_in_series_each_curve_takes_only_what_the_devices_before_it_left(deviation):
+    """A battery (5 kW, no holes) reacts first and the charger with holes after it, each on the residual left by the devices before it.
+
+    Each device's curve is built on the same connection, so the charger's residual (the deviation plus the battery's move) puts it beyond the hard export limit only once the battery is at its band's end:
+    nothing is absorbed twice, and the charger's jump lands where the battery's band ends.
+    """
+    kinks = [(-10.0, HARD), (0.0, 0.2)]
+    battery = StorageScheduler._response_curve(
+        [(-5.0, 5.0)], 0.0, -7.5, kinks, TOLERANCE
+    )
+    charger = StorageScheduler._response_curve(CHARGER, 0.0, -7.5, kinks, TOLERANCE)
+    battery_move = evaluate(battery, deviation)
+    charger_move = evaluate(charger, deviation + battery_move)
+    beyond_room = max(0.0, -2.5 - deviation)
+    if beyond_room <= 5 + 1e-9:
+        assert battery_move == pytest.approx(beyond_room, abs=1e-6)
+        assert charger_move == 0
+    else:
+        assert battery_move == pytest.approx(5)
+        assert charger_move >= beyond_room - 5 - 1e-6
+    if deviation >= -2.5 - 5 - 11:
+        assert -7.5 + deviation + battery_move + charger_move >= -10 - 1e-6
