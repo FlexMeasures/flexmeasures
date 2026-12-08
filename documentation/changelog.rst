@@ -59,6 +59,7 @@ Infrastructure / Support
 
 Bugfixes
 -----------
+* A storage device pinned at zero power throughout a schedule, such as a charge point without a car (its power capacity, or both its consumption and production capacity, at zero), is scheduled without a recent state-of-charge reading, rather than failing the schedule; it gets no state-of-charge constraints, as its stock cannot change [see `PR #2973 <https://www.github.com/FlexMeasures/flexmeasures/pull/2973>`_]
 * In the Charge Points chart, a Power flow by type graph now shows only the charge points power also when its title starts with a lowercase letter [see `PR #2803 <https://www.github.com/FlexMeasures/flexmeasures/pull/2803>`_]
 * An asset's properties page no longer suggests setting ``group`` to the parent asset when the asset's flex-model references that parent as its group already [see `PR #2959 <https://www.github.com/FlexMeasures/flexmeasures/pull/2959>`_]
 * When a price sensor runs out of data during a schedule, the storage scheduler uses the last available price through the end of the schedule [see `PR #2713 <https://www.github.com/FlexMeasures/flexmeasures/pull/2713>`_]
