@@ -2,7 +2,9 @@
 
 import json
 
-from flexmeasures.data.models.charts.belief_charts import CHARGE_POINT_CHART_NAMES
+import pytest
+
+from flexmeasures.data.models.charts.chart_types import CHARGE_POINT_CHART_NAMES
 
 
 def test_visible_time_range_tracks_mouse_zoom(assert_js):
@@ -206,7 +208,7 @@ def test_charge_point_sessions_keep_their_own_tooltip(assert_js):
         const option = buildChargePointSessionsOption("sessions-chart", [
             {sensor: sensor("arrival"), event_start: eventStart, event_value: eventStart},
             {sensor: sensor("departure"), event_start: eventStart, event_value: eventStart + 3600000},
-        ], {groupSpec: [], datasetName: "sessions", isSensorPage: false});
+        ], {groupSpec: [], datasetName: "sessions", isSensorPage: false, chargePointChart: CHARGE_POINT_CHART_NAMES});
 
         check("the session chart renders", option.series.length >= 2);
         const session = option.series.find((series) => series.tooltip && series.tooltip.formatter);
@@ -214,7 +216,7 @@ def test_charge_point_sessions_keep_their_own_tooltip(assert_js):
         check("session start stays visible", tooltip.includes("Arrival"));
         check("session end stays visible", tooltip.includes("Departure"));
         check("session asset stays visible", tooltip.includes("Charger 4"));
-        """)
+        """.replace("CHARGE_POINT_CHART_NAMES", json.dumps(CHARGE_POINT_CHART_NAMES)))
 
 
 # Loads the vendored ECharts library into a JS test page, as the app does before fast-chart.js renders.
@@ -252,7 +254,7 @@ def test_hovering_anywhere_over_a_session_shows_its_tooltip(
         ].map(([name, offset], i) => ({sensor: sensor(name, i + 1), event_start: start, event_value: start + offset * hour}));
         renderFastChart("sessions-hover", rows, {
             groupSpec: [], datasetName: "sessions", isSensorPage: false,
-            chartType: "chart_for_chargepoint_sessions", chargePointChart: {sessionsTitle: "Sessions"},
+            chartType: "charge-point-sessions", chargePointChart: {sessionsTitle: "Sessions"},
         });
         const chart = echarts.getInstanceByDom(container);
 
@@ -317,7 +319,7 @@ def test_zooming_keeps_sessions_and_rescales_the_companion_subplots(
         const names = {sessionsTitle: "Sessions", companionTitles: ["Power flow by type"], powerFlowTitle: "Power flow by type", powerSensorName: "charge points power"};
         renderFastChart("sessions-zoom", rows, {
             groupSpec: [{title: "Power flow by type", sensorIds: [99]}], datasetName: "sessions", isSensorPage: false,
-            chartType: "chart_for_chargepoint_sessions", chargePointChart: names,
+            chartType: "charge-point-sessions", chargePointChart: names,
         });
         const chart = echarts.getInstanceByDom(container);
         const zoomTo = async (fromHour, toHour) => {
@@ -375,7 +377,7 @@ def test_hovering_a_session_highlights_no_other_charger(assert_js, echarts_avail
         const names = {sessionsTitle: "Sessions", companionTitles: ["Power flow by type"], powerFlowTitle: "Power flow by type", powerSensorName: "charge points power"};
         renderFastChart("sessions-emphasis", rows, {
             groupSpec: [{title: "Power flow by type", sensorIds: [99]}], datasetName: "sessions", isSensorPage: false,
-            chartType: "chart_for_chargepoint_sessions", chargePointChart: names,
+            chartType: "charge-point-sessions", chargePointChart: names,
         });
         const chart = echarts.getInstanceByDom(container);
         const series = chart.getOption().series;
@@ -428,7 +430,7 @@ def test_a_tooltip_describes_only_the_subplot_under_the_pointer(
         const names = {sessionsTitle: "Sessions", companionTitles: ["Power flow by type"], powerFlowTitle: "Power flow by type", powerSensorName: "charge points power"};
         renderFastChart("subplot-tooltip", rows, {
             groupSpec: [{title: "Power flow by type", sensorIds: [99]}], datasetName: "sessions", isSensorPage: false,
-            chartType: "chart_for_chargepoint_sessions", chargePointChart: names,
+            chartType: "charge-point-sessions", chargePointChart: names,
         });
         const chart = echarts.getInstanceByDom(container);
         const formatter = chart.getOption().tooltip[0].formatter;
@@ -955,6 +957,7 @@ def test_replay_ruler_moves_by_itself(assert_js, echarts_available):
                 chartType,
                 groupSpec: [{title: "One", sensorIds: [1]}, {title: "Two", sensorIds: [2]}],
                 timeWindow: {start, end: start + 24 * hour},
+                chargePointChart: CHARGE_POINT_CHART_NAMES,
             };
             renderFastChart(container.id, rows, opts);
             const chart = echarts.getInstanceByDom(container);
@@ -1018,6 +1021,118 @@ def test_replay_ruler_moves_by_itself(assert_js, echarts_available):
             eq("stopping replay clears the ruler", container.querySelectorAll(".replay-ruler").length, 0);
             disposeFastChart(container.id);
         }
+        container.remove();
+        """.replace("CHARGE_POINT_CHART_NAMES", json.dumps(CHARGE_POINT_CHART_NAMES)))
+
+
+def test_the_charge_point_sessions_chart_type_draws_the_sessions(assert_js):
+    """The asset page asks for the Charge Points chart by its public name (issue #2795)."""
+    assert_js("""
+        import { renderFastChart, disposeFastChart } from "/js/fast-chart.js";
+        const container = document.createElement("div");
+        container.id = "charge-point-sessions-chart";
+        container.style.width = "800px";
+        document.body.appendChild(container);
+        let option;
+        const zr = {on() {}, off() {}};
+        window.echarts = {init: () => ({
+            isDisposed: () => false, resize() {}, dispose() {},
+            setOption(value, opts) { if (opts?.notMerge) option = value; },
+            getOption: () => option,
+            getDom: () => container, getZr: () => zr,
+            getModel: () => ({getSeriesByIndex: () => null}),
+            on() {}, off() {}, dispatchAction() {},
+        })};
+        const eventStart = Date.parse("2026-09-21T10:00:00Z");
+        const sensor = (name) => ({
+            id: name === "arrival" ? 1 : 2,
+            name,
+            unit: "s",
+            asset_id: 4,
+            asset_description: "Charger 4",
+        });
+        const rows = [
+            {sensor: sensor("arrival"), event_start: eventStart, event_value: eventStart},
+            {sensor: sensor("departure"), event_start: eventStart, event_value: eventStart + 3600000},
+        ];
+        renderFastChart(container.id, rows, {
+            chartType: "charge-point-sessions", groupSpec: [], datasetName: "asset_4", isSensorPage: false,
+            chargePointChart: CHARGE_POINT_CHART_NAMES,
+        });
+        const titles = [].concat(option.title || []).map((title) => title.text);
+        check("the sessions are drawn", titles.includes("Charge Point sessions"), JSON.stringify(titles));
+        disposeFastChart(container.id);
+        container.remove();
+        """.replace("CHARGE_POINT_CHART_NAMES", json.dumps(CHARGE_POINT_CHART_NAMES)))
+
+
+def test_the_fast_chart_draws_the_built_in_chart_types_only(assert_js):
+    """The fast chart knows the built-in chart types, by their public and legacy names, and not those registered by plugins (issue #2795)."""
+    assert_js("""
+        import { fastChartDrawsChartType, publicChartTypeName } from "/js/fast-chart.js";
+        for (const chartType of [
+            "line", "default", "charge-point-sessions",
+            "bar-chart", "histogram", "daily-heatmap", "weekly-heatmap",
+            "bar_chart", "daily_heatmap", "weekly_heatmap",
+        ]) {
+            check(`the fast chart draws ${chartType}`, fastChartDrawsChartType(chartType));
+        }
+        for (const chartType of ["test-plugin-sensor-chart", "heatmap", "constructor", "chart_for_multiple_sensors", ""]) {
+            check(`the fast chart leaves ${chartType} to Vega-Lite`, !fastChartDrawsChartType(chartType));
+        }
+        eq("a legacy name maps to its public name", publicChartTypeName("daily_heatmap"), "daily-heatmap");
+        eq("a public name stays as it is", publicChartTypeName("histogram"), "histogram");
+        eq("an unknown name stays as it is", publicChartTypeName("constructor"), "constructor");
+        """)
+
+
+def test_the_sensor_chart_types_are_drawn_by_their_public_and_legacy_names(assert_js):
+    """The sensor page asks for the chart types by their public names; the legacy names still draw the same charts."""
+    assert_js("""
+        import { renderFastChart, disposeFastChart } from "/js/fast-chart.js";
+        const container = document.createElement("div");
+        container.id = "sensor-chart-types";
+        container.style.width = "800px";
+        document.body.appendChild(container);
+        let option;
+        const zr = {on() {}, off() {}};
+        window.echarts = {init: () => ({
+            isDisposed: () => false, resize() {}, dispose() {},
+            setOption(value, opts) { if (opts?.notMerge) option = value; },
+            getOption: () => option,
+            getDom: () => container, getZr: () => zr,
+            getModel: () => ({getSeriesByIndex: () => null}),
+            on() {}, off() {}, dispatchAction() {},
+        })};
+        const start = Date.parse("2026-01-05T00:00:00Z");
+        const rows = [...Array(48).keys()].map((hour) => ({
+            event_start: start + hour * 3600000, event_value: hour % 7, belief_horizon: 0,
+            sensor: {id: 1, name: "Power", unit: "kW", event_resolution: 3600000},
+            source: {id: 1, name: "Meter", type: "other"},
+        }));
+        const draw = (chartType) => {
+            option = undefined;
+            renderFastChart(container.id, rows, {
+                chartType, isSensorPage: true,
+                groupSpec: [{title: "Power", sensorIds: [1]}],
+                timeWindow: {start, end: start + 2 * 86400000},
+            });
+            return JSON.stringify(option);
+        };
+        const seriesTypes = () => [...new Set([].concat(option.series || []).map((s) => s.type))];
+        draw("bar-chart");
+        check("bar-chart draws bars", seriesTypes().includes("bar"), JSON.stringify(seriesTypes()));
+        draw("daily-heatmap");
+        check("daily-heatmap draws a heatmap", seriesTypes().includes("heatmap"), JSON.stringify(seriesTypes()));
+        draw("weekly-heatmap");
+        check("weekly-heatmap draws a heatmap", seriesTypes().includes("heatmap"), JSON.stringify(seriesTypes()));
+        check("the daily and weekly heatmaps differ", draw("daily-heatmap") !== draw("weekly-heatmap"));
+        draw("histogram");
+        check("histogram draws binned bars", seriesTypes().includes("bar") && !seriesTypes().includes("line"), JSON.stringify(seriesTypes()));
+        for (const [legacy, publicName] of [["bar_chart", "bar-chart"], ["daily_heatmap", "daily-heatmap"], ["weekly_heatmap", "weekly-heatmap"]]) {
+            eq(`${legacy} draws the same chart as ${publicName}`, draw(legacy), draw(publicName));
+        }
+        disposeFastChart(container.id);
         container.remove();
         """)
 
@@ -1103,6 +1218,104 @@ def test_a_preview_takes_the_place_of_the_draft_values(assert_js):
         """)
 
 
+def test_the_charge_point_chart_names_passed_in_drive_the_sessions_chart(assert_js):
+    """The fast chart takes its titles and power sensor from the names it is handed, not from copies of its own."""
+    assert_js("""
+        import { renderFastChart, disposeFastChart } from "/js/fast-chart.js";
+        const names = {
+            sessionsTitle: "Renamed sessions",
+            companionTitles: ["Renamed prices", "Renamed flows"],
+            powerFlowTitle: "Renamed flows",
+            powerSensorName: "renamed power",
+        };
+        const container = document.createElement("div");
+        container.id = "renamed-sessions-chart";
+        container.style.width = "800px";
+        document.body.appendChild(container);
+        let option;
+        const zr = {on() {}, off() {}};
+        window.echarts = {init: () => ({
+            isDisposed: () => false, resize() {}, dispose() {},
+            setOption(value, opts) { if (opts?.notMerge) option = value; },
+            getOption: () => option,
+            getDom: () => container, getZr: () => zr,
+            getModel: () => ({getSeriesByIndex: () => null}),
+            on() {}, off() {}, dispatchAction() {},
+        })};
+        const eventStart = Date.parse("2026-09-21T10:00:00Z");
+        const charger = {asset_id: 4, asset_description: "Charger 4"};
+        const reading = (id, name, unit, value) => ({
+            sensor: {id, name, unit, ...charger}, source: {id: 1}, event_start: eventStart, event_value: value,
+        });
+        const rows = [
+            {sensor: {id: 1, name: "arrival", unit: "s", ...charger}, event_start: eventStart, event_value: eventStart},
+            {sensor: {id: 2, name: "departure", unit: "s", ...charger}, event_start: eventStart, event_value: eventStart + 3600000},
+            reading(10, "tariff", "EUR/MWh", 50),
+            reading(11, "renamed power", "kW", 3),
+            reading(12, "charge points power", "kW", 4),
+            reading(13, "price", "EUR/MWh", 60),
+        ];
+        renderFastChart(container.id, rows, {
+            chartType: "charge-point-sessions",
+            groupSpec: [
+                {title: "Renamed prices", sensorIds: [10]},
+                {title: "Renamed flows", sensorIds: [11, 12]},
+                {title: "Prices", sensorIds: [13]},
+            ],
+            datasetName: "asset_4", isSensorPage: false, chargePointChart: names,
+        });
+        const titles = [].concat(option.title || []).map((title) => title.text);
+        eq("the graphs are titled by the names passed in", JSON.stringify(titles),
+           JSON.stringify(["Renamed sessions", "Renamed prices", "Renamed flows"]));
+        const seriesNames = option.series.map((series) => series.name);
+        check("the power flows show the power sensor named", seriesNames.some((name) => String(name).includes("renamed power")),
+              JSON.stringify(seriesNames));
+        check("and no other power sensor", !seriesNames.some((name) => String(name).includes("charge points power")),
+              JSON.stringify(seriesNames));
+        disposeFastChart(container.id);
+        container.remove();
+        """)
+
+
+@pytest.mark.parametrize("chart_type", ["line", "charge-point-sessions"])
+def test_an_asset_chart_without_the_charge_point_chart_names_fails_loudly(
+    assert_js, chart_type
+):
+    """Without the names, the fast chart cannot tell the asset's graphs apart, and should say so rather than draw the wrong graphs."""
+    assert_js("""
+        import { renderFastChart, disposeFastChart } from "/js/fast-chart.js";
+        const container = document.createElement("div");
+        container.id = "nameless-chart";
+        container.style.width = "800px";
+        document.body.appendChild(container);
+        let option;
+        const zr = {on() {}, off() {}};
+        window.echarts = {init: () => ({
+            isDisposed: () => false, resize() {}, dispose() {},
+            setOption(value, opts) { if (opts?.notMerge) option = value; },
+            getOption: () => option,
+            getDom: () => container, getZr: () => zr,
+            getModel: () => ({getSeriesByIndex: () => null}),
+            on() {}, off() {}, dispatchAction() {},
+        })};
+        const eventStart = Date.parse("2026-09-21T10:00:00Z");
+        const rows = [{
+            sensor: {id: 1, name: "arrival", unit: "s", asset_id: 4, asset_description: "Charger 4"},
+            event_start: eventStart, event_value: eventStart,
+        }];
+        let error = null;
+        try {
+            renderFastChart(container.id, rows, {chartType: "CHART_TYPE", groupSpec: [], datasetName: "asset_4", isSensorPage: false});
+        } catch (e) {
+            error = e;
+        }
+        check("the chart refuses to render", error !== null);
+        check("and names what is missing", String(error).includes("chargePointChart"), String(error));
+        disposeFastChart(container.id);
+        container.remove();
+        """.replace("CHART_TYPE", chart_type))
+
+
 def test_a_re_render_takes_one_pass_where_it_can(assert_js, echarts_available):
     """A re-render settles its gridlines, rounded corners and button colours in the render itself,
     rather than in extra passes over the rendered chart, each about as costly as the render,
@@ -1121,7 +1334,7 @@ def test_a_re_render_takes_one_pass_where_it_can(assert_js, echarts_available):
             sensor: {id: 1, name: "Power", unit: "kW", event_resolution: hour},
             source: {id: 1, name: "Meter"},
         }));
-        const opts = {chartType: "line", groupSpec: [{title: "One", sensorIds: [1]}], timeWindow: {start, end: start + 48 * hour}};
+        const opts = {chartType: "line", groupSpec: [{title: "One", sensorIds: [1]}], timeWindow: {start, end: start + 48 * hour}, chargePointChart: CHARGE_POINT_CHART_NAMES};
         renderFastChart(container.id, rows([0, 5, 10, 5, 0, 5, 10]), opts);
         const chart = echarts.getInstanceByDom(container);
         let passes = 0;
@@ -1161,4 +1374,4 @@ def test_a_re_render_takes_one_pass_where_it_can(assert_js, echarts_available):
         const panning = drawn();
         eq("in Pan mode, a re-render lights the Pan button", [panning.zoomButton, panning.panButton], ["#666", "#4e91fc"]);
         check("with the marquee off", panning.marquee !== "emphasis", panning.marquee);
-        """)
+        """.replace("CHARGE_POINT_CHART_NAMES", json.dumps(CHARGE_POINT_CHART_NAMES)))

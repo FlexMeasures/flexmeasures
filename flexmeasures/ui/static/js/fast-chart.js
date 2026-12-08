@@ -1694,7 +1694,7 @@ function buildLineBarOption(elementId, groups, opts) {
   const allSourceTypes = new Set(
     groups.flatMap((g) => g.series.map((s) => lineTypeForSource(s.source)))
   );
-  const showSourceKey = opts.chartType !== "bar_chart" && groups[0].nameBySensor && allSourceTypes.size > 1;
+  const showSourceKey = opts.chartType !== "bar-chart" && groups[0].nameBySensor && allSourceTypes.size > 1;
   const topOffset = TOP_OFFSET;
 
   // Vertical layout: subplots, then (in legends-below mode) the slider and
@@ -1919,7 +1919,7 @@ function buildLineBarOption(elementId, groups, opts) {
       seriesMeta.push(null); // keep series/meta aligned for the tooltip formatter
     }
     group.series.forEach((s) => {
-      const isBar = opts.chartType === "bar_chart";
+      const isBar = opts.chartType === "bar-chart";
       const entry = {
         name: s.name,
         type: isBar ? "bar" : "line",
@@ -2236,7 +2236,7 @@ function buildHistogramOption(elementId, data, opts) {
 /* ============================== heatmaps ============================== */
 
 function buildHeatmapOption(elementId, data, opts) {
-  const split = opts.chartType === "weekly_heatmap" ? "weekly" : "daily";
+  const split = opts.chartType === "weekly-heatmap" ? "weekly" : "daily";
   const rows = mostPrevalentSourceRows(numericRows(data));
   if (rows.length === 0) {
     return null;
@@ -2497,7 +2497,7 @@ function buildSessionHitSeries(sessions, categoryIndex) {
 }
 
 // The graph titles and sensor name that the Charge Points chart goes by come in as opts.chargePointChart,
-// from the same constants the Python chart builder uses (CHARGE_POINT_CHART_NAMES in belief_charts.py):
+// from the registry of asset chart types, whose layout of the Charge Points chart uses the same names (CHARGE_POINT_CHART_NAMES in chart_types.py):
 // - sessionsTitle: the dashboard group holding the raw session-marker sensors (arrival, departure, plug in/out, start/stop charging).
 //   Their values are epoch timestamps, not plottable quantities, so (like Vega-Lite) only the Charge Points chart type shows them;
 //   the default multi-sensor view hides this group.
@@ -2515,15 +2515,31 @@ function capitalizeTitle(title) {
  * Whether the Charge Points chart shows this graph below its sessions.
  *
  * @param {string} title - The graph's title, as in sensors_to_show.
- * @param {Object} chargePointChart - The names the Charge Points chart goes by (CHARGE_POINT_CHART_NAMES in belief_charts.py).
+ * @param {Object} chargePointChart - The names the Charge Points chart goes by (CHARGE_POINT_CHART_NAMES in chart_types.py).
  * @returns {boolean}
  */
 export function isChargePointCompanionTitle(title, chargePointChart) {
   return ((chargePointChart || {}).companionTitles || []).includes(capitalizeTitle(title));
 }
 
+/**
+ * The names the Charge Points chart goes by, which an asset chart needs to tell its graphs apart.
+ *
+ * Throws when they are missing, rather than drawing an untitled sessions chart, or a default chart that shows the session timestamps:
+ * includes/graphs.html always passes them, so their absence is a mistake in the caller, which should show.
+ *
+ * @param {Object} opts - The fast chart options.
+ * @returns {Object} - opts.chargePointChart.
+ */
+function requireChargePointChart(opts) {
+  if (!opts.chargePointChart) {
+    throw new Error("An asset chart needs opts.chargePointChart (CHARGE_POINT_CHART_NAMES in chart_types.py) to tell its graphs apart.");
+  }
+  return opts.chargePointChart;
+}
+
 export function buildChargePointSessionsOption(elementId, data, opts) {
-  const chargePointChart = opts.chargePointChart || {};
+  const chargePointChart = requireChargePointChart(opts);
   const sessions = pivotChargePointSessions(data);
   if (sessions.length === 0) {
     return null;
@@ -2764,15 +2780,18 @@ export function buildChargePointSessionsOption(elementId, data, opts) {
  * @param {Object[]} data - Decompressed chart data rows.
  * @param {Object} [options] - { groupSpec, chartType, legendsBelow, datasetName,
  *   fullBeliefInfo }.
- *   chartType: "line" (default), "bar_chart", "histogram", "daily_heatmap",
- *   "weekly_heatmap" or "chart_for_chargepoint_sessions".
+ *   chartType: "line" (default), "bar-chart", "histogram", "daily-heatmap",
+ *   "weekly-heatmap" or "charge-point-sessions" (see fastChartDrawsChartType);
+ *   the legacy names "bar_chart", "daily_heatmap" and "weekly_heatmap" are accepted, too.
  */
 export function renderFastChart(elementId, data, options) {
   const container = document.getElementById(elementId);
   if (!container || typeof echarts === "undefined") {
     return;
   }
-  const opts = options || {};
+  // Work with the public chart type name, also when given a legacy one.
+  const opts = { ...(options || {}) };
+  opts.chartType = publicChartTypeName(opts.chartType);
 
   let instance = instances[elementId];
   if (!instance || instance.chart.isDisposed()) {
@@ -2817,12 +2836,13 @@ export function renderFastChart(elementId, data, options) {
   let option;
   if (opts.chartType === "histogram") {
     option = buildHistogramOption(elementId, data, opts);
-  } else if (opts.chartType === "daily_heatmap" || opts.chartType === "weekly_heatmap") {
+  } else if (opts.chartType === "daily-heatmap" || opts.chartType === "weekly-heatmap") {
     option = buildHeatmapOption(elementId, data, opts);
-  } else if (opts.chartType === "chart_for_chargepoint_sessions") {
+  } else if (opts.chartType === "charge-point-sessions") {
     option = buildChargePointSessionsOption(elementId, data, opts);
   } else {
-    const sessionsTitle = (opts.chargePointChart || {}).sessionsTitle;
+    // On the sensor page there is one sensor, and no sessions graph to leave out.
+    const sessionsTitle = opts.isSensorPage ? undefined : requireChargePointChart(opts).sessionsTitle;
     const groupSpec = (opts.groupSpec || []).filter((g) => g.title !== sessionsTitle);
     const groups = groupData(data, groupSpec);
     option = groups.length > 0 ? buildLineBarOption(elementId, groups, opts) : null;
@@ -3301,7 +3321,42 @@ function rerenderKeepingZoom(elementId, changedOptions) {
 // Charts with a time x-axis carry the toolbox dataZoom (zoom/reset) feature and a
 // shared, resettable zoom; the category-axis charts (histogram, heatmaps) do not.
 function isZoomableChartType(chartType) {
-  return !["histogram", "daily_heatmap", "weekly_heatmap"].includes(chartType);
+  return !["histogram", "daily-heatmap", "weekly-heatmap"].includes(publicChartTypeName(chartType));
+}
+
+// The legacy names of the sensor chart types, mapped to their public, kebab-case names (see flexmeasures/data/models/charts/chart_types.py).
+const LEGACY_CHART_TYPE_NAMES = new Map([
+  ["bar_chart", "bar-chart"],
+  ["daily_heatmap", "daily-heatmap"],
+  ["weekly_heatmap", "weekly-heatmap"],
+]);
+
+// The chart types the fast chart draws, by their public names:
+// the default asset chart (drawn as lines), the Charge Points chart, and the built-in sensor chart types.
+// Chart types registered by plugins are not among them, so pages draw those with Vega-Lite.
+const FAST_CHART_TYPES = [
+  "line",
+  "default",
+  "charge-point-sessions",
+  "bar-chart",
+  "histogram",
+  "daily-heatmap",
+  "weekly-heatmap",
+];
+
+/**
+ * The public name of a chart type, given its public or legacy name; any other name is returned as it is.
+ */
+export function publicChartTypeName(chartType) {
+  return LEGACY_CHART_TYPE_NAMES.get(chartType) || chartType;
+}
+
+/**
+ * Whether the fast chart draws this chart type (given by its public or legacy name).
+ * For other chart types, such as those registered by plugins, pages show the Vega-Lite chart instead.
+ */
+export function fastChartDrawsChartType(chartType) {
+  return FAST_CHART_TYPES.includes(publicChartTypeName(chartType));
 }
 
 // Zoom conveniences on the time-axis charts. Desktop: pre-select the toolbox "Zoom"
