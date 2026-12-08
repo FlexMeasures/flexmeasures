@@ -3999,8 +3999,8 @@ class StorageScheduler(MetaStorageScheduler):
 
         :param connection_power: The connection power the reference implies, normally the planned connection power.
         :param price_kink:       The price kink, NaN where there is none.
-        :param upper_capacity:   The nearest site capacity above, hard or breach-priced (one the plan does not breach), NaN where there is none.
-        :param lower_capacity:   The nearest site capacity below, hard or breach-priced (one the plan does not breach), NaN where there is none.
+        :param upper_capacity:   The nearest site capacity above, hard or breach-priced (a breach-priced production capacity the plan breaches included), NaN where there is none.
+        :param lower_capacity:   The nearest site capacity below, hard or breach-priced (a breach-priced consumption capacity the plan breaches included), NaN where there is none.
         :returns:                The deviations the device lets pass, as ``(low, high)``, infinite on a side where it never reacts.
         """
         kinks_above = [upper_capacity]
@@ -4503,27 +4503,35 @@ class StorageScheduler(MetaStorageScheduler):
         site_capacities = self._site_capacities(
             commodity_to_devices, ems_constraints, commitments, len(ems_schedule), n
         )
-        # A breach-priced capacity the plan already breaches is no kink (beyond it the cost is linear), so it caps no headroom.
+        # A breach-priced capacity the plan already breaches is no kink on its far side (beyond it the cost is linear), so it caps no headroom there,
+        # but on the way back the cost bends at it again, so it bounds the headroom on the side back towards it:
+        # a breached consumption capacity is a kink below the connection power, a breached production capacity a kink above it.
         with np.errstate(invalid="ignore"):
+            breached_max = {
+                c: planned_net[c] > caps["soft max"] + tolerance
+                for c, caps in site_capacities.items()
+            }
+            breached_min = {
+                c: planned_net[c] < caps["soft min"] - tolerance
+                for c, caps in site_capacities.items()
+            }
             upper_capacity = {
-                c: np.fmin(
-                    caps["hard max"],
-                    np.where(
-                        planned_net[c] > caps["soft max"] + tolerance,
-                        np.nan,
-                        caps["soft max"],
-                    ),
+                c: np.fmin.reduce(
+                    [
+                        caps["hard max"],
+                        np.where(breached_max[c], np.nan, caps["soft max"]),
+                        np.where(breached_min[c], caps["soft min"], np.nan),
+                    ]
                 )
                 for c, caps in site_capacities.items()
             }
             lower_capacity = {
-                c: np.fmax(
-                    caps["hard min"],
-                    np.where(
-                        planned_net[c] < caps["soft min"] - tolerance,
-                        np.nan,
-                        caps["soft min"],
-                    ),
+                c: np.fmax.reduce(
+                    [
+                        caps["hard min"],
+                        np.where(breached_min[c], np.nan, caps["soft min"]),
+                        np.where(breached_max[c], caps["soft max"], np.nan),
+                    ]
                 )
                 for c, caps in site_capacities.items()
             }

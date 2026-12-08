@@ -539,7 +539,7 @@ The price kink is the bend in the cost of the connection as a function of its ne
 at 0 kW where importing costs the consumption price and exporting earns only the lower production price, or at a capacity that binds.
 A site capacity binds where the plan sits at it, whether it is a hard limit or a breach-priced one (as ``site-consumption-capacity`` and ``site-production-capacity`` are by default),
 since crossing a breach-priced limit costs the breach price.
-Where the plan breaches such a limit on purpose, it is off that kink: beyond the limit, each kW costs the breach price on top of the energy price, which the plan found worth paying, so the breached limit is no kink, and the headroom (below) reaches past it.
+Where the plan breaches such a limit on purpose, it is off that kink: beyond the limit, each kW costs the breach price on top of the energy price, which the plan found worth paying, so the breached limit is no kink beyond it, and the headroom (below) reaches past it in that direction; on the way back, the cost bends at the limit again, so it bounds the headroom on that side.
 Only the window's largest breach is priced once more (the peak part of the breach price), so where two or more slots tie at that peak, a rise in one of them raises the peak, while a drop leaves it to the others: the planned connection power is a kink in each of them.
 Where the plan traded that peak (a device could have gone further beyond the limit, and one back towards it, but the plan kept them there), the device holds the planned connection power in those slots, so a deviation does not raise the peak.
 A slot alone at the peak is no kink: a drop there lowers the peak as much as a rise raises it.
@@ -578,7 +578,7 @@ where the plan's miss is shaped by operation modes (the headroom then stands aro
 and where a site capacity binds (hard or breach-priced).
 A reacting slot is off the kink when the plan's connection power is not at the kink, the plan's miss is not shaped by operation modes, and no capacity binds.
 Off the kink, each side of the headroom is the distance from the plan's connection power to the nearest kink in that direction:
-the price kink, where it lies on that side, or the nearest site capacity on that side (hard, or breach-priced like ``site-consumption-capacity`` and ``site-production-capacity``, unless the plan already breaches it), whichever is nearer.
+the price kink, where it lies on that side, or the nearest site capacity on that side (hard, or breach-priced like ``site-consumption-capacity`` and ``site-production-capacity``; a breach-priced one the plan already breaches lies on the side back towards it, so it bounds that side only), whichever is nearer.
 Between two neighbouring kinks the cost of the connection is linear, so absorbing a deviation there gains nothing;
 the device lets it pass, and absorbs only the part that would cross a kink.
 Where there is no kink on a side, the headroom side is ``null``, and the device never reacts that way.

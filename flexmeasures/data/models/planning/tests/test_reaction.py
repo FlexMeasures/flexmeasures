@@ -1364,8 +1364,8 @@ def test_planned_breach_of_a_site_capacity_is_off_the_kink(app, db):
     a load that may consume up to its forecast of 6 kW, next to a 2 kW uncontrolled load, takes all 6 kW, importing 8 kW.
     Beyond the limit each kW costs the breach price on top of the energy price, and still pays, so there is no kink at the planned 8 kW:
     a rise of the uncontrolled load by 1 kW should not make the load curtail (a re-plan keeps it at 6 kW, importing 9 kW).
-    Off the kink, its headroom reaches the nearest kink each way: the price kink at 0 kW, 8 kW below, and the 100 kW site power capacity, 92 kW above,
-    as the breached 5 kW limit is no kink any more.
+    Off the kink, its headroom reaches the nearest kink each way: the breached 5 kW limit, 3 kW below (on the way back, the cost bends at it again, nearer than the price kink at 0 kW),
+    and the 100 kW site power capacity, 92 kW above (beyond the breached limit, it is no kink).
     """
     site, _, load_sensor, price_fields, end = _build_site(
         db,
@@ -1395,7 +1395,7 @@ def test_planned_breach_of_a_site_capacity_is_off_the_kink(app, db):
     np.testing.assert_allclose(data["react"], [1], err_msg="react")
     np.testing.assert_allclose(data["band"].iloc[0], [(0, 0.006)], atol=TOLERANCE)
     np.testing.assert_allclose(
-        data["headroom"].iloc[0], (-0.008, 0.092), atol=TOLERANCE, err_msg="headroom"
+        data["headroom"].iloc[0], (-0.003, 0.092), atol=TOLERANCE, err_msg="headroom"
     )
     _assert_bands_are_well_formed(data)
 
@@ -1403,6 +1403,69 @@ def test_planned_breach_of_a_site_capacity_is_off_the_kink(app, db):
     m_uncontrolled = 0.003
     setpoint = _react(row, m_uncontrolled - row["reference"])
     assert m_uncontrolled + setpoint == pytest.approx(0.009, abs=TOLERANCE)
+
+
+@pytest.mark.parametrize("direction", ["consumption", "production"])
+def test_breached_site_capacity_bounds_the_headroom_on_the_way_back(app, db, direction):
+    """A breach-priced site limit the plan breaches caps no headroom beyond it, but bounds the headroom on the way back towards it.
+
+    One hourly slot (powers in kW, consumption positive), a 5 kW site consumption capacity breached at 30 EUR/MWh (and 30 EUR/MW for the peak),
+    while consuming pays 20 EUR/MWh: below the limit, each kW earns, beyond it each kW costs 10 EUR/MWh more than it earns.
+    An uncontrolled load of 8 kW breaches the limit by itself, so a load that may consume up to its forecast of 6 kW stays idle (not at its forecast, the edge of its band).
+    The breached limit is no kink at the planned 8 kW, and the load is alone at the window's peak, so it is off the kink,
+    with headroom down to the limit (3 kW below, nearer than the price kink at 0 kW) and up to the 100 kW site power capacity (92 kW above).
+    A 4 kW drop of the uncontrolled load then makes the load consume the 1 kW beyond the headroom, holding the connection at the limit,
+    as a re-plan with 4 kW of uncontrolled load does (it consumes up to the limit, where consuming stops paying).
+    The production case mirrors it, with PV feeding in at 20 EUR/MWh next to 8 kW of uncontrolled production, against a 5 kW site production capacity.
+    """
+    sign = 1 if direction == "consumption" else -1
+
+    def schedule(uncontrolled_kw: float, name: str) -> pd.DataFrame:
+        site, _, load_sensor, price_fields, end = _build_site(
+            db,
+            site_name=f"Reaction site (breached {direction} capacity, {name})",
+            consumption_prices=[-20] if direction == "consumption" else [50],
+            production_prices=[-30] if direction == "consumption" else [20],
+            load_kw=[sign * uncontrolled_kw],
+            n_hours=1,
+        )
+        power = _hourly_kw_sensor(db, site, f"{direction} device power", [])
+        forecast = _hourly_kw_sensor(db, site, f"{direction} device forecast", [6])
+        return _compute_reaction(
+            site,
+            None,
+            load_sensor,
+            price_fields,
+            end,
+            site_power_capacity="100 kW",
+            flex_model=[_curtailable_device(power, forecast, direction)],
+            flex_context_extra={
+                f"site-{direction}-capacity": "5 kW",
+                f"site-{direction}-breach-price": "0.03 EUR/kW",
+            },
+        )[power.id]["data"]
+
+    data = schedule(8, "plan")
+    np.testing.assert_allclose(data["p"], [0], atol=TOLERANCE)
+    np.testing.assert_allclose(data["react"], [1], err_msg="react")
+    np.testing.assert_allclose(
+        data["headroom"].iloc[0],
+        sorted((-sign * 0.003, sign * 0.092)),
+        atol=TOLERANCE,
+        err_msg="headroom",
+    )
+    _assert_bands_are_well_formed(data)
+
+    row = data.iloc[0]
+    m_uncontrolled = sign * 0.004
+    setpoint = _react(row, m_uncontrolled - row["reference"])
+    assert setpoint == pytest.approx(sign * 0.001, abs=TOLERANCE)
+    assert m_uncontrolled + setpoint == pytest.approx(sign * 0.005, abs=TOLERANCE)
+
+    # A re-plan with the drop in the forecast does the same.
+    np.testing.assert_allclose(
+        schedule(4, "re-plan with a drop")["p"], [sign * 0.001], atol=TOLERANCE
+    )
 
 
 def _apply_the_chain(rows: list[pd.Series], deviation: float) -> list[float]:
