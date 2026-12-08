@@ -4686,6 +4686,122 @@ def test_multi_device_battery_fails_on_unresolvable_soc_sensor(
         scheduler.compute()
 
 
+@pytest.mark.parametrize(
+    "consumption_capacity, production_capacity, idle",
+    [
+        # Pinned at zero throughout: nothing can flow, so the starting stock does not matter.
+        ("0 kW", "0 kW", True),
+        (
+            [
+                {
+                    "start": "2020-01-01T00:00+01:00",
+                    "end": "2020-01-01T04:00+01:00",
+                    "value": "0 kW",
+                }
+            ],
+            "0 kW",
+            True,
+        ),
+        # Able to charge: the starting stock matters, so a missing reading still fails.
+        ("2.5 kW", "0 kW", False),
+        # Idle at first, able to charge later (an expected arrival): still fails.
+        (
+            [
+                {
+                    "start": "2020-01-01T00:00+01:00",
+                    "end": "2020-01-01T02:00+01:00",
+                    "value": "0 kW",
+                },
+                {
+                    "start": "2020-01-01T02:00+01:00",
+                    "end": "2020-01-01T04:00+01:00",
+                    "value": "2.5 kW",
+                },
+            ],
+            "0 kW",
+            False,
+        ),
+    ],
+)
+def test_multi_device_idle_device_needs_no_recent_soc(
+    request,
+    db,
+    building,
+    setup_generic_asset_types,
+    consumption_capacity,
+    production_capacity,
+    idle,
+):
+    """A device whose power is pinned at zero throughout the schedule, such as a charger without a car,
+    is scheduled without a recent state-of-charge reading:
+    its stock cannot change, so no stock constraints are needed.
+    A device that can move power at any time in the schedule still needs one."""
+    battery_type = setup_generic_asset_types["battery"]
+    # The db fixture keeps its data across the parametrized cases, so each case names its assets apart.
+    case = request.node.callspec.id
+    site = _add_parent_site(db, building, f"idle device soc test site {case}")
+    power_sensor, soc_sensor = _add_battery_device(
+        db, site, battery_type, f"idle device without soc reading {case}"
+    )
+    power_sensor_2, _ = _add_battery_device(
+        db,
+        site,
+        battery_type,
+        f"idle device test battery 2 {case}",
+        with_soc_sensor=False,
+    )
+    db.session.commit()
+
+    resolution = timedelta(hours=1)
+    start = pd.Timestamp("2020-01-01T00:00:00", tz="Europe/Amsterdam")
+    end = start + 4 * resolution
+
+    flex_model = [
+        {
+            # The state-of-charge sensor holds no recent value.
+            "sensor": power_sensor.id,
+            "state-of-charge": {"sensor": soc_sensor.id},
+            "soc-min": "0 kWh",
+            "soc-max": "60 kWh",
+            "consumption-capacity": consumption_capacity,
+            "production-capacity": production_capacity,
+        },
+        {
+            # A second device keeps the flex-model in multi-device mode.
+            "sensor": power_sensor_2.id,
+            "soc-at-start": "0 kWh",
+            "soc-min": "0 kWh",
+            "soc-max": "10 kWh",
+            "power-capacity": "2.5 kW",
+        },
+    ]
+
+    scheduler: Scheduler = StorageScheduler(
+        asset_or_sensor=site,
+        start=start,
+        end=end,
+        resolution=resolution,
+        flex_model=flex_model,
+        flex_context={
+            "consumption-price": "1000 EUR/MWh",
+            "production-price": "1000 EUR/MWh",
+            "site-power-capacity": "100 kW",
+        },
+        return_multiple=True,
+    )
+    if not idle:
+        with pytest.raises(ValueError, match="No recent state-of-charge value"):
+            scheduler.compute()
+        return
+    schedules = scheduler.compute()
+    idle_schedule = next(
+        s["data"]
+        for s in schedules
+        if s.get("name") == "storage_schedule" and s["sensor"] == power_sensor
+    )
+    assert (idle_schedule.abs() < 1e-9).all()
+
+
 def test_asset_scheduler_charges_from_default_zero_soc(
     db, building, setup_generic_asset_types
 ):

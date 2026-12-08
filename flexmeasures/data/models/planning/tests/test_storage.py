@@ -1993,6 +1993,36 @@ def test_deserialize_storage_soc_at_start_rejects_stale_state_of_charge_sensor(
         scheduler.deserialize_config()
 
 
+def test_deserialize_storage_soc_at_start_accepts_no_recent_state_of_charge_when_idle(
+    add_charging_station_assets, setup_markets
+):
+    """A device pinned at zero power throughout the schedule needs no recent state-of-charge reading, and gets no stock constraints."""
+    start = pd.Timestamp("2015-01-01T06:00:00+01:00")
+    end = start + timedelta(hours=12)
+    charging_station = add_charging_station_assets["Test charging station"]
+    power_sensor = next(s for s in charging_station.sensors if s.name == "power")
+    soc_sensor = add_charging_station_assets["uni-soc"]
+
+    scheduler = StorageScheduler(
+        power_sensor,
+        start,
+        end,
+        power_sensor.event_resolution,
+        flex_model={
+            "state-of-charge": {"sensor": soc_sensor.id},
+            "soc-min": "0 MWh",
+            "soc-max": "5 MWh",
+            "consumption-capacity": "0 kW",
+            "production-capacity": "0 kW",
+        },
+        flex_context={"consumption-price": {"sensor": setup_markets["epex_da"].id}},
+    )
+
+    scheduler.deserialize_config()
+
+    assert scheduler.flex_model.get("soc_at_start") is None
+
+
 def test_deserialize_storage_soc_at_start_rejects_missing_state_of_charge_sensor(
     add_charging_station_assets, setup_markets
 ):
