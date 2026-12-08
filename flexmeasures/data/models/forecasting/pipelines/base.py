@@ -924,8 +924,8 @@ class BasePipeline:
                 """Select latest regressor values known at forecast belief time.
 
                 :param realized_only:           Keep only beliefs that are realized, as their sensor's knowledge horizon defines it.
-                :param fall_back_to_forecast:   Also keep unrealized beliefs (forecasts) for events without any realized belief,
-                                                which is ignored unless ``realized_only`` is set.
+                :param fall_back_to_forecast:   With ``realized_only``, also keep unrealized beliefs (forecasts) for events without any realized belief
+                                                (without ``realized_only``, all beliefs are kept anyway).
                                                 Some regressor sensors only ever record forecasts (e.g. weather forecasts),
                                                 and would otherwise yield no values at all.
                 """
