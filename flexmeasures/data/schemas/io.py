@@ -136,11 +136,27 @@ class Input(SupportsLegacyFieldAliases, Schema):
         return data
 
 
-# Accept the snake_case spelling of each multiword field, which was the only one up to v1.1.
+# Accept the snake_case spelling of each multiword field the input had up to v1.1, which was the only spelling then.
+# Fields added later are spelled in kebab-case only, so this list is written out rather than derived from the fields.
+# Two fields also took the name the report parameters and sensor references use for the same filter: `prior` and `source-account`.
 Input.legacy_field_aliases = {
-    attribute: field.data_key
-    for attribute, field in Input._declared_fields.items()
-    if field.data_key not in (None, attribute)
+    "event_starts_after": "event-starts-after",
+    "event_ends_before": "event-ends-before",
+    "belief_time": "prior",
+    "beliefs_after": "beliefs-after",
+    "horizons_at_least": "horizons-at-least",
+    "horizons_at_most": "horizons-at-most",
+    "user_source_ids": "user-source-ids",
+    "source_account_ids": "source-account",
+    "source_types": "source-types",
+    "exclude_source_types": "exclude-source-types",
+    "most_recent_beliefs_only": "most-recent-beliefs-only",
+    "most_recent_events_only": "most-recent-events-only",
+    "use_latest_version_per_event": "use-latest-version-per-event",
+    "one_deterministic_belief_per_event": "one-deterministic-belief-per-event",
+    "one_deterministic_belief_per_event_per_source": "one-deterministic-belief-per-event-per-source",
+    "most_recent_only": "most-recent-only",
+    "sum_multiple": "sum-multiple",
 }
 
 

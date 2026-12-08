@@ -526,10 +526,30 @@ INPUT_FIELDS_IN_BOTH_SPELLINGS = [
 ]
 
 
-def test_input_accepts_each_multiword_field_in_kebab_case_and_in_snake_case():
-    """Every multiword field of a reporter's input is listed above, so that a new one cannot miss either spelling."""
+def test_input_accepts_the_snake_case_spelling_of_each_multiword_field_it_had_in_v1_1():
+    """Each multiword field of a reporter's input up to v1.1 keeps its snake_case spelling, and is listed above, so that neither spelling can go missing."""
     from flexmeasures.data.schemas.io import Input
 
+    multiword_fields_in_v1_1 = {
+        "event_starts_after",
+        "event_ends_before",
+        "belief_time",
+        "beliefs_after",
+        "horizons_at_least",
+        "horizons_at_most",
+        "user_source_ids",
+        "source_account_ids",
+        "source_types",
+        "exclude_source_types",
+        "most_recent_beliefs_only",
+        "most_recent_events_only",
+        "use_latest_version_per_event",
+        "one_deterministic_belief_per_event",
+        "one_deterministic_belief_per_event_per_source",
+        "most_recent_only",
+        "sum_multiple",
+    }
+    assert set(Input.legacy_field_aliases) == multiword_fields_in_v1_1
     listed = {(kebab, snake) for kebab, snake, _ in INPUT_FIELDS_IN_BOTH_SPELLINGS} | {
         ("user-source-ids", "user_source_ids"),
         ("source-account", "source_account_ids"),
@@ -537,6 +557,10 @@ def test_input_accepts_each_multiword_field_in_kebab_case_and_in_snake_case():
     assert {
         (kebab, snake) for snake, kebab in Input.legacy_field_aliases.items()
     } == listed
+    data_keys = {
+        field.data_key or name for name, field in Input._declared_fields.items()
+    }
+    assert set(Input.legacy_field_aliases.values()) <= data_keys
 
 
 def test_input_names_the_filters_as_report_parameters_and_sensor_references_do(
