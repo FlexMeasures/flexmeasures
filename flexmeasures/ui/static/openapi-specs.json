@@ -43,6 +43,14 @@
                     "user_id": {
                       "type": "integer",
                       "description": "The ID of the authenticated user."
+                    },
+                    "refresh-token": {
+                      "type": "string",
+                      "description": "Returned only when include-refresh-token is true."
+                    },
+                    "expires-in": {
+                      "type": "integer",
+                      "description": "Access-token lifetime in seconds, returned with refresh-token."
                     }
                   }
                 }
@@ -54,6 +62,31 @@
           },
           "401": {
             "description": "UNAUTHORIZED"
+          },
+          "409": {
+            "description": "The user's active API refresh-token family limit has been reached.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string",
+                      "example": "refresh_token_family_limit"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid request fields, such as an invalid include-refresh-token value."
           },
           "429": {
             "description": "TOO_MANY_REQUESTS - You called the API more often than your rate limit allows. Wait for as long as the Retry-After header says, then try again."
@@ -104,6 +137,128 @@
         },
         "tags": [
           "Public"
+        ]
+      }
+    },
+    "/api/refreshAuthToken": {
+      "post": {
+        "summary": "Rotate a refresh token and obtain a new access token.",
+        "description": "No access token or password is required.\nSave the returned refresh token atomically and serialize refresh requests.\nReuse revokes the token family,\nexcept for one retry with the previous refresh token shortly after its rotation (60 seconds by default),\nwhich returns the same replacement refresh token.\n",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "refresh-token"
+                ],
+                "properties": {
+                  "refresh-token": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "New access and refresh token pair.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "auth_token": {
+                      "type": "string"
+                    },
+                    "user_id": {
+                      "type": "integer"
+                    },
+                    "refresh-token": {
+                      "type": "string"
+                    },
+                    "expires-in": {
+                      "type": "integer",
+                      "description": "Access-token lifetime in seconds."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The JSON in the request body cannot be parsed."
+          },
+          "401": {
+            "description": "Invalid, expired or revoked refresh token. Authenticate again."
+          },
+          "422": {
+            "description": "UNPROCESSABLE_ENTITY"
+          },
+          "429": {
+            "description": "TOO_MANY_REQUESTS - You called the API more often than your rate limit allows. Wait for as long as the Retry-After header says, then try again."
+          }
+        },
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/api/revokeRefreshToken": {
+      "post": {
+        "summary": "Revoke this refresh-token family.",
+        "description": "Existing access tokens remain valid until expiry or invalidation.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "refresh-token"
+                ],
+                "properties": {
+                  "refresh-token": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Refresh-token family revoked.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "revoked": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The JSON in the request body cannot be parsed."
+          },
+          "401": {
+            "description": "Invalid, expired or revoked refresh token."
+          },
+          "422": {
+            "description": "UNPROCESSABLE_ENTITY"
+          },
+          "429": {
+            "description": "TOO_MANY_REQUESTS - You called the API more often than your rate limit allows. Wait for as long as the Retry-After header says, then try again."
+          }
+        },
+        "tags": [
+          "Auth"
         ]
       }
     },
@@ -646,7 +801,7 @@
       },
       "post": {
         "summary": "Post sensor data",
-        "description": "Send data values via JSON, where the duration and number of values determine the resolution.\n\nThe example request posts four values for a duration of one hour, where the first\nevent start is at the given start time, and subsequent events start in 15 minute intervals throughout the one hour duration.\n\nThe sensor is the one with ID=1.\nThe unit has to be convertible to the sensor's unit.\nThe resolution of the data has to match the sensor's required resolution, but\nFlexMeasures will attempt to resample compatible resolutions.\nThe list of values may include null values.\nThe request body is limited by FLEXMEASURES_MAX_SENSOR_DATA_INGESTION_BYTES\n(3 MiB by default).\n",
+        "description": "Send data values via JSON, where the duration and number of values determine the resolution.\n\nThe example request posts four values for a duration of one hour, where the first\nevent start is at the given start time, and subsequent events start in 15 minute intervals throughout the one hour duration.\n\nThe sensor is the one with ID=1.\nThe unit has to be convertible to the sensor's unit.\nThe resolution of the data has to match the sensor's required resolution, but\nFlexMeasures will attempt to resample compatible resolutions.\nThe list of values may include null values.\nThe request body is limited by FLEXMEASURES_MAX_SENSOR_DATA_INGESTION_BYTES\n(3 MiB by default).\n\n<strong>Repeating values.</strong>\nWith `repeat` and `until`, the values are a pattern (such as one day of SoC limits) that is saved, and then repeated daily, on the same weekday only, on workdays or on weekends, until the given date.\nThe pattern itself is saved too, unless the repeat days leave out the day it starts on (such as a Saturday pattern repeated on workdays).\nThe pattern may be at most one day long when repeated daily, on workdays or on weekends, or one week long when repeated on the same weekday,\nit may not be finer than the sensor's resolution, and the sensor may not record instantaneous values.\nEach repeat lands on the same local time in the sensor's timezone, also across daylight saving time transitions (\u00b9).\nThe response then includes a `report`, which counts the values saved, lists the clock changes that left out, repeated or moved a value, and counts the clock changes checked.\nRepeating is limited to one year after the pattern starts, and to FLEXMEASURES_MAX_REPEATED_SENSOR_VALUES values (100,000 by default).\n\n<strong>Dry run.</strong>\nWith `dry-run`, nothing is saved, and the response holds the values that would be saved (`data`), in the sensor's unit and at its resolution, plus the `report` when repeating.\nA dry run is always answered directly, rather than as a job.\n`data` lists the values in the shape of posted sensor data, as regular series in time order (\u00b9), with null values filling the gaps between repeats.\n\n(\u00b9) On a clock change, repeats stay on the local wall-clock time.\nOn fall-back, the repeated hour gets an extra event (reported under `duplicated`).\nOn spring-forward, a value whose slot the clock skips entirely is left out (`omitted`),\nand a slot the clock skips in part starts when the clock resumes and keeps its full duration, so it may overlap the next slot (`shifted`).\nIn a dry run, `data` is therefore always a list of regular series: usually one, more when an event falls off the sensor's resolution grid (such as around half-hour clock changes).\n",
         "security": [
           {
             "ApiAuthKey": []
@@ -682,6 +837,21 @@
                     "duration": "PT1H",
                     "unit": "m\u00b3/h"
                   }
+                },
+                "repeat_dry_run": {
+                  "summary": "Check what repeating two hourly SoC minima daily would save",
+                  "value": {
+                    "values": [
+                      80,
+                      90
+                    ],
+                    "start": "2026-11-02T06:00:00+01:00",
+                    "duration": "PT2H",
+                    "unit": "kWh",
+                    "repeat": "daily",
+                    "until": "2026-11-03",
+                    "dry-run": true
+                  }
                 }
               }
             }
@@ -692,7 +862,66 @@
             "description": "ACCEPTED"
           },
           "200": {
-            "description": "PROCESSED"
+            "description": "PROCESSED",
+            "content": {
+              "application/json": {
+                "examples": {
+                  "repeat_dry_run": {
+                    "summary": "What repeating two hourly SoC minima daily would save",
+                    "value": {
+                      "data": [
+                        {
+                          "start": "2026-11-02T06:00:00+01:00",
+                          "duration": "PT26H",
+                          "values": [
+                            80,
+                            90,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            80,
+                            90
+                          ],
+                          "unit": "kWh"
+                        }
+                      ],
+                      "report": {
+                        "n-values": 4,
+                        "period": "daily",
+                        "n-occurrences": 1,
+                        "pattern-included": true,
+                        "n-omitted": 0,
+                        "n-duplicated": 0,
+                        "n-shifted": 0,
+                        "n-transitions-checked": 0,
+                        "transitions": []
+                      },
+                      "status": "PROCESSED",
+                      "message": "Request has been processed."
+                    }
+                  }
+                }
+              }
+            }
           },
           "400": {
             "description": "INVALID_REQUEST"
@@ -3738,7 +3967,7 @@
       },
       "patch": {
         "summary": "Update an automation.",
-        "description": "Any subset of the fields can be sent.\n\nChanging the recurrence or the timezone, or reactivating the automation, resets its cursor to just before the minute of the change,\nso runs from before it are not caught up on, while a run due in that very minute still is.\nAn automation's runs wait for the latest runs of the automations in `depends-on` that are due at or before their own scheduled time,\nso either side of a dependency can change its recurrence or timezone.\nFlagging an automation as critical, or no longer critical, leaves its cursor as it is, as it does not change which runs are due.\nUnless you are an admin, a new cron expression may not run more often than the minimum interval for the automation's type:\nby default once every 15 minutes, and once an hour for forecasting automations\n(a host can change this with the `FLEXMEASURES_AUTOMATION_MIN_INTERVAL` setting).\n\nNew `parameters`, a new `data-generator` or `config`, or another `source` are validated as on creation, including the access checks on the sensors involved.\nEvery run of the automation checks the access of the user it runs as (`runs-as`: its creator, at first), who stays the same,\nso the sensors involved are checked against the access of both the user making the change and that user.\nWhen that user's access falls short, the 403 response carries `reason: run-user-lacks-access`.\nSet `run-as-me` to have the automation run as the user making the change from then on, instead;\nthe sensors are then checked against that user's access only, and the switch is written to the asset's audit log.\nUse this to take over an automation whose runs are refused, for instance because that user's account was deactivated, or they no longer have access to one of its sensors.\nAn automation set up through the CLI runs as nobody, as the CLI is trusted:\nan edit of it is checked against the access of the user making the change only, and its runs stay unchecked.\nA new `config` replaces the current one as a whole, so it has to repeat any setting to keep.\nIt moves the automation to the data source storing that config, and the old data source is left as it is,\nbecause other automations may share it, and what was computed under it was computed with its config.\nSending a `data-generator` without a `config`, or the other way round, keeps the one left out.\nRuns before and after such a change are kept apart, while which runs are due stays the same.\nA schedule automation's data source follows from the asset, so it accepts new `parameters` only.\n\nRequires permission to add data under the asset.\n",
+        "description": "Any subset of the fields can be sent.\n\nChanging the recurrence or the timezone, or reactivating the automation, resets its cursor to just before the minute of the change,\nso runs from before it are not caught up on, while a run due in that very minute still is.\nAn automation's runs wait for the latest runs of the automations in `depends-on` that are due at or before their own scheduled time,\nso either side of a dependency can change its recurrence or timezone.\nFlagging an automation as critical, or no longer critical, leaves its cursor as it is, as it does not change which runs are due.\nUnless you are an admin, a new cron expression may not run more often than the minimum interval for the automation's type:\nby default once every 15 minutes, and once an hour for forecasting automations\n(a host can change this with the `FLEXMEASURES_AUTOMATION_MIN_INTERVAL` setting).\n\nNew `parameters`, a new `data-generator` or `config`, or another `source` are validated as on creation, including the access checks on the sensors involved.\nEvery run of the automation checks the access of the user it runs as (`runs-as`: its creator, at first), who stays the same,\nso the sensors involved are checked against the access of both the user making the change and that user.\nWhen that user's access falls short, the 403 response carries `reason: run-user-lacks-access`.\nSet `run-as-me` to have the automation run as the user making the change from then on, instead;\nthe sensors are then checked against that user's access only, and the switch is written to the asset's audit log.\nUse this to take over an automation whose runs are refused, for instance because that user's account was deactivated, or they no longer have access to one of its sensors.\nAdmins, the account admins of the asset's organisation and its consultants can instead hand the automation to someone else, by sending that user's ID as `run-as` (for instance, before a colleague leaves).\nThe change is refused (403, with `reason: named-run-user-lacks-access` and the `refusal`) when that user could not run the automation, as every run would then be refused,\nand a user who does not exist, is inactive, or is not one you may see, is refused alike (422, under `run-as`).\nAn automation set up through the CLI runs as nobody, as the CLI is trusted:\nan edit of it is checked against the access of the user making the change only, and its runs stay unchecked.\nA new `config` replaces the current one as a whole, so it has to repeat any setting to keep.\nIt moves the automation to the data source storing that config, and the old data source is left as it is,\nbecause other automations may share it, and what was computed under it was computed with its config.\nSending a `data-generator` without a `config`, or the other way round, keeps the one left out.\nRuns before and after such a change are kept apart, while which runs are due stays the same.\nA schedule automation's data source follows from the asset, so it accepts new `parameters` only.\n\nRequires permission to add data under the asset.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -3810,6 +4039,13 @@
                   "description": "Every run checks your access from now on, for example because the runs of the user it ran as are refused.",
                   "value": {
                     "run-as-me": true
+                  }
+                },
+                "run_as": {
+                  "summary": "Hand the automation's runs to someone else",
+                  "description": "Every run checks the access of user 2 from now on. Only for admins, the account admins of the asset's organisation and its consultants.",
+                  "value": {
+                    "run-as": 2
                   }
                 },
                 "stop-monitoring": {
@@ -7683,6 +7919,11 @@
             "type": "boolean",
             "description": "Have the automation run as you from now on, so that every run checks your access, rather than that of the user it runs as now (its creator, at first). Without it, a change of what the automation computes has to pass the access checks of both you and that user. Use this to take over an automation whose runs are refused, for instance because that user's account was deactivated, or they no longer have access to one of its sensors.",
             "example": true
+          },
+          "run-as": {
+            "type": "integer",
+            "description": "ID of the user to have the automation run as from now on, so that every run checks their access. Only admins and the account-admins of the asset's organisation may name someone else; naming yourself is the same as `run-as-me`. The change is refused when that user could not run the automation, as every run would then be refused.",
+            "example": 2
           }
         },
         "additionalProperties": false
@@ -7908,6 +8149,12 @@
       "AuthRequestSchema": {
         "type": "object",
         "properties": {
+          "include-refresh-token": {
+            "type": "boolean",
+            "default": false,
+            "description": "Also issue a rotating refresh token and access-token expires-in (seconds).",
+            "example": true
+          },
           "email": {
             "type": "string",
             "description": "The user's email address."
@@ -8509,6 +8756,23 @@
               "PostWeatherDataRequest"
             ],
             "description": "Obsolete message type from [<abbr title='Universal Smart Energy Framework'>USEF</abbr>](https://www.usef.energy/)."
+          },
+          "repeat": {
+            "type": "string",
+            "enum": [
+              "daily",
+              "same-weekday",
+              "workdays",
+              "weekends"
+            ],
+            "description": "Repeat the values every day, every 7 days (on the same weekday only), on workdays (Monday to Friday), or on weekends (Saturday and Sunday), at the same local time in the sensor's timezone, until the date given by `until`. The values are then a pattern of at most one day (or one week, for `same-weekday`).",
+            "example": "daily"
+          },
+          "until": {
+            "type": "string",
+            "format": "date",
+            "description": "With `repeat`: the last date to repeat the values on, inclusive, in the sensor's timezone. At most one year after the values start.",
+            "example": "2026-11-30"
           }
         },
         "required": [

@@ -23,9 +23,14 @@ def edit_form_html() -> str:
     return match.group(1)
 
 
-def edit_page_js(checks: str) -> str:
-    """Put the edit form on the page, load the page's script, and run the given checks against both."""
-    script = automation_script(can_manage=True, can_run=True)
+def edit_page_js(checks: str, user_account_id: int = 1) -> str:
+    """Put the edit form on the page, load the page's script, and run the given checks against both.
+
+    The page's user belongs to the asset's organisation (account 1), unless another account is given.
+    """
+    script = automation_script(
+        can_manage=True, can_run=True, user_account_id=user_account_id
+    )
     return f"""
         // Appended rather than assigned to the body, which holds the harness's own results element.
         const holder = document.createElement("div");
@@ -34,7 +39,7 @@ def edit_page_js(checks: str) -> str:
         {JQUERY_STUB}
         const page = new Function({json.dumps(script)}
             + "\\nreturn {{ loadedEditDefinition, fillEditAutomationDefinition, resetEditAutomationDefinition, editedDefinition,"
-            + " editRefusalText, sensorLinks, automationAjaxErrorMessage }};")();
+            + " editRefusalText, sensorLinks, automationAjaxErrorMessage, runUserOptions, fillRunUserPicker }};")();
         const field = (id) => document.getElementById(id);
         {checks}
     """
@@ -193,4 +198,79 @@ def test_error_messages_do_not_end_in_two_periods(assert_js):
            page.automationAjaxErrorMessage({responseJSON: {message: "You cannot be authorized for this content or functionality."}}),
            "You cannot be authorized for this content or functionality");
         eq("a message without one is left alone", page.automationAjaxErrorMessage({responseJSON: {message: "Gone"}}), "Gone");
+    """))
+
+
+def test_the_run_user_picker_offers_the_organisations_other_users(assert_js):
+    """The picker lists the active users of the asset's organisation by name, leaving out you (the page's user 2) and whom it runs as already."""
+    assert_js(edit_page_js("""
+        const users = [
+            {id: 2, username: "admin", active: true},
+            {id: 5, username: "Zoe", active: true},
+            {id: 1, username: "toy-user", active: true},
+            {id: 4, username: "Bob", active: true},
+            {id: 6, username: "Gone", active: false},
+        ];
+        eq("by name, without you, whom it runs as, or inactive users",
+           page.runUserOptions(users, {id: 1, name: "toy-user"}),
+           [{id: 4, name: "Bob"}, {id: 5, name: "Zoe"}]);
+        eq("an automation running as nobody can go to anyone else",
+           page.runUserOptions(users, null).map((user) => user.id), [4, 1, 5]);
+
+        page.resetEditAutomationDefinition();
+        check("the picker waits for the users to be listed",
+              field("editAutomationRunAs").disabled && field("editAutomationRunAsGroup").classList.contains("d-none"), "shown");
+        check("and says what it lists, and what saving checks",
+              field("editAutomationRunAsNote").textContent.startsWith("Lists your organisation's users."),
+              field("editAutomationRunAsNote").textContent);
+        page.fillRunUserPicker(users, {id: 1, name: "toy-user"});
+        eq("once listed, it keeps the run user by default, then offers the others",
+           [...field("editAutomationRunAs").options].map((option) => option.value), ["", "4", "5"]);
+        eq("each named with their ID", field("editAutomationRunAs").options[1].text, "Bob (user 4)");
+        check("and can be used", !field("editAutomationRunAs").disabled
+              && !field("editAutomationRunAsGroup").classList.contains("d-none"), "still hidden");
+
+        page.fillRunUserPicker(users, {id: 5, name: "Zoe"});
+        eq("listing again for another automation replaces the options",
+           [...field("editAutomationRunAs").options].map((option) => option.value), ["", "4", "1"]);
+    """))
+
+
+def test_the_run_user_picker_names_the_organisation_it_lists_for_someone_from_another(
+    assert_js,
+):
+    """A host admin or a consultant picks from the users of the asset's organisation, not their own, so the note names it."""
+    assert_js(
+        edit_page_js(
+            """
+        page.resetEditAutomationDefinition();
+        check("the note names the asset's organisation",
+              field("editAutomationRunAsNote").textContent.startsWith("Lists the users of Toy Account."),
+              field("editAutomationRunAsNote").textContent);
+    """,
+            user_account_id=7,
+        )
+    )
+
+
+def test_the_edit_form_sends_run_as_only_when_someone_is_chosen(assert_js):
+    """Run-as is sent only when a user is chosen, and takes the place of run-as-me."""
+    assert_js(edit_page_js("""
+        page.resetEditAutomationDefinition();
+        const loaded = page.loadedEditDefinition(
+            {id: 7, type: "forecasting"},
+            {parameters: {sensor: 2092}, source: {id: 6, description: "x", config: {}}, "runs-as": {id: 1, name: "toy-user"}});
+        page.fillEditAutomationDefinition(loaded);
+        page.fillRunUserPicker([{id: 4, username: "Bob", active: true}], loaded.runsAs);
+
+        eq("nobody chosen, so it is not sent", page.editedDefinition(loaded), {});
+        field("editAutomationRunAs").value = "4";
+        eq("a chosen user is sent by ID", page.editedDefinition(loaded), {"run-as": 4});
+        field("editAutomationParameters").value = JSON.stringify({sensor: 2093});
+        eq("together with other changes", page.editedDefinition(loaded), {parameters: {sensor: 2093}, "run-as": 4});
+
+        page.resetEditAutomationDefinition();
+        eq("reopening the form forgets the choice", field("editAutomationRunAs").value, "");
+        check("and hides the picker until the users are listed again",
+              field("editAutomationRunAsGroup").classList.contains("d-none"), "shown");
     """))

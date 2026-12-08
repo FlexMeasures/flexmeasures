@@ -32,6 +32,7 @@ from flexmeasures.data.schemas.times import TimezoneField
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.schemas.sources import DataSourceIdField
 from flexmeasures.data.services.automations import (
+    AssignedRunUserLacksAccess,
     AutomationSensorsUnknown,
     run_user_problem,
     update_automation,
@@ -257,6 +258,11 @@ def edit_automation(
             run_as_user_id=run_as.id if run_as is not None else None,
             dependencies=dependencies,
         )
+    except AssignedRunUserLacksAccess as e:
+        db.session.rollback()
+        abort(
+            f"Automation {automation.id} was not changed, as the user named with --run-as could not run it: {e.refusal}"
+        )
     except ValidationError as e:
         # The messages name the part of the definition at fault, which is not always the parameters.
         db.session.rollback()
@@ -269,16 +275,13 @@ def edit_automation(
         return
     problem = run_user_problem(automation)
     run_as_hint = f"Run it as someone who may with `flexmeasures edit automation --id {automation.id} --run-as <user id>`."
-    changes_what_runs = run_as is not None or any(
+    # A user named with --run-as who could not run it was refused already, while updating.
+    changes_what_runs = any(
         given is not None
         for given in (parameters_file, generator_class, config_file, source)
     )
     if problem is not None and changes_what_runs:
         db.session.rollback()
-        if run_as is not None:
-            abort(
-                f"Automation {automation.id} was not changed, as the user named with --run-as could not run it: {problem}"
-            )
         abort(
             f"Automation {automation.id} was not changed, as every run would be refused: {problem}"
             f" Pass --run-as <user id> in the same command to run it as someone who may."
