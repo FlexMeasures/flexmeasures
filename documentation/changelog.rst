@@ -9,6 +9,7 @@ v1.1.4 | December xx, 2026
 
 Bugfixes
 -----------
+* Require pandas below 3: timely-beliefs 5.0.0 no longer keeps pandas below 3, and on pandas 3 a schedule with a flex-config field given as time segments failed, as pandas 3 removed ``fillna(method=...)``; pandas 3 is supported from v1.2.0 on [see `PR #2955 <https://www.github.com/FlexMeasures/flexmeasures/pull/2955>`_]
 * Default a storage's ``soc-min`` to 0 again, as before v1.0.0: a flex-model without a ``soc-min`` behaves like ``soc-min: 0``, so a battery is no longer scheduled into a negative state of charge, and a ``soc-usage`` beyond what the stock holds is left out at the ``soc-delta-breach-price`` (or, with ``relax-soc-constraints`` off, makes the schedule infeasible); the toy battery now also sets ``soc-min`` explicitly [see `PR #2884 <https://www.github.com/FlexMeasures/flexmeasures/pull/2884>`_]
 
 
