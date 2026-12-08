@@ -14,8 +14,10 @@ from flexmeasures.data.models.planning import Scheduler
 from flexmeasures.data.models.planning.exceptions import InfeasibleProblemException
 from flexmeasures.data.models.planning.utils import initialize_series
 from flexmeasures.data.models.data_sources import DataSource
+from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
 from flexmeasures.data.models.time_series import TimedBelief
 from flexmeasures.data.tests.utils import exception_reporter
+from flexmeasures.tests.utils import get_test_sensor
 from flexmeasures.utils.job_utils import work_on_rq
 from flexmeasures.data.services.scheduling import (
     get_data_source_for_job,
@@ -123,6 +125,63 @@ def test_scheduling_a_battery(
     # Count only this job's message — the RQ worker may also process other queued jobs.
     out = capsys.readouterr().out
     assert out.count(f"Job {job.id} made schedule.") == 1, out
+
+
+@pytest.mark.parametrize("process_type", ["INFLEXIBLE", "SHIFTABLE", "BREAKABLE"])
+def test_scheduling_a_process(
+    fresh_db,
+    app,
+    setup_fresh_test_data,
+    add_market_prices_fresh_db,
+    process_type,
+):
+    """A process can be scheduled through a job, as the API and ``--as-job`` do.
+
+    Job creation runs Scheduler.collect_flex_config, which puts the asset id into
+    a single-device flex-model. ProcessSchedulerFlexModelSchema used to refuse that
+    key, so every process job failed (#2930). Tests that call the scheduler
+    directly skip collect_flex_config, which is why none of them caught it.
+    """
+    asset_type = fresh_db.session.execute(
+        select(GenericAssetType).filter_by(name="process")
+    ).scalar_one_or_none() or GenericAssetType(name="process")
+    asset = GenericAsset(name="Test process", generic_asset_type=asset_type)
+    process = Sensor(
+        name="power",
+        generic_asset=asset,
+        event_resolution=timedelta(hours=1),
+        unit="kW",
+    )
+    fresh_db.session.add_all([asset, process])
+    fresh_db.session.flush()
+
+    epex_da = get_test_sensor(fresh_db)
+    tz = pytz.timezone("Europe/Amsterdam")
+    start = tz.localize(datetime(2015, 1, 2))
+    end = tz.localize(datetime(2015, 1, 3))
+
+    job = create_scheduling_job(
+        asset_or_sensor=process,
+        start=start,
+        end=end,
+        belief_time=start,
+        resolution=timedelta(hours=1),
+        flex_model={"duration": "PT4H", "process-type": process_type, "power": 4},
+        flex_context={"consumption-price": {"sensor": epex_da.id}},
+    )
+    work_on_rq(app.queues["scheduling"], exc_handler=exception_reporter)
+
+    finished_job = Job.fetch(job.id, connection=app.queues["scheduling"].connection)
+    assert finished_job.is_finished, finished_job.latest_result().exc_string
+
+    scheduler_source = get_data_source_for_job(finished_job)
+    power_values = fresh_db.session.scalars(
+        select(TimedBelief)
+        .filter(TimedBelief.sensor_id == process.id)
+        .filter(TimedBelief.source_id == scheduler_source.id)
+    ).all()
+    assert len(power_values) == 24
+    assert sorted(abs(v.event_value) for v in power_values) == [0] * 20 + [4] * 4
 
 
 scheduler_specs = {
