@@ -30,7 +30,9 @@
     import { fetchChartData, fetchChartAnnotations } from "{{ url_for('flexmeasures_ui.static', filename='js/chart-data-fetch.js') }}?v={{ flexmeasures_version }}";
     import { restoreChartDateRange, rememberChartDateRange } from "{{ url_for('flexmeasures_ui.static', filename='js/chart-date-range.js') }}?v={{ flexmeasures_version }}";
     import { createChartDataCache } from "{{ url_for('flexmeasures_ui.static', filename='js/chart-data-cache.js') }}?v={{ flexmeasures_version }}";
-    import { renderFastChart, disposeFastChart, setFastChartReplayTime, setFastChartFullBeliefInfo, getFastChartVisibleTimeRange, refreshFastChartAnnotations, setFastChartSelection, isChargePointCompanionTitle } from "{{ url_for('flexmeasures_ui.static', filename='js/fast-chart.js') }}?v={{ flexmeasures_version }}";
+    import { renderFastChart, fastChartDrawsChartType, disposeFastChart, setFastChartReplayTime, setFastChartFullBeliefInfo, getFastChartVisibleTimeRange, refreshFastChartAnnotations, setFastChartSelection, setFastChartSelectMode, setFastChartDrawMode, setFastChartDrawScale, getFastChartYAxisMax, getFastChartYAxisMin, refreshFastChartDraftValues, refreshFastChartPreview, isChargePointCompanionTitle } from "{{ url_for('flexmeasures_ui.static', filename='js/fast-chart.js') }}?v={{ flexmeasures_version }}";
+    import { wireDraftValuesPanel } from "{{ url_for('flexmeasures_ui.static', filename='js/draft-values.js') }}?v={{ flexmeasures_version }}";
+    import { wirePreviewStep, panelStepSwitcher, requestJson } from "{{ url_for('flexmeasures_ui.static', filename='js/draft-values-preview.js') }}?v={{ flexmeasures_version }}";
 
     // Only assets have a per-sub-chart "y-axis" config to check loaded data against.
     // Reassigned on save (see reloadChartData) since a save doesn't reload the page.
@@ -40,6 +42,8 @@
 
     // Global variables (Module scoped)
     let picker;
+    // What the preview step of the Draft values panel would save, drawn over the data ({points, superseded}, or null).
+    let draftPreview = null;
     let vegaView;
     let previousResult;
     // Holds the widest contiguous span fetched so far,
@@ -82,7 +86,7 @@
     let fullBeliefInfo = localStorage.getItem('fm-full-belief-info') === '1';
     let syncFullBeliefInfoToggle = () => {};
     const fastChartElementId = 'fast-chart-container';
-    // The graph titles and sensor name the Charge Points chart goes by, as the Python chart builder names them.
+    // The graph titles and sensor name the Charge Points chart goes by, as the registry of asset chart types names them.
     const chargePointChartNames = {{ charge_point_chart_names | tojson }};
     let fastChartGroupSpec = null;  // subplot structure (titles + sensor groupings), mirroring the Vega-Lite chart
     // sensor id -> sensor type, seeded from the server-computed groupSpec, so we can
@@ -95,7 +99,7 @@
     let fastChartWindow = null;
 
     if ('{{ active_page }}' == 'assets') {
-        chartType = 'chart_for_multiple_sensors';
+        chartType = 'default';
     }
 
     // On an asset, each chart type loads only the data it draws (see GenericAsset.chart_sensors),
@@ -223,14 +227,14 @@
 
     // Chart types whose specs include annotation layers bound to the <datasetName>_annotations dataset
     function chartSupportsAnnotations() {
-        return chartType === 'bar_chart' || chartType === 'chart_for_multiple_sensors';
+        return chartType === 'bar-chart' || chartType === 'default';
     }
 
     {% if active_page == "sensors" and user_can_create_children_sensor %}
     function visibleRange() {
         if (!storeStartDate || !storeEndDate) return null;
         let range = null;
-        if (chartType === 'bar_chart') {
+        if (chartType === 'bar-chart') {
             if (fastRenderActive()) {
                 range = getFastChartVisibleTimeRange(fastChartElementId);
             } else if (vegaView) {
@@ -285,9 +289,13 @@
     // Round a range to what the annotation will cover: whole events on the grid of the first event shown,
     // or, for an instant or an instantaneous sensor, whole minutes (whole seconds when zoomed in to 10 minutes or less).
     function snapToSensorEvents(range) {
+        return snapSelection(range, sensorResolutionMs, sensorEventAnchorMs(), visibleSelectionStepMs());
+    }
+
+    // The grid of the sensor's events runs through the first event shown, or else through the start of the date picker interval.
+    function sensorEventAnchorMs() {
         const data = previousResult && previousResult.data;
-        const anchor = data && data.length > 0 ? new Date(data[0].event_start).getTime() : storeStartDate.getTime();
-        return snapSelection(range, sensorResolutionMs, anchor, visibleSelectionStepMs());
+        return data && data.length > 0 ? new Date(data[0].event_start).getTime() : storeStartDate.getTime();
     }
 
     function showAnnotationRange(range, info, isSelection) {
@@ -356,6 +364,114 @@
         event.preventDefault();
         clearAnnotationSelection();
     });
+
+    // The Draft values panel records values with the select or draw tool of the fast chart, and shows them over the data.
+    // Save and Preview hand them over in a "draftvaluesrecorded" event; nothing is saved from here.
+    const draftValuesPanel = wireDraftValuesPanel(document.getElementById('draftValuesPanel'), {
+        sensorId: {{ sensor.id }},
+        resolutionMs: sensorResolutionMs,
+        unit: {{ sensor.unit | tojson }},
+        timeZone: {{ sensor.timezone | tojson }},
+        getAnchorMs: sensorEventAnchorMs,
+        isTouch: window.matchMedia('(pointer: coarse)').matches,
+        chart: {
+            startSelecting: function () { return startDraftTool(setFastChartSelectMode); },
+            stopSelecting: function () { setFastChartSelectMode(fastChartElementId, false); },
+            startDrawing: function () { return startDraftTool(setFastChartDrawMode); },
+            stopDrawing: function () { setFastChartDrawMode(fastChartElementId, false); },
+            getYAxisMax: function () { return getFastChartYAxisMax(fastChartElementId); },
+            getYAxisMin: function () { return getFastChartYAxisMin(fastChartElementId); },
+            setDrawScale: function (yMax, yMin) { setFastChartDrawScale(fastChartElementId, yMax, yMin); },
+            showSelection: function (range) { setFastChartSelection(fastChartElementId, range); },
+            showDrafts: function (drafts) { refreshFastChartDraftValues(fastChartElementId, drafts); },
+        },
+    });
+
+    // Selecting and drawing need a tool that only the fast chart offers, and only with a time axis.
+    async function startDraftTool(setToolMode) {
+        if (!fastMode) await setFastMode(true);
+        if (chartType !== 'bar-chart') {
+            document.querySelector('#chart-type-picker .dropdown-item[data-chart-type="bar-chart"]').click();
+        }
+        // Switching to the fast chart renders it once its data is in, which may take a moment.
+        for (let attempt = 0; attempt < 50; attempt++) {
+            if (setToolMode(fastChartElementId, true)) return true;
+            await new Promise(function (resolve) { setTimeout(resolve, 100); });
+        }
+        showToast('The chart is still loading. Please try again in a moment.', 'info');
+        return false;
+    }
+
+    // Leaving the fast chart, or its time axis, ends recording and drawing, and keeps the draft values.
+    document.getElementById('fastChartToggle')?.addEventListener('change', function () {
+        if (!this.checked) {
+            draftValuesPanel.endRecording();
+            draftValuesPanel.stopDrawing();
+        }
+    });
+    document.querySelectorAll('#chart-type-picker .dropdown-item').forEach(function (item) {
+        item.addEventListener('click', function () {
+            if (item.dataset.chartType !== 'bar-chart') {
+                draftValuesPanel.endRecording();
+                draftValuesPanel.stopDrawing();
+            }
+        });
+    });
+
+    // Preview opens the panel's second step (Save saves them through it without showing it), which previews the draft values, possibly repeated, and saves them on Confirm.
+    // While it shows, the panel stays open, so the preview can be compared with the data on the chart.
+    const sensorDataPath = apiBasePath + '/api/v3_0/sensors/' + {{ sensor.id }} + '/data';
+    const jsonRequest = function (body) {
+        return { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
+    };
+    wirePreviewStep(document.querySelector('#draftValuesPanel [data-preview-step]'), {
+        sensorId: {{ sensor.id }},
+        resolutionMs: sensorResolutionMs,
+        unit: {{ sensor.unit | tojson }},
+        timeZone: {{ sensor.timezone | tojson }},
+        sourceId: {{ user_data_source_id | default(none) | tojson }},
+        api: {
+            // A dry run says what the same request would save, without saving it.
+            preview: function (body) { return requestJson(sensorDataPath, jsonRequest(Object.assign({}, body, { 'dry-run': true }))); },
+            // The chart data says whose each value is; the window shown is already held, so only data beyond it is fetched.
+            fetchBeliefs: function (range) {
+                return chartDataCache.load(dataPath, { start: range.start, end: range.end, chartType: chartDataChartType() }).then(
+                    function (beliefs) { return { ok: true, status: 200, body: beliefs.filter(function (b) { return b.sensor && b.sensor.id === {{ sensor.id }}; }) }; },
+                    function (e) { return { ok: false, status: 0, body: { message: e.message } }; },
+                );
+            },
+            save: function (payload) { return requestJson(sensorDataPath, jsonRequest(payload)); },
+            jobStatus: function (job) { return requestJson(apiBasePath + '/api/v3_0/jobs/' + encodeURIComponent(job)); },
+            // A user who never saved data before has no data source until their first save.
+            findOwnSource: function () {
+                return requestJson(apiBasePath + '/api/v3_0/sources?type=user').then(function (answer) {
+                    if (!answer.ok) return answer;
+                    const own = ((answer.body && answer.body.sources) || []).find(function (source) { return source.user_id === {{ current_user.id | tojson }}; });
+                    return { ok: true, status: answer.status, body: own ? own.id : null };
+                });
+            },
+        },
+        chart: {
+            showPreview: function (preview) {
+                draftPreview = preview;
+                refreshFastChartPreview(fastChartElementId, preview);
+            },
+            getWindow: function () { return { start: new Date(storeStartDate), end: new Date(storeEndDate) }; },
+            // The date picker selects whole local days, with an inclusive end date.
+            setWindow: function (range) {
+                const start = new Date(range.start);
+                start.setHours(0, 0, 0, 0);
+                const lastDay = new Date(range.end.getTime() - 1);
+                lastDay.setHours(0, 0, 0, 0);
+                picker.setDateRange(start, lastDay);
+                picker.gotoDate(lastDay);
+            },
+            reload: function () { document.dispatchEvent(new CustomEvent('newDataAvailable')); },
+        },
+        drafts: draftValuesPanel,
+        // Back to the draft values, the panel stays open while the user edits them on the chart, until the pointer has been over the panel and leaves it.
+        setVisible: panelStepSwitcher(document.getElementById('draftValuesPanel')),
+    });
     {% endif %}
 
     const initialRange = restoreChartDateRange(
@@ -387,14 +503,24 @@
         const fullBeliefInfoToggle = document.getElementById('fullBeliefInfoToggle');
         const fullBeliefInfoToggleContainer = document.getElementById('fullBeliefInfoToggleContainer');
         const beliefTooltipSupported = () => {
-            if ('{{ active_page }}' === 'sensors') { return chartType === 'bar_chart'; }
-            if (chartType !== 'chart_for_chargepoint_sessions') { return true; }
+            if ('{{ active_page }}' === 'sensors') { return chartType === 'bar-chart'; }
+            if (chartType !== 'charge-point-sessions') { return true; }
             return (fastChartGroupSpec || []).some((group) => isChargePointCompanionTitle(group.title, chargePointChartNames));
         };
         syncFullBeliefInfoToggle = () => {
             if (!fullBeliefInfoToggleContainer) { return; }
             fullBeliefInfoToggleContainer.classList.toggle('d-none', !fastMode || !beliefTooltipSupported());
         };
+        // The fast chart draws the built-in chart types only;
+        // for another chart type (e.g. one registered by a plugin), the page shows the Vega-Lite chart, and disables the toggle to say so.
+        const fastChartToggleTitle = fastChartToggle ? fastChartToggle.parentElement.title : '';
+        const syncFastChartToggle = () => {
+            if (!fastChartToggle) { return; }
+            const drawable = chartTypeSupportedInFastMode();
+            fastChartToggle.disabled = !drawable;
+            fastChartToggle.parentElement.title = drawable ? fastChartToggleTitle : 'The fast chart cannot draw this chart type, so it is drawn with Vega-Lite.';
+        };
+        syncFastChartToggle();
         if (fullBeliefInfoToggle) {
             fullBeliefInfoToggle.checked = fullBeliefInfo;
             fullBeliefInfoToggle.addEventListener('change', function () {
@@ -408,14 +534,8 @@
             if (fastMode) {
                 applyFastMode();
             }
-            fastChartToggle.addEventListener('change', async function () {
-                fastMode = this.checked;
-                localStorage.setItem('fm-fast-charts', fastMode ? '1' : '0');
-                syncFullBeliefInfoToggle();
-                if (fastMode) {
-                    stopReplay();
-                }
-                await applyFastMode();
+            fastChartToggle.addEventListener('change', function () {
+                return setFastMode(this.checked);
             });
         } else {
             fastMode = false;  // no toggle on this page, so always use Vega-Lite
@@ -467,6 +587,7 @@
                 e.preventDefault();
                 chartType = this.getAttribute('data-chart-type');
                 syncFullBeliefInfoToggle();
+                syncFastChartToggle();
                 // Update the active state of the dropdown items
                 var dropdownItems = document.querySelectorAll('.dropdown-item');
                 dropdownItems.forEach(item => {
@@ -1049,16 +1170,29 @@
     return picker
     }
 
-    // Every chart type available on the asset/sensor pages (including the Charge
-    // Point sessions Gantt-style view) has a fast-chart.js renderer.
+    // Whether fast-chart.js draws the current chart type: it draws the built-in chart types (including the Charge Point sessions Gantt-style view),
+    // but not those registered by plugins, which are drawn with Vega-Lite.
     function chartTypeSupportedInFastMode() {
-        return true;
+        return fastChartDrawsChartType(chartType);
     }
 
     // True when the fast (canvas) chart should actually be shown & rendered right
     // now, i.e. the toggle is on AND the current chart type supports it.
     function fastRenderActive() {
         return fastMode && chartTypeSupportedInFastMode();
+    }
+
+    // Switch the fast chart on or off, as the toggle does, and remember the choice.
+    async function setFastMode(on) {
+        const fastChartToggle = document.getElementById('fastChartToggle');
+        if (fastChartToggle) { fastChartToggle.checked = on; }
+        fastMode = on;
+        localStorage.setItem('fm-fast-charts', fastMode ? '1' : '0');
+        syncFullBeliefInfoToggle();
+        if (fastMode) {
+            stopReplay();
+        }
+        await applyFastMode();
     }
 
     // Show either the fast (canvas-based) chart or the Vega-Lite chart, and render it
@@ -1092,7 +1226,7 @@
             // the asset page it's either the Charge Point sessions chart or the
             // default multi-sensor line chart.
             chartType: ('{{ active_page }}' === 'sensors') ? chartType
-                : (chartType === 'chart_for_chargepoint_sessions') ? chartType
+                : (chartType === 'charge-point-sessions') ? chartType
                 : 'line',
             legendsBelow: {{ 'true' if session.get("keep_legends_below_graphs") else 'false' }},
             // sensor page always shows legend below (single sensor, sources are the legend entries)
@@ -1105,6 +1239,10 @@
             timeWindow: fastChartWindow,
             // The sensor page lets users who can annotate select a time range on the chart.
             selectable: {{ 'true' if active_page == "sensors" and user_can_create_children_sensor else 'false' }},
+            {% if active_page == "sensors" and user_can_create_children_sensor %}
+            draftValues: draftValuesPanel.drafts,
+            previewValues: draftPreview,
+            {% endif %}
         };
     }
 
