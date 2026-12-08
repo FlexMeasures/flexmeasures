@@ -921,10 +921,21 @@ class BasePipeline:
                 regressor_columns: list[str],
                 forecast_belief_time: pd.Timestamp,
                 realized_only: bool = False,
+                fall_back_to_forecast: bool = False,
             ) -> pd.DataFrame:
                 """Select latest regressor values known at forecast belief time.
 
-                With ``realized_only``, only beliefs that are realized (as their sensor's knowledge horizon defines it) are selected.
+                :param realized_only:           Keep only beliefs that are realized, as their sensor's knowledge horizon defines it.
+                :param fall_back_to_forecast:   With ``realized_only``, also keep unrealized beliefs (forecasts) for events without any realized belief
+                                                (without ``realized_only``, all beliefs are kept anyway).
+                                                Some regressor sensors only ever record forecasts (e.g. weather forecasts),
+                                                and would otherwise yield no values at all.
+                                                For market data such as day-ahead prices, the proper fix is to set the sensor's knowledge horizon to the gate closure (e.g. ``x_days_ago_at_y_oclock`` with x=1 and y=12),
+                                                under which the prices recorded after it already count as realized;
+                                                this fall-back is the safety net for sensors without such a knowledge horizon.
+                                                Note that a belief recorded at or after gate closure counts as realized whatever its source type,
+                                                so a forecast recorded between gate closure and publication stands in as realized,
+                                                until the published price is recorded (the latest known belief per event wins).
                 """
                 keep = ["event_start", *regressor_columns]
                 if df_.empty:
@@ -933,9 +944,17 @@ class BasePipeline:
                 known = df_.loc[df_["belief_time"] <= forecast_belief_time].copy()
                 if realized_only:
                     for column in regressor_columns:
-                        known[column] = known[column].where(
-                            known[_realized_column(column)]
-                        )
+                        realized = known[_realized_column(column)].astype(bool)
+                        if fall_back_to_forecast:
+                            # Events with a realized value keep only their realized beliefs;
+                            # events without one keep their forecasts.
+                            realized_events = known.loc[
+                                realized & known[column].notna(), "event_start"
+                            ]
+                            realized = realized | ~known["event_start"].isin(
+                                realized_events
+                            )
+                        known[column] = known[column].where(realized)
                     if regressor_columns:
                         known = known.dropna(subset=regressor_columns, how="all")
                 if known.empty:
@@ -1057,12 +1076,15 @@ class BasePipeline:
                     # so the knowledge-horizon test that picks realized sensor values would hide it from the training window entirely.
                     # Its visibility is governed solely by its own belief time,
                     # applied below once the sensor-based frame has been assembled.
+                    # Forecast-only sensors have no realized beliefs (e.g. weather forecasts),
+                    # so the training window falls back to their latest forecasts.
                     future_regressor_columns = self.future_regressors
                     future_known = _latest_known_per_regressor(
                         X_future_regressors_df,
                         future_regressor_columns,
                         belief_time,
                         realized_only=True,
+                        fall_back_to_forecast=True,
                     )
                     realized_slice = _slice_closed(
                         future_known, target_start, target_end
