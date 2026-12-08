@@ -27,7 +27,10 @@ from flexmeasures.data.models.forecasting.utils import (
     apply_forecast_post_processing,
 )
 from flexmeasures.data.models.forecasting.pipelines import base as pipelines_base
-from flexmeasures.data.models.forecasting.pipelines.base import BasePipeline
+from flexmeasures.data.models.forecasting.pipelines.base import (
+    BasePipeline,
+    _realized_column,
+)
 from flexmeasures.data.models.forecasting.pipelines.train import (
     TrainPipeline,
     derive_daily_lag_steps,
@@ -2282,6 +2285,130 @@ def test_forecast_only_future_regressor_populates_training_window(monkeypatch):
         "Expected the day-ahead fall-back to apply per event, so a realized "
         "revision for one event does not affect its neighbours."
     )
+
+
+def test_future_regressor_beliefs_after_gate_closure_are_realized_without_fall_back(
+    app, fresh_db, setup_fresh_test_forecast_data, monkeypatch
+):
+    """Day-ahead beliefs recorded at or after gate closure count as realized, as the sensor's knowledge horizon defines it.
+
+    So with a gate-closure knowledge horizon, such a sensor's values reach the training window as realized values,
+    and need no fall-back to forecasts;
+    a belief recorded before gate closure stays a forecast, and gives way to the realized one.
+    """
+    solar = setup_fresh_test_forecast_data["solar-sensor-1"]
+    prices = Sensor(
+        name="day-ahead prices",
+        generic_asset=solar.generic_asset,
+        unit="EUR/MWh",
+        event_resolution=timedelta(hours=1),
+        # Gate closure: noon the day before, in the market's timezone
+        knowledge_horizon=(
+            x_days_ago_at_y_oclock,
+            {"x": 1, "y": 12, "z": "Europe/Amsterdam"},
+        ),
+    )
+    fresh_db.session.add(prices)
+    expected_values = {}
+    recorded_before_gate_closure = set()
+    for belief in fresh_db.session.scalars(
+        select(TimedBelief).filter_by(sensor_id=solar.id)
+    ).all():
+        event_start = pd.Timestamp(belief.event_start)
+        gate_closure = event_start.tz_convert(
+            "Europe/Amsterdam"
+        ).normalize() - pd.Timedelta(hours=12)
+        if event_start < pd.Timestamp("2025-01-06T00:00+00:00"):
+            # Published an hour after gate closure
+            belief_times = [gate_closure + pd.Timedelta(hours=1)]
+        elif event_start < pd.Timestamp("2025-01-07T00:00+00:00"):
+            # Recorded right at gate closure
+            belief_times = [gate_closure]
+        else:
+            # Forecast an hour before gate closure, then published an hour after it
+            belief_times = [
+                gate_closure - pd.Timedelta(hours=1),
+                gate_closure + pd.Timedelta(hours=1),
+            ]
+            recorded_before_gate_closure.add(belief_times[0].tz_convert("UTC"))
+        for belief_time in belief_times:
+            fresh_db.session.add(
+                TimedBelief(
+                    sensor=prices,
+                    source=belief.source,
+                    event_start=event_start,
+                    belief_time=belief_time,
+                    event_value=belief.event_value
+                    + (1000 if belief_time < gate_closure else 0),
+                )
+            )
+        expected_values[event_start.tz_convert("UTC")] = belief.event_value
+    fresh_db.session.flush()
+
+    loaded_frames = []
+    load_data_all_beliefs = BasePipeline.load_data_all_beliefs
+
+    def capture_loaded_frame(self):
+        df = load_data_all_beliefs(self)
+        loaded_frames.append((self.future_regressors[0], df.copy()))
+        return df
+
+    future_values = []
+    fill_missing_values = BasePipeline._fill_missing_values
+
+    def collect_values(self, data, sensor, sensor_name, *args, **kwargs):
+        if sensor.id == prices.id:
+            future_values.append(data.set_index("event_start")[sensor_name])
+        return fill_missing_values(self, data, sensor, sensor_name, *args, **kwargs)
+
+    monkeypatch.setattr(BasePipeline, "load_data_all_beliefs", capture_loaded_frame)
+    monkeypatch.setattr(BasePipeline, "_fill_missing_values", collect_values)
+
+    TrainPredictPipeline(
+        config={
+            "future-regressors": [prices.id],
+            "train-start": "2025-01-01T00:00+02:00",
+        }
+    ).compute(
+        parameters={
+            "sensor": setup_fresh_test_forecast_data["solar-sensor"].id,
+            "output-path": None,
+            "start": "2025-01-08T00:00+02:00",
+            "end": "2025-01-09T00:00+02:00",
+            "max-forecast-horizon": "PT1H",
+            "forecast-frequency": "PT24H",
+            "probabilistic": False,
+        }
+    )
+
+    # Realized means a belief horizon of zero or less: recorded at or after gate closure, not after the event
+    assert loaded_frames
+    name, loaded = loaded_frames[0]
+    loaded = loaded.dropna(subset=[name])
+    realized = loaded[_realized_column(name)].astype(bool)
+    # The pipeline's frame holds UTC times without a timezone
+    before_gate_closure = pd.to_datetime(loaded["belief_time"], utc=True).isin(
+        recorded_before_gate_closure
+    )
+    assert before_gate_closure.any()
+    assert realized[~before_gate_closure].all(), (
+        "Expected every belief recorded at or after gate closure to count as realized, "
+        "because the sensor's knowledge horizon puts its knowledge time at gate closure."
+    )
+    assert not realized[
+        before_gate_closure
+    ].any(), "Expected beliefs recorded before gate closure to stay forecasts."
+
+    # Every event in the training window has a realized value, so the fall-back to forecasts never applies:
+    # each event gets its realized value, also where a forecast was recorded before gate closure.
+    assert future_values
+    training_values = future_values[0].dropna()
+    training_values.index = pd.to_datetime(training_values.index, utc=True)
+    assert training_values.index.max() >= pd.Timestamp(
+        "2025-01-07T12:00+00:00"
+    ), "Expected the training window to reach the events with a forecast recorded before gate closure."
+    for event_start, value in training_values.items():
+        assert value == expected_values[event_start]
 
 
 def test_annotation_regressor_split_preserves_annotation_columns(monkeypatch):

@@ -928,6 +928,12 @@ class BasePipeline:
                                                 (without ``realized_only``, all beliefs are kept anyway).
                                                 Some regressor sensors only ever record forecasts (e.g. weather forecasts),
                                                 and would otherwise yield no values at all.
+                                                For market data such as day-ahead prices, the proper fix is to set the sensor's knowledge horizon to the gate closure (e.g. ``x_days_ago_at_y_oclock`` with x=1 and y=12),
+                                                under which the prices recorded after it already count as realized;
+                                                this fall-back is the safety net for sensors without such a knowledge horizon.
+                                                Note that a belief recorded at or after gate closure counts as realized whatever its source type,
+                                                so a forecast recorded between gate closure and publication stands in as realized,
+                                                until the published price is recorded (the latest known belief per event wins).
                 """
                 keep = ["event_start", *regressor_columns]
                 if df_.empty:
