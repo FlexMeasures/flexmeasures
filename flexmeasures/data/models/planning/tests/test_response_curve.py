@@ -430,3 +430,80 @@ def test_scheduler_holds_a_stepped_tariff_from_a_custom_commitment(app, db):
     assert evaluate(rule["curve"], 0.001) == pytest.approx(0.001, abs=1e-9)
     assert evaluate(rule["curve"], -0.001) == pytest.approx(0.003, abs=1e-9)
     assert rule["headroom"][1] > 0
+
+
+def test_a_device_without_a_stock_does_not_move_back_within_a_capacity():
+    """A PV panel producing 3 kW on a site at its 12 kW import capacity: a drop in load moves the connection back within it.
+
+    Curtailing the panel to fill the import back up stores nothing for later, so with the capacity costing only beyond it, the panel keeps producing;
+    as a two-sided kink, it would be curtailed.
+    A rise in load, beyond the capacity, it cannot absorb either: it produces all it can already.
+    """
+    one_sided = StorageScheduler._response_curve(
+        [(-3.0, 0.0)], -3.0, 12.0, [(12.0, HARD, 1), (0.0, 0.1)], TOLERANCE
+    )
+    two_sided = StorageScheduler._response_curve(
+        [(-3.0, 0.0)], -3.0, 12.0, [(12.0, HARD), (0.0, 0.1)], TOLERANCE
+    )
+    assert evaluate(one_sided, -2.0) == pytest.approx(-3.0)
+    assert evaluate(two_sided, -2.0) == pytest.approx(-1.0)
+    assert evaluate(one_sided, 2.0) == pytest.approx(-3.0)
+
+
+def test_scheduler_curtails_no_pv_to_fill_an_import_capacity_but_charges_the_battery(
+    app, db
+):
+    """A battery charges up to a 4 kW import capacity in a cheap hour, for a dear one with a large load, with 3 kW of sun on a PV panel that reacts too.
+
+    When the load drops by 2 kW, the battery (with a stock) charges 2 kW more, as the plan values that energy beyond the price it pays;
+    the panel (without one) keeps producing, as curtailing it would only import more.
+    """
+    from flexmeasures.data.models.planning.tests.test_reaction import (
+        _battery_flex_model,
+        _build_site,
+        _compute_reaction,
+    )
+    from flexmeasures.data.models.time_series import Sensor
+
+    site, battery_power, load_sensor, price_fields, end = _build_site(
+        db,
+        site_name="Response curve (PV and battery at an import capacity, dear evening)",
+        consumption_prices=[10, 100],
+        production_prices=[5, 5],
+        load_kw=[1, 12],
+        n_hours=2,
+    )
+    pv = next((s for s in site.sensors if s.name == "pv power"), None)
+    if pv is None:
+        pv = Sensor(
+            name="pv power",
+            generic_asset=site,
+            unit="MW",
+            event_resolution=pd.Timedelta(hours=1),
+        )
+        db.session.add(pv)
+        db.session.commit()
+    rules = _compute_reaction(
+        site,
+        battery_power,
+        load_sensor,
+        price_fields,
+        end,
+        site_power_capacity="4 kW",
+        flex_model=[
+            _battery_flex_model(battery_power, **{"soc-at-start": "0 MWh"}),
+            {
+                "sensor": pv.id,
+                "consumption-capacity": "0 kW",
+                "production-capacity": "3 kW",
+                "power-capacity": "3 kW",
+                "react": True,
+            },
+        ],
+    )
+    battery = rules[battery_power.id]["data"].iloc[0]
+    panel = rules[pv.id]["data"].iloc[0]
+    assert evaluate(panel["curve"], 0.0) == pytest.approx(-0.003, abs=1e-9)
+    assert evaluate(battery["curve"], 0.0) == pytest.approx(0.006, abs=1e-9)
+    assert evaluate(panel["curve"], -0.002) == pytest.approx(-0.003, abs=1e-9)
+    assert evaluate(battery["curve"], -0.002) == pytest.approx(0.008, abs=1e-9)
