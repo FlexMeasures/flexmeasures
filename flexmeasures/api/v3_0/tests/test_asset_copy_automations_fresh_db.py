@@ -691,7 +691,7 @@ def test_a_report_automation_is_copied(fresh_db, automated_site):
     [
         ("user-source-ids", "data source"),
         ("user_source_ids", "data source"),
-        ("source-account-ids", "organisation"),
+        ("source-account", "organisation"),
         ("source_account_ids", "organisation"),
     ],
 )

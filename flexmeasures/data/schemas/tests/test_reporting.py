@@ -502,7 +502,7 @@ def test_pandas_reporter_config_allows_pure_transformations(
 INPUT_FIELDS_IN_BOTH_SPELLINGS = [
     ("event-starts-after", "event_starts_after", "2023-04-10T00:00:00+00:00"),
     ("event-ends-before", "event_ends_before", "2023-04-11T00:00:00+00:00"),
-    ("belief-time", "belief_time", "2023-04-10T12:00:00+00:00"),
+    ("prior", "belief_time", "2023-04-10T12:00:00+00:00"),
     ("beliefs-after", "beliefs_after", "2023-04-09T00:00:00+00:00"),
     ("horizons-at-least", "horizons_at_least", "PT1H"),
     ("horizons-at-most", "horizons_at_most", "PT2H"),
@@ -530,14 +530,29 @@ def test_input_accepts_each_multiword_field_in_kebab_case_and_in_snake_case():
     """Every multiword field of a reporter's input is listed above, so that a new one cannot miss either spelling."""
     from flexmeasures.data.schemas.io import Input
 
-    listed = {kebab for kebab, _, _ in INPUT_FIELDS_IN_BOTH_SPELLINGS} | {
-        "user-source-ids",
-        "source-account-ids",
+    listed = {(kebab, snake) for kebab, snake, _ in INPUT_FIELDS_IN_BOTH_SPELLINGS} | {
+        ("user-source-ids", "user_source_ids"),
+        ("source-account", "source_account_ids"),
     }
-    assert set(Input.legacy_field_aliases.values()) == listed
-    assert Input.legacy_field_aliases == {
-        kebab.replace("-", "_"): kebab for kebab in listed
-    }
+    assert {
+        (kebab, snake) for snake, kebab in Input.legacy_field_aliases.items()
+    } == listed
+
+
+def test_input_names_the_filters_as_report_parameters_and_sensor_references_do(
+    db, app, setup_dummy_sensors, setup_accounts
+):
+    """The cut-off is called `prior` and the organisation filter `source-account`, as elsewhere."""
+    from flexmeasures.data.schemas.io import Input
+
+    loaded = Input().load(
+        {
+            "sensor": 1,
+            "prior": "2023-04-10T12:00:00+00:00",
+            "source-account": [setup_accounts["Prosumer"].id],
+        }
+    )
+    assert "belief_time" in loaded and "source_account_ids" in loaded
 
 
 @pytest.mark.parametrize(
@@ -568,7 +583,7 @@ def test_input_loads_source_references_in_both_spellings(
         {
             "sensor": 1,
             "user-source-ids": [source_id],
-            "source-account-ids": [account_id],
+            "source-account": [account_id],
         }
     )
     from_snake = Input().load(

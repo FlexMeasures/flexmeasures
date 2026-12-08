@@ -45,14 +45,14 @@ class Input(SupportsLegacyFieldAliases, Schema):
     event_starts_after = AwareDateTimeField(data_key="event-starts-after")
     event_ends_before = AwareDateTimeField(data_key="event-ends-before")
 
-    belief_time = AwareDateTimeField(data_key="belief-time")
+    belief_time = AwareDateTimeField(data_key="prior")
     beliefs_after = AwareDateTimeField(data_key="beliefs-after")
 
     horizons_at_least = DurationField(data_key="horizons-at-least")
     horizons_at_most = DurationField(data_key="horizons-at-most")
 
     user_source_ids = fields.List(DataSourceIdField(), data_key="user-source-ids")
-    source_account_ids = AccountIdOrListField(data_key="source-account-ids")
+    source_account_ids = AccountIdOrListField(data_key="source-account")
     source_types = fields.List(fields.Str(), data_key="source-types")
     exclude_source_types = fields.List(fields.Str(), data_key="exclude-source-types")
     most_recent_beliefs_only = fields.Boolean(data_key="most-recent-beliefs-only")

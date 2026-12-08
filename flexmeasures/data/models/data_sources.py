@@ -373,7 +373,7 @@ class DataGenerator:
         fields_to_remove_input = [
             "event-starts-after",
             "event-ends-before",
-            "belief-time",
+            "prior",
             "event_starts_after",
             "event_ends_before",
             "belief_time",

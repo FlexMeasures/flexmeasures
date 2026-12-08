@@ -80,13 +80,14 @@ This parameterizes the computation (from which sensors does data come from, whic
 
     - ``source-types``: list of source type names to include (e.g. ``["forecaster", "scheduler"]``)
     - ``exclude-source-types``: list of source type names to exclude
-    - ``source-account-ids``: list of organisation IDs, to include only data from sources belonging to those organisations (a data source belongs to the organisation it records for, whether a user or a forecaster, scheduler or reporter recorded the data: see :ref:`data_source_filters`)
+    - ``source-account``: list of organisation IDs, to include only data from sources belonging to those organisations (a data source belongs to the organisation it records for, whether a user or a forecaster, scheduler or reporter recorded the data: see :ref:`data_source_filters`)
 
     These correspond to the same filters available on ``Sensor.search_beliefs``.
 
 .. note::
     The fields of an input entry are spelled in kebab-case, such as ``source-types`` and ``most-recent-beliefs-only``.
-    Up to v1.1, they were spelled in snake_case (``source_types``), which is still accepted, so existing reports and automations keep working.
+    Up to v1.1, they were spelled in snake_case (``source_types``), which is still accepted for the fields an input had then, so existing reports and automations keep working.
+    Two of them were also renamed, to the names report parameters and sensor references use for the same filter: ``belief_time`` is now ``prior``, and ``source_account_ids`` is now ``source-account``.
     An input entry giving a field in both spellings is refused.
 
 .. note::

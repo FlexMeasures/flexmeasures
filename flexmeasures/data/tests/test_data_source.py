@@ -175,7 +175,7 @@ def test_data_generator_save_parameters(
         {
             "event-starts-after": "2023-01-01T06:00:00+00:00",
             "event-ends-before": "2023-01-01T18:00:00+00:00",
-            "belief-time": "2023-01-02T00:00:00+00:00",
+            "prior": "2023-01-02T00:00:00+00:00",
         },
         {
             "event_starts_after": "2023-01-01T06:00:00+00:00",

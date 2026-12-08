@@ -52,7 +52,7 @@ The same filters exist elsewhere, with a different spelling:
    * - Sensor reference (flex-model, flex-context, forecaster config)
      - ``source-types``, ``exclude-source-types``, ``source-account``, ``sources`` (all lists)
    * - Input of a reporter
-     - ``source-types``, ``exclude-source-types``, ``source-account-ids``, ``sources`` (see :ref:`reporting`; the snake_case spelling, such as ``source_types``, is still accepted)
+     - ``source-types``, ``exclude-source-types``, ``source-account``, ``sources`` (see :ref:`reporting`; the snake_case spelling, such as ``source_types``, is still accepted)
    * - Query of a data request
      - singular: ``source``, ``source-type``, ``source-account`` (see :ref:`sources`)
 
