@@ -125,6 +125,7 @@ FLEXMEASURES_SUPPORT_PAGE
 
 A URL where users can ask the FlexMeasures host for technical support.
 Will be displayed in the UI footer and on top of the OpenAPI docs page.
+A path on the same site (such as ``/support``, from a plugin) is told which page the user came from (the referrer); an external URL is not.
 
 Default: ``None``
 

@@ -24,6 +24,7 @@ from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.models.user import Role, User
 from flexmeasures.data.services.automations import (
     AUTOMATION_RUN_RETRIED_TYPES,
+    DIRECT_RUN_OF,
     max_dispatch_attempts_criterion,
 )
 from flexmeasures.utils.time_utils import server_now
@@ -132,6 +133,8 @@ def unalerted_failure_criterion(stuck_after: timedelta, now: datetime):
     A run failed when its execution failed, when its execution has been running for longer than ``stuck_after``,
     or when its dispatch failed and will not be attempted again.
     Pruning old runs (see `flexmeasures.data.services.automation_pruning`) uses it too, so that no failure is deleted before the monitor reported it.
+    A direct run of a job is never reported, as whoever performs it sees how it goes (see `direct_run_of_automation_job`),
+    so it is left out here, and pruned like any other run.
     """
     execution_failed = AutomationRun.execution_state == "failed"
     stuck = and_(
@@ -149,6 +152,7 @@ def unalerted_failure_criterion(stuck_after: timedelta, now: datetime):
     )
     return and_(
         AutomationRun.alerted_at.is_(None),
+        ~AutomationRun.plan.has_key(DIRECT_RUN_OF),
         or_(execution_failed, stuck, _dispatch_failed_for_good(now)),
     )
 
@@ -163,6 +167,7 @@ def get_unalerted_failed_automation_runs(
     or when its dispatch failed and will not be attempted again.
     This holds for every automation type, although only the types that record their execution can fail on it.
     Runs of an automation that opted out of monitoring are left out, and stay unreported until it opts back in.
+    So are direct runs of a job, as whoever performs one sees how it goes.
 
     :param stuck_after: How long a run may execute before it counts as stuck.
     :param now:         The moment to judge by, which defaults to the server's current time.

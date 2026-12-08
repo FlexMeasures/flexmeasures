@@ -7,7 +7,7 @@ FlexMeasures Changelog
 v1.2.0 | December xx, 2026
 ============================
 
-.. warning:: Python 3.10 is no longer supported. Upgrade to Python 3.11 or 3.12 before upgrading FlexMeasures.
+.. warning:: Python 3.10 is no longer supported. Upgrade to Python 3.11 or newer (3.11 to 3.14 are supported) before upgrading FlexMeasures.
 
 .. warning:: Upgrading to this version requires running ``flexmeasures db upgrade`` (you can create a backup first with ``flexmeasures db-ops dump``).
              The migrations add automation dependencies, rename the automation's ``schedule_revision`` to ``revision``, flag automations as critical or not monitored,
@@ -17,6 +17,9 @@ v1.2.0 | December xx, 2026
 
 New features
 -------------
+* ``flexmeasures jobs run-job --direct-run`` performs a job in the CLI process, for debugging, leaving the job's status and registries and the jobs that depend on it as they were, while whatever the job saves is still saved; for a job of an automation, a new run on demand, marked as a direct run, records its start and outcome, and the original run is left as it was [see `PR #1927 <https://www.github.com/FlexMeasures/flexmeasures/pull/1927>`_]
+* Asset and sensor charts have public chart type names (``default`` and ``charge-point-sessions`` for assets; ``bar-chart``, ``histogram``, ``daily-heatmap`` and ``weekly-heatmap`` for sensors), which the chart endpoints document and check, while they still accept the names they took so far; plugins can register their own asset and sensor chart types, which the asset and sensor pages offer where they apply [see `PR #2803 <https://www.github.com/FlexMeasures/flexmeasures/pull/2803>`_]
+* The data of an asset's chart can be asked for by the public chart type names, of the built-in chart types and of those that plugins register, and holds only the data of the sensors that chart type draws, also in an asset chart's CSV export and in a chart requested with its data from the API [see `PR #2805 <https://www.github.com/FlexMeasures/flexmeasures/pull/2805>`_]
 * Enforce plan quotas for active users, assets and client organisations, show usage and warn when a selected plan restricts it, and explain quota errors in the CLI and UI [see `PR #2748 <https://github.com/FlexMeasures/flexmeasures/pull/2748>`_]
 * Run a schedule from an asset's context page, with checks for prices known at job time, temporary price and power-capacity choices, links to add missing power sensors, an option to create a sensor with repeating Dutch October or uniform demo prices, job progress, and an option to save the chosen defaults [see `PR #2713 <https://www.github.com/FlexMeasures/flexmeasures/pull/2713>`_]
 * The sensor attribute ``cell-method`` (following the CF conventions) decides how data posted at another resolution is resampled in any unit, not only energy: ``sum`` (a change over the interval, such as kWh, m³, a ramp in kW or a price change) is split and summed, ``mean`` (a level, flow or price) is repeated and averaged, ``maximum`` and ``minimum`` are repeated and aggregated by maximum or minimum, and ``point`` (an instant) is repeated and its last value per interval kept; the attribute is validated on sensors, also against misspellings such as ``cell_method`` [see `PR #2929 <https://www.github.com/FlexMeasures/flexmeasures/pull/2929>`_ and `issue #2924 <https://www.github.com/FlexMeasures/flexmeasures/issues/2924>`_]
@@ -41,6 +44,9 @@ New features
 
 Infrastructure / Support
 -------------------------
+* Support Python 3.13 and 3.14 [see `PR #2962 <https://www.github.com/FlexMeasures/flexmeasures/pull/2962>`_]
+* The footer's *Get Support* link keeps the referrer when ``FLEXMEASURES_SUPPORT_PAGE`` is a page on the same site, so that a plugin's support form can tell which page the user came from; an external support page still gets no referrer [see `PR #2949 <https://www.github.com/FlexMeasures/flexmeasures/pull/2949>`_]
+* Saving beliefs leaves out the unchanged ones with ``drop_unchanged_beliefs`` from timely-beliefs, which FlexMeasures' own ``drop_unchanged_beliefs`` now calls, so the frame no longer switches between belief times and belief horizons on its way to the database [see `PR #2967 <https://www.github.com/FlexMeasures/flexmeasures/pull/2967>`_ and `timely-beliefs PR #214 <https://www.github.com/SeitaBV/timely-beliefs/pull/214>`_]
 * Upgrade to pandas 3 (pandas 2 remains supported), with daily data still following local calendar days across DST changes [see `PR #2955 <https://www.github.com/FlexMeasures/flexmeasures/pull/2955>`_ and `PR #2932 <https://www.github.com/FlexMeasures/flexmeasures/pull/2932>`_]
 * A plugin which registers no Blueprint is no longer dropped before its other registrations run, so a plugin can exist only to register automation types, data generators or critical-automation-failure hooks [see `PR #2856 <https://www.github.com/FlexMeasures/flexmeasures/pull/2856>`_]
 * ``StorageScheduler`` now also stores a ``commodity_costs`` breakdown in the job's ``scheduler_info``, for schedules with several commodities or a commodity other than electricity [see `PR #2448 <https://www.github.com/FlexMeasures/flexmeasures/pull/2448>`_]
@@ -51,6 +57,7 @@ Infrastructure / Support
 
 Bugfixes
 -----------
+* In the Charge Points chart, a Power flow by type graph now shows only the charge points power also when its title starts with a lowercase letter [see `PR #2803 <https://www.github.com/FlexMeasures/flexmeasures/pull/2803>`_]
 * An asset's properties page no longer suggests setting ``group`` to the parent asset when the asset's flex-model references that parent as its group already [see `PR #2959 <https://www.github.com/FlexMeasures/flexmeasures/pull/2959>`_]
 * When a price sensor runs out of data during a schedule, the storage scheduler uses the last available price through the end of the schedule [see `PR #2713 <https://www.github.com/FlexMeasures/flexmeasures/pull/2713>`_]
 * Saving from the UI's flex-context editor no longer deletes the fields it does not edit, such as ``relax-constraints`` set through the API; in a commodity tab, such fields are now also shown as uneditable [see `PR #2892 <https://www.github.com/FlexMeasures/flexmeasures/pull/2892>`_]
