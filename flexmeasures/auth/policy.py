@@ -346,6 +346,14 @@ def check_account_role(user, principal: str) -> bool:
     return False
 
 
+def user_is_consultancy_ancestor_of(user, account) -> bool:
+    """True if the user's home account is a consultancy ancestor of the given account, at any depth."""
+    return any(
+        ancestor.id == user.account.id
+        for ancestor in account.get_consultancy_ancestors()
+    )
+
+
 def check_consultancy_ancestor(user, principal: str) -> bool:
     """Match ``consultancy-of:<account_id>``.
 
@@ -364,19 +372,8 @@ def check_consultancy_ancestor(user, principal: str) -> bool:
         account = current_app.db.session.get(Account, int(account_id))
         if account is None:
             return False
-        return any(
-            ancestor.id == user.account.id
-            for ancestor in account.get_consultancy_ancestors()
-        )
+        return user_is_consultancy_ancestor_of(user, account)
     return False
-
-
-def user_is_consultancy_ancestor_of(user, account) -> bool:
-    """True if the user's home account is a consultancy ancestor of the given account, at any depth."""
-    return any(
-        ancestor.id == user.account.id
-        for ancestor in account.get_consultancy_ancestors()
-    )
 
 
 def can_modify_role(  # noqa: C901
