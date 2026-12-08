@@ -118,6 +118,10 @@ Finally, it is possible to set custom titles for any graph by clicking on the "e
 
 Internally, the asset has a `sensors_to_show` field, which controls which sensor data appears in the plot. This can also be set by a script or through the API. 
 The accepted format is a dictionary with a graph title followed by a plot containing sensors or asset flex-config reference (e.g. `[{"title":"Power","plots":[{"sensor":2}]},{"title":"Costs","plots":[{"sensor":5},{"asset":10,"flex-model":"soc-min"},]}]`).
+As long as no graphs have been chosen for an asset, its `sensors_to_show` is not set (`null`), and two of its sensors are shown as suggested graphs: in one graph if they share a unit, or in a graph each if not.
+The "Edit Graphs" dialogue then starts from these suggested graphs, and only saves them once you edit them.
+An empty list (`[]`), which you get by removing every graph and saving, shows no graphs.
+To go back to suggested graphs, click "Use suggested graphs" under the graphs in the "Edit Graphs" dialogue, or set `sensors_to_show` to `null` through the API.
 
 
 Showing daily KPIs
@@ -155,6 +159,28 @@ An example would be:
         {"title": "Raw Power KPI", "sensor": 3, "function": "sum"}
     ]
 
+
+
+.. _view_replay:
+
+Replaying how data became known
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The play button beside the graphs replays the selected period as it unfolded:
+a vertical ruler moves through belief time, and the graphs show only the data that was known at the ruler's position.
+That makes it easy to see how forecasts and schedules were revised over time.
+
+Two settings below the play button control the replay:
+
+- **Step** sets how far belief time moves when stepping with the ``n`` and ``b`` keys.
+  By default (*Auto*), it follows how often new data was recorded, such as every 15 minutes for a forecast that is renewed every 15 minutes,
+  rounded down to a step that fits a whole number of times in an hour or a day.
+  While playing, the graphs update whenever new data becomes known, whatever the step,
+  except with the *Fast chart* switch turned off: then they move on one step at a time.
+- **Speed** sets how fast belief time passes. At 1×, 6 hours pass per second.
+
+Press ``p`` to play or pause, ``s`` to stop, ``n`` to move one step ahead, ``b`` to move one step back, ``r`` to rewind (play backward), and ``+`` or ``-`` to speed up or slow down.
+The sensor page offers the same replay.
 
 .. _view_asset_properties:
 

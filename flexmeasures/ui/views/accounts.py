@@ -23,6 +23,10 @@ from flexmeasures.data.services.accounts import (
     get_accounts,
     get_audit_log_records,
 )
+from flexmeasures.data.services.plan_quotas import (
+    get_plan_quota_warning,
+    get_plan_usage,
+)
 from flexmeasures.data import db
 from flexmeasures.ui.views import (
     ATTRIBUTES_FIELD_LABEL,
@@ -158,6 +162,7 @@ class AccountCrudUI(FlaskView):
         rate_limits_disabled_in_play_mode = (
             current_app.config.get("FLEXMEASURES_MODE") == "play"
         )
+        plan_usage = get_plan_usage(db.session, account.id)
 
         return render_flexmeasures_template(
             "accounts/account.html",
@@ -171,6 +176,11 @@ class AccountCrudUI(FlaskView):
             effective_default_rate_limit=effective_default_rate_limit,
             effective_trigger_rate_limit=effective_trigger_rate_limit,
             rate_limits_disabled_in_play_mode=rate_limits_disabled_in_play_mode,
+            plan_usage=plan_usage,
+            plan_quota_warnings={
+                plan.id: get_plan_quota_warning(plan, plan_usage)
+                for plan in assignable_plans
+            },
             user_can_update_account=user_can_update_account,
             user_can_create_children=user_can_create_children,
             can_view_account_auditlog=user_can_view_account_auditlog,

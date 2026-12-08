@@ -1,0 +1,78 @@
+# Prepared report template: regularise.
+#
+# Puts the irregular readings of a sensor on a regular grid, such as every 15 minutes,
+# interpolating between the readings on either side of each grid point, using the PandasReporter.
+# Replace each FILL_IN placeholder with one of your own sensor IDs.
+name: regularise
+description: Irregular sensor readings put on a regular grid, interpolating between the readings around each grid point.
+reporter: PandasReporter
+# How the New automation form in the UI presents this template; the CLI does not use it.
+form:
+  # A short summary, shown when hovering over the template in the form's list.
+  summary: "Puts readings taken at irregular times onto a regular 15-minute grid."
+  # Help text under each field, moved from the comments on the parameters below, which the loaded template no longer carries.
+  help:
+    parameters.input[*].sensor: "The sensor recording the irregular readings (data written by reporters is not read back as a reading)."
+    parameters.output[0].sensor: "The sensor to store the regularised readings; same unit as the input, and its event resolution is the grid step (15 minutes, by default)."
+  # The output takes the input's values as they are, so once one sensor is picked, the other search only offers sensors in the same unit.
+  same-unit:
+    - parameters.input[0].sensor
+    - parameters.output[0].sensor
+config:
+  # Each reading is used as one value per moment, without its belief time and source.
+  droplevels: true
+  required_input:
+    - name: irregular
+  required_output:
+    - name: regular
+  transformations:
+    # The grid points (edit "15min" here and below to match the event resolution of the output sensor) ...
+    - df_input: irregular
+      df_output: grid
+      method: resample
+      args: ["15min"]
+      skip_if_empty: true
+    - method: asfreq
+      skip_if_empty: true
+    # ... joined with the readings, in order of time; a reading that falls on a grid point is kept as it is.
+    - df_input: irregular
+      df_output: regular
+      method: combine_first
+      args: ["@grid"]
+      skip_if_empty: true
+    - method: sort_index
+      skip_if_empty: true
+    # Each grid point gets the value interpolated between the readings around it,
+    # and grid points before the first reading get the first reading.
+    - method: interpolate
+      args: ["time"]
+      skip_if_empty: true
+    - method: bfill
+      skip_if_empty: true
+    # Only the grid points remain.
+    - method: resample
+      args: ["15min"]
+      skip_if_empty: true
+    - method: nearest
+      skip_if_empty: true
+parameters:
+  input:
+    # The sensor recording the irregular readings.
+    # Data written by reporters is not read as a reading,
+    # so that the regular values can be stored on the same sensor without being regularised again.
+    - name: irregular
+      sensor: FILL_IN
+      exclude_source_types: [reporter]
+  output:
+    # The sensor to store the regular values, in the unit of the readings, such as the same sensor.
+    - name: regular
+      sensor: FILL_IN
+  # The values are moments on the grid, rather than events lasting a grid interval,
+  # so they can be stored on a sensor recording instantaneous readings, like the input sensor.
+  check_output_resolution: false
+  # Rolling reporting window, which a report automation needs, as it refuses a fixed period:
+  # each run covers the four hours either side of the hour it runs in, so run it every hour, such as at minute 5.
+  # A grid point near the end of the window is interpolated again by later runs, once the readings after it are in.
+  # For a one-off report, fixed "start" and "end" datetimes can replace it.
+  start-offset: HB,-4h
+  end-offset: HB,4h

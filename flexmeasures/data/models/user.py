@@ -65,7 +65,7 @@ class Plan(db.Model):
     an account may create) are enforced through separate code paths, but share this table because
     they are both first-class properties of a commercial plan rather than ad hoc account attributes.
 
-    Quota fields are not enforced yet; enforcement is left to a follow-up.
+    Quotas are enforced when active users, assets or client organisations are added.
     """
 
     __tablename__ = "plan"
@@ -77,7 +77,7 @@ class Plan(db.Model):
     default_rate_limit = Column(String(80), nullable=True)
     trigger_rate_limit = Column(String(80), nullable=True)
 
-    # Quotas, not enforced yet. NULL means no quota (falls back to server-wide behaviour).
+    # NULL means no quota.
     max_users = Column(Integer, nullable=True)
     max_assets = Column(Integer, nullable=True)
     # For consultancy accounts, capping the number of client accounts they may manage.
@@ -139,10 +139,11 @@ class Account(db.Model, AuthModelMixin):
 
     def __acl__(self):
         """
-        Only account admins and consultants can create things in the account (e.g. users or assets).
+        Only account admins and consultants can create things in the account (e.g. users or assets),
+        and edit the account itself (e.g. its name, colors, logo or attributes).
         Consultants (i.e. users with the consultant role) can read and update things in the account,
         but only if their organization is set as a consultancy for the given account.
-        Within same account, everyone can read and update.
+        Within same account, everyone can read.
         Deletion of accounts is left to site admins, using the CLI.
         """
 
@@ -158,13 +159,7 @@ class Account(db.Model, AuthModelMixin):
                 f"role:{CONSULTANT_ROLE}",
             ),
         ]
-        update_access = [
-            f"account:{self.id}",
-            (
-                f"account:{self.consultancy_account_id}",
-                f"role:{CONSULTANT_ROLE}",
-            ),
-        ]
+        update_access = create_access
         return {
             "read": read_access,
             "edit-account": update_access,

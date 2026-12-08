@@ -538,7 +538,9 @@ def _sensor_sources_by_type(
 
 
 def _get_sensor_bdfs_by_source_type(
-    sensor: Sensor, staleness_search: dict
+    sensor: Sensor,
+    staleness_search: dict,
+    sources_by_type: dict[str, list[DataSource]] | None = None,
 ) -> dict[str, BeliefsDataFrame] | None:
     """Get latest event, split by source type for a given sensor with given search parameters.
     We look for the source types that recorded on this sensor, so that a sensor recorded by a source type we do not know about,
@@ -551,8 +553,10 @@ def _get_sensor_bdfs_by_source_type(
     it would read every belief the sensor has whenever this type recorded none of them.
     Naming the sources instead lets the primary key answer the query directly,
     and lets a type with no sources at all be skipped without a query.
+    A caller that already looked the sensor's sources up (see `_sensor_sources_by_type`) can pass them as `sources_by_type`.
     """
-    sources_by_type = _sensor_sources_by_type(sensor, staleness_search)
+    if sources_by_type is None:
+        sources_by_type = _sensor_sources_by_type(sensor, staleness_search)
 
     # Report the default types in their usual order, and any other type that recorded here after them.
     source_types = [
@@ -585,7 +589,10 @@ def _get_sensor_bdfs_by_source_type(
 
 
 def get_staleness_start_times(
-    sensor: Sensor, staleness_search: dict, now: datetime
+    sensor: Sensor,
+    staleness_search: dict,
+    now: datetime,
+    sources_by_type: dict[str, list[DataSource]] | None = None,
 ) -> dict[str, timedelta] | None:
     """Get staleness start times for a given sensor by source.
     Also add whether there has any relevant data (for forecasters and schedulers this is future data).
@@ -596,7 +603,9 @@ def get_staleness_start_times(
     (specifically, when you could have formed an ex-post belief about it).
     """
     staleness_bdfs = _get_sensor_bdfs_by_source_type(
-        sensor=sensor, staleness_search=staleness_search
+        sensor=sensor,
+        staleness_search=staleness_search,
+        sources_by_type=sources_by_type,
     )
     if staleness_bdfs is None:
         return None
@@ -623,7 +632,10 @@ def get_staleness_start_times(
 
 
 def get_stalenesses(
-    sensor: Sensor, staleness_search: dict, now: datetime
+    sensor: Sensor,
+    staleness_search: dict,
+    now: datetime,
+    sources_by_type: dict[str, list[DataSource]] | None = None,
 ) -> dict[str, timedelta] | None:
     """Get the staleness of the sensor split by source.
 
@@ -635,6 +647,7 @@ def get_stalenesses(
     :param staleness_search:    Deserialized keyword arguments to `TimedBelief.search`.
     :param now:                 Datetime representing now, used both to mask future beliefs,
                                 and to measures staleness against.
+    :param sources_by_type:     The sensor's sources per source type, if already looked up (see `_sensor_sources_by_type`).
     """
 
     # Mask beliefs before now
@@ -644,7 +657,10 @@ def get_stalenesses(
     )
 
     staleness_start_times = get_staleness_start_times(
-        sensor=sensor, staleness_search=staleness_search, now=now
+        sensor=sensor,
+        staleness_search=staleness_search,
+        now=now,
+        sources_by_type=sources_by_type,
     )
     if staleness_start_times is None:
         return None
@@ -660,7 +676,12 @@ def get_stalenesses(
 
 
 def get_missing_members(
-    sensor: Sensor, staleness_search: dict, now: datetime, max_staleness: timedelta
+    sensor: Sensor,
+    staleness_search: dict,
+    now: datetime,
+    max_staleness: timedelta,
+    source_type: str = "reporter",
+    sources_by_type: dict[str, list[DataSource]] | None = None,
 ) -> list[Sensor]:
     """Return the sensors that the most recent settled aggregate on the given sensor had to leave out, if any.
 
@@ -672,9 +693,14 @@ def get_missing_members(
     A member that reports a little later than the report runs leaves the newest events partial every time, and the next run completes them,
     so judging the newest event would flag such a group all the time.
     A sensor that no report ever recorded partially on costs only the lookup of its sources, which the summary of sources per sensor answers.
+    Only the sources of the given type are judged, as the status is reported per source type,
+    and a report may be saved under a source of another type than 'reporter' (see `AggregatorReporter.source_type`).
+    A caller judging several source types can pass the sensor's `sources_by_type`, so they are looked up once rather than once per type.
     """
-    reporters = _sensor_sources_by_type(sensor, staleness_search).get("reporter", [])
-    partial = [source for source in reporters if source.missing_members]
+    if sources_by_type is None:
+        sources_by_type = _sensor_sources_by_type(sensor, staleness_search)
+    sources = sources_by_type.get(source_type, [])
+    partial = [source for source in sources if source.missing_members]
     if not partial:
         return []
     belief_search = {
@@ -701,7 +727,7 @@ def get_missing_members(
     latest = TimedBelief.search(
         sensors=sensor,
         most_recent_only=True,
-        source=reporters,
+        source=sources,
         **belief_search,
     )
     if latest.empty:
@@ -714,7 +740,7 @@ def get_missing_members(
         event_ends_before=event_start + sensor.event_resolution,
         one_deterministic_belief_per_event=True,
     )
-    bdf = TimedBelief.search(sensors=sensor, source=reporters, **belief_search)
+    bdf = TimedBelief.search(sensors=sensor, source=sources, **belief_search)
     if bdf.empty:
         return []
     source = bdf.index.get_level_values("source")[0]
@@ -755,7 +781,7 @@ def get_statuses(
     """Get the status of the sensor by source type.
     Main part of result here is a stale value, which is True if the sensor is stale, False otherwise.
     Other values are just context information for the stale value.
-    For reporter data, `missing-members` lists the sensors that the most recent settled aggregate had to leave out (see `get_missing_members`),
+    For aggregated data, `missing-members` lists the sensors that the most recent settled aggregate had to leave out (see `get_missing_members`),
     and is left out where it left out none, which is the case for most sensors.
     """
     if status_specs is None:
@@ -764,10 +790,13 @@ def get_statuses(
     max_staleness = status_specs.pop("max_staleness")
     max_future_staleness = status_specs.pop("max_future_staleness")
     staleness_search = status_specs.pop("staleness_search")
+    # looked up once, for the stalenesses and for the missing members of every source type
+    sources_by_type = _sensor_sources_by_type(sensor, staleness_search)
     stalenesses = get_stalenesses(
         sensor=sensor,
         staleness_search=staleness_search,
         now=now,
+        sources_by_type=sources_by_type,
     )
 
     statuses = list()
@@ -809,18 +838,21 @@ def get_statuses(
             staleness = staleness if staleness > timedelta(0) else -staleness
             reason = f"most recent data is {precisedelta(staleness)} {timeline}, {reason_part} than {precisedelta(max_source_staleness)} {timeline}"
 
-        missing_members = []
-        if source_type == "reporter":
-            missing_members = get_missing_members(
-                sensor, staleness_search, now, max_staleness
+        missing_members = get_missing_members(
+            sensor,
+            staleness_search,
+            now,
+            max_staleness,
+            source_type=source_type,
+            sources_by_type=sources_by_type,
+        )
+        if missing_members:
+            # members are often all called "power", so the asset says which device it is
+            left_out = ", ".join(
+                f"'{member.generic_asset.name}' / {member.name} ({member.id})"
+                for member in missing_members
             )
-            if missing_members:
-                # members are often all called "power", so the asset says which device it is
-                left_out = ", ".join(
-                    f"'{member.generic_asset.name}' / {member.name} ({member.id})"
-                    for member in missing_members
-                )
-                reason += f"; the most recent aggregate old enough to count as stale leaves out {left_out}, which did not report"
+            reason += f"; the most recent aggregate old enough to count as stale leaves out {left_out}, which did not report"
 
         status = dict(
             staleness=staleness,
@@ -865,6 +897,23 @@ def _get_sensor_asset_relation(
         if sensor.id == ctxt_sensor.id:
             relations.append(f"flex context ({field})")
     return ";".join(relations)
+
+
+def _current_user_may_read(sensor: Sensor) -> bool:
+    """Whether the logged-in user may read the sensor (always True without a logged-in user, e.g. in the CLI)."""
+    from flask import has_request_context
+    from flask_login import current_user
+    from werkzeug.exceptions import Forbidden, Unauthorized
+
+    from flexmeasures.auth.policy import check_access
+
+    if not has_request_context() or not current_user.is_authenticated:
+        return True
+    try:
+        check_access(sensor, "read")
+    except (Forbidden, Unauthorized):
+        return False
+    return True
 
 
 def _get_flex_context_sensors(asset: Asset) -> dict[str, Sensor]:
@@ -926,6 +975,9 @@ def get_asset_sensors_metadata(
         if sensor.id is not None and sensor.id < 0:
             # Skip fixed-value sensors, the synthetic stand-ins for flex-config quantities.
             # They carry negative IDs, have no row in the database, and therefore no data connectivity to report on.
+            continue
+        if not _current_user_may_read(sensor):
+            # A flex-context may refer to a sensor the user may not see; do not show its name
             continue
         sensor_status = {}
         sensor_status["id"] = sensor.id
@@ -992,8 +1044,14 @@ def _can_read_automation(automation: Automation | None) -> bool:
     return True
 
 
+# The queues whose jobs are indexed under an asset or its sensors, and so can be listed on its status page.
+ASSET_JOB_QUEUES = ("scheduling", "forecasting", "reporting", "ingestion")
+
+
 def _collect_asset_jobs(
-    asset: Asset, lookup: Callable[[int, str, str], list]
+    asset: Asset,
+    lookup: Callable[[int, str, str], list],
+    queues: tuple[str, ...] = ASSET_JOB_QUEUES,
 ) -> list[tuple]:
     """List the indexed jobs of one asset and of its own sensors.
 
@@ -1002,22 +1060,24 @@ def _collect_asset_jobs(
     :param asset:   Asset to list the jobs for.
     :param lookup:  JobMap method for looking up an asset's or sensor's jobs by ID, queue, and entity type.
                     Use get for full jobs or get_enqueued_at for IDs and enqueue times.
+    :param queues:  Queues to list the jobs of.
     """
     jobs = list()
 
-    # try to get scheduling jobs for asset first (only scheduling jobs can be stored by asset id)
-    jobs.append(
-        (
-            "scheduling",
-            "asset",
-            asset.id,
-            asset.name,
-            lookup(asset.id, "scheduling", "asset"),
+    # Jobs indexed under the asset itself: schedules for the asset, and the jobs of automations on it, which can run on any queue.
+    for queue in queues:
+        jobs.append(
+            (
+                queue,
+                "asset",
+                asset.id,
+                asset.name,
+                lookup(asset.id, queue, "asset"),
+            )
         )
-    )
 
     for sensor in asset.sensors:
-        for queue in ("scheduling", "forecasting", "reporting"):
+        for queue in queues:
             jobs.append(
                 (
                     queue,
@@ -1038,7 +1098,8 @@ def build_asset_jobs_data(
     per_page: int = 10,
     sort_by: str = "enqueued_at",
     sort_dir: str = "desc",
-) -> list[dict] | tuple[list[dict], int]:
+    queue: str | None = None,
+) -> list[dict] | tuple[list[dict], int, int]:
     """Get all jobs data for an asset
 
     :param asset:                Asset to get the jobs for.
@@ -1048,9 +1109,10 @@ def build_asset_jobs_data(
     :param per_page:             Number of jobs per page when page is set.
     :param sort_by:              Field used to sort pages (enqueued_at or queue).
     :param sort_dir:             Sort direction (asc or desc).
+    :param queue:                Queue to list the jobs of (scheduling, forecasting, reporting or ingestion), or None for all of them.
     :returns:                    A list of dictionaries, each containing the following keys:
                                  - job_id: id of a job
-                                 - queue: job queue (scheduling or forecasting)
+                                 - queue: job queue (scheduling, forecasting, reporting or ingestion)
                                  - asset_or_sensor_type: type of an asset that is linked to the job (asset or sensor)
                                  - asset_id: id of the asset the job happened on
                                  - asset_name: name of the asset the job happened on
@@ -1059,10 +1121,12 @@ def build_asset_jobs_data(
                                  - err: job error (equals to None when there was no error for a job)
                                  - enqueued_at: time when the job was enqueued
                                  - metadata_hash: hash of job metadata (internal field)
-                                 When page is set, return that list together with the total job count.
+                                 - can_rerun: whether the current user may re-run the job now, which requires it to have failed
+                                 When page is set, return that list together with the total job count and the count of jobs in the requested queue.
     """
 
     from flexmeasures.data.services.generic_assets import get_readable_offspring
+    from flexmeasures.data.services.job_rerun import can_rerun_job
 
     assets = [asset] + (get_readable_offspring(asset) if include_child_assets else [])
 
@@ -1070,12 +1134,16 @@ def build_asset_jobs_data(
     # A page only needs every job's enqueue time for sorting, and the full jobs on that page.
     lookup = job_map.get if page is None else job_map.get_enqueued_at
 
+    # A page reports the count of all jobs next to the filtered count, so it looks up every queue and filters afterwards.
+    # Without a page, only look up the requested queue, as each lookup fetches full jobs.
+    queues = ASSET_JOB_QUEUES if page is not None or queue is None else (queue,)
+
     jobs = list()
     for asset_to_report_on in assets:
         # Pair each entry with the asset it came from, so that every job can name the asset it happened on.
         jobs.extend(
             (asset_to_report_on, entry)
-            for entry in _collect_asset_jobs(asset_to_report_on, lookup)
+            for entry in _collect_asset_jobs(asset_to_report_on, lookup, queues)
         )
 
     if page is not None:
@@ -1112,6 +1180,9 @@ def build_asset_jobs_data(
         elif sort_dir == "asc":
             flattened_jobs.reverse()
         total_jobs = len(flattened_jobs)
+        if queue is not None:
+            flattened_jobs = [item for item in flattened_jobs if item[1] == queue]
+        filtered_jobs = len(flattened_jobs)
         start = (page - 1) * per_page
         page_of_jobs = flattened_jobs[start : start + per_page]
         fetched_jobs = job_map.fetch_jobs([item[5] for item in page_of_jobs])
@@ -1179,11 +1250,12 @@ def build_asset_jobs_data(
                     "enqueued_at": job.enqueued_at,
                     "created_via": created_via,
                     "metadata_hash": hashlib.sha256(metadata.encode()).hexdigest(),
+                    "can_rerun": can_rerun_job(job, status),
                 }
             )
 
     if page is not None:
-        return jobs_data, total_jobs
+        return jobs_data, total_jobs, filtered_jobs
     return jobs_data
 
 

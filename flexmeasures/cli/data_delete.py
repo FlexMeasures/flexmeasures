@@ -22,6 +22,7 @@ from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.schemas.automations import AutomationIdField
 from flexmeasures.data.services.automations import (
     delete_automation as remove_automation,
+    get_automations_waiting_for,
     get_automations_involving_sensor,
 )
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
@@ -298,6 +299,10 @@ def delete_automation(automation: Automation, force: bool):
     """
     if not force:
         prompt = f"Delete automation '{automation.name}' (ID: {automation.id}) of asset '{automation.asset.name}'?"
+        waiting = get_automations_waiting_for(automation)
+        if waiting:
+            names = ", ".join(f"'{other.name}' (ID: {other.id})" for other in waiting)
+            prompt = f"{names} {'waits' if len(waiting) == 1 else 'wait'} for this automation, and will run without it from now on. {prompt}"
         click.confirm(prompt, abort=True)
     remove_automation(automation, origin="CLI")
     db.session.commit()
@@ -485,7 +490,9 @@ def delete_beliefs(  # noqa: C901
     )
 
     # Prompt based on count of query
-    num_beliefs_up_for_deletion = db.session.scalar(select(func.count()).select_from(q))
+    num_beliefs_up_for_deletion = db.session.scalar(
+        select(func.count()).select_from(q.subquery())
+    )
     # repr(entity) includes the IDs, which matters for the confirmation prompt
     if num_beliefs_up_for_deletion == 0:
         done("0 beliefs found.")
@@ -501,7 +508,9 @@ def delete_beliefs(  # noqa: C901
     )
     click.secho(f"Removing {num_beliefs_up_for_deletion} beliefs ...")
     db.session.commit()
-    num_beliefs_after = db.session.scalar(select(func.count()).select_from(q))
+    num_beliefs_after = db.session.scalar(
+        select(func.count()).select_from(q.subquery())
+    )
     # only show the entity names for the final confirmation
     message = f"{num_beliefs_after} beliefs left on sensors "
     if sensors:
@@ -584,7 +593,9 @@ def delete_unchanged_beliefs(
     if end:
         q = q.join(Sensor, TimedBelief.sensor_id == Sensor.id)
         q = q.filter(TimedBelief.event_start <= end - Sensor.event_resolution)
-    num_beliefs_before = db.session.scalar(select(func.count()).select_from(q))
+    num_beliefs_before = db.session.scalar(
+        select(func.count()).select_from(q.subquery())
+    )
     unchanged_queries = []
     num_forecasts_up_for_deletion = 0
     num_measurements_up_for_deletion = 0
@@ -599,7 +610,7 @@ def delete_unchanged_beliefs(
         )
         unchanged_queries.append(q_unchanged_forecasts)
         num_forecasts_up_for_deletion = db.session.scalar(
-            select(func.count()).select_from(q_unchanged_forecasts)
+            select(func.count()).select_from(q_unchanged_forecasts.subquery())
         )
     if delete_unchanged_measurements:
         q_unchanged_measurements = query_unchanged_beliefs(
@@ -612,7 +623,7 @@ def delete_unchanged_beliefs(
         )
         unchanged_queries.append(q_unchanged_measurements)
         num_measurements_up_for_deletion = db.session.scalar(
-            select(func.count()).select_from(q_unchanged_measurements)
+            select(func.count()).select_from(q_unchanged_measurements.subquery())
         )
 
     num_beliefs_up_for_deletion = (
@@ -634,7 +645,9 @@ def delete_unchanged_beliefs(
         db.session.delete(b)
     click.secho(f"Removing {num_beliefs_up_for_deletion} beliefs ...")
     db.session.commit()
-    num_beliefs_after = db.session.scalar(select(func.count()).select_from(q))
+    num_beliefs_after = db.session.scalar(
+        select(func.count()).select_from(q.subquery())
+    )
     done(f"{num_beliefs_after} beliefs left.")
 
 

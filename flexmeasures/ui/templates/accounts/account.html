@@ -220,12 +220,14 @@
                         {% for plan in plans %}
                         <option
                           value="{{ plan.id }}"
+                          data-quota-warning="{{ plan_quota_warnings[plan.id] }}"
                           {% if plan.id == account.plan_id %}selected{% endif %}
                         >
                           {{ plan.name }}{% if plan.legacy %} (legacy){% endif %}
                         </option>
                         {% endfor %}
                       </select>
+                      <div id="plan-quota-warning" class="alert alert-warning mt-2" role="status" aria-live="polite" style="white-space: pre-line" hidden></div>
                     </div>
                   </div>
                   {% endif %}
@@ -310,7 +312,7 @@
                         data-bs-placement="right"
                         data-bs-html="true"
                         tabindex="0"
-                        title="Default API rate limit: {{ effective_default_rate_limit }}<br>Trigger rate limit: {{ effective_trigger_rate_limit }}{% if rate_limits_disabled_in_play_mode %}<br>Neither limit is enforced in play mode{% endif %}"
+                        title="Default API rate limit: {{ effective_default_rate_limit }}<br>Trigger rate limit: {{ effective_trigger_rate_limit }}{% if rate_limits_disabled_in_play_mode %}<br>Neither limit is enforced in play mode{% endif %}<br>Active users: {{ plan_usage.users }} / {{ account.plan.max_users if account.plan and account.plan.max_users is not none else 'unlimited' }}<br>Assets: {{ plan_usage.assets }} / {{ account.plan.max_assets if account.plan and account.plan.max_assets is not none else 'unlimited' }}<br>Client organisations: {{ plan_usage.clients }} / {{ account.plan.max_clients if account.plan and account.plan.max_clients is not none else 'unlimited' }}"
                       >
                         {% if account.plan %}{{ account.plan.name }}{% if
                         account.plan.legacy %} (legacy){% endif %}{% else %}No
@@ -536,7 +538,7 @@
           $("#usersTable").DataTable().ajax.reload();
 
           showToast(
-            `User <i class='fw-bold'>${username}</i> created successfully!`,
+            `User <i class='fw-bold'>${escapeHtml(username)}</i> created successfully!`,
             'success'
           );
         },
@@ -564,17 +566,17 @@
     active
  ) {
     this.id = id;
-    this.username = `<span>${username}</span>`;
-    this.email = `<a href="mailto:${email}" title="Mail this user">${email}</a>`;
-    this.roles = roles.map((role) => role).join(", ");
+    this.username = `<span>${escapeHtml(username)}</span>`;
+    this.email = `<a href="mailto:${escapeHtml(email)}" title="Mail this user">${escapeHtml(email)}</a>`;
+    this.roles = escapeHtml(roles.join(", "));
     this.url = `/users/${id}`;
 
     if (account == null) this.account = "PUBLIC";
     else
        this.account = `
-              <a href="/accounts/${account["id"]}" title="View this account">${account["name"]}</a>
+              <a href="/accounts/${account["id"]}" title="View this account">${escapeHtml(account["name"])}</a>
             `;
-    this.timezone = timezone;
+    this.timezone = escapeHtml(timezone);
     this.lastLogin = lastLogin
       ? getHumanFriendlyDeltaOrTimeStr(lastLogin, { dateOnlyForOlder: true })
       : "";
@@ -711,9 +713,11 @@ $(document).ready(function () {
   function Asset(id, name, account, latitude, longitude, sensors, asset_type) {
     let icon = asset_icon_map[asset_type.toLowerCase()];
     if (icon === undefined) icon = `icon-${asset_type}`;
+    // Asset types and names are user-defined, and DataTables inserts these cells as HTML.
+    icon = escapeHtml(icon);
 
     this.name = `
-    <i class="${icon} left-icon">${name}</i>
+    <i class="${icon} left-icon">${escapeHtml(name)}</i>
   `;
 
     this.id = id;
@@ -728,7 +732,7 @@ $(document).ready(function () {
     if (account == null) this.owner = "PUBLIC";
     else
       this.owner = `
-          <a href="/accounts/${account["id"]}" title="View this account">${account["name"]}</a>
+          <a href="/accounts/${account["id"]}" title="View this account">${escapeHtml(account["name"])}</a>
         `;
 
     this.num_sensors = sensors.length;
@@ -933,6 +937,10 @@ $(document).ready(function () {
         });
     });
   }
+</script>
+<script type="module">
+  import { initPlanQuotaWarning } from "{{ url_for('flexmeasures_ui.static', filename='js/plan-quota-warning.js') }}?v={{ flexmeasures_version }}";
+  initPlanQuotaWarning(document.getElementById("plan_id"), document.getElementById("plan-quota-warning"));
 </script>
 {% block paginate_tables_script %} {{ super() }} {% endblock %}
 

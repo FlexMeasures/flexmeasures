@@ -1,5 +1,10 @@
 """Tests for flexmeasures/ui/static/js/asset-tree.js, the layout of the asset tree on the asset context page."""
 
+import json
+from pathlib import Path
+
+from jinja2 import Environment, FileSystemLoader, StrictUndefined
+
 # Builds an option for a list of assets, and helpers to find the drawn boxes in it.
 TREE = """
 import { buildAssetHierarchy, buildAssetTreeOption, wrapName, clampZoom, ZOOM_MIN, ZOOM_MAX } from "/js/asset-tree.js";
@@ -11,6 +16,45 @@ const boxes = (option) => option.series[0].data.filter((n) => n.symbol === "roun
 const box = (option, id) => boxes(option).find((n) => n.id === String(id));
 const leaves = (parent, n) => Array.from({length: n}, (_, i) => ({id: 100 + i, name: `leaf ${i}`, parent}));
 """
+
+
+def test_hidden_structure_tab_waits_for_a_measurable_canvas(assert_js):
+    template_dir = Path(__file__).resolve().parents[2] / "templates"
+    env = Environment(
+        loader=FileSystemLoader(template_dir),
+        autoescape=True,
+        undefined=StrictUndefined,
+    )
+    env.globals.update(
+        url_for=lambda *args, **kwargs: "/js/asset-tree.js",
+        flexmeasures_version="test",
+        vendor_attrs=lambda *args, **kwargs: "",
+    )
+    markup = env.get_template("_macros.html").module.show_tree(
+        [{"id": 1, "name": "Site", "parent": None}], 1
+    )
+    chart_script = markup.split('<script type="module">', 1)[1].split("</script>", 1)[0]
+    escaped_markup = json.dumps(markup).replace("</", "<\\/")
+    assert_js(f"""
+        const tab = document.createElement('div');
+        tab.id = 'structure-tab';
+        tab.style.display = 'none';
+        tab.innerHTML = {escaped_markup};
+        document.body.append(tab);
+        const options = [];
+        window.echarts = {{init: () => ({{
+            resize() {{}}, setOption(option) {{options.push(option);}}, on() {{}}, clear() {{}},
+            getZr: () => ({{on() {{}}}})
+        }})}};
+        {chart_script}
+        window.onload();
+        eq('hidden tab does not lay out the graph', options.length, 0);
+        tab.style.display = 'block';
+        tab.dispatchEvent(new Event('shown.bs.tab'));
+        eq('shown tab lays out the graph once', options.length, 1);
+        check('shown tab uses a finite, positive graph width',
+            options[0].series[0].data.every(node => Number.isFinite(node.x) && Number.isFinite(node.y)));
+        """)
 
 
 def test_hierarchy(assert_js):
@@ -150,4 +194,31 @@ def test_wrap_name(assert_js):
         eq("words longer than a line are cut", wrapName("supercalifragilistic", 8, 3), "supercal\\nifragili\\nstic");
         eq("what does not fit ends in an ellipsis", wrapName("one two three four five", 5, 2), "one\\ntwo…");
         eq("names need not be strings", wrapName(42, 5, 1), "42");
+        """)
+
+
+def test_children_of_other_organisations_are_marked(assert_js):
+    assert_js(TREE + """
+        const option = layout([
+            {id: 1, name: "site"},
+            {id: 2, name: "own battery", parent: 1},
+            {id: 3, name: "battery of another organisation", parent: 1, other_organisation: true},
+        ], {currentAssetId: 1});
+        eq("a child of another organisation has a dashed border", box(option, 3).itemStyle.borderType, "dashed");
+        eq("an own child has a solid border", box(option, 2).itemStyle.borderType, "solid");
+        eq("the current asset keeps its own border", box(option, 1).itemStyle.borderType, "solid");
+        """)
+
+
+def test_a_hidden_assets_icon_is_drawn_rather_than_printed(assert_js):
+    """A hidden asset's id holds hyphens, which ECharts does not accept in a style name, so it would print the icon tag literally."""
+    assert_js(TREE + """
+        const option = layout([
+            {id: 1, name: "site"},
+            {id: "hidden-children-of-1", name: "(another organisation)", parent: 1, icon: "/icons/lock.svg"},
+        ]);
+        const label = box(option, "hidden-children-of-1").label;
+        const styleName = label.formatter().match(/^\\{(\\w+)\\|\\}/)?.[1];
+        check("the icon is named by a style ECharts accepts", styleName !== undefined, label.formatter());
+        check("and that style holds the icon", label.rich[styleName]?.backgroundColor?.image === "/icons/lock.svg", JSON.stringify(Object.keys(label.rich)));
         """)
