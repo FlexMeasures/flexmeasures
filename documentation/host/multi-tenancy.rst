@@ -77,7 +77,7 @@ Admin users can create accounts and choose their consultancy account. Consultant
 
 The same behavior is available through ``POST /api/v3_0/accounts``: for consultant users, the created account is automatically linked to their own account as consultancy account, unless ``consultancy-account-id`` names one of their client consultancy accounts.
 
-An account's consultancy can be changed later with ``PATCH /api/v3_0/accounts/{id}`` (``consultancy-account-id``), by admin users and by consultants anywhere above that account in the chain. A change that would create a loop in the chain is refused with ``422``.
+An account's consultancy can be changed later with ``PATCH /api/v3_0/accounts/{id}`` (``consultancy-account-id``), by admin users and by consultants anywhere above that account in the chain. A change that would create a loop in the chain is refused with ``422``. Each change is recorded in the audit log of the account, and in those of its old and its new consultancy account, so a consultancy that loses a client account can see who moved it, and when.
 
 First account on a new instance
 -------------------------------

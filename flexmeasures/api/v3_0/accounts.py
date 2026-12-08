@@ -48,6 +48,35 @@ account_create_schema = AccountCreateSchema()
 annotation_schema = AnnotationSchema()
 
 
+def log_consultancy_move(
+    account: Account, old_consultancy_id: int | None, new_consultancy_id: int | None
+):
+    """Record a change of an account's consultancy on its old and its new consultancy account.
+
+    A consultant further up the chain may move an account to another consultancy, or detach it.
+    The consultancy that loses it can then no longer read the account's own audit log.
+    """
+    consultancies = [
+        db.session.get(Account, consultancy_id) if consultancy_id else None
+        for consultancy_id in (old_consultancy_id, new_consultancy_id)
+    ]
+    old_name, new_name = (
+        repr(c.name) if c is not None else "no consultancy" for c in consultancies
+    )
+    move = f"Client organisation {account.name!r} (ID {account.id}) moved from {old_name} to {new_name}"
+    for consultancy in consultancies:
+        if consultancy is not None:
+            db.session.add(
+                AuditLog(
+                    event_datetime=server_now(),
+                    event=truncate_string(move, 500),
+                    active_user_id=current_user.id,
+                    active_user_name=current_user.username,
+                    affected_account_id=consultancy.id,
+                )
+            )
+
+
 class AccountAPI(FlaskView):
     route_base = "/accounts"
     trailing_slash = False
@@ -463,6 +492,9 @@ class AccountAPI(FlaskView):
                 affected_account_id=account.id,
             )
             db.session.add(account_audit_log)
+
+        if "consultancy_account_id" in modified_fields:
+            log_consultancy_move(account, *modified_fields["consultancy_account_id"])
         db.session.commit()
         return account_schema.dump(account), 200
 

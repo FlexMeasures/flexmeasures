@@ -20,6 +20,7 @@ from flexmeasures.auth.policy import (
     CONSULTANT_ROLE,
     user_matches_principals,
 )
+from flexmeasures.data.models.audit_log import AuditLog
 from flexmeasures.data.models.automations import Automation
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
 from flexmeasures.data.models.time_series import Sensor
@@ -437,3 +438,66 @@ def test_outsider_cannot_read_level2_account_audit_log(
 ):
     response = client.get(url_for("AccountAPI:auditlog", id=level2_account.id))
     assert response.status_code == 403, response.json
+
+
+def _account_log(db, account: Account) -> list[str]:
+    return [
+        log.event
+        for log in db.session.execute(
+            select(AuditLog).filter_by(affected_account_id=account.id)
+        ).scalars()
+    ]
+
+
+@pytest.mark.parametrize("requesting_user", ["test_consultant@seita.nl"], indirect=True)
+def test_moving_a_client_is_logged_on_both_consultancies(
+    client, fresh_db, setup_api_fresh_test_data, level2_account, requesting_user
+):
+    """The consultancy that loses a client can no longer read that client's audit log, so the move is logged on it, too."""
+    consultancy = _account(fresh_db, "Test Consultancy Account")
+    middle = _account(fresh_db, "Test ConsultancyClient Account")
+    response = client.patch(
+        url_for("AccountAPI:patch", id=level2_account.id),
+        json={"consultancy-account-id": consultancy.id},
+    )
+    assert response.status_code == 200, response.json
+    move = (
+        f"Client organisation 'Test ClientOfClient Account' (ID {level2_account.id})"
+        " moved from 'Test ConsultancyClient Account' to 'Test Consultancy Account'"
+    )
+    assert move in _account_log(fresh_db, middle)
+    assert move in _account_log(fresh_db, consultancy)
+    assert any(
+        "consultancy_account_id" in event
+        for event in _account_log(fresh_db, level2_account)
+    )
+
+
+@pytest.mark.parametrize("requesting_user", ["test_consultant@seita.nl"], indirect=True)
+def test_detaching_a_client_is_logged_on_its_consultancy(
+    client, fresh_db, setup_api_fresh_test_data, level2_account, requesting_user
+):
+    middle = _account(fresh_db, "Test ConsultancyClient Account")
+    response = client.patch(
+        url_for("AccountAPI:patch", id=level2_account.id),
+        json={"consultancy-account-id": None},
+    )
+    assert response.status_code == 200, response.json
+    assert (
+        f"Client organisation 'Test ClientOfClient Account' (ID {level2_account.id})"
+        " moved from 'Test ConsultancyClient Account' to no consultancy"
+    ) in _account_log(fresh_db, middle)
+
+
+@pytest.mark.parametrize("requesting_user", ["test_consultant@seita.nl"], indirect=True)
+def test_other_account_edits_are_not_logged_on_the_consultancy(
+    client, fresh_db, setup_api_fresh_test_data, level2_account, requesting_user
+):
+    middle = _account(fresh_db, "Test ConsultancyClient Account")
+    before = _account_log(fresh_db, middle)
+    response = client.patch(
+        url_for("AccountAPI:patch", id=level2_account.id),
+        json={"name": "Renamed level 2"},
+    )
+    assert response.status_code == 200, response.json
+    assert _account_log(fresh_db, middle) == before
