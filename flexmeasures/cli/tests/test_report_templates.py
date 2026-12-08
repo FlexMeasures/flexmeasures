@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import pytest
@@ -16,6 +17,7 @@ from flexmeasures.data.models.reporting.aggregator import AggregatorReporter
 from flexmeasures.data.models.reporting.pandas_reporter import PandasReporter
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
 from flexmeasures.data.services.automations import prepare_report_parameters
+from flexmeasures.data.services.generator_results import save_generator_results
 from flexmeasures.data.services.report_templates import (
     PLACEHOLDER,
     find_placeholders,
@@ -429,10 +431,32 @@ def test_dynamic_tariff_template_adds_taxes_and_vat(
     fresh_db.session.add_all([day_ahead, energy_tax, surcharge, vat, tariff])
     fresh_db.session.flush()
     start = datetime(2023, 4, 10, tzinfo=timezone.utc)
-    _save_values(fresh_db, day_ahead, start, [100, 120, -20, 0], quarter)
-    _save_values(fresh_db, energy_tax, start, [50], day)
-    _save_values(fresh_db, surcharge, start, [10], day)
-    _save_values(fresh_db, vat, start, [21], day)
+    for sensor, source, values, belief_time in (
+        (day_ahead, DataSource("Market"), [100, 120, -20, 0], start - day),
+        (energy_tax, DataSource("Tax office"), [50], start - 14 * day),
+        (surcharge, DataSource("Supplier"), [10], start - 7 * day),
+        (vat, DataSource("Tax office VAT"), [21], start - 30 * day),
+    ):
+        fresh_db.session.add_all(
+            TimedBelief(
+                event_start=start + i * sensor.event_resolution,
+                belief_time=belief_time,
+                event_value=value,
+                sensor=sensor,
+                source=source,
+            )
+            for i, value in enumerate(values)
+        )
+        if sensor is day_ahead:
+            fresh_db.session.add(
+                TimedBelief(
+                    event_start=start,
+                    belief_time=belief_time - quarter,
+                    event_value=90,
+                    sensor=sensor,
+                    source=source,
+                )
+            )
     fresh_db.session.commit()
 
     parameters = _fill_sensors(
@@ -830,6 +854,9 @@ def test_self_consumption_is_undefined_without_production(
                 {"name": "consumption", "sensor": consumption_id},
             ],
             "output": [{"name": "self-consumption", "sensor": daily_sensor.id}],
+            "check_output_resolution": template["parameters"][
+                "check_output_resolution"
+            ],
             "start": "2023-04-10T00:00:00+00:00",
             "end": "2023-04-12T00:00:00+00:00",
         }
@@ -838,6 +865,82 @@ def test_self_consumption_is_undefined_without_production(
     assert len(report) == 2
     assert pd.isna(report.values[0, 0])
     assert report.values[1, 0] == pytest.approx(1)
+
+
+@pytest.mark.parametrize(
+    "month, day, expected_share", [(3, 26, 0.4), (10, 29, 0.4), (10, 29, None)]
+)
+def test_self_consumption_pairs_separate_meters_on_local_day(
+    app, fresh_db, setup_dummy_asset_fresh_db, month, day, expected_share
+):
+    """Pair only measured intervals on both short and long local days."""
+    asset = fresh_db.session.get(GenericAsset, setup_dummy_asset_fresh_db)
+    zone = ZoneInfo("Europe/Amsterdam")
+    start = datetime(2023, month, day, tzinfo=zone)
+    end = start + timedelta(days=1)
+    hour = timedelta(hours=1)
+    intervals = pd.date_range(start, end, freq="h", inclusive="left", tz=zone)
+    production, consumption, share = [
+        Sensor(
+            name,
+            generic_asset=asset,
+            event_resolution=resolution,
+            unit=unit,
+            timezone=meter_timezone,
+        )
+        for name, resolution, unit, meter_timezone in (
+            ("PV meter", hour, "kW", zone.key),
+            ("Load meter", hour, "kW", "UTC"),
+            ("Daily self-consumption", timedelta(days=1), "", zone.key),
+        )
+    ]
+    pv_source, load_source = DataSource("PV readings"), DataSource("Load readings")
+    fresh_db.session.add_all([production, consumption, share, pv_source, load_source])
+    readings = [
+        (production, pv_source, intervals[0], hour, 2),
+        (production, pv_source, intervals[1], hour, 40),
+        (production, pv_source, intervals[-1], hour, 8),
+    ]
+    if expected_share is not None:
+        readings += [
+            (consumption, load_source, intervals[0], hour, 2),
+            (consumption, load_source, intervals[0], 2 * hour, 1),
+            (consumption, load_source, intervals[-1], 2 * hour, 3),
+        ]
+    for sensor, source, event, lag, value in readings:
+        fresh_db.session.add(
+            TimedBelief(
+                event_start=event.to_pydatetime(),
+                belief_time=(event + lag).to_pydatetime(),
+                event_value=value,
+                sensor=sensor,
+                source=source,
+            )
+        )
+    fresh_db.session.commit()
+
+    template = get_report_template("self-consumption")
+    parameters = _fill_sensors(
+        template["parameters"], [production.id, consumption.id], [share.id]
+    )
+    del parameters["start-offset"], parameters["end-offset"]
+    results = PandasReporter(config=template["config"]).compute(
+        parameters={**parameters, "start": start.isoformat(), "end": end.isoformat()}
+    )
+    report = results[0]["data"]
+
+    assert list(report.event_starts) == [start]
+    expected_saved_rows = 0 if expected_share is None else 1
+    assert save_generator_results(results)[0]["n_rows"] == expected_saved_rows
+    fresh_db.session.commit()
+    stored = share.search_beliefs()
+    if expected_share is None:
+        assert pd.isna(report.values[0, 0])
+        assert stored.empty
+    else:
+        assert report.values[:, 0] == pytest.approx([expected_share])
+        assert list(stored.event_starts) == [start]
+        assert stored.values[:, 0] == pytest.approx([expected_share])
 
 
 def test_daily_templates_record_one_value_per_day_on_meter_data(
@@ -918,6 +1021,9 @@ def test_daily_templates_record_one_value_per_day_on_meter_data(
                 {"name": "consumption", "sensor": consumption.id},
             ],
             "output": [{"name": "self-consumption", "sensor": daily_share.id}],
+            "check_output_resolution": template["parameters"][
+                "check_output_resolution"
+            ],
             **window,
         }
     )[0]["data"]

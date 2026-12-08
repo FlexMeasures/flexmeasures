@@ -59,6 +59,7 @@ Infrastructure / Support
 
 Bugfixes
 -----------
+* The dynamic tariff and self-consumption report templates can combine sensor readings from different sources or belief times, and the daily self-consumption share only counts intervals with both a production and a consumption reading [see `PR #2983 <https://www.github.com/FlexMeasures/flexmeasures/pull/2983>`_]
 * In the Charge Points chart, a Power flow by type graph now shows only the charge points power also when its title starts with a lowercase letter [see `PR #2803 <https://www.github.com/FlexMeasures/flexmeasures/pull/2803>`_]
 * An asset's properties page no longer suggests setting ``group`` to the parent asset when the asset's flex-model references that parent as its group already [see `PR #2959 <https://www.github.com/FlexMeasures/flexmeasures/pull/2959>`_]
 * When a price sensor runs out of data during a schedule, the storage scheduler uses the last available price through the end of the schedule [see `PR #2713 <https://www.github.com/FlexMeasures/flexmeasures/pull/2713>`_]

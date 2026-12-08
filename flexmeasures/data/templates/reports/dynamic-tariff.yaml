@@ -26,6 +26,8 @@ form:
     - parameters.input[2].sensor
     - parameters.output[0].sensor
 config:
+  # Pick one belief per event in each input and align the inputs by event start.
+  droplevels: true
   required_input:
     # The day-ahead price, the energy tax and the surcharge should be recorded in the same unit, such as EUR/MWh.
     # They may each have their own resolution: all inputs are read at the finest one, usually that of the day-ahead price.
