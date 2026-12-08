@@ -390,8 +390,8 @@
     // Selecting and drawing need a tool that only the fast chart offers, and only with a time axis.
     async function startDraftTool(setToolMode) {
         if (!fastMode) await setFastMode(true);
-        if (chartType !== 'bar_chart') {
-            document.querySelector('#chart-type-picker .dropdown-item[data-chart-type="bar_chart"]').click();
+        if (chartType !== 'bar-chart') {
+            document.querySelector('#chart-type-picker .dropdown-item[data-chart-type="bar-chart"]').click();
         }
         // Switching to the fast chart renders it once its data is in, which may take a moment.
         for (let attempt = 0; attempt < 50; attempt++) {
@@ -411,7 +411,7 @@
     });
     document.querySelectorAll('#chart-type-picker .dropdown-item').forEach(function (item) {
         item.addEventListener('click', function () {
-            if (item.dataset.chartType !== 'bar_chart') {
+            if (item.dataset.chartType !== 'bar-chart') {
                 draftValuesPanel.endRecording();
                 draftValuesPanel.stopDrawing();
             }
