@@ -168,8 +168,11 @@ another refresh request.
 Each refresh token can be used only once. All replacement tokens descended from a login
 form a *token family*. Reusing an already exchanged token revokes that family, including
 its newest refresh token. Serialize refresh requests across workers that share credentials.
-If a refresh response is lost, authenticate again with email and password; blindly retrying
-the old token may revoke the family.
+If a refresh response is lost (a timeout or a dropped connection), retry once with the same
+refresh token. If the request never reached the server, the token is still valid and the retry
+succeeds. If the server did rotate it, the retry gets HTTP 401 and revokes a family the client
+could no longer use anyway, as it never received the replacement. Authenticate again with
+email and password only after that 401.
 
 Store the current refresh token securely and reuse it between runs, rather than creating
 a new family on every run. A user can have up to 1,000 active API refresh-token families
