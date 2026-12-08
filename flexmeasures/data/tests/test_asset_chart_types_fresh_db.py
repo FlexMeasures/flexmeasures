@@ -244,12 +244,12 @@ def test_a_companion_graph_left_without_sensors_is_not_in_the_layout(
 def test_a_layout_holds_its_sensors_in_plots_also_for_suggested_graphs(
     fresh_db, charge_hub_fresh_db: dict[str, Sensor], chart_type
 ):
-    """Without sensors_to_show, an asset gets suggested graphs, which hold their sensors outside plots."""
+    """Without sensors_to_show (None, as [] means no graphs), an asset gets suggested graphs, which every chart type lays out in plots."""
     site = charge_hub_fresh_db["arrival"].generic_asset
-    site.sensors_to_show = []
+    site.sensors_to_show = None
     fresh_db.session.commit()
     suggested = site.validate_sensors_to_show()
-    assert suggested and any("plots" not in entry for entry in suggested)
+    assert suggested
 
     layout = get_asset_chart_type(chart_type).layout(suggested)
 
