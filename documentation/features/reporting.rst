@@ -224,6 +224,68 @@ anywhere on the site stops the report, even on a device outside the group — a 
 The error says so, and names the asset whose entry does not validate.
 
 
+Example: the forecast of a community, summed from its houses' forecasts
+-------------------------------------------------------------------------
+
+The ``AggregatorReporter`` saves each event under a data source whose type follows the data that went into it, per event:
+
+- if any of its inputs came from a ``forecaster``-type source, the event is a forecast, saved under a ``forecaster``-type source;
+- otherwise, if any came from a ``scheduler``-type source, it is a schedule, saved under a ``scheduler``-type source;
+- otherwise it is a report, saved under a ``reporter``-type source. Any other type of source, such as a user's or a script's, counts as a measurement.
+
+A forecaster predicts and a scheduler prescribes, while a reporter only derives, so a sum takes over the claim its inputs make: a sum that includes a forecast is a forecast.
+No configuration is needed for this. With the reporter's configuration
+
+.. code-block:: json
+
+    {
+        "method" : "sum"
+    }
+
+and parameters that read only the forecasts of each house
+
+.. code-block:: json
+
+    {
+        "input": [
+            {"sensor": 11, "source_types": ["forecaster"]},
+            {"sensor": 12, "source_types": ["forecaster"]}
+        ],
+        "output": [
+            {"sensor": 10}
+        ],
+        "start" : "2026-11-01T00:00:00+01:00",
+        "end" : "2026-11-02T00:00:00+01:00"
+    }
+
+the community's forecast on sensor 10 is saved under a source of type ``forecaster``.
+It then counts as a forecast wherever data is filtered by source type:
+the UI labels it as a forecast, a sensor reference in a flex-config with ``"source-types": ["forecaster"]`` finds it,
+and a forecast of sensor 10 is not trained on it (see :ref:`forecasting`).
+
+Summing the houses' measurements instead saves the sum as a report, as before.
+Where a house's forecast is missing for some event, the sum of that event is made of the other inputs only, so it takes their type.
+If you would rather have a report with a gap than a forecast, leave forecasts out of the inputs.
+
+.. note::
+
+   A forecast of sensor 10 leaves out forecasters only when its config has no ``"auto"`` entry saying which sources of sensor 10 to train on.
+   Such an entry replaces that default, so add ``"exclude-source-types": ["forecaster"]`` to it, if its other filters would let the community's forecast in.
+
+.. note::
+
+   Sums of forecasts saved before FlexMeasures v1.2 are under a ``reporter``-type source, so a forecast of their sensor still trains on them.
+   Delete them, for instance with ``flexmeasures delete beliefs --source <id>``, and compute them again to have them saved as forecasts.
+
+A data source's type says what its data counts as, and its data generator says what computed it, which need not be of the same kind:
+the community's forecast above is saved under a ``forecaster``-type source by an ``AggregatorReporter``.
+To list the sources a data generator computed under, whatever their type, use the ``data-generator`` filter of ``GET /api/v3_0/sources``,
+which matches the class name case-insensitively and includes its subclasses.
+For instance, ``data-generator=AggregatorReporter`` lists only the sums, and ``data-generator=Reporter`` every report.
+Such a source stores a reporter, not a forecaster, so use it to set up a report, for instance with ``flexmeasures add report --source <id>``;
+the forecasting CLI, API and automations don't accept it.
+
+
 Example: Profits & losses
 ---------------------------
 
@@ -336,3 +398,15 @@ For example, this sets up a daily self-consumption report in which only the sens
       " > parameters.yml
     $ flexmeasures add automation --asset 3 --name "Daily self-consumption report" \
         --cron "0 1 * * *" --type reporting --template self-consumption --parameters parameters.yml
+
+In the UI, the same report can be set up from the *New automation* form on the asset's *Automations* page.
+Choose the type ``reporting`` and a report template, and the form lays out one field per placeholder:
+a sensor search for each sensor, listing the sensors on that asset first, and a number input for any other value, such as a bound (a decimal comma counts as a point).
+Each sensor search only offers sensors in a unit that fits the field, as the template's ``form`` block says:
+a unit to convert to (``kW`` also offers sensors in ``MW`` or ``kWh``) or a dimension (such as ``energy price``, in any currency),
+and, for sensors that have to share a unit, such as the input and output of ``clipped-values``, the unit of the sensor picked first.
+The recommended rolling window is filled in, and can be changed, but not left out.
+For ``aggregate-sensors``, *Add input* adds another sensor to the sum, and each input has a weight next to it: 1 adds the sensor, and -1 subtracts it.
+The form refuses to create the automation while a field is still empty, and so does the API (``POST /api/v3_0/assets/<id>/automations``).
+To edit a template beyond its placeholders, *Edit as JSON instead* copies it, as filled in so far, into the fields that define a report by hand.
+The templates themselves can be listed with ``GET /api/v3_0/report-templates``, which also describes each placeholder.

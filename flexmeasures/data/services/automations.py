@@ -57,6 +57,7 @@ from flexmeasures.data.queries.generic_assets import (
     asset_is_in_subtree,
     descendants_cte,
 )
+from flexmeasures.data.services.report_templates import refuse_unfilled_placeholders
 from flexmeasures.data.services.utils import failed_job_reason
 from flexmeasures.data.services.data_generators import (
     annotation_sources,
@@ -74,6 +75,27 @@ AUTOMATION_DEACTIVATED = "AutomationDeactivated"
 _tick_report: ContextVar[list[dict[str, Any]] | None] = ContextVar(
     "automation_tick_report", default=None
 )
+
+
+# While a job of an automation is performed directly (see `direct_run_of_automation_job`), its run, mapped to the run that records the direct run instead.
+_direct_run_redirect: ContextVar[dict[int, int] | None] = ContextVar(
+    "automation_direct_run_redirect", default=None
+)
+# The key in a run's plan that marks it as the record of a direct run of another run's job.
+DIRECT_RUN_OF = "direct-run-of"
+
+
+def _recording_run_id(run_id: int | None) -> int | None:
+    """Return the run to record a job's start and outcome on, which is another run while that job is performed directly."""
+    redirect = _direct_run_redirect.get()
+    if run_id is None or not redirect:
+        return run_id
+    return redirect.get(run_id, run_id)
+
+
+def is_direct_run(run: AutomationRun) -> bool:
+    """Whether a run records a direct run of another run's job (see `direct_run_of_automation_job`), rather than a run of the automation itself."""
+    return DIRECT_RUN_OF in (run.plan or {})
 
 
 def _tick_report_position() -> int:
@@ -940,6 +962,9 @@ def _release_runs_waiting_for_ended_run(run: AutomationRun) -> None:
     """
     if run.execution_completed_at is None and not _dispatch_was_given_up(run):
         return
+    if is_direct_run(run):
+        # Nothing waits for a direct run of a job, as the runs waiting for the original run go by that run (see `direct_run_of_automation_job`).
+        return
     try:
         release_automation_runs_waiting_for(run)
     except SQLAlchemyError as exc:
@@ -1109,6 +1134,7 @@ def record_automation_job_started(
     run_id: int | None, logical_job_key: str | None
 ) -> None:
     """Record that a worker started an automation-created job."""
+    run_id = _recording_run_id(run_id)
     if run_id is None or logical_job_key is None:
         return
     now = _now_utc()
@@ -1156,6 +1182,7 @@ def record_automation_job_succeeded(
     run_id: int | None, logical_job_key: str | None
 ) -> None:
     """Record that a worker finished an automation-created job successfully."""
+    run_id = _recording_run_id(run_id)
     if run_id is None or logical_job_key is None:
         return
     now = _now_utc()
@@ -1227,6 +1254,7 @@ def _record_automation_job_failure(
     Roll back first, so that the failure is still recorded.
     The job's own uncommitted work is lost either way, since it is failing.
     """
+    run_id = _recording_run_id(run_id)
     if run_id is None or logical_job_key is None:
         return
     db.session.rollback()
@@ -1299,6 +1327,8 @@ def reconcile_unfinished_automation_jobs() -> None:
         .where(
             AutomationRun.execution_completed_at.is_(None),
             AutomationRunJob.status.in_(("queued", "running")),
+            # A direct run's job is performed by a CLI process rather than a worker, so Redis knows nothing of how it goes.
+            ~AutomationRun.plan.has_key(DIRECT_RUN_OF),
         )
         .order_by(AutomationRunJob.id)
     ):
@@ -1457,6 +1487,117 @@ def _logical_job_key(run_id: int, rq_job_id: str) -> str | None:
             run_id=run_id, rq_job_id=rq_job_id
         )
     )
+
+
+def _automation_run_of_job(rq_job: Job) -> tuple[AutomationRunJob, int] | None:
+    """Return the record of an automation's job on the run that queued it, and that run's ID, or None if the job is not recorded on a run.
+
+    A schedule, report or plugin job names its run in its trigger, and its run recorded it under its RQ ID (see `record_outcome_on_automation_run`).
+    A forecast job is handed its run and the key it was recorded under as arguments (see `run_train_predict_cycle_job`).
+    """
+    run_id = (rq_job.meta.get("trigger") or {}).get("automation_run_id")
+    if run_id is None:
+        run_id = rq_job.kwargs.get("automation_run_id")
+    if run_id is None:
+        return None
+    logical_job_key = _logical_job_key(run_id, rq_job.id) or rq_job.kwargs.get(
+        "logical_job_key"
+    )
+    if logical_job_key is None:
+        return None
+    intent = db.session.scalars(
+        select(AutomationRunJob).filter_by(
+            run_id=run_id, logical_job_key=logical_job_key
+        )
+    ).one_or_none()
+    if intent is None:
+        return None
+    return intent, run_id
+
+
+def _new_direct_run(original_intent: AutomationRunJob, rq_job: Job) -> AutomationRun:
+    """Record a run on demand for a direct run of a job of another run, with that job on it, and commit it.
+
+    The run is recorded as already dispatched, so that no runner queues its job (see `get_dispatchable_automation_runs`).
+    It computes what the job of the original run computes, so it takes that run's revision, parameters and generator.
+    """
+    original = original_intent.run
+    automation = original.automation
+    now = _now_utc()
+    run = _new_on_demand_run(automation, floor_to_minute(now), "queued")
+    run.revision = original.revision
+    run.generator_id = original.generator_id
+    run.parameters = dict(original.parameters or {})
+    run.plan = {
+        **dict(run.plan or {}),
+        "revision": original.revision,
+        "generator_id": original.generator_id,
+        DIRECT_RUN_OF: {"run": original.id, "job": rq_job.id},
+    }
+    owner = _runner_owner()
+    run.claimed_at = now
+    run.attempt_count = 1
+    run.first_enqueued_at = now
+    run.dispatch_completed_at = now
+    db.session.flush()
+    attempt = _new_attempt(run, owner, now)
+    _finish_attempt(attempt, "queued", 1)
+    db.session.add(
+        AutomationRunJob(
+            run=run,
+            logical_job_key=original_intent.logical_job_key,
+            # A job is recorded on one run only, so this record of it gets an ID of its own.
+            rq_job_id=f"direct-run-{run.id}-{rq_job.id}",
+            queue=original_intent.queue,
+            kind=original_intent.kind,
+            status="queued",
+            enqueued_at=now,
+        )
+    )
+    db.session.commit()
+    return run
+
+
+@contextmanager
+def direct_run_of_automation_job(rq_job: Job):
+    """Record the direct run of an automation's job (see `flexmeasures jobs run-job --direct-run`) on a run of its own, while it lasts.
+
+    Performed directly, a job reports its start and outcome to the run that queued it, as it would on a worker.
+    That run is left as it was, though, such as failed with the error it failed on, so its job's reports go to a new run on demand instead,
+    which is marked as a direct run of the original run and job in its plan.
+    The beliefs the job saves then have a run that shows it ran.
+    That new run pages nobody when it fails, and is left out of the reports on failed runs, as whoever performs it sees the outcome right away.
+    Nothing waits for it, either, as the runs waiting for the original run go by the original run.
+
+    Yields the new run, or None for a job that no run recorded, which is performed without recording anything.
+    """
+    found = _automation_run_of_job(rq_job)
+    if found is None:
+        yield None
+        return
+    original_intent, original_run_id = found
+    run = _new_direct_run(original_intent, rq_job)
+    run_id, logical_job_key = run.id, original_intent.logical_job_key
+    token = _direct_run_redirect.set({original_run_id: run_id})
+    try:
+        yield run
+    except BaseException as exc:
+        # A job usually records its own failure, but not, for instance, one interrupted at a breakpoint, which would otherwise stay running.
+        _record_automation_job_failure(
+            run_id, logical_job_key, exc.__class__.__name__, str(exc)
+        )
+        raise
+    else:
+        # A job whose function records nothing itself still ended.
+        intent = db.session.scalars(
+            select(AutomationRunJob).filter_by(
+                run_id=run_id, logical_job_key=logical_job_key
+            )
+        ).one()
+        if intent.status not in ("succeeded", "failed"):
+            record_automation_job_succeeded(run_id, logical_job_key)
+    finally:
+        _direct_run_redirect.reset(token)
 
 
 # Fields naming a sensor that a scheduler records its results on, rather than reads from.
@@ -2772,9 +2913,49 @@ def _prepare_forecast_automation(
     if forecaster is None:
         # With a source, the class and its config come from the source, so the source is what failed.
         if source is not None:
-            raise ValueError(f"Data source {source.id} does not store a forecaster.")
+            raise ValueError(_source_refusal(source, "forecaster"))
         raise ValueError(f"Could not set up forecaster '{model}'.")
     return forecaster, deserialized_parameters, warnings
+
+
+# The automation type that runs each kind of data generator a source can store, to point a user at the type that would accept their source.
+AUTOMATION_TYPE_PER_GENERATOR_KIND = {
+    "forecaster": "forecasting",
+    "reporter": "reporting",
+}
+
+
+def _source_refusal(source, wanted: str) -> str:
+    """Say why a source cannot be used for an automation that needs a data generator of the wanted kind, and what to change.
+
+    A source's type says what its data counts as, which need not be the kind of data generator it stores:
+    a sum of forecasts is saved under a forecaster-type source by a reporter (see `AggregatorReporter.source_type`).
+    So the refusal names what the source stores, and the automation type that would accept it.
+
+    :param wanted:  "forecaster" or "reporter".
+    """
+    try:
+        data_generator = source.data_generator
+    except NotImplementedError:
+        data_generator = None
+    if isinstance(data_generator, Reporter):
+        stored = "reporter"
+    elif isinstance(data_generator, Forecaster):
+        stored = "forecaster"
+    else:
+        return f"Data source {source.id} does not store a {wanted}."
+    if stored == wanted:
+        # Refused for another reason, such as its stored config failing to load.
+        return f"Data source {source.id} stores a {wanted} that could not be set up."
+    what_it_is = f"a {stored} ({source.model})"
+    if source.type == wanted:
+        # Its type is what the user sees, so say why the source is of that type all the same.
+        data = {"forecaster": "forecasts", "reporter": "reports"}[wanted]
+        what_it_is += f" computing {data} from other {data}, such as their sum"
+    return (
+        f"Source {source.id} is not a {wanted}, but {what_it_is}."
+        f' To use this source, set the automation type to "{AUTOMATION_TYPE_PER_GENERATOR_KIND[stored]}".'
+    )
 
 
 def _prepare_report_automation(
@@ -2808,7 +2989,7 @@ def _prepare_report_automation(
     if reporter is None:
         # With a source, the class and its config come from the source, so the source is what failed.
         if source is not None:
-            raise ValueError(f"Data source {source.id} does not store a reporter.")
+            raise ValueError(_source_refusal(source, "reporter"))
         raise ValueError(f"Could not set up reporter '{generator_class}'.")
     # Validate with the chosen reporter's own parameters schema,
     # which may extend the base ReporterParametersSchema.
@@ -3085,6 +3266,8 @@ def _prepare_builtin_automation(
         input_sensors = schedule_sensors["input_sensors"]
         output_sensors = schedule_sensors["output_sensors"]
     elif automation_type == "reporting":
+        # A report started from a template names what is still missing, rather than failing on the placeholder later.
+        refuse_unfilled_placeholders(config, parameters)
         reporter, deserialized_parameters, report_warnings = _prepare_report_automation(
             parameters, cronstr, timezone, generator_class, config, source
         )
@@ -3895,6 +4078,8 @@ def serialize_automation_run(run: AutomationRun) -> dict[str, Any]:
         ),
         # What the run found of the upstream runs it waits for, when it last looked (see `check_upstream_runs`).
         "upstream-runs": list((run.plan or {}).get("upstream-runs", [])),
+        # The run and job this run performed directly, if it is a direct run (see `direct_run_of_automation_job`).
+        "direct-run-of": (run.plan or {}).get(DIRECT_RUN_OF),
         "claim-owner": run.claim_owner,
         "claim-expires-at": (
             run.claim_expires_at.isoformat() if run.claim_expires_at else None

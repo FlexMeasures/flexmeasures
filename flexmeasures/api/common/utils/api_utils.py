@@ -10,7 +10,7 @@ from typing import Sequence
 from datetime import timedelta
 
 from flask import Response, current_app
-from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import ConnectionError as RedisConnectionError, RedisError
 from werkzeug.exceptions import Forbidden, Unauthorized
 from numpy import array
 from rq import Queue, Worker
@@ -33,6 +33,7 @@ from flexmeasures.data.services.automation_copies import (
     SkippedAutomation,
 )
 from flexmeasures.data.models.time_series import Sensor
+from flexmeasures.data.services.job_map import NoRedisConfigured
 from flexmeasures.data.utils import (
     SAVE_TO_DB_SUCCESS,
     SAVE_TO_DB_SUCCESS_BUT_NOTHING_NEW,
@@ -195,6 +196,23 @@ def process_sensor_data_ingestion(
                 error,
             )
         else:
+            # Index the job under its sensor, so the status page of the sensor's asset lists it.
+            # The job is queued already, so failing to index it only hides it from that page.
+            # Any Redis error counts, also one after the connection check, such as a failing write of the index.
+            try:
+                current_app.job_map.add(
+                    sensor_id,
+                    job.id,
+                    queue="ingestion",
+                    asset_or_sensor_type="sensor",
+                )
+            except (NoRedisConfigured, RedisError) as error:
+                current_app.logger.warning(
+                    "Unable to index ingestion job %s under sensor %s: %r.",
+                    job.id,
+                    sensor_id,
+                    error,
+                )
             return request_accepted_for_processing(
                 job.id,
                 "Sensor data has been accepted for processing.",

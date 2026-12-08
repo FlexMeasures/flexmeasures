@@ -395,7 +395,7 @@
                                         </div>
                                     </div>
 
-                                    {% if parent_has_power_capacity %}
+                                    {% if parent_has_power_capacity and not joined_parent_group %}
                                     <div class="alert alert-secondary py-2 px-3 mt-2 mb-0" role="alert">
                                         <i class="fa fa-info-circle pe-1"></i>
                                         The parent asset <b>{{ parent_asset_name }}</b> defines a
@@ -764,17 +764,31 @@
                             return d.innerHTML;
                         };
                         const parentAssetNameEsc = escapeHtmlText(parentAssetName);
-                        const powerCapacityNote = parentHasPowerCapacity
-                            ? `The parent asset <b>${parentAssetNameEsc}</b> defines a <code>power-capacity</code>. Consider joining that group so this device counts toward the parent's limit.`
-                            : `Consider using the parent asset <b>${parentAssetNameEsc}</b> as the group.`;
-                        groupParentHint = `
-                            <div class="pt-2 fw-normal">
-                                <i class="fa fa-info-circle pe-1"></i>${powerCapacityNote}
+                        // Read the group as it stands now: it may have been edited since the page loaded.
+                        const currentGroup = getFlexModel()["group"];
+                        const joinedParentGroup = Boolean(
+                            currentGroup && typeof currentGroup === "object"
+                            && String(currentGroup["asset"]) === String(parentAssetId)
+                        );
+                        let powerCapacityNote;
+                        if (joinedParentGroup) {
+                            powerCapacityNote = parentHasPowerCapacity
+                                ? `This device's group is the parent asset <b>${parentAssetNameEsc}</b>, so it counts toward the parent's <code>power-capacity</code>.`
+                                : `This device's group is the parent asset <b>${parentAssetNameEsc}</b>.`;
+                        } else {
+                            powerCapacityNote = parentHasPowerCapacity
+                                ? `The parent asset <b>${parentAssetNameEsc}</b> defines a <code>power-capacity</code>. Consider joining that group so this device counts toward the parent's limit.`
+                                : `Consider using the parent asset <b>${parentAssetNameEsc}</b> as the group.`;
+                        }
+                        const useParentAsGroupButton = joinedParentGroup ? "" : `
                                 <div class="pt-2">
                                     <button type="button" id="useParentAsGroupBtn" class="btn btn-secondary btn-sm">
                                         Use parent asset "${parentAssetNameEsc}" as group
                                     </button>
-                                </div>
+                                </div>`;
+                        groupParentHint = `
+                            <div class="pt-2 fw-normal">
+                                <i class="fa fa-info-circle pe-1"></i>${powerCapacityNote}${useParentAsGroupButton}
                             </div>
                         `;
                     }
