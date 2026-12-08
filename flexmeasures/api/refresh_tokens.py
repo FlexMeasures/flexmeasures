@@ -33,7 +33,9 @@ def refresh_auth_token(args):
       description: |
         No access token or password is required.
         Save the returned refresh token atomically and serialize refresh requests.
-        Reuse revokes the token family.
+        Reuse revokes the token family,
+        except for one retry with the previous refresh token shortly after its rotation (60 seconds by default),
+        which returns the same replacement refresh token.
       requestBody:
         required: true
         content:

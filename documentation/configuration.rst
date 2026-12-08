@@ -708,6 +708,21 @@ set as an environment variable. See :ref:`api_refresh_tokens` for client guidanc
 
 Default: ``1000``
 
+.. _refresh_token_reuse_grace_period:
+
+FLEXMEASURES_REFRESH_TOKEN_REUSE_GRACE_PERIOD
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Number of seconds after a refresh-token rotation in which the previous refresh token is accepted once more,
+so that a client which lost the refresh response can retry.
+Such a retry returns the same replacement refresh token as the rotation did, and does not rotate it again.
+A second retry, or a retry after this period, revokes the token family, as any other reuse does.
+Set it to zero to revoke the family on any reuse.
+The value must be a non-negative integer and can also be set as an environment variable.
+See :ref:`api_refresh_tokens` for client guidance.
+
+Default: ``60``
+
 SESSION_COOKIE_SECURE, SESSION_COOKIE_SAMESITE, REMEMBER_COOKIE_SECURE, REMEMBER_COOKIE_SAMESITE, REMEMBER_COOKIE_DURATION
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

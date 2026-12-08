@@ -24,6 +24,9 @@ class RefreshTokenTracker(db.Model, RefreshTrackerMixin):
     expires_at = db.Column(db.DateTime, nullable=False)
     last_used_at = db.Column(db.DateTime, nullable=False)
     revoked_at = db.Column(db.DateTime)
+    # Until when the previous generation's refresh token may be exchanged once more, after a lost refresh response.
+    # Cleared when that retry is used, so a second reuse still revokes the family.
+    reuse_grace_until = db.Column(db.DateTime)
     create_datetime = db.Column(
         db.DateTime, nullable=False, server_default=db.func.now()
     )

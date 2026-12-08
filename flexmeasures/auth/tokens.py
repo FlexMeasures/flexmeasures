@@ -1,5 +1,6 @@
 """JSON API token lifecycle backed by Flask-Security refresh trackers."""
 
+from datetime import timedelta
 import time
 
 from flask import current_app
@@ -77,6 +78,21 @@ def exchange_refresh_token(token: str, *, revoke: bool = False) -> tuple[dict, i
         if uid
         else None
     )
+    if (
+        not revoke
+        and error == RefreshTokenErrors.GEN_MISMATCH
+        and user is not None
+        and user.active
+        and is_retry_within_grace_period(token, tracker, user)
+    ):
+        # The client lost the response to the rotation it asked for: hand it the same refresh token again, without rotating.
+        tracker.reuse_grace_until = None
+        payload = token_response(user, get_refresh_token(tracker, user))
+        db.session.commit()
+        log_authentication_event(
+            f"refresh token retried within the grace period for user {payload['user_id']}"
+        )
+        return payload, 200
     if tracker is not None and (revoke or error == RefreshTokenErrors.GEN_MISMATCH):
         datastore.revoke_refresh_tracker(tracker)
         refresh_tracker_revoked.send(
@@ -107,7 +123,32 @@ def exchange_refresh_token(token: str, *, revoke: bool = False) -> tuple[dict, i
         db.session.commit()
         return {"revoked": True}, 200
     datastore.exchange_refresh_tracker(tracker)
+    grace_period = current_app.config["FLEXMEASURES_REFRESH_TOKEN_REUSE_GRACE_PERIOD"]
+    tracker.reuse_grace_until = (
+        tracker.last_used_at + timedelta(seconds=grace_period)
+        if grace_period > 0
+        else None
+    )
     payload = token_response(user, get_refresh_token(tracker, user))
     db.session.commit()
     log_authentication_event(f"refresh token rotated for user {payload['user_id']}")
     return payload, 200
+
+
+def is_retry_within_grace_period(token: str, tracker, user) -> bool:
+    """Accept the just-rotated refresh token once more, shortly after its rotation.
+
+    The caller holds the family lock, and the token's signature was verified already.
+    Only the previous generation qualifies, and only while the family is otherwise valid.
+    """
+    security = current_app.extensions["security"]
+    tdata = security.refresh_token_serializer.loads(token)
+    now = security.datetime_factory()
+    return (
+        tracker.user_id == user.id
+        and tdata["gen"] == tracker.gen - 1
+        and tracker.reuse_grace_until is not None
+        and now <= tracker.reuse_grace_until
+        and tracker.revoked_at is None
+        and tracker.expires_at >= now
+    )

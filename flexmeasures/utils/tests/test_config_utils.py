@@ -14,6 +14,7 @@ from flexmeasures.utils.config_defaults import (
 
 from flexmeasures.utils.config_utils import (
     check_refresh_token_family_limit,
+    check_refresh_token_reuse_grace_period,
     check_rate_limit_settings,
     get_config_warnings,
     normalize_security_durations,
@@ -120,6 +121,38 @@ def test_refresh_token_family_limit_default_is_valid():
     app.config.from_object(ProductionConfig)
     assert app.config["FLEXMEASURES_REFRESH_TOKEN_FAMILY_LIMIT"] == 1000
     check_refresh_token_family_limit(app)
+
+
+def test_read_env_vars_parses_refresh_token_reuse_grace_period(monkeypatch):
+    monkeypatch.setenv("FLEXMEASURES_REFRESH_TOKEN_REUSE_GRACE_PERIOD", "30")
+    app = Flask(__name__)
+    read_env_vars(app)
+    assert app.config["FLEXMEASURES_REFRESH_TOKEN_REUSE_GRACE_PERIOD"] == 30
+    check_refresh_token_reuse_grace_period(app)
+
+
+@pytest.mark.parametrize("value", [0, 60])
+def test_refresh_token_reuse_grace_period_accepts_seconds(value):
+    app = Flask(__name__)
+    app.config["FLEXMEASURES_REFRESH_TOKEN_REUSE_GRACE_PERIOD"] = value
+    check_refresh_token_reuse_grace_period(app)
+
+
+@pytest.mark.parametrize("value", [-1, True, None, "a minute", 1.5])
+def test_refresh_token_reuse_grace_period_must_be_a_non_negative_integer(value):
+    app = Flask(__name__)
+    app.config["FLEXMEASURES_REFRESH_TOKEN_REUSE_GRACE_PERIOD"] = value
+    with pytest.raises(
+        ValueError, match="FLEXMEASURES_REFRESH_TOKEN_REUSE_GRACE_PERIOD"
+    ):
+        check_refresh_token_reuse_grace_period(app)
+
+
+def test_refresh_token_reuse_grace_period_default_is_a_minute():
+    app = Flask(__name__)
+    app.config.from_object(ProductionConfig)
+    assert app.config["FLEXMEASURES_REFRESH_TOKEN_REUSE_GRACE_PERIOD"] == 60
+    check_refresh_token_reuse_grace_period(app)
 
 
 def test_invalid_refresh_token_family_limit_is_rejected_at_startup(monkeypatch):

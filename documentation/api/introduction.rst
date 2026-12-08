@@ -170,9 +170,11 @@ form a *token family*. Reusing an already exchanged token revokes that family, i
 its newest refresh token. Serialize refresh requests across workers that share credentials.
 If a refresh response is lost (a timeout or a dropped connection), retry once with the same
 refresh token. If the request never reached the server, the token is still valid and the retry
-succeeds. If the server did rotate it, the retry gets HTTP 401 and revokes a family the client
-could no longer use anyway, as it never received the replacement. Authenticate again with
-email and password only after that 401.
+rotates it as usual. If the server did rotate it, a retry within a grace period after that rotation
+(by default 60 seconds, see :ref:`FLEXMEASURES_REFRESH_TOKEN_REUSE_GRACE_PERIOD <refresh_token_reuse_grace_period>`)
+succeeds once: it returns the same replacement refresh token the rotation issued, with a new access token,
+and the family lives on. A second retry, or a retry after the grace period, gets HTTP 401 and revokes the family.
+Authenticate again with email and password only after that 401.
 
 Store the current refresh token securely and reuse it between runs, rather than creating
 a new family on every run. A user can have up to 1,000 active API refresh-token families

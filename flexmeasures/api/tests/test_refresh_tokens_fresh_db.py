@@ -183,11 +183,16 @@ def test_access_token_cannot_be_refreshed(client, token_user):
     assert refresh(client, pair["auth_token"]).status_code == 401
 
 
-def test_reuse_revokes_rotated_token_family(app, client, token_user, caplog):
+def test_reuse_revokes_rotated_token_family(
+    app, client, token_user, token_clock, caplog
+):
     caplog.set_level(logging.INFO, logger=app.logger.name)
     user_id = token_user.id
+    token_clock(0)
     pair = assert_pair(login(client, include_refresh_token=True), user_id)
     rotated = assert_pair(refresh(client, pair["refresh-token"]), user_id)
+    # Past the grace period for a retry after a lost response.
+    token_clock(61)
     assert refresh(client, pair["refresh-token"]).status_code == 401
     assert refresh(client, rotated["refresh-token"]).status_code == 401
 
@@ -441,6 +446,8 @@ def test_login_cleans_dead_api_families_without_weakening_replay_detection(
     assert not {family(expired), family(idle), family(revoked)} & remaining
     for pair in (expired, idle, revoked):
         assert refresh(client, pair["refresh-token"]).status_code == 401
+    # Replay past the grace period for a retry after a lost response.
+    token_clock(61)
     assert refresh(client, first["refresh-token"]).status_code == 401
     assert refresh(client, rotated["refresh-token"]).status_code == 401
 
@@ -725,8 +732,9 @@ def test_changed_token_identity_revokes_refresh(client, fresh_db, token_user):
     assert refresh(client, pair["refresh-token"]).status_code == 401
 
 
-def test_concurrent_refresh_revokes_family(app, client, token_user):
-    """Only one racing refresh succeeds, and replay revokes its replacement."""
+def test_concurrent_refresh_revokes_family(app, client, token_user, monkeypatch):
+    """Without a grace period, only one racing refresh succeeds, and replay revokes its replacement."""
+    monkeypatch.setitem(app.config, "FLEXMEASURES_REFRESH_TOKEN_REUSE_GRACE_PERIOD", 0)
     pair = assert_pair(login(client, include_refresh_token=True), token_user.id)
     barrier = Barrier(2)
 
@@ -903,3 +911,116 @@ def test_two_factor_session_exception_requires_session_authentication(
     assert response.status_code == 401, response.json
     assert "two-factor" in response.json["errors"][0]
     issue_token.assert_not_called()
+
+
+def test_retry_within_grace_period_returns_the_same_refresh_token(
+    app, client, token_user, token_clock, caplog
+):
+    """A client that lost the refresh response can retry once with the token it sent."""
+    caplog.set_level(logging.INFO, logger=app.logger.name)
+    token_clock(0)
+    pair = assert_pair(login(client, include_refresh_token=True), token_user.id)
+    rotated = assert_pair(refresh(client, pair["refresh-token"]), token_user.id)
+    token_clock(30)
+    retried = assert_pair(refresh(client, pair["refresh-token"]), token_user.id)
+    # The retry hands out the replacement the rotation issued, rather than rotating again.
+    assert retried["refresh-token"] == rotated["refresh-token"]
+    clear_auth()
+    assert (
+        client.get(
+            url_for("AssetAPI:index"), headers={"Authorization": retried["auth_token"]}
+        ).status_code
+        == 200
+    )
+    assert any(
+        f"refresh token retried within the grace period for user {token_user.id}"
+        in message
+        for message in caplog.messages
+    )
+    assert pair["refresh-token"] not in caplog.text
+    # The family lives on: the replacement rotates as usual.
+    assert_pair(refresh(client, retried["refresh-token"]), token_user.id)
+
+
+def test_second_retry_within_grace_period_revokes_family(
+    client, token_user, token_clock
+):
+    token_clock(0)
+    pair = assert_pair(login(client, include_refresh_token=True), token_user.id)
+    rotated = assert_pair(refresh(client, pair["refresh-token"]), token_user.id)
+    assert_pair(refresh(client, pair["refresh-token"]), token_user.id)
+    assert refresh(client, pair["refresh-token"]).status_code == 401
+    assert refresh(client, rotated["refresh-token"]).status_code == 401
+
+
+@pytest.mark.parametrize("seconds, status", [(60, 200), (61, 401)])
+def test_retry_after_grace_period_revokes_family(
+    client, token_user, token_clock, seconds, status
+):
+    token_clock(0)
+    pair = assert_pair(login(client, include_refresh_token=True), token_user.id)
+    rotated = assert_pair(refresh(client, pair["refresh-token"]), token_user.id)
+    token_clock(seconds)
+    assert refresh(client, pair["refresh-token"]).status_code == status
+    assert refresh(client, rotated["refresh-token"]).status_code == status
+
+
+def test_grace_period_covers_only_the_previous_token(client, token_user, token_clock):
+    token_clock(0)
+    first = assert_pair(login(client, include_refresh_token=True), token_user.id)
+    second = assert_pair(refresh(client, first["refresh-token"]), token_user.id)
+    third = assert_pair(refresh(client, second["refresh-token"]), token_user.id)
+    assert refresh(client, first["refresh-token"]).status_code == 401
+    assert refresh(client, third["refresh-token"]).status_code == 401
+
+
+def test_grace_period_can_be_disabled(app, client, token_user, monkeypatch):
+    monkeypatch.setitem(app.config, "FLEXMEASURES_REFRESH_TOKEN_REUSE_GRACE_PERIOD", 0)
+    pair = assert_pair(login(client, include_refresh_token=True), token_user.id)
+    rotated = assert_pair(refresh(client, pair["refresh-token"]), token_user.id)
+    assert refresh(client, pair["refresh-token"]).status_code == 401
+    assert refresh(client, rotated["refresh-token"]).status_code == 401
+
+
+def test_revoking_with_the_previous_token_revokes_family(client, token_user):
+    """The grace period lets a retry refresh, never skip a revocation."""
+    pair = assert_pair(login(client, include_refresh_token=True), token_user.id)
+    rotated = assert_pair(refresh(client, pair["refresh-token"]), token_user.id)
+    response = client.post(
+        "/api/revokeRefreshToken", json={"refresh-token": pair["refresh-token"]}
+    )
+    assert response.status_code == 401
+    assert refresh(client, pair["refresh-token"]).status_code == 401
+    assert refresh(client, rotated["refresh-token"]).status_code == 401
+
+
+def test_grace_period_does_not_outlive_a_revocation(client, token_user):
+    pair = assert_pair(login(client, include_refresh_token=True), token_user.id)
+    rotated = assert_pair(refresh(client, pair["refresh-token"]), token_user.id)
+    response = client.post(
+        "/api/revokeRefreshToken", json={"refresh-token": rotated["refresh-token"]}
+    )
+    assert response.status_code == 200
+    assert refresh(client, pair["refresh-token"]).status_code == 401
+
+
+def test_concurrent_refresh_within_grace_period_returns_one_replacement(
+    app, client, token_user
+):
+    """Two racing refreshes with the same token both get the one replacement, and the family lives on."""
+    pair = assert_pair(login(client, include_refresh_token=True), token_user.id)
+    barrier = Barrier(2)
+
+    def exchange():
+        with app.app_context(), app.test_client() as concurrent_client:
+            barrier.wait(timeout=10)
+            response = refresh(concurrent_client, pair["refresh-token"])
+            return response.status_code, response.json
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(exchange) for _ in range(2)]
+        responses = [future.result(timeout=20) for future in futures]
+    assert [status for status, _ in responses] == [200, 200]
+    replacements = {body["refresh-token"] for _, body in responses}
+    assert len(replacements) == 1
+    assert_pair(refresh(client, replacements.pop()), token_user.id)
