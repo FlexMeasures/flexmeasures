@@ -73,6 +73,7 @@ from flexmeasures.data.models.audit_log import AssetAuditLog
 from flexmeasures.data.models.user import Account
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
+from flexmeasures.data.models.planning.utils import curve_reach, evaluate_curve
 from flexmeasures.data.queries.utils import id_prefix_filter, simplify_index
 from flexmeasures.data.schemas.annotations import AnnotationSchema
 from flexmeasures.data.schemas.sensors import (  # noqa F401
@@ -129,7 +130,131 @@ def _build_reaction_response(
     sign: int,
     device: str,
 ) -> list[dict]:
-    """Serialize the per-slot reaction rules of one device (stored in the job meta) for the schedule response.
+    """Serialize the per-slot reaction curves of one device (stored in the job meta) for the schedule response.
+
+    Each served slot gets ``reference`` and ``curve``: the setpoint per deviation from the reference, as ``[deviation, setpoint]`` pairs with ascending deviations (see :ref:`reaction_rules`).
+    For clients of the reaction rules before the curve, each slot also gets ``react`` and ``band``, derived from the curve (deprecated):
+    the band is every setpoint the curve reaches, and react is 1 where the curve moves at all, 0 where it is flat.
+    A slot where the device does not react gets a flat curve at the served value.
+
+    The curves are stored at the scheduling resolution, while the values are served at the sensor's resolution.
+    Per served slot, the curves whose slots overlap it are gathered.
+    Where they all agree (the same reference and the same curve) and the curve gives the served value at zero deviation, that curve is served,
+    with any setpoint within the rounding tolerance of the served value set to that value, so the curve gives the served value exactly;
+    otherwise the slot gets the mean of the gathered references, and a flat curve at the served value, since a mean of sub-slot plans has no single curve.
+    Power values are converted from the stored unit to the unit of the served values, with their sign convention;
+    a production-positive convention negates the deviations and setpoints, and reverses the order of the points, so the deviations stay ascending.
+    Rules stored without a curve are served as before (see :func:`_build_legacy_reaction_response`).
+
+    :param reaction_meta:  Reaction rules of one device, as stored in the job meta.
+    :param values:         The served schedule values, indexed by slot start.
+    :param resolution:     Event resolution of the served schedule values.
+    :param to_unit:        Unit of the served schedule values.
+    :param sign:           Sign multiplier applied to power values (1 or -1).
+    :param device:         Name of the device, for the error raised on a non-finite value.
+    :returns:              One reaction object per served schedule value.
+    :raises ValueError:    When a stored value is not finite, or a served slot has no rule, which would be a scheduler bug.
+    """
+    if reaction_meta.get("curve") is None:
+        return _build_legacy_reaction_response(
+            reaction_meta, values, resolution, to_unit, sign, device
+        )
+    rule_resolution = pd.Timedelta(isodate.parse_duration(reaction_meta["resolution"]))
+    rule_index = pd.date_range(
+        start=pd.Timestamp(reaction_meta["start"]),
+        periods=len(reaction_meta["reference"]),
+        freq=rule_resolution,
+    )
+    rules = pd.DataFrame(
+        {
+            "reference": reaction_meta["reference"],
+            "curve": pd.Series(reaction_meta["curve"], index=rule_index, dtype=object),
+        },
+        index=rule_index,
+    )
+    from_unit = reaction_meta.get("unit", "MW")
+
+    def convert(power_values: list[float], slot: pd.Timestamp) -> list[float]:
+        """Convert a list of power values to the served unit and sign."""
+        converted = convert_units(
+            pd.Series(power_values, dtype=float),
+            from_unit=from_unit,
+            to_unit=to_unit,
+            event_resolution=resolution,
+        )
+        for value in converted:
+            if not math.isfinite(value):
+                raise ValueError(
+                    f"The reaction rule of {device} holds a non-finite value ({value}) for the slot starting at {slot}."
+                )
+        return [sign * float(value) + 0.0 for value in converted]
+
+    def served(reference: float, curve: list[list[float]]) -> dict:
+        """A reaction object, with the deprecated fields derived from the curve."""
+        band = curve_reach(curve)
+        moves = band[0][0] != band[-1][1]
+        return {
+            "reference": reference,
+            "curve": curve,
+            "react": 1.0 if moves else 0.0,
+            "band": band,
+        }
+
+    response_objects = []
+    for slot, value in values.items():
+        value = float(value)
+        # The scheduler rounds the stored plan (to 6 decimals in the sensor's unit), while the curves keep full precision,
+        # so the served value may sit a rounding step off the curve's setpoint at zero deviation; 1e-6 MW covers that step for power units down to kW.
+        tolerance = abs(convert([1e-6], slot)[0])
+        slot_start = pd.Timestamp(slot).tz_convert(rules.index.tz)
+        window = rules[
+            (rules.index < slot_start + resolution)
+            & (rules.index + rule_resolution > slot_start)
+        ]
+        if window.empty:
+            raise ValueError(
+                f"The reaction rules of {device} do not cover the slot starting at {slot}."
+            )
+        first = window.iloc[0]
+        agree = bool(np.allclose(window["reference"], first["reference"])) and all(
+            curve == first["curve"] for curve in window["curve"]
+        )
+        if agree and first["curve"] is not None:
+            deviations = convert([point[0] for point in first["curve"]], slot)
+            setpoints = convert([point[1] for point in first["curve"]], slot)
+            curve = [list(point) for point in zip(deviations, setpoints)]
+            if sign < 0:
+                curve = curve[::-1]
+            if abs(evaluate_curve(curve, 0.0) - value) <= tolerance:
+                # Snap setpoints within the rounding tolerance onto the served value, so the curve gives the plan exactly.
+                curve = [
+                    [
+                        deviation,
+                        value if abs(setpoint - value) <= tolerance else setpoint,
+                    ]
+                    for deviation, setpoint in curve
+                ]
+                response_objects.append(
+                    served(convert([first["reference"]], slot)[0], curve)
+                )
+                continue
+        if agree:
+            reference = convert([first["reference"]], slot)[0]
+        else:
+            reference = convert([float(window["reference"].mean())], slot)[0]
+        response_objects.append(served(reference, [[0.0, value]]))
+    return response_objects
+
+
+def _build_legacy_reaction_response(
+    reaction_meta: dict,
+    values: pd.Series,
+    resolution: timedelta,
+    to_unit: str,
+    sign: int,
+    device: str,
+) -> list[dict]:
+    """Serialize the per-slot reaction rules of one device, stored in the job meta without a curve (by a scheduler before the curve existed), for the schedule response.
 
     The rules are stored at the scheduling resolution, while the values are served at the sensor's resolution.
     Per served slot, the rules whose slots overlap it are gathered.
@@ -170,11 +295,6 @@ def _build_reaction_response(
                 index=rule_index,
                 dtype=object,
             ),
-            "response": pd.Series(
-                reaction_meta.get("response") or [None] * len(reaction_meta["react"]),
-                index=rule_index,
-                dtype=object,
-            ),
         },
         index=rule_index,
     )
@@ -206,17 +326,6 @@ def _build_reaction_response(
         # A production-positive sign convention swaps the sides.
         return [low, high] if sign > 0 else [high, low]
 
-    def convert_response(curve: list | None, slot: pd.Timestamp) -> dict | None:
-        """Convert a response curve to the served unit and sign, as ``{"deviation": [...], "power": [...]}`` with ascending deviations."""
-        if curve is None:
-            return None
-        deviations = convert(curve[0], slot)
-        powers = convert(curve[1], slot)
-        if sign < 0:
-            # A production-positive sign convention reverses the order, so the deviations stay ascending.
-            deviations, powers = deviations[::-1], powers[::-1]
-        return {"deviation": deviations, "power": powers}
-
     response_objects = []
     for slot, value in values.items():
         # The scheduler rounds the stored plan (to 6 decimals in the sensor's unit), while the rules keep full precision,
@@ -237,7 +346,6 @@ def _build_reaction_response(
             and bool(np.allclose(window["reference"], first["reference"]))
             and all(band == first["band"] for band in window["band"])
             and all(headroom == first["headroom"] for headroom in window["headroom"])
-            and all(response == first["response"] for response in window["response"])
         )
         if agree:
             # A production-positive sign convention swaps the sides.
@@ -253,18 +361,14 @@ def _build_reaction_response(
                     ]
                     for power_range in band
                 ]
-                response_object = {
-                    "reference": convert([first["reference"]], slot)[0],
-                    "react": float(first["react"]),
-                    "band": band,
-                    "headroom": convert_headroom(first["headroom"], slot),
-                }
-                # The response curve, where the device reacts: its setpoint per deviation, across its holes and every kink (see the reaction rules docs).
-                # Clients that do not know it keep applying the line, the band and the headroom.
-                response_curve = convert_response(first["response"], slot)
-                if response_curve is not None:
-                    response_object["response"] = response_curve
-                response_objects.append(response_object)
+                response_objects.append(
+                    {
+                        "reference": convert([first["reference"]], slot)[0],
+                        "react": float(first["react"]),
+                        "band": band,
+                        "headroom": convert_headroom(first["headroom"], slot),
+                    }
+                )
                 continue
         response_objects.append(
             {
@@ -1658,50 +1762,44 @@ class SensorAPI(FlaskView):
                       reaction:
                         type: array
                         description: |
-                          Per-slot reaction rules, only present when the device's flex-model set ``react`` to true.
+                          Per-slot reaction curves, only present when the device's flex-model set ``react`` to true.
                           Each object corresponds to one schedule value and describes how the device should react locally to a deviation at the connection.
-                          The price kink is the bend in the cost of the connection as a function of its net power, at 0 kW where importing costs the consumption price and exporting earns only the lower production price, or at a capacity that binds; the plan sits there, so a deviation there is best absorbed by the device.
-                          The client evaluates ``setpoint = clip(p - react * excess, band)``, with ``p`` the scheduled value, ``m_uncontrolled = meter - sum of the power of the devices that set react`` (measured where a device's react is above 0, planned where it is 0),
-                          ``m_uncontrolled - reference`` the deviation from the balance point, and ``excess`` the part of that deviation outside the headroom: ``excess = deviation - clip(deviation, low, high)``.
-                          Absorbing a deviation costs the device energy that nothing in the rules makes up for, so a controller following the rules must trigger a new schedule after absorbing, once the state of charge has drifted by a set amount from the plan, and in any case before a target.
-                          On a sensor coarser than the scheduling resolution, a slot whose sub-slot rules disagree, or whose value lies outside their band, gets react 0, the mean of the sub-slot references, the value as its band, and a headroom of [0, 0].
-                          Values share the schedule's unit and sign convention, and every value is a finite number, except a headroom side that is null.
+                          The client sets the device to the curve's value at ``m_uncontrolled - reference``, with ``m_uncontrolled = meter - sum of the power of the devices that set react`` (measured where a device's curve is not flat, planned where it is), in the order of the flex-model, each device taking the deviation left by the devices before it.
+                          Absorbing a deviation costs the device energy that nothing in the rules makes up for, so a controller following the rules must trigger a new schedule after absorbing, once the state of charge has drifted by a set amount from the plan, and in any case before a target, and when a deviation goes beyond the curve's ends.
+                          On a sensor coarser than the scheduling resolution, a slot whose sub-slot curves disagree gets the mean of the sub-slot references, and a single point at the value as its curve.
+                          Values share the schedule's unit and sign convention, and every value is a finite number.
                         items:
                           type: object
                           properties:
                             reference:
                               type: number
                               description: The uncontrolled power the plan is balanced against, uncontrolled as the client sees it, i.e. everything at the connection but the devices that set react. Usually the uncontrolled forecast the plan assumed plus the plans of the flexible devices that did not set react; where a device's operation modes make the plan miss the price kink, the balance point, being the forecast shifted by the plan's miss (the negative of the planned device power where the plan holds the connection at zero, the capacity minus the planned device power where a capacity binds).
-                            react:
-                              type: number
-                              description: The share of the excess (the part of the deviation from the balance point outside the headroom) the device absorbs, from 0 (follow the plan) to 1 (absorb it one to one); 1 where the device has room in its band to move against a deviation it reacts to. In a slot where the operation modes shape the plan, the deviation is non-zero even for a house exactly as forecast, and rounding the setpoint into the band brings it back to the plan. This version emits 0 or 1, shares in between are reserved for a later version.
-                            band:
+                            curve:
                               type: array
                               description: |
-                                The power ranges the device may move within during this slot, as [min, max] pairs, being every range the plan leaves feasible, narrowed by the device's state-of-charge limits, hard and soft alike.
-                                Whether and when the device changes mode is the controller's policy; a reacting device rounds a value in a hole between two ranges to the edge on the side of its current mode.
-                                The band says where the device may move; the headroom says which deviations it reacts to.
-                                A device with react 0 gets the single range [p, p].
+                                The device's setpoint for each deviation from the reference, as [deviation, setpoint] pairs with ascending deviations.
+                                Linear between two points and flat beyond the first and last; a repeated deviation is a jump between two operation modes, and right at a jump the setpoint on the side of zero deviation applies.
+                                Each setpoint minimises the cost of every commitment the device moves: the price kink, site capacities, custom commitments, and the hard and breach-priced capacities of groups the device belongs to.
+                                Whether and when the device changes mode near a jump is the client's policy. Clients must evaluate curves of any number of points.
+                                A slot where the device does not react gets a single point at the scheduled value.
                               items:
                                 type: array
                                 items:
                                   type: number
-                            headroom:
+                                minItems: 2
+                                maxItems: 2
+                            react:
+                              type: number
+                              deprecated: true
+                              description: Derived from the curve, for clients written before it; 1 where the curve moves at all, 0 where it is flat.
+                            band:
                               type: array
-                              description: |
-                                The range [low, high] of deviations from the balance point that the device lets pass, with low <= 0 <= high; the device absorbs only the part of a deviation outside it.
-                                A side is null where the device never reacts that way.
-                                On the kink (the plan's connection power is at the kink, the plan's miss is shaped by operation modes, or a capacity binds), it is [0, 0], so the device absorbs every deviation.
-                                Off the kink, each side is the distance from the planned connection power to the nearest kink in that direction, the price kink or a site capacity (hard or breach-priced), whichever is nearer, null without one.
-                                Where the device must cross a hole between its operation modes to absorb that way, that side is shrunk by the hole's width, floored at 0.
-                                A deviation within the headroom is not absorbed, so it causes no drift and no retrigger.
-                                It is a distance at the connection, so it is the same for each reacting device of the site, each absorbing what lies beyond it after the devices before it.
-                                A device with react 0 gets [0, 0]. A client that finds no headroom should use [0, 0].
+                              deprecated: true
+                              description: Derived from the curve, for clients written before it; every setpoint the curve reaches, as [min, max] pairs.
                               items:
-                                type: number
-                                nullable: true
-                              minItems: 2
-                              maxItems: 2
+                                type: array
+                                items:
+                                  type: number
 
                       status:
                         type: string

@@ -187,7 +187,7 @@ def test_scheduler_serves_the_response_curve_of_an_idle_charger_near_an_export_l
         flex_model=[_charger(charger_power)],
         flex_context_extra=flex_context_extra,
     )[charger_power.id]["data"]
-    curve = data.iloc[0]["response"]
+    curve = data.iloc[0]["curve"]
     assert curve is not None
     assert_no_segment_in_a_hole(curve, [(0.0, 0.0), (0.0014, 0.0074)])
     assert evaluate(curve, -0.0019) == 0

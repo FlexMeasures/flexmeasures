@@ -623,3 +623,55 @@ def solver_output_kept_off_our_log_handlers(solver) -> Iterator[None]:
     finally:
         if console is not None:
             console.close()
+
+
+def evaluate_curve(curve: list[list[float]], deviation: float) -> float:
+    """The setpoint a reaction curve gives for a deviation, as a client evaluates it (see :ref:`reaction_rules`).
+
+    The curve is a list of ``[deviation, setpoint]`` pairs with ascending deviations.
+    The setpoint is linear between two points and flat beyond the first and last point;
+    a repeated deviation is a jump, and right at a jump the setpoint on the side of zero deviation applies.
+
+    :param curve:      The curve's points.
+    :param deviation:  The deviation from the reference.
+    :returns:          The setpoint.
+    """
+    deviations = [point[0] for point in curve]
+    setpoints = [point[1] for point in curve]
+    if deviation < deviations[0]:
+        return setpoints[0]
+    if deviation > deviations[-1]:
+        return setpoints[-1]
+    # The points at exactly this deviation: one, or two or more at a jump.
+    at = [i for i, d in enumerate(deviations) if d == deviation]
+    if at:
+        # At a jump, the point nearer zero deviation: the last one coming from below zero, the first one coming from above.
+        return setpoints[at[-1]] if deviation < 0 else setpoints[at[0]]
+    for i in range(len(deviations) - 1):
+        d0, d1 = deviations[i], deviations[i + 1]
+        if d0 < deviation < d1:
+            return setpoints[i] + (setpoints[i + 1] - setpoints[i]) * (
+                deviation - d0
+            ) / (d1 - d0)
+    return setpoints[-1]
+
+
+def curve_reach(curve: list[list[float]]) -> list[list[float]]:
+    """The setpoints a reaction curve can give, as sorted, disjoint ``[min, max]`` ranges.
+
+    Each segment between two points of distinct deviations reaches the setpoints between its ends; a single point reaches just its setpoint.
+
+    :param curve:  The curve's points, ``[deviation, setpoint]`` with ascending deviations.
+    :returns:      The ranges.
+    """
+    ranges = [[point[1], point[1]] for point in curve]
+    for (d0, s0), (d1, s1) in zip(curve, curve[1:]):
+        if d1 > d0:
+            ranges.append([min(s0, s1), max(s0, s1)])
+    merged: list[list[float]] = []
+    for low, high in sorted(ranges):
+        if merged and low <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], high)
+        else:
+            merged.append([low, high])
+    return merged

@@ -4911,7 +4911,7 @@ class StorageScheduler(MetaStorageScheduler):
                     "reference": reference,
                     "band": pd.Series(bands, index=index, dtype=object),
                     "headroom": pd.Series(headrooms, index=index, dtype=object),
-                    "response": pd.Series(responses, index=index, dtype=object),
+                    "curve": pd.Series(responses, index=index, dtype=object),
                 },
                 index=index,
             )

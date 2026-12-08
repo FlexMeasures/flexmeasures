@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from flexmeasures.api.v3_0.tests.utils import message_for_trigger_schedule
 from flexmeasures.data.models.generic_assets import GenericAsset
-from flexmeasures.data.models.planning.utils import get_power_values
+from flexmeasures.data.models.planning.utils import evaluate_curve, get_power_values
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
 from flexmeasures.utils.job_utils import work_on_rq
 from flexmeasures.data.services.scheduling import (
@@ -1259,16 +1259,12 @@ def test_trigger_and_get_schedule_with_reaction(
     assert schedule["values"] == schedule_without["values"]
     assert len(response_objects) == len(schedule["values"])
     for value, response_object in zip(schedule["values"], response_objects):
-        # Where the device reacts, a response curve comes along (see the reaction rules docs).
-        assert set(response_object.keys()) - {"response"} == {
-            "reference",
-            "react",
-            "band",
-            "headroom",
-        }
-        # The headroom holds zero, and a side is null only where the device never reacts that way.
-        low, high = response_object["headroom"]
-        assert (low is None or low <= 0) and (high is None or high >= 0)
+        # The curve, with the deprecated react and band derived from it (see the reaction rules docs).
+        assert set(response_object.keys()) == {"reference", "curve", "react", "band"}
+        curve = response_object["curve"]
+        assert [d for d, _ in curve] == sorted(d for d, _ in curve)
+        # At zero deviation, the curve gives the plan.
+        assert evaluate_curve(curve, 0.0) == pytest.approx(value, abs=1e-6)
         assert response_object["react"] in (0, 1)
         # Nothing uncontrolled is scheduled alongside the battery, so the reference is 0 (not null).
         assert response_object["reference"] == 0

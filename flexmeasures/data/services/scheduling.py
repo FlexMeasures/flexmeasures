@@ -1363,13 +1363,20 @@ def make_schedule(  # noqa: C901
                     [float(side) if math.isfinite(side) else None for side in headroom]
                     for headroom in df["headroom"]
                 ],
-                # The response curve per slot, as breakpoints (deviations, powers), or None where the device does not react.
-                "response": (
+                # The response curve per slot, as [deviation, setpoint] pairs, or None where the device does not react.
+                "curve": (
                     [
-                        None if curve is None else [list(curve[0]), list(curve[1])]
-                        for curve in df["response"]
+                        (
+                            None
+                            if curve is None
+                            else [
+                                [float(deviation), float(setpoint)]
+                                for deviation, setpoint in zip(*curve)
+                            ]
+                        )
+                        for curve in df["curve"]
                     ]
-                    if "response" in df
+                    if "curve" in df
                     else None
                 ),
             }
