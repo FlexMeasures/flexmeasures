@@ -61,6 +61,7 @@ from flexmeasures.data.services.sensors import (
     get_asset_sensors_metadata,
 )
 from flexmeasures.ui.utils.view_utils import available_units
+from flexmeasures.data.models.charts.chart_types import ASSET_CHART_TYPES
 
 """
 Asset crud view.
@@ -495,6 +496,11 @@ class AssetCrudUI(FlaskView):
             has_kpis=has_kpis,
             asset_kpis=asset_kpis,
             available_units=available_units(),
+            chart_types=[
+                chart_type
+                for chart_type in ASSET_CHART_TYPES.values()
+                if chart_type.applies_to(asset)
+            ],
             current_page="Graphs",
         )
 
@@ -580,6 +586,13 @@ class AssetCrudUI(FlaskView):
             parent_is_readable
             and "power-capacity" in (asset.parent_asset.flex_model or {})
         )
+        # No need to suggest joining the parent's group to an asset that has joined it already.
+        own_group = (asset.flex_model or {}).get("group")
+        joined_parent_group = bool(
+            parent_asset_id is not None
+            and isinstance(own_group, dict)
+            and str(own_group.get("asset")) == str(parent_asset_id)
+        )
         own_has_power_capacity = "power-capacity" in (asset.flex_model or {})
         has_child_assets = bool(asset.child_assets)
 
@@ -641,6 +654,7 @@ class AssetCrudUI(FlaskView):
             parent_asset_id=parent_asset_id,
             parent_asset_name=parent_asset_name,
             parent_has_power_capacity=parent_has_power_capacity,
+            joined_parent_group=joined_parent_group,
             own_has_power_capacity=own_has_power_capacity,
             has_child_assets=has_child_assets,
         )

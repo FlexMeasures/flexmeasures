@@ -10,6 +10,7 @@ from rq import SimpleWorker
 from sqlalchemy import text
 
 from flexmeasures.data import db
+from flexmeasures.tests.utils import math_sqrt_error_message
 
 
 @pytest.fixture
@@ -61,10 +62,11 @@ def test_inspect_failed_job_uses_rq_result_exception_info(app, clean_job_redis):
     assert result.exit_code == 0, result.output
 
     output = result.output
+    message = math_sqrt_error_message()
     assert "Status       FAILED" in output
-    assert "Scheduling job failed with ValueError: math domain error." in output
+    assert f"Scheduling job failed with ValueError: {message}." in output
     assert "Exception Info:" in output
-    assert "ValueError: math domain error" in output
+    assert f"ValueError: {message}" in output
     assert "does not state why it failed" not in output
 
 
@@ -113,6 +115,108 @@ def test_run_job_performs_the_job_exactly_once(app, clean_job_redis, clean_call_
 
     assert CALLS == ["called"], f"Job function ran {len(CALLS)} time(s)."
     assert f"Job {job.id} finished with: 1" in result.output
+
+
+def test_run_job_with_direct_run_calls_the_function_and_leaves_the_job_as_it_was(
+    app, clean_job_redis, clean_call_record
+):
+    """With --direct-run, the job's function runs once in this process, and the job itself stays queued."""
+    from flexmeasures.cli.jobs import fm_jobs
+    from rq.job import Job
+
+    runner = app.test_cli_runner()
+
+    with app.app_context():
+        job = app.queues["scheduling"].enqueue(record_call)
+
+    result = runner.invoke(fm_jobs, ["run-job", "--job", job.id, "--direct-run"])
+    assert result.exit_code == 0, result.output
+
+    assert CALLS == ["called"], f"Job function ran {len(CALLS)} time(s)."
+    assert f"Job {job.id} finished (direct run" in result.output
+    assert "with: 1" in result.output
+    with app.app_context():
+        job = Job.fetch(job.id, connection=app.redis_connection)
+        assert job.get_status() == "queued"
+        assert job.id in app.queues["scheduling"].job_ids
+
+
+def fail_on_purpose():
+    """Fail, as a job function whose failure is being debugged."""
+    raise ValueError("Failing on purpose.")
+
+
+def return_own_job_id() -> str | None:
+    """Return the ID of the job performing this function, if any, as an automation's job looks up its own job."""
+    from rq import get_current_job
+
+    job = get_current_job()
+    return job.id if job is not None else None
+
+
+def test_run_job_with_direct_run_raises_and_leaves_a_failing_job_and_its_dependent_as_they_were(
+    app, clean_job_redis
+):
+    """With --direct-run, a failing job's error is raised in the terminal, while neither the job nor the job depending on it is failed."""
+    from flexmeasures.cli.jobs import fm_jobs
+    from rq.job import Job
+
+    runner = app.test_cli_runner()
+
+    with app.app_context():
+        queue = app.queues["scheduling"]
+        job = queue.enqueue(fail_on_purpose)
+        dependent = queue.enqueue(record_call, depends_on=job)
+        assert dependent.get_status() == "deferred"
+
+    with pytest.raises(ValueError, match="Failing on purpose."):
+        runner.invoke(fm_jobs, ["run-job", "--job", job.id, "--direct-run"])
+
+    with app.app_context():
+        job = Job.fetch(job.id, connection=app.redis_connection)
+        dependent = Job.fetch(dependent.id, connection=app.redis_connection)
+        assert job.get_status() == "queued"
+        assert job.id in queue.job_ids
+        assert "exception" not in job.meta
+        assert job.latest_result() is None
+        assert dependent.get_status() == "deferred"
+        assert job.id not in queue.failed_job_registry
+        assert dependent.id not in queue.failed_job_registry
+
+
+def test_run_job_with_direct_run_lets_the_function_find_its_own_job(
+    app, clean_job_redis
+):
+    """With --direct-run, the job's function finds its own job, which is what holds an automation's job to the sensors it was cleared for."""
+    from flexmeasures.cli.jobs import fm_jobs
+
+    runner = app.test_cli_runner()
+
+    with app.app_context():
+        job = app.queues["scheduling"].enqueue(return_own_job_id)
+
+    result = runner.invoke(fm_jobs, ["run-job", "--job", job.id, "--direct-run"])
+    assert result.exit_code == 0, result.output
+    assert f"with: {job.id}" in result.output
+
+
+def test_run_job_with_direct_run_keeps_the_job_expiring(
+    app, clean_job_redis, clean_call_record
+):
+    """A direct run leaves a job that expires to expire, although RQ drops a job's expiry when it performs it."""
+    from flexmeasures.cli.jobs import fm_jobs
+
+    runner = app.test_cli_runner()
+
+    with app.app_context():
+        job = app.queues["scheduling"].enqueue(record_call, ttl=600)
+        assert 0 < app.redis_connection.ttl(job.key) <= 600
+
+    result = runner.invoke(fm_jobs, ["run-job", "--job", job.id, "--direct-run"])
+    assert result.exit_code == 0, result.output
+    assert CALLS == ["called"]
+    with app.app_context():
+        assert 0 < app.redis_connection.ttl(job.key) <= 600
 
 
 def test_run_job_uses_the_queue_the_job_belongs_to(app, clean_job_redis):

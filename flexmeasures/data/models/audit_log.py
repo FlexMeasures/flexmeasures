@@ -1,16 +1,17 @@
 from __future__ import annotations
 
 import warnings
+from collections.abc import Mapping
 
 from flask_security import current_user
 from flask_security.core import AnonymousUser
-from sqlalchemy import DateTime, Column, Integer, String, ForeignKey
+from sqlalchemy import DateTime, Column, Integer, String, ForeignKey, select
 
 from flexmeasures.auth.policy import AuthModelMixin, CONSULTANT_ROLE, ACCOUNT_ADMIN_ROLE
 from flexmeasures.data import db
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.models.time_series import Sensor
-from flexmeasures.data.models.user import User, Account
+from flexmeasures.data.models.user import User, Account, Plan
 from flexmeasures.utils.time_utils import server_now
 
 
@@ -19,6 +20,11 @@ def get_current_user_id_name():
     if current_user and not isinstance(current_user, AnonymousUser):
         current_user_id, current_user_name = current_user.id, current_user.username
     return current_user_id, current_user_name
+
+
+def _plan_value(value) -> str:
+    """An unset plan field means unlimited, or the server-wide default, rather than Python's None."""
+    return "unset" if value is None else repr(value)
 
 
 class AuditLog(db.Model, AuthModelMixin):
@@ -114,6 +120,44 @@ class AuditLog(db.Model, AuthModelMixin):
             affected_account_id=affected_account_id,
         )
         db.session.add(audit_log)
+
+    @classmethod
+    def add_records_for_plan_update(
+        cls, plan: Plan, updates: Mapping[str, str | int | bool | None]
+    ) -> None:
+        """Record pending edits in the audit history of each organisation on the plan.
+
+        Call this before updating the plan so the audit records include its previous values.
+        An edit to an unassigned plan is recorded without an organisation.
+        """
+        changes = []
+        for field, value in updates.items():
+            previous = getattr(plan, field)
+            if previous != value:
+                changes.append(
+                    f"{field.replace('_', '-')} from {_plan_value(previous)} to {_plan_value(value)}"
+                )
+        if not changes:
+            return
+
+        account_ids = db.session.scalars(
+            select(Account.id).where(Account.plan_id == plan.id)
+        ).all()
+        current_user_id, current_user_name = get_current_user_id_name()
+        event_datetime = server_now()
+        event = truncate_string(
+            f"Updated plan '{plan.name}' (ID: {plan.id}): {', '.join(changes)}.", 500
+        )
+        db.session.add_all(
+            cls(
+                event_datetime=event_datetime,
+                event=event,
+                active_user_id=current_user_id,
+                active_user_name=current_user_name,
+                affected_account_id=account_id,
+            )
+            for account_id in account_ids or [None]
+        )
 
     @classmethod
     def user_table_acl(cls, user: User):
