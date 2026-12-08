@@ -551,6 +551,7 @@ Each schedule value of such a device then comes with an entry of the ``reaction`
 - ``react``: the share of the excess (the part of the deviation from the balance point outside the headroom, see below) the device should absorb, ``1`` to absorb it one to one and ``0`` to stick to the plan (this version emits ``0`` or ``1``; shares in between are reserved for a later version);
 - ``band``: the power ranges the device may move within during the slot, as a list of ``[min, max]`` pairs of numbers, in the schedule's unit: every range the plan leaves feasible (the device's operation modes cut to its own limits), each narrowed by its state-of-charge limits, hard and soft alike. Whether and when a device changes mode is the controller's policy; a reacting device rounds a value that falls in a hole between two ranges to the edge on the side of its current mode, so the house as forecast returns the plan. A deviation beyond the band leaves a residual, which is what the retrigger is for. A device whose whole band is a single point does not react, and gets just the plan as band;
 - ``headroom``: the deviations the device lets pass, as one ``[low, high]`` pair in the schedule's unit, with ``low`` at most 0 and ``high`` at least 0, and ``null`` on a side where the device never reacts. A client that finds no headroom (from an older server) uses ``[0, 0]``.
+- ``response``: where the device reacts, its response curve: the setpoint for each deviation from the balance point, as ``{"deviation": [...], "power": [...]}`` in the schedule's unit, with ascending deviations. See :ref:`reaction_response_curve`.
 
 The client evaluates the reaction itself.
 Writing ``p`` for the scheduled value, ``meter`` for the measured net power at the connection and ``m_uncontrolled`` for ``meter - Σ device power``,
@@ -589,6 +590,37 @@ One exception: where the device must cross a hole between its operation modes to
 so the device is in its next mode by the time the connection would cross the nearest kink (the price kink or a site capacity alike), rather than only after crossing it by the whole step.
 A device keeps react ``1`` however large its headroom is.
 A deviation within the headroom is not absorbed, so it causes no drift and no retrigger.
+
+.. _reaction_response_curve:
+
+The response curve
+""""""""""""""""""
+
+A device with holes between its operation modes cannot follow the line ``p - react * excess``: a setpoint in a hole has to be rounded, and either way the connection may cross a kink by up to the hole's width.
+Where the device reacts, each slot therefore also comes with a ``response`` curve: the device's setpoint for each deviation, chosen among its ranges, holes included, to minimise the cost of the connection.
+That cost counts every kink at once: the price kink (the consumption price less the production price), hard site capacities and breach-priced ones (their breach price).
+Between the kinks around the plan's connection power, the plan's own marginal price holds, so a deviation there passes, as with the headroom.
+Where several powers cost the same, the one nearest the plan wins.
+So at a hard capacity a device jumps to its next mode exactly where its current mode stops keeping the connection within it,
+at a breach-priced one where the breach costs as much as over-absorbing past another kink, and on the price kink halfway across the hole.
+Right after a jump, the device absorbs more than needed, by a margin that shrinks to nothing as the deviation grows towards the next mode.
+
+The curve is a list of breakpoints, linear between them and flat beyond its ends.
+A repeated deviation is a jump: the first power applies up to and including it, the second beyond it.
+No segment between two different deviations runs through a hole.
+For example, an idle charger that can charge between 1.4 and 7.4 kW or between 9 and 11 kW, on a site exporting 7.5 kW with a hard export limit of 10 kW, gets
+
+.. code-block:: json
+
+    "response": {"deviation": [-13.5, -11.5, -9.9, -9.9, -3.9, -2.5, -2.5],
+                 "power":     [11, 9, 9, 7.4, 1.4, 1.4, 0]}
+
+It stays idle until 2.5 kW of extra sun brings the export to the limit, jumps to 1.4 kW there, follows the sun from 3.9 kW of it up to 7.4 kW,
+jumps to 9 kW where 7.4 kW no longer keeps the export within the limit, and follows the sun again from 11.5 kW of it.
+A client that knows the curve sets ``setpoint = response(deviation)``, keeping the device's current mode at a jump within a small tolerance against flapping;
+a client that does not know it keeps applying ``react``, ``band`` and ``headroom``, which stay as they are.
+Devices react in series as before: each one's curve applies to the deviation still left after the devices before it.
+Not yet counted in the curve: the window's peak breach ("any breach") and soft constraints on single devices.
 
 For example, take a slot in which the site imports 11.363 kW: 1.5 kW of base load, an EV that does not react charging at 11 kW,
 and a battery discharging 1.137 kW of the 5 kW it could.

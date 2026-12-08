@@ -1363,6 +1363,15 @@ def make_schedule(  # noqa: C901
                     [float(side) if math.isfinite(side) else None for side in headroom]
                     for headroom in df["headroom"]
                 ],
+                # The response curve per slot, as breakpoints (deviations, powers), or None where the device does not react.
+                "response": (
+                    [
+                        None if curve is None else [list(curve[0]), list(curve[1])]
+                        for curve in df["response"]
+                    ]
+                    if "response" in df
+                    else None
+                ),
             }
             continue
         if "sensor" not in result:

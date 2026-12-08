@@ -170,6 +170,11 @@ def _build_reaction_response(
                 index=rule_index,
                 dtype=object,
             ),
+            "response": pd.Series(
+                reaction_meta.get("response") or [None] * len(reaction_meta["react"]),
+                index=rule_index,
+                dtype=object,
+            ),
         },
         index=rule_index,
     )
@@ -201,6 +206,17 @@ def _build_reaction_response(
         # A production-positive sign convention swaps the sides.
         return [low, high] if sign > 0 else [high, low]
 
+    def convert_response(curve: list | None, slot: pd.Timestamp) -> dict | None:
+        """Convert a response curve to the served unit and sign, as ``{"deviation": [...], "power": [...]}`` with ascending deviations."""
+        if curve is None:
+            return None
+        deviations = convert(curve[0], slot)
+        powers = convert(curve[1], slot)
+        if sign < 0:
+            # A production-positive sign convention reverses the order, so the deviations stay ascending.
+            deviations, powers = deviations[::-1], powers[::-1]
+        return {"deviation": deviations, "power": powers}
+
     response_objects = []
     for slot, value in values.items():
         # The scheduler rounds the stored plan (to 6 decimals in the sensor's unit), while the rules keep full precision,
@@ -221,6 +237,7 @@ def _build_reaction_response(
             and bool(np.allclose(window["reference"], first["reference"]))
             and all(band == first["band"] for band in window["band"])
             and all(headroom == first["headroom"] for headroom in window["headroom"])
+            and all(response == first["response"] for response in window["response"])
         )
         if agree:
             # A production-positive sign convention swaps the sides.
@@ -236,14 +253,18 @@ def _build_reaction_response(
                     ]
                     for power_range in band
                 ]
-                response_objects.append(
-                    {
-                        "reference": convert([first["reference"]], slot)[0],
-                        "react": float(first["react"]),
-                        "band": band,
-                        "headroom": convert_headroom(first["headroom"], slot),
-                    }
-                )
+                response_object = {
+                    "reference": convert([first["reference"]], slot)[0],
+                    "react": float(first["react"]),
+                    "band": band,
+                    "headroom": convert_headroom(first["headroom"], slot),
+                }
+                # The response curve, where the device reacts: its setpoint per deviation, across its holes and every kink (see the reaction rules docs).
+                # Clients that do not know it keep applying the line, the band and the headroom.
+                response_curve = convert_response(first["response"], slot)
+                if response_curve is not None:
+                    response_object["response"] = response_curve
+                response_objects.append(response_object)
                 continue
         response_objects.append(
             {

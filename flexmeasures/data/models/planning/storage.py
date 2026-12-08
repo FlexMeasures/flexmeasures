@@ -4050,6 +4050,252 @@ class StorageScheduler(MetaStorageScheduler):
             return 0.0
         return 0.0
 
+    #: The slope (per MW) a hard site capacity adds to the connection's cost in a response curve: high enough that no finite price outweighs it.
+    HARD_KINK_PRICE = 1e9
+
+    @staticmethod
+    def _connection_cost(
+        connection_power: float,
+        planned_connection_power: float,
+        kinks: list[tuple[float, float]],
+        tolerance: float,
+    ) -> float:
+        """The cost of a connection power relative to the plan's own marginal price, which is zero between the kinks around the planned connection power.
+
+        Each kink adds its slope beyond it, away from the planned connection power; a kink at the planned connection power adds it both ways.
+        Off the kinks, the plan traded the connection against its devices at one marginal price, so moving between the kinks around it costs nothing more.
+        """
+        cost = 0.0
+        for position, slope in kinks:
+            if position > planned_connection_power + tolerance:
+                cost += slope * max(connection_power - position, 0.0)
+            elif position < planned_connection_power - tolerance:
+                cost += slope * max(position - connection_power, 0.0)
+            else:
+                cost += slope * abs(connection_power - position)
+        return cost
+
+    @staticmethod
+    def _response_curve(  # noqa: C901
+        ranges: list[tuple[float, float]],
+        p: float,
+        planned_connection_power: float,
+        kinks: list[tuple[float, float]],
+        tolerance: float,
+    ) -> tuple[list[float], list[float]]:
+        """A device's setpoint as a function of the deviation ``dev = m_uncontrolled - reference`` it sees, as breakpoints ``(deviations, powers)``.
+
+        For each deviation, the setpoint is the power within the device's ranges (its modes, with the holes between them) that minimises the connection's cost (see :meth:`_connection_cost`),
+        with every kink at once: the price kink, hard site capacities, breach-priced ones and soft intermediate constraints, each as ``(position, slope)``.
+        Among powers of equal cost, the one nearest the plan wins, so a deviation between the kinks around the plan passes.
+        So, at a hard capacity, a device jumps to its next mode exactly where its current mode's top (or bottom) stops keeping the connection within it;
+        at a breach-priced one, where the breach costs as much as over-absorbing past another kink; on the price kink, halfway across the hole.
+
+        The curve is linear between breakpoints and flat beyond its ends; a repeated deviation is a jump, with the first power applying at or below it and the second above it.
+        No segment between two distinct deviations runs through a hole: each stays within one range.
+
+        :param ranges:                    The device's band: sorted, disjoint ``(min, max)`` ranges (MW).
+        :param p:                         The device's planned power (MW), within one of the ranges.
+        :param planned_connection_power:  The connection power the reference implies (MW).
+        :param kinks:                     The connection's kinks, as ``(position, slope)`` (MW, price per MW).
+        :param tolerance:                 Float tolerance (MW).
+        :returns:                         The breakpoints, as a list of deviations (ascending) and a list of powers (MW).
+        """
+        kinks = [(k, s) for k, s in kinks if np.isfinite(k) and s > 0]
+        offset = planned_connection_power - p
+
+        def options(deviation: float) -> list[tuple[float, float, int]]:
+            """Per range, its best power and that power's cost, for one deviation."""
+            x = deviation + offset
+            # The span of the connection where the cost is zero: between the nearest kinks around the planned connection power.
+            above = [k for k, _ in kinks if k > planned_connection_power + tolerance]
+            below = [k for k, _ in kinks if k < planned_connection_power - tolerance]
+            on = any(abs(k - planned_connection_power) <= tolerance for k, _ in kinks)
+            zero_low = planned_connection_power if on else max(below, default=-np.inf)
+            zero_high = planned_connection_power if on else min(above, default=np.inf)
+            result = []
+            for i, (lo, hi) in enumerate(ranges):
+                s_lo, s_hi = max(lo, zero_low - x), min(hi, zero_high - x)
+                if s_lo <= s_hi + tolerance:
+                    power = float(np.clip(p, s_lo, max(s_lo, s_hi)))
+                elif hi < zero_low - x:
+                    power = hi
+                else:
+                    power = lo
+                cost = StorageScheduler._connection_cost(
+                    x + power, planned_connection_power, kinks, tolerance
+                )
+                result.append((cost, abs(power - p), i, power))
+            return result
+
+        def best(deviation: float) -> tuple[int, float]:
+            cost, _, i, power = min(
+                options(deviation), key=lambda o: (round(o[0], 9), o[1])
+            )
+            return i, power
+
+        # Deviations where a range's best power or cost changes slope: where one of its edges, or the plan, puts the connection on a kink.
+        positions = [k for k, _ in kinks] + [planned_connection_power]
+        candidates = {0.0}
+        for position in positions:
+            for value in [p] + [edge for lo, hi in ranges for edge in (lo, hi)]:
+                candidates.add(position - offset - value)
+        candidates = sorted(candidates)
+        # Between candidates every range's power and cost are linear in the deviation, so where two ranges' costs cross, the choice flips.
+        span = max(1.0, candidates[-1] - candidates[0])
+        grid = [candidates[0] - span] + candidates + [candidates[-1] + span]
+        points = set(grid)
+        for d0, d1 in zip(grid, grid[1:]):
+            if d1 - d0 <= tolerance:
+                continue
+            o0, o1 = options(d0 + 1e-9 * span), options(d1 - 1e-9 * span)
+            for a in range(len(ranges)):
+                for b in range(a + 1, len(ranges)):
+                    f0 = o0[a][0] - o0[b][0]
+                    f1 = o1[a][0] - o1[b][0]
+                    if f0 * f1 < 0:
+                        points.add(d0 + (d1 - d0) * f0 / (f0 - f1))
+        points = sorted(points)
+
+        deviations: list[float] = []
+        powers: list[float] = []
+        for d0, d1 in zip(points, points[1:]):
+            if d1 - d0 <= tolerance:
+                continue
+            i, _ = best(0.5 * (d0 + d1))
+            # The chosen range's power is linear within the segment; take it at both ends.
+            p0 = next(o[3] for o in options(d0) if o[2] == i)
+            p1 = next(o[3] for o in options(d1) if o[2] == i)
+            if deviations and abs(deviations[-1] - d0) <= tolerance:
+                if abs(powers[-1] - p0) <= tolerance:
+                    deviations.pop()
+                    powers.pop()
+            deviations += [d0, d1]
+            powers += [p0, p1]
+        # Drop interior points on a straight line, and the flat stretches beyond the ends.
+        simplified = list(zip(deviations, powers))
+        changed = True
+        while changed:
+            changed = False
+            for j in range(1, len(simplified) - 1):
+                (da, pa), (db, pb), (dc, pc) = simplified[j - 1 : j + 2]
+                if db - da <= tolerance or dc - db <= tolerance:
+                    continue
+                if abs(pa + (pc - pa) * (db - da) / (dc - da) - pb) <= tolerance:
+                    del simplified[j]
+                    changed = True
+                    break
+        while (
+            len(simplified) > 1
+            and abs(simplified[0][1] - simplified[1][1]) <= tolerance
+            and simplified[1][0] - simplified[0][0] > tolerance
+        ):
+            simplified.pop(0)
+        while (
+            len(simplified) > 1
+            and abs(simplified[-1][1] - simplified[-2][1]) <= tolerance
+            and simplified[-1][0] - simplified[-2][0] > tolerance
+        ):
+            simplified.pop()
+        deviations = [float(d) for d, _ in simplified]
+        powers = [float(pw) for _, pw in simplified]
+        # No segment may run through a hole.
+        for (da, pa), (db, pb) in zip(simplified, simplified[1:]):
+            if db - da <= tolerance:
+                continue
+            assert any(
+                lo - tolerance <= min(pa, pb) and max(pa, pb) <= hi + tolerance
+                for lo, hi in ranges
+            ), f"A response segment runs through a hole: {pa} to {pb} in {ranges}."
+        return deviations, powers
+
+    def _kink_slopes(
+        self,
+        commodity_to_devices: dict[str, list[int]],
+        site_capacities: dict[str, dict[str, np.ndarray]],
+        price_kink: dict[str, np.ndarray],
+        commitments: list,
+        n: int,
+    ) -> dict[str, list[list[tuple[float, float]]]]:
+        """Per commodity and slot, the connection's kinks as ``(position, slope)``, for the response curves (see :meth:`_response_curve`).
+
+        The price kink adds the consumption price less the production price; a hard site capacity adds :attr:`HARD_KINK_PRICE`;
+        a breach-priced one adds its breach price.
+        Not yet included: the window's peak breach ("any breach") and soft intermediate constraints on single devices.
+        """
+        consumption_prices: dict[str, np.ndarray] = {}
+        production_prices: dict[str, np.ndarray] = {}
+        consumption_breach: dict[str, np.ndarray] = {}
+        production_breach: dict[str, np.ndarray] = {}
+        for c in commitments:
+            name = getattr(c, "name", None)
+            if not isinstance(name, str):
+                continue
+            if name.endswith(" net energy"):
+                commodity = name[: -len(" net energy")]
+                consumption_prices[commodity] = np.asarray(
+                    c.upwards_deviation_price, dtype=float
+                )[:n]
+                production_prices[commodity] = np.asarray(
+                    c.downwards_deviation_price, dtype=float
+                )[:n]
+            elif name.endswith(" all consumption breaches"):
+                consumption_breach[name[: -len(" all consumption breaches")]] = (
+                    np.asarray(c.upwards_deviation_price, dtype=float)[:n]
+                )
+            elif name.endswith(" all production breaches"):
+                production_breach[name[: -len(" all production breaches")]] = (
+                    -np.asarray(c.downwards_deviation_price, dtype=float)[:n]
+                )
+        slopes = {}
+        for commodity in commodity_to_devices:
+            caps = site_capacities.get(commodity, {})
+            per_slot = []
+            for t in range(n):
+                kinks = []
+                position = price_kink.get(commodity, np.full(n, np.nan))[t]
+                if np.isfinite(position) and commodity in consumption_prices:
+                    kinks.append(
+                        (
+                            float(position),
+                            float(
+                                max(
+                                    consumption_prices[commodity][t]
+                                    - production_prices[commodity][t],
+                                    0.0,
+                                )
+                            ),
+                        )
+                    )
+                for key in ("hard max", "hard min"):
+                    if key in caps and np.isfinite(caps[key][t]):
+                        kinks.append((float(caps[key][t]), self.HARD_KINK_PRICE))
+                if (
+                    "soft max" in caps
+                    and np.isfinite(caps["soft max"][t])
+                    and commodity in consumption_breach
+                ):
+                    kinks.append(
+                        (
+                            float(caps["soft max"][t]),
+                            float(consumption_breach[commodity][t]),
+                        )
+                    )
+                if (
+                    "soft min" in caps
+                    and np.isfinite(caps["soft min"][t])
+                    and commodity in production_breach
+                ):
+                    kinks.append(
+                        (
+                            float(caps["soft min"][t]),
+                            float(production_breach[commodity][t]),
+                        )
+                    )
+                per_slot.append(kinks)
+            slopes[commodity] = per_slot
+        return slopes
+
     def _device_band_ranges(
         self,
         d: int,
@@ -4547,6 +4793,12 @@ class StorageScheduler(MetaStorageScheduler):
             for c in commodity_to_devices
         }
 
+        # Per commodity and slot, the connection's kinks with the slope each adds to its cost, for the response curves (see :meth:`_response_curve`):
+        # the price kink (the consumption price less the production price), hard site capacities, and breach-priced ones (their breach price).
+        kink_slopes = self._kink_slopes(
+            commodity_to_devices, site_capacities, price_kink, commitments, n
+        )
+
         entries = []
         for d in range(num_flexible):
             # Only a device that opted in gets reaction rules; the others get no entry, and so no `reaction` array.
@@ -4565,13 +4817,29 @@ class StorageScheduler(MetaStorageScheduler):
             reacts = np.zeros(n)
             bands = []
             headrooms = []
+            responses: list = []
             for t in range(n):
                 ranges = device_ranges[d][t]
                 room = len(ranges) > 1 or ranges[0][1] - ranges[0][0] > tolerance
                 if not (can_react[d] and room):
                     bands.append([(float(p[t]), float(p[t]))])
                     headrooms.append((0.0, 0.0))
+                    responses.append(None)
                     continue
+                # The device's response curve: its setpoint for each deviation, across its holes and every kink at once.
+                responses.append(
+                    self._response_curve(
+                        ranges,
+                        float(p[t]),
+                        float(
+                            planned_net[commodity][t]
+                            + reference[t]
+                            - uncontrolled_plan[t]
+                        ),
+                        kink_slopes.get(commodity, [[]] * n)[t],
+                        tolerance,
+                    )
+                )
                 intended_power = intended[commodity][t]
                 connection_power = planned_net[commodity][t]
                 mode_shaped_miss = False
@@ -4590,6 +4858,13 @@ class StorageScheduler(MetaStorageScheduler):
                     )
                 if mode_shaped_miss:
                     reference[t] = intended_power - reacting_plan[commodity][t]
+                    responses[-1] = self._response_curve(
+                        ranges,
+                        float(p[t]),
+                        float(connection_power + reference[t] - uncontrolled_plan[t]),
+                        kink_slopes.get(commodity, [[]] * n)[t],
+                        tolerance,
+                    )
                 if at_kink:
                     # On the kink, the device absorbs every deviation, within its band.
                     reacts[t] = 1.0
@@ -4623,6 +4898,7 @@ class StorageScheduler(MetaStorageScheduler):
                 if not (moves_down or moves_up):
                     bands.append([(float(p[t]), float(p[t]))])
                     headrooms.append((0.0, 0.0))
+                    responses[-1] = None
                     continue
                 reacts[t] = 1.0
                 bands.append(ranges)
@@ -4635,6 +4911,7 @@ class StorageScheduler(MetaStorageScheduler):
                     "reference": reference,
                     "band": pd.Series(bands, index=index, dtype=object),
                     "headroom": pd.Series(headrooms, index=index, dtype=object),
+                    "response": pd.Series(responses, index=index, dtype=object),
                 },
                 index=index,
             )

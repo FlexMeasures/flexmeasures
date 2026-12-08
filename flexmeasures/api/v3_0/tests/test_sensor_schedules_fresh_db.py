@@ -1259,7 +1259,13 @@ def test_trigger_and_get_schedule_with_reaction(
     assert schedule["values"] == schedule_without["values"]
     assert len(response_objects) == len(schedule["values"])
     for value, response_object in zip(schedule["values"], response_objects):
-        assert set(response_object.keys()) == {"reference", "react", "band", "headroom"}
+        # Where the device reacts, a response curve comes along (see the reaction rules docs).
+        assert set(response_object.keys()) - {"response"} == {
+            "reference",
+            "react",
+            "band",
+            "headroom",
+        }
         # The headroom holds zero, and a side is null only where the device never reacts that way.
         low, high = response_object["headroom"]
         assert (low is None or low <= 0) and (high is None or high >= 0)
