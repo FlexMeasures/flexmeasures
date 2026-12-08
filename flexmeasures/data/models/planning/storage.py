@@ -4082,11 +4082,14 @@ class StorageScheduler(MetaStorageScheduler):
         planned_connection_power: float,
         kinks: list[tuple[float, float]],
         tolerance: float,
+        device_kinks: list[tuple[float, float]] = (),
     ) -> tuple[list[float], list[float]]:
         """A device's setpoint as a function of the deviation ``dev = m_uncontrolled - reference`` it sees, as breakpoints ``(deviations, powers)``.
 
-        For each deviation, the setpoint is the power within the device's ranges (its modes, with the holes between them) that minimises the connection's cost (see :meth:`_connection_cost`),
-        with every kink at once: the price kink, hard site capacities, breach-priced ones and soft intermediate constraints, each as ``(position, slope)``.
+        For each deviation, the setpoint is the power within the device's ranges (its modes, with the holes between them) that minimises the cost of every commitment it moves (see :meth:`_connection_cost`),
+        with every kink at once: the price kink, hard site capacities, breach-priced ones and custom commitments at the connection, each as ``(position, slope)`` in connection power,
+        and the kinks of commitments on a group of devices the device belongs to (a soft intermediate constraint, or a custom commitment scoped to some devices), as ``device_kinks`` in the device's own power.
+        A deviation of the uncontrolled power moves the connection, but not a group of devices: the group's flow only moves with the device itself (the other devices are taken to keep their plans).
         Among powers of equal cost, the one nearest the plan wins, so a deviation between the kinks around the plan passes.
         So, at a hard capacity, a device jumps to its next mode exactly where its current mode's top (or bottom) stops keeping the connection within it;
         at a breach-priced one, where the breach costs as much as over-absorbing past another kink; on the price kink, halfway across the hole.
@@ -4099,33 +4102,39 @@ class StorageScheduler(MetaStorageScheduler):
         :param planned_connection_power:  The connection power the reference implies (MW).
         :param kinks:                     The connection's kinks, as ``(position, slope)`` (MW, price per MW).
         :param tolerance:                 Float tolerance (MW).
+        :param device_kinks:              The kinks of the commitments on groups the device belongs to, as ``(position, slope)``, the position in the device's power (MW, price per MW).
         :returns:                         The breakpoints, as a list of deviations (ascending) and a list of powers (MW).
         """
         kinks = [(k, s) for k, s in kinks if np.isfinite(k) and s > 0]
+        device_kinks = [(k, s) for k, s in device_kinks if np.isfinite(k) and s > 0]
         offset = planned_connection_power - p
 
-        def options(deviation: float) -> list[tuple[float, float, int]]:
-            """Per range, its best power and that power's cost, for one deviation."""
+        def options(deviation: float) -> list[tuple[float, float, int, float]]:
+            """Per range, its best power and that power's cost, for one deviation.
+
+            The cost is convex and piecewise linear in the device's power, so its minimum within a range lies at a range end, at a kink, or (where it is flat) nearest the plan.
+            """
             x = deviation + offset
-            # The span of the connection where the cost is zero: between the nearest kinks around the planned connection power.
-            above = [k for k, _ in kinks if k > planned_connection_power + tolerance]
-            below = [k for k, _ in kinks if k < planned_connection_power - tolerance]
-            on = any(abs(k - planned_connection_power) <= tolerance for k, _ in kinks)
-            zero_low = planned_connection_power if on else max(below, default=-np.inf)
-            zero_high = planned_connection_power if on else min(above, default=np.inf)
             result = []
             for i, (lo, hi) in enumerate(ranges):
-                s_lo, s_hi = max(lo, zero_low - x), min(hi, zero_high - x)
-                if s_lo <= s_hi + tolerance:
-                    power = float(np.clip(p, s_lo, max(s_lo, s_hi)))
-                elif hi < zero_low - x:
-                    power = hi
-                else:
-                    power = lo
-                cost = StorageScheduler._connection_cost(
-                    x + power, planned_connection_power, kinks, tolerance
-                )
-                result.append((cost, abs(power - p), i, power))
+                candidates = {lo, hi, p}
+                candidates.update(k - x for k, _ in kinks)
+                candidates.update(k for k, _ in device_kinks)
+                best_option = None
+                for candidate in candidates:
+                    power = float(min(max(candidate, lo), hi))
+                    cost = StorageScheduler._connection_cost(
+                        x + power, planned_connection_power, kinks, tolerance
+                    ) + StorageScheduler._connection_cost(
+                        power, p, device_kinks, tolerance
+                    )
+                    option = (cost, abs(power - p), i, power)
+                    if best_option is None or (round(cost, 9), option[1]) < (
+                        round(best_option[0], 9),
+                        best_option[1],
+                    ):
+                        best_option = option
+                result.append(best_option)
             return result
 
         def best(deviation: float) -> tuple[int, float]:
@@ -4138,7 +4147,11 @@ class StorageScheduler(MetaStorageScheduler):
         positions = [k for k, _ in kinks] + [planned_connection_power]
         candidates = {0.0}
         for position in positions:
-            for value in [p] + [edge for lo, hi in ranges for edge in (lo, hi)]:
+            for value in (
+                [p]
+                + [edge for lo, hi in ranges for edge in (lo, hi)]
+                + [k for k, _ in device_kinks]
+            ):
                 candidates.add(position - offset - value)
         candidates = sorted(candidates)
         # Between candidates every range's power and cost are linear in the deviation, so where two ranges' costs cross, the choice flips.
@@ -4163,9 +4176,14 @@ class StorageScheduler(MetaStorageScheduler):
             if d1 - d0 <= tolerance:
                 continue
             i, _ = best(0.5 * (d0 + d1))
-            # The chosen range's power is linear within the segment; take it at both ends.
-            p0 = next(o[3] for o in options(d0) if o[2] == i)
-            p1 = next(o[3] for o in options(d1) if o[2] == i)
+            # The chosen range's power is linear within the segment; extend it to both ends from two inner points, as right at an end its best power may tie with another.
+            da, db = d0 + 0.25 * (d1 - d0), d0 + 0.75 * (d1 - d0)
+            pa = next(o[3] for o in options(da) if o[2] == i)
+            pb = next(o[3] for o in options(db) if o[2] == i)
+            slope = (pb - pa) / (db - da)
+            lo_i, hi_i = ranges[i]
+            p0 = min(max(pa - slope * (da - d0), lo_i), hi_i)
+            p1 = min(max(pb + slope * (d1 - db), lo_i), hi_i)
             if deviations and abs(deviations[-1] - d0) <= tolerance:
                 if abs(powers[-1] - p0) <= tolerance:
                     deviations.pop()
@@ -4220,8 +4238,10 @@ class StorageScheduler(MetaStorageScheduler):
         """Per commodity and slot, the connection's kinks as ``(position, slope)``, for the response curves (see :meth:`_response_curve`).
 
         The price kink adds the consumption price less the production price; a hard site capacity adds :attr:`HARD_KINK_PRICE`;
-        a breach-priced one adds its breach price.
-        Not yet included: the window's peak breach ("any breach") and soft intermediate constraints on single devices.
+        a breach-priced one adds its breach price;
+        a custom commitment on the commodity's whole connection (the flex-context's ``commitments``, not scoped to some devices) adds its up price less its down price at its baseline.
+        Commitments on groups of devices are kinks in a device's own power (see :meth:`_group_kinks`).
+        Not yet included: the window's peak breach ("any breach").
         """
         consumption_prices: dict[str, np.ndarray] = {}
         production_prices: dict[str, np.ndarray] = {}
@@ -4292,9 +4312,118 @@ class StorageScheduler(MetaStorageScheduler):
                             float(production_breach[commodity][t]),
                         )
                     )
+                kinks += self._custom_connection_kinks(commitments, commodity, t)
                 per_slot.append(kinks)
             slopes[commodity] = per_slot
         return slopes
+
+    @staticmethod
+    def _custom_connection_kinks(
+        commitments: list, commodity: str, t: int
+    ) -> list[tuple[float, float]]:
+        """In slot ``t``, the kinks of the custom commitments on the commodity's whole connection: each at its baseline, with its up price less its down price as slope."""
+        kinks = []
+        for c in commitments:
+            if not StorageScheduler._is_connection_commitment(c, commodity):
+                continue
+            if getattr(c, "provenance", None) != "custom":
+                continue
+            slope = float(c.upwards_deviation_price.iloc[t]) - float(
+                c.downwards_deviation_price.iloc[t]
+            )
+            position = float(c.quantity.iloc[t])
+            if slope > 0 and np.isfinite(position):
+                kinks.append((position, slope))
+        return kinks
+
+    @staticmethod
+    def _is_connection_commitment(c, commodity: str) -> bool:
+        """Whether a flow commitment binds the commodity's whole connection, each slot on its own (not the window's peak)."""
+        return (
+            isinstance(c, FlowCommitment)
+            and getattr(c, "_type", "each") == "each"
+            and StorageScheduler._device_group_labels(c) == {commodity}
+        )
+
+    @staticmethod
+    def _device_group_labels(c) -> set:
+        """The labels of a commitment's device groups: the commodity for a commitment on a whole connection, ``group:...`` for a group, ``scoped-commitment-...`` for a scoped one."""
+        if isinstance(c.device_group, pd.Series):
+            return set(c.device_group.dropna().values)
+        return {c.device_group}
+
+    def _group_kinks(
+        self,
+        d: int,
+        ems_schedule: list[pd.Series],
+        ems_constraints: list[pd.DataFrame],
+        commitments: list,
+        full_sets: list[set[int]],
+        n: int,
+        commodity_to_devices_keys=(),
+    ) -> tuple[list[list[tuple[float, float]]], np.ndarray, np.ndarray]:
+        """Per slot, the kinks of the commitments on groups of devices that device ``d`` belongs to, in its own power, and the room the groups' hard capacities leave it.
+
+        A group's flow moves only with the device itself (the other devices are taken to keep their plans), so a kink of the group's flow at ``q``
+        lies at ``q - (planned group flow - p)`` in the device's power, with the commitment's up price less its down price as its slope:
+        a soft intermediate constraint (a group's consumption or production capacity, at its breach price),
+        or a custom commitment scoped to some devices (``sensors`` or ``group``).
+        A group's hard power capacity bounds the device's power to what keeps the group's flow within it.
+
+        :returns: The kinks per slot, and the lowest and highest power the hard group capacities leave the device per slot (MW, -inf and inf where none applies).
+        """
+        p = ems_schedule[d].to_numpy(dtype=float)
+
+        def planned(devices) -> np.ndarray:
+            return sum(
+                (
+                    ems_schedule[k].to_numpy(dtype=float)
+                    for k in devices
+                    if k < len(ems_schedule)
+                ),
+                np.zeros(n),
+            )
+
+        kinks: list[list[tuple[float, float]]] = [[] for _ in range(n)]
+        for c in commitments:
+            if (
+                not isinstance(c, FlowCommitment)
+                or getattr(c, "_type", "each") != "each"
+            ):
+                continue
+            if self._device_group_labels(c) <= set(commodity_to_devices_keys):
+                continue  # a commitment on a whole connection (see :meth:`_kink_slopes`)
+            for t in range(n):
+                devices = c.device.iloc[t]
+                devices = (
+                    set(devices)
+                    if isinstance(devices, (list, tuple, set))
+                    else {devices}
+                )
+                if d not in devices or any(devices >= full for full in full_sets):
+                    continue
+                slope = float(c.upwards_deviation_price.iloc[t]) - float(
+                    c.downwards_deviation_price.iloc[t]
+                )
+                position = float(c.quantity.iloc[t])
+                if slope > 0 and np.isfinite(position):
+                    others = float(planned(devices)[t]) - p[t]
+                    kinks[t].append((position - others, slope))
+
+        low = np.full(n, -np.inf)
+        high = np.full(n, np.inf)
+        for g, group_devices in enumerate(self.ems_constraint_groups or []):
+            group_devices = set(group_devices)
+            if d not in group_devices or any(
+                group_devices >= full for full in full_sets
+            ):
+                continue
+            others = planned(group_devices) - p
+            cap_max = ems_constraints[g]["derivative max"].astype(float).to_numpy()
+            cap_min = ems_constraints[g]["derivative min"].astype(float).to_numpy()
+            high = np.fmin(high, np.where(np.isnan(cap_max), np.inf, cap_max - others))
+            low = np.fmax(low, np.where(np.isnan(cap_min), -np.inf, cap_min - others))
+        return kinks, low, high
 
     def _device_band_ranges(
         self,
@@ -4818,6 +4947,25 @@ class StorageScheduler(MetaStorageScheduler):
             bands = []
             headrooms = []
             responses: list = []
+            # The commitments on groups of devices this device belongs to, and the room their hard capacities leave it, for its response curve.
+            group_kinks, group_low, group_high = self._group_kinks(
+                d,
+                ems_schedule,
+                ems_constraints,
+                commitments,
+                [set(devices) for devices in commodity_to_devices.values()],
+                n,
+                commodity_to_devices_keys=list(commodity_to_devices),
+            )
+
+            def curve_ranges(t: int) -> list[tuple[float, float]]:
+                """The device's ranges in slot ``t``, cut to the room its groups' hard capacities leave it."""
+                cut = [
+                    (max(lo, group_low[t]), min(hi, group_high[t]))
+                    for lo, hi in device_ranges[d][t]
+                ]
+                return [(lo, hi) for lo, hi in cut if lo <= hi + tolerance]
+
             for t in range(n):
                 ranges = device_ranges[d][t]
                 room = len(ranges) > 1 or ranges[0][1] - ranges[0][0] > tolerance
@@ -4829,7 +4977,7 @@ class StorageScheduler(MetaStorageScheduler):
                 # The device's response curve: its setpoint for each deviation, across its holes and every kink at once.
                 responses.append(
                     self._response_curve(
-                        ranges,
+                        curve_ranges(t),
                         float(p[t]),
                         float(
                             planned_net[commodity][t]
@@ -4838,6 +4986,7 @@ class StorageScheduler(MetaStorageScheduler):
                         ),
                         kink_slopes.get(commodity, [[]] * n)[t],
                         tolerance,
+                        device_kinks=group_kinks[t],
                     )
                 )
                 intended_power = intended[commodity][t]
@@ -4859,11 +5008,12 @@ class StorageScheduler(MetaStorageScheduler):
                 if mode_shaped_miss:
                     reference[t] = intended_power - reacting_plan[commodity][t]
                     responses[-1] = self._response_curve(
-                        ranges,
+                        curve_ranges(t),
                         float(p[t]),
                         float(connection_power + reference[t] - uncontrolled_plan[t]),
                         kink_slopes.get(commodity, [[]] * n)[t],
                         tolerance,
+                        device_kinks=group_kinks[t],
                     )
                 if at_kink:
                     # On the kink, the device absorbs every deviation, within its band.

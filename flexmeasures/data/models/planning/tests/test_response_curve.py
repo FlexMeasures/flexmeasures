@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from flexmeasures.data.models.planning.storage import StorageScheduler
@@ -220,3 +221,212 @@ def test_in_series_each_curve_takes_only_what_the_devices_before_it_left(deviati
         assert charger_move >= beyond_room - 5 - 1e-6
     if deviation >= -2.5 - 5 - 11:
         assert -7.5 + deviation + battery_move + charger_move >= -10 - 1e-6
+
+
+def _total_cost(connection_power, device_power, c0, p, kinks, device_kinks=()):
+    """The cost the curve minimises: the connection's kinks, and the kinks of the device's groups in its own power."""
+    return StorageScheduler._connection_cost(
+        connection_power, c0, kinks, TOLERANCE
+    ) + StorageScheduler._connection_cost(
+        device_power, p, list(device_kinks), TOLERANCE
+    )
+
+
+def _legacy_setpoint(p, band, c0, known_kinks, deviation):
+    """The #2965 rule: clip(p - excess, band), with the headroom to the nearest kinks it knows (the price kink and site capacities), zero on a kink."""
+    high = min((k - c0 for k in known_kinks if k >= c0), default=np.inf)
+    low = max((k - c0 for k in known_kinks if k <= c0), default=-np.inf)
+    excess = deviation - np.clip(deviation, low, high)
+    return float(np.clip(p - excess, *band))
+
+
+def test_a_stepped_tariff_is_a_kink_the_curve_holds():
+    """A custom commitment steps up the import price above 5 kW: the curve discharges the battery to keep the import at the step.
+
+    The #2965 rule knows only the price kink and the site capacity, so it lets an import of 7 kW pass, and pays the step on 2 kW.
+    """
+    price_kink, step, hard = (0.0, 0.05), (5.0, 0.1), (17.0, HARD)
+    kinks = [price_kink, step, hard]
+    curve = StorageScheduler._response_curve([(-5.0, 5.0)], 0.0, 3.0, kinks, TOLERANCE)
+    assert evaluate(curve, 4.0) == pytest.approx(-2.0)
+    assert evaluate(curve, 1.5) == 0
+    legacy = _legacy_setpoint(0.0, (-5.0, 5.0), 3.0, [0.0, 17.0], 4.0)
+    assert legacy == 0
+    assert _total_cost(
+        3.0 + 4.0 + evaluate(curve, 4.0), evaluate(curve, 4.0), 3.0, 0.0, kinks
+    ) < _total_cost(3.0 + 4.0 + legacy, legacy, 3.0, 0.0, kinks)
+
+
+def test_a_cheap_kink_in_front_of_a_hard_limit_moves_the_jump_forward():
+    """An idle charger on a site exporting 7.5 kW, with a cheap custom kink at an export of 8 kW, and the hard limit at 10 kW.
+
+    Jumping to 1.4 kW lands the connection between the kinks around the plan, where nothing costs extra, so the charger starts as soon as the export crosses the cheap kink,
+    not only at the hard limit, as the #2965 rule (which does not know the cheap kink) would.
+    """
+    kinks = [(-10.0, HARD), (-8.0, 0.01), (0.0, 0.2)]
+    curve = StorageScheduler._response_curve(CHARGER, 0.0, -7.5, kinks, TOLERANCE)
+    assert evaluate(curve, -0.49) == 0
+    assert evaluate(curve, -0.51) == pytest.approx(1.4)
+    assert_no_segment_in_a_hole(curve, CHARGER)
+
+
+def test_a_soft_group_limit_caps_what_the_battery_absorbs():
+    """A battery behind a feeder with a soft 3 kW consumption limit, of which the feeder's other devices plan to use 2 kW, sits on the price kink.
+
+    Under 4 kW of extra sun, the #2965 rule charges the battery 4 kW, breaching the feeder by 3 kW;
+    the curve charges it 1 kW, up to the feeder's limit, and exports the rest, as the breach costs more than the export.
+    """
+    kinks = [(0.0, 0.2), (17.0, HARD), (-17.0, HARD)]
+    device_kinks = [(1.0, 10.0)]
+    curve = StorageScheduler._response_curve(
+        [(-5.0, 5.0)], 0.0, 0.0, kinks, TOLERANCE, device_kinks=device_kinks
+    )
+    assert evaluate(curve, -4.0) == pytest.approx(1.0)
+    assert evaluate(curve, -0.5) == pytest.approx(0.5)
+    assert evaluate(curve, 3.0) == pytest.approx(-3.0)
+    legacy = _legacy_setpoint(0.0, (-5.0, 5.0), 0.0, [0.0, 17.0, -17.0], -4.0)
+    assert legacy == pytest.approx(4.0)
+    assert _total_cost(
+        -4.0 + evaluate(curve, -4.0),
+        evaluate(curve, -4.0),
+        0.0,
+        0.0,
+        kinks,
+        device_kinks,
+    ) < _total_cost(-4.0 + legacy, legacy, 0.0, 0.0, kinks, device_kinks)
+
+
+def test_a_cheap_group_limit_gives_way_to_the_site():
+    """Where breaching the group costs less than crossing the site's kink, the curve breaches the group: the costs are traded, not ranked."""
+    curve = StorageScheduler._response_curve(
+        [(-5.0, 5.0)], 0.0, 0.0, [(0.0, 0.2)], TOLERANCE, device_kinks=[(1.0, 0.1)]
+    )
+    assert evaluate(curve, -4.0) == pytest.approx(4.0)
+
+
+def test_a_stepped_tariff_and_a_group_limit_at_once_give_a_curve_the_rule_cannot_express():
+    """A battery on the price kink, with a stepped import tariff and a soft group limit on charging.
+
+    The curve's slope is 1 up to the group limit, 0 beyond it, and 1 again once the import would cross the step: no single react share, band and headroom give that.
+    """
+    kinks = [(0.0, 0.2), (2.0, 0.5)]
+    curve = StorageScheduler._response_curve(
+        [(-5.0, 5.0)], 0.0, 0.0, kinks, TOLERANCE, device_kinks=[(-1.0, 0.3)]
+    )
+    assert evaluate(curve, 0.5) == pytest.approx(-0.5)
+    assert evaluate(curve, 2.0) == pytest.approx(-1.0)
+    assert evaluate(curve, 3.0) == pytest.approx(-1.0)
+    assert evaluate(curve, 4.0) == pytest.approx(-2.0)
+
+
+def _feeder(db, site):
+    """A power sensor for a feeder group on the site, created once per site."""
+    from flexmeasures.data.models.time_series import Sensor
+
+    feeder = next((s for s in site.sensors if s.name == "feeder"), None)
+    if feeder is None:
+        feeder = Sensor(
+            name="feeder",
+            generic_asset=site,
+            unit="MW",
+            event_resolution=pd.Timedelta(hours=1),
+        )
+        db.session.add(feeder)
+        db.session.commit()
+    return feeder
+
+
+@pytest.mark.parametrize(
+    "feeder_model",
+    [
+        {"power-capacity": "3 kW"},
+        {"power-capacity": "100 kW", "consumption-capacity": "3 kW"},
+    ],
+    ids=["hard", "soft"],
+)
+def test_scheduler_caps_the_curve_at_a_feeder_limit(app, db, feeder_model):
+    """A 10 kW battery behind a feeder limited to 3 kW, starting empty, stores 2 kW of surplus sun for the load of the next hour, on the price kink.
+
+    Its band is the battery's own 10 kW either way, but its curve stops at the feeder's 3 kW:
+    under 5 kW more sun it charges 3 kW and exports the rest, rather than charging 7 kW through a 3 kW feeder.
+    A soft feeder limit gives way only where holding it would cost more, here at the site's hard export capacity.
+    """
+    from flexmeasures.data.models.planning.tests.test_reaction import (
+        _battery_flex_model,
+        _build_site,
+        _compute_reaction,
+    )
+    from flexmeasures.data.models.planning.utils import curve_reach
+
+    site, battery_power, load_sensor, price_fields, end = _build_site(
+        db,
+        site_name="Response curve (battery behind a feeder)",
+        consumption_prices="50 EUR/MWh",
+        production_prices="5 EUR/MWh",
+        load_kw=[-2, 2],
+        n_hours=2,
+    )
+    feeder = _feeder(db, site)
+    data = _compute_reaction(
+        site,
+        battery_power,
+        load_sensor,
+        price_fields,
+        end,
+        site_power_capacity="100 kW",
+        flex_model=[
+            _battery_flex_model(
+                battery_power, group={"sensor": feeder.id}, **{"soc-at-start": "0 MWh"}
+            ),
+            {"sensor": feeder.id, **feeder_model},
+        ],
+    )[battery_power.id]["data"]
+    rule = data.iloc[0]
+    assert rule["band"][-1][1] == pytest.approx(0.01)
+    curve = [list(point) for point in zip(*rule["curve"])]
+    assert evaluate(rule["curve"], 0.0) == pytest.approx(0.002, abs=1e-9)
+    assert evaluate(rule["curve"], -0.005) == pytest.approx(0.003, abs=1e-9)
+    if "consumption-capacity" in feeder_model:
+        # A soft limit gives way where holding it would breach the hard site capacity (100 kW of export).
+        assert evaluate(rule["curve"], -0.11) == pytest.approx(0.01, abs=1e-9)
+    else:
+        assert curve_reach(curve)[-1][1] == pytest.approx(0.003, abs=1e-9)
+
+
+def test_scheduler_holds_a_stepped_tariff_from_a_custom_commitment(app, db):
+    """A custom commitment raises the import price above 5 kW; the site imports 3 kW and the battery charges up to the step, as later hours cost more.
+
+    The plan sits on the step, so the curve absorbs a deviation either way, keeping the import at 5 kW;
+    the #2965 rule does not know the step, and lets more load pass (its headroom on that side is above zero).
+    """
+    from flexmeasures.data.models.planning.tests.test_reaction import (
+        _build_site,
+        _compute_reaction,
+    )
+
+    site, battery_power, load_sensor, price_fields, end = _build_site(
+        db,
+        site_name="Response curve (stepped tariff)",
+        consumption_prices=[50, 60, 70, 80],
+        production_prices=[5, 5, 5, 5],
+        load_kw=3,
+        n_hours=4,
+    )
+    data = _compute_reaction(
+        site,
+        battery_power,
+        load_sensor,
+        price_fields,
+        end,
+        site_power_capacity="100 kW",
+        flex_context_extra={
+            "commitments": [
+                {"name": "import step", "baseline": "5 kW", "up-price": "100 EUR/MWh"}
+            ]
+        },
+    )[battery_power.id]["data"]
+    rule = data.iloc[0]
+    assert evaluate(rule["curve"], 0.0) == pytest.approx(0.002, abs=1e-9)
+    assert evaluate(rule["curve"], 0.001) == pytest.approx(0.001, abs=1e-9)
+    assert evaluate(rule["curve"], -0.001) == pytest.approx(0.003, abs=1e-9)
+    assert rule["headroom"][1] > 0
