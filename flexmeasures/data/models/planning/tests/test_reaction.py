@@ -1949,6 +1949,52 @@ def test_idle_charger_starts_charging_before_the_connection_crosses_the_kink(
 
 
 @pytest.mark.parametrize(
+    "site_power_capacity, flex_context_extra",
+    [("12 kW", {}), ("100 kW", {"site-production-capacity": "12 kW"})],
+    ids=["hard", "breach-priced"],
+)
+def test_idle_charger_starts_charging_before_the_connection_crosses_a_site_capacity(
+    app, db, site_power_capacity, flex_context_extra
+):
+    """An idle charger off the kink gets the headroom towards a site capacity shrunk by its step to charging, as towards the price kink.
+
+    The site exports 10 kW of sun, with a 12 kW export limit (hard, or breach-priced) 2 kW below the connection, and the price kink at zero above it.
+    Feed-in pays 5 EUR/MWh, so the charger (idle or 1.4 to 7.4 kW) idles.
+    With the low side shrunk by the 1.4 kW step, extra sun that would take the export past the limit has the charger charging by the time the connection reaches it,
+    rather than leaving the site to export up to 1.4 kW beyond the limit while the raw setpoint is still in the hole.
+    """
+    site, battery_power, load_sensor, price_fields, end = _build_site(
+        db,
+        site_name=f"Reaction site (idle charger near an export limit, {site_power_capacity})",
+        consumption_prices="50 EUR/MWh",
+        production_prices="5 EUR/MWh",
+        load_kw=-10,
+        n_hours=1,
+    )
+    data = _compute_reaction(
+        site,
+        battery_power,
+        load_sensor,
+        price_fields,
+        end,
+        site_power_capacity=site_power_capacity,
+        flex_model=[_charger(battery_power)],
+        flex_context_extra=flex_context_extra,
+    )[battery_power.id]["data"]
+    row = data.iloc[0]
+    np.testing.assert_allclose(row["p"], 0, atol=TOLERANCE, err_msg="plan")
+    assert row["react"] == 1
+    np.testing.assert_allclose(row["headroom"], (-0.0006, 0.01), atol=TOLERANCE)
+    _assert_bands_are_well_formed(data)
+    # Extra sun 0.5 kW beyond the limit: the charger charges 1.9 kW, and the site exports 10.6 kW, within the limit.
+    setpoint = _react(row, -0.0025)
+    assert setpoint == pytest.approx(0.0019, abs=TOLERANCE)
+    assert -0.01 - 0.0025 + setpoint >= -0.012 - TOLERANCE
+    # Extra sun that keeps the export 1.4 kW or more within the limit leaves the charger idle.
+    assert _react(row, -0.0006) == 0
+
+
+@pytest.mark.parametrize(
     "ranges, p, up, expected",
     [
         ([(0, 0), (1.4, 7.4)], 0, True, 1.4),

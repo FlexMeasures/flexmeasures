@@ -4386,8 +4386,8 @@ class StorageScheduler(MetaStorageScheduler):
           and absorbs what would cross one.
           The headroom is a distance at the connection, the same for every device of the chain, so each device absorbs what is still beyond it after the devices before it;
           its band limits what it can do, and the chain passes the rest on.
-          One exception: where the price kink is the nearest kink on a side, and the device must cross a hole between its modes to absorb a deviation that way (see :meth:`_step_towards`),
-          that side is shrunk by the hole's width (floored at 0), so the device starts moving before the connection crosses the kink rather than after;
+          One exception: where the device must cross a hole between its modes to absorb a deviation that way (see :meth:`_step_towards`),
+          that side is shrunk by the hole's width (floored at 0), so the device starts moving before the connection crosses the nearest kink (the price kink or a site capacity) rather than after;
           a device without such a hole, such as a battery without operation modes, keeps the site's headroom.
           A device that has no room to move against a deviation it reacts to gets react 0, and a device with react 0 gets ``(0, 0)``.
 
@@ -4604,17 +4604,14 @@ class StorageScheduler(MetaStorageScheduler):
                     lower_capacity[commodity][t],
                     tolerance,
                 )
-                # Where the price kink is the nearest kink on a side, a device that must cross a hole between its modes to absorb that way
-                # starts that much before the connection reaches the kink, so it is in its next mode by the time the connection would cross it.
-                reference_connection = (
-                    connection_power + reference[t] - uncontrolled_plan[t]
-                )
-                if abs(low - (kinks[1][t] - reference_connection)) <= tolerance:
+                # A device that must cross a hole between its modes to absorb a deviation that way starts that much before the connection reaches the nearest kink,
+                # the price kink or a site capacity alike, so it is in its next mode by the time the connection would cross it.
+                if np.isfinite(low):
                     low = min(
                         low + self._step_towards(ranges, float(p[t]), True, tolerance),
                         0.0,
                     )
-                if abs(high - (kinks[1][t] - reference_connection)) <= tolerance:
+                if np.isfinite(high):
                     high = max(
                         high
                         - self._step_towards(ranges, float(p[t]), False, tolerance),
