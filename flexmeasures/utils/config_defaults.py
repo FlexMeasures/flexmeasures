@@ -210,6 +210,9 @@ class Config(object):
     )  # up to 3MB are allowed per request
     # Flask's limit on the body of any request (MAX_CONTENT_LENGTH) is not set here:
     # unless the host sets it, it is FLEXMEASURES_MAX_SENSOR_DATA_INGESTION_BYTES (see resolve_max_content_length).
+    FLEXMEASURES_MAX_REPEATED_SENSOR_VALUES: int | None = (
+        100_000  # values that one request to repeat sensor data may expand to, such as a year of 15-minute values (about 35,000)
+    )
     FLEXMEASURES_TASK_CHECK_AUTH_TOKEN: str | None = None
     FLEXMEASURES_REDIS_URL: str = "localhost"
     FLEXMEASURES_REDIS_PORT: int = 6379
@@ -232,6 +235,17 @@ class Config(object):
         "forecasting": timedelta(hours=1),
         "reporting": timedelta(minutes=15),
         "ingestion": timedelta(minutes=1),
+    }
+    # How long to keep the records of automation runs, per automation type ("default" for types not named), or one timedelta for all types.
+    # None keeps them forever. `flexmeasures jobs run-automations` deletes older runs once an hour.
+    FLEXMEASURES_AUTOMATION_DBLOGS_TTL: (
+        dict[str, timedelta | None] | timedelta | None
+    ) = {
+        "default": timedelta(days=60),
+        "scheduling": timedelta(days=90),
+        "forecasting": timedelta(days=60),
+        "reporting": timedelta(days=60),
+        "ingestion": timedelta(days=14),
     }
     # Failed attempts to authenticate (wrong password or two-factor code) allowed per email address and client address (see flexmeasures.auth.login_throttling)
     FLEXMEASURES_AUTHENTICATION_FAILURE_LIMIT: str = "10 per 15 minutes"

@@ -42,12 +42,21 @@ def automation_script(
 ) -> str:
     """Render inline JavaScript with representative registered automation types."""
     template = TEMPLATE.read_text()
-    match = re.search(r"<script>(.*?)</script>", template, re.DOTALL)
+    match = re.search(r'<script type="module">(.*?)</script>', template, re.DOTALL)
     assert match is not None
+    # These tests execute the script with new Function, which cannot parse imports.
+    # Remove the import after checking it exists; tests needing the helper pass it in.
+    source, import_count = re.subn(
+        r"^\s*import\s+\{\s*errorWithRetryAfter\s*\}\s+from\s+[^;]+;",
+        "",
+        match.group(1),
+        count=1,
+    )
+    assert import_count == 1
     environment = Environment(autoescape=True, undefined=StrictUndefined)
     # The page reads a configured value through a filter the app registers, so both are supplied here.
     environment.filters["naturalized_timedelta"] = naturaldelta
-    script = environment.from_string(match.group(1)).render(
+    script = environment.from_string(source).render(
         asset={
             "id": 3,
             "account_id": 1,
@@ -85,12 +94,19 @@ def test_automation_actions_are_grouped_and_permission_gated(assert_js):
     runner_script = automation_script(can_manage=False, can_run=True)
     viewer_script = automation_script(can_manage=False, can_run=False)
     assert_js(f"""
+        import {{ errorWithRetryAfter }} from "/js/ui-utils.js";
         // Keep the page's ready callback from trying to fetch data; exercise its row builder directly.
         const style = document.createElement("style");
         style.textContent = {json.dumps(style_match.group(1))};
         document.head.appendChild(style);
         window.$ = () => ({{ready: () => {{}}}});
-        const manager = new Function({json.dumps(manager_script)} + "\\nreturn {{ AutomationRow }};")();
+        const manager = new Function("errorWithRetryAfter", {json.dumps(manager_script)}
+            + "\\nreturn {{ AutomationRow, automationAjaxErrorMessage }};")(errorWithRetryAfter);
+        const rateLimited = manager.automationAjaxErrorMessage({{
+            status: 429, responseJSON: {{message: "Rate limited."}}, getResponseHeader: () => "300",
+        }});
+        check("rate limits show the retry time", rateLimited.includes("Rate limited.")
+              && rateLimited.includes("Try again at"), rateLimited);
         const runner = new Function({json.dumps(runner_script)} + "\\nreturn {{ AutomationRow }};")();
         const viewer = new Function({json.dumps(viewer_script)} + "\\nreturn {{ AutomationRow }};")();
         const automation = {{
@@ -326,6 +342,7 @@ def test_the_asset_column_appears_only_when_the_listing_spans_several_assets(ass
 
 def automation_tabs_html(
     shown_at_first: tuple[str, ...] = ("forecasting", "scheduling"),
+    counts_at_first: dict[str, int] | None = None,
 ) -> str:
     """The type tabs as the page renders them, for a server with one plugin type."""
     match = re.search(
@@ -342,6 +359,8 @@ def automation_tabs_html(
             "mock-ingestion": "Mock ingestion",
         },
         automation_types_shown_at_first=set(shown_at_first),
+        automation_counts_at_first=counts_at_first or {},
+        automation_type_open_at_first="forecasting",
     )
 
 
@@ -398,3 +417,41 @@ def test_a_plugin_types_tab_the_first_listing_holds_arrives_shown(assert_js):
         check("the plugin tab arrives shown", !tab.closest(".nav-item").classList.contains("d-none"), "");
         check("and enabled", !tab.disabled, "");
     """)
+
+
+def test_each_tab_counts_the_automations_its_table_lists(assert_js):
+    """A tab says how many automations it lists, so what an asset has shows without opening each tab."""
+    assert_js(f"""
+        document.body.insertAdjacentHTML("beforeend", {json.dumps(automation_tabs_html())});
+        window.$ = () => ({{ready: () => {{}}}});
+        const page = new Function({json.dumps(automation_script(can_manage=True, can_run=True))}
+            + "\\nreturn {{ showTabCounts, list: (automations) => {{ lastListedAutomations = automations; }}, setFilter: (value) => {{ monitoringFilter = value; }} }};")();
+        const label = (typeId) => document.getElementById(`${{typeId}}-tab`).textContent.trim();
+
+        eq("an empty asset arrives with zero counts", label("scheduling"), "Schedules (0)");
+
+        page.list([
+            {{id: 1, type: "forecasting", monitored: true}},
+            {{id: 2, type: "forecasting", monitored: false}},
+            {{id: 3, type: "mock-ingestion", monitored: true}},
+        ]);
+        page.showTabCounts();
+        eq("each tab counts its own type", label("forecasting"), "Forecasts (2)");
+        eq("a plugin tab is counted too", label("mock-ingestion"), "Mock ingestion (1)");
+        eq("a type without automations says zero", label("scheduling"), "Schedules (0)");
+
+        page.setFilter("monitored");
+        page.showTabCounts();
+        eq("the count follows the monitoring filter, as the table does", label("forecasting"), "Forecasts (1)");
+    """)
+
+
+def test_a_tab_arrives_with_the_count_of_the_first_listing():
+    """The view counts the first listing, so the numbers are there from the start rather than popping in."""
+    tabs = automation_tabs_html(
+        shown_at_first=("forecasting", "scheduling", "mock-ingestion"),
+        counts_at_first={"forecasting": 2, "mock-ingestion": 1},
+    )
+    assert 'Forecasts <span class="automation-count">(2)</span>' in tabs
+    assert 'Schedules <span class="automation-count">(0)</span>' in tabs
+    assert 'Mock ingestion <span class="automation-count">(1)</span>' in tabs

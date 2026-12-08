@@ -1782,7 +1782,8 @@ def test_a_report_automation_names_a_source_that_stores_no_reporter(
     result = runner.invoke(add_automation, cli_input)
     assert result.exit_code != 0
     assert (
-        f"Data source {forecaster_source_id} does not store a reporter."
+        f"Source {forecaster_source_id} is not a reporter, but a forecaster (TrainPredictPipeline)."
+        ' To use this source, set the automation type to "forecasting".'
         in result.output
     )
     assert "'None'" not in result.output

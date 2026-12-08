@@ -125,6 +125,7 @@ FLEXMEASURES_SUPPORT_PAGE
 
 A URL where users can ask the FlexMeasures host for technical support.
 Will be displayed in the UI footer and on top of the OpenAPI docs page.
+A path on the same site (such as ``/support``, from a plugin) is told which page the user came from (the referrer); an external URL is not.
 
 Default: ``None``
 
@@ -389,6 +390,15 @@ If you do not set it, it is the same as ``FLEXMEASURES_MAX_SENSOR_DATA_INGESTION
 Set it yourself to give other requests another limit, or to ``None`` to disable it (e.g. if your reverse proxy limits request bodies already).
 
 Default: ``FLEXMEASURES_MAX_SENSOR_DATA_INGESTION_BYTES``
+FLEXMEASURES_MAX_REPEATED_SENSOR_VALUES
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Maximum number of values that one request to the sensor data API may expand to, when it asks to repeat its values (with ``repeat`` and ``until``).
+Such a request is small, so the request size limit above does not bound what it saves.
+A year of 15-minute values (about 35,000) fits within the default.
+Set to ``None`` to disable this limit (repeating stays limited to one year).
+
+Default: ``100000``
 
 .. _datasource_config:
 
@@ -1092,6 +1102,33 @@ Default:
         "forecasting": timedelta(hours=1),
         "reporting": timedelta(minutes=15),
         "ingestion": timedelta(minutes=1),
+    }
+
+.. _automation_dblogs_ttl:
+
+FLEXMEASURES_AUTOMATION_DBLOGS_TTL
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+How long to keep the records of automation runs (with their attempts and jobs) in the database, per automation type.
+Once an hour, ``flexmeasures jobs run-automations`` deletes the runs that were scheduled longer ago, so that these tables stop growing.
+It keeps the latest run of each automation, any run that is still being dispatched,
+and any failed or stuck run of a monitored automation that ``flexmeasures monitor automations`` has not reported yet.
+A run that never finished is deleted once it is older than this, as by then nothing will finish it.
+
+The setting maps automation types to how long their runs are kept. Types it does not name (such as automation types added by plugins) get the ``"default"`` time-to-live.
+``None`` keeps the runs of a type forever, and without a ``"default"``, the runs of types the setting does not name are kept forever, too.
+A single ``timedelta`` is also accepted, and then holds for all types, and ``None`` switches pruning off.
+
+Default:
+
+.. code-block:: python
+
+    {
+        "default": timedelta(days=60),
+        "scheduling": timedelta(days=90),
+        "forecasting": timedelta(days=60),
+        "reporting": timedelta(days=60),
+        "ingestion": timedelta(days=14),
     }
 
 FLEXMEASURES_AUTHENTICATION_FAILURE_LIMIT

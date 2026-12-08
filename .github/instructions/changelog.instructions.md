@@ -3,7 +3,8 @@ applyTo: "**"
 ---
 # Changelog Entries
 
-Each PR generally requires a changelog entry.
+Each PR generally requires a changelog entry. One entry per PR: if the PR already has an entry,
+extend it; never add a second entry for the same PR.
 
 ## Changelogs
 
