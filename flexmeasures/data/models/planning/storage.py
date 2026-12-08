@@ -2904,7 +2904,8 @@ class MetaStorageScheduler(Scheduler):
     ) -> bool:
         """Return whether a device's power is pinned at zero throughout the schedule.
 
-        That is, its consumption capacity and its production capacity are both given, and zero over the whole window.
+        That is, its power capacity is given and zero over the whole window,
+        or its consumption capacity and its production capacity are both given, and zero over the whole window.
         A capacity that is missing, unknown somewhere, or above zero anywhere leaves the device able to move power.
 
         :param flex_model_d: The device's deserialized flex-model entry.
@@ -2912,8 +2913,8 @@ class MetaStorageScheduler(Scheduler):
         :param resolution:   The schedule's resolution.
         :param belief_time:  The schedule's belief time, for capacities given as sensors.
         """
-        for field in ("consumption_capacity", "production_capacity"):
-            capacity = flex_model_d.get(field)
+
+        def is_zero_throughout(capacity) -> bool:
             if capacity is None:
                 return False
             series = get_continuous_series_sensor_or_quantity(
@@ -2923,9 +2924,16 @@ class MetaStorageScheduler(Scheduler):
                 resolution=resolution,
                 beliefs_before=belief_time,
             )
-            if series.empty or series.isna().any() or (series.abs() > 1e-9).any():
-                return False
-        return True
+            return not (
+                series.empty or series.isna().any() or (series.abs() > 1e-9).any()
+            )
+
+        if is_zero_throughout(flex_model_d.get("power_capacity_in_mw")):
+            return True
+        return all(
+            is_zero_throughout(flex_model_d.get(field))
+            for field in ("consumption_capacity", "production_capacity")
+        )
 
     def _is_pinned_idle_in_raw(
         self, flex_model: dict, sensor: Sensor | None = None
@@ -2936,14 +2944,14 @@ class MetaStorageScheduler(Scheduler):
         schema = StorageFlexModelSchema(start=self.start, sensor=sensor)
         deserialized = {}
         for field, data_key in (
+            ("power_capacity_in_mw", "power-capacity"),
             ("consumption_capacity", "consumption-capacity"),
             ("production_capacity", "production-capacity"),
         ):
-            if flex_model.get(data_key) is None:
-                return False
-            deserialized[field] = schema.fields[field].deserialize(
-                flex_model[data_key], data_key, flex_model
-            )
+            if flex_model.get(data_key) is not None:
+                deserialized[field] = schema.fields[field].deserialize(
+                    flex_model[data_key], data_key, flex_model
+                )
         resolution = self.resolution or (sensor.event_resolution if sensor else None)
         return self._is_pinned_idle(
             deserialized, (self.start, self.end), resolution, self.belief_time

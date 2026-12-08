@@ -1993,8 +1993,15 @@ def test_deserialize_storage_soc_at_start_rejects_stale_state_of_charge_sensor(
         scheduler.deserialize_config()
 
 
+@pytest.mark.parametrize(
+    "capacities",
+    [
+        {"consumption-capacity": "0 kW", "production-capacity": "0 kW"},
+        {"power-capacity": "0 kW"},
+    ],
+)
 def test_deserialize_storage_soc_at_start_accepts_no_recent_state_of_charge_when_idle(
-    add_charging_station_assets, setup_markets
+    add_charging_station_assets, setup_markets, capacities
 ):
     """A device pinned at zero power throughout the schedule needs no recent state-of-charge reading, and gets no stock constraints."""
     start = pd.Timestamp("2015-01-01T06:00:00+01:00")
@@ -2012,8 +2019,7 @@ def test_deserialize_storage_soc_at_start_accepts_no_recent_state_of_charge_when
             "state-of-charge": {"sensor": soc_sensor.id},
             "soc-min": "0 MWh",
             "soc-max": "5 MWh",
-            "consumption-capacity": "0 kW",
-            "production-capacity": "0 kW",
+            **capacities,
         },
         flex_context={"consumption-price": {"sensor": setup_markets["epex_da"].id}},
     )

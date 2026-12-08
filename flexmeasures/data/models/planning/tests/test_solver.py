@@ -4687,10 +4687,14 @@ def test_multi_device_battery_fails_on_unresolvable_soc_sensor(
 
 
 @pytest.mark.parametrize(
-    "consumption_capacity, production_capacity, idle",
+    "consumption_capacity, production_capacity, power_capacity, idle",
     [
         # Pinned at zero throughout: nothing can flow, so the starting stock does not matter.
-        ("0 kW", "0 kW", True),
+        ("0 kW", "0 kW", None, True),
+        # Pinned at zero by its power capacity alone.
+        (None, None, "0 kW", True),
+        # Able to move power by its power capacity alone: still fails.
+        (None, None, "2.5 kW", False),
         (
             [
                 {
@@ -4700,10 +4704,11 @@ def test_multi_device_battery_fails_on_unresolvable_soc_sensor(
                 }
             ],
             "0 kW",
+            None,
             True,
         ),
         # Able to charge: the starting stock matters, so a missing reading still fails.
-        ("2.5 kW", "0 kW", False),
+        ("2.5 kW", "0 kW", None, False),
         # Idle at first, able to charge later (an expected arrival): still fails.
         (
             [
@@ -4719,6 +4724,7 @@ def test_multi_device_battery_fails_on_unresolvable_soc_sensor(
                 },
             ],
             "0 kW",
+            None,
             False,
         ),
     ],
@@ -4730,6 +4736,7 @@ def test_multi_device_idle_device_needs_no_recent_soc(
     setup_generic_asset_types,
     consumption_capacity,
     production_capacity,
+    power_capacity,
     idle,
 ):
     """A device whose power is pinned at zero throughout the schedule, such as a charger without a car,
@@ -4763,8 +4770,15 @@ def test_multi_device_idle_device_needs_no_recent_soc(
             "state-of-charge": {"sensor": soc_sensor.id},
             "soc-min": "0 kWh",
             "soc-max": "60 kWh",
-            "consumption-capacity": consumption_capacity,
-            "production-capacity": production_capacity,
+            **{
+                field: capacity
+                for field, capacity in (
+                    ("consumption-capacity", consumption_capacity),
+                    ("production-capacity", production_capacity),
+                    ("power-capacity", power_capacity),
+                )
+                if capacity is not None
+            },
         },
         {
             # A second device keeps the flex-model in multi-device mode.
