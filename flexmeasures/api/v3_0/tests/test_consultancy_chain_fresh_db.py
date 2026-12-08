@@ -8,6 +8,8 @@ that is itself a consultancy.
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 import pytest
 from flask import url_for
 from sqlalchemy import select
@@ -18,8 +20,11 @@ from flexmeasures.auth.policy import (
     CONSULTANT_ROLE,
     user_matches_principals,
 )
+from flexmeasures.data.models.automations import Automation
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
+from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.models.user import Account, AccountRole, Role
+from flexmeasures.data.services.automations import user_administers_automations
 from flexmeasures.data.services.users import find_user_by_email
 
 # The documented key, and the snake_case key that remains accepted for backwards compatibility.
@@ -266,3 +271,107 @@ def test_patch_refuses_both_consultancy_keys_with_different_values(
     )
     assert response.status_code == 200, response.json
     assert response.json["consultancy_account_id"] == consultancy.id
+
+
+def _consultant_in(db, account: Account, email: str):
+    """Add a user with the consultant role to the given account."""
+    from flexmeasures.data.services.users import create_user
+
+    user = create_user(
+        email=email,
+        username=email.split("@")[0],
+        password="testtest",
+        account_name=account.name,
+        user_roles=[CONSULTANT_ROLE],
+        check_email_deliverability=False,
+    )
+    db.session.commit()
+    return user
+
+
+@pytest.mark.parametrize("requesting_user", ["test_consultant@seita.nl"], indirect=True)
+def test_consultant_two_levels_up_administers_automations(
+    client,
+    fresh_db,
+    setup_api_fresh_test_data,
+    level2_account,
+    level2_asset,
+    requesting_user,
+):
+    """A consultant two levels up the chain may switch an automation's monitoring off, and pick another user to run it as."""
+    sensor = Sensor(
+        name="Level 2 power",
+        unit="MW",
+        event_resolution=timedelta(minutes=15),
+        generic_asset=level2_asset,
+    )
+    fresh_db.session.add(sensor)
+    fresh_db.session.commit()
+    level2_user = _consultant_in(fresh_db, level2_account, "level2_colleague@seita.nl")
+
+    response = client.post(
+        url_for("AssetAPI:post_automation", id=level2_asset.id),
+        json={
+            "name": "Level 2 forecasts",
+            "cron": "0 6 * * *",
+            "type": "forecasting",
+            "parameters": {"sensor": sensor.id},
+            "monitored": False,
+        },
+    )
+    assert response.status_code == 201, response.json
+    assert response.json["monitored"] is False
+    automation_id = response.json["id"]
+
+    response = client.patch(
+        url_for(
+            "AssetAPI:patch_automation",
+            id=level2_asset.id,
+            automation_id=automation_id,
+        ),
+        json={"monitored": True, "run-as": level2_user.id},
+    )
+    assert response.status_code == 200, response.json
+    automation = fresh_db.session.get(Automation, automation_id)
+    assert automation.monitored is True
+    assert automation.execution_user_id == level2_user.id
+
+
+def test_consultants_sideways_or_below_do_not_administer_automations(
+    fresh_db, setup_api_fresh_test_data, level2_account, level2_asset
+):
+    """Administering automations follows the consultancy chain downwards only, and only for consultants."""
+    consultancy = _account(fresh_db, "Test Consultancy Account")
+    client_account = _account(fresh_db, "Test ConsultancyClient Account")
+    sideways = _account(fresh_db, "Test Prosumer Account")
+    consultancy_asset = GenericAsset(
+        name="Consultancy asset",
+        generic_asset_type=level2_asset.generic_asset_type,
+        owner=consultancy,
+    )
+    fresh_db.session.add(consultancy_asset)
+    fresh_db.session.commit()
+
+    # two levels up, with and without the consultant role
+    assert user_administers_automations(
+        find_user_by_email("test_consultant@seita.nl"), level2_asset
+    )
+    assert not user_administers_automations(
+        find_user_by_email("test_consultancy_user_without_consultant_access@seita.nl"),
+        level2_asset,
+    )
+    # a consultant in an organisation outside the chain
+    sideways_consultant = _consultant_in(
+        fresh_db, sideways, "sideways_consultant@seita.nl"
+    )
+    assert not user_administers_automations(sideways_consultant, level2_asset)
+    # consultants below the asset's organisation in the chain
+    client_consultant = _consultant_in(
+        fresh_db, client_account, "client_consultant@seita.nl"
+    )
+    level2_consultant = _consultant_in(
+        fresh_db, level2_account, "level2_consultant@seita.nl"
+    )
+    assert user_administers_automations(client_consultant, level2_asset)
+    assert not user_administers_automations(client_consultant, consultancy_asset)
+    assert not user_administers_automations(level2_consultant, consultancy_asset)

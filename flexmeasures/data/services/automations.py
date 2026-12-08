@@ -3697,13 +3697,15 @@ def user_administers_automations(user, asset) -> bool:
     These are switching their monitoring on or off, which silences the digest for whoever receives it,
     and choosing someone else for an automation to run as, whose access its runs then use without them choosing to take it over.
     They are up to the host's admins, the account-admins of the organisation owning the asset,
-    and the consultants of its consultancy, who may already create and update things in that organisation, users included.
+    and the consultants of its consultancy or of any consultancy above it in the chain,
+    who may already create and update things in that organisation, users included.
     Members may not, although they may manage the automations otherwise.
     """
     from flexmeasures.auth.policy import (
         ACCOUNT_ADMIN_ROLE,
         CONSULTANT_ROLE,
         user_has_admin_access,
+        user_is_consultancy_ancestor_of,
     )
 
     if user_has_admin_access(user, "update"):
@@ -3712,11 +3714,8 @@ def user_administers_automations(user, asset) -> bool:
         return False
     if user.account_id == asset.account_id and user.has_role(ACCOUNT_ADMIN_ROLE):
         return True
-    consultancy_id = asset.owner.consultancy_account_id
-    return (
-        consultancy_id is not None
-        and user.account_id == consultancy_id
-        and user.has_role(CONSULTANT_ROLE)
+    return user.has_role(CONSULTANT_ROLE) and user_is_consultancy_ancestor_of(
+        user, asset.owner
     )
 
 
