@@ -540,6 +540,9 @@ at 0 kW where importing costs the consumption price and exporting earns only the
 A site capacity binds where the plan sits at it, whether it is a hard limit or a breach-priced one (as ``site-consumption-capacity`` and ``site-production-capacity`` are by default),
 since crossing a breach-priced limit costs the breach price.
 Where the plan breaches such a limit on purpose, it is off that kink: beyond the limit, each kW costs the breach price on top of the energy price, which the plan found worth paying, so the breached limit is no kink, and the headroom (below) reaches past it.
+Only the window's largest breach is priced once more (the peak part of the breach price), so where two or more slots tie at that peak, a rise in one of them raises the peak, while a drop leaves it to the others: the planned connection power is a kink in each of them.
+Where the plan traded that peak (a device could have gone further beyond the limit, and one back towards it, but the plan kept them there), the device holds the planned connection power in those slots, so a deviation does not raise the peak.
+A slot alone at the peak is no kink: a drop there lowers the peak as much as a rise raises it.
 The plan sits on such a kink, so a deviation there is best absorbed by the device.
 
 Each schedule value of such a device then comes with an entry of the ``reaction`` array, served by ``GET /api/v3_0/sensors/<id>/schedules/<uuid>``, holding:
