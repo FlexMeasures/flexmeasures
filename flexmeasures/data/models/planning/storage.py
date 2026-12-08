@@ -4046,6 +4046,7 @@ class StorageScheduler(MetaStorageScheduler):
         ems_constraints: list[pd.DataFrame],
         commitments: list,
         tolerance: float,
+        room: dict[str, tuple[np.ndarray, np.ndarray]] | None = None,
     ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
         """Per commodity and slot, the connection powers at which the plan sits on a price kink, NaN where it does not.
 
@@ -4054,6 +4055,11 @@ class StorageScheduler(MetaStorageScheduler):
         A site capacity is a kink whether it is hard or breach-priced (soft), since the cost jumps by the breach price where the connection crosses it.
         Where the plan breaches a soft capacity on purpose, it is not at that capacity kink:
         the cost of the connection beyond it rises linearly (by the energy and breach prices), so the plan's own trade-off holds there.
+        Only the window's largest breach is priced once more (the "any breach" price, per group of slots with the same capacity and price),
+        so where two or more slots tie at that peak, and the plan traded it against its devices, the planned connection power is a capacity kink in each of them:
+        a rise in one of them would raise the peak, while a drop leaves it to the others (see :meth:`_at_traded_peak_breach`).
+        The plan traded the peak where, in the slots at it, a flexible device could still have moved the connection further beyond the capacity, and one back towards it (``room``, per commodity: up, down);
+        where the devices went no further, the peak only reflects how far they go, so the peak is not a kink.
         Where both a hard and a soft capacity bind, the capacity kink is at the hard one.
         A plan held just below the capacity by a device's operation modes is not at the capacity kink; it may still be at the price kink.
         """
@@ -4090,6 +4096,7 @@ class StorageScheduler(MetaStorageScheduler):
                     c.downwards_deviation_price, dtype=float
                 )[:n]
 
+        peak_breaches = self._peak_breach_capacities(commitments, n)
         ems_constraint_groups = self.ems_constraint_groups or []
         price_kink_by_commodity = {}
         capacity_kink_by_commodity = {}
@@ -4120,6 +4127,12 @@ class StorageScheduler(MetaStorageScheduler):
             capacity_kink[at_soft_max] = soft_max[at_soft_max]
             capacity_kink[at_soft_min] = soft_min[at_soft_min]
 
+            # The window's peak breach, where the plan traded it against its devices, is a kink at the planned connection power.
+            at_peak = self._at_traded_peak_breaches(
+                peak_breaches, commodity, net, room, tolerance
+            )
+            capacity_kink[at_peak] = net[at_peak]
+
             for g, group_devices in enumerate(ems_constraint_groups):
                 if set(group_devices) != device_set:
                     continue
@@ -4134,6 +4147,96 @@ class StorageScheduler(MetaStorageScheduler):
             price_kink_by_commodity[commodity] = price_kink
             capacity_kink_by_commodity[commodity] = capacity_kink
         return price_kink_by_commodity, capacity_kink_by_commodity
+
+    @staticmethod
+    def _peak_breach_capacities(
+        commitments: list, n: int
+    ) -> dict[tuple[str, int], tuple[np.ndarray, np.ndarray]]:
+        """Per commodity and direction (1 for consumption, -1 for production), the soft capacity of its peak breach commitment and its groups of slots.
+
+        The peak breach commitments (named ``<commodity> any consumption breach`` and ``<commodity> any production breach``) price the largest breach of each group of slots once.
+        The capacity is NaN where that price is zero.
+        """
+        peak_breaches = {}
+        for c in commitments:
+            name = getattr(c, "name", None)
+            for suffix, sign, price_attr in (
+                (" any consumption breach", 1, "upwards_deviation_price"),
+                (" any production breach", -1, "downwards_deviation_price"),
+            ):
+                if not (isinstance(name, str) and name.endswith(suffix)):
+                    continue
+                quantity = np.asarray(c.quantity, dtype=float)[:n]
+                price = np.asarray(getattr(c, price_attr), dtype=float)[:n]
+                peak_breaches[(name[: -len(suffix)], sign)] = (
+                    np.where(sign * price > 0, quantity, np.nan),
+                    np.asarray(c.group)[:n],
+                )
+        return peak_breaches
+
+    @classmethod
+    def _at_traded_peak_breaches(
+        cls,
+        peak_breaches: dict[tuple[str, int], tuple[np.ndarray, np.ndarray]],
+        commodity: str,
+        net: np.ndarray,
+        room: dict[str, tuple[np.ndarray, np.ndarray]] | None,
+        tolerance: float,
+    ) -> np.ndarray:
+        """Per slot, whether the planned connection power ``net`` of the commodity sits at a tied and traded peak breach, in either direction (see :meth:`_at_traded_peak_breach`)."""
+        n = len(net)
+        room_up, room_down = (room or {}).get(
+            commodity, (np.zeros(n, dtype=bool), np.zeros(n, dtype=bool))
+        )
+        at_peak = np.zeros(n, dtype=bool)
+        for sign, room_beyond, room_back in (
+            (1, room_up, room_down),
+            (-1, room_down, room_up),
+        ):
+            if (commodity, sign) not in peak_breaches:
+                continue
+            capacity, groups = peak_breaches[(commodity, sign)]
+            at_peak |= cls._at_traded_peak_breach(
+                sign * (net - capacity), groups, room_beyond, room_back, tolerance
+            )
+        return at_peak
+
+    @staticmethod
+    def _at_traded_peak_breach(
+        breach: np.ndarray,
+        groups: np.ndarray,
+        room_beyond: np.ndarray,
+        room_back: np.ndarray,
+        tolerance: float,
+    ) -> np.ndarray:
+        """Per slot, whether the plan sits at the peak breach of its group of slots, tied with another slot, and traded that peak.
+
+        ``breach`` is how far the planned connection power is beyond the soft capacity (NaN where its peak breach costs nothing),
+        ``groups`` the groups of slots whose peak breach is priced once,
+        and ``room_beyond`` and ``room_back`` whether a flexible device could still have moved the connection further beyond the capacity, or back towards it.
+        Only where two or more slots tie at the peak (within the float tolerance) is the planned connection power a kink:
+        a rise in one of them raises the peak, while a drop in one of them leaves it to the others.
+        In a slot alone at the peak, a drop lowers the peak as much as a rise raises it, so the peak price adds to the cost on both sides alike.
+        The plan traded a tied peak where, in the slots at it, it left room both ways:
+        room beyond shows the plan stopped raising the peak because of its price, rather than because its devices went no further,
+        and room back shows it did not lower the peak either, where a drop costs no peak price.
+        """
+        at_peak = np.zeros(len(breach), dtype=bool)
+        with np.errstate(invalid="ignore"):
+            breached = ~np.isnan(breach) & (breach > tolerance)
+        for group in np.unique(groups):
+            in_group = breached & (groups == group)
+            if not in_group.any():
+                continue
+            peak = np.max(breach[in_group])
+            at_group_peak = in_group & (breach >= peak - tolerance)
+            if (
+                at_group_peak.sum() > 1
+                and (at_group_peak & room_beyond).any()
+                and (at_group_peak & room_back).any()
+            ):
+                at_peak |= at_group_peak
+        return at_peak
 
     def _compute_reaction_rules(  # noqa: C901
         self,
@@ -4158,7 +4261,7 @@ class StorageScheduler(MetaStorageScheduler):
           the device could reach the power that balances the connection at it (regardless of its stock),
           and its band (see below) is more than a single point.
           The plan is at the kink when its connection power equals the intended power (within the float tolerance),
-          when it misses the kink only because of the device's operation modes (see :meth:`_mode_shaped_miss`), or when a capacity binds (hard, or breach-priced and met);
+          when it misses the kink only because of the device's operation modes (see :meth:`_mode_shaped_miss`), or when a capacity binds (hard, or breach-priced and met, or breached at the window's traded peak breach, see :meth:`_intended_connection_power`);
           otherwise it is off the kink.
           A capacity kink out of the device's reach falls back to the price kink, where there is one.
           Shares in between are reserved for a later version.
@@ -4241,6 +4344,34 @@ class StorageScheduler(MetaStorageScheduler):
                 tolerance,
             )
 
+        # Per commodity and slot, whether a flexible device (reacting or not) could still move the connection up or down within its band,
+        # in any direction, as the plan could (the reaction directions only limit the client).
+        room = {
+            c: (np.zeros(n, dtype=bool), np.zeros(n, dtype=bool))
+            for c in commodity_to_devices
+        }
+        for d in range(num_flexible):
+            commodity = device_commodity[d]
+            if commodity not in room:
+                continue
+            ranges = device_ranges[d]
+            if device_directions[d] != set(REACTION_DIRECTIONS):
+                ranges, _ = self._device_band_ranges(
+                    d,
+                    ems_schedule,
+                    device_constraints,
+                    initial_stock,
+                    set(REACTION_DIRECTIONS),
+                    tolerance,
+                )
+            p = ems_schedule[d].to_numpy(dtype=float)
+            room[commodity][0][:] |= np.array(
+                [ranges[t][-1][1] > p[t] + tolerance for t in range(n)], dtype=bool
+            )
+            room[commodity][1][:] |= np.array(
+                [ranges[t][0][0] < p[t] - tolerance for t in range(n)], dtype=bool
+            )
+
         # Per commodity: the planned power of the reacting devices (what the client subtracts from the meter),
         # whose complement in the planned net power is the uncontrolled power as planned.
         reacting_plan = {c: np.zeros(n) for c in commodity_to_devices}
@@ -4260,7 +4391,12 @@ class StorageScheduler(MetaStorageScheduler):
                 np.zeros(n),
             )
         price_kink, capacity_kink = self._intended_connection_power(
-            commodity_to_devices, ems_schedule, ems_constraints, commitments, tolerance
+            commodity_to_devices,
+            ems_schedule,
+            ems_constraints,
+            commitments,
+            tolerance,
+            room=room,
         )
 
         entries = []

@@ -14,6 +14,7 @@ the tests set their internal keys on the deserialized flex config.
 """
 
 from datetime import timedelta
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -1347,3 +1348,188 @@ def test_planned_breach_of_a_site_capacity_is_off_the_kink(app, db):
         row["p"],
     )
     assert m_uncontrolled + setpoint == pytest.approx(0.009, abs=TOLERANCE)
+
+
+def _two_slot_breach(
+    db,
+    direction: str,
+    uncontrolled_kw: list[float],
+    forecast_kw: list[float],
+    breach_price: str,
+    name: str,
+) -> pd.DataFrame:
+    """Two hourly slots with a 5 kW site consumption (production) capacity at the given breach price, and a curtailable device in that direction.
+
+    Consumption pays (-20/-30 EUR/MWh) for a load; feeding in pays (50/20 EUR/MWh) for PV.
+    ``uncontrolled_kw`` and ``forecast_kw`` are per slot, in kW, consumption positive (the forecast of PV as a positive production).
+    Returns the device's reaction rule data.
+    """
+    consumption = direction == "consumption"
+    site, _, load_sensor, price_fields, end = _build_site(
+        db,
+        site_name=f"Reaction site (two-slot {direction} breach, {name})",
+        consumption_prices=[-20, -20] if consumption else [50, 50],
+        production_prices=[-30, -30] if consumption else [20, 20],
+        load_kw=uncontrolled_kw,
+        n_hours=2,
+    )
+    power = _hourly_kw_sensor(db, site, f"{direction} device power", [])
+    forecast = _hourly_kw_sensor(db, site, f"{direction} device forecast", forecast_kw)
+    return _compute_reaction(
+        site,
+        None,
+        load_sensor,
+        price_fields,
+        end,
+        site_power_capacity="100 kW",
+        flex_model=[_curtailable_device(power, forecast, direction)],
+        flex_context_extra={
+            f"site-{direction}-capacity": "5 kW",
+            f"site-{direction}-breach-price": breach_price,
+        },
+    )[power.id]["data"]
+
+
+def _connection_under_the_rule(row: pd.Series, m_uncontrolled_kw: float) -> float:
+    """The connection power (kW) the client rule makes of a measured uncontrolled power (kW)."""
+    m_uncontrolled = m_uncontrolled_kw / 1000
+    setpoint = _clip_to_band(
+        row["p"] - row["react"] * (m_uncontrolled - row["reference"]),
+        row["band"],
+        row["p"],
+    )
+    return 1000 * (m_uncontrolled + setpoint)
+
+
+def test_planned_breach_below_the_window_peak_or_at_an_untraded_peak_is_off_the_kink(
+    app, db
+):
+    """A planned breach of 3 kW in one slot and 2 kW in the other, each at the load's forecast, is off the kink in both slots.
+
+    Two hourly slots (powers in kW, consumption positive), a 5 kW site consumption capacity whose breach is priced low (1 EUR/MWh, and 1 EUR/MW for the peak),
+    so that consuming beyond it pays (-20/-30 EUR/MWh): a load next to an uncontrolled 2 kW takes its whole forecast, 6 kW in the first slot and 5 kW in the second.
+    The second slot is below the window's peak breach, so a rise there costs only the energy and breach prices, which still pay.
+    The first slot is alone at the peak, so a drop there would lower the peak as much as a rise raises it: the peak price is no kink there.
+    (Nor did the plan trade the peak against the load, which went as far as it goes:
+    a re-plan with a 1 kW rise keeps the load at 6 kW, as the peak price is below the load's earnings.)
+    In both slots, a 1 kW rise of the uncontrolled load imports 1 kW more.
+    """
+    data = _two_slot_breach(
+        db, "consumption", [2, 2], [6, 5], "0.001 EUR/kW", "peak at the load's edge"
+    )
+    np.testing.assert_allclose(data["p"], [0.006, 0.005], atol=TOLERANCE)
+    np.testing.assert_allclose(data["react"], [0, 0], err_msg="react")
+    _assert_bands_are_well_formed(data)
+    for t, planned_kw in enumerate((8, 7)):
+        assert _connection_under_the_rule(data.iloc[t], 3) == pytest.approx(
+            planned_kw + 1, abs=1e-3
+        )
+
+
+@pytest.mark.parametrize("direction", ["consumption", "production"])
+def test_planned_breach_at_a_traded_window_peak_holds_the_planned_connection_power(
+    app, db, direction
+):
+    """Where the plan traded the window's peak breach against a device, each slot at that peak (a tie) holds the planned connection power.
+
+    Two hourly slots (powers in kW, consumption positive), a 5 kW site consumption capacity breached at 12 EUR/MWh (and 12 EUR/MW for the peak),
+    while consuming pays 20 EUR/MWh: each kW beyond the limit earns 8 EUR/MWh, but raising the window's peak by 1 kW costs 12 EUR.
+    Next to 2 kW and 3 kW of uncontrolled load, a load may consume up to 6 kW and 4 kW:
+    the plan raises the peak to 2 kW, as both slots earn from it (16 EUR), but not to the 3 kW the first slot could reach (only 8 EUR).
+    So it imports 7 kW in both slots, the first load at 5 kW (below its forecast, so the plan traded the peak there) and the second at its 4 kW forecast.
+    A 1 kW rise of the uncontrolled load in either slot would raise the peak, which a re-plan avoids by curtailing that slot's load by 1 kW:
+    so both slots hold the planned 7 kW (react 1, against the 2 and 3 kW forecast).
+    The production case mirrors it, with PV feeding in at 20 EUR/MWh, next to 2 kW and 3 kW of uncontrolled production.
+    """
+    sign = 1 if direction == "consumption" else -1
+    data = _two_slot_breach(
+        db,
+        direction,
+        [sign * 2, sign * 3],
+        [6, 4],
+        "0.012 EUR/kW",
+        "traded peak",
+    )
+    np.testing.assert_allclose(data["p"], [sign * 0.005, sign * 0.004], atol=TOLERANCE)
+    np.testing.assert_allclose(data["react"], [1, 1], err_msg="react")
+    np.testing.assert_allclose(
+        data["reference"], [sign * 0.002, sign * 0.003], atol=TOLERANCE
+    )
+    _assert_bands_are_well_formed(data)
+    for t, uncontrolled_kw in enumerate((2, 3)):
+        assert _connection_under_the_rule(
+            data.iloc[t], sign * (uncontrolled_kw + 1)
+        ) == pytest.approx(sign * 7, abs=1e-3)
+
+    # A re-plan with the rise in the first slot curtails the load there, as the rule does.
+    replan = _two_slot_breach(
+        db,
+        direction,
+        [sign * 3, sign * 3],
+        [6, 4],
+        "0.012 EUR/kW",
+        "traded peak, re-plan with a rise",
+    )
+    np.testing.assert_allclose(
+        replan["p"], [sign * 0.004, sign * 0.004], atol=TOLERANCE
+    )
+
+
+def test_peak_breach_hold_needs_a_tie_a_peak_price_and_a_traded_peak():
+    """The planned connection power is a kink at the window's peak breach only where slots tie at it, the peak is priced, and the plan traded it.
+
+    One commodity over three slots with a soft consumption capacity of 5 (as the scheduler's commitments name it),
+    and planned connection powers with a breach of 3 at the peak, given per case, as is where a device had room to move the connection up or down.
+    """
+    n = 3
+
+    def commitments(any_price: float) -> list:
+        return [
+            SimpleNamespace(
+                name="electricity any consumption breach",
+                quantity=np.full(n, 5.0),
+                upwards_deviation_price=np.full(n, any_price),
+                group=np.zeros(n, dtype=int),
+            ),
+            SimpleNamespace(
+                name="electricity all consumption breaches",
+                quantity=np.full(n, 5.0),
+                upwards_deviation_price=np.full(n, 1.0),
+            ),
+        ]
+
+    # Only the kinks are computed, so the scheduler needs no asset or flex config.
+    scheduler = StorageScheduler.__new__(StorageScheduler)
+    scheduler.ems_constraint_groups = None
+
+    def capacity_kink(
+        net: list[float],
+        any_price: float,
+        room_up: list[bool],
+        room_down: list[bool],
+    ) -> np.ndarray:
+        _, kinks = scheduler._intended_connection_power(
+            {"electricity": [0]},
+            [pd.Series(net)],
+            [],
+            commitments(any_price),
+            TOLERANCE,
+            room={"electricity": (np.array(room_up), np.array(room_down))},
+        )
+        return kinks["electricity"]
+
+    tie = [8.0, 7.0, 8.0]
+    some, none = [True, False, False], [False] * n
+    # Tied, priced and traded (room both ways in a slot at the peak): both slots at the peak hold, the one below it does not.
+    np.testing.assert_array_equal(capacity_kink(tie, 1.0, some, some), [8, np.nan, 8])
+    # Room both ways only below the peak, or only one way at it: the peak was not traded.
+    below = [False, True, False]
+    np.testing.assert_array_equal(capacity_kink(tie, 1.0, below, below), [np.nan] * 3)
+    np.testing.assert_array_equal(capacity_kink(tie, 1.0, some, none), [np.nan] * 3)
+    np.testing.assert_array_equal(capacity_kink(tie, 1.0, none, some), [np.nan] * 3)
+    # A zero peak price: no kink at the peak.
+    np.testing.assert_array_equal(capacity_kink(tie, 0.0, some, some), [np.nan] * 3)
+    # A slot alone at the peak: no kink there, though traded.
+    np.testing.assert_array_equal(
+        capacity_kink([8.0, 7.0, 6.0], 1.0, some, some), [np.nan] * 3
+    )
