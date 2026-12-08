@@ -17,11 +17,7 @@ from timely_beliefs import BeliefsDataFrame, utils as tb_utils
 from flexmeasures.data import db
 from flexmeasures.data.models.legacy_migration_utils import upgrade_value
 from flexmeasures.data.models.annotations import Annotation, to_annotation_frame
-from flexmeasures.data.models.charts import chart_type_to_chart_specs
-from flexmeasures.data.models.charts.belief_charts import (
-    CHARGE_POINT_SESSIONS_TITLE,
-    charge_point_chart_sensors,
-)
+from flexmeasures.data.models.charts.chart_types import get_asset_chart_type
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.parsing_utils import parse_source_arg
 from flexmeasures.data.models.user import User
@@ -1040,34 +1036,26 @@ class GenericAsset(db.Model, AuthModelMixin):
     ) -> list["Sensor"]:  # noqa F821
         """The sensors in this asset's sensors_to_show whose data the given chart type draws.
 
-        The default chart leaves the graph of charging-session timestamps to the Charge Points chart,
-        and the Charge Points chart draws only those timestamps and its two companion graphs;
-        loading the rest would be loading data that is thrown away.
-        Any other chart type, or none, gets all sensors.
+        These come from the chart type's layout in the registry of asset chart types (see flexmeasures.data.models.charts.chart_types),
+        so what chart data loads is what the chart draws.
+        For instance, the default chart leaves the graph of charging-session timestamps to the Charge Points chart,
+        and the Charge Points chart draws only those timestamps and its two companion graphs.
+        Without a chart type, all sensors are returned.
 
-        :param chart_type: "chart_for_multiple_sensors", "chart_for_chargepoint_sessions" or None.
-        :returns: a unique list of sensors, in the order of sensors_to_show (for the Charge Points chart, its session sensors first).
+        :param chart_type: name of the chart type (e.g. "default" or "charge-point-sessions"), or None.
+        :returns: a unique list of sensors, in the order of the chart type's layout (without a chart type, of sensors_to_show).
+        :raises UnknownAssetChartType: if no asset chart type goes by the given name.
         """
         from flexmeasures.data.schemas.generic_assets import SensorsToShowSchema
 
         sensors_to_show = self.validate_sensors_to_show()
-
-        if chart_type == "chart_for_multiple_sensors":
-            # A sensor that is also in another graph is still drawn, so it stays.
-            return SensorsToShowSchema.flatten(
-                [
-                    entry
-                    for entry in sensors_to_show
-                    if entry.get("title") != CHARGE_POINT_SESSIONS_TITLE
-                ]
-            )
-        if chart_type == "chart_for_chargepoint_sessions":
-            return charge_point_chart_sensors(sensors_to_show)
-        return SensorsToShowSchema.flatten(sensors_to_show)
+        if chart_type is None:
+            return SensorsToShowSchema.flatten(sensors_to_show)
+        return get_asset_chart_type(chart_type).sensors(sensors_to_show)
 
     def chart(
         self,
-        chart_type: str = "chart_for_multiple_sensors",
+        chart_type: str = "default",
         event_starts_after: datetime | None = None,
         event_ends_before: datetime | None = None,
         beliefs_after: datetime | None = None,
@@ -1087,7 +1075,8 @@ class GenericAsset(db.Model, AuthModelMixin):
     ) -> dict:
         """Create a vega-lite chart showing sensor data.
 
-        :param chart_type: currently only "chart_for_multiple_sensors" # todo: where can we properly list the available chart types?
+        :param chart_type: name of the chart type, as listed in the registry of asset chart types (ASSET_CHART_TYPES in flexmeasures.data.models.charts.chart_types);
+                           the legacy names "chart_for_multiple_sensors" and "chart_for_chargepoint_sessions" are still accepted.
         :param event_starts_after: only return beliefs about events that occur, at least in part, after this datetime: despite the name, the events that end after it (see https://github.com/FlexMeasures/flexmeasures/issues/484); ``events_occurring_after`` is a clearer name for it
         :param event_ends_before: only return beliefs about events that occur, at least in part, before this datetime: despite the name, the events that start before it; ``events_occurring_before`` is a clearer name for it
         :param events_occurring_after: only return beliefs about events that occur, at least in part, after this datetime; a clearer name for ``event_starts_after``, which has this same meaning (see https://github.com/FlexMeasures/flexmeasures/issues/484)
@@ -1102,6 +1091,7 @@ class GenericAsset(db.Model, AuthModelMixin):
         :param dataset_name: optionally name the dataset used in the chart (the default name is sensor_<id>)
         :param resolution: optionally set the resolution of data being displayed
         :returns: JSON string defining vega-lite chart specs
+        :raises UnknownAssetChartType: if no asset chart type goes by the given name
         """
         from flexmeasures.data.schemas.generic_assets import SensorsToShowSchema
         from flexmeasures.data.models.time_series import (
@@ -1127,8 +1117,8 @@ class GenericAsset(db.Model, AuthModelMixin):
             kwargs["event_starts_after"] = event_starts_after
         if event_ends_before:
             kwargs["event_ends_before"] = event_ends_before
-        chart_specs = chart_type_to_chart_specs(
-            chart_type,
+        registered_chart_type = get_asset_chart_type(chart_type)
+        chart_specs = registered_chart_type.chart_specs(
             sensors_to_show=processed_sensors_to_show,
             dataset_name=dataset_name,
             combine_legend=combine_legend,
@@ -1138,9 +1128,9 @@ class GenericAsset(db.Model, AuthModelMixin):
         )
 
         if include_data:
-            # Get data
+            # Get the data of the sensors the chart draws, as chart_data does for this chart type
             data = self.chart_data_json(
-                sensors=sensors,
+                sensors=registered_chart_type.sensors(processed_sensors_to_show),
                 event_starts_after=event_starts_after,
                 event_ends_before=event_ends_before,
                 beliefs_after=beliefs_after,

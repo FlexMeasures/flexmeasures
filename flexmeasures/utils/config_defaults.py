@@ -211,6 +211,9 @@ class Config(object):
     )  # up to 3MB are allowed per request
     # Flask's limit on the body of any request (MAX_CONTENT_LENGTH) is not set here:
     # unless the host sets it, it is FLEXMEASURES_MAX_SENSOR_DATA_INGESTION_BYTES (see resolve_max_content_length).
+    FLEXMEASURES_MAX_REPEATED_SENSOR_VALUES: int | None = (
+        100_000  # values that one request to repeat sensor data may expand to, such as a year of 15-minute values (about 35,000)
+    )
     FLEXMEASURES_TASK_CHECK_AUTH_TOKEN: str | None = None
     FLEXMEASURES_REDIS_URL: str = "localhost"
     FLEXMEASURES_REDIS_PORT: int = 6379

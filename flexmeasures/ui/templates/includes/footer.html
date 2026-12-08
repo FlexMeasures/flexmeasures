@@ -205,10 +205,15 @@
 
       {% block support %}
       {% if FLEXMEASURES_SUPPORT_PAGE %}
+      {# A support page on this site (a path such as "/support", not "//host" or "/\host") gets the referrer,
+         so it can tell which page the user came from; an external one does not.
+         Browsers drop tabs and newlines from a URL, so "/<tab>/host" leads to another host too. #}
+      {% set support_page_is_same_site = FLEXMEASURES_SUPPORT_PAGE.startswith("/")
+         and FLEXMEASURES_SUPPORT_PAGE[1:2] not in ("/", "\\", "\t", "\n", "\r") %}
       <a
         href="{{ FLEXMEASURES_SUPPORT_PAGE }}"
         target="_blank"
-        rel="noopener noreferrer"
+        rel="{{ 'noopener' if support_page_is_same_site else 'noopener noreferrer' }}"
       >
           Get Support
       </a>.
