@@ -12,7 +12,8 @@ v1.2.0 | December xx, 2026
 .. warning:: Upgrading to this version requires running ``flexmeasures db upgrade`` (you can create a backup first with ``flexmeasures db-ops dump``).
              The migrations add automation dependencies, rename the automation's ``schedule_revision`` to ``revision``, flag automations as critical or not monitored,
              and record runs started on demand, when each automation's recurrence started, and when a failed run was reported by ``flexmeasures monitor automations``.
-             Another one lets an asset's ``sensors_to_show`` be unset, which it becomes on every asset where it was empty.
+             They also create the ``refresh_token_tracker`` table for API refresh-token families.
+             Another migration lets an asset's ``sensors_to_show`` be unset and unsets it on every asset where it was empty.
 
 New features
 -------------
@@ -40,6 +41,8 @@ New features
 * ``search_beliefs`` (on sensors and assets), ``TimedBelief.search`` and the ``chart`` methods of sensors and assets accept ``events_occurring_after`` and ``events_occurring_before``, clearer names for ``event_starts_after`` and ``event_ends_before`` with the same meaning: events that occur, at least in part, after or before the given time [see `PR #2925 <https://www.github.com/FlexMeasures/flexmeasures/pull/2925>`_ and `issue #484 <https://www.github.com/FlexMeasures/flexmeasures/issues/484>`_]
 * The ``AggregatorReporter`` saves a sum that includes a forecast as a forecast, under a ``forecaster``-type source (or one that includes a schedule as a schedule), so that, for instance, a forecast of a community's sum is not trained on the sum of its members' forecasts; a reporter can be set up again from such a source, and the sources a data generator computed under can be listed with the new ``data-generator`` filter of ``GET /api/v3_0/sources`` [see `PR #2804 <https://www.github.com/FlexMeasures/flexmeasures/pull/2804>`_]
 * Repeat posted sensor data, such as a day of SoC limits, daily, on the same weekday, on workdays or on weekends, until a given date, with ``repeat`` and ``until`` on ``[POST] /sensors/(id)/data``; each repeat lands on the same local time, also across daylight saving time transitions, and ``dry-run`` shows what would be saved, without saving it. On a sensor's page, the new *Draft values* panel lets you draft such values over the chart, by selecting time ranges or drawing them, then preview them, repeated or not, next to the existing data, and save them [see `PR #2707 <https://www.github.com/FlexMeasures/flexmeasures/pull/2707>`_, `PR #2709 <https://www.github.com/FlexMeasures/flexmeasures/pull/2709>`_, `PR #2710 <https://www.github.com/FlexMeasures/flexmeasures/pull/2710>`_ and `PR #2712 <https://www.github.com/FlexMeasures/flexmeasures/pull/2712>`_]
+
+* Add opt-in rotating refresh tokens for API clients, with expiry, revocation, a configurable per-user family limit and a short grace period for retrying a refresh whose response was lost, while preserving existing access-token authentication [see `PR #2849 <https://github.com/FlexMeasures/flexmeasures/pull/2849>`_]
 
 Infrastructure / Support
 -------------------------

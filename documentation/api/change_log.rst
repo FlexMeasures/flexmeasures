@@ -8,6 +8,8 @@ API change log
 v3.0-38 | December xx, 2026
 """"""""""""""""""""""""""""
 
+- ``POST /api/requestAuthToken`` accepts ``include-refresh-token`` to return a rotating refresh token and the access token's remaining lifetime in seconds. Use ``POST /api/refreshAuthToken`` to rotate the refresh token and issue a new access token (a client that lost the response can retry once with the same refresh token within a grace period, 60 seconds by default, and gets the same replacement refresh token), and ``POST /api/revokeRefreshToken`` to revoke its family. An opt-in request returns ``409`` with ``refresh_token_family_limit`` when the user's active API refresh-token families reach the configured limit. See :ref:`api_refresh_tokens`.
+
 - ``POST /api/v3_0/sensors/<id>/data`` accepts ``repeat`` (``daily``, ``same-weekday``, ``workdays`` or ``weekends``) and ``until`` (an inclusive local date), to save the posted values and repeat them on the same local time until that date; the response then includes a ``report`` on what daylight saving time transitions did to the repeats. It also accepts ``dry-run``, to get the values that would be saved (as ``data``, in the sensor's unit and at its resolution) without saving them, answered directly rather than as a job.
 - ``POST /api/v3_0/sensors/<id>/data`` refuses a calendar ``duration`` (such as ``P1M``) with a 422, rather than failing with a 500.
 - ``GET /api/v3_0/assets/<id>/chart`` now takes the public names of the asset chart types as ``chart-type``: ``default`` (the default) and ``charge-point-sessions``. The values it took so far, ``chart_for_multiple_sensors`` and ``chart_for_chargepoint_sessions``, are still accepted, as legacy values for ``default`` and ``charge-point-sessions``, respectively.
