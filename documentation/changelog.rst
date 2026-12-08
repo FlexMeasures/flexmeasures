@@ -59,6 +59,7 @@ v1.1.4 | December xx, 2026
 
 Bugfixes
 -----------
+* Queue a report job for a reporter that takes no input, such as one that reads a site's devices from its flex-config: the job's ``input`` and ``output`` are validated with the reporter's own fields, instead of always needing at least one input [see `PR #2972 <https://www.github.com/FlexMeasures/flexmeasures/pull/2972>`_ and `issue #2915 <https://www.github.com/FlexMeasures/flexmeasures/issues/2915>`_]
 * Default a storage's ``soc-min`` to 0 again, as before v1.0.0: a flex-model without a ``soc-min`` behaves like ``soc-min: 0``, so a battery is no longer scheduled into a negative state of charge, and a ``soc-usage`` beyond what the stock holds is left out at the ``soc-delta-breach-price`` (or, with ``relax-soc-constraints`` off, makes the schedule infeasible); the toy battery now also sets ``soc-min`` explicitly [see `PR #2884 <https://www.github.com/FlexMeasures/flexmeasures/pull/2884>`_]
 
 
