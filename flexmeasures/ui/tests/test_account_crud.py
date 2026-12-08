@@ -1,3 +1,5 @@
+import re
+
 import pytest
 
 from flask import url_for
@@ -10,7 +12,11 @@ from flexmeasures.data.services.users import find_user_by_email
 from flexmeasures.auth.policy import CONSULTANCY_ACCOUNT_ROLE
 from flexmeasures.utils.time_utils import server_now
 
-from flexmeasures.ui.tests.utils import login, logout
+from flexmeasures.ui.tests.utils import (
+    assert_asset_listing_filter_row,
+    login,
+    logout,
+)
 
 account_api_path = "http://localhost//api/v3_0/accounts"
 
@@ -32,6 +38,16 @@ def test_account_page(db, client, as_prosumer_user1):
     assert str(f"Account: {current_user.account.name}") in str(account_page.data)
     assert b"All users" in account_page.data
     assert str(current_user.username) in str(account_page.data)
+
+
+def test_account_page_asset_filter_checkboxes(db, client, as_prosumer_user1):
+    """The account's asset listing offers both filter checkboxes in one row: 'Top-level only' checked, 'Include public assets' not."""
+    account_page = client.get(
+        url_for("AccountCrudUI:get", account_id=current_user.account_id),
+        follow_redirects=True,
+    )
+    assert account_page.status_code == 200
+    assert_asset_listing_filter_row(account_page.data)
 
 
 def test_account_page_breadcrumb(db, client, as_prosumer_user1):
@@ -68,7 +84,9 @@ def test_account_page_lets_admin_change_the_plan(
 ):
     """Admins get a dropdown of the plans they can put the account on."""
     prosumer_account = setup_accounts["Prosumer"]
-    db.session.add(Plan(name="Enterprise"))
+    db.session.add(Plan(name="Enterprise", max_users=1, max_assets=12, max_clients=0))
+    # The UI fixture adds a site admin to the three prosumer users.
+    db.session.add(Plan(name="At user quota", max_users=4))
     db.session.add(Plan(name="Retired plan", legacy=True))
     db.session.commit()
 
@@ -79,8 +97,47 @@ def test_account_page_lets_admin_change_the_plan(
     assert account_page.status_code == 200
     assert b'name="plan_id"' in account_page.data
     assert b"Enterprise" in account_page.data
+    assert (
+        b'data-quota-warning="The selected plan allows at most 1 active user. The organisation has 4.'
+        in account_page.data
+    )
+    # The prosumer serves no clients, so a plan without clients takes nothing away
+    assert b"The selected plan allows no client organisations." not in account_page.data
+    assert b"The selected plan allows at most 4 active users." in account_page.data
+    assert b"The selected plan allows at most 12 assets." not in account_page.data
+    assert (
+        b"FlexMeasures refuses additions or reactivations that would exceed a quota."
+        in account_page.data
+    )
+    assert b'id="plan-quota-warning"' in account_page.data
     # A plan we no longer hand out is not on offer
     assert b"Retired plan" not in account_page.data
+
+
+@pytest.mark.parametrize("mode, note_visible", [("play", True), ("development", False)])
+def test_account_plan_tooltip_explains_play_mode(
+    app,
+    client,
+    setup_accounts,
+    setup_roles_users,
+    as_admin,
+    monkeypatch,
+    mode,
+    note_visible,
+):
+    """Admins see when the configured API and trigger limits are not enforced."""
+    monkeypatch.setitem(app.config, "FLEXMEASURES_MODE", mode)
+
+    account_page = client.get(
+        url_for("AccountCrudUI:get", account_id=setup_accounts["Prosumer"].id)
+    )
+
+    assert account_page.status_code == 200
+    assert b"Default API rate limit:" in account_page.data
+    assert b"Trigger rate limit:" in account_page.data
+    assert (
+        b"Neither limit is enforced in play mode" in account_page.data
+    ) is note_visible
 
 
 def _set_consultant_account_role(db, enable: bool):
@@ -331,6 +388,67 @@ def test_account_audit_log_shows_acting_user_name_and_id(db, client, as_admin):
     assert audit_log_page.status_code == 200
     assert b"Acting User" in audit_log_page.data
     assert f"{user.username} (Id: {user.id})".encode() in audit_log_page.data
+    assert (
+        f'data-event-datetime="{audit_log.event_datetime.isoformat()}"'.encode()
+        in audit_log_page.data
+    )
+    assert re.search(
+        rb'<span class="audit-log-datetime"[^>]*>[^<\s][^<]*</span>',
+        audit_log_page.data,
+    )
+
+
+def test_account_audit_log_shows_system_for_unattributed_event(db, client, as_admin):
+    account = find_user_by_email("test_prosumer_user@seita.nl").account
+    db.session.add(
+        AuditLog(
+            event_datetime=server_now(),
+            event="API rate limit breached",
+            affected_account_id=account.id,
+        )
+    )
+    db.session.commit()
+
+    audit_log_page = client.get(
+        url_for("AccountCrudUI:auditlog", account_id=account.id),
+        follow_redirects=True,
+    )
+
+    assert audit_log_page.status_code == 200
+    assert b"API rate limit breached" in audit_log_page.data
+    assert b"System" in audit_log_page.data
+    assert b"None (Id: None)" not in audit_log_page.data
+
+
+@pytest.mark.parametrize(
+    "login_fixture, may_read",
+    [
+        ("as_prosumer_account_admin", True),
+        # A member without a role may read the account, but not its audit log.
+        ("as_prosumer_user1", False),
+    ],
+)
+def test_account_audit_log_is_for_whoever_may_read_it(
+    db, client, request, login_fixture, may_read
+):
+    """The account audit log page follows the same rule as the API, which is stricter than reading the account."""
+    account = find_user_by_email("test_prosumer_user@seita.nl").account
+    db.session.add(
+        AuditLog(
+            event_datetime=server_now(),
+            event=f"Event only some may read ({login_fixture})",
+            affected_account_id=account.id,
+        )
+    )
+    db.session.commit()
+    request.getfixturevalue(login_fixture)
+
+    response = client.get(url_for("AccountCrudUI:auditlog", account_id=account.id))
+
+    assert response.status_code == (200 if may_read else 403)
+    assert (
+        f"Event only some may read ({login_fixture})".encode() in response.data
+    ) == may_read
 
 
 def test_account_page_forbidden_for_different_account_user(
@@ -348,3 +466,25 @@ def test_account_page_forbidden_for_different_account_user(
         follow_redirects=True,
     )
     assert account_page.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "login_fixture, expect_edit_panel",
+    [
+        ("as_prosumer_user1", False),
+        ("as_prosumer_account_admin", True),
+        ("as_admin", True),
+    ],
+)
+def test_account_page_offers_editing_to_account_admins(
+    db, client, request, login_fixture, expect_edit_panel
+):
+    """Only those who may edit the organisation get the edit panel and the attributes editor."""
+    request.getfixturevalue(login_fixture)
+    account = find_user_by_email("test_prosumer_user@seita.nl").account
+    account_page = client.get(
+        url_for("AccountCrudUI:get", account_id=account.id), follow_redirects=True
+    )
+    assert account_page.status_code == 200
+    assert (b"Edit account" in account_page.data) == expect_edit_panel
+    assert (b'id="editaccount"' in account_page.data) == expect_edit_panel

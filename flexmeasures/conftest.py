@@ -3,18 +3,19 @@ from __future__ import annotations
 import sys
 import builtins
 import warnings
-from contextlib import contextmanager
 import pytest
+import pytz
 from random import random, seed
 from datetime import datetime, timedelta
-from sqlalchemy import select
+from sqlalchemy import Integer, delete, func, or_, select, text
+from sqlalchemy.exc import ProgrammingError
 from isodate import parse_duration
 import pandas as pd
 import numpy as np
-from flask import request, jsonify, Flask
+from flask import Flask, request, jsonify, g
 from flask.testing import FlaskCliRunner
 from flask_sqlalchemy import SQLAlchemy
-from flask_security import roles_accepted
+from flask_security import roles_accepted, SQLAlchemySessionUserDatastore, hash_password
 from timely_beliefs.sensors.func_store.knowledge_horizons import x_days_ago_at_y_oclock
 from werkzeug.exceptions import (
     InternalServerError,
@@ -26,18 +27,22 @@ from werkzeug.exceptions import (
 
 from flexmeasures.app import create as create_app
 from flexmeasures.auth.policy import (
+    ACCOUNT_DATA_INTEGRATOR_ROLE,
+    ACCOUNT_MEMBER_ROLE,
+    ACCOUNT_READER_ROLE,
     ADMIN_ROLE,
     ADMIN_READER_ROLE,
     CONSULTANCY_ACCOUNT_ROLE,
 )
-from flexmeasures.data.services.users import create_user
+from passlib.totp import TOTP
+from flexmeasures.data.models.audit_log import AuditLog
 from flexmeasures.data.models.generic_assets import GenericAssetType, GenericAsset
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.planning.utils import initialize_index
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
-from flexmeasures.data.models.user import User, Account, AccountRole
+from flexmeasures.data.models.user import User, Role, Account, AccountRole
 
-from flexmeasures.utils.time_utils import as_server_time
+from flexmeasures.utils.time_utils import as_server_time, server_now
 
 from flexmeasures import Asset
 
@@ -50,7 +55,7 @@ One application is made per test session.
 
 # Database
 
-Database recreation and cleanup can happen per test (use fresh_db) or per module (use db).
+The schema is created once per session (see get_test_schema); the tables are emptied per test (use fresh_db) or per module (use db).
 Having tests inside a module share a database makes those tests faster.
 Tests that use fresh_db should be put in a separate module to avoid clashing with the module scoped test db.
 For example:
@@ -92,26 +97,33 @@ def app():
     print("DONE WITH APP FIXTURE")
 
 
-@pytest.fixture(scope="module")
-def db(app):
-    """Fresh test db per module."""
-    with create_test_db(app) as test_db:
-        yield test_db
+# Authentication state that flask-login and flask-security cache on the app context's `g`.
+# The app fixture holds one app context open for the whole session, so anything left here is visible to later tests.
+# The keys must be cleared together: flask-security's request loader short-circuits on `fs_authn_via` and then returns `g._login_user` unguarded, so clearing only one of them makes the next token-authenticated request raise AttributeError.
+CACHED_AUTH_STATE_KEYS = ("_login_user", "fs_authn_via", "fs_paa", "csrf_valid")
 
 
-@pytest.fixture(scope="function")
-def fresh_db(app):
-    """Fresh test db per function."""
-    with create_test_db(app) as test_db:
-        yield test_db
+@pytest.fixture(autouse=True)
+def clear_flask_login_cache(app):
+    """Prevent cached authentication state from leaking between tests."""
+    yield
+    for key in CACHED_AUTH_STATE_KEYS:
+        g.pop(key, None)
 
 
-@contextmanager
-def create_test_db(app: Flask):
+test_schema_key = pytest.StashKey[SQLAlchemy]()
+
+
+def get_test_schema(app: Flask, request: pytest.FixtureRequest) -> SQLAlchemy:
+    """Create the database schema the first time a test session asks for it, and drop it when the session ends.
+
+    `db` and `fresh_db` empty its tables, which is cheaper than recreating the schema per module or per test.
+    This is a function rather than a session fixture of its own,
+    so that plugins which import only `db` and `fresh_db` from this module keep working.
     """
-    Provide a db object with the structure freshly created.
-    It cleans up before it starts and after it's done (drops everything).
-    """
+    if test_schema_key in request.config.stash:
+        return request.config.stash[test_schema_key]
+
     print("DB FIXTURE")
     # _db is a SQLAlchemy DB instance
     from flexmeasures.data import db as _db
@@ -121,18 +133,89 @@ def create_test_db(app: Flask):
         _db.drop_all()
         _db.create_all()
 
-    yield _db
+    def drop_test_schema():
+        print("DB FIXTURE CLEANUP")
+        with app.app_context():
+            # Explicitly close DB connection
+            _db.session.close()
+            _db.drop_all()
 
-    print("DB FIXTURE CLEANUP")
-    # Explicitly close DB connection
-    _db.session.close()
+    request.config.add_cleanup(drop_test_schema)
+    request.config.stash[test_schema_key] = _db
+    return _db
 
-    _db.drop_all()
+
+@pytest.fixture(scope="module")
+def db(app, request):
+    """Empty test db per module."""
+    return truncate_test_db(get_test_schema(app, request))
+
+
+@pytest.fixture(scope="function")
+def fresh_db(app, request):
+    """Empty test db per function."""
+    return truncate_test_db(get_test_schema(app, request))
+
+
+def truncate_test_db(_db: SQLAlchemy) -> SQLAlchemy:
+    """Empty all tables, restart their sequences and clear the session, so that the next test starts from a blank database."""
+    _db.session.rollback()
+    tables = ", ".join(
+        _db.engine.dialect.identifier_preparer.format_table(table)
+        for table in _db.metadata.sorted_tables
+    )
+    _db.session.execute(text(f"TRUNCATE {tables} RESTART IDENTITY CASCADE"))
+    _db.session.commit()
+    _db.session.expunge_all()
+    return _db
+
+
+@pytest.fixture(scope="function")
+def undo_new_rows(db):
+    """Delete the rows a test adds to the database its module shares, also when the test fails halfway.
+
+    Modules whose tests share one database (through `db`) and add rows to it can opt in with `pytestmark = pytest.mark.usefixtures("undo_new_rows")`.
+    A row is new if its id is higher than its table's highest id before the test.
+    Rows of tables without an id (such as beliefs and association tables) are deleted with the new rows they refer to.
+    Changes to existing rows are left for the test itself to undo.
+    """
+    tables_with_ids = [
+        table
+        for table in db.metadata.sorted_tables
+        if "id" in table.c
+        and table.c.id.primary_key
+        and isinstance(table.c.id.type, Integer)
+    ]
+    last_ids = {
+        table: db.session.scalar(select(func.max(table.c.id))) or 0
+        for table in tables_with_ids
+    }
+
+    yield
+
+    db.session.rollback()
+    for table in reversed(db.metadata.sorted_tables):
+        if table in last_ids:
+            new_rows = table.c.id > last_ids[table]
+        else:
+            references_to_new_rows = [
+                foreign_key.parent > last_ids[foreign_key.column.table]
+                for foreign_key in table.foreign_keys
+                if foreign_key.column.table in last_ids
+                and foreign_key.column.name == "id"
+            ]
+            if not references_to_new_rows:
+                continue
+            new_rows = or_(*references_to_new_rows)
+        db.session.execute(delete(table).where(new_rows))
+    db.session.commit()
 
 
 @pytest.fixture(scope="module")
 def setup_accounts(db) -> dict[str, Account]:
-    return create_test_accounts(db)
+    accounts = create_test_accounts(db)
+    db.session.commit()
+    return accounts
 
 
 @pytest.fixture(scope="function")
@@ -210,7 +293,9 @@ def create_test_accounts(db) -> dict[str, Account]:
 
 @pytest.fixture(scope="module")
 def setup_roles_users(db, setup_accounts) -> dict[str, User]:
-    return create_roles_users(db, setup_accounts)
+    users = create_roles_users(db, setup_accounts)
+    db.session.commit()
+    return users
 
 
 @pytest.fixture(scope="function")
@@ -220,10 +305,45 @@ def setup_roles_users_fresh_db(fresh_db, setup_accounts_fresh_db) -> dict[str, U
 
 def create_roles_users(db, test_accounts) -> dict[str, User]:
     """Create a minimal set of roles and users"""
+    user_datastore = SQLAlchemySessionUserDatastore(db.session, User, Role)
+    roles: dict[str, Role] = {}
     new_users: list[User] = []
+
+    def add_user(
+        username: str,
+        email: str,
+        account_name: str,
+        password: str,
+        user_roles: dict | None = None,
+    ) -> User:
+        """Like `flexmeasures.data.services.users.create_user`, without the flush and lookups per user that take most of the time; the audit log entries are added after one flush for all users."""
+        # Like create_user, give account-member unless a narrower home role is given.
+        role_specs = [user_roles] if user_roles else []
+        if not {spec["name"] for spec in role_specs} & {
+            ACCOUNT_READER_ROLE,
+            ACCOUNT_DATA_INTEGRATOR_ROLE,
+            ACCOUNT_MEMBER_ROLE,
+        }:
+            role_specs.insert(0, dict(name=ACCOUNT_MEMBER_ROLE))
+        user_role = []
+        for spec in role_specs:
+            if spec["name"] not in roles:
+                roles[spec["name"]] = user_datastore.create_role(**spec)
+            user_role.append(roles[spec["name"]])
+        user = user_datastore.create_user(
+            username=username,
+            email=email,
+            password=hash_password(password),
+            roles=user_role,
+            account=next(a for a in test_accounts.values() if a.name == account_name),
+            tf_totp_secret=TOTP.new().to_json(),
+        )
+        db.session.add(DataSource(user=user))
+        return user
+
     # 3 Prosumer users: 2 plain ones, 1 account admin
     new_users.append(
-        create_user(
+        add_user(
             username="Test Prosumer User",
             email="test_prosumer_user@seita.nl",
             account_name=test_accounts["Prosumer"].name,
@@ -233,7 +353,7 @@ def create_roles_users(db, test_accounts) -> dict[str, User]:
         )
     )
     new_users.append(
-        create_user(
+        add_user(
             username="Test Prosumer User 2",
             email="test_prosumer_user_2@seita.nl",
             account_name=test_accounts["Prosumer"].name,
@@ -242,7 +362,7 @@ def create_roles_users(db, test_accounts) -> dict[str, User]:
         )
     )
     new_users.append(
-        create_user(
+        add_user(
             username="Test Another Plain Prosumer User",
             email="test_prosumer_user_3@seita.nl",
             account_name=test_accounts["Prosumer"].name,
@@ -251,7 +371,7 @@ def create_roles_users(db, test_accounts) -> dict[str, User]:
     )
     # A user on an account without any special rights
     new_users.append(
-        create_user(
+        add_user(
             username="Test Dummy User",
             email="test_dummy_user_3@seita.nl",
             account_name=test_accounts["Dummy"].name,
@@ -260,7 +380,7 @@ def create_roles_users(db, test_accounts) -> dict[str, User]:
     )
     # Account admin on dummy account
     new_users.append(
-        create_user(
+        add_user(
             username="Test Dummy Account Admin",
             email="test_dummy_account_admin@seita.nl",
             account_name=test_accounts["Dummy"].name,
@@ -270,7 +390,7 @@ def create_roles_users(db, test_accounts) -> dict[str, User]:
     )
     # A supplier user
     new_users.append(
-        create_user(
+        add_user(
             username="Test Supplier User",
             email="test_supplier_user_4@seita.nl",
             account_name=test_accounts["Supplier"].name,
@@ -279,7 +399,7 @@ def create_roles_users(db, test_accounts) -> dict[str, User]:
     )
     # One platform admin
     new_users.append(
-        create_user(
+        add_user(
             username="Test Admin User",
             email="test_admin_user@seita.nl",
             account_name=test_accounts[
@@ -293,7 +413,7 @@ def create_roles_users(db, test_accounts) -> dict[str, User]:
     )
     # One platform admin reader
     new_users.append(
-        create_user(
+        add_user(
             username="Test Admin Reader User",
             email="test_admin_reader_user@seita.nl",
             account_name=test_accounts[
@@ -306,7 +426,7 @@ def create_roles_users(db, test_accounts) -> dict[str, User]:
         )
     )
     new_users.append(
-        create_user(
+        add_user(
             username="Test Consultant User",
             email="test_consultant@seita.nl",
             account_name=test_accounts["Consultancy"].name,
@@ -315,7 +435,7 @@ def create_roles_users(db, test_accounts) -> dict[str, User]:
         )
     )
     new_users.append(
-        create_user(
+        add_user(
             username="Test Consultant User without consultant role",
             email="test_consultancy_user_without_consultant_access@seita.nl",
             account_name=test_accounts["Consultancy"].name,
@@ -324,19 +444,32 @@ def create_roles_users(db, test_accounts) -> dict[str, User]:
     )
     # Consultancy client account user
     new_users.append(
-        create_user(
+        add_user(
             username="Test Consultancy Client User",
             email="test_consultant_client@seita.nl",
             account_name=test_accounts["ConsultancyClient"].name,
             password="testtest",
         )
     )
+    # one flush gives the users and accounts their ids for the audit log entries
+    db.session.flush()
+    for user in new_users:
+        db.session.add(
+            AuditLog(
+                event_datetime=server_now(),
+                event=f"User {user.username} created",
+                affected_user_id=user.id,
+                affected_account_id=user.account_id,
+            )
+        )
     return {user.username: user.id for user in new_users}
 
 
 @pytest.fixture(scope="module")
 def setup_markets(db) -> dict[str, Sensor]:
-    return create_test_markets(db)
+    markets = create_test_markets(db)
+    db.session.commit()
+    return markets
 
 
 @pytest.fixture(scope="function")
@@ -379,7 +512,9 @@ def create_test_markets(db) -> dict[str, Sensor]:
 
 @pytest.fixture(scope="module")
 def setup_sources(db) -> dict[str, DataSource]:
-    return create_sources(db)
+    sources = create_sources(db)
+    db.session.commit()
+    return sources
 
 
 @pytest.fixture(scope="function")
@@ -412,7 +547,11 @@ def setup_generic_assets(
     db, setup_generic_asset_types, setup_accounts
 ) -> dict[str, GenericAsset]:
     """Make some generic assets used throughout."""
-    return create_generic_assets(db, setup_generic_asset_types, setup_accounts)
+    generic_assets = create_generic_assets(
+        db, setup_generic_asset_types, setup_accounts
+    )
+    db.session.commit()
+    return generic_assets
 
 
 @pytest.fixture(scope="function")
@@ -463,7 +602,9 @@ def create_generic_assets(
 @pytest.fixture(scope="module")
 def setup_generic_asset_types(db) -> dict[str, GenericAssetType]:
     """Make some generic asset types used throughout."""
-    return create_generic_asset_types(db)
+    generic_asset_types = create_generic_asset_types(db)
+    db.session.commit()
+    return generic_asset_types
 
 
 @pytest.fixture(scope="function")
@@ -551,7 +692,6 @@ def create_assets(
             attributes=dict(
                 min_soc_in_mwh=0,
                 max_soc_in_mwh=0,
-                soc_in_mwh=0,
                 is_producer=True,
                 can_curtail=True,
             ),
@@ -651,7 +791,9 @@ def setup_beliefs(db, setup_markets, setup_sources) -> int:
 
     :returns: the number of beliefs set up
     """
-    return create_beliefs(db, setup_markets, setup_sources)
+    n_beliefs = create_beliefs(db, setup_markets, setup_sources)
+    db.session.commit()
+    return n_beliefs
 
 
 @pytest.fixture(scope="function")
@@ -737,7 +879,7 @@ def add_market_prices_common(
     time_slots = initialize_index(
         start=pd.Timestamp("2015-01-01").tz_localize("Europe/Amsterdam"),
         end=pd.Timestamp("2015-01-02").tz_localize("Europe/Amsterdam"),
-        resolution="1H",
+        resolution="1h",
     )
     seed(42)  # ensure same results over different test runs
     add_beliefs(
@@ -764,7 +906,7 @@ def add_market_prices_common(
     time_slots = initialize_index(
         start=pd.Timestamp("2015-01-02").tz_localize("Europe/Amsterdam"),
         end=pd.Timestamp("2015-01-03").tz_localize("Europe/Amsterdam"),
-        resolution="1H",
+        resolution="1h",
     )
     add_beliefs(
         db=db,
@@ -778,7 +920,7 @@ def add_market_prices_common(
     time_slots = initialize_index(
         start=pd.Timestamp("2015-01-03").tz_localize("Europe/Amsterdam"),
         end=pd.Timestamp("2015-01-04").tz_localize("Europe/Amsterdam"),
-        resolution="1H",
+        resolution="1h",
     )
 
     # consumption prices
@@ -803,7 +945,7 @@ def add_market_prices_common(
     time_slots = initialize_index(
         start=pd.Timestamp("2016-01-01").tz_localize("Europe/Amsterdam"),
         end=pd.Timestamp("2016-01-03").tz_localize("Europe/Amsterdam"),
-        resolution="1H",
+        resolution="1h",
     )
     values_today = [
         random() * (1 + np.sin(x * 2 * np.pi / 24)) for x in range(len(time_slots))
@@ -902,10 +1044,6 @@ def create_test_battery_kWh_assets(
         attributes={
             "max_soc_in_mwh": 5,
             "min_soc_in_mwh": 0,
-            # TODO: stop using the three soc_ attributes all together
-            "soc_in_mwh": 2.5,
-            "soc_datetime": "2015-01-01T00:00+01",
-            "soc_udi_event_id": 203,
             "soc-usage": "0 kW",
             "is_consumer": True,
             "is_producer": True,
@@ -936,7 +1074,9 @@ def create_test_battery_kWh_assets(
         ),
     )
 
-    db.session.add(test_battery_consumption_sensor, test_battery_inflexible_sensor)
+    db.session.add_all(
+        [test_battery_consumption_sensor, test_battery_inflexible_sensor]
+    )
 
     data_source = DataSource("source1")
 
@@ -1020,10 +1160,6 @@ def create_test_battery_assets(
         attributes={
             "max_soc_in_mwh": 5,
             "min_soc_in_mwh": 0,
-            # TODO: stop using the three soc_ attributes all together
-            "soc_in_mwh": 2.5,
-            "soc_datetime": "2015-01-01T00:00+01",
-            "soc_udi_event_id": 203,
             "soc-usage": "0 kW",
             "is_consumer": True,
             "is_producer": True,
@@ -1109,9 +1245,6 @@ def create_test_battery_assets(
         attributes=dict(
             max_soc_in_mwh=5,
             min_soc_in_mwh=0,
-            soc_in_mwh=2.5,
-            soc_datetime="2040-01-01T00:00+01",
-            soc_udi_event_id=203,
             is_consumer=True,
             is_producer=True,
             can_curtail=True,
@@ -1144,7 +1277,6 @@ def create_test_battery_assets(
         attributes=dict(
             max_soc_in_mwh=20,
             min_soc_in_mwh=0,
-            soc_in_mwh=2.0,
         ),
     )
     test_battery_dynamic_capacity_power_sensor = Sensor(
@@ -1175,9 +1307,6 @@ def create_test_battery_assets(
         attributes=dict(
             max_soc_in_mwh=0.01,
             min_soc_in_mwh=0,
-            soc_in_mwh=0.005,
-            soc_datetime="2040-01-01T00:00+01",
-            soc_udi_event_id=203,
             is_consumer=True,
             is_producer=True,
             can_curtail=True,
@@ -1299,9 +1428,6 @@ def create_charging_station_assets(
         attributes=dict(
             max_soc_in_mwh=5,
             min_soc_in_mwh=0,
-            soc_in_mwh=2.5,
-            soc_datetime="2015-01-01T00:00+01",
-            soc_udi_event_id=203,
             is_consumer=True,
             is_producer=False,
             can_curtail=True,
@@ -1336,9 +1462,6 @@ def create_charging_station_assets(
         attributes=dict(
             max_soc_in_mwh=5,
             min_soc_in_mwh=0,
-            soc_in_mwh=2.5,
-            soc_datetime="2015-01-01T00:00+01",
-            soc_udi_event_id=203,
             is_consumer=True,
             is_producer=True,
             can_curtail=True,
@@ -1553,6 +1676,13 @@ def error_endpoints(app):
                 raise Unauthorized("Unauthorized Test Message")
             if request.args.get("type") == "forbidden":
                 raise Forbidden("Forbidden Test Message")
+            if request.args.get("type") == "database_error":
+                # Not an HTTPException, and its code ("f405") is not an HTTP status.
+                raise ProgrammingError(
+                    "SELECT secret FROM account WHERE id = %(id)s",
+                    {"id": "5"},
+                    Exception("operator does not exist: integer = character varying"),
+                )
         return jsonify({"message": "Nothing bad happened."}), 200
 
     @app.route("/protected-endpoint-only-for-admins")
@@ -2134,3 +2264,183 @@ def freeze_server_now():
                 setattr(module, "server_now", original_server_now)
             except Exception:
                 pass
+
+
+@pytest.fixture
+def charge_hub_fresh_db(fresh_db, setup_accounts_fresh_db) -> dict[str, Sensor]:
+    """A site with a charge point, owned by the Prosumer organisation, whose dashboard has the graphs a site with charge points gets.
+
+    One belief per sensor (on 1 January 2015), so chart data shows which sensors were loaded.
+    The departure sensor is also in a graph of its own,
+    to check that the default chart keeps a session sensor it draws elsewhere.
+    The Prices graph also holds a price sensor of another organisation's (non-public) asset,
+    which the site's dashboard may not show, so its data should never be loaded or drawn.
+
+    :returns: the site's sensors, by name (without the other organisation's sensor).
+    """
+    from flexmeasures.data.models.charts.chart_types import (
+        CHARGE_POINT_ASSET_TYPE_NAME,
+    )
+
+    site_type = GenericAssetType(name="test_site_type_for_chart_sensors")
+    charge_point_type = fresh_db.session.scalar(
+        select(GenericAssetType).filter_by(name=CHARGE_POINT_ASSET_TYPE_NAME)
+    ) or GenericAssetType(name=CHARGE_POINT_ASSET_TYPE_NAME)
+    fresh_db.session.add_all([site_type, charge_point_type])
+    site = GenericAsset(
+        name="Test charge hub (chart sensors)",
+        generic_asset_type=site_type,
+        owner=setup_accounts_fresh_db["Prosumer"],
+    )
+    fresh_db.session.add(site)
+    fresh_db.session.add(
+        GenericAsset(
+            name="Test charge point (chart sensors)",
+            generic_asset_type=charge_point_type,
+            parent_asset=site,
+            owner=setup_accounts_fresh_db["Prosumer"],
+        )
+    )
+    other_site = GenericAsset(
+        name="Another organisation's site (chart sensors)",
+        generic_asset_type=site_type,
+        owner=setup_accounts_fresh_db["Supplier"],
+    )
+    fresh_db.session.add(other_site)
+    fresh_db.session.flush()
+
+    units = {
+        "charge points power": "kW",
+        "building power": "kW",
+        "consumption price": "EUR/MWh",
+        "temperature": "°C",
+        "arrival": "s",
+        "departure": "s",
+        "plug in": "s",
+    }
+    sensors = {
+        name: Sensor(
+            name=name,
+            unit=unit,
+            event_resolution=timedelta(minutes=15),
+            generic_asset=site,
+        )
+        for name, unit in units.items()
+    }
+    other_price = Sensor(
+        name="other organisation's price",
+        unit="EUR/MWh",
+        event_resolution=timedelta(minutes=15),
+        generic_asset=other_site,
+    )
+    fresh_db.session.add_all([*sensors.values(), other_price])
+    fresh_db.session.flush()
+
+    site.sensors_to_show = [
+        {
+            "title": "Power flow by type",
+            "sensors": [
+                sensors["charge points power"].id,
+                sensors["building power"].id,
+            ],
+        },
+        {
+            "title": "Prices",
+            "sensors": [sensors["consumption price"].id, other_price.id],
+        },
+        {"title": "Weather", "sensors": [sensors["temperature"].id]},
+        {"title": "Departures", "sensors": [sensors["departure"].id]},
+        {
+            "title": "Charge Point sessions",
+            "sensors": [
+                sensors["arrival"].id,
+                sensors["departure"].id,
+                sensors["plug in"].id,
+            ],
+        },
+    ]
+
+    source = DataSource(name="test script", type="demo script")
+    fresh_db.session.add(source)
+    fresh_db.session.flush()
+    for sensor in [*sensors.values(), other_price]:
+        fresh_db.session.add(
+            TimedBelief(
+                sensor=sensor,
+                event_start=datetime(2015, 1, 1, tzinfo=pytz.utc),
+                event_value=1.0,
+                belief_horizon=timedelta(0),
+                source=source,
+            )
+        )
+    fresh_db.session.commit()
+    return sensors
+
+
+@pytest.fixture
+def plugin_asset_chart_type(app):
+    """An asset chart type registered after the app was created, as a plugin would register one.
+
+    It draws the default chart, and applies to assets with charge points, so the picker offers it on a site with charge points only.
+    The registry is restored afterwards.
+    """
+    from flexmeasures.data.models.charts.belief_charts import (
+        chart_for_multiple_sensors,
+    )
+    from flexmeasures.data.models.charts.chart_types import (
+        ASSET_CHART_TYPES,
+        LEGACY_ASSET_CHART_TYPE_NAMES,
+        AssetChartType,
+        default_layout,
+        has_charge_points,
+        register_asset_chart_type,
+    )
+
+    chart_type = register_asset_chart_type(
+        AssetChartType(
+            name="test-plugin-chart",
+            label="Test plugin chart",
+            description="the default chart, registered by a test plugin",
+            applies_to=has_charge_points,
+            layout=default_layout,
+            builder=chart_for_multiple_sensors,
+            legacy_name="test_plugin_chart",
+        )
+    )
+    try:
+        yield chart_type
+    finally:
+        ASSET_CHART_TYPES.pop(chart_type.name, None)
+        LEGACY_ASSET_CHART_TYPE_NAMES.pop(chart_type.legacy_name, None)
+
+
+@pytest.fixture
+def plugin_sensor_chart_type(app):
+    """A sensor chart type registered after the app was created, as a plugin would register one.
+
+    It draws a bar chart, and applies to sensors named "power" only, so the sensor page offers it on those sensors only.
+    The registry is restored afterwards.
+    """
+    from flexmeasures.data.models.charts.belief_charts import bar_chart
+    from flexmeasures.data.models.charts.chart_types import (
+        LEGACY_SENSOR_CHART_TYPE_NAMES,
+        SENSOR_CHART_TYPES,
+        SensorChartType,
+        register_sensor_chart_type,
+    )
+
+    chart_type = register_sensor_chart_type(
+        SensorChartType(
+            name="test-plugin-sensor-chart",
+            label="Test plugin sensor chart",
+            description="a bar chart, registered by a test plugin",
+            applies_to=lambda sensor: sensor.name == "power",
+            builder=bar_chart,
+            legacy_name="test_plugin_sensor_chart",
+        )
+    )
+    try:
+        yield chart_type
+    finally:
+        SENSOR_CHART_TYPES.pop(chart_type.name, None)
+        LEGACY_SENSOR_CHART_TYPE_NAMES.pop(chart_type.legacy_name, None)

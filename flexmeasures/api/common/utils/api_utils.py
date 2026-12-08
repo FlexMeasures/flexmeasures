@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import dataclass
 import json
 import re
 from timely_beliefs.beliefs.classes import BeliefsDataFrame
@@ -8,11 +9,10 @@ from timely_beliefs.sensors.func_store import knowledge_horizons
 from typing import Sequence
 from datetime import timedelta
 
-from flask import current_app
-from redis.exceptions import ConnectionError as RedisConnectionError
+from flask import Response, current_app
+from redis.exceptions import ConnectionError as RedisConnectionError, RedisError
 from werkzeug.exceptions import Forbidden, Unauthorized
 from numpy import array
-from psycopg2.errors import UniqueViolation
 from rq import Queue, Worker
 from rq.job import Job
 from sqlalchemy import select
@@ -22,10 +22,18 @@ from flexmeasures.data import db
 from flexmeasures.data.models.audit_log import AssetAuditLog
 from flexmeasures.data.models.user import Account
 from flexmeasures.data.services.data_ingestion import (
+    BeliefReplacementNotAllowed,
     add_beliefs_to_db_and_enqueue_forecasting_jobs,
+    is_belief_replacement,
 )
 from flexmeasures.data.models.generic_assets import GenericAsset
+from flexmeasures.data.queries.generic_assets import asset_is_in_subtree
+from flexmeasures.data.services.automation_copies import (
+    copy_automations,
+    SkippedAutomation,
+)
 from flexmeasures.data.models.time_series import Sensor
+from flexmeasures.data.services.job_map import NoRedisConfigured
 from flexmeasures.data.utils import (
     SAVE_TO_DB_SUCCESS,
     SAVE_TO_DB_SUCCESS_BUT_NOTHING_NEW,
@@ -136,15 +144,21 @@ def process_sensor_data_ingestion(
     upload_data: dict | None = None,
     forecasting_jobs: list[Job] | None = None,
     save_changed_beliefs_only: bool = True,
+    force_synchronous: bool = False,
 ) -> ResponseTuple:
     """Process sensor data ingestion asynchronously when possible.
 
     If an ingestion queue with connected workers is available, enqueue a background
-    job and return ``202 Accepted``. Otherwise, process the data synchronously and
-    return the resulting ingestion response.
+    job and return ``202 Accepted``. If no worker is available, process the data
+    synchronously and return the resulting ingestion response. As a compatibility
+    exception, callers can force synchronous processing for compatibility purposes.
     """
     ingestion_queue = current_app.queues.get("ingestion")
-    if ingestion_queue is None:
+    if force_synchronous:
+        current_app.logger.info(
+            "Processing sensor data directly as requested by caller."
+        )
+    elif ingestion_queue is None:
         current_app.logger.warning(
             "No ingestion queue configured. Processing sensor data directly."
         )
@@ -182,6 +196,23 @@ def process_sensor_data_ingestion(
                 error,
             )
         else:
+            # Index the job under its sensor, so the status page of the sensor's asset lists it.
+            # The job is queued already, so failing to index it only hides it from that page.
+            # Any Redis error counts, also one after the connection check, such as a failing write of the index.
+            try:
+                current_app.job_map.add(
+                    sensor_id,
+                    job.id,
+                    queue="ingestion",
+                    asset_or_sensor_type="sensor",
+                )
+            except (NoRedisConfigured, RedisError) as error:
+                current_app.logger.warning(
+                    "Unable to index ingestion job %s under sensor %s: %r.",
+                    job.id,
+                    sensor_id,
+                    error,
+                )
             return request_accepted_for_processing(
                 job.id,
                 "Sensor data has been accepted for processing.",
@@ -216,14 +247,17 @@ def catch_timed_belief_replacements(error: IntegrityError):
 
     Return a more informative message.
     """
-    if isinstance(error.orig, UniqueViolation) and "timed_belief_pkey" in str(
-        error.orig
-    ):
+    if is_belief_replacement(error):
         # Some beliefs represented replacements, which was forbidden
         return invalid_replacement()
 
     # Forward to our generic error handler
     return error_handling_router(error)
+
+
+def handle_belief_replacement_not_allowed(error: BeliefReplacementNotAllowed):
+    """Answer a refused replacement with the INVALID_REPLACEMENT response."""
+    return invalid_replacement()
 
 
 def get_accessible_accounts() -> list[Account]:
@@ -403,17 +437,47 @@ def _replace_sensor_refs(data, sensor_id_map: dict[int, int]):
     return data
 
 
+def _as_sensor_id(value) -> int | None:
+    """A sensor id given as an int or as a string of digits (as SensorIdField accepts it), or None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def _is_sensor_key(key) -> bool:
+    """``sensor``, and keys like the legacy ``consumption-price-sensor`` (as in flexmeasures.auth.loaders)."""
+    normalized_key = str(key).replace("_", "-")
+    return normalized_key == "sensor" or normalized_key.endswith("-sensor")
+
+
+def _is_sensors_key(key) -> bool:
+    """``sensors``, and keys like ``*-sensors`` (as in flexmeasures.auth.loaders)."""
+    normalized_key = str(key).replace("_", "-")
+    return normalized_key == "sensors" or normalized_key.endswith("-sensors")
+
+
 def _replace_sensor_refs_in_dict(data: dict, sensor_id_map: dict[int, int]):
-    """Handle the dict case for :func:`_replace_sensor_refs`."""
+    """Handle the dict case for :func:`_replace_sensor_refs`.
+
+    Sensor ids under ``sensor`` or ``*-sensor`` keys, and in lists under ``sensors`` or ``*-sensors`` keys,
+    are resolved whether they are given as ints or as strings of digits.
+    """
     result: dict = {}
     for key, value in data.items():
-        if key == "sensor" and isinstance(value, int):
-            resolved = _resolve_sensor_id(value, sensor_id_map)
+        sensor_id = _as_sensor_id(value) if _is_sensor_key(key) else None
+        if sensor_id is not None:
+            resolved = _resolve_sensor_id(sensor_id, sensor_id_map)
             if resolved is _REMOVED:
-                # Private external sensor: signal parent to drop this entry.
-                return _REMOVED
+                if key == "sensor":
+                    # Private external sensor: signal parent to drop this entry.
+                    return _REMOVED
+                continue  # e.g. a legacy "consumption-price-sensor" key: drop just this key
             result[key] = resolved
-        elif key == "sensors" and isinstance(value, list):
+        elif _is_sensors_key(key) and isinstance(value, list):
             result[key] = _replace_sensors_list(value, sensor_id_map)
         else:
             processed = _replace_sensor_refs(value, sensor_id_map)
@@ -427,10 +491,11 @@ def _replace_sensors_list(value: list, sensor_id_map: dict[int, int]) -> list:
     """Replace/filter integer IDs in a ``{"sensors": [...]}`` list."""
     new_list = []
     for v in value:
-        if not isinstance(v, int):
+        sensor_id = _as_sensor_id(v)
+        if sensor_id is None:
             new_list.append(v)
             continue
-        resolved = _resolve_sensor_id(v, sensor_id_map)
+        resolved = _resolve_sensor_id(sensor_id, sensor_id_map)
         if resolved is not _REMOVED:
             new_list.append(resolved)
         # else: private external sensor, skip
@@ -469,17 +534,68 @@ def _update_sensor_refs_in_subtree(
         _update_sensor_refs_in_subtree(child, sensor_id_map)
 
 
+def _check_copied_flex_config_references(
+    asset: GenericAsset,
+    destination_account_id: int | None,
+    copied_sensor_ids: set[int],
+) -> None:
+    """Check the sensors the copied flex-contexts and flex-models refer to, as storing them through the API would (E2).
+
+    Each reference must be to a copied sensor, a sensor in the destination account, or a public sensor
+    (any other reference is refused with a ValueError, as the destination account cannot read it).
+    The copying user needs create-children access (recording data) on output sensors that were not copied,
+    such as a public sensor.
+    """
+    from flexmeasures.auth.loaders import flex_config_sensor_references
+    from flexmeasures.data.services.data_generators import check_sensor_access
+    from flexmeasures.cli import is_running as running_as_cli
+
+    for field in ("flex_context", "flex_model"):
+        all_sensors, output_sensors = flex_config_sensor_references(
+            getattr(asset, field)
+        )
+        for sensor in all_sensors:
+            if sensor.id in copied_sensor_ids:
+                continue
+            sensor_account_id = sensor.generic_asset.account_id
+            if (
+                sensor_account_id is not None
+                and sensor_account_id != destination_account_id
+            ):
+                raise ValueError(
+                    f"The {field.replace('_', '-')} of asset {asset.id} refers to sensor {sensor.id},"
+                    " which the destination account cannot read."
+                )
+        if not running_as_cli():
+            check_sensor_access(
+                input_sensors=[],
+                output_sensors=[
+                    sensor
+                    for sensor in output_sensors
+                    if sensor.id not in copied_sensor_ids
+                ],
+            )
+
+    children = db.session.scalars(
+        select(GenericAsset).filter(GenericAsset.parent_asset_id == asset.id)
+    ).all()
+    for child in children:
+        _check_copied_flex_config_references(
+            child, destination_account_id, copied_sensor_ids
+        )
+
+
 def _copy_asset_subtree(
     source_asset: GenericAsset,
     destination_account_id: int | None,
     destination_parent_asset_id: int | None,
     asset_schema: AssetSchema,
     add_copy_suffix: bool,
-) -> tuple[GenericAsset, dict[int, int]]:
+) -> tuple[GenericAsset, dict[int, int], dict[int, int]]:
     """Recursively copy one asset and all descendants.
 
-    Returns a tuple of (copied_asset, sensor_id_map) where sensor_id_map maps
-    every original sensor ID in the entire subtree to the corresponding new ID.
+    Returns a tuple of (copied_asset, sensor_id_map, asset_id_map),
+    where each map takes every original ID in the entire subtree to the corresponding new ID.
     """
     asset_kwargs = asset_schema.dump(source_asset)
 
@@ -504,6 +620,7 @@ def _copy_asset_subtree(
     db.session.flush()
 
     sensor_id_map = _copy_direct_sensors(source_asset, copied_asset)
+    asset_id_map = {source_asset.id: copied_asset.id}
 
     source_children = db.session.scalars(
         select(GenericAsset)
@@ -511,7 +628,7 @@ def _copy_asset_subtree(
         .order_by(GenericAsset.id)
     ).all()
     for source_child in source_children:
-        _, child_sensor_map = _copy_asset_subtree(
+        _, child_sensor_map, child_asset_map = _copy_asset_subtree(
             source_asset=source_child,
             destination_account_id=destination_account_id,
             destination_parent_asset_id=copied_asset.id,
@@ -519,8 +636,9 @@ def _copy_asset_subtree(
             add_copy_suffix=False,
         )
         sensor_id_map.update(child_sensor_map)
+        asset_id_map.update(child_asset_map)
 
-    return copied_asset, sensor_id_map
+    return copied_asset, sensor_id_map, asset_id_map
 
 
 def _determine_copy_name(
@@ -570,28 +688,20 @@ def _determine_copy_name(
     return f"{source_name} (Copy {max_index + 1})"
 
 
-def _asset_is_in_subtree(root_asset_id: int, candidate_asset_id: int) -> bool:
-    """Return True if candidate_asset_id is root or a descendant of root_asset_id."""
-    current_asset_id = candidate_asset_id
-    visited: set[int] = set()
+@dataclass(frozen=True)
+class AssetCopy:
+    """The outcome of copying an asset subtree."""
 
-    while current_asset_id is not None and current_asset_id not in visited:
-        if current_asset_id == root_asset_id:
-            return True
-        visited.add(current_asset_id)
-        current_asset = db.session.get(GenericAsset, current_asset_id)
-        if current_asset is None:
-            return False
-        current_asset_id = current_asset.parent_asset_id
-
-    return False
+    asset: GenericAsset
+    skipped_automations: list[SkippedAutomation]
 
 
 def copy_asset(
     asset: GenericAsset,
     account=None,
     parent_asset=None,
-) -> GenericAsset:
+    execution_user_id: int | None = None,
+) -> AssetCopy:
     """
     Copy an asset subtree to a target account and/or under a target parent asset.
 
@@ -599,6 +709,7 @@ def copy_asset(
     - the selected asset
     - all descendant child assets (recursively)
     - all sensors directly attached to each copied asset
+    - all automations on each copied asset, left inactive (see `copy_automations`)
 
     Resolution rules:
 
@@ -611,6 +722,13 @@ def copy_asset(
     - If both are given, the copy belongs to the given account and is placed under
       the given parent. This allows creating a copy that belongs to a different
       account than its parent.
+
+    An automation that cannot be copied safely does not fail the copy:
+    it is skipped, and reported in the returned `AssetCopy`.
+
+    :param execution_user_id:   The user the copied automations run as (the user making the copy, if made through the API),
+                                whose permissions are checked again before each run. None leaves them without one,
+                                as automations created through the CLI are.
     """
     try:
         asset_schema = AssetSchema()
@@ -634,7 +752,7 @@ def copy_asset(
             target_account_id = int(account.id)
             target_parent_asset_id = int(parent_asset.id)
 
-        if target_parent_asset_id is not None and _asset_is_in_subtree(
+        if target_parent_asset_id is not None and asset_is_in_subtree(
             root_asset_id=asset.id,
             candidate_asset_id=target_parent_asset_id,
         ):
@@ -642,25 +760,52 @@ def copy_asset(
                 "Invalid copy target parent: cannot copy an asset to itself or any of its descendants."
             )
 
-        copied_root, sensor_id_map = _copy_asset_subtree(
+        copied_root, sensor_id_map, asset_id_map = _copy_asset_subtree(
             source_asset=asset,
             destination_account_id=target_account_id,
             destination_parent_asset_id=target_parent_asset_id,
             asset_schema=asset_schema,
             add_copy_suffix=True,
         )
-        if sensor_id_map:
-            _update_sensor_refs_in_subtree(copied_root, sensor_id_map)
-
-        AssetAuditLog.add_record(
-            copied_root,
-            (
-                f"Copied asset '{asset.name}': {asset.id} "
-                f"to '{copied_root.name}': {copied_root.id}"
-            ),
+        # Always remap: references to private sensors outside the copied subtree are dropped, also without copied sensors
+        _update_sensor_refs_in_subtree(copied_root, sensor_id_map)
+        _check_copied_flex_config_references(
+            copied_root, target_account_id, set(sensor_id_map.values())
         )
+
+        skipped_automations = copy_automations(
+            asset_id_map=asset_id_map,
+            sensor_id_map=sensor_id_map,
+            destination_account_id=target_account_id,
+            execution_user_id=execution_user_id,
+        )
+
+        audit_message = (
+            f"Copied asset '{asset.name}': {asset.id} "
+            f"to '{copied_root.name}': {copied_root.id}"
+        )
+        if skipped_automations:
+            audit_message += f". Skipped {len(skipped_automations)} automation(s), each recorded on its own."
+        AssetAuditLog.add_record(copied_root, audit_message)
+        # One record per skipped automation, as an audit event is truncated to 500 characters,
+        # and the reasons are the whole point of recording them.
+        for skipped in skipped_automations:
+            AssetAuditLog.add_record(
+                copied_root,
+                f"Did not copy automation '{skipped.name}' ({skipped.automation_id})"
+                f" of asset {skipped.asset_id}: {skipped.reason}",
+            )
         db.session.commit()
-        return copied_root
-    except Exception as e:
+        return AssetCopy(asset=copied_root, skipped_automations=skipped_automations)
+    except Exception:
         db.session.rollback()
-        raise e
+        raise
+
+
+def json_text_response(json_text: str) -> Response:
+    """Send an already serialized JSON string with the media type application/json.
+
+    Flask sends a str returned from a view as text/html,
+    so a browser opening the URL directly would render markup found in the JSON (for instance in a sensor name).
+    """
+    return current_app.response_class(json_text, mimetype="application/json")

@@ -10,10 +10,12 @@ import pytest
 from flexmeasures.utils.time_utils import (
     as_utc_isoformat,
     duration_isoformat,
+    exact_duration_str,
     server_now,
     naturalized_datetime_str,
     get_most_recent_clocktime_window,
     apply_offset_chain,
+    to_calendar_offset,
     to_utc_timestamp,
 )
 
@@ -76,8 +78,14 @@ def test_as_utc_isoformat(dt, expected):
     # there can be two results depending of today's date, due to humanize.
     # Monekypatching was too hard.
     [
-        (None, pd.Timestamp.utcnow(), "UTC", 3, "3 hours ago"),
-        (None, pd.Timestamp.utcnow().tz_convert("Asia/Seoul"), "UTC", 3, "3 hours ago"),
+        (None, pd.Timestamp.now("UTC"), "UTC", 3, "3 hours ago"),
+        (
+            None,
+            pd.Timestamp.now("UTC").tz_convert("Asia/Seoul"),
+            "UTC",
+            3,
+            "3 hours ago",
+        ),
         (None, datetime.now(timezone.utc), "UTC", 3, "3 hours ago"),
         (
             None,
@@ -229,6 +237,60 @@ def test_recent_clocktime_window_invalid_window():
             "DB",
             pd.Timestamp("2023-05-17", tz="Europe/Amsterdam"),
         ),
+        # Days are calendar days across DST transitions (in 2026, clocks go back on October 25th and forward on March 29th in Amsterdam).
+        (
+            pd.Timestamp("2026-10-24T00:12", tz="Europe/Amsterdam"),
+            "2D,DB",
+            pd.Timestamp("2026-10-26", tz="Europe/Amsterdam"),
+        ),
+        (
+            pd.Timestamp("2026-10-24T12:00", tz="Europe/Amsterdam"),
+            "1D",
+            pd.Timestamp("2026-10-25T12:00", tz="Europe/Amsterdam"),
+        ),
+        (
+            pd.Timestamp("2026-03-28T23:30", tz="Europe/Amsterdam"),
+            "1D,DB",
+            pd.Timestamp("2026-03-29", tz="Europe/Amsterdam"),
+        ),
+        # Where the same wall-clock time a day later does not exist or occurs twice, a day is exactly 24 hours.
+        (
+            pd.Timestamp("2026-03-28T02:30", tz="Europe/Amsterdam"),
+            "1D",
+            pd.Timestamp("2026-03-29T03:30", tz="Europe/Amsterdam"),
+        ),
+        (
+            pd.Timestamp("2026-03-30T02:30", tz="Europe/Amsterdam"),
+            "-1D",
+            pd.Timestamp("2026-03-29T01:30", tz="Europe/Amsterdam"),
+        ),
+        (
+            pd.Timestamp("2026-10-26T02:30", tz="Europe/Amsterdam"),
+            "-1D",
+            pd.Timestamp("2026-10-25T01:30", tz="UTC"),
+        ),
+        (
+            pd.Timestamp("2026-10-24T02:30", tz="Europe/Amsterdam"),
+            "1D",
+            pd.Timestamp("2026-10-25T00:30", tz="UTC"),
+        ),
+        # The hour begins on both occurrences of the repeated hour.
+        (
+            pd.Timestamp("2026-10-25T00:40", tz="UTC").tz_convert("Europe/Amsterdam"),
+            "HB",
+            pd.Timestamp("2026-10-25T00:00", tz="UTC"),
+        ),
+        (
+            pd.Timestamp("2026-10-25T01:40", tz="UTC").tz_convert("Europe/Amsterdam"),
+            "HB",
+            pd.Timestamp("2026-10-25T01:00", tz="UTC"),
+        ),
+        # In Santiago, clocks go forward at midnight, so that day begins at 01:00.
+        (
+            pd.Timestamp("2026-09-06T12:00", tz="America/Santiago"),
+            "DB",
+            pd.Timestamp("2026-09-06T01:00", tz="America/Santiago"),
+        ),
     ],
 )
 def test_apply_offset_chain(
@@ -255,3 +317,84 @@ def test_to_utc_timestamp(input_value, expected_output):
         assert result is None
     else:
         assert result == pytest.approx(expected_output)
+
+
+@pytest.mark.parametrize(
+    "duration, expected",
+    [
+        (timedelta(hours=6), "6 hours"),
+        (timedelta(hours=1), "1 hour"),
+        (timedelta(minutes=90), "90 minutes"),
+        (timedelta(minutes=1), "1 minute"),
+        (timedelta(days=1), "24 hours"),
+    ],
+)
+def test_exact_duration_str(duration: timedelta, expected: str):
+    assert exact_duration_str(duration) == expected
+
+
+def test_with_epoch_milliseconds_writes_the_json_that_pandas_2_wrote():
+    """Datetimes and timedeltas become milliseconds (truncated toward zero), missing values become null, and pandas does not warn."""
+    import json
+    import warnings
+
+    from flexmeasures.utils.time_utils import with_epoch_milliseconds
+
+    df = pd.DataFrame(
+        {
+            "start": pd.to_datetime(
+                ["2026-10-25 02:30+02:00", None, "2026-01-01 00:00:00.123456+01:00"],
+                utc=True,
+                format="ISO8601",
+            ).tz_convert("Europe/Amsterdam"),
+            "naive": pd.to_datetime(["2026-01-01", "2026-01-02", None]),
+            "horizon": pd.to_timedelta(["1h", None, "-1500us"]),
+            "value": [1.5, None, 3.0],
+        }
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        records = json.loads(with_epoch_milliseconds(df).to_json(orient="records"))
+    assert records == [
+        {
+            "start": 1792888200000,
+            "naive": 1767225600000,
+            "horizon": 3600000,
+            "value": 1.5,
+        },
+        {"start": None, "naive": 1767312000000, "horizon": None, "value": None},
+        {"start": 1767222000123, "naive": None, "horizon": -1, "value": 3.0},
+    ]
+
+
+@pytest.mark.parametrize(
+    "resolution, offset",
+    [
+        # Whole days count as calendar days, as on pandas 2, also when the duration was meant as absolute (PT24H)
+        (timedelta(days=1), pd.offsets.Day(1)),
+        (timedelta(hours=24), pd.offsets.Day(1)),
+        (timedelta(days=2), pd.offsets.Day(2)),
+        (timedelta(days=7), pd.offsets.Day(7)),
+        ("1D", pd.offsets.Day(1)),
+        # Other resolutions keep a fixed duration
+        (timedelta(minutes=15), pd.offsets.Minute(15)),
+        (timedelta(hours=25), pd.offsets.Hour(25)),
+        ("15min", pd.offsets.Minute(15)),
+        # Offsets pass through
+        (pd.offsets.Day(1), pd.offsets.Day(1)),
+        (pd.offsets.MonthBegin(1), pd.offsets.MonthBegin(1)),
+    ],
+)
+def test_to_calendar_offset(resolution, offset):
+    assert to_calendar_offset(resolution) == offset
+
+
+def test_to_calendar_offset_steps_by_local_midnights_across_dst():
+    """Daily steps land on local midnights after DST ends, as they did on pandas 2."""
+    index = pd.date_range(
+        "2025-10-25",
+        periods=4,
+        freq=to_calendar_offset(timedelta(days=1)),
+        tz="Europe/Amsterdam",
+    )
+    assert all(t.hour == 0 for t in index)

@@ -5,6 +5,7 @@ Utils for FlexMeasures CLI
 from __future__ import annotations
 
 import ast
+import logging
 from typing import Any
 from datetime import datetime, timedelta
 
@@ -17,6 +18,10 @@ from click_default_group import DefaultGroup
 from marshmallow import fields
 
 from flexmeasures.data.schemas.utils import MarshmallowClickMixin
+from flexmeasures.data.services.plan_quotas import (
+    PLAN_QUOTA_CHANGE_EFFECT,
+    PlanQuotaExceeded,
+)
 from flexmeasures.utils.time_utils import get_most_recent_hour, get_timezone
 from flexmeasures.utils.validation_utils import (
     validate_color_hex,
@@ -37,6 +42,75 @@ class MsgStyle(object):
     SUCCESS: dict[str, Any] = {"fg": "green"}
     WARN: dict[str, Any] = {"fg": "yellow"}
     ERROR: dict[str, Any] = {"fg": "red"}
+
+
+def warn_plan_quota_restrictions(*, editing: bool) -> None:
+    """Explain the effect of assigning or tightening a plan's quotas."""
+    prefix = (
+        "Tightening this plan affects organisations already on it immediately."
+        if editing
+        else "Assigning this plan can put an organisation at or above its quotas."
+    )
+    click.secho(
+        f"Warning: {prefix} {PLAN_QUOTA_CHANGE_EFFECT}",
+        **MsgStyle.WARN,
+    )
+
+
+class LogsClickExceptions:
+    """Mixin that logs a Click error before Click reports it on stderr.
+
+    Click writes usage errors to stderr only, so a cron job that captures just the log file records nothing about why a command failed.
+    A single line goes to the app logger instead, which reaches the handlers the host has configured.
+    The exception is re-raised untouched, so Click's own output and its exit code are unchanged.
+
+    One line, rather than the usage block Click prints, keeps a command that fails on every run from filling the log.
+    """
+
+    def _log_click_exception(self, ctx: click.Context, exc: click.ClickException):
+        # A command's error passes through its group on the way out, so each exception is logged by the first handler to see it, and skipped by the rest.
+        if getattr(exc, "_flexmeasures_logged", False):
+            return
+        exc._flexmeasures_logged = True  # type: ignore[attr-defined]
+
+        from flask import current_app, has_app_context
+
+        logger = (
+            current_app.logger if has_app_context() else logging.getLogger(__name__)
+        )
+        # An error raised while resolving a subcommand names that subcommand's context, which is the path worth reporting.
+        error_ctx = getattr(exc, "ctx", None) or ctx
+        logger.error(
+            "Click error in `%s`: %s",
+            error_ctx.command_path,
+            exc.format_message(),
+        )
+
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        try:
+            return super().parse_args(ctx, args)  # type: ignore[misc]
+        except click.ClickException as exc:
+            self._log_click_exception(ctx, exc)
+            raise
+
+    def invoke(self, ctx: click.Context):
+        try:
+            return super().invoke(ctx)  # type: ignore[misc]
+        except PlanQuotaExceeded as exc:
+            error = click.ClickException(str(exc))
+            self._log_click_exception(ctx, error)
+            raise error from exc
+        except click.ClickException as exc:
+            self._log_click_exception(ctx, exc)
+            raise
+
+
+class LoggedClickExceptionGroup(LogsClickExceptions, click.Group):
+    """A group whose own errors, and those of every command in it, are logged before Click reports them.
+
+    A command's error passes through its group on the way out, so putting this on the group covers every command in it,
+    including the ones that pass a ``cls`` of their own, and any group nested inside it.
+    """
 
 
 class DeprecatedOption(click.Option):
@@ -230,6 +304,26 @@ def validate_unique(ctx, param, value):
         if len(value) != len(set(value)):
             raise click.BadParameter("Values must be unique.")
     return value
+
+
+def assemble_automation_dependencies(
+    depends_on: tuple, allow_failure_of: tuple
+) -> list[dict[str, Any]]:
+    """Combine the automations given with --depends-on and --allow-failure-of into the dependencies an automation is given.
+
+    :raises click.UsageError: if --allow-failure-of names an automation that --depends-on does not.
+    """
+    upstream_ids = {upstream.id for upstream in depends_on}
+    stray_ids = sorted({upstream.id for upstream in allow_failure_of} - upstream_ids)
+    if stray_ids:
+        raise click.UsageError(
+            f"--allow-failure-of names {'automation' if len(stray_ids) == 1 else 'automations'} {', '.join(map(str, stray_ids))}, which --depends-on does not."
+        )
+    allowed_ids = {upstream.id for upstream in allow_failure_of}
+    return [
+        {"upstream": upstream, "allow_failure": upstream.id in allowed_ids}
+        for upstream in depends_on
+    ]
 
 
 def abort(message: str):
@@ -502,11 +596,26 @@ def split_commas(ctx, param, value):
     return list(set([x.strip() for x in result if x.strip()]))
 
 
-def add_cli_options_from_schema(schema):
-    """Decorator to add CLI options based on a Marshmallow schema's fields."""
+def add_cli_options_from_schema(
+    schema,
+    *,
+    hidden: bool = False,
+    force_optional: bool = False,
+    exclude: tuple[str, ...] = (),
+):
+    """Decorator to add CLI options based on a Marshmallow schema's fields.
+
+    Set hidden to keep the options out of the command's help text, which is useful for a command whose help should focus on its own options,
+    while still accepting the schema's options.
+    Set force_optional to let a field that the schema requires be omitted on the command line,
+    so it can be supplied by another route (such as a parameters file) and be validated by the schema itself.
+    Set exclude to leave out the fields with these names, such as a field the command declares an option for itself.
+    """
 
     def decorator(command):
         for field_name, field in reversed(schema.fields.items()):
+            if field_name in exclude:
+                continue
             cli = field.metadata.get("cli")
             if not cli:
                 continue
@@ -528,9 +637,11 @@ def add_cli_options_from_schema(schema):
 
             kwargs = {
                 "help": help_text,
-                "required": field.required,
+                "required": field.required and not force_optional,
                 # "default": field.load_default,
             }
+            if hidden:
+                kwargs["hidden"] = True
 
             if cli.get("is_flag"):
                 kwargs["is_flag"] = True

@@ -17,6 +17,27 @@ from flexmeasures.data.queries.utils import (
 from flexmeasures.utils.flexmeasures_inflection import pluralize
 
 
+def asset_and_ancestor_ids(asset_id: int | None) -> list[int]:
+    """List the given asset and all of its ancestors, nearest first.
+
+    Walks up the tree one asset at a time, so keep the number of calls low on hot paths.
+    A cycle in the tree (which should not occur) stops the walk rather than looping forever.
+    """
+    asset_ids: list[int] = []
+    while asset_id is not None and asset_id not in asset_ids:
+        asset_ids.append(asset_id)
+        asset = db.session.get(GenericAsset, asset_id)
+        if asset is None:
+            break
+        asset_id = asset.parent_asset_id
+    return asset_ids
+
+
+def asset_is_in_subtree(root_asset_id: int, candidate_asset_id: int) -> bool:
+    """Return whether an asset is the given root or one of its descendants."""
+    return root_asset_id in asset_and_ancestor_ids(candidate_asset_id)
+
+
 def query_assets_by_type(
     type_names: list[str] | str,
     account_id: int | None = None,
@@ -52,10 +73,9 @@ def get_location_queries(
     Like get_asset_group_queries, the values in the returned dict still need an executive call, like all(), count() or first(). Note that this function will still load and inspect assets to do its job.
 
     The Charge Points are named on the basis of the first EVSE in their list,
-    using either the whole EVSE name or that part that comes before a " -" delimiter. For example:
-    If:
+    using either the whole EVSE name or that part that comes before a " -" delimiter. For example, if:
         evse_name = "Seoul Hilton - charger 1"
-    Then:
+    then:
         charge_point_name = "Seoul Hilton (Charge Point)"
 
     A Charge Point is a special case. If all assets on a location are of type EVSE,
@@ -181,6 +201,18 @@ def query_assets_by_search_terms(
     sort_by: str | None = None,
     sort_dir: str | None = None,
 ) -> Select:
+    """Build an asset query with optional search terms and deterministic ordering.
+
+    Append ascending asset ID as a tie-breaker when sorting by a supported field;
+    order by ascending asset ID if either sorting argument is omitted or ``sort_by`` is unsupported.
+    This gives a total order for stable LIMIT/OFFSET pagination while the result set is unchanged.
+
+    :param search_terms:     Terms matched against asset names, asset types, account names, or numeric asset ID prefixes; None disables searching.
+    :param filter_statement: Additional filter applied to the selected assets.
+    :param sort_by:          Sort field: ``id``, ``name``, ``owner``, or ``asset_type``.
+    :param sort_dir:         Sort direction: ``asc`` or ``desc``.
+    :returns:                A SQLAlchemy ``Select`` statement with deterministic ordering.
+    """
     select_statement = select(GenericAsset)
 
     # Sorting by "owner" uses a correlated scalar subquery (rather than a join)
@@ -192,17 +224,27 @@ def query_assets_by_search_terms(
         .correlate(GenericAsset)
         .scalar_subquery()
     )
+    asset_type_name = (
+        select(GenericAssetType.name)
+        .where(GenericAssetType.id == GenericAsset.generic_asset_type_id)
+        .correlate(GenericAsset)
+        .scalar_subquery()
+    )
     valid_sort_columns = {
         "id": GenericAsset.id,
         "name": GenericAsset.name,
         "owner": account_name_subquery,
+        "asset_type": asset_type_name,
     }
 
     # Initialize base query
     query = select_statement
 
     def asset_term_filters(term: str, include_account: bool = True):
-        filters = [GenericAsset.name.ilike(f"%{term}%")]
+        filters = [
+            GenericAsset.name.ilike(f"%{term}%"),
+            asset_type_name.ilike(f"%{term}%"),
+        ]
         if include_account:
             filters.append(Account.name.ilike(f"%{term}%"))
         if term.isdecimal():
@@ -248,16 +290,30 @@ def query_assets_by_search_terms(
                     .correlate(asset_alias)
                     .scalar_subquery()
                 )
+            elif sort_by == "asset_type":
+                order_by_column = (
+                    select(GenericAssetType.name)
+                    .where(GenericAssetType.id == asset_alias.generic_asset_type_id)
+                    .correlate(asset_alias)
+                    .scalar_subquery()
+                )
             elif sort_by in valid_sort_columns:
                 order_by_column = getattr(asset_alias, sort_by)
             else:
                 order_by_column = None
             if order_by_column is not None:
                 query = query.order_by(
-                    order_by_column.asc()
-                    if sort_dir == "asc"
-                    else order_by_column.desc()
+                    (
+                        order_by_column.asc()
+                        if sort_dir == "asc"
+                        else order_by_column.desc()
+                    ),
+                    asset_alias.id,
                 )
+            else:
+                query = query.order_by(asset_alias.id)
+        else:
+            query = query.order_by(asset_alias.id)
 
     else:
         query = query.where(filter_statement)
@@ -269,11 +325,18 @@ def query_assets_by_search_terms(
                     if sort_dir == "asc"
                     else valid_sort_columns[sort_by].desc()
                 )
-                query = query.order_by(order_by_clause)
+                query = query.order_by(
+                    order_by_clause,
+                    GenericAsset.id,
+                )
+            else:
+                query = query.order_by(GenericAsset.id)
+        else:
+            query = query.order_by(GenericAsset.id)
     return query
 
 
-def descendants_cte(root_asset_id: int, max_depth: int):
+def descendants_cte(root_asset_id: int, max_depth: int | None):
     """
     Build a recursive Common Table Expression (CTE) selecting all descendant assets of a given root asset.
 
@@ -287,6 +350,7 @@ def descendants_cte(root_asset_id: int, max_depth: int):
     -   Combining hierarchy constraints with search, sorting, or pagination
 
     :param root_asset_id:   ID of the asset that acts as the root of the subtree.
+    :param max_depth:       How many levels below the root to include, or None for all of them.
     :returns:               A recursive SQLAlchemy CTE yielding asset IDs and parent IDs for the entire subtree.
     """
     asset = GenericAsset.__table__

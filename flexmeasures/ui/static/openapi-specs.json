@@ -7,7 +7,7 @@
     },
     "termsOfService": null,
     "title": "FlexMeasures",
-    "version": "1.0.0"
+    "version": "1.2.0"
   },
   "externalDocs": {
     "description": "FlexMeasures runs on the open source FlexMeasures technology. Read the docs here.",
@@ -17,7 +17,7 @@
     "/api/requestAuthToken": {
       "post": {
         "summary": "Obtain a fresh authentication access token.",
-        "description": "Retrieve a short-lived authentication token using email and password. The lifetime of this token depends on the current system setting\nSECURITY_TOKEN_MAX_AGE.\n",
+        "description": "Retrieve a short-lived authentication token using email and password. The lifetime of this token depends on the current system setting\nSECURITY_TOKEN_MAX_AGE.\n\nOn servers with two-factor authentication (SECURITY_TWO_FACTOR), users who log in with a second factor\ncannot get a token with their password alone: they log in first (completing the second factor),\nand then call this endpoint from that session. Hosts can allow password-only tokens again with\nFLEXMEASURES_ALLOW_PASSWORD_TOKENS_WITH_2FA.\n\nThe password is required also when the request comes from a logged-in session. Deactivated users get no token.\n",
         "requestBody": {
           "required": true,
           "content": {
@@ -36,9 +36,13 @@
                 "schema": {
                   "type": "object",
                   "properties": {
-                    "authentication_token": {
+                    "auth_token": {
                       "type": "string",
-                      "description": "Short-lived authentication token, which can be used in request headers using `{\"Authorization\": authentication_token}`.\n"
+                      "description": "Short-lived authentication token, which can be used in request headers using `{\"Authorization\": auth_token}`.\n"
+                    },
+                    "user_id": {
+                      "type": "integer",
+                      "description": "The ID of the authenticated user."
                     }
                   }
                 }
@@ -221,6 +225,9 @@
           "403": {
             "description": "INVALID_SENDER"
           },
+          "404": {
+            "description": "NOT_FOUND"
+          },
           "422": {
             "description": "UNPROCESSABLE_ENTITY"
           },
@@ -315,10 +322,141 @@
         ]
       }
     },
+    "/api/v3_0/sensors/{id}/annotations": {
+      "delete": {
+        "summary": "Delete sensor annotations",
+        "description": "This endpoint deletes the annotations of a sensor. Optionally, filter by source, start time and/or end time. Only annotations that lie entirely between the start and end times are deleted. An annotation that is also registered on another sensor, an asset or an account is only removed from this sensor.\n",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "schema": {
+              "type": "integer"
+            },
+            "required": true
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeleteSensorAnnotations"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "PROCESSED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    },
+                    "deleted": {
+                      "type": "integer",
+                      "description": "The number of annotations removed from the sensor."
+                    }
+                  }
+                },
+                "example": {
+                  "message": "Deleted 2 annotations.",
+                  "deleted": 2
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "INVALID_REQUEST, REQUIRED_INFO_MISSING, UNEXPECTED_PARAMS"
+          },
+          "401": {
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "description": "INVALID_SENDER"
+          },
+          "422": {
+            "description": "UNPROCESSABLE_ENTITY"
+          },
+          "429": {
+            "description": "TOO_MANY_REQUESTS - You called the API more often than your rate limit allows. Wait for as long as the Retry-After header says, then try again."
+          }
+        },
+        "tags": [
+          "Sensors",
+          "Annotations"
+        ]
+      },
+      "post": {
+        "summary": "Creates a new sensor annotation.",
+        "description": "This endpoint creates a new <a href=\"/ui/static/documentation/html/search.html?q=annotation\" target=\"_blank\" rel=\"noopener noreferrer\">annotation</a> on a sensor.\n",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The ID of the sensor to register the annotation on.",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnnotationSchema"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "201": {
+            "description": "PROCESSED"
+          },
+          "400": {
+            "description": "INVALID_REQUEST"
+          },
+          "401": {
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "description": "INVALID_SENDER"
+          },
+          "422": {
+            "description": "UNPROCESSABLE_ENTITY"
+          },
+          "429": {
+            "description": "TOO_MANY_REQUESTS - You called the API more often than your rate limit allows. Wait for as long as the Retry-After header says, then try again."
+          }
+        },
+        "tags": [
+          "Sensors",
+          "Annotations"
+        ]
+      }
+    },
     "/api/v3_0/sensors/{id}/data": {
       "delete": {
         "summary": "Delete sensor data",
-        "description": "This endpoint deletes data for a sensor. Optionally, filter by source, start time and/or until time. A missing source means all sources are deleted.\n",
+        "description": "This endpoint deletes data for a sensor. Optionally, filter by source, start time and/or end time. A missing source means all sources are deleted.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -816,6 +954,33 @@
                       "type": "string",
                       "description": "Unit of the schedule's values."
                     },
+                    "reaction": {
+                      "type": "array",
+                      "description": "Per-slot reaction rules, only present when the device's flex-model set <code>react</code> to true.\nEach object corresponds to one schedule value and describes how the device should react locally to a deviation at the connection.\nThe price kink is the bend in the cost of the connection as a function of its net power, at 0 kW where importing costs the consumption price and exporting earns only the lower production price, or at a capacity that binds; the plan sits there, so a deviation there is best absorbed by the device.\nThe client evaluates <code>setpoint = clip(p - react * (m_uncontrolled - reference), band)</code>, with <code>p</code> the scheduled value and <code>m_uncontrolled = meter - sum of the reacting devices' power</code>;\n<code>m_uncontrolled - reference</code> is the deviation from the balance point.\nAbsorbing a deviation costs the device energy that nothing in the rules makes up for, so a controller following the rules must trigger a new schedule after absorbing, once the state of charge has drifted by a set amount from the plan, and in any case before a target.\nOn a sensor coarser than the scheduling resolution, a slot whose sub-slot rules disagree, or whose value lies outside their band, gets react 0, the mean of the sub-slot references, and the value as its band.\nValues share the schedule's unit and sign convention, and every value is a finite number.\n",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "reference": {
+                            "type": "number",
+                            "description": "The uncontrolled power the plan is balanced against. Usually the uncontrolled forecast the plan assumed; where a device's operation modes make the plan miss the price kink, the balance point, being the forecast shifted by the plan's miss (the negative of the planned device power where the plan holds the connection at zero, the capacity minus the planned device power where a capacity binds)."
+                          },
+                          "react": {
+                            "type": "number",
+                            "description": "The share of the deviation from the balance point the device absorbs, from 0 (follow the plan) to 1 (absorb it one to one); 1 where the price kink is within the device's reach and its band is more than a single point. In a slot where the operation modes shape the plan, the deviation is non-zero even for a house exactly as forecast, and rounding the setpoint into the band brings it back to the plan. This version emits 0 or 1, shares in between are reserved for a later version."
+                          },
+                          "band": {
+                            "type": "array",
+                            "description": "The power ranges the device may move within during this slot, as [min, max] pairs, being every range the plan leaves feasible, narrowed by the device's state-of-charge limits, hard and soft alike.\nWhether and when the device changes mode is the controller's policy; a reacting device rounds a value in a hole between two ranges to the edge on the side of its current mode.\nOff the kink (the plan's connection power is not at the kink, the plan's miss is not shaped by operation modes, and no capacity binds), the band only extends from the plan to the side that absorbs deviations towards the kink,\nso the device absorbs deviations that would push the connection across the kink, and follows the plan against deviations that push it further away.\nA deviation away from the kink then leaves a residual outside the band, which a controller may treat as a reason to re-plan (an expected band exit, not a failed rule).\nA band of a single point gives react 0, and a device with react 0 gets the single range [p, p].\n",
+                            "items": {
+                              "type": "array",
+                              "items": {
+                                "type": "number"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
                     "status": {
                       "type": "string",
                       "enum": [
@@ -909,7 +1074,7 @@
     "/api/v3_0/sensors/{id}/stats": {
       "get": {
         "summary": "Get sensor stats",
-        "description": "This endpoint fetches sensor stats for all the historical data.",
+        "description": "This endpoint fetches sensor stats for all the historical data.\nStats are reported per data source that recorded data for this sensor.\nWhen more than one source recorded data, an extra \"All sources\" entry summarises them together.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -969,6 +1134,16 @@
                     "summary": "Successful response",
                     "description": "A successful response with sensor stats",
                     "value": {
+                      "All sources": {
+                        "First event start": "2015-06-02T10:00:00+00:00",
+                        "Last event end": "2015-10-03T10:00:00+00:00",
+                        "Last recorded": "2015-10-03T10:02:24+00:00",
+                        "Min value": 0.0,
+                        "Max value": 120.0,
+                        "Mean value": 55.0,
+                        "Sum over values": 1100.0,
+                        "Number of values": 20
+                      },
                       "some data source": {
                         "First event start": "2015-06-02T10:00:00+00:00",
                         "Last event end": "2015-10-02T10:00:00+00:00",
@@ -977,6 +1152,16 @@
                         "Max value": 100.0,
                         "Mean value": 50.0,
                         "Sum over values": 500.0,
+                        "Number of values": 10
+                      },
+                      "some other data source": {
+                        "First event start": "2015-07-02T10:00:00+00:00",
+                        "Last event end": "2015-10-03T10:00:00+00:00",
+                        "Last recorded": "2015-10-03T10:02:24+00:00",
+                        "Min value": 10.0,
+                        "Max value": 120.0,
+                        "Mean value": 60.0,
+                        "Sum over values": 600.0,
                         "Number of values": 10
                       }
                     }
@@ -1009,7 +1194,7 @@
     "/api/v3_0/sensors/{id}/status": {
       "get": {
         "summary": "Get sensor status",
-        "description": "This endpoint fetches the current status of data for the specified sensor.\nThe status includes information about the sensor data's status, staleness and resolution.\n",
+        "description": "This endpoint fetches the current status of data for the specified sensor.\nThe status includes information about the sensor data's status, staleness and resolution.\nData that is not stale may still be incomplete, in which case the status says what it leaves out (see the examples).\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -1023,6 +1208,15 @@
               "type": "integer"
             },
             "required": true
+          },
+          {
+            "in": "query",
+            "name": "asset",
+            "required": false,
+            "description": "ID of the asset whose status page the sensor is reported on.\nThis asset is not necessarily the asset that the sensor belongs to; it can also be an asset that refers to the sensor in its flex-context or in the sensors shown on its graphs page.\nIt only affects the reported relation between the sensor and the asset.\nDefaults to the asset that the sensor belongs to.\n",
+            "schema": {
+              "type": "integer"
+            }
           }
         ],
         "responses": {
@@ -1044,8 +1238,35 @@
                         "id": 64907,
                         "name": "temperature",
                         "resolution": "PT5M",
+                        "asset_id": 1,
                         "asset_name": "Building A",
                         "relation": "sensor belongs to this asset"
+                      }
+                    ]
+                  },
+                  "partial-aggregate": {
+                    "summary": "An aggregate leaving out a member",
+                    "description": "The status of a device group's aggregate, recorded by an `AggregatorReporter`, whose most recent aggregate old enough to count as stale left out the heat pump's meter, because it did not report.\n`missing-members` lists the sensors left out, and is left out itself where no member is missing.\n",
+                    "value": [
+                      {
+                        "staleness": "PT6M",
+                        "stale": false,
+                        "staleness_since": "2024-01-15T14:30:00+00:00",
+                        "reason": "most recent data is 6 minutes old, which is not more than 30 minutes old; the most recent aggregate old enough to count as stale leaves out 'Heat pump' / power (88754), which did not report",
+                        "source_type": "reporter",
+                        "id": 88750,
+                        "name": "power",
+                        "resolution": "PT15M",
+                        "asset_id": 12,
+                        "asset_name": "Street",
+                        "relation": "sensor belongs to this asset",
+                        "missing-members": [
+                          {
+                            "id": 88754,
+                            "name": "power",
+                            "asset-name": "Heat pump"
+                          }
+                        ]
                       }
                     ]
                   }
@@ -1080,7 +1301,7 @@
     "/api/v3_0/sensors": {
       "get": {
         "summary": "Get list of sensors",
-        "description": "This endpoint returns all accessible sensors.\nBy default, \"accessible sensors\" means all sensors in the same account as the current user (if they have read permission to the account).\n\nYou can also specify an `account` (an ID parameter), if the user has read access to that account. In this case, all assets under the\nspecified account will be retrieved, and the sensors associated with these assets will be returned.\n\nAlternatively, you can filter by asset hierarchy by providing the `asset` parameter (ID). When this is set, all sensors on the specified\nasset and its sub-assets are retrieved, provided the user has read access to the asset.\n\n> <strong>Note:</strong> You can't set both account and asset at the same time, you can only have one set. The only exception is if the asset being specified is\n> part of the account that was set, then we allow to see sensors under that asset but then ignore the account (account = None).\n\nFinally, you can use the `include_consultancy_clients` parameter to include sensors from accounts for which the current user account is a consultant.\nThis is only possible if the user has the role of a consultant.\n\nOnly admins can use this endpoint to fetch sensors from a different account (by using the `account` query parameter, legacy alias: `account_id`).\n\nThe `filter` parameter allows you to search for sensors by name, account name, asset name, or sensor ID prefix.\nThe `unit` parameter allows you to filter by unit.\n\nFor the pagination of the sensor list, you can use the `page` and `per-page` query parameters (legacy alias: `per_page`). If `page` is omitted,\nall accessible sensors are returned, without pagination. If `page` is provided, the response is paginated, using `per-page` (default 10) to\nspecify the number of records per page.\n",
+        "description": "This endpoint returns all accessible sensors.\nBy default, \"accessible sensors\" means all sensors in the same account as the current user (if they have read permission to the account).\n\nYou can also specify an `account` (an ID parameter), if the user has read access to that account. In this case, all assets under the\nspecified account will be retrieved, and the sensors associated with these assets will be returned.\n\nAlternatively, you can filter by asset hierarchy by providing the `asset` parameter (ID). When this is set, all sensors on the specified\nasset and its sub-assets are retrieved, provided the user has read access to the asset.\n\n> <strong>Note:</strong> You can't set both account and asset at the same time, you can only have one set. The only exception is if the asset being specified is\n> part of the account that was set, then we allow to see sensors under that asset but then ignore the account (account = None).\n\nFinally, you can use the `include_consultancy_clients` parameter to include sensors from accounts for which the current user account is a consultant.\nThis is only possible if the user has the role of a consultant.\n\nOnly admins can use this endpoint to fetch sensors from a different account (by using the `account` query parameter, legacy alias: `account_id`).\n\nThe `filter` parameter allows you to search for sensors by name, account name, asset name, or sensor ID prefix.\nThe `unit` parameter allows you to filter by unit.\nThe `compatible-unit` parameter returns only sensors whose unit converts to the given unit (for instance, `kW` also returns sensors in `MW` or `kWh`),\nand the `unit-dimension` parameter only those whose unit has the given dimension, such as `energy price`.\n\nFor the pagination of the sensor list, you can use the `page` and `per-page` query parameters (legacy alias: `per_page`). If `page` is omitted,\nall accessible sensors are returned, without pagination. If `page` is provided, the response is paginated, using `per-page` (default 10) to\nspecify the number of records per page.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -1152,6 +1373,24 @@
           {
             "in": "query",
             "name": "unit",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "compatible-unit",
+            "description": "Return only sensors whose unit converts to this unit: for instance, kW also returns sensors in MW or in kWh. A sensor without a unit counts as dimensionless.",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "unit-dimension",
+            "description": "Return only sensors whose unit has this dimension, such as power, energy, energy price, currency or percentage.",
             "schema": {
               "type": "string"
             },
@@ -1335,64 +1574,6 @@
         },
         "tags": [
           "Sensors"
-        ]
-      }
-    },
-    "/api/v3_0/sensors/{id}/annotations": {
-      "post": {
-        "summary": "Creates a new sensor annotation.",
-        "description": "This endpoint creates a new <a href=\"/ui/static/documentation/html/search.html?q=annotation\" target=\"_blank\" rel=\"noopener noreferrer\">annotation</a> on a sensor.\n",
-        "security": [
-          {
-            "ApiKeyAuth": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "description": "The ID of the sensor to register the annotation on.",
-            "required": true,
-            "schema": {
-              "type": "integer"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/AnnotationSchema"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "OK"
-          },
-          "201": {
-            "description": "PROCESSED"
-          },
-          "400": {
-            "description": "INVALID_REQUEST"
-          },
-          "401": {
-            "description": "UNAUTHORIZED"
-          },
-          "403": {
-            "description": "INVALID_SENDER"
-          },
-          "422": {
-            "description": "UNPROCESSABLE_ENTITY"
-          },
-          "429": {
-            "description": "TOO_MANY_REQUESTS - You called the API more often than your rate limit allows. Wait for as long as the Retry-After header says, then try again."
-          }
-        },
-        "tags": [
-          "Sensors",
-          "Annotations"
         ]
       }
     },
@@ -1690,7 +1871,7 @@
     "/api/v3_0/sensors/{id}/data/upload": {
       "post": {
         "summary": "Upload sensor data by file",
-        "description": "The file should have columns for a timestamp (event_start) and a value (event_value).\nThe timestamp should be in ISO 8601 format.\nThe value should be a numeric value.\n\nThe unit has to be convertible to the sensor's unit.\nThe resolution of the data has to match the sensor's required resolution, but\nFlexMeasures will attempt to resample compatible resolutions.\nThe list of values may include null values.\nThe request body is limited by FLEXMEASURES_MAX_SENSOR_DATA_INGESTION_BYTES\n(3 MiB by default).\n",
+        "description": "The file should have columns for a timestamp (event_start) and a value (event_value).\nThe timestamp should be in ISO 8601 format.\nThe value should be a numeric value.\n\nBy default, FlexMeasures records the data at the time of upload.\nSet belief-time-measured-instantly to record each value when its event ended,\nor set prior to record all values at that belief time (e.g. their original recording time, when moving historical data from another system).\n\nThe unit has to be convertible to the sensor's unit.\nThe resolution of the data has to match the sensor's required resolution, but\nFlexMeasures will attempt to resample compatible resolutions.\nThe list of values may include null values.\nThe request body is limited by FLEXMEASURES_MAX_SENSOR_DATA_INGESTION_BYTES\n(3 MiB by default).\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -1956,7 +2137,7 @@
       },
       "patch": {
         "summary": "Update an existing account.",
-        "description": "This endpoint updates the details for an existing account.\n\nIn the JSON body, sent in only the fields you want to update.\n\n<strong>Restrictions on Fields:</strong>\n- The <strong>id</strong> field is read-only and cannot be updated.\n- The <strong>consultancy_account_id</strong> field can be edited by admins. Non-admin users can only set it to their\n  own account, and only if their account has the Consultancy account role and they have\n  the consultant or account-admin user role.\n- The <strong>plan_id</strong> field can only be edited by admins, and cannot be set to a legacy plan.\n",
+        "description": "This endpoint updates the details for an existing account.\nThe account's account-admins, its consultants and admins may update it; its other users may only read it.\n\nIn the JSON body, sent in only the fields you want to update.\n\n<strong>Restrictions on Fields:</strong>\n- The <strong>id</strong> field is read-only and cannot be updated.\n- The <strong>consultancy_account_id</strong> field can be edited by admins. Non-admin users can only set it to their\n  own account, and only if their account has the Consultancy account role and they have\n  the consultant or account-admin user role.\n- The <strong>plan_id</strong> field can only be edited by admins, and cannot be set to a legacy plan.\n- The <strong>account_roles</strong> field can only be changed by admins.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -2475,7 +2656,7 @@
       },
       "patch": {
         "summary": "Update a user.",
-        "description": "This endpoint sets data for an existing user.\nIt has to be used by the user themselves, admins, consultant or account-admins (of the same account).\nAny subset of user fields can be sent.\nIf the user is not an (account-)admin, they can only edit a few of their own fields.\nUser role updates require explicit permission for every role being added or removed, generally by a user with a higher access level than the role being updated. Unsupported, unknown, or otherwise unresolved roles are denied.\n\nThe following fields are not allowed to be updated at all:\n- id\n- account_id\n",
+        "description": "This endpoint sets data for an existing user.\nIt has to be used by the user themselves, admins, consultant or account-admins (of the same account).\nAny subset of user fields can be sent.\nIf the user is not an (account-)admin, they can only edit a few of their own fields.\nUser role updates require explicit permission for every role being added or removed, generally by a user with a higher access level than the role being updated. Unsupported, unknown, or otherwise unresolved roles are denied.\nChanging another user's email address or active status requires having (or being allowed to add and remove) each of their roles,\nso an account-admin cannot change these fields of an admin. When the email address changes, the previous address is notified.\n\nThe following fields are not allowed to be updated at all:\n- id\n- account_id\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -2792,7 +2973,7 @@
     "/api/v3_0/users/{id}/password-reset": {
       "patch": {
         "summary": "Password reset",
-        "description": "Reset the user's password, and send them instructions on how to reset the password.\nThis endpoint is useful from a security standpoint, in case of worries the password might be compromised.\nIt sets the current password to something random, invalidates cookies and auth tokens,\nand also sends an email for resetting the password to the user.\n\nUsers can reset their own passwords. Only admins can use this endpoint to reset passwords of other users.\n",
+        "description": "Reset the user's password, and send them instructions on how to reset the password.\nThis endpoint is useful from a security standpoint, in case of worries the password might be compromised.\nIt sets the current password to something random, invalidates cookies and auth tokens,\nand also sends an email for resetting the password to the user.\n\nUsers can reset their own passwords. Only admins can use this endpoint to reset passwords of other users.\nResetting another user's password requires having (or being allowed to add and remove) each of their roles.\n",
         "parameters": [
           {
             "in": "path",
@@ -3089,7 +3270,7 @@
     "/api/v3_0/assets/{id}/copy": {
       "post": {
         "summary": "Copy an asset to a target account and/or parent.",
-        "description": "This endpoint creates a copy of an existing asset.\n\nThe asset copy will also have copies of child assets, including sensors and flex-configuration.\nNo beliefs will be copied.\n\nThe new asset can optionally be placed under a `target` account and/or `parent` asset.\n\nResolution rules:\n\n- If both `target` and `account` are omitted, the copy remains in the same account and keeps the same parent as the original.\n- If `account` is provided and `parent` is omitted, parent defaults to `null`.\n- If `parent` is provided and `account` is omitted, account is derived from that parent.\n- If both are provided, it is possible to assign the copied asset to a different account than the parent.\n",
+        "description": "This endpoint creates a copy of an existing asset.\n\nThe asset copy will also have copies of child assets, including sensors and flex-configuration.\nNo beliefs will be copied.\n\nAutomations on the copied assets are copied too, but start out inactive and with no run history,\nso they can be inspected and tested before they are switched on.\nAn automation that cannot be copied safely is skipped, and listed under `skipped-automations` with the reason;\nthe asset, its sensors and the other automations are still copied.\n\nThe new asset can optionally be placed under a `target` account and/or `parent` asset.\n\nResolution rules:\n\n- If both `target` and `account` are omitted, the copy remains in the same account and keeps the same parent as the original.\n- If `account` is provided and `parent` is omitted, parent defaults to `null`.\n- If `parent` is provided and `account` is omitted, account is derived from that parent.\n- If both are provided, it is possible to assign the copied asset to a different account than the parent.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -3132,8 +3313,16 @@
             "content": {
               "application/json": {
                 "example": {
-                  "message": "Successfully copied asset 10 to account 2.",
-                  "asset": 99
+                  "message": "Successfully copied asset 10 to account 2. 1 automation(s) could not be copied.",
+                  "asset": 99,
+                  "skipped-automations": [
+                    {
+                      "id": 7,
+                      "name": "Day-ahead PV forecasts",
+                      "asset": 10,
+                      "reason": "It references sensor 42, which lies outside the copied assets and which the destination organisation cannot read."
+                    }
+                  ]
                 }
               }
             }
@@ -3165,7 +3354,7 @@
     "/api/v3_0/assets/{id}": {
       "delete": {
         "summary": "Delete an asset.",
-        "description": "This endpoint deletes an existing asset, as well as all sensors and measurements recorded for it.",
+        "description": "This endpoint deletes an existing asset, as well as its child assets, and all sensors and measurements recorded for them.\nA child asset may belong to another organisation: deleting it then needs permission to delete assets there, too.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -3268,7 +3457,7 @@
       },
       "patch": {
         "summary": "Update an asset given its identifier.",
-        "description": "This endpoint sets data for an existing asset.\nAny subset of asset fields can be sent.\n\nThe following fields are not allowed to be updated:\n- id\n- account_id\n",
+        "description": "This endpoint sets data for an existing asset.\nAny subset of asset fields can be sent.\n\nThe following fields are not allowed to be updated:\n- id\n\nThe optional `account_id` field is deprecated. If supplied, it must match the asset's current account; it cannot change ownership.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -3333,6 +3522,672 @@
           },
           "403": {
             "description": "INVALID_SENDER"
+          },
+          "422": {
+            "description": "UNPROCESSABLE_ENTITY"
+          },
+          "429": {
+            "description": "TOO_MANY_REQUESTS - You called the API more often than your rate limit allows. Wait for as long as the Retry-After header says, then try again."
+          }
+        },
+        "tags": [
+          "Assets"
+        ]
+      }
+    },
+    "/api/v3_0/assets/{id}/automations/{automation-id}": {
+      "delete": {
+        "summary": "Delete an automation.",
+        "description": "Delete the automation. Any jobs it already queued are unaffected.\nRequires permission to add data under the asset.\n",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "description": "ID of the asset.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "automation-id",
+            "required": true,
+            "description": "ID of the automation.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "DELETED"
+          },
+          "401": {
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "description": "INVALID_SENDER"
+          },
+          "404": {
+            "description": "NOT_FOUND"
+          },
+          "429": {
+            "description": "TOO_MANY_REQUESTS - You called the API more often than your rate limit allows. Wait for as long as the Retry-After header says, then try again."
+          }
+        },
+        "tags": [
+          "Assets"
+        ]
+      },
+      "get": {
+        "summary": "Get details of one automation defined on an asset.",
+        "description": "In addition to the fields shown when listing automations, the response shows\nthe automation's parameters (forecast parameters or a schedule trigger message),\nthe data source it records under, as its `source` (null for schedule automations), including the configuration its data generator was set up with,\nthe sensors it reads from and writes to,\ndurable run status, and counts of recently created jobs, per job status.\nAnyone who may read the asset sees its automations, also where they involve sensors that this user may not read:\nsuch a sensor is listed with its ID only, its name null and `readable` false.\nNote that jobs in Redis have a limited TTL, so not all past jobs will be counted, while durable run status records queueing attempts and outcomes even after those jobs expire.\nThe cursor is the time of the most recent run the automation committed to, in the automation's own timezone; runs at or before it are never queued again.\nIt advances just before queueing, so it does not indicate that queueing or the forecast itself succeeded.\n\nPass `include=waited-for-by` to also list the automations that wait for this one, such as before deleting it.\nThey are looked up across all automations, and one you may not read is listed as a bare ID.\n",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "description": "ID of the asset.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "automation-id",
+            "required": true,
+            "description": "ID of the automation.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include",
+            "required": false,
+            "description": "Extra fields to include, namely `waited-for-by`.",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "waited-for-by"
+                ]
+              }
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "PROCESSED",
+            "content": {
+              "application/json": {
+                "examples": {
+                  "automation": {
+                    "summary": "Automation details",
+                    "value": {
+                      "id": 1,
+                      "created-at": "2026-07-11T00:00:00+00:00",
+                      "asset": 1,
+                      "type": "forecasting",
+                      "name": "Day-ahead PV forecasts",
+                      "cron": "0 6 * * *",
+                      "timezone": "Europe/Amsterdam",
+                      "cursor": "2026-07-11T06:00:00+02:00",
+                      "next-run": "2026-07-12T06:00:00+02:00",
+                      "recurrence-description": "At 06:00",
+                      "revision": 1,
+                      "active": true,
+                      "monitored": true,
+                      "runs-as": {
+                        "id": 2,
+                        "name": "toy-user"
+                      },
+                      "parameters": {
+                        "sensor": 2092
+                      },
+                      "source": {
+                        "id": 6,
+                        "description": "forecaster 'TrainPredictPipeline' (v1)",
+                        "config": {
+                          "model": "CustomLGBM",
+                          "train-period": "P30D"
+                        }
+                      },
+                      "input-sensors": [
+                        {
+                          "id": 2092,
+                          "name": "power",
+                          "readable": true
+                        },
+                        {
+                          "id": 2093,
+                          "name": null,
+                          "readable": false
+                        }
+                      ],
+                      "output-sensors": [
+                        {
+                          "id": 2092,
+                          "name": "power",
+                          "readable": true
+                        }
+                      ],
+                      "job-stats": {
+                        "finished": 3,
+                        "failed": 1
+                      },
+                      "run-stats": {
+                        "total": 1,
+                        "dispatch": {
+                          "queued": 1
+                        },
+                        "execution": {
+                          "succeeded": 1
+                        },
+                        "latest-run": {
+                          "id": 12,
+                          "scheduled-at": "2026-07-11T04:00:00+00:00",
+                          "revision": 1,
+                          "dispatch-state": "queued",
+                          "execution-state": "succeeded",
+                          "attempt-count": 1,
+                          "intended-job-count": 2,
+                          "queued-job-count": 2,
+                          "last-error": null
+                        },
+                        "recent-runs": []
+                      },
+                      "redis-connection-err": null
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "description": "INVALID_SENDER"
+          },
+          "404": {
+            "description": "NOT_FOUND"
+          },
+          "422": {
+            "description": "UNPROCESSABLE_ENTITY"
+          },
+          "429": {
+            "description": "TOO_MANY_REQUESTS - You called the API more often than your rate limit allows. Wait for as long as the Retry-After header says, then try again."
+          }
+        },
+        "tags": [
+          "Assets"
+        ]
+      },
+      "patch": {
+        "summary": "Update an automation.",
+        "description": "Any subset of the fields can be sent.\n\nChanging the recurrence or the timezone, or reactivating the automation, resets its cursor to just before the minute of the change,\nso runs from before it are not caught up on, while a run due in that very minute still is.\nAn automation's runs wait for the latest runs of the automations in `depends-on` that are due at or before their own scheduled time,\nso either side of a dependency can change its recurrence or timezone.\nFlagging an automation as critical, or no longer critical, leaves its cursor as it is, as it does not change which runs are due.\nUnless you are an admin, a new cron expression may not run more often than the minimum interval for the automation's type:\nby default once every 15 minutes, and once an hour for forecasting automations\n(a host can change this with the `FLEXMEASURES_AUTOMATION_MIN_INTERVAL` setting).\n\nNew `parameters`, a new `data-generator` or `config`, or another `source` are validated as on creation, including the access checks on the sensors involved.\nEvery run of the automation checks the access of the user it runs as (`runs-as`: its creator, at first), who stays the same,\nso the sensors involved are checked against the access of both the user making the change and that user.\nWhen that user's access falls short, the 403 response carries `reason: run-user-lacks-access`.\nSet `run-as-me` to have the automation run as the user making the change from then on, instead;\nthe sensors are then checked against that user's access only, and the switch is written to the asset's audit log.\nUse this to take over an automation whose runs are refused, for instance because that user's account was deactivated, or they no longer have access to one of its sensors.\nAn automation set up through the CLI runs as nobody, as the CLI is trusted:\nan edit of it is checked against the access of the user making the change only, and its runs stay unchecked.\nA new `config` replaces the current one as a whole, so it has to repeat any setting to keep.\nIt moves the automation to the data source storing that config, and the old data source is left as it is,\nbecause other automations may share it, and what was computed under it was computed with its config.\nSending a `data-generator` without a `config`, or the other way round, keeps the one left out.\nRuns before and after such a change are kept apart, while which runs are due stays the same.\nA schedule automation's data source follows from the asset, so it accepts new `parameters` only.\n\nRequires permission to add data under the asset.\n",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "description": "ID of the asset.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "automation-id",
+            "required": true,
+            "description": "ID of the automation.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AutomationUpdateSchema"
+              },
+              "examples": {
+                "deactivate": {
+                  "summary": "Deactivate the automation",
+                  "value": {
+                    "active": false
+                  }
+                },
+                "wait_for_another_automation": {
+                  "summary": "Wait for the runs of automation 4",
+                  "description": "Each run waits for the latest run of automation 4 due at or before its own time, and is skipped if that one failed.",
+                  "value": {
+                    "depends-on": [
+                      {
+                        "automation": 4
+                      }
+                    ]
+                  }
+                },
+                "new_parameters": {
+                  "summary": "Forecast another sensor",
+                  "value": {
+                    "parameters": {
+                      "sensor": 2093
+                    }
+                  }
+                },
+                "new_config": {
+                  "summary": "Train the forecaster on more history",
+                  "description": "Moves the automation to the data source storing this config, keeping its forecaster.",
+                  "value": {
+                    "config": {
+                      "train-period": "P60D"
+                    }
+                  }
+                },
+                "run_as_me": {
+                  "summary": "Take over the automation's runs",
+                  "description": "Every run checks your access from now on, for example because the runs of the user it ran as are refused.",
+                  "value": {
+                    "run-as-me": true
+                  }
+                },
+                "stop-monitoring": {
+                  "summary": "Stop reporting the automation's failed runs",
+                  "value": {
+                    "monitored": false
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "PROCESSED"
+          },
+          "401": {
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "description": "INVALID_SENDER"
+          },
+          "404": {
+            "description": "NOT_FOUND"
+          },
+          "422": {
+            "description": "UNPROCESSABLE_ENTITY"
+          },
+          "429": {
+            "description": "TOO_MANY_REQUESTS - You called the API more often than your rate limit allows. Wait for as long as the Retry-After header says, then try again."
+          }
+        },
+        "tags": [
+          "Assets"
+        ]
+      }
+    },
+    "/api/v3_0/assets/{id}/automations/{automation-id}/run-plan": {
+      "get": {
+        "summary": "See what running an automation along with what is upstream or downstream of it comes down to.",
+        "description": "Nothing is run.\nRuns always flow downstream; `include` says which part of the chain is included.\nThe automations that will run are listed under `steps`, in chain order,\neach saying what it waits for among these steps and among the automations that will not run.\nThe automations that will not run are listed under `excluded`, each with the reason,\nwhich of the steps wait for it, and when it last succeeded (null if it never did).\nThey include what does not run along with an automation that does not run, as it can only be reached through it.\nThey still run on their own schedule, just not because of this request,\nand the steps that wait for them go by the results they last produced.\nAn automation you may not read is left out.\n",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "description": "ID of the asset the automation is defined on.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "automation-id",
+            "required": true,
+            "description": "ID of the automation.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include",
+            "required": true,
+            "description": "Which part of the chain to include, upstream or downstream of this automation.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "upstream",
+                "downstream"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "exclude",
+            "required": false,
+            "description": "IDs of automations not to run.",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              }
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "PROCESSED",
+            "content": {
+              "application/json": {
+                "examples": {
+                  "run-plan": {
+                    "summary": "One automation does not run",
+                    "value": {
+                      "steps": [
+                        {
+                          "automation": 7,
+                          "waits-for": [
+                            5
+                          ],
+                          "name": "Forecast",
+                          "asset": 3,
+                          "asset-name": "Site"
+                        }
+                      ],
+                      "excluded": [
+                        {
+                          "automation": 5,
+                          "reason": "You may not run this automation.",
+                          "waited-for-by": [
+                            7
+                          ],
+                          "name": "Day-ahead prices",
+                          "asset": 2,
+                          "asset-name": "Market",
+                          "last-succeeded-at": null
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "description": "INVALID_SENDER"
+          },
+          "404": {
+            "description": "NOT_FOUND"
+          },
+          "422": {
+            "description": "UNPROCESSABLE_ENTITY"
+          },
+          "429": {
+            "description": "TOO_MANY_REQUESTS - You called the API more often than your rate limit allows. Wait for as long as the Retry-After header says, then try again."
+          }
+        },
+        "tags": [
+          "Assets"
+        ]
+      }
+    },
+    "/api/v3_0/assets/{id}/automations": {
+      "get": {
+        "summary": "Get all automations defined on an asset.",
+        "description": "The response will be a list of automations: recurring forecasting, scheduling, reporting or plugin-defined tasks\ndefined on the asset. Each entry shows the automation's ID, when it was created,\nits type, name, activation status, whether it is monitored, and its recurrence, both as a cron string\nand described in natural language. Each entry also shows the IANA timezone in which its cron expression is interpreted,\nand both its cursor and its next scheduled run as clock times in that same timezone (the next run is null while inactive).\nThe next run excludes pending catch-up work.\n\nBy default, the automations of the assets below it are included as well, at any depth, so that a site asset reports everything that runs below it.\nPass `include-child-assets=false` to list only the automations defined on the asset itself.\nOnly the assets below it which you may read are included.\nEach entry names the asset it is defined on, in `asset` and `asset-name`.\n",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "description": "ID of the asset to get the automations for.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include-child-assets",
+            "required": false,
+            "description": "Whether to also list the automations of the assets below it, at any depth (default true).",
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "PROCESSED",
+            "content": {
+              "application/json": {
+                "examples": {
+                  "automations": {
+                    "summary": "List of automations",
+                    "value": {
+                      "automations": [
+                        {
+                          "id": 1,
+                          "created-at": "2026-07-11T00:00:00+00:00",
+                          "asset": 1,
+                          "asset-name": "Solar panels",
+                          "type": "forecasting",
+                          "name": "Day-ahead PV forecasts",
+                          "cron": "0 6 * * *",
+                          "timezone": "Europe/Amsterdam",
+                          "cursor": "2026-07-11T06:00:00+02:00",
+                          "next-run": "2026-07-12T06:00:00+02:00",
+                          "recurrence-description": "At 06:00",
+                          "revision": 1,
+                          "active": true,
+                          "monitored": true,
+                          "runs-as": {
+                            "id": 2,
+                            "name": "toy-user"
+                          },
+                          "job-stats": {
+                            "finished": 3
+                          }
+                        }
+                      ],
+                      "redis-connection-err": null
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "description": "INVALID_SENDER"
+          },
+          "422": {
+            "description": "UNPROCESSABLE_ENTITY"
+          },
+          "429": {
+            "description": "TOO_MANY_REQUESTS - You called the API more often than your rate limit allows. Wait for as long as the Retry-After header says, then try again."
+          }
+        },
+        "tags": [
+          "Assets"
+        ]
+      },
+      "post": {
+        "summary": "Create an automation on an asset.",
+        "description": "Create a recurring forecasting, scheduling, reporting or plugin-defined task on the asset.\nThe parameters are validated by the schema matching the automation type:\nforecast parameters for type `forecasting`,\na schedule trigger message (without the asset id) for type `scheduling`,\nreport parameters for type `reporting`, or the registered plugin schema.\nRequires permission to add data under the asset.\n\nAn automation runs again and again, so its parameters cannot fix a moment in time:\na `start`, `end` or `prior` among them is refused.\nSay instead how the period each run covers relates to that run,\nwith two of `start-offset`, `end-offset` and `duration`.\nThe offsets are chains of comma-separated Pandas offsets, plus `DB` (day begin) and `HB` (hour begin),\napplied to the time the run was due, on the automation's own clock.\nLeave the timing out to start at the time of each run,\nor, for a report, to cover the period since the last successful report.\n\nThe automation can only involve sensors that you have access to yourself:\nread access to the sensors it reads data from,\nand permission to record data on the sensors it writes to.\n\nAn automation can wait for other automations that it consumes the results of, listed in `depends-on`.\nEach of its runs then waits for their latest runs due at or before its own scheduled time, and queues its jobs once those ended,\nor is skipped if one of them failed, unless that dependency has `allow-failure` set.\nThe automations it waits for can be on any asset you can read, and may recur on another schedule.\n\nUnless you are an admin, the cron expression may not run more often than the minimum interval for the automation's type:\nby default once every 15 minutes, and once an hour for forecasting automations\n(a host can change this with the `FLEXMEASURES_AUTOMATION_MIN_INTERVAL` setting).\nCreating an automation counts against the trigger rate limit.\n",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "description": "ID of the asset to create the automation on.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AutomationCreationSchema"
+              },
+              "examples": {
+                "daily_forecasts": {
+                  "summary": "Daily forecasts of sensor 2092",
+                  "description": "Runs every day at 06:00, read as minute-then-hour, in the automation's own timezone.",
+                  "value": {
+                    "name": "Day-ahead PV forecasts",
+                    "cron": "0 6 * * *",
+                    "type": "forecasting",
+                    "parameters": {
+                      "sensor": 2092
+                    }
+                  }
+                },
+                "day_ahead_schedules": {
+                  "summary": "Schedules for the whole of the next day",
+                  "description": "Runs every day at noon, and covers the day after the one each run was due on, read on the automation's own clock.",
+                  "value": {
+                    "name": "Day-ahead schedules",
+                    "cron": "0 12 * * *",
+                    "timezone": "Europe/Amsterdam",
+                    "type": "scheduling",
+                    "parameters": {
+                      "start-offset": "1D,DB",
+                      "duration": "P1D"
+                    }
+                  }
+                },
+                "forecasts_on_an_existing_source": {
+                  "summary": "Forecasts computed by an existing data source",
+                  "description": "Reuses the forecaster and the configuration stored on data source 6, and records the forecasts under that same source.",
+                  "value": {
+                    "name": "Day-ahead PV forecasts",
+                    "cron": "0 6 * * *",
+                    "type": "forecasting",
+                    "source": 6,
+                    "parameters": {
+                      "sensor": 2092
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "CREATED"
+          },
+          "401": {
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "description": "INVALID_SENDER"
+          },
+          "422": {
+            "description": "UNPROCESSABLE_ENTITY"
+          },
+          "429": {
+            "description": "TOO_MANY_REQUESTS - You called the API, or triggered computation, more often than your rate limits allow. Triggering endpoints share a stricter limit than the rest of the API. Wait for as long as the Retry-After header says, then try again."
+          }
+        },
+        "tags": [
+          "Assets"
+        ]
+      }
+    },
+    "/api/v3_0/assets/automations": {
+      "get": {
+        "summary": "List automations across assets.",
+        "description": "List the automations on public assets, or every automation you may read, such as to pick one to wait for.\nJob counts are left out, as those are looked up per asset.\nThe automations are listed by ID.\nWithout `page`, all of them are listed.\nPass `page`, and optionally `per-page` (default 10), to list one page of them, along with `num-records`, how many there are in all.\n",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "query",
+            "name": "scope",
+            "required": true,
+            "description": "`public` for the automations on public assets, or `all` for every automation you may read.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "public",
+                "all"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "description": "The page to list, starting at 1.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "per-page",
+            "required": false,
+            "description": "How many automations to list per page.",
+            "schema": {
+              "type": "integer",
+              "default": 10
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "PROCESSED"
+          },
+          "401": {
+            "description": "UNAUTHORIZED"
           },
           "422": {
             "description": "UNPROCESSABLE_ENTITY"
@@ -3476,9 +4331,15 @@
           {
             "in": "query",
             "name": "chart-type",
-            "description": "Chart type, e.g. 'bar_chart' or 'daily_heatmap'.",
+            "description": "Which chart to draw (default: 'default'): 'default' (a graph for each entry in the asset's sensors_to_show, except the charging sessions, which only 'charge-point-sessions' draws); 'charge-point-sessions' (the charging sessions of the asset's charge points, with its prices and charge points power below them). The legacy values 'chart_for_multiple_sensors' (for 'default') and 'chart_for_chargepoint_sessions' (for 'charge-point-sessions') are deprecated, but still accepted. Plugins may register more chart types.",
             "schema": {
-              "type": "string"
+              "type": "string",
+              "default": "default",
+              "enum": [
+                "default",
+                "charge-point-sessions"
+              ],
+              "example": "default"
             },
             "required": false
           }
@@ -3697,6 +4558,20 @@
               "type": "boolean"
             },
             "required": false
+          },
+          {
+            "in": "query",
+            "name": "chart-type",
+            "description": "Return only the data of the sensors that this chart type draws: 'default' (a graph for each entry in the asset's sensors_to_show, except the charging sessions, which only 'charge-point-sessions' draws); 'charge-point-sessions' (the charging sessions of the asset's charge points, with its prices and charge points power below them). The legacy values 'chart_for_multiple_sensors' (for 'default') and 'chart_for_chargepoint_sessions' (for 'charge-point-sessions') are deprecated, but still accepted. Without it, or with an empty value, return the data of every sensor in the asset's sensors_to_show.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "default",
+                "charge-point-sessions"
+              ],
+              "example": "default"
+            },
+            "required": false
           }
         ],
         "responses": {
@@ -3734,7 +4609,7 @@
     "/api/v3_0/assets/{id}/jobs": {
       "get": {
         "summary": "Get all background jobs related to an asset.",
-        "description": "The response will be a list of jobs.\nNote that jobs in Redis have a limited TTL, so not all past jobs will be listed.\n",
+        "description": "The response will be a list of jobs. Pass `page` and optionally `per-page` (default 10) to paginate the list, newest first. Use `sort-by=enqueued_at` or `sort-by=queue` with `sort-dir=asc` or `sort-dir=desc` to order paginated results. Paginated responses also contain `num-records` and `filtered-records`. Without `page`, the existing complete list and response format are preserved.\nNote that jobs in Redis have a limited TTL, so not all past jobs will be listed.\n\nBy default, the jobs of the assets below it are included as well, at any depth, so that a site asset reports everything that happened below it.\nPass `include-child-assets=false` to list only the jobs of the asset itself and of its own sensors.\nOnly the assets below it which you may read are included.\nEach job names the asset it happened on, in `asset_id` and `asset_name`.\nEach job also says in `can_rerun` whether you may re-run it now with [POST /api/v3_0/jobs/<uuid>/rerun](#/Jobs/post_api_v3_0_jobs__uuid__rerun), which requires it to have failed.\n\nPass `queue` to only list the jobs of one queue: `forecasting`, `scheduling`, `reporting` or `ingestion`.\nThe `ingestion` queue holds sensor data uploads and, by default, the jobs of automations defined by plugins.\nOn a paginated response, `num-records` still counts all jobs, and `filtered-records` counts the jobs of that queue.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -3748,6 +4623,75 @@
             "description": "ID of the asset to get the jobs for.",
             "schema": {
               "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include-child-assets",
+            "required": false,
+            "description": "Whether to also list the jobs of the assets below it, at any depth (default true).",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "description": "One-based page number. Omit to return all jobs.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "in": "query",
+            "name": "per-page",
+            "required": false,
+            "description": "Jobs per page when page is provided (default 10).",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "in": "query",
+            "name": "sort-by",
+            "required": false,
+            "description": "Sort paginated jobs by enqueue time or queue (default enqueued_at).",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "enqueued_at",
+                "queue"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "sort-dir",
+            "required": false,
+            "description": "Sort direction for paginated jobs (default desc).",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "asc",
+                "desc"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "queue",
+            "required": false,
+            "description": "Only list the jobs of this queue (default all queues).",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "forecasting",
+                "scheduling",
+                "reporting"
+              ]
             }
           }
         ],
@@ -3766,13 +4710,17 @@
                           "queue": "scheduling",
                           "asset_or_sensor_type": "asset",
                           "asset_id": 1,
+                          "asset_name": "my battery",
+                          "entity": "asset: my battery (Id: 1)",
                           "status": "finished",
                           "err": null,
                           "enqueued_at": "2023-10-01T00:00:00",
-                          "metadata_hash": "abc123"
+                          "created_via": "API",
+                          "metadata_hash": "abc123",
+                          "can_rerun": false
                         }
                       ],
-                      "redis_connection_err": null
+                      "redis-connection-err": null
                     }
                   }
                 }
@@ -3894,7 +4842,7 @@
     "/api/v3_0/assets": {
       "get": {
         "summary": "List assets accessible by the user.",
-        "description": "This endpoint returns all assets that are accessible by the user after applying optional filters.\n\n  - The `account` query parameter (legacy alias: `account_id`) can be used to list assets from any account (if the user is allowed to read them). Per default, the user's account is used.\n  - Alternatively, the `all_accessible` query parameter can be used to list assets from all accounts the current_user has read-access to, plus all public assets. Defaults to `false`.\n  - The `include_public` query parameter can be used to include public assets in the response. Defaults to `false`.\n  - The `asset_type` query parameter can be used to filter by generic asset type ID.\n  - The `root` query parameter can be used to list only descendants of a given root asset (including the root itself).\n  - The `depth` query parameter can be used to search only a max number of descendant generations from the root.\n\nThe endpoint supports pagination of the asset list using the `page` and `per-page` (legacy alias: `per_page`) query parameters.\n  - If the `page` parameter is not provided, all assets are returned, without pagination information. The result will be a list of assets.\n  - If a `page` parameter is provided, the response will be paginated, showing a specific number of assets per page as defined by `per-page` (default is 10).\n  - If a search 'filter' such as 'solar \"ACME corp\"' is provided, the response will return only assets where each search term is either present in their name or account name, or is a prefix of their ID.\n  The response schema for pagination is inspired by [DataTables](https://datatables.net/manual/server-side#Returned-data)\n\nPer default, the response only includes a limited set of asset fields (id, name, account_id, generic_asset_type).\nYou can use the `fields` query parameter to specify a custom set of fields to include in the response.\n",
+        "description": "This endpoint returns all assets that are accessible by the user after applying optional filters.\n\n  - The `account` query parameter (legacy alias: `account_id`) can be used to list assets from any account (if the user is allowed to read them). Per default, the user's account is used.\n  - Alternatively, the `all_accessible` query parameter can be used to list assets from all accounts the current_user has read-access to, plus all public assets. Defaults to `false`.\n  - The `include_public` query parameter decides whether public assets are included in the response. It defaults to `true` when `all_accessible` or `root` is used, and to `false` otherwise, so pass `false` explicitly to leave public assets out of a listing across accounts.\n  - The `asset_type` query parameter can be used to filter by generic asset type ID.\n  - The `root` query parameter can be used to list only descendants of a given root asset (including the root itself).\n  - The `depth` query parameter can be used to search only a max number of descendant generations from the root.\n\nThe endpoint supports pagination of the asset list using the `page` and `per-page` (legacy alias: `per_page`) query parameters.\n  - If the `page` parameter is not provided, all assets are returned, without pagination information. The result will be a list of assets.\n  - If a `page` parameter is provided, the response will be paginated, showing a specific number of assets per page as defined by `per-page` (default is 10).\n  - If a search 'filter' such as 'solar \"ACME corp\"' is provided, the response will return only assets where each search term is either present in their name, asset type or account name, or is a prefix of their ID.\n  The response schema for pagination is inspired by [DataTables](https://datatables.net/manual/server-side#Returned-data)\n\nPer default, the response only includes a limited set of asset fields (id, name, account_id, generic_asset_type).\nYou can use the `fields` query parameter to specify a custom set of fields to include in the response.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -3938,7 +4886,8 @@
               "enum": [
                 "id",
                 "name",
-                "owner"
+                "owner",
+                "asset_type"
               ]
             },
             "required": false
@@ -4012,10 +4961,13 @@
           {
             "in": "query",
             "name": "include_public",
-            "description": "Whether to include public assets. Ignored if an `account_id` is set. To fetch only public assets, use [/assets/public/](#/Assets/get_api_v3_0_assets_public) instead.",
+            "description": "Whether to include public assets. Leave out to let `all_accessible` and `root` decide: those include public assets, while a listing of a single account does not. To fetch only public assets, use [/assets/public/](#/Assets/get_api_v3_0_assets_public) instead.",
             "schema": {
-              "type": "boolean",
-              "default": false,
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "default": null,
               "example": false
             },
             "required": false
@@ -4101,7 +5053,7 @@
       },
       "post": {
         "summary": "Creates a new asset.",
-        "description": "This endpoint creates a new asset.\n\nTo establish a hierarchical relationship, you can optionally include the <strong>parent_asset_id</strong> in the request body to make the new asset a child of an existing asset.\n",
+        "description": "This endpoint creates a new asset.\n\nTo establish a hierarchical relationship, you can optionally include the <strong>parent_asset_id</strong> in the request body to make the new asset a child of an existing asset.\nThe parent asset may belong to another organisation than the new asset, if you may add assets under the parent asset and create assets in the new asset's organisation.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -4287,6 +5239,249 @@
           },
           "429": {
             "description": "TOO_MANY_REQUESTS - You called the API more often than your rate limit allows. Wait for as long as the Retry-After header says, then try again."
+          }
+        },
+        "tags": [
+          "Assets"
+        ]
+      }
+    },
+    "/api/v3_0/assets/{id}/automations/{automation-id}/trigger": {
+      "post": {
+        "summary": "Trigger a single run of an automation.",
+        "description": "Run one automation now, once, in addition to its recurring runs.\nThis is useful to try out a new automation, to re-run one after fixing what made it fail,\nor to refresh its results after late input data arrived.\n\nThe automation runs with the parameters it was created with,\nand the jobs it queues are recorded as its jobs, just like the jobs of a recurring run.\nThe run itself is recorded as a run on demand, so it shows in the automation's run history,\nand counts for when the automation last succeeded (see the run plan).\n\nAn on-demand run does not affect the automation's recurrence: its cursor stays where it was,\nso the next recurring run still happens as scheduled, and a missed run is still caught up.\nInactive automations can be triggered, too, which is how you can try one out before activating it.\n\nPass `with-upstream=true` to first run the active automations upstream of this one, which it waits for, directly or through others, and then this one,\nfor instance to bring it up to date with what its results are based on.\nPass `with-downstream=true` to also run the active automations downstream of this one, which wait for it, directly or through others,\nfor instance to re-run a chain of automations once the data at its start was backfilled.\nThe included automations run in chain order: each waits for the runs triggered along with it,\nand is skipped if one of those failed, unless its dependency allows for failure.\nAn automation that is inactive, or that you may not run, is excluded, along with what can only be reached through it.\nPass `exclude` to exclude automations yourself, such as one of several branches.\nSee the `run-plan` endpoint for what this would come down to.\nThe response lists the runs under `runs`, in chain order, and the excluded automations under `excluded`, each with the reason,\nincluding what does not run along with them, and leaving out those you may not read;\nits `job` is that of this automation's own run, if that started right away.\n",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "description": "ID of the asset the automation is defined on.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "automation-id",
+            "required": true,
+            "description": "ID of the automation to run.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "with-upstream",
+            "required": false,
+            "description": "First run the active automations upstream of this one, which it waits for, directly or through others. Cannot be combined with `with-downstream`.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "in": "query",
+            "name": "with-downstream",
+            "required": false,
+            "description": "Also run the active automations downstream of this one, which wait for it, directly or through others.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "in": "query",
+            "name": "exclude",
+            "required": false,
+            "description": "With `with-upstream` or `with-downstream`, IDs of automations not to run.",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              }
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "PROCESSING",
+            "content": {
+              "application/json": {
+                "examples": {
+                  "triggered": {
+                    "summary": "Automation run accepted",
+                    "description": "The automation queued its jobs, which will be picked up by a worker.\nThe `job` field holds the Universally Unique Identifier (UUID) of the job to follow,\nand `n-jobs` says how many jobs the run queued in total.\n",
+                    "value": {
+                      "status": "ACCEPTED",
+                      "job": "364bfd06-c1fa-430b-8d25-8f5a547651fb",
+                      "job-url": "/api/v3_0/jobs/364bfd06-c1fa-430b-8d25-8f5a547651fb",
+                      "n-jobs": 2,
+                      "message": "Request has been accepted for processing."
+                    }
+                  },
+                  "triggered-with-downstream": {
+                    "summary": "Automation run accepted, along with the automations downstream of it",
+                    "value": {
+                      "status": "ACCEPTED",
+                      "job": "364bfd06-c1fa-430b-8d25-8f5a547651fb",
+                      "job-url": "/api/v3_0/jobs/364bfd06-c1fa-430b-8d25-8f5a547651fb",
+                      "n-jobs": 1,
+                      "message": "Started 1 run, and 1 run waits for it.",
+                      "runs": [
+                        {
+                          "automation": 7,
+                          "run": 411,
+                          "dispatch-state": "queued"
+                        },
+                        {
+                          "automation": 8,
+                          "run": 412,
+                          "dispatch-state": "waiting"
+                        }
+                      ],
+                      "excluded": []
+                    }
+                  },
+                  "triggered-with-upstream": {
+                    "summary": "Automation run accepted, after the automations upstream of it",
+                    "value": {
+                      "status": "ACCEPTED",
+                      "job": null,
+                      "n-jobs": 1,
+                      "message": "Started 1 run, and 1 run waits for it.",
+                      "runs": [
+                        {
+                          "automation": 7,
+                          "run": 411,
+                          "dispatch-state": "queued"
+                        },
+                        {
+                          "automation": 8,
+                          "run": 412,
+                          "dispatch-state": "waiting"
+                        }
+                      ],
+                      "excluded": [
+                        {
+                          "automation": 5,
+                          "reason": "You may not run this automation."
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "description": "INVALID_SENDER.\nWhen the user the automation runs as (`runs-as`) may not run it, the response carries `reason: run-user-lacks-access`,\nand `refusal` says why, without how to take over (with `run-as-me`, see the PATCH endpoint).\n"
+          },
+          "404": {
+            "description": "NOT_FOUND"
+          },
+          "422": {
+            "description": "UNPROCESSABLE_ENTITY"
+          },
+          "429": {
+            "description": "TOO_MANY_REQUESTS - You called the API, or triggered computation, more often than your rate limits allow. Triggering endpoints share a stricter limit than the rest of the API. Wait for as long as the Retry-After header says, then try again."
+          }
+        },
+        "tags": [
+          "Assets"
+        ]
+      }
+    },
+    "/api/v3_0/assets/{id}/reports/trigger": {
+      "post": {
+        "summary": "Trigger a one-off reporting job for this asset.",
+        "description": "Queue a one-off report for a worker processing the `reporting` queue.\nThe caller must be able to read every input/configuration sensor and\nrecord data on every output sensor. Each output must belong to the\nasset in the URL or one of its descendants.\n",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "$ref": "#/components/parameters/AssetIdPath"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReportTriggerSchema"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "ACCEPTED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status",
+                    "message",
+                    "job",
+                    "job-url"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "ACCEPTED"
+                      ]
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "job": {
+                      "type": "string",
+                      "description": "UUID of the queued reporting job."
+                    },
+                    "job-url": {
+                      "type": "string",
+                      "format": "uri",
+                      "description": "URL to query the generic job status API."
+                    }
+                  }
+                },
+                "example": {
+                  "status": "ACCEPTED",
+                  "message": "Request has been accepted for processing.",
+                  "job": "364bfd06-c1fa-430b-8d25-8f5a547651fb",
+                  "job-url": "/api/v3_0/jobs/364bfd06-c1fa-430b-8d25-8f5a547651fb"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "INVALID_REQUEST, REQUIRED_INFO_MISSING, UNEXPECTED_PARAMS"
+          },
+          "401": {
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "description": "INVALID_SENDER"
+          },
+          "422": {
+            "description": "UNPROCESSABLE_ENTITY"
+          },
+          "429": {
+            "description": "TOO_MANY_REQUESTS - You called the API, or triggered computation, more often than your rate limits allow. Triggering endpoints share a stricter limit than the rest of the API. Wait for as long as the Retry-After header says, then try again."
           }
         },
         "tags": [
@@ -4487,132 +5682,6 @@
         ]
       }
     },
-    "/api/v3_0/assets/default_asset_view": {
-      "post": {
-        "summary": "Update the default asset view for the current user",
-        "description": "Update which asset page is shown to the current user per default. For instance, the user would see graphs per default when clicking on an asset (now the default is the Context page).\n\nThis endpoint sets the default asset view for the current user session if `use_as_default` is true.\nIf `use_as_default` is `false`, it clears the session variable for the default asset view.\n\n## Example values for `default_asset_view`:\n- \"Audit Log\"\n- \"Context\"\n- \"Graphs\"\n- \"Properties\"\n- \"Status\"\n",
-        "security": [
-          {
-            "ApiKeyAuth": []
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/DefaultAssetViewJSONSchema"
-              },
-              "examples": {
-                "default_asset_view": {
-                  "summary": "Setting the user's default asset view to \"Graphs\"",
-                  "value": {
-                    "default_asset_view": "Graphs",
-                    "use_as_default": true
-                  }
-                },
-                "resetting_default_view": {
-                  "summary": "resetting the user's default asset view (will return to use system default)",
-                  "value": {
-                    "use_as_default": false
-                  }
-                }
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "PROCESSED",
-            "content": {
-              "application/json": {
-                "examples": {
-                  "message": {
-                    "summary": "Message",
-                    "value": {
-                      "message": "Default asset view updated successfully."
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "INVALID_REQUEST, REQUIRED_INFO_MISSING, UNEXPECTED_PARAMS"
-          },
-          "401": {
-            "description": "UNAUTHORIZED"
-          },
-          "403": {
-            "description": "INVALID_SENDER"
-          },
-          "422": {
-            "description": "UNPROCESSABLE_ENTITY"
-          },
-          "429": {
-            "description": "TOO_MANY_REQUESTS - You called the API more often than your rate limit allows. Wait for as long as the Retry-After header says, then try again."
-          }
-        },
-        "tags": [
-          "Assets"
-        ]
-      }
-    },
-    "/api/v3_0/assets/keep_legends_below_graphs": {
-      "post": {
-        "summary": "Toggle whether for the current user legends should always be combined below graphs or shown to the right (per graph) above a certain number.",
-        "description": "This endpoint toggles whether the legend position for graphs is always at the bottom, even with many plots. The default is `False`, meaning that from 7 sensors or above, the legends will be shown to the right of graphs, for better readability. On narrow screens, users might want to turn this to `True`.\n",
-        "security": [
-          {
-            "ApiKeyAuth": []
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "keep_legends_below_graphs": {
-                    "type": "boolean"
-                  }
-                },
-                "required": [
-                  "keep_legends_below_graphs"
-                ]
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "PROCESSED",
-            "content": {
-              "application/json": {
-                "examples": {
-                  "message": {
-                    "summary": "Message",
-                    "value": {
-                      "message": "Legend position preference updated successfully."
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "INVALID_REQUEST, REQUIRED_INFO_MISSING, UNEXPECTED_PARAMS"
-          },
-          "429": {
-            "description": "TOO_MANY_REQUESTS - You called the API more often than your rate limit allows. Wait for as long as the Retry-After header says, then try again."
-          }
-        },
-        "tags": [
-          "Assets"
-        ]
-      }
-    },
     "/api/v3_0/assets/types": {
       "get": {
         "summary": "Get list of available asset types",
@@ -4684,7 +5753,7 @@
     "/api/v3_0/jobs/{uuid}": {
       "get": {
         "summary": "Get the status of a background job",
-        "description": "Look up a background job by its UUID and see whether it is\nqueued, running, finished, or failed.\n\nThe response includes a status message plus job metadata such\nas the queue name, function name, timestamps, and the job\nresult when available.\n\nFailed jobs also include traceback information when the worker\nstored it with the job result.\n\nFor a finished scheduling job, <code>result</code> is an object. For a\n<code>StorageScheduler</code> job it holds soft state-of-charge constraint\nanalysis: <code>unresolved</code> lists constraints the scheduler could not\nsatisfy, and <code>resolved</code> lists constraints that were satisfied\nwith some margin. Each device entry's <code>soc-minima</code>/<code>soc-maxima</code>\nvalue is a list, holding one entry per violated slot (for\n<code>unresolved</code>) or per met slot with its margin (for <code>resolved</code>),\nordered chronologically. Both arrays are empty when the flex model\ndefines no <code>soc-minima</code>/<code>soc-maxima</code>, or when a scheduler other\nthan <code>StorageScheduler</code> was used. The <code>num-beliefs</code> field holds\nthe total number of beliefs (scheduled values) saved to the database.\nThis is the only place constraint analysis is available \u2014 the sensor\nschedule endpoint (<code>GET /api/v3_0/sensors/<id>/schedules/<uuid></code>)\nreturns power values only.\n",
+        "description": "Look up a background job by its UUID and see whether it is queued, running, finished, or failed.\n\nThe response includes a status message plus job metadata,\nsuch as the queue name, function name, timestamps, and the job result when available.\n\nFailed jobs also include traceback information when the worker stored it with the job result.\n\nFor a finished scheduling job, <code>result</code> is an object.\nFor a <code>StorageScheduler</code> job, it holds soft state-of-charge constraint analysis:\n<code>unresolved</code> lists constraints the scheduler could not satisfy,\nand <code>resolved</code> lists constraints that were satisfied with some margin.\nEach device entry's <code>soc-minima</code>/<code>soc-maxima</code> value is a list,\nholding one entry per violated slot (for <code>unresolved</code>) or per met slot with its margin (for <code>resolved</code>), ordered chronologically.\nBoth arrays are empty when the flex model defines no <code>soc-minima</code>/<code>soc-maxima</code>, or when a scheduler other than <code>StorageScheduler</code> was used.\nThis is the only place constraint analysis is available:\nthe sensor schedule endpoint (<code>GET /api/v3_0/sensors/<id>/schedules/<uuid></code>) returns power values only.\nThe <code>outputs</code> field lists one entry per sensor the schedule records on:\nthe <code>sensor</code> (its ID), the number of beliefs (scheduled values) the scheduler computed for it (<code>num-computed-beliefs</code>),\nand the number recorded in the database (<code>num-recorded-beliefs</code>), which leaves out beliefs that were already on record or had no value.\nThe <code>num-beliefs</code> field holds the total of <code>num-computed-beliefs</code> across <code>outputs</code>.\n\nFor a finished reporting job, <code>result</code> is an object holding the same <code>outputs</code> field, with one entry per output sensor of the report.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -4729,7 +5798,7 @@
                       "description": "Human-readable description of the job status."
                     },
                     "result": {
-                      "description": "Return value of the job function, or null when not yet available. For a finished scheduling job, this is an object; a <code>StorageScheduler</code> job populates it with <code>unresolved</code>/<code>resolved</code> soft state-of-charge constraint analysis (empty arrays when the flex model defines no <code>soc-minima</code>/<code>soc-maxima</code>, or when a scheduler other than <code>StorageScheduler</code> was used). The <code>num-beliefs</code> field holds the total number of beliefs (scheduled values) saved to the database.\n",
+                      "description": "Return value of the job function, or null when not yet available. For a finished scheduling job, this is an object; a <code>StorageScheduler</code> job populates it with <code>unresolved</code>/<code>resolved</code> soft state-of-charge constraint analysis (empty arrays when the flex model defines no <code>soc-minima</code>/<code>soc-maxima</code>, or when a scheduler other than <code>StorageScheduler</code> was used). Its <code>outputs</code> field lists, per sensor the schedule records on, the <code>sensor</code> (its ID), <code>num-computed-beliefs</code> and <code>num-recorded-beliefs</code>, and its <code>num-beliefs</code> field holds the total of <code>num-computed-beliefs</code> across <code>outputs</code>. For a finished reporting job, this is an object holding the same <code>outputs</code> field.\n",
                       "nullable": true
                     },
                     "func-name": {
@@ -4834,6 +5903,13 @@
                           }
                         ],
                         "resolved": [],
+                        "outputs": [
+                          {
+                            "sensor": 5,
+                            "num-computed-beliefs": 96,
+                            "num-recorded-beliefs": 96
+                          }
+                        ],
                         "num-beliefs": 96
                       },
                       "func-name": "flexmeasures.data.services.scheduling.create_schedule",
@@ -4889,12 +5965,142 @@
         ]
       }
     },
+    "/api/v3_0/jobs/{uuid}/rerun": {
+      "post": {
+        "summary": "Re-run a failed background job",
+        "description": "Queue a failed forecasting, scheduling, reporting or ingestion job again.\n\nThe job keeps its UUID, so it stays listed under its assets and sensors,\nand the jobs waiting on it stay attached.\nIt runs with the same parameters as before.\n\nOnly failed jobs can be re-run.\nThe permission needed follows the type of job, as when triggering one:\n<code>trigger-schedules</code> for a schedule, <code>trigger-forecasts</code> on the sensor for a forecast,\n<code>trigger-reports</code> on the asset of each output sensor for a report,\nand <code>post-data</code> on the sensor for a sensor data upload.\nA report also needs read access to its input sensors, and the right to record data on its output sensors.\nA job of an automation defined by a plugin needs <code>manage-automations</code> on the automation's asset, whichever queue it runs on.\n\nRe-running a job counts against the trigger rate limit.\n",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "uuid",
+            "required": true,
+            "description": "UUID of the failed background job.",
+            "example": "b3d26a8a-7a43-4a9f-93e1-fc2a869ea97b",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "The job was queued again.",
+            "content": {
+              "application/json": {
+                "examples": {
+                  "requeued": {
+                    "summary": "Job queued again",
+                    "value": {
+                      "status": "ACCEPTED",
+                      "message": "Job b3d26a8a-7a43-4a9f-93e1-fc2a869ea97b has been queued again.",
+                      "job": "b3d26a8a-7a43-4a9f-93e1-fc2a869ea97b",
+                      "job-url": "/api/v3_0/jobs/b3d26a8a-7a43-4a9f-93e1-fc2a869ea97b"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "description": "INVALID_SENDER"
+          },
+          "404": {
+            "description": "NOT_FOUND"
+          },
+          "409": {
+            "description": "The job has not failed, so it cannot be re-run."
+          },
+          "422": {
+            "description": "The job cannot be re-run from the API, for example because it names no asset or sensor."
+          },
+          "503": {
+            "description": "SERVICE_UNAVAILABLE"
+          },
+          "429": {
+            "description": "TOO_MANY_REQUESTS - You called the API, or triggered computation, more often than your rate limits allow. Triggering endpoints share a stricter limit than the rest of the API. Wait for as long as the Retry-After header says, then try again."
+          }
+        },
+        "tags": [
+          "Jobs"
+        ]
+      }
+    },
     "/api/v3_0": {},
     "/api/v3_0/sensors/data": {},
+    "/api/v3_0/sources/{id}": {
+      "get": {
+        "summary": "Get one data source.",
+        "description": "Returns the full record of one data source, including the attributes in which\ndata generators (such as forecasters, schedulers and reporters) store their\nconfiguration.\n\nA source is readable when it belongs to an organisation the user may read,\nwhen an automation they may read computes under it,\nor when it has recorded data on a sensor they may read, so that they can ask what computed a number they see.\n\nThe <code>attributes</code>, which hold the configuration a data generator was set up with, are only included for the first two:\na configuration names the sensors it runs on, which can be sensors the user cannot see at all.\n",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "description": "ID of the data source.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "PROCESSED",
+            "content": {
+              "application/json": {
+                "example": {
+                  "id": 6,
+                  "name": "Seita",
+                  "type": "forecaster",
+                  "model": "TrainPredictPipeline",
+                  "version": "1",
+                  "description": "Seita's TrainPredictPipeline model v1",
+                  "account_id": 2,
+                  "user_id": null,
+                  "attributes": {
+                    "data_generator": {
+                      "config": {
+                        "model": "CustomLGBM"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "description": "INVALID_SENDER"
+          },
+          "404": {
+            "description": "NOT_FOUND"
+          },
+          "429": {
+            "description": "TOO_MANY_REQUESTS - You called the API more often than your rate limit allows. Wait for as long as the Retry-After header says, then try again."
+          }
+        },
+        "tags": [
+          "Sources"
+        ]
+      }
+    },
     "/api/v3_0/sources": {
       "get": {
         "summary": "List accessible data sources and defined source types.",
-        "description": "Returns the list of data sources accessible to the current user and\nthe defined source types.\n\n<strong>Access rules:</strong>\n\n- Admins see all data sources.\n- Users with the <code>consultant</code> role see sources belonging to their\n  own account and to any consultancy-client accounts for which their\n  account is the consultancy.\n- All other authenticated users see only sources belonging to their\n  own account, plus sources that have neither a <code>user_id</code> nor an\n  <code>account_id</code> (i.e. system/public sources).\n",
+        "description": "Returns the list of data sources accessible to the current user and\nthe defined source types.\n\nThe <code>filter</code> parameter searches the sources by name, by model and by id prefix,\nthe <code>type</code> parameter narrows the list to one source type, such as <code>forecaster</code>,\nthe <code>data-generator</code> parameter to the sources whose data generator is of one class or a subclass of it, such as <code>Reporter</code>,\nand the <code>limit</code> parameter returns only the most recently created ones.\n\nThe <code>types</code> in the response are those of every source this listing can hold,\nrather than only those of the sources this call returns,\nso that one call can both search the sources and offer the types to search by.\n\n<strong>Access rules:</strong>\n\nThis lists the sources which are the user's to work with, which is what a source has to be to be reused.\nThat is a stricter rule than the one for reading one source with <code>GET /api/v3_0/sources/<id></code>,\nwhich also covers a source that recorded data on a sensor the user may read.\n\n- Admins see all data sources.\n- Everyone else sees the sources of their own organisation, of any organisation they consult for,\n  and the sources an automation they may read computes under.\n- A source which belongs to no organisation is not listed for that reason alone.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -4908,6 +6114,57 @@
             "schema": {
               "type": "boolean",
               "default": true
+            },
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "filter",
+            "description": "Search terms, separated by spaces, matched against the source's name, its model and its id prefix. A source matching any of the terms is returned.",
+            "schema": {
+              "type": "string",
+              "example": "TrainPredictPipeline"
+            },
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "type",
+            "description": "Only return sources of this type, such as forecaster, scheduler or reporter.",
+            "schema": {
+              "type": "string",
+              "example": "forecaster"
+            },
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "model",
+            "description": "Only return sources of this model, such as the data generator class a plugin automation type runs.",
+            "schema": {
+              "type": "string",
+              "example": "TrainPredictPipeline"
+            },
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "data-generator",
+            "description": "Only return sources whose data generator is of this class, or of a subclass of it, matched case-insensitively, such as AggregatorReporter for the sums, or Reporter (or reporter) for every report, whatever type of source it saves under. A source's type says what its data counts as, and its data generator what computed it: a sum of forecasts is saved under a forecaster-type source by an AggregatorReporter, for instance. A name that is neither an installed data generator nor the model of a source you can list is refused with a 422.",
+            "schema": {
+              "type": "string",
+              "example": "AggregatorReporter"
+            },
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "description": "Maximum number of sources to return, the most recently created ones first. Without it, every accessible source is returned. Note that `only_latest` collapses the sources which this limit let through, so the response can hold fewer sources than the limit allows.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "example": 25
             },
             "required": false
           }
@@ -4948,6 +6205,9 @@
           "403": {
             "description": "INVALID_SENDER"
           },
+          "422": {
+            "description": "UNPROCESSABLE_ENTITY"
+          },
           "429": {
             "description": "TOO_MANY_REQUESTS - You called the API more often than your rate limit allows. Wait for as long as the Retry-After header says, then try again."
           }
@@ -4957,12 +6217,151 @@
         ]
       }
     },
+    "/api/v3_0/report-templates/{name}": {
+      "get": {
+        "summary": "Get one prepared report template.",
+        "description": "Returns one of the report templates packaged with FlexMeasures,\nin the same shape as each template in the listing, including the description of its placeholders.\n",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "description": "Name of the report template, such as <code>self-consumption</code>.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "PROCESSED"
+          },
+          "401": {
+            "description": "UNAUTHORIZED"
+          },
+          "404": {
+            "description": "RESOURCE_NOT_FOUND"
+          },
+          "429": {
+            "description": "TOO_MANY_REQUESTS - You called the API more often than your rate limit allows. Wait for as long as the Retry-After header says, then try again."
+          }
+        },
+        "tags": [
+          "Reports"
+        ]
+      }
+    },
+    "/api/v3_0/report-templates": {
+      "get": {
+        "summary": "List the prepared report templates.",
+        "description": "Returns the report templates packaged with FlexMeasures, sorted by name.\nEach template is a ready-made report definition: a reporter, its config and a parameters skeleton.\nThe values to fill in, mostly sensor IDs, are left as <code>FILL_IN</code> placeholders,\nand the <code>placeholders</code> list describes each of them, so that a form can offer one field per placeholder:\n\n- <code>section</code>: whether the placeholder is in the <code>config</code> or in the <code>parameters</code>.\n- <code>path</code> and <code>location</code>: where it sits in that section, as a path and as the keys and indexes leading to it.\n- <code>kind</code>: <code>sensor</code> for a placeholder taking a sensor ID, <code>value</code> for any other.\n- <code>label</code>: a short label for the field.\n\nFill in every placeholder before creating a reporting automation from a template;\nan automation with a placeholder left in is refused.\nThe templates are the same for every user, so any logged-in user may list them.\n",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "PROCESSED",
+            "content": {
+              "application/json": {
+                "example": {
+                  "report-templates": [
+                    {
+                      "name": "daily-energy",
+                      "description": "Daily energy total from a single power or energy sensor.",
+                      "reporter": "PandasReporter",
+                      "config": {
+                        "required_input": [
+                          {
+                            "name": "energy",
+                            "unit": "kWh"
+                          }
+                        ],
+                        "required_output": [
+                          {
+                            "name": "daily-energy",
+                            "unit": "kWh"
+                          }
+                        ],
+                        "transformations": [
+                          {
+                            "df_input": "energy",
+                            "df_output": "daily-energy",
+                            "method": "resample_events",
+                            "args": [
+                              "1D"
+                            ],
+                            "kwargs": {
+                              "method": "sum"
+                            }
+                          }
+                        ]
+                      },
+                      "parameters": {
+                        "input": [
+                          {
+                            "name": "energy",
+                            "sensor": "FILL_IN"
+                          }
+                        ],
+                        "output": [
+                          {
+                            "name": "daily-energy",
+                            "sensor": "FILL_IN"
+                          }
+                        ],
+                        "start-offset": "-1D,DB",
+                        "end-offset": "DB"
+                      },
+                      "placeholders": [
+                        {
+                          "section": "parameters",
+                          "path": "input[0].sensor",
+                          "location": [
+                            "input",
+                            0,
+                            "sensor"
+                          ],
+                          "kind": "sensor",
+                          "label": "Input sensor: energy"
+                        },
+                        {
+                          "section": "parameters",
+                          "path": "output[0].sensor",
+                          "location": [
+                            "output",
+                            0,
+                            "sensor"
+                          ],
+                          "kind": "sensor",
+                          "label": "Output sensor: daily-energy"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UNAUTHORIZED"
+          },
+          "429": {
+            "description": "TOO_MANY_REQUESTS - You called the API more often than your rate limit allows. Wait for as long as the Retry-After header says, then try again."
+          }
+        },
+        "tags": [
+          "Reports"
+        ]
+      }
+    },
     "/api/v3_0/docs/{path}": {},
-    "/api/dev/sensor/{id}": {},
-    "/api/dev/sensor/{id}/chart": {},
-    "/api/dev/sensor/{id}/chart_annotations": {},
-    "/api/dev/sensor/{id}/chart_data": {},
-    "/api/dev/asset/{id}": {},
     "/api/v2_0/user/{id}/password-reset": {},
     "/": {}
   },
@@ -5035,6 +6434,36 @@
             "type": "string",
             "description": "Fallback quantity to use when the referenced sensor has missing values, on variable-quantity flex-model and flex-context fields (such as soc-minima, soc-maxima, the capacity fields and the price fields). Note that every time slot the sensor leaves empty is filled with this value, so a sparse setpoint sensor becomes densely constrained. Take particular care with a fallback of 0 on a consumption-capacity or production-capacity: if the sensor holds no value for the whole scheduling window, the resulting all-zero capacity is read as a physical statement about the device and enforced strictly, rather than as a limit that may be breached at a price. This field is not (yet) applied to inflexible-device references or to forecaster regressors.",
             "example": "0 kWh"
+          },
+          "lower": {
+            "default": null,
+            "description": "Optional lower bound for the readings taken from this sensor, applied before they are used, so that a sensor with implausible readings can be cleaned up without correcting it at the source. Unitless values are interpreted in the sensor's own unit. Applied by forecasters to their regressors and target, and by schedulers to the flex-model and flex-context references they read.",
+            "example": "0 kW"
+          },
+          "upper": {
+            "default": null,
+            "description": "Optional upper bound for the readings taken from this sensor, applied before they are used. Unitless values are interpreted in the sensor's own unit. Applied by forecasters to their regressors and target, and by schedulers to the flex-model and flex-context references they read.",
+            "example": "20 kW"
+          },
+          "snap": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "default": {},
+            "description": "Optional mapping from snap targets to [first, second] intervals, applied to the readings taken from this sensor. Readings inside an interval are replaced by the target, which must lie within the interval. The first bound is inclusive and the second exclusive, so [first, second) by default; reverse the order to close the upper side instead. Applied by forecasters to their regressors and target, and by schedulers to the flex-model and flex-context references they read.",
+            "example": {
+              "0 kW": [
+                "0 kW",
+                "0.5 kW"
+              ]
+            },
+            "additionalProperties": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": {}
+            }
           }
         },
         "required": [
@@ -5091,6 +6520,27 @@
             "timeseries_specs": "#/components/schemas/TimeSeries"
           }
         }
+      },
+      "Priority": {
+        "type": "object",
+        "properties": {
+          "priority": {
+            "type": "string",
+            "description": "Name of the priority, as referred to by the flex-model's ``priority`` field."
+          },
+          "soc-minima-breach-price": {
+            "description": "This **penalty value** is used to discourage the violation of ``soc-minima`` constraints in the flex-model, which the scheduler will attempt to minimize.\nTogether with ``soc-maxima-breach-price``, it also prices ``soc-targets``: falling short of a target is priced like a ``soc-minima`` breach.\nIt must use the same currency as the other price settings and cannot be negative.\nWhile it's an internal nudge to steer the scheduler\u2014and doesn't represent a real-life cost\u2014it should still be chosen in proportion to the actual energy prices at your site.\nIf it's too high, it will overly dominate other constraints; if it's too low, it will have no effect.\nWithout this value, the soc-minima become hard constraints, which means that any infeasible state-of-charge minima would prevent a complete schedule from being computed.\nThe same goes for the soc-targets, which need both breach prices to become soft. [#penalty_field]_ [#breach_field]_\n",
+            "example": "120 EUR/kWh"
+          },
+          "soc-maxima-breach-price": {
+            "description": "This **penalty value** is used to discourage the violation of ``soc-maxima`` constraints in the flex-model, which the scheduler will attempt to minimize.\nTogether with ``soc-minima-breach-price``, it also prices ``soc-targets``: overshooting a target is priced like a ``soc-maxima`` breach.\nIt must use the same currency as the other price settings and cannot be negative.\nWhile it's an **internal nudge** to steer the scheduler\u2014and doesn't represent a real-life cost\u2014it should still be chosen in proportion to the actual energy prices at your site.\nIf it's too high, it will overly dominate other constraints; if it's too low, it will have no effect.\nWithout this value, the soc-maxima become hard constraints, which means that any infeasible state-of-charge maxima would prevent a complete schedule from being computed.\nThe same goes for the soc-targets, which need both breach prices to become soft. [#penalty_field]_ [#breach_field]_\n",
+            "example": "120 EUR/kWh"
+          }
+        },
+        "required": [
+          "priority"
+        ],
+        "additionalProperties": false
       },
       "GroupReference": {
         "type": "object",
@@ -5189,6 +6639,36 @@
             "type": "string",
             "description": "Fallback quantity to use when the referenced sensor has missing values, on variable-quantity flex-model and flex-context fields (such as soc-minima, soc-maxima, the capacity fields and the price fields). Note that every time slot the sensor leaves empty is filled with this value, so a sparse setpoint sensor becomes densely constrained. Take particular care with a fallback of 0 on a consumption-capacity or production-capacity: if the sensor holds no value for the whole scheduling window, the resulting all-zero capacity is read as a physical statement about the device and enforced strictly, rather than as a limit that may be breached at a price. This field is not (yet) applied to inflexible-device references or to forecaster regressors.",
             "example": "0 kWh"
+          },
+          "lower": {
+            "default": null,
+            "description": "Optional lower bound for the readings taken from this sensor, applied before they are used, so that a sensor with implausible readings can be cleaned up without correcting it at the source. Unitless values are interpreted in the sensor's own unit. Applied by forecasters to their regressors and target, and by schedulers to the flex-model and flex-context references they read.",
+            "example": "0 kW"
+          },
+          "upper": {
+            "default": null,
+            "description": "Optional upper bound for the readings taken from this sensor, applied before they are used. Unitless values are interpreted in the sensor's own unit. Applied by forecasters to their regressors and target, and by schedulers to the flex-model and flex-context references they read.",
+            "example": "20 kW"
+          },
+          "snap": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "default": {},
+            "description": "Optional mapping from snap targets to [first, second] intervals, applied to the readings taken from this sensor. Readings inside an interval are replaced by the target, which must lie within the interval. The first bound is inclusive and the second exclusive, so [first, second) by default; reverse the order to close the upper side instead. Applied by forecasters to their regressors and target, and by schedulers to the flex-model and flex-context references they read.",
+            "example": {
+              "0 kW": [
+                "0 kW",
+                "0.5 kW"
+              ]
+            },
+            "additionalProperties": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": {}
+            }
           }
         },
         "required": [
@@ -5305,10 +6785,32 @@
             "example": "120 EUR/kWh",
             "$ref": "#/components/schemas/VariableQuantityOpenAPI"
           },
+          "soc-delta-breach-price": {
+            "description": "This <strong>penalty value</strong> lets the scheduler leave part of the forecast <code>soc-usage</code> or <code>soc-gain</code> in the flex-model unapplied, priced per unit of energy left out.\nSuch forecasts can outrun what a device is able to deliver, for example when a heat demand forecast exceeds what a heat pump can supply.\nApplying them in full would then push the state of charge past <code>soc-min</code> or <code>soc-max</code>, which are hard constraints, so no schedule could be computed at all.\nWith this price, the scheduler can instead leave forecast usage unserved, or forecast gain unabsorbed, but never more than was forecast, so it cannot create energy.\nThe state-of-charge schedule then shows the stock the plan expects, and the scheduler logs a warning stating how much it left out.\nIt must use the same currency as the other price settings and cannot be negative.\nLike the other breach prices, it is an internal nudge rather than a real-life cost.\nIt is meant as a last resort, so it should be well above the <code>soc-minima-breach-price</code> and <code>soc-maxima-breach-price</code>.\nNote that those breaches are also priced per hour of breach, so a breach lasting long enough costs more than leaving the same energy out.\nWith the default prices, that only happens for breaches lasting more than about two days.\nWithout this value, the forecast <code>soc-usage</code> and <code>soc-gain</code> are applied in full.\n",
+            "example": "50000 EUR/kWh",
+            "$ref": "#/components/schemas/VariableQuantityOpenAPI"
+          },
+          "priorities": {
+            "description": "Breach prices per priority, overriding the <code>soc-minima-breach-price</code> and <code>soc-maxima-breach-price</code> for the devices that name that priority in their flex-model (see the flex-model's <code>priority</code> field).\nEach entry names a <code>priority</code> and sets one or both of the SoC breach prices; a breach price an entry leaves out falls back to the one set in the same context.\nIn a multi-commodity flex-context, each commodity context lists the priorities of its own devices.\nUse this to decide who gives way when not all SoC constraints can be met.\nFor example, give the EVs of one fleet a lower <code>soc-minima-breach-price</code>, so an unavoidable shortfall lands on them first, or rank individual EVs with slightly different prices, so a shortfall lands on one EV rather than being spread over several.\nDevices that share a priority are priced alike, so how a shortfall is divided among them is not defined: it may land on any one of them, or be spread over several, and is not guaranteed to be fair.\nPriority names must be unique, and the prices must use the same currency as the other price settings.\n",
+            "example": [
+              {
+                "priority": "high",
+                "soc-minima-breach-price": "1500 EUR/kWh"
+              },
+              {
+                "priority": "low",
+                "soc-minima-breach-price": "900 EUR/kWh"
+              }
+            ],
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Priority"
+            }
+          },
           "relax-constraints": {
             "type": "boolean",
             "default": true,
-            "description": "If True (the default), several constraints are relaxed by setting default breach prices within the optimization problem, leading to the default priority:\n\n1. Avoid breaching the site consumption/production capacity.\n2. Avoid not meeting SoC minima/maxima.\n\nThe specific <code>relax-soc-constraints</code> and <code>relax-site-capacity-constraints</code> flags follow this flag unless they are set explicitly, in which case they take precedence.\nThe device <code>consumption-capacity</code> and <code>production-capacity</code> are deliberately not covered; see <code>relax-capacity-constraints</code>.\n\nFor tighter control over prices and priorities, the breach prices can also be set explicitly (the relevant fields have <code>breach-price</code> in their name).\n",
+            "description": "If True (the default), several constraints are relaxed by setting default breach prices within the optimization problem, leading to the default priority:\n\n1. Avoid leaving forecast SoC usage/gain unapplied (over a SoC minima/maxima breach lasting up to about two days).\n2. Avoid breaching the site consumption/production capacity.\n3. Avoid not meeting SoC minima/maxima.\n\nThe specific <code>relax-soc-constraints</code> and <code>relax-site-capacity-constraints</code> flags follow this flag unless they are set explicitly, in which case they take precedence.\nThe device <code>consumption-capacity</code> and <code>production-capacity</code> are deliberately not covered; see <code>relax-capacity-constraints</code>.\n\nFor tighter control over prices and priorities, the breach prices can also be set explicitly (the relevant fields have <code>breach-price</code> in their name).\n",
             "example": true
           },
           "relax-soc-constraints": {
@@ -5317,7 +6819,7 @@
               "null"
             ],
             "default": null,
-            "description": "Whether to soften SoC minima/maxima with default breach prices. If not set, <code>relax-constraints</code> decides (so they are relaxed by default); an explicit value here takes precedence.",
+            "description": "Whether to soften SoC minima/maxima with default breach prices, and to let the scheduler leave forecast SoC usage/gain unapplied at a default breach price. If not set, <code>relax-constraints</code> decides (so they are relaxed by default); an explicit value here takes precedence.",
             "example": true
           },
           "relax-capacity-constraints": {
@@ -5459,7 +6961,7 @@
           "future-regressors": {
             "type": "array",
             "default": [],
-            "description": "Sensor IDs or source-filtered sensor references to be treated only as future regressors. Use this if only forecasts recorded on this sensor matter as a regressor. When a sensor reference lists multiple sources, the first listed source wins if they contain beliefs with the same event and belief time.",
+            "description": "Sensor IDs or sensor references to be treated only as future regressors. A reference can filter by source, and can carry lower, upper and snap bounds that clean this sensor's readings before the model trains on them. Use this if only forecasts recorded on this sensor matter as a regressor. Write 'auto' in place of a sensor ID to mean the sensor being forecast, as in {'sensor': 'auto', 'lower': '0 kW'}, which says which of its sources to train on and how to clean its readings. See [choosing which data sources to train on](https://flexmeasures.readthedocs.io/latest/features/forecasting.html#choosing-which-data-sources-to-train-on).",
             "example": [
               {
                 "sensor": 2093,
@@ -5481,6 +6983,12 @@
                   "type": "integer"
                 },
                 {
+                  "type": "string",
+                  "enum": [
+                    "auto"
+                  ]
+                },
+                {
                   "$ref": "#/components/schemas/SensorReference"
                 }
               ]
@@ -5489,7 +6997,7 @@
           "past-regressors": {
             "type": "array",
             "default": [],
-            "description": "Sensor IDs or source-filtered sensor references to be treated only as past regressors. Use this if only realizations recorded on this sensor matter as a regressor. When a sensor reference lists multiple sources, the first listed source wins if they contain beliefs with the same event and belief time.",
+            "description": "Sensor IDs or sensor references to be treated only as past regressors. A reference can filter by source, and can carry lower, upper and snap bounds that clean this sensor's readings before the model trains on them. Use this if only realizations recorded on this sensor matter as a regressor. Write 'auto' in place of a sensor ID to mean the sensor being forecast, as in {'sensor': 'auto', 'lower': '0 kW'}, which says which of its sources to train on and how to clean its readings. See [choosing which data sources to train on](https://flexmeasures.readthedocs.io/latest/features/forecasting.html#choosing-which-data-sources-to-train-on).",
             "example": [
               {
                 "sensor": 2095,
@@ -5504,6 +7012,12 @@
                   "type": "integer"
                 },
                 {
+                  "type": "string",
+                  "enum": [
+                    "auto"
+                  ]
+                },
+                {
                   "$ref": "#/components/schemas/SensorReference"
                 }
               ]
@@ -5512,7 +7026,7 @@
           "regressors": {
             "type": "array",
             "default": [],
-            "description": "Sensor IDs or source-filtered sensor references used as both past and future regressors. Use this if both realizations and forecasts recorded on this sensor matter as a regressor. When a sensor reference lists multiple sources, the first listed source wins if they contain beliefs with the same event and belief time.",
+            "description": "Sensor IDs or sensor references used as both past and future regressors. A reference can filter by source, and can carry lower, upper and snap bounds that clean this sensor's readings before the model trains on them. Use this if both realizations and forecasts recorded on this sensor matter as a regressor. Write 'auto' in place of a sensor ID to mean the sensor being forecast, as in {'sensor': 'auto', 'lower': '0 kW'}, which says which of its sources to train on and how to clean its readings. See [choosing which data sources to train on](https://flexmeasures.readthedocs.io/latest/features/forecasting.html#choosing-which-data-sources-to-train-on).",
             "example": [
               {
                 "sensor": 2093,
@@ -5532,6 +7046,12 @@
               "oneOf": [
                 {
                   "type": "integer"
+                },
+                {
+                  "type": "string",
+                  "enum": [
+                    "auto"
+                  ]
                 },
                 {
                   "$ref": "#/components/schemas/SensorReference"
@@ -5566,7 +7086,7 @@
               "null"
             ],
             "default": false,
-            "description": "Whether to clip negative values in forecasts. Defaults to None (disabled).",
+            "description": "Whether to clip negative values in forecasts. Defaults to false (disabled). Prefer setting <code>lower</code> to 0, which bounds the forecast explicitly; this field is meant to be deprecated.",
             "example": true
           },
           "lower": {
@@ -5703,7 +7223,8 @@
             "enum": [
               "id",
               "name",
-              "owner"
+              "owner",
+              "asset_type"
             ],
             "description": "Sort results by this field."
           },
@@ -5744,9 +7265,12 @@
             "example": false
           },
           "include_public": {
-            "type": "boolean",
-            "default": false,
-            "description": "Whether to include public assets. Ignored if an `account_id` is set. To fetch only public assets, use [/assets/public/](#/Assets/get_api_v3_0_assets_public) instead.",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": null,
+            "description": "Whether to include public assets. Leave out to let `all_accessible` and `root` decide: those include public assets, while a listing of a single account does not. To fetch only public assets, use [/assets/public/](#/Assets/get_api_v3_0_assets_public) instead.",
             "example": false
           },
           "asset_type": {
@@ -5902,7 +7426,9 @@
               "$ref": "#/components/schemas/Sensor"
             }
           },
-          "sensors_to_show": {},
+          "sensors_to_show": {
+            "description": "The graphs to show for this asset. Set it to null (the default for a new asset) to show suggested graphs, which are two of the asset's sensors, or to an empty list to show no graphs."
+          },
           "flex_context": {},
           "flex_model": {},
           "sensors_to_show_as_kpis": {},
@@ -5952,7 +7478,7 @@
           "end": {
             "type": "string",
             "format": "date-time",
-            "description": "End time in ISO 8601 format.",
+            "description": "End time in ISO 8601 format. An end equal to the start makes an instantaneous annotation.",
             "example": "2026-02-11T19:00:00+01:00"
           },
           "type": {
@@ -5985,6 +7511,203 @@
         ],
         "additionalProperties": false
       },
+      "AutomationDependency": {
+        "type": "object",
+        "properties": {
+          "automation": {
+            "type": "integer",
+            "description": "ID of the automation to wait for. It may recur on another schedule.",
+            "example": 4
+          },
+          "allow-failure": {
+            "type": "boolean",
+            "default": false,
+            "description": "Whether a run goes ahead when the upstream run failed or did not happen, rather than being skipped.",
+            "example": false
+          }
+        },
+        "required": [
+          "automation"
+        ],
+        "additionalProperties": false
+      },
+      "AutomationCreationSchema": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "default": "forecasting",
+            "description": "Registered automation type: forecasting, scheduling, reporting, or a type provided by an installed plugin."
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "cron": {
+            "type": "string"
+          },
+          "timezone": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null,
+            "description": "IANA timezone in which the cron expression is interpreted. Defaults to the asset's own timezone, taken from its timezone attribute or one of its sensors, and to the server's FLEXMEASURES_TIMEZONE if the asset has neither.",
+            "example": "Europe/Amsterdam"
+          },
+          "active": {
+            "type": "boolean",
+            "default": true
+          },
+          "critical": {
+            "type": "boolean",
+            "default": false,
+            "description": "Whether this automation is critical to the organisation. It changes nothing about how the automation runs or how its failures are retried; it decides whether a failed run is handed to the host's critical-automation-failure hooks."
+          },
+          "monitored": {
+            "type": "boolean",
+            "default": true,
+            "description": "Whether `flexmeasures monitor automations` reports this automation's failed runs. Runs that failed while it was not monitored are reported once it is monitored again. Only the host's admins and the account-admins of the asset's organisation may create an unmonitored automation.",
+            "example": true
+          },
+          "parameters": {
+            "type": "object",
+            "additionalProperties": {}
+          },
+          "data-generator": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null,
+            "description": "Class of the data generator that computes this automation's results, reported back as the automation's `source`. A forecast automation defaults to TrainPredictPipeline, a report automation has to name its reporter (such as PandasReporter), a plugin type declares its generator, and a schedule automation's generator follows from the asset and the flex config.",
+            "example": "TrainPredictPipeline"
+          },
+          "config": {
+            "type": "object",
+            "description": "Configuration stored on the data generator, as opposed to the `parameters` it runs with. Used by forecast, report and plugin automation types.",
+            "example": {},
+            "additionalProperties": {}
+          },
+          "source": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "ID of an existing data source to reuse, instead of naming a `data-generator` and its `config`.",
+            "example": 6
+          },
+          "depends-on": {
+            "type": "array",
+            "description": "The automations whose runs each run of this automation waits for: their latest runs due at or before its own scheduled time. A run queues its jobs once these have ended, and is skipped if one of them failed, unless its dependency allows for failure. Upstream automations can be on any asset you can read, and may recur on another schedule. A run on demand does not wait.",
+            "example": [
+              {
+                "automation": 4,
+                "allow-failure": false
+              }
+            ],
+            "items": {
+              "$ref": "#/components/schemas/AutomationDependency"
+            }
+          }
+        },
+        "required": [
+          "cron",
+          "name"
+        ],
+        "additionalProperties": false
+      },
+      "AutomationUpdateSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "cron": {
+            "type": "string"
+          },
+          "timezone": {
+            "type": "string",
+            "description": "IANA timezone in which the cron expression is interpreted.",
+            "example": "Europe/Amsterdam"
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "depends-on": {
+            "type": "array",
+            "description": "The automations whose runs each run of this automation waits for: their latest runs due at or before its own scheduled time. A run queues its jobs once these have ended, and is skipped if one of them failed, unless its dependency allows for failure. Upstream automations can be on any asset you can read, and may recur on another schedule. A run on demand does not wait. Replaces the automations it depended on; send an empty list to have its runs wait for none.",
+            "example": [
+              {
+                "automation": 4,
+                "allow-failure": true
+              }
+            ],
+            "items": {
+              "$ref": "#/components/schemas/AutomationDependency"
+            }
+          },
+          "critical": {
+            "type": "boolean"
+          },
+          "monitored": {
+            "type": "boolean",
+            "description": "Whether `flexmeasures monitor automations` reports this automation's failed runs. Runs that failed while it was not monitored are reported once it is monitored again. Only the host's admins and the account-admins of the asset's organisation may change it.",
+            "example": true
+          },
+          "parameters": {
+            "type": "object",
+            "description": "New parameters, replacing the current ones as a whole.",
+            "additionalProperties": {}
+          },
+          "data-generator": {
+            "type": "string",
+            "description": "Class of a new data generator. Leaving out the config keeps the current one.",
+            "example": "TrainPredictPipeline"
+          },
+          "config": {
+            "type": "object",
+            "description": "New configuration for the data generator, replacing the current one as a whole. The automation moves to the data source storing it, and the old data source is left as it is.",
+            "example": {},
+            "additionalProperties": {}
+          },
+          "source": {
+            "type": "integer",
+            "description": "ID of an existing data source to move the automation to, instead of naming a `data-generator` and its `config`.",
+            "example": 6
+          },
+          "run-as-me": {
+            "type": "boolean",
+            "description": "Have the automation run as you from now on, so that every run checks your access, rather than that of the user it runs as now (its creator, at first). Without it, a change of what the automation computes has to pass the access checks of both you and that user. Use this to take over an automation whose runs are refused, for instance because that user's account was deactivated, or they no longer have access to one of its sensors.",
+            "example": true
+          }
+        },
+        "additionalProperties": false
+      },
+      "ReportTriggerSchema": {
+        "type": "object",
+        "properties": {
+          "reporter": {
+            "type": "string"
+          },
+          "config": {
+            "type": "object",
+            "additionalProperties": {}
+          },
+          "parameters": {
+            "type": "object",
+            "additionalProperties": {}
+          }
+        },
+        "required": [
+          "parameters",
+          "reporter"
+        ],
+        "additionalProperties": false
+      },
       "CopyAssetSchema": {
         "type": "object",
         "properties": {
@@ -5999,31 +7722,6 @@
             "example": 482
           }
         },
-        "additionalProperties": false
-      },
-      "DefaultAssetViewJSONSchema": {
-        "type": "object",
-        "properties": {
-          "default_asset_view": {
-            "type": "string",
-            "enum": [
-              "Audit Log",
-              "Context",
-              "Graphs",
-              "Properties",
-              "Status"
-            ],
-            "description": "The default asset view to show."
-          },
-          "use_as_default": {
-            "type": "boolean",
-            "default": true,
-            "description": "Whether to use this view as default."
-          }
-        },
-        "required": [
-          "default_asset_view"
-        ],
         "additionalProperties": false
       },
       "AccountRole": {
@@ -6225,6 +7923,26 @@
         ],
         "additionalProperties": false
       },
+      "DeleteSensorAnnotations": {
+        "type": "object",
+        "properties": {
+          "source": {
+            "type": "integer",
+            "description": "ID of the data source whose annotations to delete. If not provided, annotations from all sources are deleted."
+          },
+          "start": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Only delete annotations starting at or after this datetime (ISO 8601)."
+          },
+          "end": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Only delete annotations ending at or before this datetime (ISO 8601)."
+          }
+        },
+        "additionalProperties": false
+      },
       "DeleteSensorData": {
         "type": "object",
         "properties": {
@@ -6237,10 +7955,10 @@
             "format": "date-time",
             "description": "Only delete data with event start at or after this datetime (ISO 8601)."
           },
-          "until": {
+          "end": {
             "type": "string",
             "format": "date-time",
-            "description": "Only delete data with event end at or before this datetime (ISO 8601)."
+            "description": "Only delete data with event end at or before this datetime (ISO 8601). Formerly called `until`, which is still accepted."
           }
         },
         "additionalProperties": false
@@ -6718,7 +8436,7 @@
             "description": "Obsolete identifier from [<abbr title='Universal Smart Energy Framework'>USEF</abbr>](https://www.usef.energy/)."
           },
           "attributes": {
-            "description": "JSON serializable attributes to store arbitrary information on the sensor. A few attributes lead to special behaviour, such as `consumption_is_positive`, which informs the platform whether consumption values should be saved (and shown in charts) as positive or negative values, `floor_datetimes_to_resolution`, which controls whether off-clock datetimes are floored to a non-instantaneous sensor's resolution, and `frequency`, which rounds incoming instantaneous measurements to a configured Pandas frequency.",
+            "description": "JSON serializable attributes to store arbitrary information on the sensor. A few attributes lead to special behaviour, such as `consumption_is_positive`, which informs the platform whether consumption values should be saved (and shown in charts) as positive or negative values, `floor_datetimes_to_resolution`, which controls whether off-clock datetimes are floored to a non-instantaneous sensor's resolution, and `frequency`, which rounds incoming instantaneous measurements to a configured Pandas frequency. `cell-method` (`sum`, `mean`, `maximum`, `minimum` or `point`, after the cell methods of the CF conventions) says how each value relates to its interval, which decides how data posted at another resolution is resampled: changes over the interval (`sum`) are split and summed, levels, flows and prices (`mean`, the default) are repeated and averaged, bounds (`maximum`, `minimum`) are repeated and aggregated by maximum or minimum, and instants (`point`) are repeated and the last value per interval is kept.",
             "example": "{\"consumption_is_positive\": true, \"floor_datetimes_to_resolution\": true}"
           },
           "generic_asset_id": {
@@ -6866,6 +8584,15 @@
             ],
             "default": false
           },
+          "prior": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "All uploaded data has been recorded prior to this [belief time](https://flexmeasures.readthedocs.io/latest/concepts/time-series-and-beliefs.html#beliefs-and-their-recording-time), given as an ISO 8601 datetime with a timezone offset. Defaults to the time of upload. Cannot be combined with belief-time-measured-instantly.",
+            "example": "2026-10-15T12:00:00+02:00"
+          },
           "unit": {
             "type": "string"
           }
@@ -6999,7 +8726,7 @@
           "soc-min": {
             "type": "string",
             "x-minimum": "0 MWh",
-            "description": "A constant and non-negotiable lower boundary for all SoC values in the schedule.\nIf omitted, no lower boundary is applied.\nIf used, this is regarded as an unsurpassable physical limitation.\nTo set softer boundaries, use the <code>soc-minima</code> flex-model field instead together with the <code>soc-minima-breach-price</code> field in the flex-context.\n",
+            "description": "A constant and non-negotiable lower boundary for all SoC values in the schedule.\nIf omitted, it defaults to 0 for storage whose state of charge is known and measured in energy units (kWh, MWh), since an energy stock cannot hold less than nothing.\nIf used, this is regarded as an unsurpassable physical limitation.\nTo set softer boundaries, use the <code>soc-minima</code> flex-model field instead together with the <code>soc-minima-breach-price</code> field in the flex-context.\n",
             "example": "2.5 kWh"
           },
           "soc-max": {
@@ -7079,6 +8806,12 @@
             "description": "Tie-breaking policy to apply if conditions are stable, which signals a preference to charge sooner rather than later (defaults to True).\nIt also signals a preference to discharge later.\nBoolean option only.\n",
             "example": true
           },
+          "react": {
+            "type": "boolean",
+            "default": false,
+            "description": "Whether this device reacts to deviations at the connection between two schedule triggers (defaults to false).\nSetting it to true opts in to the reaction rules: the device's schedule then comes with a per-slot <code>reaction</code>, see <a href=\"/ui/static/documentation/html/search.html?q=reaction_rules\" target=\"_blank\" rel=\"noopener noreferrer\">the docs</a>.\nDevices react in series, in the order of the flex-model.\n",
+            "example": true
+          },
           "soc-maxima": {
             "description": "Set points that form upper boundaries at certain times, e.g. to target an empty heat buffer before a maintenance window.\nSoft constraints by default (see <code>relax-soc-constraints</code>).",
             "example": [
@@ -7156,7 +8889,7 @@
           "soc-gain": {
             "type": "array",
             "minItems": 1,
-            "description": "SoC gain per time step, e.g. from a secondary energy source. Useful if energy is inserted by an external process (in-flow).\nThis field allows setting multiple components, either fixed or dynamic, which add up to an aggregated gain.\nThis field represents an energy flow (for instance, in kW) rather than saying something about an (allowed) energy state (for instance, in kWh).\nThe SoC gain is unaffected by the charging efficiency.\n",
+            "description": "SoC gain per time step, e.g. from a secondary energy source. Useful if energy is inserted by an external process (in-flow).\nThis field allows setting multiple components, either fixed or dynamic, which add up to an aggregated gain.\nThis field represents an energy flow (for instance, in kW) rather than saying something about an (allowed) energy state (for instance, in kWh).\nThe SoC gain is unaffected by the charging efficiency.\nIf the scheduler cannot apply it in full without crossing <code>soc-min</code> or <code>soc-max</code>, it may leave part of it out, at the <code>soc-delta-breach-price</code> in the flex-context.\n",
             "example": [
               "100 Wh/h",
               {
@@ -7168,7 +8901,7 @@
           "soc-usage": {
             "type": "array",
             "minItems": 1,
-            "description": "SoC drain per time step, e.g. from a load or heat sink.\nUseful if energy is extracted by an external process or there are dissipating losses (out-flow).\nThis field allows setting multiple components, either fixed or dynamic, which add up to an aggregated usage.\nThis field represents an energy flow (for instance, in kW) rather than saying something about an (allowed) energy state (for instance, in kWh).\nThe SoC drain is unaffected by the discharging efficiency.\n",
+            "description": "SoC drain per time step, e.g. from a load or heat sink.\nUseful if energy is extracted by an external process or there are dissipating losses (out-flow).\nThis field allows setting multiple components, either fixed or dynamic, which add up to an aggregated usage.\nThis field represents an energy flow (for instance, in kW) rather than saying something about an (allowed) energy state (for instance, in kWh).\nThe SoC drain is unaffected by the discharging efficiency.\nIf the scheduler cannot apply it in full without crossing <code>soc-min</code> or <code>soc-max</code>, it may leave part of it out, at the <code>soc-delta-breach-price</code> in the flex-context.\n",
             "example": [
               "100 Wh/h",
               {
@@ -7192,6 +8925,15 @@
             "minimum": 0.0,
             "description": "Positive coupling magnitude for this device within its coupling group.\nThe scheduler couples the power flows of all devices in the group: each device's power is its coupling coefficient times the group's common flow level.\nThe flow direction of each device is inferred from which directional capacity is set: a device given only a <code>production-capacity</code> is an output (producing) device, and a device given only a <code>consumption-capacity</code> is an input (consuming) device.\nThe unspecified direction is assumed to be zero (mirroring how a missing directional site capacity defaults to zero), so there is no need to set the opposite direction to a fixed 0 (though setting it explicitly still works).\nFor example, a CHP unit with 50% thermal and 30% electrical efficiency uses a gas input device (coefficient 1), a heat output device (coefficient 0.5) and an electricity output device (coefficient 0.3).\nDefaults to 1.\n",
             "example": 0.5
+          },
+          "priority": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null,
+            "description": "Name of the priority this device belongs to.\nIts SoC constraints are then priced using the breach prices set for this priority in the flex-context's <code>priorities</code> field, rather than the flex-context's own <code>soc-minima-breach-price</code> and <code>soc-maxima-breach-price</code>.\nIn a multi-commodity flex-context, the priority is looked up in the context of the device's commodity, where the name must be listed in <code>priorities</code>.\nDevices that share a priority are priced alike, so no fair division of a shortfall among them is guaranteed.\n",
+            "example": "high"
           },
           "sensor": {
             "type": "integer",

@@ -20,10 +20,15 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: '.pre-commit-config.yaml'
-          version: "0.10.9"
+          version: "0.12.7"
       - name: Install dev dependencies
         run: uv sync --only-group dev --frozen
-      - uses: tox-dev/action-pre-commit-uv@v1
+      # We don't use tox-dev/action-pre-commit-uv here.
+      # It runs pre-commit with `--with pre-commit-uv`, which drags in the latest uv and puts it ahead of our pinned one on PATH, where the `uv run ...` hooks below would pick it up and trip over [tool.uv].required-version.
+      # All our hooks are `language: system`, so pre-commit-uv has no hook environments to speed up here anyway.
+      # pre-commit itself comes from the locked dev group, so CI does not follow its latest release.
+      - name: Run pre-commit hooks
+        run: uv run --no-sync pre-commit run --all-files --show-diff-on-failure --color=always
 
   test:
     needs: check
@@ -31,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        py_version: [ "3.10", "3.11", "3.12" ]
+        py_version: [ "3.11", "3.12", "3.13", "3.14" ]
         include:
         # Include coverage for Python 3.12
           - py_version: 3.12
@@ -50,16 +55,11 @@ jobs:
         # NB the --ignore and -k "not ..." statements are not used to ignore test modules,
         # but only to ignore some modules with doctests that do not (yet) pass (e.g. requiring app contexts)
         run: |
-          if [[ "${{ matrix.py_version }}" == "3.10" ]]; then
-            PYTEST_K="not get_object_or_literal and not get_or_create_model and not find_smallest_common_unit"
-          else
-            PYTEST_K="not get_object_or_literal and not get_or_create_model"
-          fi
-          
           uv run pytest -v \
           --doctest-modules \
           --ignore documentation \
           --ignore wsgi.py \
+          --ignore gunicorn.conf.py \
           --ignore flexmeasures/cli/data_add.py \
           --ignore flexmeasures/cli/data_delete.py \
           --ignore flexmeasures/cli/data_edit.py \
@@ -69,7 +69,7 @@ jobs:
           --ignore flexmeasures/cli/monitor.py \
           --ignore flexmeasures/data/migrations \
           --ignore flexmeasures/data/scripts \
-          -k "$PYTEST_K" \
+          -k "not get_object_or_literal and not get_or_create_model" \
           --cov=flexmeasures \
           --cov-branch \
           --cov-report=lcov

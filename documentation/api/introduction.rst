@@ -1,7 +1,7 @@
 .. _api_introduction:
 
 API Introduction
-============
+================
 
 This document details the Application Programming Interface (API) of the FlexMeasures web service. The API supports user automation for flexibility valorisation in the energy sector, both in a live setting and for the purpose of simulating scenarios. The web service adheres to the concepts and terminology used in the Universal Smart Energy Framework (USEF).
 
@@ -23,7 +23,7 @@ So if you are running FlexMeasures on your computer, it would be:
 
 .. code-block:: html
 
-    https://localhost:5000/api
+    http://localhost:5000/api
 
 Let's assume we are running a server for a client at:
 
@@ -61,6 +61,7 @@ All API responses include a ``FlexMeasures-Version`` header with the current ser
 
 .. code-block:: http
 
+    HTTP/1.1 200 OK
     FlexMeasures-Version: 0.32.0
     API-Version: v3_0
 
@@ -77,6 +78,8 @@ Service usage is only possible with a user access token specified in the request
     {
         "Authorization": "<token>"
     }
+
+Tokens sent in the URL (e.g. as ``?auth_token=<token>``) are refused with ``400 (Bad Request)``, as URLs end up in logs and browser histories.
 
 A fresh "<token>" can be generated on the user's profile after logging in:
 
@@ -244,6 +247,22 @@ This returns the current execution status and a human-readable result message. F
 
     Both of these endpoints will also return `202 Accepted` if the job is still being computed, so clients can continue to poll them directly if they prefer.
 
+**Retrying after a failed job:**
+
+Schedule trigger requests are de-duplicated: a request whose arguments match one that was sent before is answered with the id of the job that was already created for it, rather than with a new job.
+That holds for as long as the job cache remembers the request (see the ``FLEXMEASURES_JOB_CACHE_TTL`` config setting, one hour by default), and regardless of how that job ended.
+Re-sending a request whose job failed therefore hands back that same failed job, rather than starting a new attempt.
+
+To have FlexMeasures compute a new schedule within that hour, either change something about the request, or set ``force-new-job-creation``:
+
+.. code-block:: json
+
+    {
+        "start": "2015-06-02T10:00:00+00:00",
+        "duration": "PT12H",
+        "force-new-job-creation": true
+    }
+
 .. _api_deprecation:
 
 Deprecation and sunset
@@ -297,9 +316,9 @@ Response field naming (``job``, ``schedule``, ``forecast``)
 """""""""""""""""""""""""""""""""""""""""""""""""""""""""""
 
 Background-job trigger endpoints (e.g. ``POST /sensors/<id>/schedules/trigger``, ``POST /assets/<id>/schedules/trigger``, ``POST /sensors/<id>/forecasts/trigger``) and ``GET /api/v3_0/jobs/<uuid>`` return a canonical ``job`` field (and, for job status, kebab-case metadata fields such as ``func-name``) alongside older field names (``schedule``, ``forecast``, ``func_name``, etc.) kept purely for backward compatibility.
-These older field names are **not currently marked as deprecated** via the ``Deprecation``/``Sunset``/``Link`` headers described above: within API version ``v3_0`` they are additive and will keep working unchanged.
+Within API version ``v3.0``, these older field names are additive aliases and will keep working unchanged.
 
-New clients should prefer the canonical fields. Any eventual removal of the older field names is planned to happen only as part of a new, whole API version (following the same versioned deprecation/sunset flow described in :ref:`api_deprecation_hosts`), not as a field-by-field change within ``v3_0``. See the `API v4 planning discussion <https://github.com/FlexMeasures/flexmeasures/discussions/2349>`_ for the current state of that plan.
+New clients should prefer the canonical fields. Any eventual removal of the older field names is planned to happen only as part of a new, whole API version, following the same versioned deprecation/sunset flow described in :ref:`api_deprecation_hosts`. See the `API v4 planning discussion <https://github.com/FlexMeasures/flexmeasures/discussions/2349>`_ for the current state of that plan.
 
 .. _api_deprecation_hosts:
 
@@ -313,6 +332,7 @@ FlexMeasures versions go through the following stages for deprecating major feat
 - :ref:`api_deprecation_stage_3`: status 410 (Gone)
 
 Let's go over these stages in more detail.
+Hosts can customize the dates and information links used in deprecation and sunset headers with ``FLEXMEASURES_DEPRECATION_AND_SUNSET`` (see :ref:`Sunset Configuration<sunset-config>`).
 
 .. _api_deprecation_stage_1:
 

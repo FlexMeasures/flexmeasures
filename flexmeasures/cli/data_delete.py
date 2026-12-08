@@ -17,7 +17,14 @@ from sqlalchemy import delete, func, select
 from flexmeasures import Source
 from flexmeasures.data import db
 from flexmeasures.data.models.user import Account, AccountRole, RolesAccounts, User
+from flexmeasures.data.models.automations import Automation
 from flexmeasures.data.models.generic_assets import GenericAsset
+from flexmeasures.data.schemas.automations import AutomationIdField
+from flexmeasures.data.services.automations import (
+    delete_automation as remove_automation,
+    get_automations_waiting_for,
+    get_automations_involving_sensor,
+)
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
 from flexmeasures.data.schemas import (
     AccountIdField,
@@ -26,13 +33,16 @@ from flexmeasures.data.schemas import (
     SensorIdField,
     SourceIdField,
 )
+from flexmeasures.data.services.generic_assets import delete_asset
 from flexmeasures.data.services.users import find_user_by_email, delete_user
 from flexmeasures.data.services.sensors import delete_sensor as delete_sensor_and_data
 from flexmeasures.cli.utils import (
+    LoggedClickExceptionGroup,
     abort,
     done,
     DeprecatedOption,
     DeprecatedOptionsCommand,
+    MsgStyle,
 )
 from flexmeasures.utils.flexmeasures_inflection import join_words_into_a_list
 from flexmeasures.utils.secrets_utils import delete_secret, get_secret_paths
@@ -68,7 +78,7 @@ def _count_affected_secrets(
     )
 
 
-@click.group("delete")
+@click.group("delete", cls=LoggedClickExceptionGroup)
 def fm_delete_data():
     """FlexMeasures: Delete data."""
 
@@ -269,8 +279,37 @@ def delete_asset_and_data(asset: GenericAsset, force: bool):
             f"Delete {asset.__repr__()}, including all its sensors, data and children?"
         )
         click.confirm(prompt, abort=True)
-    db.session.execute(delete(GenericAsset).filter_by(id=asset.id))
+    delete_asset(asset)
     db.session.commit()
+
+
+@fm_delete_data.command("automation")
+@with_appcontext
+@click.option(
+    "--id",
+    "automation",
+    required=True,
+    type=AutomationIdField(),
+    help="ID of the automation to delete.",
+)
+@click.option("--force/--no-force", default=False, help="Skip confirmation prompt.")
+def delete_automation(automation: Automation, force: bool):
+    """
+    Delete an automation.
+    """
+    if not force:
+        prompt = f"Delete automation '{automation.name}' (ID: {automation.id}) of asset '{automation.asset.name}'?"
+        waiting = get_automations_waiting_for(automation)
+        if waiting:
+            names = ", ".join(f"'{other.name}' (ID: {other.id})" for other in waiting)
+            prompt = f"{names} {'waits' if len(waiting) == 1 else 'wait'} for this automation, and will run without it from now on. {prompt}"
+        click.confirm(prompt, abort=True)
+    remove_automation(automation, origin="CLI")
+    db.session.commit()
+    click.secho(
+        f"Successfully deleted automation '{automation.name}' (ID: {automation.id}).",
+        **MsgStyle.SUCCESS,
+    )
 
 
 @fm_delete_data.command("structure")
@@ -451,7 +490,9 @@ def delete_beliefs(  # noqa: C901
     )
 
     # Prompt based on count of query
-    num_beliefs_up_for_deletion = db.session.scalar(select(func.count()).select_from(q))
+    num_beliefs_up_for_deletion = db.session.scalar(
+        select(func.count()).select_from(q.subquery())
+    )
     # repr(entity) includes the IDs, which matters for the confirmation prompt
     if num_beliefs_up_for_deletion == 0:
         done("0 beliefs found.")
@@ -467,7 +508,9 @@ def delete_beliefs(  # noqa: C901
     )
     click.secho(f"Removing {num_beliefs_up_for_deletion} beliefs ...")
     db.session.commit()
-    num_beliefs_after = db.session.scalar(select(func.count()).select_from(q))
+    num_beliefs_after = db.session.scalar(
+        select(func.count()).select_from(q.subquery())
+    )
     # only show the entity names for the final confirmation
     message = f"{num_beliefs_after} beliefs left on sensors "
     if sensors:
@@ -550,7 +593,9 @@ def delete_unchanged_beliefs(
     if end:
         q = q.join(Sensor, TimedBelief.sensor_id == Sensor.id)
         q = q.filter(TimedBelief.event_start <= end - Sensor.event_resolution)
-    num_beliefs_before = db.session.scalar(select(func.count()).select_from(q))
+    num_beliefs_before = db.session.scalar(
+        select(func.count()).select_from(q.subquery())
+    )
     unchanged_queries = []
     num_forecasts_up_for_deletion = 0
     num_measurements_up_for_deletion = 0
@@ -565,7 +610,7 @@ def delete_unchanged_beliefs(
         )
         unchanged_queries.append(q_unchanged_forecasts)
         num_forecasts_up_for_deletion = db.session.scalar(
-            select(func.count()).select_from(q_unchanged_forecasts)
+            select(func.count()).select_from(q_unchanged_forecasts.subquery())
         )
     if delete_unchanged_measurements:
         q_unchanged_measurements = query_unchanged_beliefs(
@@ -578,7 +623,7 @@ def delete_unchanged_beliefs(
         )
         unchanged_queries.append(q_unchanged_measurements)
         num_measurements_up_for_deletion = db.session.scalar(
-            select(func.count()).select_from(q_unchanged_measurements)
+            select(func.count()).select_from(q_unchanged_measurements.subquery())
         )
 
     num_beliefs_up_for_deletion = (
@@ -600,7 +645,9 @@ def delete_unchanged_beliefs(
         db.session.delete(b)
     click.secho(f"Removing {num_beliefs_up_for_deletion} beliefs ...")
     db.session.commit()
-    num_beliefs_after = db.session.scalar(select(func.count()).select_from(q))
+    num_beliefs_after = db.session.scalar(
+        select(func.count()).select_from(q.subquery())
+    )
     done(f"{num_beliefs_after} beliefs left.")
 
 
@@ -663,6 +710,22 @@ def delete_sensor(
         .select_from(TimedBelief)
         .where(TimedBelief.sensor_id.in_([sensor.id for sensor in sensors]))
     ).scalar_one()
+    # An automation refers to its sensors by ID in its parameters, which no foreign key protects,
+    # so deleting one here would leave the automation to fail on its next run. Say so up front.
+    for sensor in sensors:
+        involved_automations = get_automations_involving_sensor(sensor)
+        if involved_automations:
+            click.secho(
+                f"Sensor {sensor.id} is used by "
+                + join_words_into_a_list(
+                    [
+                        f"automation '{automation.name}' ({automation.id})"
+                        for automation in involved_automations
+                    ]
+                )
+                + ", which will fail on the next run after this deletion.",
+                **MsgStyle.WARN,
+            )
     click.confirm(
         f"Delete {', '.join(sensor.__repr__() for sensor in sensors)}, along with {n_beliefs} beliefs?",
         abort=True,

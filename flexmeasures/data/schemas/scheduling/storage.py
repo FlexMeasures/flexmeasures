@@ -14,7 +14,8 @@ from marshmallow import (
 )
 from marshmallow.validate import OneOf, ValidationError
 
-from flexmeasures import Asset, Sensor
+from flexmeasures.data.models.generic_assets import GenericAsset as Asset
+from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.schemas.generic_assets import GenericAssetIdField
 from flexmeasures.data.schemas.units import QuantityField
 from flexmeasures.data.schemas.scheduling import metadata
@@ -78,6 +79,15 @@ def _validate_coupling_name(coupling: str | None):
         raise ValidationError(
             "The `coupling` field, when provided, must be a non-empty (non-whitespace) name.",
             field_name="coupling",
+        )
+
+
+def _validate_priority_name(priority: str | None):
+    """Reject blank priority names, which would be easy to mistype and hard to spot."""
+    if priority is not None and not priority.strip():
+        raise ValidationError(
+            "The `priority` field, when provided, must be a non-empty (non-whitespace) name.",
+            field_name="priority",
         )
 
 
@@ -161,10 +171,10 @@ class EfficiencyField(QuantityField):
     Examples:
 
         >>> ef = EfficiencyField()
-        >>> ef.deserialize(0.9)
-        <Quantity(90.0, 'percent')>
-        >>> ef.deserialize("90%")
-        <Quantity(90, 'percent')>
+        >>> print(ef.deserialize(0.9))
+        90.0 %
+        >>> print(ef.deserialize("90%"))
+        90 %
         >>> ef.deserialize("0%")
         Traceback (most recent call last):
         ...
@@ -307,6 +317,18 @@ class OperationModeSchema(Schema):
             )
 
 
+#: The ways a device can move its power away from its plan, as signed power moves (positive is consumption):
+#: consumption-up and production-down move the power up, consumption-down and production-up move it down,
+#: each within the half-axis its name refers to.
+#: Read by the scheduler from the internal flex-model key ``reaction_directions``, which is not yet exposed through the public schema.
+REACTION_DIRECTIONS = (
+    "consumption-up",
+    "consumption-down",
+    "production-up",
+    "production-down",
+)
+
+
 class StorageFlexModelSchema(Schema):
     """
     This schema lists fields we require when scheduling storage assets.
@@ -421,6 +443,12 @@ class StorageFlexModelSchema(Schema):
         metadata=metadata.PREFER_CHARGING_SOONER.to_dict(),
     )
 
+    react = fields.Bool(
+        data_key="react",
+        load_default=False,
+        metadata=metadata.REACT.to_dict(),
+    )
+
     # Timezone placeholders for the soc_maxima, soc_minima and soc_targets fields are overridden in __init__
     soc_maxima = VariableQuantityField(
         to_unit="MWh",
@@ -518,6 +546,12 @@ class StorageFlexModelSchema(Schema):
         load_default=1.0,
         validate=validate.Range(min=0, min_inclusive=False),
         metadata=metadata.COUPLING_COEFFICIENT.to_dict(),
+    )
+    priority = fields.Str(
+        data_key="priority",
+        required=False,
+        load_default=None,
+        metadata=metadata.PRIORITY.to_dict(),
     )
 
     def __init__(
@@ -654,6 +688,10 @@ class StorageFlexModelSchema(Schema):
     @validates("coupling")
     def validate_coupling(self, coupling: str | None, **kwargs):
         _validate_coupling_name(coupling)
+
+    @validates("priority")
+    def validate_priority(self, priority: str | None, **kwargs):
+        _validate_priority_name(priority)
 
     @validates_schema
     def validate_coupling_direction_is_unambiguous(self, data: dict, **kwargs):
@@ -846,6 +884,8 @@ class DBStorageFlexModelSchema(Schema):
         data_key="prefer-curtailing-later", load_default=True
     )
 
+    react = fields.Bool(data_key="react", load_default=False)
+
     power_capacity = VariableQuantityField(
         to_unit="MW",
         data_key="power-capacity",
@@ -891,6 +931,12 @@ class DBStorageFlexModelSchema(Schema):
         validate=validate.Range(min=0, min_inclusive=False),
         metadata=metadata.COUPLING_COEFFICIENT.to_dict(),
     )
+    priority = fields.Str(
+        data_key="priority",
+        required=False,
+        load_default=None,
+        metadata=metadata.PRIORITY.to_dict(),
+    )
 
     mapped_schema_keys: dict
 
@@ -919,6 +965,10 @@ class DBStorageFlexModelSchema(Schema):
     @validates("coupling")
     def validate_coupling(self, coupling: str | None, **kwargs):
         _validate_coupling_name(coupling)
+
+    @validates("priority")
+    def validate_priority(self, priority: str | None, **kwargs):
+        _validate_priority_name(priority)
 
     @validates_schema
     def forbid_time_series_specs(self, data: dict, **kwargs):

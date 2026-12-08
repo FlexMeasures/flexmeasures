@@ -14,6 +14,7 @@ from flexmeasures.utils.unit_utils import (
     units_are_convertible,
     is_energy_unit,
     is_power_unit,
+    unit_fits,
     ur,
 )
 
@@ -63,6 +64,35 @@ def test_convert_unit(
     else:
         expected_data = pd.Series(expected_values)
     pd.testing.assert_series_equal(converted_data, expected_data)
+
+
+@pytest.mark.parametrize(
+    "from_unit, to_unit, event_resolution, expected_values",
+    [
+        ("MW", "kW", None, [1000.0, None, 3000.0]),
+        ("kWh", "kW", timedelta(minutes=15), [4.0, None, 12.0]),
+        ("°C", "K", None, [274.15, None, 276.15]),
+    ],
+)
+def test_convert_unit_preserves_missing_list_values(
+    from_unit,
+    to_unit,
+    event_resolution,
+    expected_values,
+):
+    """Unit conversion should preserve gaps represented by null list values."""
+    converted_data = convert_units(
+        data=[1, None, 3],
+        from_unit=from_unit,
+        to_unit=to_unit,
+        event_resolution=event_resolution,
+    )
+
+    assert isinstance(converted_data, list)
+    pd.testing.assert_series_equal(
+        pd.Series(converted_data, dtype=float),
+        pd.Series(expected_values, dtype=float),
+    )
 
 
 @pytest.mark.parametrize(
@@ -283,3 +313,30 @@ def test_is_power_unit(unit: str, power_unit: bool):
 )
 def test_is_energy_unit(unit: str, energy_unit: bool):
     assert is_energy_unit(unit) is energy_unit
+
+
+@pytest.mark.parametrize(
+    "unit, compatible_unit, dimension, fits",
+    [
+        ("MW", "kW", None, True),
+        (
+            "kWh",
+            "kW",
+            None,
+            True,
+        ),  # a stock converts to its flow, knowing the resolution
+        ("EUR", "kW", None, False),
+        ("", "dimensionless", None, True),  # a sensor without a unit is dimensionless
+        ("%", "dimensionless", None, True),
+        ("kW", "dimensionless", None, False),
+        ("KRW/kWh", None, "energy price", True),
+        ("EUR/kW", None, "energy price", False),
+        ("EUR/MWh", "EUR/kWh", "energy price", True),
+        ("EUR/MWh", "kW", "energy price", False),  # both are checked
+        ("not-a-unit", None, "power", False),
+    ],
+)
+def test_unit_fits(
+    unit: str, compatible_unit: str | None, dimension: str | None, fits: bool
+):
+    assert unit_fits(unit, compatible_unit=compatible_unit, dimension=dimension) is fits

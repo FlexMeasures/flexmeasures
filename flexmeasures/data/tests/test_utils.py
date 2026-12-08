@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import logging
 
+from alembic.script.revision import ResolutionError
 from sqlalchemy.exc import OperationalError, ProgrammingError
 
 from flexmeasures.data import db, register_at
 from flexmeasures.data.utils import (
     DatabaseSchemaRevisionStatus,
+    database_schema_has_revision,
     format_database_schema_revision_status,
     get_database_schema_revision_status,
 )
@@ -40,6 +42,38 @@ class _DummyScriptDirectory:
         return self._heads
 
 
+class _DummyRevision:
+    def __init__(self, revision: str):
+        self.revision = revision
+
+
+class _DummyRevisionMap:
+    def __init__(self, revisions: tuple[str, ...]):
+        self._revisions = revisions
+
+    def iterate_revisions(self, *args, **kwargs):
+        return (_DummyRevision(revision) for revision in self._revisions)
+
+
+class _DummyRevisionMapWithUnknownRevision:
+    def iterate_revisions(self, *args, **kwargs):
+        def revisions():
+            raise ResolutionError("No such revision or branch 'unknown-a'", "unknown-a")
+            yield
+
+        return revisions()
+
+
+class _DummyScriptDirectoryWithRevisionMap(_DummyScriptDirectory):
+    def __init__(self, heads: tuple[str, ...], revisions: tuple[str, ...]):
+        super().__init__(heads)
+        self.revision_map = _DummyRevisionMap(revisions)
+
+
+class _DummyScriptDirectoryWithUnknownRevisionMap(_DummyScriptDirectory):
+    revision_map = _DummyRevisionMapWithUnknownRevision()
+
+
 def test_schema_mismatch_log_record_is_deduplicated(
     app, clean_redis, monkeypatch, caplog
 ):
@@ -62,6 +96,15 @@ def test_schema_mismatch_log_record_is_deduplicated(
     monkeypatch.setattr(
         "flexmeasures.data.utils.get_database_schema_revision_status",
         lambda app: revision_status,
+    )
+    # register_at() stores what it finds on the app, which the whole session shares,
+    # so let monkeypatch restore those attributes rather than leak the mocked status into later tests.
+    monkeypatch.setattr(app, "database_schema_revision_status", None, raising=False)
+    monkeypatch.setattr(
+        app,
+        "database_schema_is_migrated_to_head",
+        getattr(app, "database_schema_is_migrated_to_head", True),
+        raising=False,
     )
 
     with caplog.at_level(logging.ERROR):
@@ -181,3 +224,80 @@ def test_database_schema_revision_status_records_connectivity_failure(app, monke
     assert status.expected_heads == ("head-a",)
     assert status.inspection_error is not None
     assert status.is_migrated_to_head is False
+
+
+def test_database_schema_has_revision_when_revision_is_in_current_history(
+    app, monkeypatch
+):
+    monkeypatch.setattr(db.engine, "connect", lambda: _DummyConnection())
+    monkeypatch.setattr(
+        "flexmeasures.data.utils.MigrationContext.configure",
+        lambda connection: _DummyMigrationContext(("head-a",)),
+    )
+    monkeypatch.setattr(
+        "flexmeasures.data.utils.ScriptDirectory.from_config",
+        lambda config: _DummyScriptDirectoryWithRevisionMap(
+            heads=("head-a",), revisions=("head-a", "required-a")
+        ),
+    )
+
+    assert database_schema_has_revision(app, "required-a") is True
+
+
+def test_database_schema_has_revision_reuses_the_status_found_at_boot(app, monkeypatch):
+    """The revision status that register_at() stored on the app is reused, without another round trip to the database."""
+
+    def connect():
+        raise AssertionError("The database was queried again.")
+
+    monkeypatch.setattr(db.engine, "connect", connect)
+    monkeypatch.setattr(
+        app,
+        "database_schema_revision_status",
+        DatabaseSchemaRevisionStatus(
+            current_heads=("head-a",), expected_heads=("head-a",)
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "flexmeasures.data.utils.ScriptDirectory.from_config",
+        lambda config: _DummyScriptDirectoryWithRevisionMap(
+            heads=("head-a",), revisions=("head-a", "required-a")
+        ),
+    )
+
+    assert database_schema_has_revision(app, "required-a") is True
+
+
+def test_database_schema_has_revision_false_when_revision_is_not_in_current_history(
+    app, monkeypatch
+):
+    monkeypatch.setattr(db.engine, "connect", lambda: _DummyConnection())
+    monkeypatch.setattr(
+        "flexmeasures.data.utils.MigrationContext.configure",
+        lambda connection: _DummyMigrationContext(("old-a",)),
+    )
+    monkeypatch.setattr(
+        "flexmeasures.data.utils.ScriptDirectory.from_config",
+        lambda config: _DummyScriptDirectoryWithRevisionMap(
+            heads=("head-a",), revisions=("old-a",)
+        ),
+    )
+
+    assert database_schema_has_revision(app, "required-a") is False
+
+
+def test_database_schema_has_revision_false_when_current_revision_is_unknown(
+    app, monkeypatch
+):
+    monkeypatch.setattr(db.engine, "connect", lambda: _DummyConnection())
+    monkeypatch.setattr(
+        "flexmeasures.data.utils.MigrationContext.configure",
+        lambda connection: _DummyMigrationContext(("unknown-a",)),
+    )
+    monkeypatch.setattr(
+        "flexmeasures.data.utils.ScriptDirectory.from_config",
+        lambda config: _DummyScriptDirectoryWithUnknownRevisionMap(("head-a",)),
+    )
+
+    assert database_schema_has_revision(app, "required-a") is False

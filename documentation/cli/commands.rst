@@ -22,7 +22,7 @@ of which some are referred to in this documentation.
 
 
 ``add`` - Add data
---------------
+------------------
 
 ================================================= =======================================
 ``flexmeasures add initial-structure``            Initialize structural data like users, roles and asset types. 
@@ -41,11 +41,12 @@ of which some are referred to in this documentation.
 ``flexmeasures add annotation``                   Add annotation to accounts, assets and/or sensors.
 ``flexmeasures add toy-account``                  Create a toy account, for tutorials and trying things.
 ``flexmeasures add report``                       Create a report.
+``flexmeasures add automation``                   Add an automation: a recurring task (computing forecasts, schedules or reports) on an asset, with its own cron timezone.
 ================================================= =======================================
 
 
 ``show`` - Show data
---------------
+--------------------
 
 ================================================= =======================================
 ``flexmeasures show accounts``                    List accounts.
@@ -53,11 +54,13 @@ of which some are referred to in this documentation.
 ``flexmeasures show asset-types``                 List available asset types.
 ``flexmeasures show asset``                       Show an asset and its sensors.
 ``flexmeasures show assets``                      Show all assets for a given account or public assets.
+``flexmeasures show automations``                 List automations, or show one automation in detail.
 ``flexmeasures show plans``                       List plans, with the rate limits they set.
 ``flexmeasures show roles``                       List available account- and user roles.
 ``flexmeasures show data-sources``                List available data sources.
 ``flexmeasures show beliefs``                     Plot time series data.
 ``flexmeasures show reporters``                   List available reporters.
+``flexmeasures show report-templates``            List prepared report templates, or print one in full.
 ``flexmeasures show schedulers``                  List available schedulers.
 ``flexmeasures show chart``                       Export charts to PNG or SVG.
 ``flexmeasures show forecasters``                 List available forecasters.
@@ -66,19 +69,21 @@ of which some are referred to in this documentation.
 
 
 ``edit`` - Edit data
---------------
+--------------------
 
 ================================================= =======================================
 ``flexmeasures edit attribute``                   Edit (or add) an asset attribute or sensor attribute.
 ``flexmeasures edit plan``                        Edit a plan's name, rate limits and quotas, or retire it.
+``flexmeasures edit reset-rate-limit``            Reset an account's rate limits, so that its requests are accepted again straight away.
 ``flexmeasures edit secret``                      Edit (or add) an encrypted secret on an account or asset.
 ``flexmeasures edit resample-data``               Assign a new event resolution to an existing sensor and resample its data accordingly.
 ``flexmeasures edit transfer-parenthood``         (Re)assign parent assets.
 ``flexmeasures edit transfer-ownership``          Transfer the ownership of an asset and its children to a different account.
+``flexmeasures edit automation``                  Edit an automation's name, recurrence, timezone, activation status, parameters, data generator or the user it runs as.
 ================================================= =======================================
 
 ``delete`` - Delete data
---------------
+------------------------
 
 ================================================= =======================================
 ``flexmeasures delete structure``                 Delete all structural (non time-series) data, like assets (types), roles and users.
@@ -93,20 +98,22 @@ of which some are referred to in this documentation.
 ``flexmeasures delete prognoses``                 Delete forecasts and schedules (forecasts > 0).
 ``flexmeasures delete unchanged-beliefs``         Delete unchanged beliefs.
 ``flexmeasures delete nan-beliefs``               Delete NaN beliefs.
+``flexmeasures delete automation``                Delete an automation.
 ================================================= =======================================
 
 
 ``monitor`` - Monitoring
---------------
+------------------------
 
 ================================================= =======================================
 ``flexmeasures monitor latest-run``               Check if the given task's last successful execution happened less than the allowed time ago.
 ``flexmeasures monitor last-seen``                Check if given users last contact (via a request) happened less than the allowed time ago.
+``flexmeasures monitor automations``              Email a digest of the automation runs that failed since the last check.
 ================================================= =======================================
 
 
 ``jobs`` - Job queueing
---------------
+-----------------------
 
 ================================================= =======================================
 ``flexmeasures jobs run-worker``                  Start a worker process for forecasting and/or scheduling jobs.
@@ -117,11 +124,13 @@ of which some are referred to in this documentation.
 ``flexmeasures jobs run-job``                     Run a single job (useful for debugging it)
 ``flexmeasures jobs inspect-job``                 Inspect a background job and print its current status, result and metadata.
 ``flexmeasures jobs stats``                       Show estimated live statistics of the queueing system.
+``flexmeasures jobs check-source-references``     List waiting jobs that refer to a data source which no longer exists, or which a database upgrade will merge.
+``flexmeasures jobs run-automations``             Handle due and missed forecast automation runs (invoke once per minute, e.g. via cron).
 ================================================= =======================================
 
 
 ``db-ops`` - Operations on the whole database
---------------
+---------------------------------------------
 
 ================================================= =======================================
 ``flexmeasures db-ops dump``                      Create a dump of all current data (using ``pg_dump``).

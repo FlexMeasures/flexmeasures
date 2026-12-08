@@ -17,9 +17,11 @@ import vl_convert as vlc
 from string import Template
 import json
 from sqlalchemy import select, func
+from sqlalchemy.orm import selectinload
 
 from flexmeasures.data import db
 from flexmeasures.data.models.user import Account, AccountRole, Plan, User, Role
+from flexmeasures.data.models.automations import Automation
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
@@ -27,16 +29,28 @@ from flexmeasures.data.schemas.generic_assets import (
     GenericAssetIdField,
     SensorsToShowSchema,
 )
+from flexmeasures.data.schemas.automations import AutomationIdField
 from flexmeasures.data.schemas.sensors import SensorIdField
 from flexmeasures.data.schemas.account import AccountIdField
 from flexmeasures.data.schemas.sources import DataSourceIdField
-from flexmeasures.data.schemas.times import AwareDateTimeField, DurationField
+from flexmeasures.data.schemas.times import (
+    AwareDateTimeField,
+    DurationField,
+    TimezoneField,
+)
+from flexmeasures.data.services.automations import (
+    AutomationSensorsUnknown,
+    describe_cronstr,
+    get_automations_waiting_for,
+    resolve_automation_sensors,
+)
 from flexmeasures.data.services.time_series import simplify_index
 from flexmeasures.utils.time_utils import (
     determine_minimum_resampling_resolution,
     server_now,
 )
 from flexmeasures.cli.utils import (
+    LoggedClickExceptionGroup,
     MsgStyle,
     validate_unique,
     tabulate_account_assets,
@@ -50,7 +64,7 @@ from flexmeasures.cli.utils import (
 )
 
 
-@click.group("show")
+@click.group("show", cls=LoggedClickExceptionGroup)
 def fm_show_data():
     """FlexMeasures: Show data."""
 
@@ -85,10 +99,7 @@ def list_accounts():
 @with_appcontext
 def list_plans():
     """
-    List all plans on this FlexMeasures instance, with the rate limits they set.
-
-    The quota fields a plan carries (max_users, max_assets and max_clients) are left out,
-    as long as nothing enforces them yet.
+    List all plans on this FlexMeasures instance, with their limits and quotas.
     """
     plans = db.session.scalars(select(Plan).order_by(Plan.name)).all()
     if not plans:
@@ -101,7 +112,9 @@ def list_plans():
             plan.name,
             plan.default_rate_limit,
             plan.trigger_rate_limit,
-            plan.rate_limit_key.value if plan.rate_limit_key else None,
+            plan.max_users,
+            plan.max_assets,
+            plan.max_clients,
             "yes" if plan.legacy else "no",
         )
         for plan in plans
@@ -114,13 +127,15 @@ def list_plans():
                 "Name",
                 "Default rate limit",
                 "Trigger rate limit",
-                "Rate limit key",
+                "Max active users",
+                "Max assets",
+                "Max clients",
                 "Legacy",
             ],
         )
     )
     click.echo(
-        "\nAn empty cell means the server-wide setting applies."
+        "\nAn empty rate limit uses the server-wide setting; an empty quota means unlimited."
         "\nA legacy plan keeps applying to the accounts already on it, but is no longer offered when assigning a plan."
     )
 
@@ -175,6 +190,32 @@ def show_account(account):
         )
     else:
         click.secho("Account has no roles.", **MsgStyle.WARN)
+    click.echo()
+
+    plan = account.plan
+    plan_name = (
+        f"{plan.name}{' (legacy)' if plan.legacy else ''}"
+        if plan is not None
+        else "No plan (server defaults apply)"
+    )
+    click.echo(f"Plan: {plan_name}")
+    click.echo("------")
+    click.echo(
+        "Default API rate limit: "
+        + (
+            plan.default_rate_limit
+            if plan is not None and plan.default_rate_limit is not None
+            else app.config["FLEXMEASURES_API_DEFAULT_RATE_LIMIT"]
+        )
+    )
+    click.echo(
+        "Trigger rate limit: "
+        + (
+            plan.trigger_rate_limit
+            if plan is not None and plan.trigger_rate_limit is not None
+            else app.config["FLEXMEASURES_API_TRIGGER_RATE_LIMIT"]
+        )
+    )
     click.echo()
 
     users = db.session.scalars(
@@ -283,14 +324,17 @@ def show_generic_asset(asset):
         )
     click.echo(f"======{len(asset.name) * '='}{separator_num * '='}\n")
 
-    standardized_sensors_to_show = SensorsToShowSchema().deserialize(
-        asset.sensors_to_show
-    )
+    if asset.sensors_to_show is None:
+        formatted_sensors_to_show = "Not set (graphs are suggested)"
+    else:
+        formatted_sensors_to_show = _format_sensors_to_show(
+            SensorsToShowSchema().deserialize(asset.sensors_to_show)
+        )
     asset_data = [
         (
             asset.generic_asset_type.name,
             asset.location,
-            _format_sensors_to_show(standardized_sensors_to_show),
+            formatted_sensors_to_show,
             "".join([f"{k}: {v}\n" for k, v in asset.attributes.items()]),
             asset.external_id,
         )
@@ -403,6 +447,230 @@ def _format_sensor_plot(plot: dict) -> str:
             else asset_text
         )
     return str(plot)
+
+
+@fm_show_data.command("automations")
+@with_appcontext
+@click.option(
+    "--id",
+    "automation",
+    required=False,
+    type=AutomationIdField(),
+    help="ID of a single automation, to show that automation in more detail.",
+)
+@click.option(
+    "--asset", type=GenericAssetIdField(), help="Only show automations on this asset."
+)
+@click.option(
+    "--as-json",
+    is_flag=True,
+    help="Include stored configuration and parameters as JSON.",
+)
+def list_automations(
+    automation: Automation | None = None,
+    asset: GenericAsset | None = None,
+    as_json: bool = False,
+):
+    """
+    Show automations, or one automation in detail.
+
+    Without --id, all automations are listed, including inactive ones.
+    Their IDs are the ones to pass to `flexmeasures edit automation`, `flexmeasures delete automation` and `flexmeasures jobs run-automation`.
+    """
+    from flexmeasures.data.automations import get_automation_types
+    from flexmeasures.data.schemas.automations import AutomationSchema
+
+    if automation is not None and asset is not None:
+        raise click.UsageError("--id and --asset cannot be combined.")
+    handlers = get_automation_types()
+    if automation is not None and not as_json:
+        _show_automation(automation)
+        return
+
+    query = (
+        select(Automation)
+        .options(selectinload(Automation.asset))
+        .order_by(Automation.asset_id, Automation.id)
+    )
+    if automation is not None:
+        query = query.filter_by(id=automation.id)
+    elif asset is not None:
+        query = query.filter_by(asset_id=asset.id)
+    automations = db.session.scalars(query).all()
+    if as_json:
+        records = []
+        for item in automations:
+            record = AutomationSchema().dump(item)
+            record["available"] = item.type in handlers
+            record["parameters"] = item.parameters
+            generator = item.generator
+            record["source"] = (
+                {
+                    "id": item.generator_id,
+                    "model": generator.model,
+                    "version": generator.version,
+                    "config": generator.attributes.get("data_generator", {}).get(
+                        "config", {}
+                    ),
+                }
+                if generator is not None
+                else None
+            )
+            records.append(record)
+        click.echo(
+            json.dumps(records[0] if automation is not None else records, indent=2)
+        )
+        return
+    if not automations:
+        click.secho(
+            "No automations created yet. Create one with `flexmeasures add automation`.",
+            **MsgStyle.WARN,
+        )
+        return
+
+    click.echo("All automations:\n")
+    click.echo(
+        tabulate(
+            [
+                (
+                    automation.id,
+                    f"{automation.asset.name} (ID: {automation.asset_id})",
+                    automation.name,
+                    (
+                        automation.type
+                        if automation.type in handlers
+                        else f"{automation.type} (plugin unavailable)"
+                    ),
+                    "yes" if automation.active else "no",
+                    "yes" if automation.critical else "no",
+                    "yes" if automation.monitored else "no",
+                    automation.cronstr,
+                    automation.timezone,
+                    _runs_as(automation),
+                )
+                for automation in automations
+            ],
+            headers=[
+                "ID",
+                "Asset",
+                "Name",
+                "Type",
+                "Active",
+                "Critical",
+                "Monitored",
+                "Cron",
+                "Timezone",
+                "Runs as",
+            ],
+        )
+    )
+
+
+def _runs_as(automation: Automation) -> str:
+    """Name the user whose access every run of the automation checks."""
+    from flexmeasures.data.services.automations import describe_run_user
+
+    if automation.execution_user_id is None:
+        # Set up through the CLI, which is trusted, so its runs check nobody's access.
+        return "nobody (CLI)"
+    return describe_run_user(automation.execution_user_id)
+
+
+def _show_automation(automation: Automation):
+    """Show one automation in detail, including the automations it waits for and that wait for it, and the sensors it reads and writes."""
+    title = f"Automation {automation.id}: {automation.name}"
+    click.echo("=" * len(title))
+    click.echo(title)
+    click.echo("=" * len(title) + "\n")
+
+    generator = automation.generator
+    click.echo(
+        tabulate(
+            [
+                ("Asset", f"{automation.asset.name} (ID: {automation.asset_id})"),
+                ("Type", automation.type),
+                ("Active", "yes" if automation.active else "no"),
+                ("Critical", "yes" if automation.critical else "no"),
+                ("Monitored", "yes" if automation.monitored else "no"),
+                (
+                    "Recurrence",
+                    f"{automation.cronstr} ({describe_cronstr(automation.cronstr)})",
+                ),
+                ("Timezone", automation.timezone),
+                ("Runs as", _runs_as(automation)),
+                ("Created at", automation.created_at.isoformat()),
+                ("Cursor", automation.cursor.isoformat()),
+                (
+                    "Generator",
+                    (
+                        f"{generator.name} (ID: {generator.id}, model: {generator.model})"
+                        if generator is not None
+                        else "none"
+                    ),
+                ),
+                ("Parameters", json.dumps(automation.parameters, indent=4)),
+                (
+                    "Waits for",
+                    # Their recurrence says which of their runs this automation's runs wait for.
+                    "\n".join(
+                        f"{dependency.upstream.name} (ID: {dependency.upstream_id}, {dependency.upstream.cronstr} in {dependency.upstream.timezone})"
+                        + (", also when it fails" if dependency.allow_failure else "")
+                        for dependency in automation.dependencies
+                    )
+                    or "none",
+                ),
+                (
+                    "Waited for by",
+                    "\n".join(
+                        f"{waiting.name} (ID: {waiting.id})"
+                        for waiting in get_automations_waiting_for(automation)
+                    )
+                    or "none",
+                ),
+            ],
+            headers=["Field", "Value"],
+        )
+    )
+    click.echo(
+        "\nThe cursor is the most recent scheduled run this automation committed to; runs at or before it are never queued again."
+    )
+    click.echo(
+        "It advances just before queueing, so it does not tell you that the run itself succeeded."
+    )
+
+    try:
+        sensors = resolve_automation_sensors(automation)
+    except AutomationSensorsUnknown as e:
+        # One automation whose sensors no longer resolve should still show its other details,
+        # which are often exactly what is needed to work out why they do not.
+        # A schedule automation's message names its asset rather than itself, so name the automation here,
+        # as an asset may carry several of them.
+        click.secho(
+            f"\nAutomation {automation.id} ('{automation.name}'): {e}", **MsgStyle.WARN
+        )
+        return
+    for role, header in (
+        ("input_sensors", "Sensors it reads"),
+        ("output_sensors", "Sensors it writes"),
+    ):
+        click.echo(f"\n{header}:\n")
+        if not sensors[role]:
+            click.echo("  (no sensors)")
+            continue
+        click.echo(
+            tabulate(
+                [
+                    (
+                        sensor.id,
+                        sensor.name,
+                        sensor.unit,
+                        f"{sensor.generic_asset.name} (ID: {sensor.generic_asset.id})",
+                    )
+                    for sensor in sorted(sensors[role], key=lambda sensor: sensor.id)
+                ],
+                headers=["ID", "Name", "Unit", "Asset"],
+            )
+        )
 
 
 @fm_show_data.command("data-sources")
@@ -752,9 +1020,9 @@ def chart(
 @click.option(
     "--timezone",
     "timezone",
-    type=str,
+    type=TimezoneField(),
     required=False,
-    help="Timezone of the data. If not set, defaults to the timezone of the first non-empty sensor.",
+    help="Timezone of the plot, and of the data exported with --to-file. If not set, defaults to the timezone of the first non-empty sensor.",
 )
 @click.option(
     "--to-file",
@@ -858,9 +1126,7 @@ def plot_beliefs(
         df.columns = [sensor_aliases.get(s.id, s.name) for s in sensors]
 
     # Convert to the requested or default timezone
-    if timezone is not None:
-        timezone = sensors[0].timezone
-    df.index = df.index.tz_convert(timezone)
+    df.index = df.index.tz_convert(timezone or sensors[0].timezone)
 
     # Build title
     if len(sensors) == 1:
@@ -876,6 +1142,7 @@ def plot_beliefs(
 
     uniplot.plot(
         ys=[df[col] for col in df.columns],
+        # uniplot labels the axis in the timezone of the index.
         xs=[df.index for _ in df.columns],
         title=title,
         color=True,
@@ -948,6 +1215,56 @@ def list_reporters():
 
     with app.app_context():
         list_data_generators("reporter")
+
+
+@fm_show_data.command("report-templates")
+@with_appcontext
+@click.option(
+    "--name",
+    "name",
+    required=False,
+    type=click.STRING,
+    help="Print the full YAML of the template with this name (e.g. to pipe it to a file).",
+)
+def show_report_templates(name: str | None = None):
+    """
+    Show prepared report templates: ready-made report definitions to start from.
+
+    Fill in your own sensors (replacing the FILL_IN placeholders) and pass a template
+    to `flexmeasures add report` or `flexmeasures add automation --type reporting`
+    using the --template option.
+    """
+    from flexmeasures.data.services.report_templates import (
+        get_report_template_text,
+        list_report_templates,
+    )
+
+    if name is not None:
+        template_text = get_report_template_text(name)
+        if template_text is None:
+            click.secho(
+                f"Unknown report template '{name}'."
+                " Use `flexmeasures show report-templates` to list the available templates.",
+                **MsgStyle.ERROR,
+            )
+            raise click.Abort()
+        click.echo(template_text)
+        return
+
+    click.echo("Prepared report templates:\n")
+    click.echo(
+        tabulate(
+            [
+                (template["name"], template["reporter"], template["description"])
+                for template in list_report_templates()
+            ],
+            headers=["Name", "Reporter", "Description"],
+        )
+    )
+    click.echo(
+        "\nUse `flexmeasures show report-templates --name <name>` to print a template in full,"
+        "\nor pass `--template <name>` to `flexmeasures add report` or `flexmeasures add automation --type reporting`."
+    )
 
 
 @fm_show_data.command("schedulers")

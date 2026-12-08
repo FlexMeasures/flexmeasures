@@ -1,0 +1,58 @@
+# Prepared report template: daily energy total.
+#
+# Totals the energy recorded by one sensor over each day of the reporting window,
+# using the PandasReporter.
+# Replace each FILL_IN placeholder with one of your own sensor IDs.
+name: daily-energy
+description: Daily energy total from a single power or energy sensor.
+reporter: PandasReporter
+# How the New automation form in the UI presents this template; the CLI does not use it.
+form:
+  # A short summary, shown when hovering over the template in the form's list.
+  summary: "Totals a sensor's energy per day."
+  # Help text under each field, moved from the comments on the parameters below, which the loaded template no longer carries.
+  help:
+    parameters.input[*].sensor: "The sensor recording the power or energy flow to total; a power sensor is totalled using its event resolution."
+    parameters.output[0].sensor: "The sensor to store the report; its unit must be an energy unit (e.g. kWh or MWh), and its event resolution must match the period totalled (a day, by default)."
+  # What each sensor search offers (see the units and dimensions in the energy-costs template):
+  # a power or energy sensor to total, and an energy sensor to store the totals.
+  units:
+    parameters.input[0].sensor: kW
+  dimensions:
+    parameters.output[0].sensor: energy
+config:
+  required_input:
+    # The input is read as kWh, so a power sensor (e.g. in kW) can be totalled just as well
+    # as an energy sensor: power is converted to energy using the sensor's event resolution.
+    - name: energy
+      unit: kWh
+  required_output:
+    # The report is computed in kWh and converted to the unit of the output sensor.
+    - name: daily-energy
+      unit: kWh
+  transformations:
+    # Total the energy per day (edit "1D" to match the event resolution of your output sensor).
+    # Meter data has a belief time per value (each is known at the end of its interval),
+    # so only the most recent belief about each day is kept, which is the total over the whole day.
+    - df_input: energy
+      df_output: daily-energy
+      method: resample_events
+      args: ["1D"]
+      kwargs:
+        method: sum
+        keep_only_most_recent_belief: true
+parameters:
+  input:
+    # The sensor recording the power or energy flow to total.
+    - name: energy
+      sensor: FILL_IN
+  output:
+    # The sensor to store the report; its unit must be an energy unit (e.g. kWh or MWh),
+    # and its event resolution must be the period totalled above (a day, by default).
+    - name: daily-energy
+      sensor: FILL_IN
+  # Rolling reporting window, which a report automation needs, as it refuses a fixed period:
+  # each run reports on the previous day.
+  # For a one-off report, fixed "start" and "end" datetimes can replace it.
+  start-offset: -1D,DB
+  end-offset: DB

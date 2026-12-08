@@ -4,13 +4,17 @@ from datetime import datetime, timedelta
 from typing import Any
 
 
-from flexmeasures.data.models.reporting import Reporter
+from flexmeasures.data.models.reporting import (
+    INPUT_BOUND_KEYS,
+    Reporter,
+    read_input_beliefs,
+)
 from flexmeasures.data.schemas.reporting.profit import (
     ProfitOrLossReporterConfigSchema,
     ProfitOrLossReporterParametersSchema,
 )
 from flexmeasures.data.models.time_series import Sensor
-from flexmeasures.utils.time_utils import server_now
+from flexmeasures.utils.time_utils import server_now, to_calendar_offset
 from flexmeasures.data.queries.utils import simplify_index
 from flexmeasures.utils.unit_utils import ur, determine_stock_unit, is_currency_unit
 
@@ -21,8 +25,7 @@ class ProfitOrLossReporter(Reporter):
     Given power/energy and price sensors, this reporter computes the profit (revenue - cost)
     or losses (cost - revenue) of a power/energy flow under a certain tariff.
 
-    Sign convention (by default)
-    ----------------
+    **Sign convention (by default)**
 
     Power flows:
         (+) production
@@ -46,6 +49,15 @@ class ProfitOrLossReporter(Reporter):
 
     weights: dict
     method: str
+
+    @property
+    def input_sensors(self) -> list:
+        """Return the flow and price sensors read by this reporter."""
+        return self._resolve_sensors(
+            super().input_sensors,
+            self._config.get("consumption_price_sensor"),
+            self._config.get("production_price_sensor"),
+        )
 
     def _compute_report(
         self,
@@ -105,7 +117,10 @@ class ProfitOrLossReporter(Reporter):
 
         # get power/energy time series
         power_energy_data = simplify_index(
-            input_sensor.search_beliefs(
+            read_input_beliefs(
+                input_sensor,
+                # This reporter reads the rest of the input entry itself, so only the bounds are handed over.
+                {key: input[0][key] for key in INPUT_BOUND_KEYS if key in input[0]},
                 event_starts_after=start,
                 event_ends_before=end,
                 beliefs_before=belief_time,
@@ -160,7 +175,9 @@ class ProfitOrLossReporter(Reporter):
             _result = result.copy()
 
             # resample result to the event_resolution of the output sensor
-            _result = _result.resample(output_sensor.event_resolution).sum()
+            _result = _result.resample(
+                to_calendar_offset(output_sensor.event_resolution)
+            ).sum()
 
             # convert BeliefsSeries into a BeliefsDataFrame
             _result["belief_time"] = belief_time

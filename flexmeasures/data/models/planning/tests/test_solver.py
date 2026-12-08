@@ -41,7 +41,7 @@ from flexmeasures.utils.calculations import (
     apply_stock_changes_and_losses,
     integrate_time_series,
 )
-from flexmeasures.tests.utils import get_test_sensor
+from flexmeasures.tests.utils import get_power_sensor, get_test_sensor
 from flexmeasures.utils.time_utils import as_server_time
 from flexmeasures.utils.unit_utils import convert_units, ur
 
@@ -82,13 +82,16 @@ def test_storage_loss_function(
 
 
 @pytest.mark.parametrize("use_inflexible_device", [False, True])
-@pytest.mark.parametrize("battery_name", ["Test battery", "Test small battery"])
+@pytest.mark.parametrize(
+    "battery_name, soc_at_start", [("Test battery", 2.5), ("Test small battery", 0.005)]
+)
 def test_battery_solver_day_1(
     setup_planning_test_data,
     add_battery_assets,
     add_inflexible_device_forecasts,
     use_inflexible_device,
     battery_name,
+    soc_at_start,
     db,
 ):
     epex_da, battery = get_sensors_from_db(
@@ -98,13 +101,12 @@ def test_battery_solver_day_1(
     start = tz.localize(datetime(2015, 1, 1))
     end = tz.localize(datetime(2015, 1, 2))
     resolution = timedelta(minutes=15)
-    soc_at_start = battery.get_attribute("soc_in_mwh")
     scheduler: Scheduler = StorageScheduler(
         battery,
         start,
         end,
         resolution,
-        flex_model={"soc-at-start": soc_at_start},
+        flex_model={"soc-at-start": f"{soc_at_start} MWh"},
         flex_context={
             "inflexible-device-sensors": (
                 [s.id for s in add_inflexible_device_forecasts.keys()]
@@ -152,7 +154,7 @@ def test_battery_solver_day_2(
     start = tz.localize(datetime(2015, 1, 2))
     end = tz.localize(datetime(2015, 1, 3))
     resolution = timedelta(minutes=15)
-    soc_at_start = battery.get_attribute("soc_in_mwh")
+    soc_at_start = 2.5  # MWh
     soc_min = 0.5
     soc_max = 4.5
     scheduler = StorageScheduler(
@@ -161,7 +163,7 @@ def test_battery_solver_day_2(
         end,
         resolution,
         flex_model={
-            "soc-at-start": soc_at_start,
+            "soc-at-start": f"{soc_at_start} MWh",
             "soc-min": soc_min,
             "soc-max": soc_max,
             "roundtrip-efficiency": roundtrip_efficiency,
@@ -200,12 +202,8 @@ def test_battery_solver_day_2(
         )  # Buy what you can to sell later
     elif storage_efficiency > 0.9:
         # If only the roundtrip efficiency is poor, best to stand idle (keep a high SoC as long as possible)
-        assert soc_schedule.loc[start + timedelta(hours=8)] == battery.get_attribute(
-            "soc_in_mwh"
-        )
-        assert soc_schedule.loc[start + timedelta(hours=16)] == battery.get_attribute(
-            "soc_in_mwh"
-        )
+        assert soc_schedule.loc[start + timedelta(hours=8)] == soc_at_start
+        assert soc_schedule.loc[start + timedelta(hours=16)] == soc_at_start
     else:
         # If the storage efficiency is poor, regardless of whether the roundtrip efficiency is poor, best to sell asap
         assert soc_schedule.loc[start + timedelta(hours=8)] == max(
@@ -753,7 +751,7 @@ def test_building_solver_day_2(
     assert soc_schedule.iloc[-1] == soc_min_value
 
 
-def test_soc_bounds_timeseries(db, add_battery_assets):
+def test_soc_bounds_timeseries(db, add_battery_assets, add_market_prices):
     """Check that the maxima and minima timeseries alter the result
     of the optimization.
 
@@ -773,7 +771,7 @@ def test_soc_bounds_timeseries(db, add_battery_assets):
 
     # soc parameters
     soc_unit = "MWh"
-    soc_at_start = battery.get_attribute("soc_in_mwh")
+    soc_at_start = 2.5  # MWh
     soc_min = 0.5
     soc_max = 4.5
 
@@ -908,6 +906,47 @@ def test_add_storage_constraints(
     assert (storage_device_constraints["equals"] <= storage_device_constraints["max"])[
         equals_not_nan
     ].all()
+
+
+def test_battery_solver_defaults_soc_min_to_zero(
+    setup_planning_test_data,
+    add_battery_assets,
+    db,
+    monkeypatch,
+):
+    """A battery whose flex-model sets no soc-min should not be scheduled below an empty state of charge.
+
+    Day 2 starts with 8 expensive hours, so without a lower bound, the scheduler would sell more than the battery holds.
+    """
+    _epex_da, battery = get_sensors_from_db(db, add_battery_assets)
+    # Leave soc-min out of the asset's flex-model, too
+    asset_flex_model = {
+        k: v for k, v in battery.generic_asset.flex_model.items() if k != "soc-min"
+    }
+    monkeypatch.setattr(battery.generic_asset, "flex_model", asset_flex_model)
+    tz = pytz.timezone("Europe/Amsterdam")
+    start = tz.localize(datetime(2015, 1, 2))
+    end = tz.localize(datetime(2015, 1, 3))
+    resolution = timedelta(minutes=15)
+    soc_at_start = 2.5  # MWh
+    scheduler = StorageScheduler(
+        battery,
+        start,
+        end,
+        resolution,
+        flex_model={
+            "soc-at-start": f"{soc_at_start} MWh",
+            "soc-max": "4.5 MWh",
+        },
+    )
+    schedule = scheduler.compute()
+
+    soc_schedule = check_constraints(
+        battery, schedule, soc_at_start, soc_min=0, soc_max=4.5
+    )
+
+    # The battery sells what it holds during the expensive hours, and no more
+    assert soc_schedule.min() == pytest.approx(0, abs=1e-6)
 
 
 def test_add_storage_constraints_skips_global_minimum_when_soc_min_is_missing():
@@ -1208,11 +1247,11 @@ def test_validate_constraints(
 
     test_time = start + resolution * 2
 
-    storage_device_constraints["min"] = 0
-    storage_device_constraints["max"] = 10
+    storage_device_constraints["min"] = 0.0
+    storage_device_constraints["max"] = 10.0
 
-    storage_device_constraints["derivative max"] = 1
-    storage_device_constraints["derivative min"] = -1
+    storage_device_constraints["derivative max"] = 1.0
+    storage_device_constraints["derivative min"] = -1.0
 
     storage_device_constraints.loc[
         storage_device_constraints.index == test_time, "min"
@@ -1250,7 +1289,7 @@ def test_validate_constraints(
     assert set(expected_constraint_type_violations) == constraint_type_violations_output
 
 
-def test_infeasible_problem_error(db, add_battery_assets):
+def test_infeasible_problem_error(db, add_battery_assets, add_market_prices):
     """Try to create a schedule with infeasible constraints. soc-max is 4.5 and soc-target is 8.0
 
     Note that this only yields an infeasible problem when constraint relaxation is off;
@@ -1287,13 +1326,13 @@ def test_infeasible_problem_error(db, add_battery_assets):
         return soc_schedule
 
     # soc parameters
-    soc_at_start = battery.get_attribute("soc_in_mwh")
+    soc_at_start = 2.5  # MWh
     infeasible_max_soc_targets = [
         {"datetime": "2015-01-02T16:00:00+01:00", "value": 8.0}
     ]
 
     flex_model = {
-        "soc-at-start": soc_at_start,
+        "soc-at-start": f"{soc_at_start} MWh",
         "soc-min": 0.5,
         "soc-max": 4.5,
         "soc-targets": infeasible_max_soc_targets,
@@ -1305,7 +1344,9 @@ def test_infeasible_problem_error(db, add_battery_assets):
         compute_schedule(flex_model)
 
 
-def test_unreachable_soc_target_is_relaxed_by_default(db, add_battery_assets):
+def test_unreachable_soc_target_is_relaxed_by_default(
+    db, add_battery_assets, add_market_prices
+):
     """An unreachable soc-target no longer makes the problem infeasible.
 
     Same setup as ``test_infeasible_problem_error`` (soc-max 4.5, soc-target 8.0), but
@@ -1320,14 +1361,14 @@ def test_unreachable_soc_target_is_relaxed_by_default(db, add_battery_assets):
     end = tz.localize(datetime(2015, 1, 3))
     resolution = timedelta(hours=1)
 
-    soc_at_start = battery.get_attribute("soc_in_mwh")
+    soc_at_start = 2.5  # MWh
     scheduler = StorageScheduler(
         battery,
         start,
         end,
         resolution,
         flex_model={
-            "soc-at-start": soc_at_start,
+            "soc-at-start": f"{soc_at_start} MWh",
             "soc-min": 0.5,
             "soc-max": 4.5,
             "soc-targets": [{"datetime": "2015-01-02T16:00:00+01:00", "value": 8.0}],
@@ -2236,6 +2277,7 @@ def test_build_device_soc_values(caplog, soc_values, log_message, expected_num_t
 def test_battery_power_capacity_as_sensor(
     db,
     add_battery_assets,
+    add_market_prices,
     add_inflexible_device_forecasts,
     capacity_sensors,
     battery_name,
@@ -2317,7 +2359,11 @@ def test_battery_power_capacity_as_sensor(
 
 
 def test_battery_bothways_power_capacity_as_sensor(
-    db, add_battery_assets, add_inflexible_device_forecasts, capacity_sensors
+    db,
+    add_battery_assets,
+    add_market_prices,
+    add_inflexible_device_forecasts,
+    capacity_sensors,
 ):
     """Check that the charging and discharging power capacities are limited by the power capacity."""
     epex_da, battery = get_sensors_from_db(
@@ -2424,7 +2470,7 @@ def test_dis_charging_efficiency_as_sensor(
     ["delta fails", "delta", "delta hourly", "delta 5min", None],
 )
 def test_battery_stock_delta_sensor(
-    add_battery_assets, add_stock_delta, stock_delta_sensor, db
+    add_battery_assets, add_market_prices, add_stock_delta, stock_delta_sensor, db
 ):
     """
     Test the SOC delta feature using sensors.
@@ -2484,6 +2530,20 @@ def test_battery_stock_delta_sensor(
     )
 
     if stock_delta_sensor == "delta fails":
+        # The usage outruns the battery's power, so, by default, the scheduler leaves part of it unserved,
+        # and charges at full power throughout (see test_stock_delta_slack.py).
+        schedule = scheduler.compute()
+        assert all(schedule == capacity)
+
+        # Without SoC relaxation, the usage applies in full, which makes the problem infeasible.
+        scheduler = StorageScheduler(
+            battery,
+            start,
+            end,
+            resolution,
+            flex_model=flex_model,
+            flex_context={"relax-soc-constraints": False},
+        )
         with pytest.raises(InfeasibleProblemException):
             scheduler.compute()
     elif stock_delta_sensor is None:
@@ -2518,7 +2578,7 @@ def test_battery_stock_delta_sensor(
     ],
 )
 def test_battery_stock_delta_quantity(
-    add_battery_assets, gain, usage, expected_delta, db
+    add_battery_assets, add_market_prices, gain, usage, expected_delta, db
 ):
     """
     Test the stock gain field when a constant value is provided.
@@ -2575,7 +2635,7 @@ def test_battery_stock_delta_quantity(
     ],
 )
 def test_battery_efficiency_quantity(
-    add_battery_assets, efficiency, expected_efficiency, db
+    add_battery_assets, add_market_prices, efficiency, expected_efficiency, db
 ):
     """
     Test to ensure correct handling of storage efficiency quantities in the StorageScheduler.
@@ -2629,6 +2689,7 @@ def test_battery_efficiency_quantity(
 )
 def test_battery_storage_efficiency_sensor(
     add_battery_assets,
+    add_market_prices,
     add_storage_efficiency,
     efficiency_sensor_name,
     expected_efficiency,
@@ -2716,6 +2777,7 @@ def test_battery_storage_efficiency_sensor(
 )
 def test_add_storage_constraint_from_sensor(
     add_battery_assets,
+    add_market_prices,
     add_soc_targets,
     sensor_name,
     expected_start,
@@ -2801,7 +2863,9 @@ def test_add_storage_constraint_from_sensor(
     ), "the device constraint values should be 1/4th of the actual SoC values, due to the 15-minute resolution of the battery's power sensor"
 
 
-def test_soc_maxima_minima_targets(db, add_battery_assets, soc_sensors):
+def test_soc_maxima_minima_targets(
+    db, add_battery_assets, add_market_prices, soc_sensors
+):
     """
     Check that the SOC maxima, minima and targets can be defined as sensors in the StorageScheduler.
 
@@ -2809,7 +2873,9 @@ def test_soc_maxima_minima_targets(db, add_battery_assets, soc_sensors):
 
     Moreover, the SOC maxima constraints are defined in MWh to check that the unit conversion works well.
     """
-    power = add_battery_assets["Test battery with dynamic power capacity"].sensors[0]
+    power = get_power_sensor(
+        add_battery_assets["Test battery with dynamic power capacity"]
+    )
     epex_da = get_test_sensor(db)
 
     soc_maxima, soc_minima, soc_targets, expected_soc_schedule = soc_sensors
@@ -2876,6 +2942,7 @@ def test_soc_maxima_minima_targets(db, add_battery_assets, soc_sensors):
 @pytest.mark.parametrize("power_sensor_name", ["power", "power (kW)"])
 def test_battery_storage_different_units(
     add_battery_assets,
+    add_market_prices,
     db,
     power_sensor_name,
     soc_unit,
@@ -3004,6 +3071,7 @@ def test_battery_storage_different_units(
 )
 def test_battery_storage_with_time_series_in_flex_model(
     add_battery_assets,
+    add_market_prices,
     db,
     ts_field,
     ts_specs,
@@ -3476,7 +3544,10 @@ def test_multiple_devices_simultaneous_scheduler():
     ]
 
     individual_costs = [
-        (d, sum(schedule[j] * market_prices[j] for j in range(len(market_prices))))
+        (
+            d,
+            sum(schedule.iloc[j] * market_prices[j] for j in range(len(market_prices))),
+        )
         for d, schedule in enumerate(schedules)
     ]
 
@@ -3530,7 +3601,10 @@ def test_multiple_devices_simultaneous_scheduler():
     ]
 
     individual_costs = [
-        (d, sum(schedule[j] * market_prices[j] for j in range(len(market_prices))))
+        (
+            d,
+            sum(schedule.iloc[j] * market_prices[j] for j in range(len(market_prices))),
+        )
         for d, schedule in enumerate(schedules)
     ]
 
@@ -4222,14 +4296,14 @@ def test_multiple_devices_sequential_scheduler():
             all_schedules.append(schedule)
 
             for j in range(len(schedule)):
-                combined_schedule[j] += schedule[j]
+                combined_schedule[j] += schedule.iloc[j]
 
             # Determine new headroom
             ems_constraints["derivative max"] -= schedule
             ems_constraints["derivative min"] -= schedule
 
             total_cost = sum(
-                schedule[j] * market_prices[j] for j in range(len(market_prices))
+                schedule.iloc[j] * market_prices[j] for j in range(len(market_prices))
             )
             total_costs.append(total_cost)
 
@@ -4612,6 +4686,122 @@ def test_multi_device_battery_fails_on_unresolvable_soc_sensor(
         scheduler.compute()
 
 
+def test_asset_scheduler_charges_from_default_zero_soc(
+    db, building, setup_generic_asset_types
+):
+    """An asset-scheduled battery can meet a soft minimum without ``soc-at-start``.
+
+    Asset scheduling uses the list-based flex-model path even when only one power
+    sensor is scheduled. With no explicit or measured starting SoC, the battery
+    defaults to empty and charges 2 kWh to reach its soft minimum. This exercises
+    the commitment calculation that previously multiplied ``None`` by a float.
+    """
+    battery_type = setup_generic_asset_types["battery"]
+    site = _add_parent_site(db, building, "default starting soc charging test site")
+    power_sensor, _ = _add_battery_device(
+        db,
+        site,
+        battery_type,
+        "default starting soc charging battery",
+        with_soc_sensor=False,
+    )
+    db.session.commit()
+
+    resolution = timedelta(hours=1)
+    start = pd.Timestamp("2020-01-01T00:00:00", tz="Europe/Amsterdam")
+    end = start + 4 * resolution
+
+    scheduler: Scheduler = StorageScheduler(
+        asset_or_sensor=site,
+        start=start,
+        end=end,
+        resolution=resolution,
+        flex_model=[
+            {
+                "sensor": power_sensor.id,
+                "soc-minima": [{"datetime": end.isoformat(), "value": "2 kWh"}],
+                "power-capacity": "1 kW",
+                "consumption-capacity": "1 kW",
+                "production-capacity": "0 kW",
+            },
+        ],
+        flex_context={
+            "consumption-price": "100 EUR/MWh",
+            "production-price": "0 EUR/MWh",
+            "site-power-capacity": "100 kW",
+            "soc-minima-breach-price": "1 EUR/kWh",
+        },
+        return_multiple=True,
+    )
+
+    results = scheduler.compute()
+    schedule = next(
+        result["data"]
+        for result in results
+        if result.get("name") == "storage_schedule"
+        and result.get("sensor") is power_sensor
+    )
+    assert schedule.sum() == pytest.approx(2)
+
+
+def test_asset_scheduler_cannot_discharge_from_default_zero_soc(
+    db, building, setup_generic_asset_types
+):
+    """Hard SoC bounds remain active when an asset-scheduled battery defaults empty.
+
+    Discharging is financially attractive and charging is disabled. The resulting
+    idle schedule demonstrates that the default zero starting SoC is connected to
+    the hard lower bound; without stock constraints, the optimizer would discharge
+    energy that the battery does not hold.
+    """
+    battery_type = setup_generic_asset_types["battery"]
+    site = _add_parent_site(db, building, "default starting soc safety test site")
+    power_sensor, _ = _add_battery_device(
+        db,
+        site,
+        battery_type,
+        "default starting soc safety battery",
+        with_soc_sensor=False,
+    )
+    db.session.commit()
+
+    resolution = timedelta(hours=1)
+    start = pd.Timestamp("2020-01-01T00:00:00", tz="Europe/Amsterdam")
+    end = start + 4 * resolution
+
+    scheduler: Scheduler = StorageScheduler(
+        asset_or_sensor=site,
+        start=start,
+        end=end,
+        resolution=resolution,
+        flex_model=[
+            {
+                "sensor": power_sensor.id,
+                "soc-min": "0 kWh",
+                "soc-max": "1 kWh",
+                "power-capacity": "1 kW",
+                "consumption-capacity": "0 kW",
+                "production-capacity": "1 kW",
+            }
+        ],
+        flex_context={
+            "consumption-price": "1000 EUR/MWh",
+            "production-price": "1000 EUR/MWh",
+            "site-power-capacity": "100 kW",
+        },
+        return_multiple=True,
+    )
+
+    results = scheduler.compute()
+    schedule = next(
+        result["data"]
+        for result in results
+        if result.get("name") == "storage_schedule"
+        and result.get("sensor") is power_sensor
+    )
+    assert np.allclose(schedule, 0)
+
+
 def test_battery_solver_respects_operation_mode_bands(db, add_battery_assets):
     """StorageScheduler.compute() must actually wire "operation-modes" from the
     flex-model through to the LP's device power bands.
@@ -4763,7 +4953,7 @@ def test_battery_solver_inflexible_key_equivalence(
     start = tz.localize(datetime(2015, 1, 1))
     end = tz.localize(datetime(2015, 1, 2))
     resolution = timedelta(minutes=15)
-    soc_at_start = battery.get_attribute("soc_in_mwh")
+    soc_at_start = 2.5  # MWh
 
     inflexible_sensor_ids = [s.id for s in add_inflexible_device_forecasts.keys()]
     flex_contexts = [
@@ -4785,7 +4975,7 @@ def test_battery_solver_inflexible_key_equivalence(
             start,
             end,
             resolution,
-            flex_model={"soc-at-start": soc_at_start},
+            flex_model={"soc-at-start": f"{soc_at_start} MWh"},
             flex_context=flex_context,
         )
         schedules.append(scheduler.compute())

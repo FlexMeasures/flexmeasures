@@ -2,12 +2,17 @@ from datetime import timedelta, datetime
 import json
 import pytest
 import pytz
+from rq.job import JobStatus
 
 from marshmallow import ValidationError
 import pandas as pd
+import timely_beliefs as tb
+from types import SimpleNamespace
 from unittest import mock
 
 from flexmeasures.api.common.schemas.sensor_data import (
+    downsampling_method,
+    sums_values,
     SingleValueField,
     PostSensorDataSchema,
     GetSensorDataSchema,
@@ -19,6 +24,7 @@ from flexmeasures.data.services.sensors import (
     get_stalenesses,
     get_statuses,
     build_asset_jobs_data,
+    serialize_sensor_status_data,
     get_asset_sensors_metadata,
 )
 from flexmeasures.data.schemas.reporting import StatusSchema
@@ -391,6 +397,79 @@ def test_asset_sensors_metadata_old_sensors_to_show_format(db, add_weather_senso
     asset.sensors_to_show = []
 
 
+def test_asset_sensors_metadata_skips_fixed_value_sensors(db, add_weather_sensors):
+    """
+    Regression test: the status page listed the fixed-value sensors that stand in for flex-config quantities,
+    and then queried the status endpoint for their negative IDs, which cannot resolve to a sensor.
+    """
+    asset = add_weather_sensors["asset"]
+    wind_sensor = add_weather_sensors["wind"]
+
+    # Flush to ensure the asset and its sensors have database IDs before referring to them.
+    db.session.flush()
+
+    asset.flex_context = {"site-power-capacity": "1 MW"}
+    asset.sensors_to_show = [
+        {"title": "Wind", "sensor": wind_sensor.id},
+        {
+            "title": "Capacity",
+            "plots": [{"asset": asset.id, "flex-context": "site-power-capacity"}],
+        },
+    ]
+    db.session.add(asset)
+
+    status_data = get_asset_sensors_metadata(asset=asset)
+
+    sensor_ids = [s["id"] for s in status_data]
+    assert wind_sensor.id in sensor_ids
+    assert not [sensor_id for sensor_id in sensor_ids if sensor_id < 0]
+
+    # Reset module-scoped fixture state so later tests are not affected.
+    asset.sensors_to_show = []
+    asset.flex_context = {}
+
+
+def test_sensor_status_tolerates_a_flex_context_sensor_that_is_gone(
+    db, mock_get_statuses, add_weather_sensors
+):
+    """A flex-context can refer to a sensor which no longer exists, and the status page still has to load.
+
+    References to a deleted sensor are cleaned up when the sensor is deleted through the code,
+    so a sensor removed directly in the database leaves them behind.
+    """
+    asset = add_weather_sensors["asset"]
+    wind_sensor = add_weather_sensors["wind"]
+
+    # Flush to ensure the asset and its sensors have database IDs before referring to them.
+    db.session.flush()
+
+    sensor_that_is_gone = 10**6  # No sensor has this id.
+    asset.flex_context = {
+        "consumption-price": {"sensor": sensor_that_is_gone},
+        "production-price": {"sensor": wind_sensor.id},
+    }
+    asset.sensors_to_show = [{"title": "Wind", "sensor": wind_sensor.id}]
+    db.session.add(asset)
+
+    status_data = get_asset_sensors_metadata(asset=asset)
+    sensor_ids = [sensor["id"] for sensor in status_data]
+    assert wind_sensor.id in sensor_ids
+    assert sensor_that_is_gone not in sensor_ids
+
+    # The relation of each sensor to the asset names the fields that refer to it,
+    # which is where a field without a sensor used to bring the page down.
+    mock_get_statuses.return_value = [{"staleness": None, "staleness_since": None}]
+    statuses = serialize_sensor_status_data(sensor=wind_sensor, asset=asset)
+    assert statuses, "the sensor reported no status at all"
+    for status in statuses:
+        assert "flex context (production-price)" in status["relation"]
+        assert "consumption-price" not in status["relation"]
+
+    # Reset module-scoped fixture state so later tests are not affected.
+    asset.sensors_to_show = []
+    asset.flex_context = {}
+
+
 def test_asset_sensors_metadata(
     db, mock_get_statuses, add_weather_sensors, add_battery_assets
 ):
@@ -465,7 +544,7 @@ def test_asset_sensors_metadata(
 
 
 def test_build_asset_jobs_data(db, app, add_battery_assets, clean_redis):
-    """Check that we get both types of jobs for a battery asset."""
+    """Check that we get scheduling, forecasting and reporting jobs."""
     battery_asset = add_battery_assets["Test battery"]
     battery = battery_asset.sensors[0]
     tz = pytz.timezone("Europe/Amsterdam")
@@ -495,26 +574,347 @@ def test_build_asset_jobs_data(db, app, add_battery_assets, clean_redis):
         },
     )
     forecasting_job = app.queues["forecasting"].fetch_job(pipeline_returns["job_id"])
+    reporting_job = app.queues["reporting"].enqueue(sum, [1, 2])
+    reporting_job.meta["exception"] = "report failed"
+    reporting_job.save_meta()
+    reporting_job.set_status(JobStatus.FAILED)
+    app.job_map.add(
+        battery.id,
+        reporting_job.id,
+        queue="reporting",
+        asset_or_sensor_type="sensor",
+    )
 
     jobs_data = build_asset_jobs_data(battery_asset)
     forecasting_jobs_data = [j for j in jobs_data if j["queue"] == "forecasting"]
     scheduling_jobs_data = [j for j in jobs_data if j["queue"] == "scheduling"]
+    reporting_jobs_data = [j for j in jobs_data if j["queue"] == "reporting"]
     assert len(forecasting_jobs_data) == 1
     assert scheduling_jobs_data
+    assert len(reporting_jobs_data) == 1
+    # A job that failed before every queue stored a summary holds a bare message, which is shown as is.
+    assert reporting_jobs_data[0]["err"] == "Reporting job failed with report failed"
     scheduling_job_ids = set()
     for job_data in jobs_data:
         metadata = json.loads(job_data["metadata"])
         if job_data["queue"] == "forecasting":
             assert metadata["job_id"] == forecasting_job.id
             assert job_data["entity"] == f"sensor: {battery.name} (Id: {battery.id})"
-        else:
+            assert job_data["status"] == "queued"
+        elif job_data["queue"] == "scheduling":
             scheduling_job_ids.add(metadata["job_id"])
-        assert job_data["status"] == "queued"
+            assert job_data["status"] == "queued"
+        else:
+            assert metadata["job_id"] == reporting_job.id
+            assert job_data["status"] == JobStatus.FAILED
 
     assert scheduling_job.id in scheduling_job_ids
 
     # Clean up queues
     app.queues["scheduling"].empty()
     app.queues["forecasting"].empty()
+    app.queues["reporting"].empty()
     assert app.queues["scheduling"].count == 0
     assert app.queues["forecasting"].count == 0
+    assert app.queues["reporting"].count == 0
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_build_asset_jobs_data_includes_child_assets(
+    db, app, add_battery_assets, clean_redis, requesting_user
+):
+    """A parent asset reports the jobs of its children too, unless asked not to.
+
+    The jobs of the assets below are listed as far as the current user may read those assets, so this runs as the user owning them.
+    """
+    battery_asset = add_battery_assets["Test battery"]
+    building_asset = battery_asset.parent_asset
+    battery = battery_asset.sensors[0]
+    tz = pytz.timezone("Europe/Amsterdam")
+    start, end = tz.localize(datetime(2015, 1, 2)), tz.localize(datetime(2015, 1, 3))
+
+    scheduling_job = create_scheduling_job(
+        asset_or_sensor=battery,
+        start=start,
+        end=end,
+        belief_time=start,
+        resolution=timedelta(minutes=15),
+    )
+
+    jobs_data = build_asset_jobs_data(building_asset)
+    assert scheduling_job.id in {
+        json.loads(job_data["metadata"])["job_id"] for job_data in jobs_data
+    }, "the building lists the job triggered on the battery below it"
+    reported_job = [
+        job_data for job_data in jobs_data if job_data["job_id"] == scheduling_job.id
+    ][0]
+    assert (reported_job["asset_id"], reported_job["asset_name"]) == (
+        battery_asset.id,
+        battery_asset.name,
+    ), "a job on a sensor names the asset that sensor belongs to, which its entity does not say"
+
+    own_jobs_data = build_asset_jobs_data(building_asset, include_child_assets=False)
+    assert scheduling_job.id not in {
+        json.loads(job_data["metadata"])["job_id"] for job_data in own_jobs_data
+    }, "the building lists only its own jobs when the child assets are left out"
+
+    # Clean up queues
+    app.queues["scheduling"].empty()
+    assert app.queues["scheduling"].count == 0
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_build_asset_jobs_data_reports_current_status(
+    db, app, add_battery_assets, clean_redis, requesting_user
+):
+    """A job's status change shows on the very next listing, paginated or not."""
+    asset = add_battery_assets["Test battery"]
+    job = app.queues["scheduling"].enqueue(sum, [1, 2])
+    app.job_map.add(asset.id, job.id, "scheduling", "asset")
+
+    assert build_asset_jobs_data(asset)[0]["status"] == JobStatus.QUEUED
+    page, total_jobs, filtered_jobs = build_asset_jobs_data(asset, page=1)
+    assert page[0]["status"] == JobStatus.QUEUED
+    assert total_jobs == filtered_jobs == 1
+
+    job.set_status(JobStatus.FAILED)
+
+    assert build_asset_jobs_data(asset)[0]["status"] == JobStatus.FAILED
+    page, _, _ = build_asset_jobs_data(asset, page=1)
+    assert page[0]["job_id"] == job.id
+    assert page[0]["status"] == JobStatus.FAILED
+
+    app.queues["scheduling"].empty()
+
+
+def _sensor(unit: str, resolution: timedelta, cell_method: str | None):
+    """A sensor stand-in, with the attribute `cell-method` only if given."""
+    return SimpleNamespace(
+        id=1,
+        unit=unit,
+        event_resolution=resolution,
+        get_attribute=lambda key, default=None: (
+            cell_method if key == "cell-method" and cell_method else default
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "posted_unit, sensor_unit, as_sum, otherwise",
+    [
+        # kWh to a kW sensor: converted over the posted hour (4 kW), then repeated (or split, if the kW are a ramp)
+        ("kWh", "kW", 1, 4),
+        # kW to a kWh sensor: repeated, then converted per quarter-hour (1 kWh each), whatever the sensor says
+        ("kW", "kWh", 1, 1),
+        ("kW", "kW", 1, 4),  # a flow is repeated; a ramp (sum) is split
+        # kWh to a kWh sensor: split only if the sensor records changes over the interval (a meter); a level is repeated
+        ("kWh", "kWh", 1, 4),
+        ("MWh", "kWh", 1000, 4000),  # converted first (4000 kWh)
+        (
+            "EUR/MWh",
+            "EUR/MWh",
+            1,
+            4,
+        ),  # a price is repeated; a price change (sum) is split
+    ],
+)
+@pytest.mark.parametrize("cell_method", ["sum", None])
+def test_convert_and_upsample_one_hourly_value(
+    posted_unit, sensor_unit, as_sum, otherwise, cell_method
+):
+    """One value of 4, posted for 1 hour to a sensor with a 15-minute resolution.
+
+    Without `cell-method: sum`, values are taken to be levels, flows or prices (such as state-of-charge targets), as before #2841:
+    they are repeated, not split. With it, they are split, in any unit.
+    """
+    data = dict(
+        values=[4.0],
+        unit=posted_unit,
+        duration=timedelta(hours=1),
+        sensor=_sensor(sensor_unit, timedelta(minutes=15), cell_method),
+    )
+    data = PostSensorDataSchema.possibly_convert_and_upsample_values(data)
+    expected = as_sum if cell_method == "sum" else otherwise
+    assert list(data["values"]) == pytest.approx([expected] * 4)
+
+
+def _quarter_hourly_bdf(
+    values: list[float], horizon: bool = False
+) -> tb.BeliefsDataFrame:
+    """Four values for the quarter-hours of one hour, recorded by one source.
+
+    At one belief time, as a POST with a prior (or neither prior nor horizon) gives, or with a belief horizon of 0.
+    """
+    timing = (
+        dict(belief_horizon=timedelta(0))
+        if horizon
+        else dict(belief_time=pd.Timestamp("2026-01-02 00:00", tz="UTC"))
+    )
+    return tb.BeliefsDataFrame(
+        pd.DataFrame(
+            dict(
+                event_start=pd.date_range(
+                    "2026-01-01 00:00", periods=len(values), freq="15min", tz="UTC"
+                ),
+                source=tb.BeliefSource(name="test source"),
+                cumulative_probability=0.5,
+                event_value=values,
+                **timing,
+            )
+        ),
+        sensor=tb.Sensor(name="posted", event_resolution=timedelta(minutes=15)),
+    )
+
+
+def _post_finer(values, posted_unit, sensor, horizon=False):
+    """Run the conversion and downsampling steps of a POST of quarter-hourly values to an hourly sensor."""
+    data = dict(
+        values=list(values),
+        unit=posted_unit,
+        duration=timedelta(hours=1),
+        sensor=sensor,
+    )
+    method = downsampling_method(sensor, posted_unit)
+    data = PostSensorDataSchema.possibly_convert_and_upsample_values(data)
+    return PostSensorDataSchema.possibly_downsample_bdf(
+        _quarter_hourly_bdf(list(data["values"]), horizon=horizon),
+        timedelta(hours=1),
+        method=method,
+    )
+
+
+@pytest.mark.parametrize(
+    "posted_unit, sensor_unit, as_sum, otherwise",
+    [
+        # kWh to a kWh sensor: summed only if the sensor records changes over the interval (a meter); a level is averaged
+        ("kWh", "kWh", 4, 1),
+        # kW to a kWh sensor: converted per quarter-hour (1 kW for 15 minutes is 0.25 kWh), then summed, whatever the sensor says
+        ("kW", "kWh", 1, 1),
+        ("MWh", "kWh", 4000, 1000),  # converted first (1000 kWh each)
+        ("kW", "kW", 4, 1),  # a flow is averaged; a ramp (sum) is summed
+        (
+            "EUR/MWh",
+            "EUR/MWh",
+            4,
+            1,
+        ),  # a price is averaged; a price change (sum) is summed
+    ],
+)
+@pytest.mark.parametrize("cell_method", ["sum", None])
+def test_convert_and_downsample_four_quarter_hourly_values(
+    posted_unit, sensor_unit, as_sum, otherwise, cell_method
+):
+    """Four values of 1, posted for the quarter-hours of one hour to a sensor with an hourly resolution."""
+    bdf = _post_finer(
+        [1.0] * 4, posted_unit, _sensor(sensor_unit, timedelta(hours=1), cell_method)
+    )
+    expected = as_sum if cell_method == "sum" else otherwise
+    assert list(bdf["event_value"]) == pytest.approx([expected])
+
+
+@pytest.mark.parametrize("cell_method, expected", [("sum", 4), ("mean", 1), (None, 1)])
+def test_values_posted_with_a_horizon_are_aggregated(cell_method, expected):
+    """Posted with a horizon, each value has its own belief time; they are still aggregated into one value per hour.
+
+    Summing them raised NotImplementedError, and averaging them left four quarter-hourly values on the hourly sensor.
+    """
+    bdf = _post_finer(
+        [1.0] * 4, "kWh", _sensor("kWh", timedelta(hours=1), cell_method), horizon=True
+    )
+    assert list(bdf["event_value"]) == pytest.approx([expected])
+
+
+@pytest.mark.parametrize("resolution", [timedelta(minutes=15), timedelta(hours=1)])
+@pytest.mark.parametrize("cell_method", ["mean", "point", "maximum"])
+def test_a_flow_cannot_be_posted_to_a_level(resolution, cell_method):
+    """kW posted to a kWh sensor whose values are not changes over the interval (such as a state of charge) is refused."""
+    sensor = _sensor("kWh", resolution, cell_method)
+    with pytest.raises(ValidationError, match="cannot be converted"):
+        sums_values(sensor, "kW")
+
+
+def test_an_unknown_cell_method_is_refused():
+    """A typo is not taken as the default: posting to the sensor is refused, naming the attribute and its values."""
+    sensor = _sensor("kWh", timedelta(minutes=15), "stock_change")
+    with pytest.raises(ValidationError, match="'cell-method'.*sum, mean, maximum"):
+        sums_values(sensor, "kWh")
+
+
+@pytest.mark.parametrize(
+    "unit, cell_method, coarser, finer",
+    [
+        # a change over the interval (sum): split when posted coarser, summed when posted finer, in any unit
+        ("kWh", "sum", 1, 12),  # a meter
+        ("m³", "sum", 1, 12),
+        ("kW", "sum", 1, 12),  # a ramp
+        ("EUR/MWh", "sum", 1, 12),  # a price change
+        ("°C", "sum", 1, 12),  # a temperature change
+        # a level (mean): repeated and averaged
+        ("kWh", "mean", 4, 3),  # state-of-charge targets
+        ("EUR/MWh", "mean", 4, 3),  # a price
+        # a flow (mean): repeated and averaged
+        ("kW", "mean", 4, 3),
+        ("m³/h", "mean", 4, 3),
+        # bounds over the interval: repeated, and the maximum or minimum
+        ("m/s", "maximum", 4, 6),  # wind gusts
+        ("°C", "minimum", 4, 1),
+        # an instant: repeated, and the last value in each interval
+        ("°C", "point", 4, 4),
+    ],
+)
+def test_cell_method_examples(unit, cell_method, coarser, finer):
+    """Each example, posted coarser (one value of 4 for an hour, to a 15-minute sensor) and finer (1, 6, 1 and 4 per quarter-hour,
+    to an hourly sensor), in the same unit as the sensor's."""
+    data = dict(
+        values=[4.0],
+        unit=unit,
+        duration=timedelta(hours=1),
+        sensor=_sensor(unit, timedelta(minutes=15), cell_method),
+    )
+    data = PostSensorDataSchema.possibly_convert_and_upsample_values(data)
+    assert list(data["values"]) == pytest.approx([coarser] * 4)
+
+    bdf = _post_finer(
+        [1.0, 6.0, 1.0, 4.0], unit, _sensor(unit, timedelta(hours=1), cell_method)
+    )
+    assert list(bdf["event_value"]) == pytest.approx([finer])
+    assert bdf.event_resolution == timedelta(hours=1)
+
+
+def test_bounds_posted_with_a_horizon_are_aggregated():
+    bdf = _post_finer(
+        [1.0, 6.0, 1.0, 4.0],
+        "m/s",
+        _sensor("m/s", timedelta(hours=1), "maximum"),
+        horizon=True,
+    )
+    assert list(bdf["event_value"]) == pytest.approx([6.0])
+
+
+@pytest.mark.parametrize(
+    "key, value, error",
+    [
+        ("cell-method", "sum", None),
+        ("cell-method", "point", None),
+        ("cell-method", "stock-change", "Unknown value for 'cell-method'"),
+        (
+            "cell_method",
+            "sum",
+            "did you mean 'cell-method'",
+        ),  # a typo in the key is not silently ignored
+        ("Cell-Method", "sum", "did you mean 'cell-method'"),
+        ("consumption_is_positive", True, None),
+    ],
+)
+def test_cell_method_is_validated_as_a_sensor_attribute(key, value, error):
+    from flexmeasures.data.schemas.attributes import validate_special_attributes
+
+    if error is None:
+        validate_special_attributes(key, value)
+    else:
+        with pytest.raises(ValidationError, match=error):
+            validate_special_attributes(key, value)

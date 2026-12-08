@@ -5,10 +5,13 @@ import pytz
 import pytest
 
 import numpy as np
+from marshmallow import ValidationError
 import pandas as pd
 
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
 from flexmeasures.data.models.planning import Scheduler
+from flexmeasures.data.models.planning.exceptions import InfeasibleProblemException
+from flexmeasures.data.models.planning.linear_optimization import device_scheduler
 from flexmeasures.data.models.planning.soc_projection import (
     project_off_tick_soc_at_start,
     project_off_tick_soc_constraints,
@@ -2416,6 +2419,13 @@ def test_factory_chp_dispatch_through_storage_scheduler(app, db):
             err_msg=f"Unexpected schedule for {sensor.name}",
         )
 
+    commodity_costs = next(
+        r["data"] for r in results if r.get("name") == "commodity_costs"
+    )
+    assert set(commodity_costs.keys()) == {"electricity", "gas"}
+    assert commodity_costs["gas"] > 0
+    assert commodity_costs["electricity"] < 0  # CHP produces net electricity sales
+
 
 def test_off_tick_soc_relaxation_covers_all_devices_of_a_shared_stock(
     add_battery_assets, db
@@ -2530,6 +2540,215 @@ def test_off_tick_soc_relaxation_covers_all_devices_of_a_shared_stock(
     ), "the on-tick device's soc-minima should remain a hard constraint"
 
 
+def _schedule_shared_and_single_stock(
+    template: GenericAsset,
+    db,
+    asset_name: str,
+    device_properties: list[dict],
+    soc_parameters: dict,
+    resolution: timedelta = timedelta(minutes=15),
+) -> tuple[pd.Series, pd.Series | None, pd.Series]:
+    """Schedule a shared stock and, if it has a single device, the same stock without sharing.
+
+    Each entry of ``device_properties`` becomes a device on the shared stock,
+    whose SoC parameters live on a stock-only entry.
+    For a single entry, the same device is also scheduled as an ordinary single-device stock.
+
+    :returns: The stored SoC schedule of the shared stock (in MWh),
+              that of the single-device stock (or None),
+              and the shared stock as the solver itself modelled it (in MWh, on the same index).
+    """
+    asset = GenericAsset(
+        name=asset_name,
+        generic_asset_type=template.generic_asset_type,
+        owner=template.owner,
+    )
+    power_sensors = [
+        Sensor(
+            name=f"{asset_name} power {i}",
+            generic_asset=asset,
+            event_resolution=resolution,
+            unit="MW",
+        )
+        for i in range(len(device_properties) + 1)
+    ]
+    shared_soc_sensor, single_soc_sensor = (
+        Sensor(
+            name=f"{asset_name} {kind} state of charge",
+            generic_asset=asset,
+            event_resolution=timedelta(0),
+            unit="MWh",
+        )
+        for kind in ("shared", "single")
+    )
+    db.session.add_all([asset, shared_soc_sensor, single_soc_sensor, *power_sensors])
+    db.session.flush()
+    tz = pytz.timezone("Europe/Amsterdam")
+    start = tz.localize(datetime(2015, 1, 1, 12))
+    end = tz.localize(datetime(2015, 1, 1, 14))
+    flex_context = {
+        "consumption-price": "0 EUR/MWh",
+        "production-price": "0 EUR/MWh",
+        "site-power-capacity": "10 MW",
+    }
+
+    # The shared stock: its devices only point at the stock, whose SoC parameters live on a stock-only entry
+    flex_model = [
+        {
+            "sensor": power_sensors[i].id,
+            "state-of-charge": {"sensor": shared_soc_sensor.id},
+            **properties,
+        }
+        for i, properties in enumerate(device_properties)
+    ] + [
+        {
+            "state-of-charge": {"sensor": shared_soc_sensor.id},
+            **soc_parameters,
+        }
+    ]
+    captured = {}
+
+    def capture_model(*args, **kwargs):
+        results = device_scheduler(*args, **kwargs)
+        captured["model"] = results[-1]
+        return results
+
+    with mock.patch(
+        "flexmeasures.data.models.planning.storage.device_scheduler",
+        side_effect=capture_model,
+    ):
+        results = StorageScheduler(
+            asset,
+            start,
+            end,
+            resolution,
+            flex_model=flex_model,
+            flex_context=flex_context,
+            return_multiple=True,
+        ).compute()
+    shared_soc = next(
+        r["data"] for r in results if r.get("sensor") == shared_soc_sensor
+    )
+
+    # The solver's own stock: the Pyomo model holds it per stock group, in MW times the resolution, at the end of each step
+    solver_stock = captured["model"].group_stock
+    group = f"stock:{shared_soc_sensor.id}"
+    solver_soc = pd.Series(
+        [
+            solver_stock[group, j].value * (resolution / timedelta(hours=1))
+            for j in captured["model"].j
+        ],
+        index=shared_soc.index[1:],
+    )
+
+    if len(device_properties) > 1:
+        return shared_soc, None, solver_soc
+
+    # The same stock, scheduled as an ordinary single-device stock
+    results = StorageScheduler(
+        asset,
+        start,
+        end,
+        resolution,
+        flex_model={
+            "sensor": power_sensors[-1].id,
+            "state-of-charge": {"sensor": single_soc_sensor.id},
+            **device_properties[0],
+            **soc_parameters,
+        },
+        flex_context=flex_context,
+        return_multiple=True,
+    ).compute()
+    single_soc = next(
+        r["data"] for r in results if r.get("sensor") == single_soc_sensor
+    )
+    return shared_soc, single_soc, solver_soc
+
+
+def test_shared_stock_soc_decays_like_single_device_stock(
+    add_battery_assets, db, app, monkeypatch
+):
+    """A shared stock's stored state of charge applies the storage losses to its starting stock, too.
+
+    Without flows, a stock with a storage efficiency below 1 can only decay.
+    Its stored SoC should be the same whether the stock is shared or not,
+    and equal the stock that the solver itself modelled.
+    """
+    # Pyomo exposes the solver's stock per stock group, the direct HiGHS backend does not
+    monkeypatch.setitem(app.config, "FLEXMEASURES_LP_SOLVER", "appsi_highs")
+    idle_device = {"power-capacity": "0 MW"}
+    soc_parameters = {
+        "soc-at-start": "0.8 MWh",
+        "soc-min": "0 MWh",
+        "soc-max": "1 MWh",
+        "storage-efficiency": "90%",  # per 15 minutes, the resolution of the power sensors
+    }
+    template = add_battery_assets["Test battery"]
+
+    shared_soc, _, solver_soc = _schedule_shared_and_single_stock(
+        template,
+        db,
+        "Test decaying shared stock",
+        [idle_device, idle_device],
+        soc_parameters,
+    )
+    _, single_soc, _ = _schedule_shared_and_single_stock(
+        template,
+        db,
+        "Test decaying single stock",
+        [idle_device],
+        soc_parameters,
+    )
+
+    expected_soc = 0.8 * 0.9 ** np.arange(len(shared_soc))
+    assert single_soc.values == pytest.approx(expected_soc, abs=1e-6)
+    assert shared_soc.values == pytest.approx(
+        single_soc.values, abs=1e-6
+    ), "the shared stock's starting stock should decay like that of a single-device stock"
+    assert shared_soc.iloc[1:].values == pytest.approx(
+        solver_soc.values, abs=1e-6
+    ), "the stored SoC should be the stock that the solver modelled"
+
+
+def test_shared_stock_soc_with_flows_matches_solver_stock(
+    add_battery_assets, db, app, monkeypatch
+):
+    """A shared stock's stored state of charge equals the solver's stock, also when its devices have flows.
+
+    The devices convert with different efficiencies, and a target forces them to move the stock.
+    """
+    monkeypatch.setitem(app.config, "FLEXMEASURES_LP_SOLVER", "appsi_highs")
+    device_properties = [
+        {"power-capacity": "0.2 MW", "charging-efficiency": "95%"},
+        {"power-capacity": "0.3 MW", "discharging-efficiency": "80%"},
+    ]
+    soc_parameters = {
+        "soc-at-start": "0.8 MWh",
+        "soc-min": "0 MWh",
+        "soc-max": "1 MWh",
+        "storage-efficiency": "99%",
+        "soc-targets": [
+            {"datetime": "2015-01-01T13:00:00+01:00", "value": "0.3 MWh"},
+            {"datetime": "2015-01-01T14:00:00+01:00", "value": "0.6 MWh"},
+        ],
+    }
+
+    shared_soc, _, solver_soc = _schedule_shared_and_single_stock(
+        add_battery_assets["Test battery"],
+        db,
+        "Test shared stock with flows",
+        device_properties,
+        soc_parameters,
+    )
+
+    assert shared_soc.iloc[1:].values == pytest.approx(
+        solver_soc.values, abs=1e-6
+    ), "the stored SoC should be the stock that the solver modelled"
+    tz = pytz.timezone("Europe/Amsterdam")
+    assert shared_soc[tz.localize(datetime(2015, 1, 1, 13))] == pytest.approx(0.3)
+    assert shared_soc[tz.localize(datetime(2015, 1, 1, 14))] == pytest.approx(0.6)
+
+
 def test_validate_power_constraints():
     """Contradictory power bounds are reported as violations; unset (NaN) time steps are skipped."""
     tz = pytz.timezone("Europe/Amsterdam")
@@ -2631,3 +2850,928 @@ def test_multi_device_validation_survives_stockless_device(add_battery_assets, d
 
     with pytest.raises(ValueError, match="Constraint validation"):
         scheduler.compute()
+
+
+def _evse_power_sensor(db, asset, resolution, name):
+    power_sensor = Sensor(
+        name=name,
+        generic_asset=asset,
+        event_resolution=resolution,
+        unit="kW",
+    )
+    db.session.add(power_sensor)
+    db.session.commit()
+    return power_sensor
+
+
+def _storage_schedule_for_sensor(results, power_sensor):
+    storage_for_sensor = [
+        r
+        for r in results
+        if r.get("name") == "storage_schedule" and r.get("sensor") is power_sensor
+    ]
+    assert (
+        len(storage_for_sensor) == 1
+    ), "expected exactly one combined storage_schedule for this sensor"
+    return storage_for_sensor[0]["data"]
+
+
+def test_multiple_sessions_same_sensor_accumulate_schedules(db, charge_point):
+    """Two flex-model sessions on one power sensor must sum schedules (not overwrite).
+
+    Multiple independent storage entries may share a power sensor (e.g. two EV
+    sessions plugged into the same charge point connector, one after the
+    other). Their device schedules must be accumulated into a single sensor
+    schedule.
+
+    Setup: two non-overlapping sessions, each needing 2 kWh at 1 kW over a 2-hour
+    window. Overwrite behaviour would keep only the second session (~2 kWh total,
+    zeros in the first half); correct accumulation yields ~4 kWh with power in
+    both halves of the horizon.
+    """
+    resolution = timedelta(hours=1)
+    start = pd.Timestamp("2020-01-01T00:00:00", tz="Europe/Amsterdam")
+    end = start + 4 * resolution
+    mid = start + 2 * resolution
+
+    power_sensor = _evse_power_sensor(
+        db, charge_point, resolution, name="connector power non-overlap"
+    )
+
+    index = initialize_index(start=start, end=end, resolution=resolution)
+    # Pre-allocate capacity per session (required when sessions would otherwise
+    # compete for the same charger capacity; here they are non-overlapping).
+    session1_capacity = pd.Series([1.0, 1.0, 0.0, 0.0], index=index)
+    session2_capacity = pd.Series([0.0, 0.0, 1.0, 1.0], index=index)
+
+    flex_model = [
+        {
+            "sensor": power_sensor.id,
+            "soc-at-start": "0 kWh",
+            "soc-min": "0 kWh",
+            "soc-max": "100 kWh",
+            "soc-minima": [{"datetime": mid.isoformat(), "value": "2 kWh"}],
+            "power-capacity": "1 kW",
+            "consumption-capacity": series_to_ts_specs(session1_capacity, unit="kW"),
+            "production-capacity": "0 kW",
+        },
+        {
+            "sensor": power_sensor.id,
+            "soc-at-start": "0 kWh",
+            "soc-min": "0 kWh",
+            "soc-max": "100 kWh",
+            "soc-minima": [{"datetime": end.isoformat(), "value": "2 kWh"}],
+            "power-capacity": "1 kW",
+            "consumption-capacity": series_to_ts_specs(session2_capacity, unit="kW"),
+            "production-capacity": "0 kW",
+        },
+    ]
+
+    scheduler: Scheduler = StorageScheduler(
+        asset_or_sensor=charge_point,
+        start=start,
+        end=end,
+        resolution=resolution,
+        flex_model=flex_model,
+        flex_context={
+            "consumption-price": "100 EUR/MWh",
+            "production-price": "0 EUR/MWh",
+            "site-power-capacity": "10 kW",
+            "soc-minima-breach-price": "6000 EUR/kWh",
+        },
+        return_multiple=True,
+    )
+    results = scheduler.compute()
+    schedule = _storage_schedule_for_sensor(results, power_sensor)
+
+    # Each session charges 2 kWh at 1 kW over its half window → [1, 1, 1, 1] kW.
+    np.testing.assert_allclose(schedule.values, [1.0, 1.0, 1.0, 1.0], atol=1e-3)
+    # Overwrite would leave only the second session (zeros first half, ~2 kWh total).
+    np.testing.assert_allclose(schedule.iloc[:2].values, [1.0, 1.0], atol=1e-3)
+    np.testing.assert_allclose(schedule.iloc[2:].values, [1.0, 1.0], atol=1e-3)
+    np.testing.assert_allclose(schedule.sum(), 4.0, atol=1e-3)
+
+
+def test_multiple_sessions_different_connectors_preallocate_overlap_capacity(
+    db, charge_point
+):
+    """Overlapping sessions live on different connectors and pre-split capacity.
+
+    Companion to ``test_multiple_sessions_same_sensor_accumulate_schedules``.
+    Two EV sessions cannot overlap on the same connector, so overlap is only
+    meaningful across two connectors of one charge point. Each connector has
+    its own power sensor. During the shared hours the available power is
+    pre-allocated in each flex-model (each connector's power-capacity is
+    decreased).
+
+    Setup: session A on hours 0-3, session B on hours 1-4. Both run at 1 kW
+    when alone and at 0.5 kW in the two overlapping hours. Each still needs
+    2 kWh. Site capacity is left slack so the binding limits are the
+    per-connector pre-split windows.
+    """
+    resolution = timedelta(hours=1)
+    start = pd.Timestamp("2020-01-01T00:00:00", tz="Europe/Amsterdam")
+    end = start + 4 * resolution
+
+    connector_a = _evse_power_sensor(
+        db, charge_point, resolution, name="connector A power"
+    )
+    connector_b = _evse_power_sensor(
+        db, charge_point, resolution, name="connector B power"
+    )
+
+    index = initialize_index(start=start, end=end, resolution=resolution)
+    # A: 1 kW, then 0.5 + 0.5 kW in the overlap, then unplugged.
+    # B: unplugged, then 0.5 + 0.5 kW in the overlap, then 1 kW.
+    cap_a = pd.Series([1.0, 0.5, 0.5, 0.0], index=index)
+    cap_b = pd.Series([0.0, 0.5, 0.5, 1.0], index=index)
+
+    def session_flex_model(sensor, capacity, soc_deadline):
+        return {
+            "sensor": sensor.id,
+            "soc-at-start": "0 kWh",
+            "soc-min": "0 kWh",
+            "soc-max": "100 kWh",
+            "soc-minima": [{"datetime": soc_deadline.isoformat(), "value": "2 kWh"}],
+            "power-capacity": series_to_ts_specs(capacity, unit="kW"),
+            "consumption-capacity": series_to_ts_specs(capacity, unit="kW"),
+            "production-capacity": "0 kW",
+        }
+
+    scheduler: Scheduler = StorageScheduler(
+        asset_or_sensor=charge_point,
+        start=start,
+        end=end,
+        resolution=resolution,
+        flex_model=[
+            session_flex_model(connector_a, cap_a, start + 3 * resolution),
+            session_flex_model(connector_b, cap_b, end),
+        ],
+        flex_context={
+            "consumption-price": "100 EUR/MWh",
+            "production-price": "0 EUR/MWh",
+            "site-power-capacity": "10 kW",
+            "soc-minima-breach-price": "6000 EUR/kWh",
+        },
+        return_multiple=True,
+    )
+    results = scheduler.compute()
+    schedule_a = _storage_schedule_for_sensor(results, connector_a)
+    schedule_b = _storage_schedule_for_sensor(results, connector_b)
+
+    # Each connector follows its pre-split window, not the other's.
+    np.testing.assert_allclose(schedule_a.values, [1.0, 0.5, 0.5, 0.0], atol=1e-3)
+    np.testing.assert_allclose(schedule_b.values, [0.0, 0.5, 0.5, 1.0], atol=1e-3)
+    # Combined draw in the overlap hours is the sum of the decreased capacities.
+    np.testing.assert_allclose(
+        schedule_a.values + schedule_b.values, [1.0, 1.0, 1.0, 1.0], atol=1e-3
+    )
+    np.testing.assert_allclose(schedule_a.sum(), 2.0, atol=1e-3)
+    np.testing.assert_allclose(schedule_b.sum(), 2.0, atol=1e-3)
+
+
+def _in_form(
+    form: str,
+    electricity_context: dict,
+    *other_contexts: dict,
+    top_level_context: dict | None = None,
+) -> dict | list[dict]:
+    """Put an electricity context (and other commodity contexts) in one of the forms of a flex-context.
+
+    The forms are a "dict", a dict with "commodities" (what a list passed to the API becomes), or a "list".
+    The dict form only has room for the electricity context,
+    and only the "commodities" form has a top level next to the commodity contexts, for the top-level context (if any).
+    """
+    if form == "dict":
+        assert not other_contexts and top_level_context is None
+        return electricity_context
+    contexts = [{"commodity": "electricity", **electricity_context}, *other_contexts]
+    if form == "commodities":
+        return {**(top_level_context or {}), "commodities": contexts}
+    assert top_level_context is None
+    return contexts
+
+
+def _schedule_two_evs_on_a_tight_site(
+    db,
+    charge_point,
+    soc_field: str,
+    device_priorities: list[str | None],
+    form: str = "dict",
+    top_level_flex_context: dict | None = None,
+    **flex_context,
+):
+    """Schedule two EVs on two connectors (1 kW each) of a site with 1.25 kW, each needing 3 kWh within 4 hours.
+
+    Together they can only get 5 kWh, so they fall short by 1 kWh.
+
+    :returns: The energy charged per EV (in kWh), and the costs per commitment.
+    """
+    resolution = timedelta(hours=1)
+    start = pd.Timestamp("2020-01-01T00:00:00", tz="Europe/Amsterdam")
+    end = start + 4 * resolution
+    connectors = [
+        _evse_power_sensor(
+            db,
+            charge_point,
+            resolution,
+            # The db fixture outlives a single test case, so each case gets its own sensors.
+            name=f"fleet EV {ev} power ({soc_field}, priorities {device_priorities}, {form} form{', with top-level context' if top_level_flex_context else ''})",
+        )
+        for ev in ("A", "B")
+    ]
+    flex_model = []
+    for connector, priority in zip(connectors, device_priorities):
+        flex_model_d = {
+            "sensor": connector.id,
+            "soc-at-start": "0 kWh",
+            "soc-min": "0 kWh",
+            "soc-max": "100 kWh",
+            soc_field: [{"datetime": end.isoformat(), "value": "3 kWh"}],
+            "power-capacity": "1 kW",
+            "production-capacity": "0 kW",
+        }
+        if priority is not None:
+            flex_model_d["priority"] = priority
+        flex_model.append(flex_model_d)
+    scheduler: Scheduler = StorageScheduler(
+        asset_or_sensor=charge_point,
+        start=start,
+        end=end,
+        resolution=resolution,
+        flex_model=flex_model,
+        flex_context=_in_form(
+            form,
+            {
+                "consumption-price": "100 EUR/MWh",
+                "production-price": "0 EUR/MWh",
+                "site-power-capacity": "1.25 kW",
+                "soc-minima-breach-price": "1000 EUR/kWh",
+                "soc-maxima-breach-price": "1000 EUR/kWh",
+                **flex_context,
+            },
+            top_level_context=top_level_flex_context,
+        ),
+        return_multiple=True,
+    )
+    results = scheduler.compute()
+    charged = [
+        _storage_schedule_for_sensor(results, connector).sum()
+        for connector in connectors
+    ]
+    costs = next(r for r in results if r.get("name") == "commitment_costs")
+    return charged, costs["data"]
+
+
+@pytest.mark.parametrize("form", ["dict", "commodities", "list"])
+@pytest.mark.parametrize("soc_field", ["soc-minima", "soc-targets"])
+@pytest.mark.parametrize(
+    "priorities, expected_charged",
+    [
+        # The EV with the high priority gets all it needs, so the other one takes the whole shortfall.
+        (["high", None], [3, 2]),
+        ([None, "high"], [2, 3]),
+        # Likewise, the EV with the low priority takes the whole shortfall.
+        (["low", None], [2, 3]),
+        # Two EVs with the same priority are both priced like that priority (one of them takes the whole shortfall, either one).
+        (["high", "high"], None),
+    ],
+)
+def test_soc_breach_priorities_decide_which_ev_falls_short(
+    db, charge_point, form, soc_field, priorities, expected_charged
+):
+    """A priority overrides the SoC breach prices of the devices naming it, so an unavoidable shortfall lands on the EV with the lowest breach price.
+
+    The priorities are listed in the electricity context, which is the top level of a flex-context in the dict form.
+    """
+    charged, costs = _schedule_two_evs_on_a_tight_site(
+        db,
+        charge_point,
+        soc_field,
+        priorities,
+        form=form,
+        priorities=[
+            {"priority": "high", "soc-minima-breach-price": "1500 EUR/kWh"},
+            {"priority": "low", "soc-minima-breach-price": "900 EUR/kWh"},
+        ],
+    )
+
+    # The site is used to the full, so the EVs fall short by 1 kWh together.
+    assert sum(charged) == pytest.approx(5, abs=1e-3)
+    if expected_charged is not None:
+        assert charged == pytest.approx(expected_charged, abs=1e-3)
+
+    # The shortfall of 1 kWh is priced at the breach price of the EV taking it (in EUR/kWh).
+    shortfall_price = {
+        ("high", None): 1000,
+        (None, "high"): 1000,
+        ("low", None): 900,
+        ("high", "high"): 1500,
+    }[tuple(priorities)]
+    commitment = f"any {soc_field.replace('-', ' ')}"
+    assert costs[commitment] == pytest.approx(shortfall_price, abs=1e-3)
+
+
+def test_soc_breach_priority_must_be_listed(db, charge_point):
+    """A misspelled priority would silently fall back to the top-level breach prices, so it is rejected."""
+    with pytest.raises(ValidationError, match="not listed"):
+        _schedule_two_evs_on_a_tight_site(
+            db,
+            charge_point,
+            "soc-minima",
+            ["hihg", None],
+            priorities=[
+                {"priority": "high", "soc-minima-breach-price": "1500 EUR/kWh"}
+            ],
+        )
+
+
+def test_soc_breach_priorities_at_the_top_level_count_for_the_listed_electricity_context(
+    db, charge_point
+):
+    """Priorities listed at the top level describe electricity, like the other top-level fields, so they count for the listed electricity context, too.
+
+    EV A, on the high priority, gets its 3 kWh, so EV B falls short, at the breach price of the electricity context.
+    """
+    charged, costs = _schedule_two_evs_on_a_tight_site(
+        db,
+        charge_point,
+        "soc-minima",
+        ["high", None],
+        form="commodities",
+        top_level_flex_context={
+            "priorities": [
+                {"priority": "high", "soc-minima-breach-price": "1500 EUR/kWh"}
+            ]
+        },
+    )
+
+    assert charged == pytest.approx([3, 2], abs=1e-3)
+    assert costs["any soc minima"] == pytest.approx(1000, rel=1e-3)
+
+
+def _schedule_two_evs(
+    db,
+    charge_point,
+    name: str,
+    flex_context,
+    commodity_of_ev_b: str = "electricity",
+    priority_of_ev_a: str | None = None,
+    consumption_capacity: str | None = None,
+    **flex_model,
+):
+    """Schedule two EVs on two connectors (1 kW each) of the charge point, for 4 hours.
+
+    EV B can be given another commodity than electricity, to tell apart the commodity contexts that apply to each EV.
+    EV A can be given a priority.
+    Both EVs can be given a consumption capacity, below their power capacity.
+
+    :returns: The energy charged per EV (in kWh), and the costs per commitment.
+    """
+    resolution = timedelta(hours=1)
+    start = pd.Timestamp("2020-01-01T00:00:00", tz="Europe/Amsterdam")
+    end = start + 4 * resolution
+    connectors = [
+        _evse_power_sensor(db, charge_point, resolution, name=f"EV {ev} ({name})")
+        for ev in ("A", "B")
+    ]
+    scheduler: Scheduler = StorageScheduler(
+        asset_or_sensor=charge_point,
+        start=start,
+        end=end,
+        resolution=resolution,
+        flex_model=[
+            {
+                **(
+                    {"priority": priority_of_ev_a}
+                    if ev == "A" and priority_of_ev_a
+                    else {}
+                ),
+                "sensor": connector.id,
+                "commodity": commodity,
+                "soc-at-start": "0 kWh",
+                "soc-min": "0 kWh",
+                "soc-max": "100 kWh",
+                "power-capacity": "1 kW",
+                "production-capacity": "0 kW",
+                **(
+                    {"consumption-capacity": consumption_capacity}
+                    if consumption_capacity
+                    else {}
+                ),
+                **{
+                    key: [{"datetime": end.isoformat(), "value": value}]
+                    for key, value in flex_model.items()
+                },
+            }
+            for ev, connector, commodity in zip(
+                ("A", "B"), connectors, ("electricity", commodity_of_ev_b)
+            )
+        ],
+        flex_context=flex_context,
+        return_multiple=True,
+    )
+    results = scheduler.compute()
+    charged = [
+        _storage_schedule_for_sensor(results, connector).sum()
+        for connector in connectors
+    ]
+    costs = next(r for r in results if r.get("name") == "commitment_costs")
+    return charged, costs["data"]
+
+
+@pytest.mark.parametrize(
+    "passed_site_power_capacity, expected_charged",
+    [
+        # The passed site capacity overrides the 1 MVA stored on the charge point.
+        ({"site-power-capacity": "1.25 kW"}, 5),
+        # Without a passed site capacity, the stored one still applies, so only the EVs' own capacities limit them.
+        ({}, 8),
+    ],
+)
+def test_list_flex_context_takes_precedence_over_stored_flex_context(
+    db, charge_point, passed_site_power_capacity, expected_charged
+):
+    """In a flex-context passed as a list, the electricity context's fields override those stored on the asset, like they do in a flex-context passed as a dict."""
+    charged, _ = _schedule_two_evs(
+        db,
+        charge_point,
+        name=f"passed {passed_site_power_capacity}",
+        flex_context=[
+            {
+                "commodity": "electricity",
+                # Charging pays, so the EVs charge as much as they can.
+                "consumption-price": "-100 EUR/MWh",
+                "production-price": "-100 EUR/MWh",
+                **passed_site_power_capacity,
+            }
+        ],
+    )
+    assert sum(charged) == pytest.approx(expected_charged, abs=1e-3)
+
+
+@pytest.mark.parametrize("form", ["commodities", "list"])
+def test_stored_deprecated_price_sensor_is_rejected_next_to_a_listed_electricity_context(
+    db, charge_point, form
+):
+    """A deprecated price sensor stored at the top level is rejected once the passed flex-context lists an electricity context.
+
+    The top-level fields then count for that electricity context, which does not support the deprecated price sensors.
+    Leaving the stored price sensor unused instead would silently price electricity at the smart-default price of zero.
+    """
+    resolution = timedelta(hours=1)
+    start = pd.Timestamp("2020-01-01T00:00:00", tz="Europe/Amsterdam")
+    price_sensor = Sensor(
+        name=f"deprecated price sensor ({form} form)",
+        generic_asset=charge_point,
+        event_resolution=resolution,
+        unit="EUR/MWh",
+    )
+    db.session.add(price_sensor)
+    db.session.flush()
+    connector = _evse_power_sensor(
+        db, charge_point, resolution, name=f"EV (deprecated price sensor, {form} form)"
+    )
+    stored_flex_context = charge_point.flex_context
+    charge_point.flex_context = {
+        **stored_flex_context,
+        "consumption-price-sensor": price_sensor.id,
+    }
+    try:
+        scheduler = StorageScheduler(
+            asset_or_sensor=charge_point,
+            start=start,
+            end=start + 4 * resolution,
+            resolution=resolution,
+            flex_model=[
+                {
+                    "sensor": connector.id,
+                    "soc-at-start": "0 kWh",
+                    "soc-max": "100 kWh",
+                    "power-capacity": "1 kW",
+                }
+            ],
+            flex_context=_in_form(form, {"site-power-capacity": "1.25 kW"}),
+            return_multiple=True,
+        )
+        with pytest.raises(
+            ValidationError, match="deprecated `consumption-price-sensor`"
+        ):
+            scheduler.deserialize_flex_config()
+    finally:
+        charge_point.flex_context = stored_flex_context
+
+
+# Two EVs on a site with 1.25 kW each need 3 kWh within 4 hours, so they fall short by 1 kWh together.
+TIGHT_SITE = {
+    "consumption-price": "100 EUR/MWh",
+    "production-price": "0 EUR/MWh",
+    "site-power-capacity": "1.25 kW",
+}
+
+
+@pytest.mark.parametrize("constraint", ["soc-minima", "soc-targets"])
+@pytest.mark.parametrize("form", ["dict", "commodities", "list"])
+def test_soc_breach_price_in_a_commodity_context(db, charge_point, form, constraint):
+    """A SoC breach price set in a commodity context prices the SoC constraints of that commodity's devices.
+
+    The breach prices are set apart from the default one (1000 EUR/kWh), so that the reported costs show which price applied.
+    Falling short of a target is priced with the soc-minima-breach-price, but a target only becomes soft with both breach prices.
+    """
+    electricity_context = {
+        **TIGHT_SITE,
+        "soc-minima-breach-price": "777 EUR/kWh",
+        "soc-maxima-breach-price": "888 EUR/kWh",
+    }
+    charged, costs = _schedule_two_evs(
+        db,
+        charge_point,
+        name=f"{constraint} breach price in the {form} form",
+        flex_context=_in_form(form, electricity_context),
+        **{constraint: "3 kWh"},
+    )
+
+    assert sum(charged) == pytest.approx(5, abs=1e-3)
+    assert costs[f"any {constraint.replace('-', ' ')}"] == pytest.approx(777, rel=1e-3)
+
+
+@pytest.mark.parametrize("form", ["dict", "commodities", "list"])
+def test_default_soc_breach_price_in_a_commodity_context(db, charge_point, form):
+    """A commodity context that sets no SoC breach price gets the default one, as SoC constraints are relaxed by default.
+
+    In the list form, there is no top level that could hold the default price, so the commodity context needs its own.
+    """
+    charged, costs = _schedule_two_evs(
+        db,
+        charge_point,
+        name=f"default SoC breach price in the {form} form",
+        flex_context=_in_form(form, TIGHT_SITE),
+        **{"soc-minima": "3 kWh"},
+    )
+
+    assert sum(charged) == pytest.approx(5, abs=1e-3)
+    assert costs["any soc minima"] == pytest.approx(1000, rel=1e-3)
+
+
+@pytest.mark.parametrize("relax_flag", ["relax-soc-constraints", "relax-constraints"])
+@pytest.mark.parametrize("form", ["dict", "commodities", "list"])
+def test_commodity_context_keeps_soc_constraints_hard(
+    db, charge_point, form, relax_flag
+):
+    """A commodity context that turns SoC relaxation off keeps its SoC constraints hard, rather than falling back to the top-level breach price."""
+    with pytest.raises(InfeasibleProblemException):
+        _schedule_two_evs(
+            db,
+            charge_point,
+            name=f"hard SoC constraints with {relax_flag} in the {form} form",
+            flex_context=_in_form(form, {**TIGHT_SITE, relax_flag: False}),
+            **{"soc-minima": "3 kWh"},
+        )
+
+
+@pytest.mark.parametrize("form", ["commodities", "list"])
+def test_soc_breach_price_per_commodity(db, charge_point, form):
+    """Each device's SoC constraints are priced by the context of its own commodity.
+
+    EV A (electricity) and EV B (gas, for the sake of the test) each need 5 kWh, but can charge only 4 kWh within 4 hours,
+    so each falls short by 1 kWh, at the breach price of its own commodity context.
+    """
+    flex_context = _in_form(
+        form,
+        {
+            "consumption-price": "100 EUR/MWh",
+            "production-price": "0 EUR/MWh",
+            "soc-minima-breach-price": "777 EUR/kWh",
+        },
+        {
+            "commodity": "gas",
+            "consumption-price": "50 EUR/MWh",
+            "production-price": "0 EUR/MWh",
+            "soc-minima-breach-price": "333 EUR/kWh",
+        },
+    )
+    charged, costs = _schedule_two_evs(
+        db,
+        charge_point,
+        name=f"SoC breach price per commodity in the {form} form",
+        flex_context=flex_context,
+        commodity_of_ev_b="gas",
+        **{"soc-minima": "5 kWh"},
+    )
+
+    assert charged == pytest.approx([4, 4], abs=1e-3)
+    assert costs["any soc minima"] == pytest.approx(777 + 333, rel=1e-3)
+
+
+@pytest.mark.parametrize(
+    "electricity_context",
+    [
+        {"soc-minima-breach-price": "777 EUR/kWh"},
+        {"relax-soc-constraints": False},
+    ],
+)
+@pytest.mark.parametrize("form", ["dict", "commodities", "list"])
+def test_soc_breach_price_of_a_commodity_without_a_context(
+    db, charge_point, form, electricity_context
+):
+    """A device of a commodity without a context of its own relaxes its constraints as a bare commodity context does by default.
+
+    EV B (steam, for the sake of the test) has no steam context, so steam is an internal node without a grid connection.
+    With no other steam device to balance it, EV B cannot charge, and falls short of its 3 kWh at the default SoC breach price,
+    rather than at the breach price or under the relax flags of electricity.
+    """
+    charged, costs = _schedule_two_evs(
+        db,
+        charge_point,
+        name=f"SoC breach price without a context, given {electricity_context} in the {form} form",
+        flex_context=_in_form(
+            form,
+            {
+                "consumption-price": "100 EUR/MWh",
+                "production-price": "0 EUR/MWh",
+                **electricity_context,
+            },
+        ),
+        commodity_of_ev_b="steam",
+        **{"soc-minima": "3 kWh"},
+    )
+
+    assert charged == pytest.approx([3, 0], abs=1e-3)
+    assert costs["any soc minima"] == pytest.approx(1000 * 3, rel=1e-3)
+
+
+@pytest.mark.parametrize(
+    "deadline_of_ev_b, charged_by_ev_a",
+    [
+        # EV B takes 1 kW for 3 hours, leaving EV A 0.25 kW, and then 1 kW in the last hour.
+        ("03:00", 1.75),
+        # EV B's off-tick deadline is projected onto the end of its hour.
+        ("03:30", 2),
+    ],
+)
+def test_soc_breach_priority_with_soc_relaxation_off(
+    db, charge_point, deadline_of_ev_b, charged_by_ev_a
+):
+    """A priority's breach price softens the SoC constraints of its devices, even with relax-soc-constraints off.
+
+    Off-tick SoC constraints (EV B's at 03:30, with an hourly resolution) used to make the scheduler soften only the SoC constraints of the devices that have them,
+    as long as it did not count a priority's breach price as the user asking to soften SoC constraints.
+    Two EVs on a site with 1.25 kW each need 3 kWh, so EV A, on the low priority, falls short.
+    """
+    resolution = timedelta(hours=1)
+    start = pd.Timestamp("2020-01-01T00:00:00", tz="Europe/Amsterdam")
+    end = start + 4 * resolution
+    connectors = [
+        _evse_power_sensor(
+            db,
+            charge_point,
+            resolution,
+            name=f"EV {ev} power (low priority, SoC relaxation off, EV B's deadline at {deadline_of_ev_b})",
+        )
+        for ev in ("A", "B")
+    ]
+    deadlines = [
+        end,
+        pd.Timestamp(f"2020-01-01T{deadline_of_ev_b}:00", tz="Europe/Amsterdam"),
+    ]
+    flex_model = [
+        {
+            "sensor": connector.id,
+            "soc-at-start": "0 kWh",
+            "soc-min": "0 kWh",
+            "soc-max": "100 kWh",
+            "soc-minima": [{"datetime": deadline.isoformat(), "value": "3 kWh"}],
+            "power-capacity": "1 kW",
+            "production-capacity": "0 kW",
+        }
+        for connector, deadline in zip(connectors, deadlines)
+    ]
+    flex_model[0]["priority"] = "low"
+    scheduler: Scheduler = StorageScheduler(
+        asset_or_sensor=charge_point,
+        start=start,
+        end=end,
+        resolution=resolution,
+        flex_model=flex_model,
+        flex_context={
+            **TIGHT_SITE,
+            "relax-soc-constraints": False,
+            "priorities": [
+                {"priority": "low", "soc-minima-breach-price": "900 EUR/kWh"}
+            ],
+        },
+        return_multiple=True,
+    )
+    results = scheduler.compute()
+    charged = [
+        _storage_schedule_for_sensor(results, connector).sum()
+        for connector in connectors
+    ]
+    costs = next(r for r in results if r.get("name") == "commitment_costs")["data"]
+
+    assert charged == pytest.approx([charged_by_ev_a, 3], abs=1e-3)
+    assert costs["any soc minima"] == pytest.approx(
+        900 * (3 - charged_by_ev_a), rel=1e-3
+    )
+
+
+@pytest.mark.parametrize("form", ["dict", "commodities", "list"])
+def test_soc_breach_priority_with_one_price_in_a_context_without_prices(
+    db, charge_point, form
+):
+    """A priority may set only the soc-minima-breach-price, in a context that sets no breach prices itself.
+
+    The soc-maxima-breach-price then falls back to the default one, so that the soc-targets of the priority's devices are soft, too.
+    Two EVs on a site with 1.25 kW each need 3 kWh, so EV A, on the low priority, falls short by 1 kWh.
+    """
+    charged, costs = _schedule_two_evs(
+        db,
+        charge_point,
+        name=f"low priority with one price, in a context without prices, in the {form} form",
+        flex_context=_in_form(
+            form,
+            {
+                **TIGHT_SITE,
+                "priorities": [
+                    {"priority": "low", "soc-minima-breach-price": "900 EUR/kWh"}
+                ],
+            },
+        ),
+        priority_of_ev_a="low",
+        **{"soc-targets": "3 kWh"},
+    )
+
+    assert charged == pytest.approx([2, 3], abs=1e-3)
+    assert costs["any soc targets"] == pytest.approx(900, rel=1e-3)
+
+
+# Two EVs that must each get 3 kWh within 4 hours, at 1 kW at most, which takes 6 kWh together.
+HARD_SOC_CONSTRAINTS = {
+    "consumption-price": "100 EUR/MWh",
+    "production-price": "0 EUR/MWh",
+    "relax-soc-constraints": False,
+}
+
+
+@pytest.mark.parametrize(
+    "breach_price, expected_cost",
+    [
+        # The default site capacity breach price
+        ({}, 10000 * 0.25),
+        ({"site-consumption-breach-price": "5000 EUR/kW"}, 5000 * 0.25),
+    ],
+)
+@pytest.mark.parametrize("form", ["dict", "commodities", "list"])
+def test_site_capacity_breach_price_in_a_commodity_context(
+    db, charge_point, form, breach_price, expected_cost
+):
+    """A commodity context relaxes its own site capacity, with its own breach price or the default one.
+
+    The site allows only 1.25 kW (5 kWh within 4 hours), so it must be breached by 0.25 kW.
+    """
+    electricity_context = {
+        **HARD_SOC_CONSTRAINTS,
+        "site-consumption-capacity": "1.25 kW",
+        **breach_price,
+    }
+    charged, costs = _schedule_two_evs(
+        db,
+        charge_point,
+        name=f"site breach price {breach_price} in the {form} form",
+        flex_context=_in_form(form, electricity_context),
+        **{"soc-minima": "3 kWh"},
+    )
+
+    assert charged == pytest.approx([3, 3], abs=1e-3)
+    assert costs["electricity any consumption breach"] == pytest.approx(
+        expected_cost, rel=1e-3
+    )
+
+
+@pytest.mark.parametrize("form", ["commodities", "list"])
+def test_default_site_capacity_breach_price_for_another_commodity(
+    db, charge_point, form
+):
+    """The gas context gets the default breach price for its site capacity, which only allows 0.5 kW for gas EV B.
+
+    Spreading its 3 kWh over 4 hours, EV B breaches the site capacity by 0.25 kW.
+    """
+    flex_context = _in_form(
+        form,
+        HARD_SOC_CONSTRAINTS,
+        {
+            "commodity": "gas",
+            **HARD_SOC_CONSTRAINTS,
+            "site-consumption-capacity": "0.5 kW",
+        },
+    )
+    charged, costs = _schedule_two_evs(
+        db,
+        charge_point,
+        name=f"default gas site breach price in the {form} form",
+        flex_context=flex_context,
+        commodity_of_ev_b="gas",
+        **{"soc-minima": "3 kWh"},
+    )
+
+    assert charged == pytest.approx([3, 3], abs=1e-3)
+    assert costs["gas any consumption breach"] == pytest.approx(10000 * 0.25, rel=1e-3)
+
+
+@pytest.mark.parametrize(
+    "relaxation",
+    [
+        {"consumption-breach-price": "100 EUR/kW"},
+        # The default device capacity breach price is 100 EUR/kW, too.
+        {"relax-capacity-constraints": True},
+    ],
+)
+@pytest.mark.parametrize("form", ["dict", "commodities", "list"])
+def test_device_capacity_breach_price_in_a_commodity_context(
+    db, charge_point, form, relaxation
+):
+    """A commodity context relaxes the capacities of its own devices.
+
+    Each EV may consume only 0.5 kW (2 kWh within 4 hours), so each must breach its consumption capacity by 0.25 kW.
+    """
+    charged, costs = _schedule_two_evs(
+        db,
+        charge_point,
+        name=f"device breach price {relaxation} in the {form} form",
+        flex_context=_in_form(form, {**HARD_SOC_CONSTRAINTS, **relaxation}),
+        consumption_capacity="0.5 kW",
+        **{"soc-minima": "3 kWh"},
+    )
+
+    assert charged == pytest.approx([3, 3], abs=1e-3)
+    for device in (0, 1):
+        assert costs[f"any consumption breach device {device}"] == pytest.approx(
+            100 * 0.25, rel=1e-3
+        )
+
+
+@pytest.mark.parametrize("form", ["commodities", "list"])
+def test_device_capacity_breach_price_per_commodity(db, charge_point, form):
+    """Only the gas context relaxes device capacities, so only gas EV B gets its 3 kWh, while electricity EV A falls short of its (soft) SoC minimum."""
+    flex_context = _in_form(
+        form,
+        {"consumption-price": "100 EUR/MWh", "production-price": "0 EUR/MWh"},
+        {
+            "commodity": "gas",
+            **HARD_SOC_CONSTRAINTS,
+            "consumption-breach-price": "100 EUR/kW",
+        },
+    )
+    charged, _ = _schedule_two_evs(
+        db,
+        charge_point,
+        name=f"device breach price per commodity in the {form} form",
+        flex_context=flex_context,
+        commodity_of_ev_b="gas",
+        consumption_capacity="0.5 kW",
+        **{"soc-minima": "3 kWh"},
+    )
+
+    assert charged == pytest.approx([2, 3], abs=1e-3)
+
+
+@pytest.mark.parametrize(
+    "top_level, electricity_context, expected_cost",
+    [
+        (
+            {"site-consumption-breach-price": "5000 EUR/kW"},
+            {"site-consumption-capacity": "1.25 kW"},
+            5000 * 0.25,
+        ),
+        (
+            {"site-consumption-capacity": "1.25 kW"},
+            {},
+            10000 * 0.25,
+        ),
+    ],
+)
+def test_top_level_fields_count_for_the_listed_electricity_context(
+    db, charge_point, top_level, electricity_context, expected_cost
+):
+    """The top-level fields of a flex-context describe electricity, also when it lists an electricity context."""
+    charged, costs = _schedule_two_evs(
+        db,
+        charge_point,
+        name=f"top-level {top_level} next to a listed electricity context",
+        flex_context={
+            **top_level,
+            "commodities": [
+                {
+                    "commodity": "electricity",
+                    **HARD_SOC_CONSTRAINTS,
+                    **electricity_context,
+                },
+            ],
+        },
+        **{"soc-minima": "3 kWh"},
+    )
+
+    assert charged == pytest.approx([3, 3], abs=1e-3)
+    assert costs["electricity any consumption breach"] == pytest.approx(
+        expected_cost, rel=1e-3
+    )

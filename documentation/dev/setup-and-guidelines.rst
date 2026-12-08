@@ -13,6 +13,7 @@ Furthermore, we discuss several guidelines and best practices.
     :depth: 1
 
 |
+
 .. note:: Are you implementing code based on FlexMeasures, you're probably interested in :ref:`datamodel`.
 
 
@@ -32,6 +33,11 @@ Dependencies
 
 We use the excellent `uv <https://docs.astral.sh/uv/>`_ tool to manage our dependencies.
 First, `install uv <https://docs.astral.sh/uv/getting-started/installation/>`_.
+Then pin it to the version this project requires (see :ref:`dependency_management` for why, and for what to do if you installed ``uv`` with ``pip`` or ``brew``):
+
+.. code-block:: bash
+
+   $ uv self update 0.12.7
 
 Next, go into the ``flexmeasures`` folder and install all dependencies including the ones needed for development:
 
@@ -50,20 +56,31 @@ All ``flexmeasures`` commands in this guide are prefixed with ``uv run``, which 
 
       alias flexmeasures="uv run flexmeasures"
 
-:ref:`Installing test dependencies <install-test-dependencies>`. Install the test dependencies with:
+.. _install-test-dependencies:
+
+Install the test dependencies with:
 
 .. code-block:: bash
 
    $ uv sync --locked --group test
 
-This command will install all test dependencies.
-
-On Linux and Windows, everything will be installed using Python packages.
+This command will install all Python test dependencies.
 
 On MacOS, this will install all test dependencies, and locally install the HiGHS solver.
 For this to work, make sure you have `Homebrew <https://brew.sh/>`_ installed.
 
-Besides the HiGHS solver (as the current default), the CBC solver is required for tests as well. See `The install instructions <https://github.com/coin-or/Cbc?tab=readme-ov-file#binaries>`_ for more information.
+Besides the HiGHS solver (the current default, installed together with FlexMeasures), the tests also need the Cbc solver.
+Cbc is a system dependency, not a Python package, so ``uv sync`` does not install it.
+Without it, the Cbc variant of the solver tests (e.g. ``test_numerical_errors[cbc]``) fails with ``No executable found for solver 'cbc'``.
+Install it with your system's package manager:
+
+.. code-block:: bash
+
+   $ sudo apt-get install coinor-cbc  # Debian / Ubuntu
+   $ sudo dnf install coin-or-Cbc     # Fedora (the executable is called Cbc, which FlexMeasures also finds)
+   $ brew install cbc                 # MacOS
+
+For other platforms, see :ref:`installing-a-solver` or `the Cbc install instructions <https://github.com/coin-or/Cbc?tab=readme-ov-file#binaries>`_.
 
 Configuration
 ^^^^^^^^^^^^^
@@ -164,7 +181,7 @@ The default logging level is ``WARNING``. To see more, you can update this with 
 
 
 Mocking an Email Server for Development
---------------------------------
+---------------------------------------
 
 To handle emails locally during development, you can use MailHog. Follow these steps to set it up:
 
@@ -181,6 +198,7 @@ Tests
 You can run automated tests with:
 
 .. code-block:: bash
+
     # If you haven't already, install the test dependencies:
     $ uv sync --group test
     # Then run the tests:
@@ -275,7 +293,7 @@ Consult the extension's Readme for other systems.
 
 
 A hint about using notebooks
----------------
+----------------------------
 
 If you edit notebooks, make sure results do not end up in git:
 
@@ -309,4 +327,3 @@ I added this to my ~/.bashrc, so I only need to type ``fm`` to get started and h
 
 
 .. note:: All paths depend on your local environment, of course.
-

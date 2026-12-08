@@ -15,9 +15,28 @@ from sqlalchemy import text
 
 from flexmeasures.data.config import configure_db_for, db
 from flexmeasures.data.transactional import after_request_exception_rollback_session
-from flexmeasures.utils.sentry_utils import SENTRY_DEDUPLICATION_KEY_ATTRIBUTE
 
 ma: Marshmallow = Marshmallow()
+
+DB_COMMANDS = frozenset(db_cli_group.commands.keys())
+DB_OPS_COMMANDS = frozenset(("dump", "reset", "restore"))
+
+
+def is_running_database_command() -> bool:
+    """Return whether this process is running a database maintenance command."""
+    args = sys.argv[1:]
+    return _has_command_pair(args, "db", DB_COMMANDS) or _has_command_pair(
+        args, "db-ops", DB_OPS_COMMANDS
+    )
+
+
+def _has_command_pair(
+    args: list[str], command_group: str, commands: frozenset[str]
+) -> bool:
+    return any(
+        arg == command_group and i + 1 < len(args) and args[i + 1] in commands
+        for i, arg in enumerate(args)
+    )
 
 
 def _is_running_db_upgrade_command() -> bool:
@@ -73,8 +92,17 @@ def _add_vacuum_option_to_db_upgrade(app: Flask):
 def register_at(app: Flask):
     # First configure the central db object and Alembic's migration tool
     configure_db_for(app)
+    # Register quota enforcement for every ORM path, including recursive asset copies.
+    import flexmeasures.data.services.plan_quotas  # noqa: F401
+
     Migrate(app, db, directory=os.path.join(app.root_path, "data", "migrations"))
     _add_vacuum_option_to_db_upgrade(app)
+
+    from flexmeasures.data.services.group_membership_audit import (
+        register as register_group_membership_audit,
+    )
+
+    register_group_membership_audit(db.session)
 
     app.database_schema_is_migrated_to_head = True
     if not app.testing and app.config.get("FLEXMEASURES_ENV") != "documentation":
@@ -82,8 +110,12 @@ def register_at(app: Flask):
             format_database_schema_revision_status,
             get_database_schema_revision_status,
         )
+        from flexmeasures.utils.sentry_utils import (
+            SENTRY_DEDUPLICATION_KEY_ATTRIBUTE,
+        )
 
         revision_status = get_database_schema_revision_status(app)
+        app.database_schema_revision_status = revision_status
         app.database_schema_is_migrated_to_head = revision_status.is_migrated_to_head
         if (
             not app.database_schema_is_migrated_to_head

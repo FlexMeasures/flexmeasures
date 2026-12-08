@@ -5,6 +5,7 @@ from flexmeasures.data import db
 from webargs.flaskparser import use_kwargs, use_args
 from flask_security import current_user, auth_required
 from flask_json import as_json
+from werkzeug.exceptions import Forbidden
 from sqlalchemy import or_, select, func
 from flask_sqlalchemy.pagination import SelectPagination
 
@@ -14,10 +15,14 @@ from flexmeasures.auth.policy import (
 )
 from flexmeasures.auth.decorators import permission_required_for_context
 from flexmeasures.data.models.annotations import Annotation, get_or_create_annotation
-from flexmeasures.data.models.audit_log import AuditLog
+from flexmeasures.data.models.audit_log import AuditLog, truncate_string
 from flexmeasures.data.models.user import Account, AccountRole, Plan, User
 from flexmeasures.data.models.generic_assets import GenericAsset
-from flexmeasures.data.services.accounts import get_accounts, get_audit_log_records
+from flexmeasures.data.services.accounts import (
+    create_account,
+    get_accounts,
+    get_audit_log_records,
+)
 from flexmeasures.api.common.responses import unprocessable_entity
 from flexmeasures.api.common.schemas.users import AccountIdField
 from flexmeasures.data.schemas.account import (
@@ -129,9 +134,7 @@ class AccountAPI(FlaskView):
                 else []
             )
 
-        query = db.session.query(Account).filter(
-            Account.id.in_([a.id for a in accounts])
-        )
+        query = select(Account).filter(Account.id.in_([a.id for a in accounts]))
 
         if role is not None:
             query = query.filter(Account.account_roles.contains(role))
@@ -186,14 +189,14 @@ class AccountAPI(FlaskView):
                 "filtered-records": select_pagination.total,
             }
         else:
-            response = accounts_schema.dump(query.all(), many=True)
+            response = accounts_schema.dump(db.session.scalars(query).all(), many=True)
 
         return response, 200
 
     @route("", methods=["POST"])
     @use_args(account_create_schema, arg_name="account_data")
     @permission_required_for_context(
-        "create-children",
+        "edit-account",
         ctx_loader=FlexMeasuresPlatform.init,
     )
     @as_json
@@ -236,8 +239,15 @@ class AccountAPI(FlaskView):
             - Accounts
         """
 
-        account = Account(**account_data)
-        db.session.add(account)
+        context = "via API"
+        consultancy_account_id = account_data.get("consultancy_account_id")
+        if consultancy_account_id is not None:
+            consultancy_account = db.session.get(Account, consultancy_account_id)
+            context += (
+                f" as client of organisation '{consultancy_account.name}': "
+                f"{consultancy_account.id}"
+            )
+        account = create_account(context=context, **account_data)
         db.session.commit()
 
         return account_schema.dump(account), 201
@@ -292,7 +302,7 @@ class AccountAPI(FlaskView):
     @route("/<id>", methods=["PATCH"])
     @use_args(partial_account_schema)
     @use_kwargs({"account": AccountIdField(data_key="id")}, location="path")
-    @permission_required_for_context("update", ctx_arg_name="account")
+    @permission_required_for_context("edit-account", ctx_arg_name="account")
     @as_json
     def patch(self, account_data: dict, id: int, account: Account):
         """
@@ -302,6 +312,7 @@ class AccountAPI(FlaskView):
           summary: Update an existing account.
           description: |
             This endpoint updates the details for an existing account.
+            The account's account-admins, its consultants and admins may update it; its other users may only read it.
 
             In the JSON body, sent in only the fields you want to update.
 
@@ -311,6 +322,7 @@ class AccountAPI(FlaskView):
               own account, and only if their account has the {{CONSULTANCY_ACCOUNT_ROLE}} account role and they have
               the consultant or account-admin user role.
             - The **plan_id** field can only be edited by admins, and cannot be set to a legacy plan.
+            - The **account_roles** field can only be changed by admins.
 
           security:
             - ApiKeyAuth: []
@@ -386,30 +398,47 @@ class AccountAPI(FlaskView):
             "account_roles",
         ]
 
-        modified_fields = {
-            field: getattr(account, field)
-            for field in fields_to_check
-            if account_data.get(field) != getattr(account, field)
-        }
+        modified_fields = {}
+        for field in fields_to_check:
+            if field not in account_data:
+                continue
+            old_value = getattr(account, field)
+            new_value = account_data[field]
+            if field == "account_roles":
+                old_value = sorted(role.name for role in old_value)
+                new_value = sorted(role.name for role in new_value)
+            if old_value != new_value:
+                modified_fields[field] = (old_value, new_value)
 
-        # Compile modified fields string
-        modified_fields_str = ", ".join(modified_fields.keys())
+        # Account roles decide what an organisation may do (e.g. the Consultancy role lets
+        # its users create client accounts), so only admins may change them.
+        # Resending the current roles (in any order) is fine.
+        if "account_roles" in modified_fields and not user_has_admin_access(
+            current_user, "update"
+        ):
+            raise Forbidden(
+                "Only platform administrators may change the roles of an organisation."
+            )
+
+        # Compile modified fields with their old and new values before updating.
+        changes = "; ".join(
+            f"{field}: {old_value!r} -> {new_value!r}"
+            for field, (old_value, new_value) in modified_fields.items()
+        )
 
         for k, v in account_data.items():
             setattr(account, k, v)
 
-        event_message = f"Account Updated, Field: {modified_fields_str}"
-
-        # Add Audit log
-        account_audit_log = AuditLog(
-            event_datetime=server_now(),
-            event=event_message,
-            active_user_id=current_user.id,
-            active_user_name=current_user.username,
-            affected_user_id=current_user.id,
-            affected_account_id=account.id,
-        )
-        db.session.add(account_audit_log)
+        # Add Audit log only when values actually changed.
+        if modified_fields:
+            account_audit_log = AuditLog(
+                event_datetime=server_now(),
+                event=truncate_string(f"Organisation updated: {changes}", 500),
+                active_user_id=current_user.id,
+                active_user_name=current_user.username,
+                affected_account_id=account.id,
+            )
+            db.session.add(account_audit_log)
         db.session.commit()
         return account_schema.dump(account), 200
 
@@ -491,7 +520,7 @@ class AccountAPI(FlaskView):
     @route("/<id>/annotations", methods=["POST"])
     @use_kwargs({"account": AccountIdField(data_key="id")}, location="path")
     @use_args(annotation_schema)
-    @permission_required_for_context("create-children", ctx_arg_name="account")
+    @permission_required_for_context("annotate", ctx_arg_name="account")
     def post_annotation(self, annotation: Annotation, id: int, account: Account):
         """
         .. :quickref: Accounts; Add an annotation to an account.

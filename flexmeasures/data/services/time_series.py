@@ -1,16 +1,12 @@
 from __future__ import annotations
 
 from typing import Any
-from datetime import timedelta
 
-import inflect
 from flask import current_app
-import pandas as pd
 import timely_beliefs as tb
+import timely_beliefs.beliefs.utils as tb_utils
 
 from flexmeasures.data.queries.utils import simplify_index
-
-p = inflect.engine()
 
 
 def aggregate_values(bdf_dict: dict[Any, tb.BeliefsDataFrame]) -> tb.BeliefsDataFrame:
@@ -54,147 +50,29 @@ def aggregate_values(bdf_dict: dict[Any, tb.BeliefsDataFrame]) -> tb.BeliefsData
 
 
 def drop_unchanged_beliefs(bdf: tb.BeliefsDataFrame) -> tb.BeliefsDataFrame:
-    """Drop beliefs that are already stored in the database with an earlier or equal belief time.
+    """Drop beliefs that say the same as the belief right before them.
 
-    Also drop beliefs that are already in the data with an earlier belief time.
+    A belief is unchanged if the belief right before it, about the same event and from the same source,
+    gives the same value for each cumulative probability.
+    "Right before" is in belief-time order, among the beliefs already stored and the ones being saved together,
+    so a value that changes and changes back is kept, also when the whole change arrives in one save.
+    Of a run of equal beliefs, the earliest is kept, so a value is known from the moment it was first believed.
+    Ex-ante and ex-post beliefs are compared separately, so the oldest ex-post belief is kept,
+    even if it does not deviate from the most recent ex-ante belief.
 
-    Quite useful function to prevent cluttering up your database with beliefs that remain
-    unchanged over time, and to prevent duplicate key violations when re-running forecasters
-    or reporters with identical data.
+    Quite useful function to prevent cluttering up your database with beliefs that remain unchanged over time,
+    and to prevent duplicate key violations when re-running forecasters or reporters with identical data.
+
+    The comparison itself lives in timely-beliefs (``timely_beliefs.beliefs.utils.drop_unchanged_beliefs``);
+    this function passes it FlexMeasures' belief class and database session, to compare with the stored beliefs.
+
+    :returns: the beliefs that are not unchanged, as rows of the given frame,
+              with its index (belief time or belief horizon, and its level order) and in its row order
     """
-    if bdf.empty:
-        return bdf
-    bdf = bdf.convert_index_from_belief_horizon_to_time()
-    # Save the oldest ex-post beliefs explicitly, even if they do not deviate from the most recent ex-ante beliefs
-    ex_ante_bdf = bdf[bdf.belief_horizons > timedelta(0)]
-    ex_post_bdf = bdf[bdf.belief_horizons <= timedelta(0)]
-    canonical_order = ["event_start", "belief_time", "source", "cumulative_probability"]
-    if not ex_ante_bdf.empty and not ex_post_bdf.empty:
-        # We treat each part separately to avoid that ex-post knowledge would be lost
-        ex_ante_bdf = drop_unchanged_beliefs(ex_ante_bdf).reorder_levels(
-            canonical_order
-        )
-        ex_post_bdf = drop_unchanged_beliefs(ex_post_bdf).reorder_levels(
-            canonical_order
-        )
-        bdf = pd.concat([ex_ante_bdf, ex_post_bdf])
-        return bdf
+    # Imported here, as the time series models import this module
+    from flexmeasures.data import db
+    from flexmeasures.data.models.time_series import TimedBelief
 
-    # Remove unchanged beliefs from within the new data itself
-    index_names = bdf.index.names
-    bdf = (
-        bdf.sort_index()
-        .reset_index()
-        .drop_duplicates(
-            ["event_start", "source", "cumulative_probability", "event_value"],
-            keep="first",
-        )
-        .set_index(index_names)
+    return tb_utils.drop_unchanged_beliefs(
+        bdf, timed_belief_class=TimedBelief, session=db.session
     )
-
-    # Remove unchanged beliefs with respect to what is already stored in the database
-    if bdf.belief_horizons[0] > timedelta(0):
-        # Look up only ex-ante beliefs (horizon > 0)
-        kwargs = dict(horizons_at_least=timedelta(0))
-    else:
-        # Look up only ex-post beliefs (horizon <= 0)
-        kwargs = dict(horizons_at_most=timedelta(0))
-    bdf_db = bdf.sensor.search_beliefs(
-        event_starts_after=bdf.event_starts[0],
-        event_ends_before=bdf.event_ends[-1],
-        most_recent_beliefs_only=False,  # all beliefs
-        **kwargs,
-    )
-    if bdf_db.empty:
-        return bdf
-    ordered_bdf = (
-        bdf.reorder_levels(canonical_order)
-        .groupby(
-            level=["event_start", "belief_time", "source"],
-            group_keys=False,
-        )
-        .apply(_drop_unchanged_beliefs_compared_to_db, bdf_db=bdf_db)
-    )
-    # pandas 2.x groupby/apply can lose level names when some groups return empty DataFrames
-    if ordered_bdf.index.names != canonical_order:
-        ordered_bdf.index.names = canonical_order
-    return ordered_bdf
-
-
-def _drop_unchanged_beliefs_compared_to_db(
-    bdf: tb.BeliefsDataFrame,
-    bdf_db: tb.BeliefsDataFrame,
-) -> tb.BeliefsDataFrame:
-    """Drop beliefs that are already stored in the database with an earlier or equal belief time.
-
-    Assumes a BeliefsDataFrame with a unique belief time and unique source,
-    and either all ex-ante beliefs or all ex-post beliefs.
-
-    Handles two cases:
-
-    1. **Unchanged belief** — the candidate value matches the most recent prior belief in the DB
-       (belief_time strictly earlier than the candidate): the candidate is dropped to avoid
-       cluttering the database with redundant history.
-    2. **Exact duplicate** — a belief with the exact same belief_time already exists in the DB
-       with the same value: the candidate is dropped to prevent duplicate key violations, which
-       is particularly useful when re-running forecasters or reporters with identical data.
-
-    It is preferable to call the public function drop_unchanged_beliefs instead.
-    """
-    source = bdf.lineage.sources[0]  # unique source
-    event_start = bdf.event_starts[0]  # unique event_start
-    belief_time = bdf.lineage.belief_times[0]  # unique belief time
-    # Compare by ID rather than object identity: the candidate bdf may have been
-    # deserialized from an RQ job queue (pickled in a different process), so its
-    # DataSource objects are detached and won't be identical to the freshly-loaded
-    # ones in bdf_db even when they represent the same DB row.
-    # Also filter by event_start: bdf_db may contain beliefs for multiple event_starts,
-    # and we must not let a newer belief_time from a different event_start contaminate
-    # the most-recent-belief-time lookup for this candidate's event_start.
-    bdf_db_from_source = bdf_db[
-        (bdf_db.sources.map(lambda s: s.id) == source.id)
-        & (bdf_db.event_starts == event_start)
-    ]
-    if bdf_db_from_source.empty:
-        return bdf
-    # Use .max() rather than searchsorted: the result is correct regardless of
-    # whether bdf_db happens to be sorted ascending or descending by belief_time.
-    most_recent_bt = bdf_db_from_source.belief_times[
-        bdf_db_from_source.belief_times <= belief_time
-    ].max()
-    if pd.isna(most_recent_bt):
-        # No earlier belief time in db
-        return bdf
-    previous_most_recent_beliefs = bdf_db_from_source[
-        bdf_db_from_source.belief_times == most_recent_bt
-    ]
-    # Use source_id (integer) instead of source (object) for robust cross-session
-    # comparison. Detached ORM instances (for example after serialization boundaries
-    # or different session lifecycles) may represent the same DB row but still fail
-    # object-identity based comparison in pandas indices.
-    a_df = bdf.reset_index()
-    a_df["source_id"] = a_df["source"].map(lambda s: s.id)
-    b_df = previous_most_recent_beliefs.reset_index()
-    b_df["source_id"] = b_df["source"].map(lambda s: s.id)
-
-    compare_fields = [
-        "event_start",
-        "source_id",
-        "cumulative_probability",
-        "event_value",
-    ]
-    a = a_df.set_index(compare_fields)
-    b = b_df.set_index(compare_fields)
-    dropped = a.drop(b.index, errors="ignore", axis=0)
-
-    # Keep whole probabilistic beliefs, not just the parts that changed
-    c = dropped.reset_index().set_index(["event_start", "source_id"])
-    d = a_df.set_index(["event_start", "source_id"])
-    bdf = d[d.index.isin(c.index)]
-
-    bdf = (
-        bdf.reset_index()
-        .drop(columns=["source_id"], errors="ignore")
-        .set_index(["event_start", "belief_time", "source", "cumulative_probability"])
-    )
-    return bdf

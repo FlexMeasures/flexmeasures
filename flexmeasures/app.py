@@ -5,7 +5,6 @@ Starting point of the Flask application.
 from __future__ import annotations
 
 import time
-from copy import copy
 import os
 from pathlib import Path
 from datetime import date
@@ -19,7 +18,7 @@ from flask_cors import CORS
 from redis import Redis
 from rq import Queue
 
-from flexmeasures.data.services.job_cache import JobCache
+from flexmeasures.data.services.job_map import JobMap
 from flexmeasures.utils.job_utils import get_job_timeout
 
 
@@ -48,6 +47,7 @@ def create(  # noqa C901
     )
     from flexmeasures.utils.app_utils import (
         init_sentry,
+        trust_proxies,
         provision_default_template_assets_on_startup,
     )
     from flexmeasures.utils.error_utils import add_basic_error_handlers
@@ -78,6 +78,7 @@ def create(  # noqa C901
     if plugins:
         app.config["FLEXMEASURES_PLUGINS"] += plugins
     add_basic_error_handlers(app)
+    trust_proxies(app)
     if (
         app.config.get("FLEXMEASURES_ENV") not in ("development", "documentation")
         and not app.testing
@@ -124,11 +125,17 @@ def create(  # noqa C901
             name="ingestion",
             default_timeout=get_job_timeout("ingestion", app.config, app.logger),
         ),
-        # reporting=Queue(connection=redis_conn, name="reporting"),
+        reporting=Queue(
+            connection=redis_conn,
+            name="reporting",
+            default_timeout=get_job_timeout("reporting", app.config, app.logger),
+        ),
         # labelling=Queue(connection=redis_conn, name="labelling"),
         # alerting=Queue(connection=redis_conn, name="alerting"),
     )
-    app.job_cache = JobCache(app.redis_connection)
+    app.job_map = JobMap(app.redis_connection)
+    # Keep the old attribute name, for plugins that still register jobs through it.
+    app.job_cache = app.job_map
 
     # Some basic security measures
 
@@ -143,6 +150,9 @@ def create(  # noqa C901
         app.config["SECURITY_PASSWORD_SALT"] = app.config["SECRET_KEY"]
     if app.config.get("FLEXMEASURES_FORCE_HTTPS", False):
         SSLify(app)
+    from flexmeasures.utils.http_headers import register_security_headers
+
+    register_security_headers(app)
 
     # Prepare profiling, if needed
 
@@ -162,19 +172,15 @@ def create(  # noqa C901
     register_db_at(app)
 
     # Register Forecasters, Reporters and Schedulers
-    from flexmeasures.utils.coding_utils import get_classes_module
+    from flexmeasures.data.models.registry import BUILTIN_DATA_GENERATORS
+    from flexmeasures.utils.coding_utils import load_classes
     from flexmeasures import Forecaster, Reporter, Scheduler
 
-    forecasters = get_classes_module("flexmeasures.data.models", Forecaster)
-    reporters = get_classes_module("flexmeasures.data.models", Reporter)
-    schedulers = get_classes_module("flexmeasures.data.models", Scheduler)
-
-    app.data_generators = dict()
-    app.data_generators["forecaster"] = forecasters
-    app.data_generators["reporter"] = copy(
-        reporters
-    )  # use copy to avoid mutating app.reporters
-    app.data_generators["scheduler"] = schedulers
+    app.data_generators = {
+        "forecaster": load_classes(BUILTIN_DATA_GENERATORS["forecaster"], Forecaster),
+        "reporter": load_classes(BUILTIN_DATA_GENERATORS["reporter"], Reporter),
+        "scheduler": load_classes(BUILTIN_DATA_GENERATORS["scheduler"], Scheduler),
+    }
 
     # add auth policy
 
@@ -206,6 +212,13 @@ def create(  # noqa C901
     from flexmeasures.utils.plugin_utils import register_plugins
 
     app.add_url_rule("/", view_func=root_dispatcher)
+    from flexmeasures.data.automations import initialize_automation_handlers
+    from flexmeasures.data.services.automation_failure_hooks import (
+        initialize_automation_failure_hooks,
+    )
+
+    initialize_automation_handlers(app)
+    initialize_automation_failure_hooks(app)
     register_plugins(app)
 
     # Register the UI
