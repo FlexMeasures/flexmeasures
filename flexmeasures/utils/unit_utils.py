@@ -463,6 +463,37 @@ def get_unit_dimension(unit: str) -> str:
     return "value"
 
 
+def unit_fits(
+    unit: str, compatible_unit: str | None = None, dimension: str | None = None
+) -> bool:
+    """Whether a sensor's unit converts to a given unit, and has a given dimension, for whichever of the two is given.
+
+    A flow and its stock count as convertible, as data can be converted between them knowing its resolution,
+    and an empty unit counts as dimensionless.
+    For example:
+    >>> unit_fits("kWh", compatible_unit="kW")
+    True
+    >>> unit_fits("EUR", compatible_unit="kW")
+    False
+    >>> unit_fits("", compatible_unit="dimensionless")
+    True
+    >>> unit_fits("KRW/kWh", dimension="energy price")
+    True
+    >>> unit_fits("not a unit", dimension="power")
+    False
+    """
+    unit = unit or "dimensionless"
+    if not is_valid_unit(unit):
+        return False
+    if compatible_unit is not None and not units_are_convertible(
+        unit, compatible_unit or "dimensionless"
+    ):
+        return False
+    if dimension is not None and get_unit_dimension(unit) != dimension:
+        return False
+    return True
+
+
 def split_into_magnitude_and_unit(value: str) -> tuple[str | None, str | None]:
     """Extract the unit part from a string representing a quantity, as well as the number value.
 
@@ -500,6 +531,9 @@ def _convert_time_units(
     if not to_unit[0].isdigit():
         # unit abbreviations passed to pd.Timedelta need a number (so, for example, h becomes 1h)
         to_unit = f"1{to_unit}"
+    if to_unit[-1] == "d" and to_unit[:-1].replace(".", "", 1).isdigit():
+        # Our units write days as d, which pandas deprecates in favour of D
+        to_unit = f"{to_unit[:-1]}D"
     if "datetime" in from_unit:
         dt_data = pd.to_datetime(
             data, dayfirst=True if "dayfirst" in from_unit else False
@@ -510,7 +544,8 @@ def _convert_time_units(
             dt_data = dt_data.dt.tz_localize(timezone)
         return (dt_data - pd.Timestamp("1970-01-01", tz="utc")) // pd.Timedelta(to_unit)
     else:
-        return data / pd.Timedelta(to_unit)
+        # Parse the timedeltas explicitly, because pandas 3 leaves text divided by a Timedelta as an object dtype
+        return pd.to_timedelta(data) / pd.Timedelta(to_unit)
 
 
 def convert_units(

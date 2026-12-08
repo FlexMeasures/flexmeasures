@@ -99,10 +99,7 @@ def list_accounts():
 @with_appcontext
 def list_plans():
     """
-    List all plans on this FlexMeasures instance, with the rate limits they set.
-
-    The quota fields a plan carries (max_users, max_assets and max_clients) are left out,
-    as long as nothing enforces them yet.
+    List all plans on this FlexMeasures instance, with their limits and quotas.
     """
     plans = db.session.scalars(select(Plan).order_by(Plan.name)).all()
     if not plans:
@@ -115,6 +112,9 @@ def list_plans():
             plan.name,
             plan.default_rate_limit,
             plan.trigger_rate_limit,
+            plan.max_users,
+            plan.max_assets,
+            plan.max_clients,
             "yes" if plan.legacy else "no",
         )
         for plan in plans
@@ -127,12 +127,15 @@ def list_plans():
                 "Name",
                 "Default rate limit",
                 "Trigger rate limit",
+                "Max active users",
+                "Max assets",
+                "Max clients",
                 "Legacy",
             ],
         )
     )
     click.echo(
-        "\nAn empty cell means the server-wide setting applies."
+        "\nAn empty rate limit uses the server-wide setting; an empty quota means unlimited."
         "\nA legacy plan keeps applying to the accounts already on it, but is no longer offered when assigning a plan."
     )
 
@@ -321,14 +324,17 @@ def show_generic_asset(asset):
         )
     click.echo(f"======{len(asset.name) * '='}{separator_num * '='}\n")
 
-    standardized_sensors_to_show = SensorsToShowSchema().deserialize(
-        asset.sensors_to_show
-    )
+    if asset.sensors_to_show is None:
+        formatted_sensors_to_show = "Not set (graphs are suggested)"
+    else:
+        formatted_sensors_to_show = _format_sensors_to_show(
+            SensorsToShowSchema().deserialize(asset.sensors_to_show)
+        )
     asset_data = [
         (
             asset.generic_asset_type.name,
             asset.location,
-            _format_sensors_to_show(standardized_sensors_to_show),
+            formatted_sensors_to_show,
             "".join([f"{k}: {v}\n" for k, v in asset.attributes.items()]),
             asset.external_id,
         )

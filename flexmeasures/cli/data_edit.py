@@ -32,11 +32,13 @@ from flexmeasures.data.schemas.times import TimezoneField
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.schemas.sources import DataSourceIdField
 from flexmeasures.data.services.automations import (
+    AssignedRunUserLacksAccess,
     AutomationSensorsUnknown,
     run_user_problem,
     update_automation,
 )
 from flexmeasures.data.services.generic_assets import cross_account_parent_warning
+from flexmeasures.data.services.plan_quotas import get_organisations_over_plan_quotas
 from flexmeasures.data.models.time_series import TimedBelief
 from flexmeasures.data.utils import save_to_db
 from flexmeasures.cli.utils import (
@@ -47,6 +49,7 @@ from flexmeasures.cli.utils import (
     abort,
     assemble_automation_dependencies,
     validate_rate_limit_cli,
+    warn_plan_quota_restrictions,
 )
 from flexmeasures.utils.flexmeasures_inflection import pluralize
 from flexmeasures.utils.secrets_utils import store_account_secret, store_asset_secret
@@ -255,6 +258,11 @@ def edit_automation(
             run_as_user_id=run_as.id if run_as is not None else None,
             dependencies=dependencies,
         )
+    except AssignedRunUserLacksAccess as e:
+        db.session.rollback()
+        abort(
+            f"Automation {automation.id} was not changed, as the user named with --run-as could not run it: {e.refusal}"
+        )
     except ValidationError as e:
         # The messages name the part of the definition at fault, which is not always the parameters.
         db.session.rollback()
@@ -267,16 +275,13 @@ def edit_automation(
         return
     problem = run_user_problem(automation)
     run_as_hint = f"Run it as someone who may with `flexmeasures edit automation --id {automation.id} --run-as <user id>`."
-    changes_what_runs = run_as is not None or any(
+    # A user named with --run-as who could not run it was refused already, while updating.
+    changes_what_runs = any(
         given is not None
         for given in (parameters_file, generator_class, config_file, source)
     )
     if problem is not None and changes_what_runs:
         db.session.rollback()
-        if run_as is not None:
-            abort(
-                f"Automation {automation.id} was not changed, as the user named with --run-as could not run it: {problem}"
-            )
         abort(
             f"Automation {automation.id} was not changed, as every run would be refused: {problem}"
             f" Pass --run-as <user id> in the same command to run it as someone who may."
@@ -326,15 +331,19 @@ CLEARABLE_PLAN_FIELDS = [
     " Pass 'unlimited' to exempt them.",
 )
 @click.option(
-    "--max-users", type=int, help="How many users an account on this plan may have."
+    "--max-users",
+    type=click.IntRange(min=0),
+    help="How many active users an account on this plan may have.",
 )
 @click.option(
-    "--max-assets", type=int, help="How many assets an account on this plan may have."
+    "--max-assets",
+    type=click.IntRange(min=0),
+    help="How many assets an account on this plan may have.",
 )
 @click.option(
     "--max-clients",
-    type=int,
-    help="How many client accounts a consultancy account on this plan may have.",
+    type=click.IntRange(min=0),
+    help="How many client organisations a consultancy organisation on this plan may have.",
 )
 @click.option(
     "--legacy/--no-legacy",
@@ -368,7 +377,10 @@ def edit_plan(
     so consider retiring a plan (--legacy) and creating a new one, rather than editing one
     on which there are already accounts.
     """
-    plan = db.session.get(Plan, plan_id)
+    # Serialise plan edits so the audit record reflects the values being replaced.
+    plan = db.session.get(
+        Plan, plan_id, populate_existing=True, with_for_update={"key_share": True}
+    )
     if plan is None:
         abort(f"Plan with ID {plan_id} does not exist.")
     if name is not None and name != plan.name:
@@ -395,6 +407,22 @@ def edit_plan(
         updates[field_attr] = None
     if not updates:
         abort("Nothing to edit. Pass at least one field to change.")
+    tightened_quotas = {
+        field: updates[field]
+        for field in ("max_users", "max_assets", "max_clients")
+        if field in updates
+        and updates[field] is not None
+        and (getattr(plan, field) is None or updates[field] < getattr(plan, field))
+    }
+    if tightened_quotas:
+        warn_plan_quota_restrictions(editing=True)
+        new_limits = {
+            field.removeprefix("max_"): limit
+            for field, limit in tightened_quotas.items()
+        }
+        for line in get_organisations_over_plan_quotas(db.session, plan, new_limits):
+            click.secho(f"Warning: {line}", **MsgStyle.WARN)
+    AuditLog.add_records_for_plan_update(plan, updates)
     for field, value in updates.items():
         setattr(plan, field, value)
     db.session.commit()
@@ -825,12 +853,11 @@ def transfer_ownership(asset: Asset, new_owner: Account):
     warning = cross_account_parent_warning(asset, asset.parent_asset, new_owner.id)
     if warning:
         click.secho(warning, **MsgStyle.WARN)
+    db.session.commit()
     click.secho(
         f"Success! Asset `{asset}` ownership was transferred to account `{new_owner}`.",
         **MsgStyle.SUCCESS,
     )
-
-    db.session.commit()
 
 
 @fm_edit_data.command("transfer-parenthood")
