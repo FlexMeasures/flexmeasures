@@ -115,7 +115,9 @@ class PandasReporter(Reporter):
                     from_unit=sensor.unit,
                     to_unit=unit,
                     event_resolution=(
-                        bdf.event_resolution if not bdf.empty else sensor.event_resolution
+                        bdf.event_resolution
+                        if not bdf.empty
+                        else sensor.event_resolution
                     ),
                 )
             if droplevels:

@@ -31,27 +31,31 @@ def test_reporter_power_to_energy_uses_resampled_input_resolution(
 
     def make_sensor(sensor_id, unit, minutes):
         sensor = Sensor(
-            name=f"{unit}_{minutes}m", unit=unit,
+            name=f"{unit}_{minutes}m",
+            unit=unit,
             event_resolution=timedelta(minutes=minutes),
-            generic_asset=asset, timezone="UTC",
+            generic_asset=asset,
+            timezone="UTC",
         )
         sensor.id = sensor_id
         return sensor
 
     input_sensor = make_sensor(1, "kW", input_minutes)
     output_sensor = make_sensor(2, "kWh", report_minutes)
-    raw = tb.BeliefsDataFrame([
-        tb.TimedBelief(
-            sensor=input_sensor,
-            source=source,
-            event_start=event_start,
-            belief_time=start,
-            event_value=4.0,
-        )
-        for event_start in pd.date_range(
-            start, periods=120 // input_minutes, freq=f"{input_minutes}min"
-        )
-    ])
+    raw = tb.BeliefsDataFrame(
+        [
+            tb.TimedBelief(
+                sensor=input_sensor,
+                source=source,
+                event_start=event_start,
+                belief_time=start,
+                event_value=4.0,
+            )
+            for event_start in pd.date_range(
+                start, periods=120 // input_minutes, freq=f"{input_minutes}min"
+            )
+        ]
+    )
     config = {
         "required_input": [{"name": "power", "unit": "kWh"}],
         "required_output": [{"name": "energy", "unit": "kWh"}],
@@ -76,7 +80,8 @@ def test_reporter_power_to_energy_uses_resampled_input_resolution(
             output = reporter._compute_report(
                 input=[{"name": "power", "sensor": input_sensor}],
                 output=[{"name": "energy", "sensor": output_sensor}],
-                start=start, end=end,
+                start=start,
+                end=end,
                 resolution=timedelta(minutes=report_minutes),
             )[0]["data"]
 
@@ -99,9 +104,11 @@ def test_reporter_automatic_resolution_uses_actual_resampled_input_period():
 
     def make_sensor(sensor_id, unit, minutes):
         s = Sensor(
-            name=f"{unit}_{minutes}m", unit=unit,
+            name=f"{unit}_{minutes}m",
+            unit=unit,
             event_resolution=timedelta(minutes=minutes),
-            generic_asset=asset, timezone="UTC",
+            generic_asset=asset,
+            timezone="UTC",
         )
         s.id = sensor_id
         return s
@@ -111,15 +118,20 @@ def test_reporter_automatic_resolution_uses_actual_resampled_input_period():
     output_sensor = make_sensor(3, "kWh", 15)
 
     def beliefs(sensor, minutes):
-        return tb.BeliefsDataFrame([
-            tb.TimedBelief(
-                sensor=sensor, source=source, event_start=t,
-                belief_time=start, event_value=4.0
-            )
-            for t in pd.date_range(
-                start, periods=120 // minutes, freq=f"{minutes}min"
-            )
-        ])
+        return tb.BeliefsDataFrame(
+            [
+                tb.TimedBelief(
+                    sensor=sensor,
+                    source=source,
+                    event_start=t,
+                    belief_time=start,
+                    event_value=4.0,
+                )
+                for t in pd.date_range(
+                    start, periods=120 // minutes, freq=f"{minutes}min"
+                )
+            ]
+        )
 
     raw_hourly = beliefs(hourly_power, 60)
     raw_quarter = beliefs(quarter_hour_power, 15)
@@ -143,6 +155,7 @@ def test_reporter_automatic_resolution_uses_actual_resampled_input_period():
                     resolution, keep_only_most_recent_belief=True
                 )
             return bdf.copy()
+
         return search
 
     with app.app_context():
@@ -150,12 +163,10 @@ def test_reporter_automatic_resolution_uses_actual_resampled_input_period():
         reporter._data_source = source
         with (
             patch.object(
-                hourly_power, "search_beliefs",
-                side_effect=resampled(raw_hourly)
+                hourly_power, "search_beliefs", side_effect=resampled(raw_hourly)
             ),
             patch.object(
-                quarter_hour_power, "search_beliefs",
-                side_effect=resampled(raw_quarter)
+                quarter_hour_power, "search_beliefs", side_effect=resampled(raw_quarter)
             ),
         ):
             result = reporter._compute_report(
