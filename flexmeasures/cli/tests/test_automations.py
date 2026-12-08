@@ -2594,7 +2594,9 @@ def test_a_rerun_report_job_counts_what_it_saved_and_says_why_it_saved_nothing(
     It has to count none of them as saved, and has to say so,
     rather than warn that its inputs do not align, which is what a report that computed nothing would be told.
     """
-    from flexmeasures.data.models.time_series import Sensor
+    from sqlalchemy import func
+
+    from flexmeasures.data.models.time_series import Sensor, TimedBelief
     from flexmeasures.data.services.reporting import run_report_job
 
     *_, report_sensor_id, report_sensor_2_id = setup_dummy_data_fresh_db
@@ -2613,6 +2615,14 @@ def test_a_rerun_report_job_counts_what_it_saved_and_says_why_it_saved_nothing(
         "flexmeasures.data.services.reporting.get_current_job", return_value=job
     )
 
+    def count_reported_beliefs() -> int:
+        return fresh_db.session.scalar(
+            select(func.count())
+            .select_from(TimedBelief)
+            .filter(TimedBelief.sensor_id.in_((report_sensor_id, report_sensor_2_id)))
+        )
+
+    beliefs_before = count_reported_beliefs()
     first = run_report_job(**job.kwargs)
     assert first == {
         "outputs": [
@@ -2620,6 +2630,7 @@ def test_a_rerun_report_job_counts_what_it_saved_and_says_why_it_saved_nothing(
             for sensor_id in (report_sensor_id, report_sensor_2_id)
         ]
     }
+    assert count_reported_beliefs() == beliefs_before + 10
 
     info = mocker.spy(app.logger, "info")
     warning = mocker.spy(app.logger, "warning")
@@ -2632,6 +2643,7 @@ def test_a_rerun_report_job_counts_what_it_saved_and_says_why_it_saved_nothing(
             for sensor_id in (report_sensor_id, report_sensor_2_id)
         ]
     }
+    assert count_reported_beliefs() == beliefs_before + 10
     assert any(
         "already on record" in call.args[0] for call in info.call_args_list
     ), info.call_args_list
@@ -2640,10 +2652,11 @@ def test_a_rerun_report_job_counts_what_it_saved_and_says_why_it_saved_nothing(
     ), warning.call_args_list
 
 
-def test_a_report_is_saved_but_left_for_its_caller_to_commit(
-    app, fresh_db, setup_dummy_data_fresh_db
+@pytest.mark.parametrize("persist", [False, True])
+def test_a_report_can_skip_saving_and_leaves_commit_to_its_caller(
+    app, fresh_db, setup_dummy_data_fresh_db, persist
 ):
-    """Saving a report stages its results without committing them, so that a report can be part of a larger transaction."""
+    """A report can be computed without saving, or staged for its caller to commit."""
     import pandas as pd
     import timely_beliefs as tb
     from sqlalchemy import func
@@ -2677,11 +2690,16 @@ def test_a_report_is_saved_but_left_for_its_caller_to_commit(
             return [{"sensor": sensor, "data": tb.BeliefsDataFrame(beliefs)}]
 
     beliefs_before = count_beliefs()
-    _, saved = compute_and_save_report(StubReporter(), {})
-    assert saved == [{"sensor_id": sensor.id, "n_computed": 3, "n_rows": 3}]
-    assert count_beliefs() == beliefs_before + 3, "the results are staged"
+    results, saved = compute_and_save_report(StubReporter(), {}, persist=persist)
+    assert len(results[0]["data"]) == 3
+    if persist:
+        assert saved == [{"sensor_id": sensor.id, "n_computed": 3, "n_rows": 3}]
+        assert count_beliefs() == beliefs_before + 3, "the results are staged"
+    else:
+        assert saved == []
+        assert count_beliefs() == beliefs_before
 
-    # A caller that decides against its transaction takes the report down with it.
+    # A caller that decides against its transaction leaves no report behind.
     fresh_db.session.rollback()
     assert count_beliefs() == beliefs_before
 

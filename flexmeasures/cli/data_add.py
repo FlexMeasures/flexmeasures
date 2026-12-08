@@ -76,11 +76,10 @@ from flexmeasures.data.services.data_sources import (
     get_data_generator,
 )
 from flexmeasures.data.services.generator_results import (
-    save_generator_results,
     save_results_not_yet_saved,
 )
 from flexmeasures.data.services.reporting import (
-    compute_report,
+    compute_and_save_report,
     count_persistable_values,
 )
 from flexmeasures.data.services.scheduling import make_schedule, create_scheduling_job
@@ -2706,25 +2705,30 @@ def add_report(  # noqa: C901
 
     click.echo("Report computation is running...")
 
-    results = compute_report(reporter, parameters)
-    # Say what was computed before saving any of it, so that a save that fails still leaves this on screen.
-    for result in results:
-        if not result["data"].empty:
-            click.secho(
-                f"Report computation done for sensor `{result['sensor']}`.",
-                **MsgStyle.SUCCESS,
-            )
-        else:
-            click.secho(
-                f"Report computation done for sensor `{result['sensor']}`, but the report is empty.",
-                **MsgStyle.WARN,
-            )
+    def announce_computation(results: list[dict]) -> None:
+        # Say what was computed before saving any of it, so that a save that fails still leaves this on screen.
+        for result in results:
+            if not result["data"].empty:
+                click.secho(
+                    f"Report computation done for sensor `{result['sensor']}`.",
+                    **MsgStyle.SUCCESS,
+                )
+            else:
+                click.secho(
+                    f"Report computation done for sensor `{result['sensor']}`, but the report is empty.",
+                    **MsgStyle.WARN,
+                )
+        if not dry_run:
+            click.echo("Saving the report to the database...")
 
     # Save all outputs or none, unless running in dry mode, as every data generator's results are saved.
-    saved = []
+    results, saved = compute_and_save_report(
+        reporter,
+        parameters,
+        persist=not dry_run,
+        on_computed=announce_computation,
+    )
     if not dry_run:
-        click.echo("Saving the report to the database...")
-        saved = save_generator_results(results)
         db.session.commit()
 
     for i, result in enumerate(results):
