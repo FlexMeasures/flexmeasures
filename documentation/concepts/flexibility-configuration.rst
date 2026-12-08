@@ -606,7 +606,7 @@ at a breach-priced one where the breach costs as much as over-absorbing past ano
 Right after a jump, the device absorbs more than needed, by a margin that shrinks to nothing as the deviation grows towards the next mode.
 
 The curve is a list of breakpoints, linear between them and flat beyond its ends.
-A repeated deviation is a jump: the first power applies up to and including it, the second beyond it.
+A repeated deviation is a jump; right at it, the power on the side of zero deviation applies, so the device moves only once it must.
 No segment between two different deviations runs through a hole.
 For example, an idle charger that can charge between 1.4 and 7.4 kW or between 9 and 11 kW, on a site exporting 7.5 kW with a hard export limit of 10 kW, gets
 

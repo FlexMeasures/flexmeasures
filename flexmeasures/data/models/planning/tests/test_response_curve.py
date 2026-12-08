@@ -13,7 +13,7 @@ CHARGER = [(0.0, 0.0), (1.4, 7.4), (9.0, 11.0)]
 
 
 def evaluate(curve: tuple[list[float], list[float]], deviation: float) -> float:
-    """The setpoint a client takes from a curve: linear between breakpoints, the first power of a repeated deviation at or below it, flat beyond the ends."""
+    """The setpoint a client takes from a curve: linear between breakpoints, flat beyond the ends; right at a jump, the power on the side of zero deviation."""
     deviations, powers = curve
     if deviation <= deviations[0]:
         return powers[0]
@@ -25,7 +25,7 @@ def evaluate(curve: tuple[list[float], list[float]], deviation: float) -> float:
             if d1 - d0 <= TOLERANCE:
                 continue
             if deviation == d1 and i + 2 < len(deviations) and deviations[i + 2] == d1:
-                return powers[i + 1]
+                return powers[i + 2] if d1 < 0 else powers[i + 1]
             return powers[i] + (powers[i + 1] - powers[i]) * (deviation - d0) / (
                 d1 - d0
             )

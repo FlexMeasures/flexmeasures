@@ -4091,7 +4091,7 @@ class StorageScheduler(MetaStorageScheduler):
         So, at a hard capacity, a device jumps to its next mode exactly where its current mode's top (or bottom) stops keeping the connection within it;
         at a breach-priced one, where the breach costs as much as over-absorbing past another kink; on the price kink, halfway across the hole.
 
-        The curve is linear between breakpoints and flat beyond its ends; a repeated deviation is a jump, with the first power applying at or below it and the second above it.
+        The curve is linear between breakpoints and flat beyond its ends; a repeated deviation is a jump, and right at it the power on the side of zero deviation applies.
         No segment between two distinct deviations runs through a hole: each stays within one range.
 
         :param ranges:                    The device's band: sorted, disjoint ``(min, max)`` ranges (MW).
