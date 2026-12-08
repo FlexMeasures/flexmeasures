@@ -324,14 +324,17 @@ def show_generic_asset(asset):
         )
     click.echo(f"======{len(asset.name) * '='}{separator_num * '='}\n")
 
-    standardized_sensors_to_show = SensorsToShowSchema().deserialize(
-        asset.sensors_to_show
-    )
+    if asset.sensors_to_show is None:
+        formatted_sensors_to_show = "Not set (graphs are suggested)"
+    else:
+        formatted_sensors_to_show = _format_sensors_to_show(
+            SensorsToShowSchema().deserialize(asset.sensors_to_show)
+        )
     asset_data = [
         (
             asset.generic_asset_type.name,
             asset.location,
-            _format_sensors_to_show(standardized_sensors_to_show),
+            formatted_sensors_to_show,
             "".join([f"{k}: {v}\n" for k, v in asset.attributes.items()]),
             asset.external_id,
         )
