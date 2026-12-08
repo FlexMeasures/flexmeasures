@@ -13,27 +13,10 @@ from marshmallow import Schema, fields
 from flexmeasures.data.services.report_templates import list_report_templates
 
 # The snake_case fields data generators have today, as (schema class, field name).
-# A shared schema, such as the reporters' Input, is listed once, whichever data generator uses it.
+# A shared schema, such as the PandasReporter's Transformation, is listed once, whichever data generator uses it.
 SNAKE_CASE_FIELDS = {
     ("AggregatorParametersSchema", "belief_horizon"),
     ("AggregatorParametersSchema", "check_output_resolution"),
-    ("Input", "belief_time"),
-    ("Input", "beliefs_after"),
-    ("Input", "event_ends_before"),
-    ("Input", "event_starts_after"),
-    ("Input", "exclude_source_types"),
-    ("Input", "horizons_at_least"),
-    ("Input", "horizons_at_most"),
-    ("Input", "most_recent_beliefs_only"),
-    ("Input", "most_recent_events_only"),
-    ("Input", "most_recent_only"),
-    ("Input", "one_deterministic_belief_per_event"),
-    ("Input", "one_deterministic_belief_per_event_per_source"),
-    ("Input", "source_account_ids"),
-    ("Input", "source_types"),
-    ("Input", "sum_multiple"),
-    ("Input", "use_latest_version_per_event"),
-    ("Input", "user_source_ids"),
     ("PandasReporterConfigSchema", "required_input"),
     ("PandasReporterConfigSchema", "required_output"),
     ("PandasReporterParametersSchema", "belief_horizon"),
