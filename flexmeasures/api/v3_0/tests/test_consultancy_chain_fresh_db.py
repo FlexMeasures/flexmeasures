@@ -22,6 +22,9 @@ from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetTy
 from flexmeasures.data.models.user import Account, AccountRole, Role
 from flexmeasures.data.services.users import find_user_by_email
 
+# The documented key, and the snake_case key that remains accepted for backwards compatibility.
+CONSULTANCY_KEYS = ["consultancy-account-id", "consultancy_account_id"]
+
 
 def _account(db, name: str) -> Account:
     return db.session.execute(select(Account).filter_by(name=name)).scalar_one()
@@ -173,9 +176,10 @@ def test_consultant_can_manage_users_in_level2_account(
     assert response.json["flexmeasures_roles"] == [member_role.id]
 
 
+@pytest.mark.parametrize("key", CONSULTANCY_KEYS)
 @pytest.mark.parametrize("requesting_user", ["test_consultant@seita.nl"], indirect=True)
 def test_consultant_cannot_attach_new_account_to_client_without_consultancy_role(
-    client, fresh_db, setup_api_fresh_test_data, requesting_user
+    client, fresh_db, setup_api_fresh_test_data, requesting_user, key
 ):
     """The client account is not a consultancy, so it may not get clients of its own."""
     client_account = _account(fresh_db, "Test ConsultancyClient Account")
@@ -183,15 +187,16 @@ def test_consultant_cannot_attach_new_account_to_client_without_consultancy_role
         url_for("AccountAPI:post"),
         json={
             "name": "Illegal level 2 account",
-            "consultancy_account_id": client_account.id,
+            key: client_account.id,
         },
     )
     assert response.status_code == 403, response.json
 
 
+@pytest.mark.parametrize("key", CONSULTANCY_KEYS)
 @pytest.mark.parametrize("requesting_user", ["test_consultant@seita.nl"], indirect=True)
 def test_consultant_can_create_account_under_client_consultancy(
-    client, fresh_db, setup_api_fresh_test_data, requesting_user
+    client, fresh_db, setup_api_fresh_test_data, requesting_user, key
 ):
     """Once the client account has the Consultancy account role, the top consultancy may add clients to it."""
     client_account = _account(fresh_db, "Test ConsultancyClient Account")
@@ -205,7 +210,7 @@ def test_consultant_can_create_account_under_client_consultancy(
         url_for("AccountAPI:post"),
         json={
             "name": "Test client-of-client account",
-            "consultancy_account_id": client_account.id,
+            key: client_account.id,
         },
     )
     assert response.status_code == 201, response.json
@@ -217,14 +222,47 @@ def test_consultant_can_create_account_under_client_consultancy(
     assert response.status_code == 200, response.json
 
 
+@pytest.mark.parametrize("key", CONSULTANCY_KEYS)
 @pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
 def test_patch_rejects_consultancy_cycle(
-    client, fresh_db, setup_api_fresh_test_data, level2_account, requesting_user
+    client, fresh_db, setup_api_fresh_test_data, level2_account, requesting_user, key
 ):
     """Making the top consultancy a client of its own grandchild would create a cycle."""
     consultancy = _account(fresh_db, "Test Consultancy Account")
     response = client.patch(
         url_for("AccountAPI:patch", id=consultancy.id),
-        json={"consultancy_account_id": level2_account.id},
+        json={key: level2_account.id},
     )
     assert response.status_code == 422, response.json
+    assert "cycle" in str(response.json)
+
+
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_patch_refuses_both_consultancy_keys_with_different_values(
+    client, fresh_db, setup_api_fresh_test_data, level2_account, requesting_user
+):
+    """Giving the consultancy account under both keys is fine only if they agree."""
+    level2_consultancy_id = level2_account.consultancy_account_id
+    consultancy = _account(fresh_db, "Test Consultancy Account")
+    response = client.patch(
+        url_for("AccountAPI:patch", id=level2_account.id),
+        json={
+            "consultancy-account-id": consultancy.id,
+            "consultancy_account_id": level2_consultancy_id,
+        },
+    )
+    assert response.status_code == 422, response.json
+    assert (
+        fresh_db.session.get(Account, level2_account.id).consultancy_account_id
+        == level2_consultancy_id
+    )
+
+    response = client.patch(
+        url_for("AccountAPI:patch", id=level2_account.id),
+        json={
+            "consultancy-account-id": consultancy.id,
+            "consultancy_account_id": consultancy.id,
+        },
+    )
+    assert response.status_code == 200, response.json
+    assert response.json["consultancy_account_id"] == consultancy.id

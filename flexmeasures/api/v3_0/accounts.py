@@ -225,7 +225,7 @@ class AccountAPI(FlaskView):
                 schema: AccountCreateSchema
                 example:
                   name: New Customer Account
-                  consultancy_account_id: 2
+                  consultancy-account-id: 2
           responses:
             201:
               description: PROCESSED
@@ -318,7 +318,7 @@ class AccountAPI(FlaskView):
 
             **Restrictions on Fields:**
             - The **id** field is read-only and cannot be updated.
-            - The **consultancy_account_id** field can be edited by admins. Non-admin users can only set it to their
+            - The **consultancy-account-id** field can be edited by admins. Non-admin users can only set it to their
               own account, or to one of their client accounts (at any depth) with the {{CONSULTANCY_ACCOUNT_ROLE}}
               account role, and only if their own account has the {{CONSULTANCY_ACCOUNT_ROLE}} account role and they
               have the consultant or account-admin user role.
@@ -346,7 +346,7 @@ class AccountAPI(FlaskView):
                   primary_color: '#1a3443'
                   secondary_color: '#f1a122'
                   logo_url: 'https://example.com/logo.png'
-                  consultancy_account_id: 2
+                  consultancy-account-id: 2
           responses:
             200:
               description: UPDATED (The entire updated account object is returned)
@@ -367,7 +367,7 @@ class AccountAPI(FlaskView):
             403:
               description: INVALID_SENDER
             422:
-              description: UNPROCESSABLE_ENTITY (e.g., trying to update 'consultancy_account_id' to a non-existing account)
+              description: UNPROCESSABLE_ENTITY (e.g., trying to update 'consultancy-account-id' to a non-existing account)
           tags:
             - Accounts
         """
@@ -404,7 +404,7 @@ class AccountAPI(FlaskView):
             ):
                 return unprocessable_entity(
                     {
-                        "consultancy_account_id": [
+                        "consultancy-account-id": [
                             "Setting this consultancy would create a cycle in the consultancy chain."
                         ]
                     }
