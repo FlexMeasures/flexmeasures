@@ -375,3 +375,65 @@ def test_consultants_sideways_or_below_do_not_administer_automations(
     assert user_administers_automations(client_consultant, level2_asset)
     assert not user_administers_automations(client_consultant, consultancy_asset)
     assert not user_administers_automations(level2_consultant, consultancy_asset)
+
+
+@pytest.fixture
+def level2_sensor(fresh_db, setup_api_fresh_test_data, level2_asset) -> Sensor:
+    sensor = Sensor(
+        name="Level 2 power",
+        unit="MW",
+        event_resolution=timedelta(minutes=15),
+        generic_asset=level2_asset,
+    )
+    fresh_db.session.add(sensor)
+    fresh_db.session.commit()
+    return sensor
+
+
+@pytest.mark.parametrize(
+    "requesting_user, expected_status",
+    [
+        ("test_consultant@seita.nl", 200),
+        ("test_prosumer_user@seita.nl", 403),
+    ],
+    indirect=["requesting_user"],
+)
+def test_level2_sensor_read(
+    client,
+    setup_api_fresh_test_data,
+    level2_sensor,
+    requesting_user,
+    expected_status,
+):
+    """A top-level consultant can read a sensor in a client-of-client account; an outsider cannot."""
+    response = client.get(url_for("SensorAPI:fetch_one", id=level2_sensor.id))
+    assert response.status_code == expected_status, response.json
+    if expected_status == 200:
+        assert response.json["name"] == level2_sensor.name
+
+
+@pytest.mark.parametrize("requesting_user", ["test_consultant@seita.nl"], indirect=True)
+def test_consultant_can_read_level2_account_audit_log(
+    client, setup_api_fresh_test_data, level2_account, requesting_user
+):
+    """A top-level consultant can read the audit log of a client-of-client account, including changes made there."""
+    # the consultant renames the level-2 account, which is audited on the account
+    response = client.patch(
+        url_for("AccountAPI:patch", id=level2_account.id),
+        json={"name": "Audited rename"},
+    )
+    assert response.status_code == 200, response.json
+
+    response = client.get(url_for("AccountAPI:auditlog", id=level2_account.id))
+    assert response.status_code == 200, response.json
+    assert any("Audited rename" in entry["event"] for entry in response.json)
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_outsider_cannot_read_level2_account_audit_log(
+    client, setup_api_fresh_test_data, level2_account, requesting_user
+):
+    response = client.get(url_for("AccountAPI:auditlog", id=level2_account.id))
+    assert response.status_code == 403, response.json
