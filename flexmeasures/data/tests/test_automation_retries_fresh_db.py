@@ -508,6 +508,32 @@ def test_a_tick_says_both_what_it_queued_again_and_why_retries_ended(
     assert jobs[cycles[0].logical_job_key].retry_count == 1
 
 
+def test_retries_end_with_their_own_reason_when_the_recurrence_cannot_be_read(
+    app, fresh_db, retried_forecast_automation, first_cycle_fails_once
+):
+    """An automation whose stored recurrence cannot be read ends its run's retries, without claiming that its next run is due."""
+    from sqlalchemy import update
+
+    from flexmeasures.data.services.automations import _job_retries_end_reason
+
+    _run_automations(app)
+    run = fresh_db.session.scalars(select(AutomationRun)).one()
+    jobs = _intents(run)
+    _perform(app, jobs[sorted(key for key in jobs if key.startswith("cycle"))[0]])
+    fresh_db.session.execute(
+        update(Automation)
+        .where(Automation.id == retried_forecast_automation.id)
+        .values(cronstr="not a cron string")
+    )
+    fresh_db.session.commit()
+    fresh_db.session.refresh(run)
+
+    assert (
+        _job_retries_end_reason(run, DUE_AT + timedelta(minutes=10))
+        == "its automation's recurrence does not say when its next run is due"
+    )
+
+
 def test_an_automation_can_set_how_often_and_how_far_apart_its_dispatch_is_retried(
     app,
     fresh_db,

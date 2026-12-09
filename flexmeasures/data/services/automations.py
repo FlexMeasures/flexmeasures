@@ -1219,7 +1219,10 @@ def _job_retries_end_reason(run: AutomationRun, now: datetime) -> str | None:
     if not automation.active:
         return "its automation was deactivated"
     next_run = get_next_scheduled_run(automation, run.scheduled_at)
-    if next_run is None or next_run <= floor_to_minute(now):
+    if next_run is None:
+        # The automation is active, so its recurrence or timezone cannot be read, which leaves no way to tell when its next run takes over.
+        return "its automation's recurrence does not say when its next run is due"
+    if next_run <= floor_to_minute(now):
         return "its automation's next run is due"
     failed = [job for job in run.job_intents if job.status == "failed"]
     if any(job.retry_count >= automation.max_job_retries for job in failed):
