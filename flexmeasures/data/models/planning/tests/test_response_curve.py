@@ -385,12 +385,13 @@ def test_scheduler_caps_the_curve_at_a_feeder_limit(app, db, feeder_model):
     assert rule["band"][-1][1] == pytest.approx(0.01)
     curve = [list(point) for point in zip(*rule["curve"])]
     assert evaluate(rule["curve"], 0.0) == pytest.approx(0.002, abs=1e-9)
-    assert evaluate(rule["curve"], -0.005) == pytest.approx(0.003, abs=1e-9)
-    if "consumption-capacity" in feeder_model:
-        # A soft limit gives way where holding it would breach the hard site capacity (100 kW of export).
-        assert evaluate(rule["curve"], -0.11) == pytest.approx(0.01, abs=1e-9)
-    else:
-        assert curve_reach(curve)[-1][1] == pytest.approx(0.003, abs=1e-9)
+    # The curve leaves the feeder to the client, which caps the battery at the feeder's range, served as the battery's group.
+    assert curve_reach(curve)[-1][1] == pytest.approx(0.01, abs=1e-9)
+    (group,) = rule["groups"]
+    assert group["reference"] == pytest.approx(0.002, abs=1e-9)
+    assert group["range"][1] == pytest.approx(0.001, abs=1e-9)
+    capped = min(evaluate(rule["curve"], -0.005), rule["p"] + group["range"][1])
+    assert capped == pytest.approx(0.003, abs=1e-9)
 
 
 def test_scheduler_holds_a_stepped_tariff_from_a_custom_commitment(app, db):
@@ -507,3 +508,124 @@ def test_scheduler_curtails_no_pv_to_fill_an_import_capacity_but_charges_the_bat
     assert evaluate(battery["curve"], 0.0) == pytest.approx(0.006, abs=1e-9)
     assert evaluate(panel["curve"], -0.002) == pytest.approx(-0.003, abs=1e-9)
     assert evaluate(battery["curve"], -0.002) == pytest.approx(0.008, abs=1e-9)
+
+
+def _second_battery(db, site):
+    """A second battery power sensor on the site, created once per site."""
+    from flexmeasures.data.models.time_series import Sensor
+
+    sensor = next((s for s in site.sensors if s.name == "battery 2 power"), None)
+    if sensor is None:
+        sensor = Sensor(
+            name="battery 2 power",
+            generic_asset=site,
+            unit="MW",
+            event_resolution=pd.Timedelta(hours=1),
+        )
+        db.session.add(sensor)
+        db.session.commit()
+    return sensor
+
+
+def _in_series_within_groups(
+    rules: list, deviation: float, held: tuple[int, ...] = ()
+) -> list[float]:
+    """The setpoints of devices reacting in series, each capped by the client to keep its groups within their ranges.
+
+    Each device is given the deviation plus what the devices before it moved, takes its curve's value there,
+    and is capped so that each of its groups' flow, given what the group's other members run (the devices before it at their setpoints, the others at their plans), stays within ``reference + range``.
+    A device in ``held`` keeps its plan, as when its mode policy holds it.
+    """
+    plans = [float(rule["p"]) for rule in rules]
+    sensors = [rule["sensor"] for rule in rules]
+    running = list(plans)
+    residual = deviation
+    for i, rule in enumerate(rules):
+        setpoint = plans[i] if i in held else evaluate(rule["curve"], residual)
+        for group in rule["groups"]:
+            others = sum(
+                running[k] - plans[k]
+                for k, sensor in enumerate(sensors)
+                if k != i and sensor in group["members"]
+            )
+            low, high = group["range"]
+            setpoint = min(
+                max(setpoint, plans[i] + low - others), plans[i] + high - others
+            )
+        running[i] = setpoint
+        residual += setpoint - plans[i]
+    return running
+
+
+@pytest.mark.parametrize(
+    "feeder_model",
+    [
+        {"power-capacity": "3 kW"},
+        {"power-capacity": "100 kW", "consumption-capacity": "3 kW"},
+    ],
+    ids=["hard", "soft"],
+)
+def test_each_device_gets_its_groups_reference_and_range(app, db, feeder_model):
+    """Two batteries behind one 3 kW feeder store 2 kW of surplus sun between them; 5 kW more sun must not push 6 kW through the feeder.
+
+    Each battery's reaction rule serves the feeder as a group, with its own reference (the 2 kW the two plan) and range (1 kW up),
+    and its curve leaves the feeder out: the client keeps the feeder within its range from what the two actually do.
+    Reacting in series, the two then fill the feeder and no more;
+    and where the first is held at its plan, the second takes the room the first leaves, which a split of the room among them would not give it.
+    """
+    from flexmeasures.data.models.planning.tests.test_reaction import (
+        _battery_flex_model,
+        _build_site,
+        _compute_reaction,
+    )
+
+    site, battery_power, load_sensor, price_fields, end = _build_site(
+        db,
+        site_name="Response curve (two batteries behind a feeder, groups served)",
+        consumption_prices="50 EUR/MWh",
+        production_prices="5 EUR/MWh",
+        load_kw=[-2, 2],
+        n_hours=2,
+    )
+    feeder = _feeder(db, site)
+    battery_2 = _second_battery(db, site)
+    computed = _compute_reaction(
+        site,
+        battery_power,
+        load_sensor,
+        price_fields,
+        end,
+        site_power_capacity="100 kW",
+        flex_model=[
+            _battery_flex_model(
+                battery_power, group={"sensor": feeder.id}, **{"soc-at-start": "0 MWh"}
+            ),
+            _battery_flex_model(
+                battery_2, group={"sensor": feeder.id}, **{"soc-at-start": "0 MWh"}
+            ),
+            {"sensor": feeder.id, **feeder_model},
+        ],
+    )
+    rules = []
+    for sensor in (battery_power, battery_2):
+        rule = computed[sensor.id]["data"].iloc[0].to_dict()
+        rule["sensor"] = sensor
+        rules.append(rule)
+    for rule in rules:
+        (group,) = rule["groups"]
+        assert group["group"] == f"sensor:{feeder.id}"
+        assert set(group["members"]) == {battery_power, battery_2}
+        assert group["reference"] == pytest.approx(0.002, abs=1e-9)
+        assert group["range"][1] == pytest.approx(0.001, abs=1e-9)
+        # The curve leaves the feeder to the client: the battery's curve reaches its own 10 kW.
+        assert max(rule["curve"][1]) == pytest.approx(0.01, abs=1e-9)
+    for deviation in np.linspace(-0.02, 0.0, 41):
+        setpoints = _in_series_within_groups(rules, float(deviation))
+        assert sum(setpoints) <= 0.003 + 1e-9, (deviation, setpoints)
+    assert sum(_in_series_within_groups(rules, -0.005)) == pytest.approx(
+        0.003, abs=1e-9
+    )
+    # The first battery held at its plan: the second takes the whole room.
+    held = _in_series_within_groups(rules, -0.005, held=(0,))
+    assert held[0] == pytest.approx(float(rules[0]["p"]), abs=1e-9)
+    assert sum(held) == pytest.approx(0.003, abs=1e-9)

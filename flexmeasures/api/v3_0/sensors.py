@@ -122,7 +122,7 @@ partial_sensor_schema = SensorSchema(partial=True, exclude=["generic_asset_id"])
 annotation_schema = AnnotationSchema()
 
 
-def _build_reaction_response(
+def _build_reaction_response(  # noqa: C901
     reaction_meta: dict,
     values: pd.Series,
     resolution: timedelta,
@@ -169,6 +169,11 @@ def _build_reaction_response(
         {
             "reference": reaction_meta["reference"],
             "curve": pd.Series(reaction_meta["curve"], index=rule_index, dtype=object),
+            "groups": pd.Series(
+                reaction_meta.get("groups") or [None] * len(rule_index),
+                index=rule_index,
+                dtype=object,
+            ),
         },
         index=rule_index,
     )
@@ -189,16 +194,42 @@ def _build_reaction_response(
                 )
         return [sign * float(value) + 0.0 for value in converted]
 
-    def served(reference: float, curve: list[list[float]]) -> dict:
-        """A reaction object, with the deprecated fields derived from the curve."""
+    def served(
+        reference: float, curve: list[list[float]], groups: list[dict] | None = None
+    ) -> dict:
+        """A reaction object, with the deprecated fields derived from the curve, and the device's groups where it belongs to any."""
         band = curve_reach(curve)
         moves = band[0][0] != band[-1][1]
-        return {
+        response = {
             "reference": reference,
             "curve": curve,
             "react": 1.0 if moves else 0.0,
             "band": band,
         }
+        if groups:
+            response["groups"] = groups
+        return response
+
+    def served_groups(groups: list[dict] | None, slot: pd.Timestamp) -> list[dict]:
+        """The device's groups, with reference and range in the served unit and sign; a side without a limit stays None."""
+        result = []
+        for group in groups or []:
+            reference = convert([group["reference"]], slot)[0]
+            sides = [
+                None if side is None else convert([side], slot)[0]
+                for side in group["range"]
+            ]
+            if sign < 0:
+                sides = sides[::-1]
+            result.append(
+                {
+                    "group": group["group"],
+                    "members": list(group["members"]),
+                    "reference": reference,
+                    "range": sides,
+                }
+            )
+        return result
 
     response_objects = []
     for slot, value in values.items():
@@ -216,8 +247,10 @@ def _build_reaction_response(
                 f"The reaction rules of {device} do not cover the slot starting at {slot}."
             )
         first = window.iloc[0]
-        agree = bool(np.allclose(window["reference"], first["reference"])) and all(
-            curve == first["curve"] for curve in window["curve"]
+        agree = (
+            bool(np.allclose(window["reference"], first["reference"]))
+            and all(curve == first["curve"] for curve in window["curve"])
+            and all(groups == first["groups"] for groups in window["groups"])
         )
         if agree and first["curve"] is not None:
             deviations = convert([point[0] for point in first["curve"]], slot)
@@ -235,7 +268,11 @@ def _build_reaction_response(
                     for deviation, setpoint in curve
                 ]
                 response_objects.append(
-                    served(convert([first["reference"]], slot)[0], curve)
+                    served(
+                        convert([first["reference"]], slot)[0],
+                        curve,
+                        served_groups(first["groups"], slot),
+                    )
                 )
                 continue
         if agree:
@@ -1779,7 +1816,8 @@ class SensorAPI(FlaskView):
                               description: |
                                 The device's setpoint for each deviation from the reference, as [deviation, setpoint] pairs with ascending deviations.
                                 Linear between two points and flat beyond the first and last; a repeated deviation is a jump between two operation modes, and right at a jump the setpoint on the side of zero deviation applies.
-                                Each setpoint minimises the cost of every commitment the device moves: the price kink, site capacities, custom commitments, and the hard and breach-priced capacities of groups the device belongs to.
+                                Each setpoint minimises the cost of every commitment the device moves at the connection: the price kink, site capacities, and custom commitments.
+                                The capacities of groups the device belongs to are left to the client, by way of ``groups``.
                                 Whether and when the device changes mode near a jump is the client's policy. Clients must evaluate curves of any number of points.
                                 A slot where the device does not react gets a single point at the scheduled value.
                               items:
@@ -1800,6 +1838,36 @@ class SensorAPI(FlaskView):
                                 type: array
                                 items:
                                   type: number
+                            groups:
+                              type: array
+                              description: |
+                                Only present where the device belongs to a group of devices with its own capacities, such as a feeder or a hybrid inverter.
+                                Per group, its own reference (its planned flow) and the range within which its flow may deviate from it.
+                                The client caps the device's setpoint so that the group's flow stays within ``reference + range``,
+                                given what the group's other members (``members``, by sensor ID) run at that moment, and their plans for those it does not know;
+                                what the cap leaves of the deviation passes to the devices after it in the order of the flex-model, as any deviation a device does not absorb.
+                              items:
+                                type: object
+                                properties:
+                                  group:
+                                    type: string
+                                    description: The group's reference in the flex-model, as ``asset:<id>`` or ``sensor:<id>``.
+                                  members:
+                                    type: array
+                                    items:
+                                      type: integer
+                                    description: The power sensors of the group's devices.
+                                  reference:
+                                    type: number
+                                    description: The group's planned flow.
+                                  range:
+                                    type: array
+                                    items:
+                                      type: number
+                                      nullable: true
+                                    minItems: 2
+                                    maxItems: 2
+                                    description: The lowest and highest deviation of the group's flow from its reference, ``null`` on a side without a limit. Hard and breach-priced capacities alike; a breach-priced one the plan already crosses is left out.
 
                       status:
                         type: string

@@ -1379,6 +1379,31 @@ def make_schedule(  # noqa: C901
                     if "curve" in df
                     else None
                 ),
+                # The groups of devices the device belongs to, per slot: each with its members' sensor IDs, its reference (its planned flow),
+                # and the range its flow may deviate within, a side without a limit being None (JSON null).
+                "groups": (
+                    [
+                        [
+                            {
+                                "group": group["group"],
+                                "members": [
+                                    sensor.id
+                                    for sensor in group["members"]
+                                    if sensor is not None
+                                ],
+                                "reference": float(group["reference"]),
+                                "range": [
+                                    float(side) if math.isfinite(side) else None
+                                    for side in group["range"]
+                                ],
+                            }
+                            for group in (groups or [])
+                        ]
+                        for groups in df["groups"]
+                    ]
+                    if "groups" in df
+                    else None
+                ),
             }
             continue
         if "sensor" not in result:

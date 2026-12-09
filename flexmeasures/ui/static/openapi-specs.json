@@ -1040,7 +1040,7 @@
                           },
                           "curve": {
                             "type": "array",
-                            "description": "The device's setpoint for each deviation from the reference, as [deviation, setpoint] pairs with ascending deviations.\nLinear between two points and flat beyond the first and last; a repeated deviation is a jump between two operation modes, and right at a jump the setpoint on the side of zero deviation applies.\nEach setpoint minimises the cost of every commitment the device moves: the price kink, site capacities, custom commitments, and the hard and breach-priced capacities of groups the device belongs to.\nWhether and when the device changes mode near a jump is the client's policy. Clients must evaluate curves of any number of points.\nA slot where the device does not react gets a single point at the scheduled value.\n",
+                            "description": "The device's setpoint for each deviation from the reference, as [deviation, setpoint] pairs with ascending deviations.\nLinear between two points and flat beyond the first and last; a repeated deviation is a jump between two operation modes, and right at a jump the setpoint on the side of zero deviation applies.\nEach setpoint minimises the cost of every commitment the device moves at the connection: the price kink, site capacities, and custom commitments.\nThe capacities of groups the device belongs to are left to the client, by way of <code>groups</code>.\nWhether and when the device changes mode near a jump is the client's policy. Clients must evaluate curves of any number of points.\nA slot where the device does not react gets a single point at the scheduled value.\n",
                             "items": {
                               "type": "array",
                               "items": {
@@ -1063,6 +1063,40 @@
                               "type": "array",
                               "items": {
                                 "type": "number"
+                              }
+                            }
+                          },
+                          "groups": {
+                            "type": "array",
+                            "description": "Only present where the device belongs to a group of devices with its own capacities, such as a feeder or a hybrid inverter.\nPer group, its own reference (its planned flow) and the range within which its flow may deviate from it.\nThe client caps the device's setpoint so that the group's flow stays within <code>reference + range</code>,\ngiven what the group's other members (<code>members</code>, by sensor ID) run at that moment, and their plans for those it does not know;\nwhat the cap leaves of the deviation passes to the devices after it in the order of the flex-model, as any deviation a device does not absorb.\n",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "group": {
+                                  "type": "string",
+                                  "description": "The group's reference in the flex-model, as <code>asset:<id></code> or <code>sensor:<id></code>."
+                                },
+                                "members": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "integer"
+                                  },
+                                  "description": "The power sensors of the group's devices."
+                                },
+                                "reference": {
+                                  "type": "number",
+                                  "description": "The group's planned flow."
+                                },
+                                "range": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "number",
+                                    "nullable": true
+                                  },
+                                  "minItems": 2,
+                                  "maxItems": 2,
+                                  "description": "The lowest and highest deviation of the group's flow from its reference, <code>null</code> on a side without a limit. Hard and breach-priced capacities alike; a breach-priced one the plan already crosses is left out."
+                                }
                               }
                             }
                           }

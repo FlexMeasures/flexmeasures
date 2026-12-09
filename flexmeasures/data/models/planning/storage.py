@@ -494,6 +494,8 @@ class MetaStorageScheduler(Scheduler):
         # FlowCommitments on top of these hard constraints.
         ems_constraints: list[pd.DataFrame] = []
         ems_constraint_groups: list[list[int]] = []
+        # A label per entry of ems_constraint_groups: the commodity for a whole connection, the group's reference (``asset:<id>`` or ``sensor:<id>``) for a group.
+        ems_constraint_group_labels: list[str] = []
 
         def device_list_series(
             devices: list[int], index: pd.DatetimeIndex
@@ -854,6 +856,7 @@ class MetaStorageScheduler(Scheduler):
                 commodity_ems_constraints["derivative min"] = ems_production_capacity
             ems_constraints.append(commodity_ems_constraints)
             ems_constraint_groups.append(list(devices))
+            ems_constraint_group_labels.append(commodity)
 
         # Intermediate power constraints on groups of devices (sub-EMS's), declared via
         # the `group` field on flex-model entries. See MetaStorageScheduler._prepare
@@ -905,6 +908,7 @@ class MetaStorageScheduler(Scheduler):
             group_ems_constraints["derivative min"] = -group_power_capacity
             ems_constraints.append(group_ems_constraints)
             ems_constraint_groups.append(list(leaf_members))
+            ems_constraint_group_labels.append(group_label)
 
             currency_unit = self.flex_context["shared_currency_unit"]
 
@@ -1835,6 +1839,7 @@ class MetaStorageScheduler(Scheduler):
         self.original_stock_deltas = original_stock_deltas
         # Device indices each EMS constraint DataFrame applies to (one group per commodity).
         self.ems_constraint_groups = ems_constraint_groups
+        self.ems_constraint_group_labels = ems_constraint_group_labels
         return (
             sensors,
             start,
@@ -4449,7 +4454,8 @@ class StorageScheduler(MetaStorageScheduler):
                 position = float(c.quantity.iloc[t])
                 if slope > 0 and np.isfinite(position):
                     others = float(planned(devices)[t]) - p[t]
-                    kinks[t].append((position - others, slope))
+                    label = next(iter(self._device_group_labels(c)), None)
+                    kinks[t].append((position - others, slope, label))
 
         low = np.full(n, -np.inf)
         high = np.full(n, np.inf)
@@ -4465,6 +4471,71 @@ class StorageScheduler(MetaStorageScheduler):
             high = np.fmin(high, np.where(np.isnan(cap_max), np.inf, cap_max - others))
             low = np.fmax(low, np.where(np.isnan(cap_min), -np.inf, cap_min - others))
         return kinks, low, high
+
+    def _group_limits(
+        self,
+        d: int,
+        sensors: list,
+        ems_schedule: list[pd.Series],
+        ems_constraints: list[pd.DataFrame],
+        commitments: list,
+        full_sets: list[set[int]],
+        n: int,
+    ) -> list[list[dict]]:
+        """Per slot, the groups of devices that device ``d`` belongs to, each with its own reference and the range its flow may deviate within.
+
+        Served next to the device's curve, so a client keeps each group within its limits as the devices react, whatever the group's other devices do:
+        the reference is the group's planned flow, and the range runs from its lower to its upper limit, each less the reference (MW; infinite where there is none).
+        The limits are the group's hard ``power-capacity`` and its breach-priced ``consumption-capacity`` and ``production-capacity``;
+        a breach-priced limit the plan already crosses is no limit to react to, so it is left out on that side.
+        The members are the sensors of the group's devices, so the client can tell which devices' moves count towards the group.
+        """
+        p_all = [s_.to_numpy(dtype=float) for s_ in ems_schedule]
+        labels = getattr(self, "ems_constraint_group_labels", None) or []
+        result: list[list[dict]] = [[] for _ in range(n)]
+        for g, group_devices in enumerate(self.ems_constraint_groups or []):
+            group_devices = set(group_devices)
+            if d not in group_devices or any(
+                group_devices >= full for full in full_sets
+            ):
+                continue
+            label = labels[g] if g < len(labels) else str(g)
+            members = [k for k in sorted(group_devices) if k < len(p_all)]
+            planned = sum((p_all[k] for k in members), np.zeros(n))
+            cap_max = ems_constraints[g]["derivative max"].astype(float).to_numpy()
+            cap_min = ems_constraints[g]["derivative min"].astype(float).to_numpy()
+            high = np.where(np.isnan(cap_max), np.inf, cap_max)
+            low = np.where(np.isnan(cap_min), -np.inf, cap_min)
+            for c in commitments:
+                if (
+                    not isinstance(c, FlowCommitment)
+                    or getattr(c, "_type", "each") != "each"
+                    or self._device_group_labels(c) != {f"group:{label}"}
+                ):
+                    continue
+                position = c.quantity.to_numpy(dtype=float)
+                up = c.upwards_deviation_price.to_numpy(dtype=float)
+                down = c.downwards_deviation_price.to_numpy(dtype=float)
+                for t in range(n):
+                    if not np.isfinite(position[t]):
+                        continue
+                    if down[t] == 0 and up[t] > 0 and planned[t] <= position[t]:
+                        high[t] = min(high[t], position[t])
+                    elif up[t] == 0 and down[t] < 0 and planned[t] >= position[t]:
+                        low[t] = max(low[t], position[t])
+            for t in range(n):
+                result[t].append(
+                    {
+                        "group": label,
+                        "members": [sensors[k] for k in members],
+                        "reference": float(planned[t]),
+                        "range": (
+                            float(min(low[t] - planned[t], 0.0)),
+                            float(max(high[t] - planned[t], 0.0)),
+                        ),
+                    }
+                )
+        return result
 
     def _device_band_ranges(
         self,
@@ -4999,13 +5070,27 @@ class StorageScheduler(MetaStorageScheduler):
                 commodity_to_devices_keys=list(commodity_to_devices),
             )
 
+            # The groups the device belongs to, each with its own reference and range, served next to the curve:
+            # the client keeps each group within its range from what the group's devices actually do, so the curve leaves the groups' limits out.
+            groups = self._group_limits(
+                d,
+                sensors,
+                ems_schedule,
+                ems_constraints,
+                commitments,
+                [set(devices) for devices in commodity_to_devices.values()],
+                n,
+            )
+            served_groups = {f"group:{g['group']}" for slot in groups for g in slot}
+            group_kinks = [
+                [kink for kink in slot if kink[2] not in served_groups]
+                for slot in group_kinks
+            ]
+            group_kinks = [[kink[:2] for kink in slot] for slot in group_kinks]
+
             def curve_ranges(t: int) -> list[tuple[float, float]]:
-                """The device's ranges in slot ``t``, cut to the room its groups' hard capacities leave it."""
-                cut = [
-                    (max(lo, group_low[t]), min(hi, group_high[t]))
-                    for lo, hi in device_ranges[d][t]
-                ]
-                return [(lo, hi) for lo, hi in cut if lo <= hi + tolerance]
+                """The device's ranges in slot ``t``; the room its groups leave it is the client's to keep (see :meth:`_group_limits`)."""
+                return device_ranges[d][t]
 
             device_kink_slopes = self._device_kinks_for(
                 d, kink_slopes.get(commodity, [[]] * n)
@@ -5106,6 +5191,7 @@ class StorageScheduler(MetaStorageScheduler):
                     "band": pd.Series(bands, index=index, dtype=object),
                     "headroom": pd.Series(headrooms, index=index, dtype=object),
                     "curve": pd.Series(responses, index=index, dtype=object),
+                    "groups": pd.Series(groups, index=index, dtype=object),
                 },
                 index=index,
             )
