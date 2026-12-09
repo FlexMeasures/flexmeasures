@@ -4053,6 +4053,10 @@ class StorageScheduler(MetaStorageScheduler):
     #: The slope (per MW) a hard site capacity adds to the connection's cost in a response curve: high enough that no finite price outweighs it.
     HARD_KINK_PRICE = 1e9
 
+    #: Whether a response curve weighs the connection's cost against the device's own marginal value of energy (see :meth:`_device_energy_values`),
+    #: rather than taking the plan's marginal price for it, with a capacity at the plan counted one way for a device without a stock.
+    CURVE_DEVICE_VALUES = True
+
     @staticmethod
     def _connection_cost(
         connection_power: float,
@@ -4089,6 +4093,7 @@ class StorageScheduler(MetaStorageScheduler):
         kinks: list[tuple[float, float]],
         tolerance: float,
         device_kinks: list[tuple[float, float]] = (),
+        energy_value: tuple[float, float, float] | None = None,
     ) -> tuple[list[float], list[float]]:
         """A device's setpoint as a function of the deviation ``dev = m_uncontrolled - reference`` it sees, as breakpoints ``(deviations, powers)``.
 
@@ -4109,8 +4114,32 @@ class StorageScheduler(MetaStorageScheduler):
         :param kinks:                     The connection's kinks, as ``(position, slope)`` (MW, price per MW).
         :param tolerance:                 Float tolerance (MW).
         :param device_kinks:              The kinks of the commitments on groups the device belongs to, as ``(position, slope)``, the position in the device's power (MW, price per MW).
+        :param energy_value:              The device's marginal value of energy, as ``(slope_below, slope_above, value_up, value_down)`` (price per MW), see :meth:`_device_energy_values`:
+                                          ``slope_below`` and ``slope_above`` are the connection's marginal prices just below and just above the planned connection power,
+                                          ``value_up`` is what the device gains per MW it takes beyond its plan, and ``value_down`` what it loses per MW it takes less.
+                                          With it, the cost is the connection's cost less the device's value, rather than the connection's cost relative to the plan's marginal price:
+                                          measured from a reference price ``r`` between the two slopes, the kinks at the planned connection power cost ``slope_above - r`` per MW above it and ``r - slope_below`` per MW below it,
+                                          and the device's own value tilts the cost by ``r - value_up`` per MW above its plan and ``r - value_down`` per MW below it.
+                                          So a device at one of its own bounds, whose value the plan does not pin to the connection's price, moves only where that pays.
+                                          Without it, the plan's marginal price stands for the device's value (see :meth:`_connection_cost`).
         :returns:                         The breakpoints, as a list of deviations (ascending) and a list of powers (MW).
         """
+        if energy_value is not None:
+            slope_below, slope_above, value_up, value_down = energy_value
+            # A reference price between the connection's slopes at the plan, as near the device's values as that allows, keeps the numbers small.
+            reference_price = min(
+                max(min(max(0.0, value_up), value_down), slope_below), slope_above
+            )
+            kinks = [
+                kink[:2]
+                for kink in kinks
+                if abs(kink[0] - planned_connection_power) > tolerance
+            ] + [
+                (planned_connection_power, slope_above - reference_price, 1),
+                (planned_connection_power, reference_price - slope_below, -1),
+            ]
+            tilt_up = reference_price - value_up
+            tilt_down = reference_price - value_down
         kinks = [kink for kink in kinks if np.isfinite(kink[0]) and kink[1] > 0]
         device_kinks = [
             kink for kink in device_kinks if np.isfinite(kink[0]) and kink[1] > 0
@@ -4136,6 +4165,10 @@ class StorageScheduler(MetaStorageScheduler):
                     ) + StorageScheduler._connection_cost(
                         power, p, device_kinks, tolerance
                     )
+                    if energy_value is not None:
+                        cost += tilt_up * max(power - p, 0.0) + tilt_down * min(
+                            power - p, 0.0
+                        )
                     option = (cost, abs(power - p), i, power)
                     if best_option is None or (round(cost, 9), option[1]) < (
                         round(best_option[0], 9),
@@ -4355,6 +4388,8 @@ class StorageScheduler(MetaStorageScheduler):
     ) -> list[list[tuple[float, ...]]]:
         """The connection's kinks as device ``d`` sees them: as given for a device without a stock, without their sides for one with a stock.
 
+        Only used without :attr:`CURVE_DEVICE_VALUES`; with it, the device's own value of energy decides the sides (see :meth:`_device_energy_values`).
+
         The plan holds a device with a stock at a capacity because it values the energy beyond the price there, so moving back within the capacity costs it that value:
         for it, a capacity at the plan costs both ways, as the price kink does.
         A device without a stock, such as a PV panel, stores nothing for later, so curtailing it back within an import capacity gains nothing.
@@ -4376,6 +4411,219 @@ class StorageScheduler(MetaStorageScheduler):
         if not has_stock:
             return kinks
         return [[kink[:2] for kink in slot] for slot in kinks]
+
+    def _has_stock(self, d: int) -> bool:
+        """Whether device ``d`` has a stock: whether its flex-model says anything about one (every device gets a stock key)."""
+        from flexmeasures.data.models.planning.devices import SOC_PARAM_FIELDS
+
+        inventory = getattr(self, "device_inventory", None)
+        if inventory is None:
+            return True
+        try:
+            model = inventory.by_index(d).flex_model or {}
+        except IndexError:
+            return True
+        return model.get("state_of_charge") is not None or any(
+            field in model for field in SOC_PARAM_FIELDS
+        )
+
+    def _connection_slopes(
+        self,
+        commitments: list,
+        commodity: str,
+        caps: dict[str, np.ndarray],
+        connection_power: np.ndarray,
+        tolerance: float,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Per slot, the connection's marginal price just below and just above the given connection power (price per MW).
+
+        It sums, over the commitments on the commodity's whole connection (each slot on its own: the energy prices, breach-priced capacities and custom commitments),
+        the up price of those whose baseline lies below the power, and the down price of the others;
+        a hard capacity right at the power adds :attr:`HARD_KINK_PRICE` beyond it.
+        """
+        n = len(connection_power)
+        below = np.zeros(n)
+        above = np.zeros(n)
+        for c in commitments:
+            if not self._is_connection_commitment(c, commodity):
+                continue
+            quantity = np.asarray(c.quantity, dtype=float)[:n]
+            up = np.nan_to_num(np.asarray(c.upwards_deviation_price, dtype=float)[:n])
+            down = np.nan_to_num(
+                np.asarray(c.downwards_deviation_price, dtype=float)[:n]
+            )
+            finite = np.isfinite(quantity)
+            below += np.where(
+                finite, np.where(connection_power > quantity + tolerance, up, down), 0
+            )
+            above += np.where(
+                finite, np.where(connection_power >= quantity - tolerance, up, down), 0
+            )
+        with np.errstate(invalid="ignore"):
+            if "hard max" in caps:
+                above += np.where(
+                    connection_power >= caps["hard max"][:n] - tolerance,
+                    self.HARD_KINK_PRICE,
+                    0,
+                )
+            if "hard min" in caps:
+                below -= np.where(
+                    connection_power <= caps["hard min"][:n] + tolerance,
+                    self.HARD_KINK_PRICE,
+                    0,
+                )
+        return below, above
+
+    def _device_energy_values(  # noqa: C901
+        self,
+        d: int,
+        ems_schedule: list[pd.Series],
+        device_constraints: list[pd.DataFrame],
+        initial_stock: list[float],
+        slope_below: np.ndarray,
+        slope_above: np.ndarray,
+        tolerance: float,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Per slot, device ``d``'s marginal value of energy: what it gains per MW it takes beyond its plan, and what it loses per MW it takes less (price per MW).
+
+        A device without a stock (such as a PV panel) stores nothing for later, so its power is worth nothing to it either way, as in the plan's own costs.
+        A device with a stock values energy by the best exchange the plan leaves it:
+        a MW more in slot ``t`` is worth what taking less in another slot ``t'`` saves there (the connection's marginal price just below the plan in ``t'``),
+        and a MW less costs what taking more in another slot costs there (the marginal price just above it),
+        each scaled by the device's efficiencies, and only where the device has room to move that way in ``t'``
+        and its stock (with its group's other devices at their plans) stays within its limits between ``t`` and ``t'``, soft limits counted as hard ones.
+        Keeping the energy to the end of the horizon (or doing without it) is worth nothing, as the plan values no stock beyond its horizon.
+        Where no exchange is open, the device cannot use (or miss) the energy at any price, which counts as :attr:`HARD_KINK_PRICE`.
+        Finally, each value is capped by the connection's own marginal price in slot ``t``, so that the plan stays the device's best choice where nothing deviates.
+
+        These are the device's marginal values with the other devices at their plans (a one-device exchange):
+        where the plan holds a device strictly within its bounds, the value equals the connection's marginal price, as the plan traded them against each other;
+        where it holds it at one of its own bounds, the value may lie anywhere beyond, and only an exchange tells.
+        Not yet counted: soft stock limits as breach-priced exchanges, the storage's losses over time, device-level commitments, and exchanges through other devices.
+        """
+        n = len(ems_schedule[d])
+        p = ems_schedule[d].to_numpy(dtype=float)
+        hard = self.HARD_KINK_PRICE
+        if not self._has_stock(d):
+            zero = np.zeros(n)
+            return np.minimum(zero, slope_above), np.maximum(zero, slope_below)
+
+        dc = device_constraints[d]
+        # The device's own power ranges, without the stock's reachability (an exchange keeps the stock at the end).
+        dmax = dc["derivative max"].astype(float).to_numpy()
+        dmin = dc["derivative min"].astype(float).to_numpy()
+        deq = dc["derivative equals"].astype(float).to_numpy()
+        hi = np.where(np.isnan(dmax), np.inf, dmax)
+        lo = np.where(np.isnan(dmin), -np.inf, dmin)
+        hi = np.where(np.isnan(deq), hi, np.fmin(hi, deq))
+        lo = np.where(np.isnan(deq), lo, np.fmax(lo, deq))
+        modes = dc.attrs.get("operation_modes")
+        can_up = np.zeros(n, dtype=bool)
+        can_down = np.zeros(n, dtype=bool)
+        for t in range(n):
+            ranges = self._response_band(
+                float(p[t]),
+                float(lo[t]),
+                float(hi[t]),
+                modes,
+                set(REACTION_DIRECTIONS),
+                tolerance,
+            )
+            own = next(
+                (r for r in ranges if r[0] - tolerance <= p[t] <= r[1] + tolerance),
+                (p[t], p[t]),
+            )
+            can_up[t] = own[1] > p[t] + tolerance
+            can_down[t] = own[0] < p[t] - tolerance
+
+        # Stock per MW of extra (or less) power: the charging efficiency where it charges, the inverse discharging efficiency where it discharges.
+        eta_up = dc["derivative up efficiency"].astype(float).fillna(1).to_numpy()
+        eta_down = dc["derivative down efficiency"].astype(float).fillna(1).to_numpy()
+        rate_up = np.where(p < -tolerance, 1 / eta_down, eta_up)
+        rate_down = np.where(p > tolerance, eta_up, 1 / eta_down)
+
+        # The planned stock of the device's stock group, and its limits (soft ones counted as hard).
+        group_devices = [d]
+        for devices in (self.stock_groups or {}).values():
+            if d in devices:
+                group_devices = list(devices)
+                break
+        d0 = group_devices[0]
+        dcg = device_constraints[d0]
+        limits = dcg.attrs.get("reaction_stock_limits", dcg)
+        smax = limits["max"].astype(float).to_numpy()
+        smin = limits["min"].astype(float).to_numpy()
+        seq = limits["equals"].astype(float).to_numpy()
+        b_max = initial_stock[d0] + np.where(
+            np.isnan(seq), np.where(np.isnan(smax), np.inf, smax), seq
+        )
+        b_min = initial_stock[d0] + np.where(
+            np.isnan(seq), np.where(np.isnan(smin), -np.inf, smin), seq
+        )
+        changes = np.zeros(n)
+        for k in group_devices:
+            changes += (
+                device_constraints[k]["stock delta"].astype(float).fillna(0).to_numpy()
+            )
+            changes += self._flow_to_stock_change(
+                ems_schedule[k].to_numpy(dtype=float),
+                device_constraints[k]["derivative up efficiency"]
+                .astype(float)
+                .fillna(1)
+                .to_numpy(),
+                device_constraints[k]["derivative down efficiency"]
+                .astype(float)
+                .fillna(1)
+                .to_numpy(),
+            )
+        stock = initial_stock[d0] + np.cumsum(changes)  # at the end of each slot
+        stock_tolerance = max(tolerance, 1e-9)
+        room_above = stock < b_max - stock_tolerance
+        room_below = stock > b_min + stock_tolerance
+
+        value_up = np.full(n, -hard)
+        value_down = np.full(n, hard)
+        for t in range(n):
+            # Later slots: more now keeps the stock higher from t until t' (exclusive), less now keeps it lower.
+            higher_ok = lower_ok = True
+            for t2 in range(t + 1, n):
+                higher_ok = higher_ok and room_above[t2 - 1]
+                lower_ok = lower_ok and room_below[t2 - 1]
+                if not (higher_ok or lower_ok):
+                    break
+                if higher_ok and can_down[t2]:
+                    value_up[t] = max(
+                        value_up[t], slope_below[t2] * rate_up[t] / rate_down[t2]
+                    )
+                if lower_ok and can_up[t2]:
+                    value_down[t] = min(
+                        value_down[t], slope_above[t2] * rate_down[t] / rate_up[t2]
+                    )
+            else:
+                # Keeping the energy to the end of the horizon, or doing without it, is worth nothing.
+                if higher_ok and room_above[n - 1]:
+                    value_up[t] = max(value_up[t], 0.0)
+                if lower_ok and room_below[n - 1]:
+                    value_down[t] = min(value_down[t], 0.0)
+            # Earlier slots: less in t' and more now keeps the stock lower from t' until t (exclusive), and the other way round.
+            higher_ok = lower_ok = True
+            for t2 in range(t - 1, -1, -1):
+                lower_ok = lower_ok and room_below[t2]
+                higher_ok = higher_ok and room_above[t2]
+                if not (higher_ok or lower_ok):
+                    break
+                if lower_ok and can_down[t2]:
+                    value_up[t] = max(
+                        value_up[t], slope_below[t2] * rate_up[t] / rate_down[t2]
+                    )
+                if higher_ok and can_up[t2]:
+                    value_down[t] = min(
+                        value_down[t], slope_above[t2] * rate_down[t] / rate_up[t2]
+                    )
+        # The plan is the device's best choice where nothing deviates: no more is worth more than it costs, no less saves more than it is worth.
+        value_up = np.minimum(value_up, slope_above)
+        value_down = np.maximum(value_down, slope_below)
+        return value_up, value_down
 
     @staticmethod
     def _is_connection_commitment(c, commodity: str) -> bool:
@@ -5010,6 +5258,45 @@ class StorageScheduler(MetaStorageScheduler):
             device_kink_slopes = self._device_kinks_for(
                 d, kink_slopes.get(commodity, [[]] * n)
             )
+            values_up = values_down = None
+            if self.CURVE_DEVICE_VALUES:
+                # With the device's own value of energy, every kink at the plan counts one way, measured from the slope below (see :meth:`_response_curve`).
+                device_kink_slopes = kink_slopes.get(commodity, [[]] * n)
+                plan_below, plan_above = self._connection_slopes(
+                    commitments,
+                    commodity,
+                    site_capacities.get(commodity, {}),
+                    planned_net[commodity],
+                    tolerance,
+                )
+                values_up, values_down = self._device_energy_values(
+                    d,
+                    ems_schedule,
+                    device_constraints,
+                    initial_stock,
+                    plan_below,
+                    plan_above,
+                    tolerance,
+                )
+
+            def device_value(t: int, curve_connection_power: float):
+                """The device's value of energy in slot ``t``, with the connection's marginal prices just below and above the planned connection power the curve sees."""
+                if values_up is None:
+                    return None
+                below, above = self._connection_slopes(
+                    commitments,
+                    commodity,
+                    site_capacities.get(commodity, {}),
+                    np.full(n, curve_connection_power),
+                    tolerance,
+                )
+                return (
+                    float(below[t]),
+                    float(above[t]),
+                    float(values_up[t]),
+                    float(values_down[t]),
+                )
+
             for t in range(n):
                 ranges = device_ranges[d][t]
                 room = len(ranges) > 1 or ranges[0][1] - ranges[0][0] > tolerance
@@ -5019,18 +5306,18 @@ class StorageScheduler(MetaStorageScheduler):
                     responses.append(None)
                     continue
                 # The device's response curve: its setpoint for each deviation, across its holes and every kink at once.
+                curve_connection_power = float(
+                    planned_net[commodity][t] + reference[t] - uncontrolled_plan[t]
+                )
                 responses.append(
                     self._response_curve(
                         curve_ranges(t),
                         float(p[t]),
-                        float(
-                            planned_net[commodity][t]
-                            + reference[t]
-                            - uncontrolled_plan[t]
-                        ),
+                        curve_connection_power,
                         device_kink_slopes[t],
                         tolerance,
                         device_kinks=group_kinks[t],
+                        energy_value=device_value(t, curve_connection_power),
                     )
                 )
                 intended_power = intended[commodity][t]
@@ -5051,13 +5338,17 @@ class StorageScheduler(MetaStorageScheduler):
                     )
                 if mode_shaped_miss:
                     reference[t] = intended_power - reacting_plan[commodity][t]
+                    curve_connection_power = float(
+                        connection_power + reference[t] - uncontrolled_plan[t]
+                    )
                     responses[-1] = self._response_curve(
                         curve_ranges(t),
                         float(p[t]),
-                        float(connection_power + reference[t] - uncontrolled_plan[t]),
+                        curve_connection_power,
                         device_kink_slopes[t],
                         tolerance,
                         device_kinks=group_kinks[t],
+                        energy_value=device_value(t, curve_connection_power),
                     )
                 if at_kink:
                     # On the kink, the device absorbs every deviation, within its band.

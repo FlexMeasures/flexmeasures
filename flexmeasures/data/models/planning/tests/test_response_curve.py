@@ -345,8 +345,9 @@ def _feeder(db, site):
     ids=["hard", "soft"],
 )
 def test_scheduler_caps_the_curve_at_a_feeder_limit(app, db, feeder_model):
-    """A 10 kW battery behind a feeder limited to 3 kW, starting empty, stores 2 kW of surplus sun for the load of the next hour, on the price kink.
+    """A 10 kW battery behind a feeder limited to 3 kW, starting empty, stores 2 kW of surplus sun for the larger load of the next hour, on the price kink.
 
+    More sun is worth storing too, as it saves importing in the next hour (charging from the grid now is dearer than importing then).
     Its band is the battery's own 10 kW either way, but its curve stops at the feeder's 3 kW:
     under 5 kW more sun it charges 3 kW and exports the rest, rather than charging 7 kW through a 3 kW feeder.
     A soft feeder limit gives way only where holding it would cost more, here at the site's hard export capacity.
@@ -361,9 +362,9 @@ def test_scheduler_caps_the_curve_at_a_feeder_limit(app, db, feeder_model):
     site, battery_power, load_sensor, price_fields, end = _build_site(
         db,
         site_name="Response curve (battery behind a feeder)",
-        consumption_prices="50 EUR/MWh",
-        production_prices="5 EUR/MWh",
-        load_kw=[-2, 2],
+        consumption_prices=[60, 50],
+        production_prices=[5, 5],
+        load_kw=[-2, 6],
         n_hours=2,
     )
     feeder = _feeder(db, site)

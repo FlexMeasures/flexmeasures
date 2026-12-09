@@ -581,11 +581,19 @@ On a group of devices the device belongs to, these are the group's hard ``power-
 and custom commitments scoped to some devices.
 A deviation of the uncontrolled power moves the connection, but not a group: the group's flow moves only with the device itself, taking the group's other devices to keep their plans.
 So a battery behind a feeder absorbs extra sun only up to the feeder's limit, and lets the rest pass to the connection, unless crossing the feeder's limit costs less than what passes.
-Between the kinks around the plan, the plan's own marginal price holds, so a deviation there passes; where several powers cost the same, the one nearest the plan wins.
+Against that cost stands what the energy is worth to the device itself, its marginal value:
+a device without a stock, such as a PV panel, values its power at nothing, as the plan does;
+a device with a stock values a kWh more (or less) by the best trade the plan leaves it with another slot, such as charging less later, or discharging more later,
+and only where its stock stays within its limits in between (soft limits count as hard ones here).
+Where the plan holds a device strictly within its own bounds, that value equals the plan's marginal price, so a deviation between the kinks around the plan passes.
+Where the plan holds it at one of its own bounds, the value may differ: a battery discharging all it can into a dear hour, before a cheap one, keeps discharging when the load drops, rather than holding the import at a capacity.
+And at a kink the plan sits on, the value decides the side: a curtailed PV panel at an export limit produces more when the load rises, but is not curtailed further to fill an import capacity at a positive price.
+Where several powers cost the same, the one nearest the plan wins.
 So at a hard capacity a device jumps to its next mode exactly where its current mode stops keeping the connection within it,
 at a breach-priced one where the breach costs as much as over-absorbing past another kink, and on the price kink halfway across the hole.
 Right after a jump, the device absorbs more than needed, by a margin that shrinks to nothing as the deviation grows towards the next mode.
-Not yet counted in the curve: the window's peak breach (the "any breach" part of a breach price).
+Not yet counted in the curve: the window's peak breach (the "any breach" part of a breach price),
+and, in a device's value, soft stock limits as breach-priced trades, storage losses, the device's own commitments, and trades through other devices.
 
 The curve says which mode the cost prefers at each deviation; whether and when the device actually changes mode is up to the client's own policy for the device,
 such as a minimum time between two mode changes, or a minimum time in a mode, against flapping around a jump.
