@@ -800,6 +800,108 @@ def test_add_report_template_rejects_non_mapping_override(
     assert f"The {option} file must contain a YAML or JSON object" in result.output
 
 
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"consumption_price_sensor": "PRICE"},
+        {"consumption-price-sensor": "PRICE", "loss_is_positive": False},
+    ],
+)
+def test_add_report_template_takes_an_override_in_its_legacy_spelling(
+    app, fresh_db, setup_dummy_asset_fresh_db, tmp_path, config
+):
+    """A config field given in its snake_case spelling replaces the template's kebab-case field, rather than meeting it."""
+    from flexmeasures.cli.data_add import add_report
+
+    asset = fresh_db.session.get(GenericAsset, setup_dummy_asset_fresh_db)
+    price, power, costs = (
+        Sensor(name, generic_asset=asset, event_resolution=resolution, unit=unit)
+        for name, resolution, unit in [
+            ("price", timedelta(hours=1), "EUR/MWh"),
+            ("power", timedelta(hours=1), "MW"),
+            ("costs", timedelta(days=1), "EUR"),
+        ]
+    )
+    fresh_db.session.add_all([price, power, costs])
+    fresh_db.session.commit()
+    config = {k: (price.id if v == "PRICE" else v) for k, v in config.items()}
+    (tmp_path / "config.yml").write_text(yaml.dump(config))
+    (tmp_path / "parameters.yml").write_text(
+        yaml.dump({"input": [{"sensor": power.id}], "output": [{"sensor": costs.id}]})
+    )
+
+    result = app.test_cli_runner().invoke(
+        add_report,
+        [
+            "--template", "energy-costs",
+            "--config", str(tmp_path / "config.yml"),
+            "--parameters", str(tmp_path / "parameters.yml"),
+            "--start", "2023-04-10T00:00:00+00:00",
+            "--end", "2023-04-11T00:00:00+00:00",
+            "--dry-run",
+        ],
+    )  # fmt: skip
+
+    assert result.exit_code == 0, result.output or result.exception
+
+
+def test_add_report_template_takes_a_parameter_in_its_legacy_spelling(
+    app, fresh_db, setup_dummy_asset_fresh_db, tmp_path
+):
+    """A parameter given in its snake_case spelling replaces the template's kebab-case one, rather than meeting it.
+
+    The regularise template switches off the check of the output resolution, as it computes moments on a grid.
+    With the check switched back on, in the legacy spelling, the report is refused for an output sensor recording 15-minute events.
+    """
+    from flexmeasures.cli.data_add import add_report
+
+    template_parameters = get_report_template("regularise")["parameters"]
+    assert template_parameters["check-output-resolution"] is False
+    asset = fresh_db.session.get(GenericAsset, setup_dummy_asset_fresh_db)
+    irregular, regular = (
+        Sensor(name, generic_asset=asset, event_resolution=resolution, unit="kWh")
+        for name, resolution in [
+            ("irregular readings", timedelta(0)),
+            ("regular readings", timedelta(minutes=15)),
+        ]
+    )
+    fresh_db.session.add_all([irregular, regular])
+    fresh_db.session.flush()
+    start = datetime(2023, 4, 10, tzinfo=timezone.utc)
+    for minutes, value in [(5, 10), (20, 40), (50, 70)]:
+        _save_values(
+            fresh_db,
+            irregular,
+            start + timedelta(minutes=minutes),
+            [value],
+            timedelta(0),
+        )
+    fresh_db.session.commit()
+    (tmp_path / "parameters.yml").write_text(
+        yaml.dump(
+            {
+                "input": [{"name": "irregular", "sensor": irregular.id}],
+                "output": [{"name": "regular", "sensor": regular.id}],
+                "check_output_resolution": True,
+            }
+        )
+    )
+
+    # the user's value is the one used: the check is on, and refuses the moments computed for a sensor of 15-minute events
+    with pytest.raises(AssertionError, match="should match that of the output sensor"):
+        app.test_cli_runner().invoke(
+            add_report,
+            [
+                "--template", "regularise",
+                "--parameters", str(tmp_path / "parameters.yml"),
+                "--start", "2023-04-10T00:00:00+00:00",
+                "--end", "2023-04-10T01:00:00+00:00",
+                "--dry-run",
+            ],
+            catch_exceptions=False,
+        )  # fmt: skip
+
+
 def test_self_consumption_is_undefined_without_production(
     app, fresh_db, setup_dummy_data_fresh_db
 ):
