@@ -601,29 +601,9 @@ A member the client does not control counts at its plan.
 What the cap leaves of the deviation passes to the devices after it, like anything a device does not absorb;
 so with a charger and a battery behind a feeder, and a PV panel outside it, extra sun the feeder cannot take is curtailed.
 A device held from moving (by its own mode policy, say) leaves the group's room to the devices after it.
-Where a breach-priced limit narrows the range, the group also gets a ``curve`` of how far the group's flow pays to deviate per deviation of the uncontrolled power,
-as ``[deviation, group deviation]`` pairs (read like a device's curve).
-The client keeps the group within its range, widened as far as the curve goes at the deviation it sees:
-the group gives way where breaching its limit costs less than what the connection would cost otherwise (an export the site cannot take, say), and holds elsewhere.
-The curve never goes past the group's hard ``power-capacity``, so it holds all a client needs of it.
-The curve counts each device's value of energy and the breach price, and walks the chain as the client does; it is sampled finely, so a jump shows as a steep step.
-For example, the same charger and battery behind a feeder with a physical ``power-capacity`` of 100 kW and a breach-priced ``consumption-capacity`` of 6 kW,
-at a site with a hard export limit of 10 kW, get
-
-.. code-block:: json
-
-    {
-        "group": {"asset": 12},
-        "members": [{"sensor": 3}, {"sensor": 4}],
-        "reference": 4.5,
-        "range": [-104.5, 1.5],
-        "curve": [[-88.5, 10.0], [-27.66, 10.0], [-27.44, 9.93], [-19.03, 1.53], [-18.81, 1.5],
-                  [-1.55, 1.5], [-1.33, 1.33], [9.29, -9.29], [9.51, -9.5], [88.5, -9.5]]
-    }
-
-The range's low side is the 100 kW physical capacity, as the feeder has no breach-priced production capacity, and its high side the 6 kW breach-priced one.
-The feeder holds at 6 kW (1.5 kW over its plan) until the deviation passes about −18.8 kW, beyond which the export limit would be breached otherwise,
-and then gives way, up to what its members can take (10 kW over its plan); towards positive deviations the curve stays within the range, so it changes nothing there.
+A breach-priced limit counts in the range as if it were hard, so the client holds the group at it, even where breaching it would pay;
+for example, a feeder with a physical ``power-capacity`` of 100 kW and a breach-priced ``consumption-capacity`` of 6 kW gets the range ``[-104.5, 1.5]`` for the same plan:
+its low side is the 100 kW physical capacity, as the feeder has no breach-priced production capacity, and its high side the 6 kW breach-priced one.
 Against the cost of these commitments stands what the energy is worth to the device itself, its marginal value:
 a device without a stock, such as a PV panel, values its power at nothing, as the plan does;
 a device with a stock values a kWh more (or less) by the best trade the plan leaves it with another slot, such as charging less later, or discharging more later,
