@@ -642,3 +642,60 @@ def test_scheduler_counts_the_peak_breach_in_the_curve(app, db, monkeypatch):
     assert [k for k in peak_kinks if k[0] == pytest.approx(0.004, abs=1e-9)] == [
         (pytest.approx(0.004, abs=1e-9), pytest.approx(1e6))
     ] * 2
+
+
+def test_float_noise_between_two_points_is_a_jump_not_a_segment():
+    """A jump whose two points differ in deviation only by float noise (as served on the demo rig, 9 Dec 2026) reaches no setpoint in the hole."""
+    from flexmeasures.data.models.planning.utils import curve_reach
+
+    curve = [
+        [2.61, 10.89],
+        [4.499999999999999, 9.0],
+        [4.5, 7.4],
+        [6.1, 7.4],
+        [12.1, 1.4],
+        [12.1, 0.0],
+    ]
+    assert curve_reach(curve) == [[0.0, 0.0], [1.4, 7.4], [9.0, 10.89]]
+
+
+@pytest.mark.parametrize(
+    "ranges, p, planned, kinks",
+    [
+        (
+            [(0.0, 0.0), (0.0014, 0.0074), (0.009, 0.01089)],
+            0.0074,
+            0.0066,
+            [(0.0, 0.16244694264254192), (0.005, HARD)],
+        ),
+        (
+            [(0.0, 0.0), (0.0014, 0.0074), (0.009, 0.01089)],
+            0.0027591740610855213,
+            0.0016,
+            [(0.0, 0.036952509102842056), (-0.01, 1e6)],
+        ),
+        (
+            [(0.0, 0.0), (0.0014, 0.0074), (0.009, 0.0105)],
+            0.0074,
+            -0.0069,
+            [(0.0, 0.05890995615324944), (-0.01, HARD)],
+        ),
+    ],
+)
+def test_a_jump_repeats_its_deviation_exactly(ranges, p, planned, kinks):
+    """In MW, as the scheduler computes them, the two points of a jump have exactly the same deviation, so the band derived from the curve keeps every hole.
+
+    These charger cases (idle, 1.4 to 7.4 kW, or 9 to about 11 kW) gave jumps whose two deviations differed by float noise before.
+    """
+    from flexmeasures.data.models.planning.utils import curve_reach
+
+    deviations, powers = StorageScheduler._response_curve(
+        ranges, p, planned, kinks, TOLERANCE
+    )
+    assert all(
+        d1 == d0 or d1 - d0 > TOLERANCE for d0, d1 in zip(deviations, deviations[1:])
+    )
+    for low, high in curve_reach(
+        [list(point) for point in zip(deviations, powers)], tolerance=0
+    ):
+        assert any(lo - 1e-12 <= low and high <= hi + 1e-12 for lo, hi in ranges)

@@ -4193,6 +4193,8 @@ class StorageScheduler(MetaStorageScheduler):
             p0 = min(max(pa - slope * (da - d0), lo_i), hi_i)
             p1 = min(max(pb + slope * (d1 - db), lo_i), hi_i)
             if deviations and abs(deviations[-1] - d0) <= tolerance:
+                # The same point, up to float noise: a jump must repeat its deviation exactly, or a client sees a segment through the hole.
+                d0 = deviations[-1]
                 if abs(powers[-1] - p0) <= tolerance:
                     deviations.pop()
                     powers.pop()
