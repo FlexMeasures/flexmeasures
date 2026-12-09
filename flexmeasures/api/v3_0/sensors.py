@@ -241,19 +241,13 @@ def _build_reaction_response(  # noqa: C901
                 "reference": reference,
                 "range": sides,
             }
-            if group.get("hard-range") is not None:
-                # A breach-priced limit: the hard range, and how far the group pays to go past the range per deviation of the uncontrolled power.
-                hard = [
-                    None if side is None else convert([side], slot)[0]
-                    for side in group["hard-range"]
-                ]
+            if group.get("curve"):
+                # A breach-priced limit: how far the group pays to go past the range per deviation of the uncontrolled power, never past its hard power capacity.
                 deviations = convert([point[0] for point in group["curve"]], slot)
                 moves = convert([point[1] for point in group["curve"]], slot)
                 curve = [list(point) for point in zip(deviations, moves)]
                 if sign < 0:
-                    hard = hard[::-1]
                     curve = curve[::-1]
-                served["hard-range"] = hard
                 served["curve"] = curve
             result.append(served)
         return result
@@ -1874,19 +1868,19 @@ class SensorAPI(FlaskView):
                                 Only present where the device belongs to a group of devices with its own capacities, such as a feeder or a hybrid inverter.
                                 Per group, its own reference (its planned flow) and the range within which its flow may deviate from it.
                                 The client caps the device's setpoint so that the group's flow stays within ``reference + range``,
-                                given what the group's other members (``members``, by sensor ID) run at that moment, and their plans for those it does not know;
+                                given what the group's other members (``members``, by power sensor) run at that moment, and their plans for those it does not know;
                                 what the cap leaves of the deviation passes to the devices after it in the order of the flex-model, as any deviation a device does not absorb.
                               items:
                                 type: object
                                 properties:
                                   group:
-                                    type: string
-                                    description: The group's reference in the flex-model, as ``asset:<id>`` or ``sensor:<id>``.
+                                    type: object
+                                    description: 'The group, referenced as in the flex-model''s ``group`` field, such as ``{"asset": 8}``.'
                                   members:
                                     type: array
                                     items:
-                                      type: integer
-                                    description: The power sensors of the group's devices.
+                                      type: object
+                                    description: 'The power sensors of the group''s devices, as sensor references, such as ``{"sensor": 15}``.'
                                   reference:
                                     type: number
                                     description: The group's planned flow.
@@ -1898,6 +1892,18 @@ class SensorAPI(FlaskView):
                                     minItems: 2
                                     maxItems: 2
                                     description: The lowest and highest deviation of the group's flow from its reference, ``null`` on a side without a limit. Hard and breach-priced capacities alike; a breach-priced one the plan already crosses is left out.
+                                  curve:
+                                    type: array
+                                    description: |
+                                      Only present where a breach-priced capacity narrows the range: how far the group's flow pays to deviate, per deviation of the uncontrolled power,
+                                      as [deviation, group deviation] pairs, read like the device's curve. The client widens the range towards the curve's value at the deviation it sees.
+                                      The curve never goes past the group's hard power capacity.
+                                    items:
+                                      type: array
+                                      items:
+                                        type: number
+                                      minItems: 2
+                                      maxItems: 2
 
                       status:
                         type: string

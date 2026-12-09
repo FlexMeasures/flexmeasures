@@ -1068,20 +1068,20 @@
                           },
                           "groups": {
                             "type": "array",
-                            "description": "Only present where the device belongs to a group of devices with its own capacities, such as a feeder or a hybrid inverter.\nPer group, its own reference (its planned flow) and the range within which its flow may deviate from it.\nThe client caps the device's setpoint so that the group's flow stays within <code>reference + range</code>,\ngiven what the group's other members (<code>members</code>, by sensor ID) run at that moment, and their plans for those it does not know;\nwhat the cap leaves of the deviation passes to the devices after it in the order of the flex-model, as any deviation a device does not absorb.\n",
+                            "description": "Only present where the device belongs to a group of devices with its own capacities, such as a feeder or a hybrid inverter.\nPer group, its own reference (its planned flow) and the range within which its flow may deviate from it.\nThe client caps the device's setpoint so that the group's flow stays within <code>reference + range</code>,\ngiven what the group's other members (<code>members</code>, by power sensor) run at that moment, and their plans for those it does not know;\nwhat the cap leaves of the deviation passes to the devices after it in the order of the flex-model, as any deviation a device does not absorb.\n",
                             "items": {
                               "type": "object",
                               "properties": {
                                 "group": {
-                                  "type": "string",
-                                  "description": "The group's reference in the flex-model, as <code>asset:<id></code> or <code>sensor:<id></code>."
+                                  "type": "object",
+                                  "description": "The group, referenced as in the flex-model's <code>group</code> field, such as <code>{\"asset\": 8}</code>."
                                 },
                                 "members": {
                                   "type": "array",
                                   "items": {
-                                    "type": "integer"
+                                    "type": "object"
                                   },
-                                  "description": "The power sensors of the group's devices."
+                                  "description": "The power sensors of the group's devices, as sensor references, such as <code>{\"sensor\": 15}</code>."
                                 },
                                 "reference": {
                                   "type": "number",
@@ -1096,6 +1096,18 @@
                                   "minItems": 2,
                                   "maxItems": 2,
                                   "description": "The lowest and highest deviation of the group's flow from its reference, <code>null</code> on a side without a limit. Hard and breach-priced capacities alike; a breach-priced one the plan already crosses is left out."
+                                },
+                                "curve": {
+                                  "type": "array",
+                                  "description": "Only present where a breach-priced capacity narrows the range: how far the group's flow pays to deviate, per deviation of the uncontrolled power,\nas [deviation, group deviation] pairs, read like the device's curve. The client widens the range towards the curve's value at the deviation it sees.\nThe curve never goes past the group's hard power capacity.\n",
+                                  "items": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "number"
+                                    },
+                                    "minItems": 2,
+                                    "maxItems": 2
+                                  }
                                 }
                               }
                             }

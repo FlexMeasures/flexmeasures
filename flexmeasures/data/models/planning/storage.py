@@ -6410,6 +6410,9 @@ class StorageScheduler(MetaStorageScheduler):
                                 moved += move
                             residual += move
                         moves[i] = moved
+                    # Never past the group's hard range, so that the curve's span is all a client needs of it (the hard range itself is not served).
+                    hard_low, hard_high = group["hard-range"]
+                    moves = np.clip(moves, hard_low, hard_high)
                     # Thin to the points where the slope changes.
                     keep = [0]
                     for i in range(1, points - 1):

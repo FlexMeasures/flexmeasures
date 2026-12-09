@@ -161,8 +161,8 @@ def test_groups_are_served_with_their_reference_and_range_in_kw(sign):
     meta["groups"] = [
         [
             {
-                "group": "asset:7",
-                "members": [1, 2],
+                "group": {"asset": 7},
+                "members": [{"sensor": 1}, {"sensor": 2}],
                 "reference": 0.002,
                 "range": [None, 0.001],
             }
@@ -170,8 +170,9 @@ def test_groups_are_served_with_their_reference_and_range_in_kw(sign):
     ]
     (served,) = _serve(meta, [0.0], sign=sign)
     (group,) = served["groups"]
-    assert group["group"] == "asset:7"
-    assert group["members"] == [1, 2]
+    assert group["group"] == {"asset": 7}
+    assert group["members"] == [{"sensor": 1}, {"sensor": 2}]
+    assert "curve" not in group
     assert group["reference"] == pytest.approx(2.0 * sign)
     if sign > 0:
         assert group["range"][0] is None
@@ -182,14 +183,14 @@ def test_groups_are_served_with_their_reference_and_range_in_kw(sign):
 
 
 @pytest.mark.parametrize("sign", [1, -1])
-def test_a_breach_priced_group_is_served_with_its_hard_range_and_curve_in_kw(sign):
-    """A group with a breach-priced limit gets its hard range and its curve next to its range, in the served unit and sign, with ascending deviations."""
+def test_a_breach_priced_group_is_served_with_its_curve_in_kw(sign):
+    """A group with a breach-priced limit gets its curve next to its range, in the served unit and sign, with ascending deviations; its hard range is not served, as the curve keeps within it."""
     meta = _meta([BATTERY_CURVE])
     meta["groups"] = [
         [
             {
-                "group": "asset:7",
-                "members": [1, 2],
+                "group": {"asset": 7},
+                "members": [{"sensor": 1}, {"sensor": 2}],
                 "reference": 0.002,
                 "range": [-0.1, 0.001],
                 "hard-range": [-0.1, 0.098],
@@ -199,13 +200,12 @@ def test_a_breach_priced_group_is_served_with_its_hard_range_and_curve_in_kw(sig
     ]
     (served,) = _serve(meta, [0.0], sign=sign)
     (group,) = served["groups"]
+    assert "hard-range" not in group
     if sign > 0:
-        assert group["hard-range"] == pytest.approx([-100.0, 98.0])
         assert group["curve"] == [
             pytest.approx(p) for p in [[-5.0, 4.0], [-1.0, 0.0], [2.0, -2.0]]
         ]
     else:
-        assert group["hard-range"] == pytest.approx([-98.0, 100.0])
         assert group["curve"] == [
             pytest.approx(p) for p in [[-2.0, 2.0], [1.0, 0.0], [5.0, -4.0]]
         ]
@@ -214,3 +214,14 @@ def test_a_breach_priced_group_is_served_with_its_hard_range_and_curve_in_kw(sig
 def test_a_device_in_no_group_gets_no_groups():
     (served,) = _serve(_meta([BATTERY_CURVE]), [0.0])
     assert "groups" not in served
+
+
+@pytest.mark.parametrize(
+    "label, reference",
+    [("asset:8", {"asset": 8}), ("sensor:15", {"sensor": 15})],
+)
+def test_a_group_is_referenced_as_in_the_flex_model(label, reference):
+    """A group's internal label is served as the flex-model's `group` field references it."""
+    from flexmeasures.data.services.scheduling import _group_reference
+
+    assert _group_reference(label) == reference

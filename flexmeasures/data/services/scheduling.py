@@ -67,6 +67,12 @@ from flexmeasures.data.services.utils import (
 )
 
 
+def _group_reference(label: str) -> dict:
+    """A group's label, such as ``"asset:8"``, as the flex-model's ``group`` field references it: ``{"asset": 8}``."""
+    kind, _, group_id = label.partition(":")
+    return {kind: int(group_id)} if group_id.isdigit() else {kind: group_id}
+
+
 def load_custom_scheduler(scheduler_specs: dict | str) -> type:
     """
     Read in custom scheduling spec.
@@ -1379,15 +1385,16 @@ def make_schedule(  # noqa: C901
                     if "curve" in df
                     else None
                 ),
-                # The groups of devices the device belongs to, per slot: each with its members' sensor IDs, its reference (its planned flow),
-                # and the range its flow may deviate within, a side without a limit being None (JSON null).
+                # The groups of devices the device belongs to, per slot: each referenced as in the flex-model's `group` field, with its members as sensor references,
+                # its reference (its planned flow), and the range its flow may deviate within, a side without a limit being None (JSON null).
+                # A group with a breach-priced limit also gets a curve of how far its flow pays to deviate past that range, never past its hard power capacity.
                 "groups": (
                     [
                         [
                             {
-                                "group": group["group"],
+                                "group": _group_reference(group["group"]),
                                 "members": [
-                                    sensor.id
+                                    {"sensor": sensor.id}
                                     for sensor in group["members"]
                                     if sensor is not None
                                 ],
@@ -1396,19 +1403,14 @@ def make_schedule(  # noqa: C901
                                     float(side) if math.isfinite(side) else None
                                     for side in group["range"]
                                 ],
-                                # A breach-priced limit: the hard range next to it, and how far the group pays to go past it per deviation.
                                 **(
                                     {
-                                        "hard-range": [
-                                            float(side) if math.isfinite(side) else None
-                                            for side in group["hard-range"]
-                                        ],
                                         "curve": [
                                             [float(x), float(y)]
-                                            for x, y in group.get("curve", [])
+                                            for x, y in group["curve"]
                                         ],
                                     }
-                                    if "hard-range" in group
+                                    if group.get("curve")
                                     else {}
                                 ),
                             }
