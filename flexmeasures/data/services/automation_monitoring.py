@@ -222,9 +222,9 @@ def get_users_to_notify(
     }
     admin_account_ids = {owner.id for owner in owners}
     consultancy_account_ids = {
-        owner.consultancy_account_id
+        ancestor.id
         for owner in owners
-        if owner.consultancy_account_id is not None
+        for ancestor in owner.get_consultancy_ancestors()
     }
     if not admin_account_ids:
         return []

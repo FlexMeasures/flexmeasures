@@ -105,7 +105,7 @@ def potentially_limit_assets_query_to_accounts(
     ]
     if account_id is None and current_user.has_role("consultant"):
         account_ids_to_filter += [
-            a.id for a in current_user.account.consultancy_client_accounts
+            a.id for a in current_user.account.get_all_client_accounts()
         ]
 
     return query.filter(

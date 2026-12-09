@@ -761,12 +761,9 @@ class SensorAPI(FlaskView):
 
             if include_consultancy_clients:
                 if current_user.has_role("consultant"):
-                    consultancy_accounts = (
-                        db.session.query(Account)
-                        .filter(Account.consultancy_account_id == account.id)
-                        .all()
+                    account_ids.extend(
+                        client.id for client in account.get_all_client_accounts()
                     )
-                    account_ids.extend([acc.id for acc in consultancy_accounts])
 
             filter_statement = GenericAsset.account_id.in_(account_ids)
         else:
