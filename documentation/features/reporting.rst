@@ -86,9 +86,11 @@ This parameterizes the computation (from which sensors does data come from, whic
 
 .. note::
     The fields of an input entry are spelled in kebab-case, such as ``source-types`` and ``most-recent-beliefs-only``.
-    Up to v1.1, they were spelled in snake_case (``source_types``), which is still accepted for the fields an input had then, so existing reports and automations keep working.
-    Two of them were also renamed, to the names report parameters and sensor references use for the same filter: ``belief_time`` is now ``prior``, and ``source_account_ids`` is now ``source-account``.
-    An input entry giving a field in both spellings is refused.
+    So are the other fields of a report's parameters, such as ``check-output-resolution`` and ``belief-horizon``,
+    and the fields of the configs of the ``PandasReporter`` (such as ``required-input`` and, in its transformations, ``df-input``) and of the ``ProfitOrLossReporter`` (such as ``consumption-price-sensor``).
+    Up to v1.1, they were spelled in snake_case (``source_types``), which is still accepted for the fields they had then, so existing reports and automations keep working.
+    Two input fields were also renamed, to the names report parameters and sensor references use for the same filter: ``belief_time`` is now ``prior``, and ``source_account_ids`` is now ``source-account``.
+    Parameters, a config or an input entry giving a field in both spellings are refused.
 
 .. note::
     An input entry can also clean the readings it asks for, before the report is computed, with the same ``lower``, ``upper`` and ``snap`` fields a forecaster's regressors and a flex-config sensor reference take (see :ref:`data_cleaning_on_input`).
@@ -150,13 +152,16 @@ And its parameters only the period, with a belief horizon of zero to ask for rea
     {
         "start" : "2026-06-01T00:00:00+02:00",
         "end" : "2026-06-02T00:00:00+02:00",
-        "belief_horizon" : "PT0H"
+        "belief-horizon" : "PT0H"
     }
 
 With the roof measuring 400 kW and the carport 0.15 MW, sensor 21 receives 0.55 MW for every quarter-hour:
 the roof's kilowatts are converted to megawatts, and the carport's hourly values are carried across each quarter of their hour.
 Adding a third installation means adding one flex-model entry with ``"group": {"asset": 2}``;
 the scheduler and this report both pick it up, with nothing to keep in sync.
+
+The ``AggregatorReporter`` reads each input over the report's own period and up to its own ``prior`` or ``belief-horizon``, taking one belief per event,
+so an input entry for it cannot set ``event-starts-after``, ``event-ends-before``, ``prior``, ``horizons-at-most`` or ``one-deterministic-belief-per-event``.
 
 **Groups of groups.** A group's entry may itself join another group, which makes the groups a tree.
 A report over an outer group reaches the devices behind it, not the inner groups' own aggregate sensors:
@@ -306,7 +311,7 @@ Our data source has ``ProfitOrLossReporter`` as model attribute and these config
     {
       "data_generator": {
         "config": {
-          "consumption_price_sensor": 1
+          "consumption-price-sensor": 1
         }
       }
     }
