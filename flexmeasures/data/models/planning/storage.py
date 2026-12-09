@@ -4070,6 +4070,12 @@ class StorageScheduler(MetaStorageScheduler):
     #: so that walking the chain in flex-model order gives the chain's joint optimum.
     CURVE_CHAIN = "series"
 
+    #: Whether a device's value of energy is piecewise in how much it moves (only with :attr:`CURVE_DEVICE_VALUES` set to ``True``):
+    #: each exchange the plan leaves it is open only up to what its other slot can move and what its stock can hold in between,
+    #: so beyond that, the next best exchange sets the value (see :meth:`_device_energy_value_kinks`).
+    #: Without it, the best exchange's value holds however much the device moves.
+    CURVE_VALUE_STEPS = False
+
     @staticmethod
     def _connection_cost(
         connection_power: float,
@@ -4628,6 +4634,8 @@ class StorageScheduler(MetaStorageScheduler):
         modes = dc.attrs.get("operation_modes")
         can_up = np.zeros(n, dtype=bool)
         can_down = np.zeros(n, dtype=bool)
+        own_lo = p.copy()
+        own_hi = p.copy()
         for t in range(n):
             ranges = self._response_band(
                 float(p[t]),
@@ -4643,6 +4651,7 @@ class StorageScheduler(MetaStorageScheduler):
             )
             can_up[t] = own[1] > p[t] + tolerance
             can_down[t] = own[0] < p[t] - tolerance
+            own_lo[t], own_hi[t] = own
 
         # Stock per MW of extra (or less) power: the charging efficiency where it charges, the inverse discharging efficiency where it discharges.
         eta_up = dc["derivative up efficiency"].astype(float).fillna(1).to_numpy()
@@ -4728,6 +4737,23 @@ class StorageScheduler(MetaStorageScheduler):
             gain_higher -= np.where(finite, right, 0)
             cost_lower -= np.where(finite, left, 0)
 
+        # Kept for the device's piecewise values (see :meth:`_device_energy_value_kinks`).
+        self._exchange_inputs = getattr(self, "_exchange_inputs", {})
+        self._exchange_inputs[d] = dict(
+            p=p,
+            own_lo=own_lo,
+            own_hi=own_hi,
+            reach_lo=lo,
+            reach_hi=hi,
+            rate_up=rate_up,
+            rate_down=rate_down,
+            room_above=np.where(np.isfinite(b_max), b_max - stock, np.inf),
+            room_below=np.where(np.isfinite(b_min), stock - b_min, np.inf),
+            gain_higher=gain_higher,
+            cost_lower=cost_lower,
+            slope_below=np.asarray(slope_below, dtype=float),
+            slope_above=np.asarray(slope_above, dtype=float),
+        )
         value_up = np.full(n, -hard)
         value_down = np.full(n, hard)
         for t in range(n):
@@ -4786,6 +4812,131 @@ class StorageScheduler(MetaStorageScheduler):
         value_up = np.minimum(value_up, slope_above)
         value_down = np.maximum(value_down, slope_below)
         return value_up, value_down
+
+    def _device_energy_value_kinks(  # noqa: C901
+        self, d: int, tolerance: float
+    ) -> list[list[tuple[float, float]]]:
+        """Per slot, where device ``d``'s value of energy drops as it moves further from its plan, as kinks in its own power ``(position, slope)``.
+
+        The value of the first MW is the best exchange the plan leaves it (see :meth:`_device_energy_values`).
+        But each exchange is open only so far: up to what the device can still move the other way in its other slot ``t'``,
+        and up to what its stock can hold (or give) between ``t`` and ``t'`` (hard limits; soft limits are priced, not bounded).
+        Exchanges are filled best first; the exchanges with later slots all keep the stock off its plan from ``t`` onwards, and those with earlier slots up to ``t``,
+        so each family shares the stock's room on nested intervals, and filling best first is optimal.
+        Where the exchanges in use run out, the value drops to the next one, which is a kink of the device's own cost at that power,
+        with the drop in value as its slope (the same form as the kinks of the commitments on its groups, see :meth:`_group_kinks`).
+        Beyond the last exchange, the device cannot use (or miss) the energy at any price, which counts as :attr:`HARD_KINK_PRICE`.
+        A device without a stock values its power at nothing however much it moves, so it gets no kinks.
+
+        Not yet counted: where a soft stock limit is crossed partway, its breach price applies from there; here it applies to the whole exchange or not at all.
+        """
+        inputs = getattr(self, "_exchange_inputs", {}).get(d)
+        if inputs is None:
+            return None
+        hard = self.HARD_KINK_PRICE
+        p = inputs["p"]
+        n = len(p)
+        rate_up, rate_down = inputs["rate_up"], inputs["rate_down"]
+        gain_higher, cost_lower = inputs["gain_higher"], inputs["cost_lower"]
+        slope_below, slope_above = inputs["slope_below"], inputs["slope_above"]
+        room_up_t2 = (
+            inputs["own_hi"] - p
+        )  # what the device can still take more in a slot
+        room_down_t2 = p - inputs["own_lo"]  # what it can still take less
+        kinks_per_slot = []
+        for t in range(n):
+            kinks = []
+            for direction in (1, -1):
+                # The exchanges open to moving ``direction`` in t: (value, what the other slot allows in MW at t, the stock interval, which stock room it uses).
+                # Moving up in t (more now) raises the stock from t until a later t', or lowers it from an earlier t' until t; moving down the other way round.
+                rate_t = rate_up[t] if direction == 1 else rate_down[t]
+                exchanges = []
+                gain = 0.0
+                for t2 in range(t + 1, n + 1):
+                    gain += (gain_higher if direction == 1 else cost_lower)[t2 - 1]
+                    room = "above" if direction == 1 else "below"
+                    if t2 == n:
+                        # Keeping the energy to the end of the horizon (or doing without it).
+                        exchanges.append((gain * rate_t, np.inf, (t, n), room))
+                        break
+                    if direction == 1:
+                        value = (slope_below[t2] / rate_down[t2] + gain) * rate_t
+                        cap = room_down_t2[t2] * rate_down[t2] / rate_t
+                    else:
+                        value = (slope_above[t2] / rate_up[t2] + gain) * rate_t
+                        cap = room_up_t2[t2] * rate_up[t2] / rate_t
+                    if cap > tolerance:
+                        exchanges.append((value, cap, (t, t2), room))
+                gain = 0.0
+                for t2 in range(t - 1, -1, -1):
+                    gain += (cost_lower if direction == 1 else gain_higher)[t2]
+                    room = "below" if direction == 1 else "above"
+                    if direction == 1:
+                        value = (slope_below[t2] / rate_down[t2] - gain) * rate_t
+                        cap = room_down_t2[t2] * rate_down[t2] / rate_t
+                    else:
+                        value = (slope_above[t2] / rate_up[t2] - gain) * rate_t
+                        cap = room_up_t2[t2] * rate_up[t2] / rate_t
+                    if cap > tolerance:
+                        exchanges.append((value, cap, (t2, t), room))
+                # Best first: the highest value for taking more, the lowest loss for taking less.
+                exchanges.sort(key=lambda e: -e[0] * direction)
+                rooms = {
+                    "above": inputs["room_above"].astype(float).copy(),
+                    "below": inputs["room_below"].astype(float).copy(),
+                }
+                steps = []  # (width in MW at t, value)
+                span = (
+                    inputs["reach_hi"][t] - p[t]
+                    if direction == 1
+                    else p[t] - inputs["reach_lo"][t]
+                )
+                filled = 0.0
+                for value, cap, (start, stop), room in exchanges:
+                    if filled >= span - tolerance:
+                        break
+                    stock_room = rooms[room][start:stop]
+                    fits = (
+                        float(np.min(stock_room)) / rate_t
+                        if len(stock_room)
+                        else np.inf
+                    )
+                    width = min(cap, max(fits, 0.0))
+                    if width <= tolerance:
+                        continue
+                    if np.isfinite(width):
+                        rooms[room][start:stop] -= width * rate_t
+                    steps.append((width, value))
+                    filled += width
+                    if not np.isfinite(width):
+                        break
+                else:
+                    steps.append((np.inf, -hard * direction))
+                # The plan is the device's best choice where nothing deviates (see :meth:`_device_energy_values`).
+                # Only kinks within the device's reach matter: beyond its power limits it cannot move anyway.
+                reach = (
+                    inputs["reach_hi"][t] if direction == 1 else inputs["reach_lo"][t]
+                )
+                cap_value = slope_above[t] if direction == 1 else slope_below[t]
+                position = p[t]
+                previous = None
+                for width, value in steps:
+                    value = (
+                        min(value, cap_value)
+                        if direction == 1
+                        else max(value, cap_value)
+                    )
+                    if previous is not None and abs(value - previous) > 1e-12:
+                        kinks.append((position, abs(previous - value)))
+                    previous = value
+                    position = position + direction * width
+                    if (
+                        not np.isfinite(position)
+                        or direction * (position - reach) >= -tolerance
+                    ):
+                        break
+            kinks_per_slot.append(kinks)
+        return kinks_per_slot
 
     @staticmethod
     def _is_connection_commitment(c, commodity: str) -> bool:
@@ -5426,6 +5577,14 @@ class StorageScheduler(MetaStorageScheduler):
                     tolerance,
                     commitments=commitments,
                 )
+                if self.CURVE_VALUE_STEPS and self.CURVE_DEVICE_VALUES is True:
+                    # Where the device's value of energy drops as it moves further, as kinks in its own power, next to its groups' ones.
+                    value_kinks = self._device_energy_value_kinks(d, tolerance)
+                    if value_kinks is not None:
+                        info["group_kinks"] = [
+                            list(group) + value
+                            for group, value in zip(group_kinks, value_kinks)
+                        ]
             device_info[d] = info
 
         def cut_ranges(d: int, t: int) -> list[tuple[float, float]]:

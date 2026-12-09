@@ -177,7 +177,11 @@ def _pv_sensor(db, site, name="pv power"):
 
 
 def _curves(
-    monkeypatch, device_values: bool, chain: str = "series", **kwargs
+    monkeypatch,
+    device_values: bool,
+    chain: str = "series",
+    steps: bool = False,
+    **kwargs,
 ) -> dict[int, pd.Series]:
     """The first slot's rule of each reacting device, by sensor id, with or without the devices' own values of energy, for a chain built as ``chain`` (see :attr:`StorageScheduler.CURVE_CHAIN`)."""
     from flexmeasures.data.models.planning.tests.test_reaction import (
@@ -186,6 +190,7 @@ def _curves(
 
     monkeypatch.setattr(StorageScheduler, "CURVE_DEVICE_VALUES", device_values)
     monkeypatch.setattr(StorageScheduler, "CURVE_CHAIN", chain)
+    monkeypatch.setattr(StorageScheduler, "CURVE_VALUE_STEPS", steps)
     rules = _compute_reaction(**kwargs)
     return {sensor_id: rule["data"].iloc[0] for sensor_id, rule in rules.items()}
 
@@ -252,6 +257,8 @@ MODES = (
     ("directional", "directional", "series"),
     ("ordered", True, "ordered"),
     ("joint", True, "joint"),
+    ("value_steps", True, "series", True),
+    ("joint_steps", True, "joint", True),
 )
 
 
@@ -260,8 +267,8 @@ def _compare(monkeypatch, name, case, order, deviation, **kwargs):
     and with the chain ordered by cost ("ordered") or each curve aware of the devices after it ("joint").
     """
     outcome = {}
-    for label, device_values, chain in MODES:
-        rules = _curves(monkeypatch, device_values, chain, **kwargs)
+    for label, device_values, chain, *steps in MODES:
+        rules = _curves(monkeypatch, device_values, chain, *steps, **kwargs)
         setpoints = _in_series(rules, _ranked_order(rules, order, deviation), deviation)
         regret, best = _regret(case, setpoints, deviation)
         outcome[label] = {
@@ -521,6 +528,63 @@ def test_random_sites_regret_no_more_with_device_values(app, db, monkeypatch, se
     assert outcome["value"]["regret_eur"] <= outcome["plan_price"]["regret_eur"] + 1e-6
     assert outcome["ordered"]["regret_eur"] <= outcome["value"]["regret_eur"] + 1e-6
     assert outcome["joint"]["regret_eur"] <= outcome["value"]["regret_eur"] + 1e-6
+    assert outcome["joint_steps"]["regret_eur"] <= (
+        outcome["joint"]["regret_eur"] + 1e-6
+    )
+
+
+def test_a_battery_that_runs_out_of_room_partway_leaves_the_rest_to_the_pv(
+    app, db, monkeypatch
+):
+    """Random site 31: the load drops by 4.8 kW while the battery discharges and the PV panel exports.
+
+    The battery's first MW less is worth little (it can discharge it later), but after about 1.4 kW its stock runs out of that exchange, and the next one is dear.
+    With a value of energy that holds however much the battery moves, the battery leaves the drop to the panel's curtailment too early, and too little to itself;
+    with its value stepping down where each exchange runs out, and curves aware of the panel after it, the chain reaches its optimum.
+    """
+    outcome = _random_site_outcome(db, monkeypatch, 31)
+    assert outcome["joint"]["regret_eur"] > 0.3
+    assert outcome["joint_steps"]["regret_eur"] == pytest.approx(0, abs=1e-6)
+    assert outcome["joint_steps"]["setpoints_kw"][str(("battery", 0))] == (
+        pytest.approx(outcome["optimal_kw"][str(("battery", 0))], abs=1e-3)
+    )
+
+
+def test_a_value_of_energy_steps_down_where_an_exchange_runs_out():
+    """A battery planned idle in slot 0 of three, with 1 MW of stock room above its plan until slot 2, and 1.5 MW below it throughout.
+
+    Taking more now is worth what taking less in slot 1 saves there (80), but only for the 1 MW of stock room until slot 2;
+    beyond that, no exchange is open, and taking more is worth nothing at any price.
+    Taking less now costs nothing while the stock can do without it to the end of the horizon, which the plan's 50 below caps,
+    and beyond the stock's 1.5 MW of room below, it is not possible at any price.
+    """
+    scheduler = object.__new__(StorageScheduler)
+    hard = StorageScheduler.HARD_KINK_PRICE
+    ones = np.ones(3)
+    scheduler._exchange_inputs = {
+        0: dict(
+            p=np.zeros(3),
+            own_lo=-ones,
+            own_hi=ones,
+            reach_lo=-3 * ones,
+            reach_hi=3 * ones,
+            rate_up=ones,
+            rate_down=ones,
+            room_above=np.array([1.0, 1.0, 10.0]),
+            room_below=np.full(3, 1.5),
+            gain_higher=np.zeros(3),
+            cost_lower=np.zeros(3),
+            slope_below=np.array([50.0, 80.0, 60.0]),
+            slope_above=np.array([200.0, 90.0, 70.0]),
+        )
+    }
+    kinks = scheduler._device_energy_value_kinks(0, 1e-9)[0]
+    above = sorted((pos, slope) for pos, slope in kinks if pos > 0)
+    below = sorted((pos, slope) for pos, slope in kinks if pos < 0)
+    # Up: 80 (slot 1) for the 1 MW of stock room until slot 2; slot 2 and keeping it to the end find no room left.
+    assert above == [(pytest.approx(1.0), pytest.approx(80 + hard))]
+    # Down: doing without costs nothing, capped at the plan's 50, for the stock's 1.5 MW of room; the exchanges with slots 1 and 2 find no room left.
+    assert below == [(pytest.approx(-1.5), pytest.approx(hard - 50))]
 
 
 @pytest.mark.parametrize("seed", [20, 43])
