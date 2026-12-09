@@ -1,9 +1,9 @@
 """Schema for referencing a group of devices whose aggregate power is constrained.
 
-Kept in its own module (rather than in ``storage.py``) so that both the storage
-flex-model schemas and the flex-context's inflexible-device schema can reference a
-group, without ``schemas/scheduling/__init__.py`` having to import ``storage.py``
-(which would create an import cycle).
+Kept in its own module (rather than in ``storage.py``) so that the storage flex-model schemas, the flex-context's commitments and the aggregator reporter can all reference a group,
+without ``schemas/scheduling/__init__.py`` having to import ``storage.py`` (which would create an import cycle).
+An inflexible device joins a group through its own flex-model entry (``inflexible-consumption`` or ``inflexible-production`` with a ``group``);
+the flex-context's inflexible-device lists describe the connection's base load and reference no group.
 """
 
 from __future__ import annotations
