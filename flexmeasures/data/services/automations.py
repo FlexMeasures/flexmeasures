@@ -2036,6 +2036,40 @@ class AutomationSensorsUnknown(Exception):
     """
 
 
+def _flatten_validation_messages(messages: Any, path: str = ""):
+    """Yield each message of a marshmallow `ValidationError` with the path to its field, such as "past-regressors[0]"."""
+    if isinstance(messages, dict):
+        for key, value in messages.items():
+            if key == "_schema":
+                # An error about the schema as a whole belongs to the field holding it.
+                sub_path = path
+            elif isinstance(key, int):
+                sub_path = f"{path}[{key}]"
+            else:
+                sub_path = f"{path}.{key}" if path else str(key)
+            yield from _flatten_validation_messages(value, sub_path)
+    elif isinstance(messages, (list, tuple)):
+        for message in messages:
+            yield from _flatten_validation_messages(message, path)
+    else:
+        yield path, str(messages)
+
+
+def describe_automation_error(exc: Exception) -> str:
+    """Say what went wrong in one line, for an automation's status message and the CLI.
+
+    A marshmallow `ValidationError` holds its messages in a nested dict, which reads poorly as it is,
+    so its messages are listed by field path instead, e.g. "past-regressors[0]: No sensor found with ID 10.",
+    several joined with "; ". Any other error is described by its own message.
+    """
+    if not isinstance(exc, ValidationError):
+        return str(exc)
+    return "; ".join(
+        f"{path}: {message}" if path else message
+        for path, message in _flatten_validation_messages(exc.messages)
+    )
+
+
 def resolve_schedule_automation_sensors(
     parameters: dict, asset_id: int, automation_timezone: str | None = None
 ) -> dict[str, list[Sensor]]:
@@ -2087,7 +2121,7 @@ def resolve_schedule_automation_sensors(
             # and the caller goes on to render a response through it.
             db.session.rollback()
         raise AutomationSensorsUnknown(
-            f"Could not determine the sensors of schedule automation on asset {asset_id}: {exc}"
+            f"Could not determine the sensors of schedule automation on asset {asset_id}: {describe_automation_error(exc)}"
         ) from exc
 
     resolved_trigger = {
@@ -2134,7 +2168,7 @@ def resolve_automation_sensors(
             )
         except (NotImplementedError, ValidationError, ValueError) as exc:
             raise AutomationSensorsUnknown(
-                f"Could not determine the sensors of schedule automation {automation.id}: {exc}"
+                f"Could not determine the sensors of schedule automation {automation.id}: {describe_automation_error(exc)}"
             ) from exc
     generator = generator_of_run(automation, automation_run)
     if generator is None:
@@ -2161,7 +2195,7 @@ def resolve_automation_sensors(
         )
     except (NotImplementedError, ValidationError) as e:
         raise AutomationSensorsUnknown(
-            f"Could not determine the sensors of automation {automation.id}: {e}"
+            f"Could not determine the sensors of automation {automation.id}: {describe_automation_error(e)}"
         ) from e
 
 
