@@ -1354,14 +1354,16 @@ def _failed_dependents(
     return dependents
 
 
-def _requeue_due_jobs(run: AutomationRun, now: datetime) -> int:
+def _requeue_due_jobs(run: AutomationRun, now: datetime) -> tuple[int, str | None]:
     """Queue again each failed job of a run that is due for a retry, and whose dependencies all succeeded.
 
     A job that failed because one before it did, such as a later device of a sequential schedule or a wrap-up job,
     waits for that one again, and runs once it succeeded (see `_requeue_failed_job`).
-    A run whose job cannot be queued again ends as failed, as it can no longer succeed.
+    A run whose job cannot be queued again ends as failed, as it can no longer succeed,
+    also after other jobs of it were queued again.
 
-    :returns: how many jobs were queued again, not counting the jobs that wait for them.
+    :returns: how many jobs were queued again, not counting the jobs that wait for them,
+              and why the run's retries ended, or None if they did not.
     """
     statuses = {job.logical_job_key: job.status for job in run.job_intents}
     retried: set[str] = set()
@@ -1384,7 +1386,7 @@ def _requeue_due_jobs(run: AutomationRun, now: datetime) -> int:
             run.last_error_type = exc.__class__.__name__
             run.last_error_message = f"Job {job.rq_job_id} could not be retried, as it is no longer listed as failed in its queue."
             _end_job_retries(run, now)
-            return n_requeued
+            return n_requeued, run.last_error_message
         if not requeued:
             # Another runner queued it again, and reports that; read the job anew, as this runner's copy is out of date.
             db.session.expire(job)
@@ -1399,7 +1401,7 @@ def _requeue_due_jobs(run: AutomationRun, now: datetime) -> int:
             }
         )
         n_requeued += 1
-    return n_requeued
+    return n_requeued, None
 
 
 def _end_job_retries(run: AutomationRun, now: datetime) -> None:
@@ -1454,7 +1456,7 @@ def retry_failed_automation_jobs(now: datetime | None = None) -> None:
             )
             continue
         try:
-            n_requeued = _requeue_due_jobs(run, now)
+            n_requeued, end_reason = _requeue_due_jobs(run, now)
         except RedisError as exc:
             db.session.rollback()
             current_app.logger.warning(
@@ -1468,9 +1470,10 @@ def retry_failed_automation_jobs(now: datetime | None = None) -> None:
                 f"{pluralize('failed job', n_requeued, include_count=True)} queued again.",
                 position,
             )
-        elif not _run_has_job_retry_pending(run):
-            # A job could not be queued again, which ended the run's retries (see `_requeue_due_jobs`).
-            _report_to_tick(run, "retries-ended", run.last_error_message, position)
+            position += 1
+        if end_reason is not None:
+            # A job could not be queued again, which ended the run's retries (see `_requeue_due_jobs`), also when others were.
+            _report_to_tick(run, "retries-ended", end_reason, position)
 
 
 def _refresh_run_execution_state(run: AutomationRun, now: datetime) -> None:

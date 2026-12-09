@@ -441,16 +441,48 @@ def test_two_runners_ticking_at_once_queue_a_retry_only_once(
     # `_perform` leaves a job's ID in its queue, so count what this runner adds to it.
     n_listed = queue.job_ids.count(jobs[first_cycle].rq_job_id)
 
-    n_requeued = _requeue_due_jobs(run, DUE_AT + timedelta(minutes=10))
+    n_requeued, end_reason = _requeue_due_jobs(run, DUE_AT + timedelta(minutes=10))
     fresh_db.session.commit()
 
-    assert n_requeued == 0
+    assert (n_requeued, end_reason) == (0, None)
     fresh_db.session.refresh(run)
     fresh_db.session.refresh(jobs[first_cycle])
     assert run.execution_state == "running"
     assert jobs[first_cycle].status == "queued"
     assert jobs[first_cycle].retry_count == 1
     assert queue.job_ids.count(jobs[first_cycle].rq_job_id) == n_listed
+
+
+def test_a_tick_says_both_what_it_queued_again_and_why_retries_ended(
+    app, fresh_db, retried_forecast_automation, freeze_server_now, mocker
+):
+    """A tick that queues one failed job again, and then cannot queue another, says both, as the run ends as failed."""
+    from flexmeasures.data.models.forecasting.pipelines.train_predict import (
+        TrainPredictPipeline,
+    )
+
+    mocker.patch.object(
+        TrainPredictPipeline,
+        "run_cycle",
+        side_effect=ConnectionError("weather API timed out"),
+    )
+    _run_automations(app)
+    run = fresh_db.session.scalars(select(AutomationRun)).one()
+    jobs = _intents(run)
+    cycles = [job for job in run.job_intents if job.logical_job_key.startswith("cycle")]
+    for job in cycles:
+        _perform(app, job)
+    # The job of the cycle retried last has left Redis since.
+    app.queues[cycles[-1].queue].fetch_job(cycles[-1].rq_job_id).delete()
+
+    freeze_server_now(DUE_AT + timedelta(minutes=10))
+    output = _run_automations(app)
+
+    assert "1 failed job queued again." in output
+    assert f"Job {cycles[-1].rq_job_id} could not be retried" in output
+    fresh_db.session.refresh(run)
+    assert run.execution_state == "failed"
+    assert jobs[cycles[0].logical_job_key].retry_count == 1
 
 
 def test_an_automation_can_set_how_often_and_how_far_apart_its_dispatch_is_retried(
