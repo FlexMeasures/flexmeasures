@@ -4073,13 +4073,13 @@ class StorageScheduler(MetaStorageScheduler):
     #: ``"ordered"`` does the same, and also ranks the devices per slot and direction by their cost of absorbing, for the client to walk the chain in that order (the ``rank`` of each slot);
     #: ``"joint"`` builds each device's curve with the devices after it in the chain taken into account (see :meth:`_downstream_costs`),
     #: so that walking the chain in flex-model order gives the chain's joint optimum.
-    CURVE_CHAIN = "series"
+    CURVE_CHAIN = "joint"
 
     #: Whether a device's value of energy is piecewise in how much it moves (only with :attr:`CURVE_DEVICE_VALUES` set to ``True``):
     #: each exchange the plan leaves it is open only up to what its other slot can move and what its stock can hold in between,
     #: so beyond that, the next best exchange sets the value (see :meth:`_device_energy_value_kinks`).
     #: Without it, the best exchange's value holds however much the device moves.
-    CURVE_VALUE_STEPS = False
+    CURVE_VALUE_STEPS = True
 
     @staticmethod
     def _connection_cost(
