@@ -1833,6 +1833,35 @@ def test_train_predict_pipeline_trains_on_the_sources_the_target_names(
     assert trusted_returns[0]["data"].sensor == target_sensor
 
 
+def test_probabilistic_forecasts_hold_ordered_quantiles(
+    app,
+    setup_fresh_test_forecast_data,
+):
+    """A probabilistic forecast gives each event its 10%, 50% and 90% quantiles, in that order of value."""
+    sensor = setup_fresh_test_forecast_data["solar-sensor"]
+    pipeline = TrainPredictPipeline(config={"train-start": "2025-01-01T00:00+02:00"})
+    returns = pipeline.compute(
+        parameters={
+            "sensor": sensor.id,
+            "start": "2025-01-07T00:00+02:00",
+            "end": "2025-01-07T12:00+02:00",
+            "max-forecast-horizon": "PT6H",
+            "forecast-frequency": "PT6H",
+            "probabilistic": True,
+            "dry-run": True,
+        }
+    )
+    df = returns[0]["data"].reset_index()
+
+    # 2 viewpoints, 6 hourly events each, 3 quantiles per event.
+    assert len(df) == 2 * 6 * 3
+    assert sorted(df["cumulative_probability"].unique()) == [0.1, 0.5, 0.9]
+    for _, beliefs in df.groupby(["event_start", "belief_time"]):
+        beliefs = beliefs.sort_values("cumulative_probability")
+        assert list(beliefs["cumulative_probability"]) == [0.1, 0.5, 0.9]
+        assert beliefs["event_value"].is_monotonic_increasing
+
+
 def test_prior_restricts_training_beliefs(
     app,
     setup_fresh_test_forecast_data_with_anomalous_beliefs,
