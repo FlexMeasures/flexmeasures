@@ -926,3 +926,74 @@ def test_a_breach_priced_group_gets_a_curve_and_gives_way_only_where_that_pays(
             assert capped == pytest.approx(feeder_kw / 1000, abs=1e-9)
     else:
         assert capped == pytest.approx(0.003, abs=1e-9)
+
+
+def test_an_inflexible_load_behind_a_feeder_is_served_as_its_member(app, db):
+    """A 1 kW base load joins a feeder's group through its own flex-model entry, as the battery does, and is served among the feeder's members.
+
+    The feeder then holds every device of the site, which does not make it the site's connection: the battery is still served the feeder's group.
+    The group's reference counts the load's forecast, so it lies 1 kW above the reference of the same feeder without the load, the battery's plan being the same.
+    """
+    from sqlalchemy import select
+
+    from flexmeasures.data.models.generic_assets import GenericAsset
+    from flexmeasures.data.models.planning.tests.test_reaction import (
+        _battery_flex_model,
+        _build_site,
+        _compute_reaction,
+    )
+
+    site, battery_power, load_sensor, price_fields, end = _build_site(
+        db,
+        site_name="Response curve (base load behind a feeder)",
+        consumption_prices=[60, 50],
+        production_prices=[5, 5],
+        load_kw=[1, 1],
+        n_hours=2,
+    )
+    feeder = _feeder(db, site)
+    base_load = db.session.execute(
+        select(GenericAsset).filter_by(name="base load", parent_asset_id=site.id)
+    ).scalar_one_or_none()
+    if base_load is None:
+        base_load = GenericAsset(
+            name="base load",
+            generic_asset_type=site.generic_asset_type,
+            parent_asset_id=site.id,
+        )
+        db.session.add(base_load)
+        db.session.flush()
+
+    def served_groups(load_in_group: bool) -> list[dict]:
+        load_entry = {
+            "asset": base_load.id,
+            "inflexible-consumption": {"sensor": load_sensor.id},
+        }
+        if load_in_group:
+            load_entry["group"] = {"sensor": feeder.id}
+        rules = _compute_reaction(
+            site,
+            battery_power,
+            None,
+            price_fields,
+            end,
+            site_power_capacity="100 kW",
+            flex_model=[
+                _battery_flex_model(battery_power, group={"sensor": feeder.id}),
+                load_entry,
+                {"sensor": feeder.id, "power-capacity": "100 kW"},
+            ],
+        )[battery_power.id]["data"]
+        groups = []
+        for slot_groups in rules["groups"]:
+            (group,) = slot_groups
+            groups.append(group)
+        return groups
+
+    with_load, without_load = served_groups(True), served_groups(False)
+    for group, alone in zip(with_load, without_load):
+        assert group["group"] == alone["group"] == f"sensor:{feeder.id}"
+        assert {s.id for s in group["members"]} == {battery_power.id, load_sensor.id}
+        assert {s.id for s in alone["members"]} == {battery_power.id}
+        assert group["reference"] - alone["reference"] == pytest.approx(0.001, abs=1e-9)
+        assert group["range"][1] == pytest.approx(0.1 - group["reference"], abs=1e-9)

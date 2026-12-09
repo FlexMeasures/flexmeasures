@@ -5318,6 +5318,32 @@ class StorageScheduler(MetaStorageScheduler):
         )
 
     @staticmethod
+    def _is_group_commitment(c) -> bool:
+        """Whether a commitment is scoped to a group by the flex-model's ``group`` field, rather than binding a commodity's whole connection.
+
+        A group may hold every device of its commodity (a feeder with all the site's devices behind it), so membership alone does not tell a group from the connection.
+        """
+        return any(
+            str(label).startswith("group:")
+            for label in StorageScheduler._device_group_labels(c)
+        )
+
+    def _member_sensor(self, k: int, sensors: list):
+        """The power sensor of a group's member ``k``: a scheduled device's own, or the sensor an inflexible member's flex-model entry references."""
+        if k < len(sensors):
+            return sensors[k]
+        device = self.device_inventory.by_index(k)
+        if device.power_sensor is not None:
+            return device.power_sensor
+        reference = device.sensor_reference
+        return reference.get("sensor") if isinstance(reference, dict) else reference
+
+    def _is_group_constraint(self, g: int) -> bool:
+        """Whether EMS constraint ``g`` is a group's power capacity, rather than a commodity's whole connection: groups are labelled ``asset:<id>`` or ``sensor:<id>``."""
+        labels = getattr(self, "ems_constraint_group_labels", None) or []
+        return g < len(labels) and str(labels[g]).startswith(("asset:", "sensor:"))
+
+    @staticmethod
     def _device_group_labels(c) -> set:
         """The labels of a commitment's device groups: the commodity for a commitment on a whole connection, ``group:...`` for a group, ``scoped-commitment-...`` for a scoped one."""
         if isinstance(c.device_group, pd.Series):
@@ -5372,7 +5398,10 @@ class StorageScheduler(MetaStorageScheduler):
                     if isinstance(devices, (list, tuple, set))
                     else {devices}
                 )
-                if d not in devices or any(devices >= full for full in full_sets):
+                if d not in devices or (
+                    not self._is_group_commitment(c)
+                    and any(devices >= full for full in full_sets)
+                ):
                     continue
                 slope = float(c.upwards_deviation_price.iloc[t]) - float(
                     c.downwards_deviation_price.iloc[t]
@@ -5387,9 +5416,7 @@ class StorageScheduler(MetaStorageScheduler):
         high = np.full(n, np.inf)
         for g, group_devices in enumerate(self.ems_constraint_groups or []):
             group_devices = set(group_devices)
-            if d not in group_devices or any(
-                group_devices >= full for full in full_sets
-            ):
+            if d not in group_devices or not self._is_group_constraint(g):
                 continue
             others = planned(group_devices) - p
             cap_max = ems_constraints[g]["derivative max"].astype(float).to_numpy()
@@ -5405,7 +5432,6 @@ class StorageScheduler(MetaStorageScheduler):
         ems_schedule: list[pd.Series],
         ems_constraints: list[pd.DataFrame],
         commitments: list,
-        full_sets: list[set[int]],
         n: int,
     ) -> list[list[dict]]:
         """Per slot, the groups of devices that device ``d`` belongs to, each with its own reference and the range its flow may deviate within.
@@ -5421,9 +5447,7 @@ class StorageScheduler(MetaStorageScheduler):
         result: list[list[dict]] = [[] for _ in range(n)]
         for g, group_devices in enumerate(self.ems_constraint_groups or []):
             group_devices = set(group_devices)
-            if d not in group_devices or any(
-                group_devices >= full for full in full_sets
-            ):
+            if d not in group_devices or not self._is_group_constraint(g):
                 continue
             label = labels[g] if g < len(labels) else str(g)
             members = [k for k in sorted(group_devices) if k < len(p_all)]
@@ -5453,7 +5477,7 @@ class StorageScheduler(MetaStorageScheduler):
             for t in range(n):
                 group = {
                     "group": label,
-                    "members": [sensors[k] for k in members],
+                    "members": [self._member_sensor(k, sensors) for k in members],
                     "reference": float(planned[t]),
                     "range": (
                         float(min(low[t] - planned[t], 0.0)),
@@ -6042,7 +6066,6 @@ class StorageScheduler(MetaStorageScheduler):
                 ems_schedule,
                 ems_constraints,
                 commitments,
-                [set(devices) for devices in commodity_to_devices.values()],
                 n,
             )
             served_groups = {
