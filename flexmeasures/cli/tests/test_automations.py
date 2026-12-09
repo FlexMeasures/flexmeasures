@@ -1,3 +1,4 @@
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import json
 import re
@@ -11,7 +12,7 @@ from sqlalchemy import select
 
 from flexmeasures import Sensor
 from flexmeasures.data.models.audit_log import AssetAuditLog
-from flexmeasures.data.models.automations import Automation
+from flexmeasures.data.models.automations import Automation, AutomationRun
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
 from flexmeasures.cli.tests.utils import to_flags
 from flexmeasures.data.services.generator_results import (
@@ -477,6 +478,122 @@ def test_add_automation_defaults_to_the_assets_timezone(
     assert automation.timezone == "Europe/Amsterdam"
     # The success message reports the timezone that was stored, not the option that was left out.
     assert "in timezone 'Europe/Amsterdam'" in result.output
+
+
+def test_edit_automation_refuses_or_warns_about_and_sets_the_run_user(
+    app, fresh_db, setup_dummy_data_fresh_db, setup_roles_users_fresh_db, tmp_path
+):
+    """The CLI is trusted, so an edit is not checked against anyone's access, but it does check whom the automation runs as.
+
+    An edit of what the automation computes, or of whom it runs as, is refused when that user could not run it, naming `--run-as`;
+    other edits warn.
+    `--run-as` picks the user to run as instead, which the audit log names, and refuses a user who is missing or inactive.
+    """
+    from flexmeasures.cli.data_add import add_automation
+    from flexmeasures.cli.data_edit import edit_automation
+    from flexmeasures.data.models.user import User
+
+    runner = app.test_cli_runner()
+    result = runner.invoke(
+        add_automation,
+        to_flags(
+            {
+                "asset": 1,
+                "name": "Forecasts run as someone",
+                "cron": "0 6 * * *",
+                "sensor": setup_dummy_data_fresh_db[0],
+            }
+        ),
+    )
+    assert "Successfully created" in result.output, result.output
+    automation = fresh_db.session.execute(select(Automation)).scalar_one()
+    # A user without access to record data under the asset.
+    supplier_id = setup_roles_users_fresh_db["Test Supplier User"]
+    admin_id = setup_roles_users_fresh_db["Test Admin User"]
+    automation.execution_user_id = supplier_id
+    fresh_db.session.commit()
+
+    refusal = (
+        f"Automation {automation.id} runs as Test Supplier User (user {supplier_id}),"
+        f" who does not have 'create-children' permission on sensor {setup_dummy_data_fresh_db[0]}."
+    )
+    result = runner.invoke(
+        edit_automation, ["--id", str(automation.id), "--name", "Renamed"]
+    )
+    assert "Successfully updated" in result.output, result.output
+    output = " ".join(result.output.split())
+    assert f"Warning: the runs of this automation will be refused: {refusal}" in output
+    # The CLI names its own way to take over, not those of the API or the edit form.
+    assert (
+        f"`flexmeasures edit automation --id {automation.id} --run-as <user id>`"
+        in output
+    )
+    assert "Run as me" not in output and "run-as-me" not in output
+
+    config_file = tmp_path / "config.json"
+    config_file.write_text('{"train-period": "P60D"}')
+    generator_id = automation.generator_id
+    result = runner.invoke(
+        edit_automation, ["--id", str(automation.id), "--config", str(config_file)]
+    )
+    assert result.exit_code != 0
+    output = " ".join(result.output.split())
+    assert (
+        f"Automation {automation.id} was not changed, as every run would be refused: {refusal}"
+        " Pass --run-as <user id> in the same command to run it as someone who may."
+    ) in output
+    fresh_db.session.expire_all()
+    automation = fresh_db.session.get(Automation, automation.id)
+    assert automation.generator_id == generator_id
+
+    result = runner.invoke(
+        edit_automation,
+        [
+            "--id",
+            str(automation.id),
+            "--config",
+            str(config_file),
+            "--run-as",
+            str(admin_id),
+        ],
+    )
+    assert "Successfully updated" in result.output, result.output
+    assert "Warning" not in result.output
+    fresh_db.session.expire_all()
+    automation = fresh_db.session.get(Automation, automation.id)
+    assert automation.execution_user_id == admin_id
+    assert automation.generator_id != generator_id
+
+    # Handing the runs to a user who could not run it is refused as well.
+    result = runner.invoke(
+        edit_automation, ["--id", str(automation.id), "--run-as", str(supplier_id)]
+    )
+    assert result.exit_code != 0
+    assert (
+        f"Automation {automation.id} was not changed, as the user named with --run-as could not run it:"
+        f" Test Supplier User (user {supplier_id}) does not have"
+        in " ".join(result.output.split())
+    ), result.output
+    fresh_db.session.expire_all()
+    automation = fresh_db.session.get(Automation, automation.id)
+    assert automation.execution_user_id == admin_id
+    assert fresh_db.session.execute(
+        select(AssetAuditLog).filter(
+            AssetAuditLog.event.like(
+                f"%runs as: Test Supplier User (user {supplier_id}) → Test Admin User (user {admin_id})%"
+            )
+        )
+    ).scalar_one_or_none()
+
+    inactive_id = setup_roles_users_fresh_db["Test Dummy User"]
+    fresh_db.session.get(User, inactive_id).active = False
+    fresh_db.session.commit()
+    result = runner.invoke(
+        edit_automation, ["--id", str(automation.id), "--run-as", str(inactive_id)]
+    )
+    assert result.exit_code != 0
+    assert f"User {inactive_id} is missing or inactive" in result.output
+    assert automation.execution_user_id == admin_id
 
 
 def test_add_and_edit_automation_reject_invalid_timezone(
@@ -1428,6 +1545,77 @@ def test_add_report_automation(app, fresh_db, setup_dummy_data_fresh_db, tmp_pat
     assert "Invalid start-offset" in result.output
 
 
+def test_edit_report_automation_config_and_parameters(
+    app, fresh_db, setup_dummy_data_fresh_db, tmp_path
+):
+    """A report automation's config and parameters can be edited from the CLI.
+
+    A new config keeps the reporter, moves the automation onto the data source storing that config,
+    and leaves the old data source as it was; the CLI makes no user the one runs execute as.
+    """
+    from flexmeasures.cli.data_add import add_automation
+    from flexmeasures.cli.data_edit import edit_automation
+    from flexmeasures.data.models.time_series import Sensor
+
+    sensor1_id, sensor2_id, report_sensor_id, _ = setup_dummy_data_fresh_db
+    report_sensor = fresh_db.session.get(Sensor, report_sensor_id)
+    runner = app.test_cli_runner()
+    result = runner.invoke(
+        add_automation,
+        _report_automation_cli_input(
+            tmp_path,
+            sensor1_id,
+            sensor2_id,
+            report_sensor_id,
+            asset_id=report_sensor.generic_asset_id,
+        ),
+    )
+    assert "Successfully created" in result.output, result.output
+    automation = fresh_db.session.execute(select(Automation)).scalar_one()
+    old_source = automation.generator
+    old_config = old_source.attributes["data_generator"]["config"]
+    revision = automation.revision
+
+    new_config = deepcopy(old_config)
+    new_config["transformations"][1]["args"] = ["4h"]
+    config_file = tmp_path / "new_reporter_config.yml"
+    config_file.write_text(yaml.dump(new_config))
+    parameters = dict(automation.parameters)
+    parameters["start-offset"] = "-2D,DB"
+    parameters["end-offset"] = "DB"
+    parameters_file = tmp_path / "new_parameters.yml"
+    parameters_file.write_text(yaml.dump(parameters))
+
+    result = runner.invoke(
+        edit_automation,
+        [
+            "--id", str(automation.id),
+            "--config", str(config_file),
+            "--parameters", str(parameters_file),
+        ],
+    )  # fmt: skip
+    assert "Successfully updated" in result.output, result.output
+    assert automation.generator_id != old_source.id
+    assert automation.generator.model == "PandasReporter"
+    assert automation.generator.attributes["data_generator"]["config"] == new_config
+    assert old_source.attributes["data_generator"]["config"] == old_config
+    assert automation.parameters["start-offset"] == "-2D,DB"
+    assert automation.revision == revision + 1
+    assert automation.execution_user_id is None
+
+    # A config naming the source that stores it, too, is refused.
+    result = runner.invoke(
+        edit_automation,
+        [
+            "--id", str(automation.id),
+            "--config", str(config_file),
+            "--source", str(old_source.id),
+        ],
+    )  # fmt: skip
+    assert result.exit_code != 0
+    assert "cannot be combined with" in result.output
+
+
 @pytest.mark.parametrize(
     "fixed_timing, consequence",
     [
@@ -1594,7 +1782,8 @@ def test_a_report_automation_names_a_source_that_stores_no_reporter(
     result = runner.invoke(add_automation, cli_input)
     assert result.exit_code != 0
     assert (
-        f"Data source {forecaster_source_id} does not store a reporter."
+        f"Source {forecaster_source_id} is not a reporter, but a forecaster (TrainPredictPipeline)."
+        ' To use this source, set the automation type to "forecasting".'
         in result.output
     )
     assert "'None'" not in result.output
@@ -1752,6 +1941,94 @@ def test_run_report_automation(
     assert pd.Timestamp(covered_until.decode()) == pd.Timestamp(
         "2023-04-10T10:00:00+00:00"
     )
+
+
+@pytest.mark.parametrize("edited", ["after queueing", "before dispatching"])
+def test_report_run_planned_before_an_edit_reports_what_it_was_planned_with(
+    app,
+    fresh_db,
+    setup_dummy_data_fresh_db,
+    clean_redis,
+    tmp_path,
+    freeze_server_now,
+    edited,
+):
+    """A report run, and its job, report with the data source and the parameters the run was planned with, also when the automation was edited since.
+
+    The edit points the report at another output sensor,
+    so a job held to the edited definition would be refused for recording on the one it was planned with.
+    """
+    from flexmeasures.cli.data_add import add_automation
+    from flexmeasures.data.models.automations import AutomationRun
+    from flexmeasures.data.models.time_series import Sensor
+    from flexmeasures.data.services.automations import (
+        run_automation,
+        update_automation,
+    )
+    from flexmeasures.utils.job_utils import work_on_rq
+
+    sensor1_id, sensor2_id, report_sensor_id, other_report_sensor_id = (
+        setup_dummy_data_fresh_db
+    )
+    report_sensor = fresh_db.session.get(Sensor, report_sensor_id)
+    cli_input = _report_automation_cli_input(
+        tmp_path,
+        sensor1_id,
+        sensor2_id,
+        report_sensor_id,
+        parameters_extra={"start-offset": "DB"},
+        asset_id=report_sensor.generic_asset_id,
+    )
+    cli_input += ["--timezone", "UTC"]
+    freeze_server_now(datetime(2023, 4, 10, 10, 0, 30, tzinfo=timezone.utc))
+    result = app.test_cli_runner().invoke(add_automation, cli_input)
+    assert "Successfully created" in result.output, result.output
+    automation = fresh_db.session.execute(select(Automation)).scalar_one()
+    planned_source_id = automation.generator_id
+    run = AutomationRun(
+        automation=automation,
+        scheduled_at=datetime(2023, 4, 10, 10, 0, tzinfo=timezone.utc),
+        revision=automation.revision,
+        automation_type=automation.type,
+        generator_id=automation.generator_id,
+        dispatch_state="claimed",
+        execution_state="pending",
+        parameters=dict(automation.parameters),
+        plan={},
+    )
+    fresh_db.session.add(run)
+    fresh_db.session.commit()
+    run_id = run.id
+
+    def edit():
+        parameters = deepcopy(dict(automation.parameters))
+        parameters["output"][0]["sensor"] = other_report_sensor_id
+        config = deepcopy(automation.generator.attributes["data_generator"]["config"])
+        config["transformations"][1]["args"] = ["4h"]
+        update_automation(automation, parameters=parameters, config=config)
+        fresh_db.session.commit()
+        assert automation.generator_id != planned_source_id
+
+    if edited == "before dispatching":
+        edit()
+    run_automation(automation, automation_run=run)
+    if edited == "after queueing":
+        edit()
+    work_on_rq(app.queues["reporting"])
+
+    report_sensor = fresh_db.session.get(Sensor, report_sensor_id)
+    stored_report = report_sensor.search_beliefs(
+        event_starts_after="2023-04-10T00:00:00+00:00",
+        event_ends_before="2023-04-10T10:00:00+00:00",
+    )
+    assert (stored_report.values.T == [1, 2 + 3, 4 + 5, 6 + 7, 8 + 9]).all()
+    assert set(stored_report.sources.map(lambda source: source.id)) == {
+        planned_source_id
+    }
+    other_report_sensor = fresh_db.session.get(Sensor, other_report_sensor_id)
+    assert other_report_sensor.search_beliefs().empty
+    fresh_db.session.expire_all()
+    assert fresh_db.session.get(AutomationRun, run_id).execution_state == "succeeded"
 
 
 def test_report_automation_with_nothing_new_to_report_queues_no_job(
@@ -2460,11 +2737,16 @@ def test_run_automations(
     assert "No automations due" in result.output, result.output
     assert len(app.queues["forecasting"].jobs) == n_jobs
 
-    # inactive automations are not due
+    # inactive automations are not due, while the jobs of their runs that left Redis without saying how they ended are noticed, and reported
     for automation in automations:
         automation.active = False
     fresh_db.session.commit()
     app.redis_connection.flushdb()
+    result = runner.invoke(run_automations)
+    assert "queued" not in result.output, result.output
+    assert (
+        result.output.count("is failed, as its job ended without saying so") == 2
+    ), result.output
     result = runner.invoke(run_automations)
     assert "No automations due" in result.output, result.output
 
@@ -2516,12 +2798,89 @@ def test_run_automations_catches_up_once_after_downtime(
     assert automation.cursor == datetime(2026, 1, 15, 9, 0, tzinfo=timezone.utc)
 
 
+@pytest.mark.parametrize(
+    ("max_catchup", "expected_queued"),
+    (
+        # At 09:05 UTC, the missed 10:00 Amsterdam run is 5 minutes old.
+        ("10", True),
+        ("5", True),
+        ("4", False),
+        ("0", False),
+    ),
+)
+def test_run_automations_bounds_catch_up(
+    app,
+    fresh_db,
+    setup_dummy_asset_fresh_db,
+    setup_dummy_data_fresh_db,
+    clean_redis,
+    freeze_server_now,
+    max_catchup,
+    expected_queued,
+):
+    from flexmeasures.cli.data_add import add_automation
+    from flexmeasures.cli.jobs import run_automations
+
+    freeze_server_now(datetime(2026, 1, 15, 8, 58, 30, tzinfo=timezone.utc))
+    runner = app.test_cli_runner()
+    add_result = runner.invoke(
+        add_automation,
+        [
+            "--asset",
+            str(setup_dummy_asset_fresh_db),
+            "--name",
+            "Amsterdam catch-up",
+            "--cron",
+            "0 10 * * *",
+            "--timezone",
+            "Europe/Amsterdam",
+            "--sensor",
+            str(setup_dummy_data_fresh_db[0]),
+        ],
+    )
+    assert add_result.exit_code == 0, add_result.output
+
+    freeze_server_now(datetime(2026, 1, 15, 9, 5, tzinfo=timezone.utc))
+    result = runner.invoke(run_automations, ["--max-catchup", max_catchup])
+    assert result.exit_code == 0, result.output
+    if expected_queued:
+        assert result.output.count("queued") == 1, result.output
+        assert app.queues["forecasting"].count > 0
+    else:
+        assert "is skipped, as it is more than" in result.output, result.output
+        assert "No automations due" in result.output, result.output
+        assert app.queues["forecasting"].count == 0
+    # the run is named by its time on the automation's own clock
+    assert "scheduled for 2026-01-15 10:00 CET" in result.output, result.output
+
+    # either way, the missed run is handled, so a later tick without a bound does not catch it up
+    fresh_db.session.remove()
+    n_jobs = app.queues["forecasting"].count
+    second_result = runner.invoke(run_automations)
+    assert "No automations due" in second_result.output, second_result.output
+    assert app.queues["forecasting"].count == n_jobs
+    automation = fresh_db.session.scalars(select(Automation)).one()
+    assert automation.cursor == datetime(2026, 1, 15, 9, 0, tzinfo=timezone.utc)
+
+
+def test_run_automations_refuses_a_bound_beyond_a_year(app):
+    """A bound of more than a year is refused, rather than overflowing the datetime it is subtracted from."""
+    from flexmeasures.cli.jobs import run_automations
+
+    result = app.test_cli_runner().invoke(
+        run_automations, ["--max-catchup", "2000000000"]
+    )
+
+    assert result.exit_code == 2, result.output
+    assert "--max-catchup" in result.output
+
+
 def test_run_automations_reports_durable_run_status(app, clean_redis, mocker):
     """The automation runner reports durable run and retry-attempt identifiers."""
     from flexmeasures.cli.jobs import run_automations
 
     automation = SimpleNamespace(
-        id=42, name="Partial run", asset_id=1, type="scheduling"
+        id=42, name="Partial run", asset_id=1, type="scheduling", timezone="UTC"
     )
     run = SimpleNamespace(
         id=7,
@@ -2544,7 +2903,7 @@ def test_run_automations_reports_durable_run_status(app, clean_redis, mocker):
 
     assert result.exit_code == 0, result.output
     assert "run 7 queued 3 scheduling job(s) for asset 1" in result.output
-    assert "scheduled for 2026-08-05 01:00:00+00:00" in result.output
+    assert "scheduled for 2026-08-05 01:00 UTC" in result.output
 
 
 def test_run_automation_revalidates_output_scope(
@@ -2634,6 +2993,65 @@ def test_run_one_automation_on_demand(
     assert app.queues["forecasting"].count > n_jobs
 
 
+def test_a_refused_run_points_at_the_cli_and_records_no_hint(
+    app,
+    fresh_db,
+    setup_dummy_data_fresh_db,
+    setup_roles_users_fresh_db,
+    clean_redis,
+    freeze_server_now,
+):
+    """When the user an automation runs as may not run it, the CLI names its own way to take over, while the run records only the refusal."""
+    from flexmeasures.cli.data_add import add_automation
+    from flexmeasures.cli.jobs import run_automations, run_one_automation
+    from flexmeasures.data.models.automations import AutomationRun
+
+    freeze_server_now(datetime(2026, 1, 15, 8, 58, 30, tzinfo=timezone.utc))
+    runner = app.test_cli_runner()
+    cli_input = {
+        "asset": 1,
+        "name": "Forecasts run as someone without access",
+        "cron": "0 10 * * *",
+        "timezone": "UTC",
+        "sensor": setup_dummy_data_fresh_db[0],
+    }
+    assert runner.invoke(add_automation, to_flags(cli_input)).exit_code == 0
+    automation = fresh_db.session.scalars(select(Automation)).one()
+    supplier_id = setup_roles_users_fresh_db["Test Supplier User"]
+    automation.execution_user_id = supplier_id
+    fresh_db.session.commit()
+    hint = f"Run it as someone who may with `flexmeasures edit automation --id {automation.id} --run-as <user id>`."
+
+    # On its own, and along with what waits for it, which goes through the same refusal.
+    for extra_args in ([], ["--with-downstream"]):
+        result = runner.invoke(
+            run_one_automation, ["--automation", str(automation.id), *extra_args]
+        )
+        assert result.exit_code != 0
+        output = " ".join(result.output.split())
+        assert (
+            f"runs as Test Supplier User (user {supplier_id}), who does not have"
+            in output
+        )
+        assert output.endswith(hint) or f"{hint} Aborted!" in output, output
+        assert "Run as me" not in output and "run-as-me" not in output
+
+    freeze_server_now(datetime(2026, 1, 15, 10, 0, tzinfo=timezone.utc))
+    result = runner.invoke(run_automations)
+    assert hint in " ".join(result.output.split()), result.output
+    # The runs on demand are recorded too, and none of the runs says how to take over.
+    runs = fresh_db.session.scalars(
+        select(AutomationRun).order_by(AutomationRun.id)
+    ).all()
+    assert [run.trigger for run in runs] == ["on-demand", "on-demand", "schedule"]
+    for run in runs:
+        assert f"Test Supplier User (user {supplier_id}), who does not have" in (
+            run.last_error_message
+        )
+        assert "--run-as" not in run.last_error_message
+        assert "run-as-me" not in run.last_error_message
+
+
 def test_run_one_automation_runs_inactive_automation(
     app, fresh_db, setup_dummy_data_fresh_db, clean_redis
 ):
@@ -2688,7 +3106,9 @@ def test_run_one_automation_without_queued_job_is_an_error(
     )
     assert add_result.exit_code == 0, add_result.output
     automation = fresh_db.session.scalars(select(Automation)).one()
-    mocker.patch("flexmeasures.cli.jobs.run_automation", return_value=None)
+    mocker.patch(
+        "flexmeasures.data.services.automations.run_automation", return_value=None
+    )
 
     result = runner.invoke(run_one_automation, ["--automation", str(automation.id)])
 
@@ -2777,7 +3197,18 @@ def automation_row_cell(output: str, name: str, header: str) -> str:
 
     Substring checks on a whole row are not enough here, as a cell's value may also occur in the automation's own name.
     """
-    headers = ["ID", "Asset", "Name", "Type", "Active", "Monitored", "Cron", "Timezone"]
+    headers = [
+        "ID",
+        "Asset",
+        "Name",
+        "Type",
+        "Active",
+        "Critical",
+        "Monitored",
+        "Cron",
+        "Timezone",
+        "Runs as",
+    ]
     lines = output.splitlines()
     header_line = next(line for line in lines if all(h in line for h in headers))
     starts = [header_line.index(h) for h in headers]
@@ -2823,6 +3254,8 @@ def test_show_automations_lists_all_and_shows_one(
     assert automation_row_cell(result.output, name, "Type") == "forecasting"
     assert automation_row_cell(result.output, name, "Cron") == "0 6 * * *"
     assert automation_row_cell(result.output, name, "Timezone") == "Europe/Amsterdam"
+    # Set up through the CLI, which is trusted, so its runs check nobody's access.
+    assert automation_row_cell(result.output, name, "Runs as") == "nobody (CLI)"
     assert (
         automation_row_cell(result.output, name, "Asset") == "DummyGenericAsset (ID: 1)"
     )
@@ -2838,9 +3271,11 @@ def test_show_automations_lists_all_and_shows_one(
         f"{automation.generator.name} (ID: {automation.generator.id}, model: {automation.generator.model})"
         in result.output
     )
-    assert "Reads from" in result.output
-    assert "Writes to" in result.output
-    reads_from, writes_to = result.output.split("Reads from:")[1].split("Writes to:")
+    assert "Sensors it reads" in result.output
+    assert "Sensors it writes" in result.output
+    reads_from, writes_to = result.output.split("Sensors it reads:")[1].split(
+        "Sensors it writes:"
+    )
     assert "sensor 1" in writes_to
     assert "sensor 1" in reads_from and "sensor 2" in reads_from
 
@@ -2919,6 +3354,37 @@ def test_show_automations_includes_inactive_ones(app, setup_dummy_data_fresh_db)
     result = runner.invoke(list_automations, [])
     assert result.exit_code == 0, result.output
     assert automation_row_cell(result.output, "Paused forecasts", "Active") == "no"
+
+
+def test_show_automations_says_which_are_critical(
+    app, fresh_db, setup_dummy_data_fresh_db
+):
+    """A host that flags automations from the CLI can check from the CLI which of them page."""
+    from flexmeasures.cli.data_add import add_automation
+    from flexmeasures.cli.data_show import list_automations
+
+    sensor_id = setup_dummy_data_fresh_db[0]
+    runner = app.test_cli_runner()
+    for name, flags in (("Paging forecasts", ["--critical"]), ("Quiet forecasts", [])):
+        result = runner.invoke(
+            add_automation,
+            to_flags({"asset": 1, "name": name, "sensor": sensor_id}) + flags,
+        )
+        assert "Successfully created" in result.output, result.output
+
+    result = runner.invoke(list_automations, [])
+    assert result.exit_code == 0, result.output
+    assert automation_row_cell(result.output, "Paging forecasts", "Critical") == "yes"
+    assert automation_row_cell(result.output, "Quiet forecasts", "Critical") == "no"
+
+    automation = fresh_db.session.scalars(
+        select(Automation).filter_by(name="Paging forecasts")
+    ).one()
+    result = runner.invoke(list_automations, ["--id", str(automation.id)])
+    assert result.exit_code == 0, result.output
+    assert any(
+        line.split() == ["Critical", "yes"] for line in result.output.splitlines()
+    ), result.output
 
 
 def test_add_edit_and_show_an_unmonitored_automation(
@@ -3019,7 +3485,7 @@ def test_show_automations_handles_unresolved_sensors(
         f"Could not determine the sensors of automation {automation.id}"
         in result.output
     )
-    assert "Reads from" not in result.output
+    assert "Sensors it reads" not in result.output
 
 
 def test_show_automations_names_the_automation_when_schedule_sensors_are_unknown(
@@ -3058,7 +3524,7 @@ def test_show_automations_names_the_automation_when_schedule_sensors_are_unknown
     assert result.exit_code == 0, result.output
     assert f"Automation {automation.id} ('Broken schedules')" in result.output
     assert "Could not determine the sensors of schedule automation" in result.output
-    assert "Reads from" not in result.output
+    assert "Sensors it reads" not in result.output
 
 
 def test_show_automations_shows_a_schedule_automation(
@@ -3096,3 +3562,268 @@ def test_show_automations_shows_a_schedule_automation(
     assert result.exit_code == 0, result.output
     assert re.search(r"^Type\s+scheduling$", result.output, re.MULTILINE)
     assert automation.parameters["duration"] in result.output
+
+
+def _add_hourly_automation(runner, sensor_id: int, name: str, *extra_args):
+    from flexmeasures.cli.data_add import add_automation
+
+    return runner.invoke(
+        add_automation,
+        [
+            "--asset",
+            "1",
+            "--name",
+            name,
+            "--cron",
+            "0 * * * *",
+            "--timezone",
+            "UTC",
+            "--sensor",
+            str(sensor_id),
+            *extra_args,
+        ],
+    )
+
+
+def test_add_edit_and_show_automation_dependencies(
+    app, fresh_db, setup_dummy_data_fresh_db
+):
+    """An automation can be told to wait for another with --depends-on, which edit replaces or clears, and show lists."""
+    from flexmeasures.cli.data_edit import edit_automation
+    from flexmeasures.cli.data_show import list_automations
+
+    runner = app.test_cli_runner()
+    sensor_id = setup_dummy_data_fresh_db[0]
+    assert _add_hourly_automation(runner, sensor_id, "Upstream").exit_code == 0
+    upstream = fresh_db.session.scalars(
+        select(Automation).filter_by(name="Upstream")
+    ).one()
+
+    result = _add_hourly_automation(
+        runner,
+        sensor_id,
+        "Downstream",
+        "--depends-on",
+        str(upstream.id),
+        "--allow-failure-of",
+        str(upstream.id),
+    )
+    assert result.exit_code == 0, result.output
+    downstream = fresh_db.session.scalars(
+        select(Automation).filter_by(name="Downstream")
+    ).one()
+    assert [
+        (dependency.upstream_id, dependency.allow_failure)
+        for dependency in downstream.dependencies
+    ] == [(upstream.id, True)]
+
+    shown = runner.invoke(list_automations, ["--id", downstream.id])
+    assert shown.exit_code == 0, shown.output
+    assert (
+        f"Upstream (ID: {upstream.id}, {upstream.cronstr} in {upstream.timezone}), also when it fails"
+        in shown.output
+    )
+    shown_upstream = runner.invoke(list_automations, ["--id", upstream.id])
+    assert shown_upstream.exit_code == 0, shown_upstream.output
+    assert "Waited for by" in shown_upstream.output
+    assert f"Downstream (ID: {downstream.id})" in shown_upstream.output
+
+    # The upstream automation can move to another schedule while another one waits for it.
+    moved = runner.invoke(
+        edit_automation, ["--id", str(upstream.id), "--cron", "*/15 * * * *"]
+    )
+    assert moved.exit_code == 0, moved.output
+
+    cleared = runner.invoke(
+        edit_automation, ["--id", str(downstream.id), "--no-dependencies"]
+    )
+    assert cleared.exit_code == 0, cleared.output
+    fresh_db.session.expire_all()
+    assert fresh_db.session.get(Automation, downstream.id).dependencies == []
+
+
+def test_run_automations_reports_what_it_reconciled(
+    app, fresh_db, setup_dummy_data_fresh_db, monkeypatch
+):
+    """A tick that fails a killed job's run and skips what waits for it says so, rather than that no automations were due."""
+    from flexmeasures.cli import jobs
+    from flexmeasures.cli.jobs import run_automations
+
+    runner = app.test_cli_runner()
+    sensor_id = setup_dummy_data_fresh_db[0]
+    assert _add_hourly_automation(runner, sensor_id, "Upstream").exit_code == 0
+    automation = fresh_db.session.scalars(
+        select(Automation).filter_by(name="Upstream")
+    ).one()
+    run = AutomationRun(
+        automation=automation,
+        scheduled_at=automation.cursor,
+        revision=automation.revision,
+        automation_type=automation.type,
+        generator_id=automation.generator_id,
+        dispatch_state="queued",
+        execution_state="failed",
+        attempt_count=1,
+        parameters={},
+        plan={},
+        last_error_message="The job left the queue without saying how it ended.",
+    )
+    fresh_db.session.add(run)
+    fresh_db.session.commit()
+
+    def tick(now, report):
+        report.append(
+            {"run": run, "event": "reconciled", "message": run.last_error_message}
+        )
+        return []
+
+    monkeypatch.setattr(jobs, "get_dispatchable_automation_runs", tick)
+    result = runner.invoke(run_automations)
+
+    assert result.exit_code == 0, result.output
+    assert "No automations due" not in result.output
+    assert (
+        f"Automation {automation.id} ('Upstream') run {run.id}" in result.output
+        and "is failed, as its job ended without saying so. The job left the queue without saying how it ended."
+        in result.output
+    )
+
+
+def test_run_automation_with_downstream(
+    app, fresh_db, setup_dummy_data_fresh_db, clean_redis
+):
+    """--with-downstream runs the automations waiting for this one, too, each holding back until the run it waits for ended."""
+    from flexmeasures.cli.jobs import run_one_automation
+
+    runner = app.test_cli_runner()
+    sensor_id = setup_dummy_data_fresh_db[0]
+    assert _add_hourly_automation(runner, sensor_id, "Upstream").exit_code == 0
+    upstream = fresh_db.session.scalars(
+        select(Automation).filter_by(name="Upstream")
+    ).one()
+    added = _add_hourly_automation(
+        runner, sensor_id, "Downstream", "--depends-on", str(upstream.id)
+    )
+    assert added.exit_code == 0, added.output
+
+    result = runner.invoke(
+        run_one_automation, ["--automation", str(upstream.id), "--with-downstream"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "('Downstream') run" in result.output and "is waiting" in result.output
+    fresh_db.session.expire_all()
+    runs = fresh_db.session.scalars(
+        select(AutomationRun).order_by(AutomationRun.id)
+    ).all()
+    assert [(run.automation.name, run.trigger, run.dispatch_state) for run in runs] == [
+        ("Upstream", "on-demand", "queued"),
+        ("Downstream", "on-demand", "waiting"),
+    ]
+
+
+def test_deleting_an_automation_warns_about_what_waits_for_it(
+    app, fresh_db, setup_dummy_data_fresh_db
+):
+    """Without --force, the prompt names the automations that lose what they wait for."""
+    from flexmeasures.cli.data_delete import delete_automation
+
+    runner = app.test_cli_runner()
+    sensor_id = setup_dummy_data_fresh_db[0]
+    assert _add_hourly_automation(runner, sensor_id, "Upstream").exit_code == 0
+    upstream = fresh_db.session.scalars(
+        select(Automation).filter_by(name="Upstream")
+    ).one()
+    added = _add_hourly_automation(
+        runner, sensor_id, "Downstream", "--depends-on", str(upstream.id)
+    )
+    assert added.exit_code == 0, added.output
+
+    result = runner.invoke(delete_automation, ["--id", str(upstream.id)], input="n\n")
+
+    assert "'Downstream'" in result.output
+    assert "will run without it" in result.output
+    assert fresh_db.session.get(Automation, upstream.id) is not None
+
+
+def test_run_automation_with_upstream(
+    app, fresh_db, setup_dummy_data_fresh_db, clean_redis
+):
+    """--with-upstream runs what this automation waits for first, and --exclude keeps one of those from running."""
+    from flexmeasures.cli.jobs import run_one_automation
+
+    runner = app.test_cli_runner()
+    sensor_id = setup_dummy_data_fresh_db[0]
+    assert _add_hourly_automation(runner, sensor_id, "Upstream").exit_code == 0
+    upstream = fresh_db.session.scalars(
+        select(Automation).filter_by(name="Upstream")
+    ).one()
+    added = _add_hourly_automation(
+        runner, sensor_id, "Downstream", "--depends-on", str(upstream.id)
+    )
+    assert added.exit_code == 0, added.output
+    downstream = fresh_db.session.scalars(
+        select(Automation).filter_by(name="Downstream")
+    ).one()
+
+    result = runner.invoke(
+        run_one_automation,
+        ["--automation", str(downstream.id), "--with-upstream"],
+    )
+    assert result.exit_code == 0, result.output
+    assert f"Automation {upstream.id} ('Upstream')" in result.output
+    assert f"Automation {downstream.id} ('Downstream')" in result.output
+    assert "is waiting" in result.output
+
+    excluded = runner.invoke(
+        run_one_automation,
+        [
+            "--automation",
+            str(downstream.id),
+            "--with-upstream",
+            "--exclude",
+            str(upstream.id),
+        ],
+    )
+    assert excluded.exit_code == 0, excluded.output
+    assert (
+        f"Automation {upstream.id} ('Upstream') does not run. You left it out."
+        in excluded.output
+    )
+    assert f"Automation {upstream.id} ('Upstream') run" not in excluded.output
+
+    both = runner.invoke(
+        run_one_automation,
+        ["--automation", str(upstream.id), "--with-upstream", "--with-downstream"],
+    )
+    assert both.exit_code != 0
+    assert "either" in both.output
+
+    alone = runner.invoke(
+        run_one_automation, ["--automation", str(upstream.id), "--exclude", "1"]
+    )
+    assert alone.exit_code != 0
+
+
+def test_add_automation_allow_failure_of_needs_depends_on(
+    app, fresh_db, setup_dummy_data_fresh_db
+):
+    runner = app.test_cli_runner()
+    sensor_id = setup_dummy_data_fresh_db[0]
+    assert _add_hourly_automation(runner, sensor_id, "Upstream").exit_code == 0
+    upstream = fresh_db.session.scalars(
+        select(Automation).filter_by(name="Upstream")
+    ).one()
+
+    result = _add_hourly_automation(
+        runner, sensor_id, "Downstream", "--allow-failure-of", str(upstream.id)
+    )
+
+    assert result.exit_code == 2, result.output
+    assert "which --depends-on does not" in result.output
+    assert (
+        fresh_db.session.scalars(
+            select(Automation).filter_by(name="Downstream")
+        ).one_or_none()
+        is None
+    )

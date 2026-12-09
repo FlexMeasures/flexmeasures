@@ -14,6 +14,7 @@ from flexmeasures.utils.unit_utils import (
     units_are_convertible,
     is_energy_unit,
     is_power_unit,
+    unit_fits,
     ur,
 )
 
@@ -312,3 +313,30 @@ def test_is_power_unit(unit: str, power_unit: bool):
 )
 def test_is_energy_unit(unit: str, energy_unit: bool):
     assert is_energy_unit(unit) is energy_unit
+
+
+@pytest.mark.parametrize(
+    "unit, compatible_unit, dimension, fits",
+    [
+        ("MW", "kW", None, True),
+        (
+            "kWh",
+            "kW",
+            None,
+            True,
+        ),  # a stock converts to its flow, knowing the resolution
+        ("EUR", "kW", None, False),
+        ("", "dimensionless", None, True),  # a sensor without a unit is dimensionless
+        ("%", "dimensionless", None, True),
+        ("kW", "dimensionless", None, False),
+        ("KRW/kWh", None, "energy price", True),
+        ("EUR/kW", None, "energy price", False),
+        ("EUR/MWh", "EUR/kWh", "energy price", True),
+        ("EUR/MWh", "kW", "energy price", False),  # both are checked
+        ("not-a-unit", None, "power", False),
+    ],
+)
+def test_unit_fits(
+    unit: str, compatible_unit: str | None, dimension: str | None, fits: bool
+):
+    assert unit_fits(unit, compatible_unit=compatible_unit, dimension=dimension) is fits

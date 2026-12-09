@@ -10,7 +10,7 @@ from flask import url_for
 from redis.exceptions import TimeoutError as RedisTimeoutError
 from sqlalchemy import func, select
 
-from flexmeasures.data.models.automations import Automation
+from flexmeasures.data.models.automations import Automation, AutomationRun
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.time_series import Sensor
 
@@ -174,9 +174,15 @@ def test_get_automation_details(
     ]
     assert response.json["job-stats"] == {}  # this automation has not queued any jobs
     # the sensor to forecast is both read from (its history) and written to
-    sensor = {"id": battery.sensors[0].id, "name": battery.sensors[0].name}
+    sensor = {
+        "id": battery.sensors[0].id,
+        "name": battery.sensors[0].name,
+        "readable": True,
+    }
     assert response.json["input-sensors"] == [sensor]
     assert response.json["output-sensors"] == [sensor]
+    # Set up without a user making the request, as through the CLI, so its runs check nobody's access.
+    assert response.json["runs-as"] is None
 
 
 @pytest.mark.parametrize(
@@ -644,7 +650,7 @@ def test_post_and_patch_automation_monitoring(
         ),  # member, who may manage the automation otherwise
         (
             "test_consultant@seita.nl",
-            False,
+            True,
         ),  # once the asset's organisation is a client of the consultancy
     ],
     indirect=["requesting_user"],
@@ -656,7 +662,7 @@ def test_only_admins_may_switch_monitoring(
     requesting_user,
     may_change_monitoring,
 ):
-    """Only the host's admins and the asset's account-admins may create an unmonitored automation, or switch monitoring on or off."""
+    """Only the host's admins, the asset's account-admins and its consultants may create an unmonitored automation, or switch monitoring on or off."""
     battery = add_battery_assets["Test battery"]
     owner = battery.owner
     original_consultancy_id = owner.consultancy_account_id
@@ -666,6 +672,50 @@ def test_only_admins_may_switch_monitoring(
         db.session.commit()
     try:
         _check_who_may_switch_monitoring(app, db, battery, may_change_monitoring)
+    finally:
+        owner.consultancy_account_id = original_consultancy_id
+        db.session.commit()
+
+
+@pytest.mark.parametrize("requesting_user", ["test_consultant@seita.nl"], indirect=True)
+def test_patch_automation_run_as_someone_else_as_a_consultant(
+    app,
+    db,
+    add_battery_assets,
+    setup_roles_users,
+    requesting_user,
+):
+    """A consultant of the asset's organisation may hand an automation to one of its users, as its account admins may;
+    a consultant of another organisation may not even manage its automations."""
+    battery = add_battery_assets["Test battery"]
+    owner = battery.owner
+    original_consultancy_id = owner.consultancy_account_id
+    colleague_id = setup_roles_users["Test Prosumer User"]
+    owner.consultancy_account_id = requesting_user.account_id
+    db.session.commit()
+    try:
+        with app.test_client() as client:
+            created = _post_forecast_automation(
+                client, battery, battery.sensors[0].id, {}
+            )
+            response = _patch_automation(
+                client, battery, created["id"], {"run-as": colleague_id}
+            )
+        assert response.status_code == 200, response.json
+        assert (
+            db.session.get(Automation, created["id"]).execution_user_id == colleague_id
+        )
+
+        owner.consultancy_account_id = original_consultancy_id
+        db.session.commit()
+        with app.test_client() as client:
+            response = _patch_automation(
+                client, battery, created["id"], {"run-as": requesting_user.id}
+            )
+        assert response.status_code == 403, response.json
+        assert (
+            db.session.get(Automation, created["id"]).execution_user_id == colleague_id
+        )
     finally:
         owner.consultancy_account_id = original_consultancy_id
         db.session.commit()
@@ -1410,7 +1460,7 @@ def test_trigger_automation_auth(
     battery = add_battery_assets["Test battery"]
     automation = add_automations[0]
     run_automation = mocker.patch(
-        "flexmeasures.api.v3_0.assets.run_automation",
+        "flexmeasures.data.services.automations.run_automation",
         return_value={"job_id": "364bfd06-c1fa-430b-8d25-8f5a547651fb", "n_jobs": 2},
     )
     with app.test_client() as client:
@@ -1439,12 +1489,12 @@ def test_trigger_automation(
     requesting_user,
     mocker,
 ):
-    """Triggering a run reports the queued job, and leaves the automation's recurrence alone."""
+    """Triggering a run reports the queued job, records it as a run on demand, and leaves the automation's recurrence alone."""
     battery = add_battery_assets["Test battery"]
     automation = add_automations[1]  # inactive automations can be triggered, too.
     cursor_before = automation.cursor
     mocker.patch(
-        "flexmeasures.api.v3_0.assets.run_automation",
+        "flexmeasures.data.services.automations.run_automation",
         return_value={"job_id": "364bfd06-c1fa-430b-8d25-8f5a547651fb", "n_jobs": 2},
     )
     with app.test_client() as client:
@@ -1462,6 +1512,13 @@ def test_trigger_automation(
     db.session.expire_all()
     assert automation.cursor == cursor_before
     assert automation.active is False
+    # Recorded, so that it shows in the run history and counts for when the automation last succeeded.
+    run = db.session.scalars(
+        select(AutomationRun).filter_by(
+            automation_id=automation.id, trigger="on-demand"
+        )
+    ).one()
+    assert run.dispatch_state == "queued"
 
 
 @pytest.mark.parametrize(
@@ -1478,7 +1535,7 @@ def test_trigger_automation_that_cannot_run(
     battery = add_battery_assets["Test battery"]
     automation = add_automations[0]
     mocker.patch(
-        "flexmeasures.api.v3_0.assets.run_automation",
+        "flexmeasures.data.services.automations.run_automation",
         side_effect=ValueError(
             "Forecast automation output sensor 3 must belong to asset 1 or one of its descendants."
         ),
@@ -1508,7 +1565,9 @@ def test_trigger_unknown_automation(
     mocker,
 ):
     """Triggering an automation the asset does not have returns 404, without running anything."""
-    run_automation = mocker.patch("flexmeasures.api.v3_0.assets.run_automation")
+    run_automation = mocker.patch(
+        "flexmeasures.data.services.automations.run_automation"
+    )
     if via_other_asset:
         # an existing automation, requested through an asset it does not belong to.
         asset = add_battery_assets["Test small battery"]
@@ -1877,3 +1936,814 @@ def test_automation_details_report_the_data_source_configuration(
         "model": "CustomLGBM",
         "train-period": "P30D",
     }
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user_2@seita.nl"], indirect=True
+)
+def test_a_report_automation_can_be_set_up_from_a_forecaster_source(
+    app, db, add_battery_assets, requesting_user
+):
+    """A sum of forecasts is saved under a forecaster-type source, which stores a reporter, so it is accepted as the source of a report automation."""
+    battery = add_battery_assets["Test battery"]
+    report_sensor = Sensor(
+        "aggregated forecast",
+        generic_asset=battery,
+        event_resolution=battery.sensors[0].event_resolution,
+        unit=battery.sensors[0].unit,
+    )
+    summed_forecasts = DataSource(
+        "FlexMeasures",
+        type="forecaster",
+        model="AggregatorReporter",
+        attributes={"data_generator": {"config": {"method": "sum"}}},
+        account_id=battery.account_id,
+    )
+    db.session.add_all([report_sensor, summed_forecasts])
+    db.session.commit()
+
+    with app.test_client() as client:
+        created = client.post(
+            url_for("AssetAPI:post_automation", id=battery.id),
+            json={
+                "name": "Summed forecasts again",
+                "cron": "0 2 * * *",
+                "type": "reporting",
+                "source": summed_forecasts.id,
+                "parameters": {
+                    "input": [{"sensor": battery.sensors[0].id}],
+                    "output": [{"sensor": report_sensor.id}],
+                },
+            },
+        )
+        assert created.status_code == 201, created.json
+        assert (
+            db.session.get(Automation, created.json["id"]).generator_id
+            == summed_forecasts.id
+        )
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user_2@seita.nl"], indirect=True
+)
+def test_a_forecast_automation_from_a_sum_of_forecasts_says_to_make_a_report(
+    app, db, add_battery_assets, requesting_user
+):
+    """A sum of forecasts is saved under a forecaster-type source that stores a reporter, so a forecast automation refuses it, saying what the source is and which type to pick instead."""
+    battery = add_battery_assets["Test battery"]
+    summed_forecasts = DataSource(
+        "FlexMeasures",
+        type="forecaster",
+        model="AggregatorReporter",
+        attributes={"data_generator": {"config": {"method": "sum"}}},
+        account_id=battery.account_id,
+    )
+    db.session.add(summed_forecasts)
+    db.session.commit()
+
+    with app.test_client() as client:
+        refused = client.post(
+            url_for("AssetAPI:post_automation", id=battery.id),
+            json={
+                "name": "Forecasts from a sum",
+                "cron": "0 2 * * *",
+                "type": "forecasting",
+                "source": summed_forecasts.id,
+                "parameters": {"sensor": battery.sensors[0].id},
+            },
+        )
+    assert refused.status_code == 422, refused.json
+    assert (
+        f"Source {summed_forecasts.id} is not a forecaster, but a reporter (AggregatorReporter) computing forecasts from other forecasts, such as their sum."
+        ' To use this source, set the automation type to "reporting".'
+    ) in json.dumps(refused.json["message"]).replace('\\"', '"')
+
+
+def _post_forecast_automation(client, battery, sensor_id: int, config: dict) -> dict:
+    """Create a forecast automation through the API, returning the response body."""
+    response = client.post(
+        url_for("AssetAPI:post_automation", id=battery.id),
+        json={
+            "name": "Forecasts to edit",
+            "cron": "0 6 * * *",
+            "type": "forecasting",
+            "parameters": {"sensor": sensor_id},
+            "config": config,
+        },
+    )
+    assert response.status_code == 201, response.json
+    return response.json
+
+
+def _patch_automation(client, battery, automation_id: int, payload: dict):
+    return client.patch(
+        url_for(
+            "AssetAPI:patch_automation",
+            id=battery.id,
+            automation_id=automation_id,
+        ),
+        json=payload,
+    )
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user_2@seita.nl"], indirect=True
+)
+def test_patch_automation_parameters_config_and_source(
+    app,
+    db,
+    add_battery_assets,
+    requesting_user,
+):
+    """An automation's parameters, config and data source can be changed after creation, each validated as on creation.
+
+    A new config moves the automation onto the data source storing it, and leaves the old source as it was,
+    and each change starts a new revision without touching the cursor.
+    """
+    from flexmeasures.data.models.audit_log import AssetAuditLog
+
+    battery = add_battery_assets["Test battery"]
+    first_sensor, second_sensor = battery.sensors[0], battery.sensors[1]
+    with app.test_client() as client:
+        created = _post_forecast_automation(
+            client, battery, first_sensor.id, {"missing-threshold": 0.5}
+        )
+    automation = db.session.get(Automation, created["id"])
+    first_source = automation.generator
+    first_config = dict(first_source.attributes["data_generator"]["config"])
+    cursor, revision = automation.cursor, automation.revision
+
+    # New parameters keep the data source.
+    with app.test_client() as client:
+        response = _patch_automation(
+            client, battery, automation.id, {"parameters": {"sensor": second_sensor.id}}
+        )
+    assert response.status_code == 200, response.json
+    assert automation.parameters == {"sensor": second_sensor.id}
+    assert automation.generator_id == first_source.id
+    assert automation.revision == revision + 1
+    assert automation.cursor == cursor
+    assert automation.execution_user_id == requesting_user.id
+
+    # A new config moves the automation onto another data source, and keeps its forecaster.
+    with app.test_client() as client:
+        response = _patch_automation(
+            client, battery, automation.id, {"config": {"missing-threshold": 0.2}}
+        )
+    assert response.status_code == 200, response.json
+    second_source = automation.generator
+    assert second_source.id != first_source.id
+    assert second_source.model == first_source.model
+    assert (
+        second_source.attributes["data_generator"]["config"]["missing-threshold"] == 0.2
+    )
+    assert first_source.attributes["data_generator"]["config"] == first_config
+    assert automation.parameters == {"sensor": second_sensor.id}
+    assert automation.revision == revision + 2
+    assert automation.cursor == cursor
+    audit_events = db.session.scalars(
+        select(AssetAuditLog.event).filter_by(affected_asset_id=battery.id)
+    ).all()
+    assert any(
+        f"data source: {first_source.id} → {second_source.id}" in event
+        for event in audit_events
+    )
+
+    # Naming the earlier data source moves the automation back onto it.
+    with app.test_client() as client:
+        response = _patch_automation(
+            client, battery, automation.id, {"source": first_source.id}
+        )
+    assert response.status_code == 200, response.json
+    assert automation.generator_id == first_source.id
+
+    # Sending what the automation already has changes nothing, so no new revision either.
+    with app.test_client() as client:
+        response = _patch_automation(
+            client,
+            battery,
+            automation.id,
+            {"parameters": {"sensor": second_sensor.id}, "source": first_source.id},
+        )
+    assert response.status_code == 200, response.json
+    assert automation.revision == revision + 3
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user_2@seita.nl"], indirect=True
+)
+@pytest.mark.parametrize(
+    "payload, field",
+    [
+        ({"source": "FIRST_SOURCE", "config": {}}, "source"),
+        ({"parameters": {"sensor": "SENSOR", "start": "2026-01-01T00:00+01:00"}}, None),
+        ({"parameters": {"sensor": -1}}, "parameters"),
+        ({"config": {"missing-threshold": "lots"}}, "config"),
+        ({"data-generator": "NoSuchForecaster"}, None),
+    ],
+)
+def test_patch_automation_with_invalid_definition(
+    app,
+    db,
+    add_battery_assets,
+    requesting_user,
+    payload,
+    field,
+):
+    """An invalid edit is refused as an invalid creation is, and leaves the automation as it was."""
+    battery = add_battery_assets["Test battery"]
+    sensor = battery.sensors[0]
+    with app.test_client() as client:
+        created = _post_forecast_automation(client, battery, sensor.id, {})
+    automation = db.session.get(Automation, created["id"])
+    generator_id, revision = automation.generator_id, automation.revision
+    payload = json.loads(
+        json.dumps(payload)
+        .replace('"FIRST_SOURCE"', str(generator_id))
+        .replace('"SENSOR"', str(sensor.id))
+    )
+    with app.test_client() as client:
+        response = _patch_automation(client, battery, automation.id, payload)
+    assert response.status_code == 422, response.json
+    if field is not None:
+        assert field in json.dumps(response.json["message"])
+    db.session.expire_all()
+    automation = db.session.get(Automation, created["id"])
+    assert automation.parameters == {"sensor": sensor.id}
+    assert automation.generator_id == generator_id
+    assert automation.revision == revision
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user_2@seita.nl"], indirect=True
+)
+def test_patch_automation_onto_inaccessible_sensor(
+    app,
+    db,
+    add_battery_assets,
+    setup_generic_assets,
+    requesting_user,
+):
+    """New parameters are checked against the editing user's access to the sensors they name, as on creation."""
+    battery = add_battery_assets["Test battery"]
+    someone_elses_sensor = Sensor(
+        name="wind power",
+        generic_asset=setup_generic_assets[
+            "test_wind_turbine"
+        ],  # owned by the Supplier account
+        event_resolution=timedelta(minutes=15),
+        unit="MW",
+    )
+    db.session.add(someone_elses_sensor)
+    db.session.commit()
+    with app.test_client() as client:
+        created = _post_forecast_automation(client, battery, battery.sensors[0].id, {})
+        response = _patch_automation(
+            client,
+            battery,
+            created["id"],
+            {"parameters": {"sensor": someone_elses_sensor.id}},
+        )
+    assert response.status_code == 403, response.json
+    # The edit adds the sensor, which the refusal says.
+    assert response.json["message"] == (
+        f"You cannot change this automation, because it would then read data from sensor {someone_elses_sensor.id},"
+        " which you cannot read data from yourself."
+    )
+    db.session.expire_all()
+    automation = db.session.get(Automation, created["id"])
+    assert automation.parameters == {"sensor": battery.sensors[0].id}
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user_2@seita.nl"], indirect=True
+)
+def test_patch_schedule_automation_source(
+    app,
+    db,
+    add_battery_assets,
+    add_automations,
+    requesting_user,
+):
+    """A schedule automation's data source follows from its asset, so an edit cannot name one."""
+    battery = add_battery_assets["Test battery"]
+    with app.test_client() as client:
+        response = client.post(
+            url_for("AssetAPI:post_automation", id=battery.id),
+            json={
+                "name": "Schedules to edit",
+                "cron": "0 12 * * *",
+                "type": "scheduling",
+                "parameters": {"duration": "PT12H"},
+            },
+        )
+        assert response.status_code == 201, response.json
+        response = _patch_automation(
+            client,
+            battery,
+            response.json["id"],
+            {"source": add_automations[0].generator_id},
+        )
+    assert response.status_code == 422, response.json
+    assert "schedule automation cannot name a source" in json.dumps(
+        response.json["message"]
+    )
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user_2@seita.nl"], indirect=True
+)
+def test_patch_automation_keeps_the_run_user(
+    app,
+    db,
+    add_battery_assets,
+    setup_roles_users,
+    requesting_user,
+):
+    """An edit leaves the user whom the automation runs as alone, where that user may use the sensors of the edited definition, too."""
+    battery = add_battery_assets["Test battery"]
+    creator_id = setup_roles_users["Test Prosumer User"]
+    with app.test_client() as client:
+        created = _post_forecast_automation(client, battery, battery.sensors[0].id, {})
+    automation = db.session.get(Automation, created["id"])
+    automation.execution_user_id = creator_id
+    db.session.commit()
+
+    for payload in (
+        {"name": "Renamed forecasts"},
+        {"parameters": {"sensor": battery.sensors[1].id}},
+    ):
+        with app.test_client() as client:
+            response = _patch_automation(client, battery, automation.id, payload)
+        assert response.status_code == 200, response.json
+        assert automation.execution_user_id == creator_id
+        assert response.json["runs-as"] == {
+            "id": creator_id,
+            "name": "Test Prosumer User",
+        }
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user_2@seita.nl"], indirect=True
+)
+@pytest.mark.parametrize("run_user", ["Test Dummy User", None])
+@pytest.mark.parametrize("edit_along", [True, False])
+def test_patch_automation_refused_for_the_run_user_unless_taken_over(
+    app,
+    db,
+    add_battery_assets,
+    setup_roles_users,
+    requesting_user,
+    run_user,
+    edit_along,
+):
+    """An edit which the user whom the automation runs as could not run is refused, naming both users,
+    until the editor takes the runs over with run-as-me, which the asset's audit log records.
+
+    The run user is either someone without access to the asset's sensors, or a user who no longer exists (None).
+    Taking over works together with an edit, and on its own.
+    """
+    from flexmeasures.data.models.audit_log import AssetAuditLog
+
+    battery = add_battery_assets["Test battery"]
+    run_user_id = setup_roles_users[run_user] if run_user else 987654
+    with app.test_client() as client:
+        created = _post_forecast_automation(client, battery, battery.sensors[0].id, {})
+    automation = db.session.get(Automation, created["id"])
+    automation.execution_user_id = run_user_id
+    db.session.commit()
+    new_parameters = {"sensor": battery.sensors[1].id}
+
+    with app.test_client() as client:
+        response = _patch_automation(
+            client, battery, automation.id, {"parameters": new_parameters}
+        )
+    assert response.status_code == 403, response.json
+    message = response.json["message"]
+    assert message.endswith(
+        f" Send run-as-me to have it run as you, Test Prosumer User 2 (user {requesting_user.id}), instead."
+    )
+    # A client with its own way to take over recognises the refusal, and can say it without the API's hint.
+    assert response.json["reason"] == "run-user-lacks-access"
+    assert message.startswith(response.json["refusal"])
+    assert "run-as-me" not in response.json["refusal"]
+    if run_user:
+        assert response.json["refusal"] == (
+            f"You cannot change this automation, because it would then read data from sensor {battery.sensors[1].id},"
+            f" which {run_user} (user {run_user_id}), whom it runs as, cannot read data from."
+        )
+    else:
+        assert f"user {run_user_id}, who is missing or inactive" in message
+    db.session.expire_all()
+    automation = db.session.get(Automation, created["id"])
+    assert automation.parameters == {"sensor": battery.sensors[0].id}
+    assert automation.execution_user_id == run_user_id
+
+    takeover = {"run-as-me": True}
+    if edit_along:
+        takeover["parameters"] = new_parameters
+    with app.test_client() as client:
+        response = _patch_automation(client, battery, automation.id, takeover)
+    assert response.status_code == 200, response.json
+    assert automation.execution_user_id == requesting_user.id
+    audit_events = db.session.scalars(
+        select(AssetAuditLog.event).filter_by(affected_asset_id=battery.id)
+    ).all()
+    previous_run_user = (
+        f"{run_user} (user {run_user_id})" if run_user else f"user {run_user_id}"
+    )
+    assert any(
+        f"runs as: {previous_run_user} → Test Prosumer User 2 (user {requesting_user.id})"
+        in event
+        for event in audit_events
+    )
+
+    # The editor now runs the automation, so their own access is all an edit needs.
+    with app.test_client() as client:
+        response = _patch_automation(
+            client, battery, automation.id, {"parameters": new_parameters}
+        )
+    assert response.status_code == 200, response.json
+    assert automation.parameters == new_parameters
+
+
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_patch_automation_refused_for_annotations_the_run_user_cannot_read(
+    app,
+    db,
+    add_battery_assets,
+    setup_accounts,
+    setup_roles_users,
+    requesting_user,
+):
+    """Runs check the annotations a forecaster reads against the user the automation runs as, so an edit adding ones that user cannot read is refused."""
+    battery = add_battery_assets["Test battery"]
+    run_user_id = setup_roles_users["Test Prosumer User"]
+    supplier_id = setup_accounts["Supplier"].id
+    with app.test_client() as client:
+        created = _post_forecast_automation(client, battery, battery.sensors[0].id, {})
+    automation = db.session.get(Automation, created["id"])
+    automation.execution_user_id = run_user_id
+    db.session.commit()
+    new_config = {"annotation-regressors": [{"account": supplier_id}]}
+
+    # The admin making the edit may read the Supplier's annotations, but the user the automation runs as may not.
+    with app.test_client() as client:
+        response = _patch_automation(
+            client, battery, automation.id, {"config": new_config}
+        )
+    assert response.status_code == 403, response.json
+    assert response.json["reason"] == "run-user-lacks-access"
+    assert response.json["refusal"] == (
+        f"You cannot change this automation, because it would then read the annotations of account {supplier_id},"
+        f" which Test Prosumer User (user {run_user_id}), whom it runs as, cannot read."
+    )
+
+    with app.test_client() as client:
+        response = _patch_automation(
+            client, battery, automation.id, {"config": new_config, "run-as-me": True}
+        )
+    assert response.status_code == 200, response.json
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user_2@seita.nl"], indirect=True
+)
+@pytest.mark.parametrize("query", [{}, {"with-downstream": "true"}])
+def test_trigger_automation_refused_for_the_run_user(
+    app,
+    db,
+    add_battery_assets,
+    setup_roles_users,
+    requesting_user,
+    query,
+):
+    """A run on demand that the user the automation runs as may not run is refused with the edit's reason, so the UI can word the takeover its own way.
+
+    That goes for running it on its own and along with what waits for it, as both start a chain of runs on demand.
+    The run records nothing of how to take over, as the API, the CLI and the edit form each say that in their own way.
+    """
+    from flexmeasures.data.models.automations import AutomationRun
+
+    battery = add_battery_assets["Test battery"]
+    run_user_id = setup_roles_users["Test Dummy User"]
+    with app.test_client() as client:
+        created = _post_forecast_automation(client, battery, battery.sensors[0].id, {})
+    automation = db.session.get(Automation, created["id"])
+    automation.execution_user_id = run_user_id
+    db.session.commit()
+
+    with app.test_client() as client:
+        response = client.post(
+            url_for(
+                "AssetAPI:trigger_automation",
+                id=battery.id,
+                automation_id=automation.id,
+                **query,
+            )
+        )
+    assert response.status_code == 403, response.json
+    assert response.json["reason"] == "run-user-lacks-access"
+    refusal = response.json["refusal"]
+    assert refusal.startswith(
+        f"Automation {automation.id} runs as Test Dummy User (user {run_user_id}), who does not have"
+    )
+    assert "run-as-me" not in refusal and "Run as me" not in refusal
+    assert response.json["message"] == (
+        f"{refusal} Send run-as-me in a PATCH of this automation to have it run as you instead."
+    )
+    run = db.session.scalars(
+        select(AutomationRun).where(AutomationRun.automation_id == automation.id)
+    ).one()
+    assert run.trigger == "on-demand"
+    assert run.dispatch_state == "failed"
+    assert refusal in run.last_error_message
+    assert "run-as-me" not in run.last_error_message
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user_2@seita.nl"], indirect=True
+)
+def test_patch_automation_keeping_an_inaccessible_sensor(
+    app,
+    db,
+    add_battery_assets,
+    setup_generic_assets,
+    setup_roles_users,
+    requesting_user,
+):
+    """An edit is checked against every sensor its definition involves, including one it keeps, such as a regressor in the stored config.
+
+    Editing only the parameters of an automation whose config names a sensor the editor cannot read is refused,
+    leaving the automation running as its creator, and so is taking over its runs.
+    """
+    from flexmeasures.data.services.automations import create_automation
+
+    battery = add_battery_assets["Test battery"]
+    someone_elses_sensor = Sensor(
+        name="wind speed",
+        generic_asset=setup_generic_assets[
+            "test_wind_turbine"
+        ],  # owned by the Supplier account
+        event_resolution=timedelta(minutes=15),
+        unit="m/s",
+    )
+    db.session.add(someone_elses_sensor)
+    db.session.flush()
+    # Set up through the CLI, which is trusted, by someone who may read the regressor.
+    automation, _ = create_automation(
+        battery,
+        name="Forecasts with someone else's regressor",
+        cronstr="0 6 * * *",
+        automation_type="forecasting",
+        parameters={"sensor": battery.sensors[0].id},
+        config={"past-regressors": [someone_elses_sensor.id]},
+        origin="CLI",
+    )
+    creator_id = setup_roles_users["Test Prosumer User"]
+    automation.execution_user_id = creator_id
+    db.session.commit()
+    generator_id = automation.generator_id
+
+    with app.test_client() as client:
+        response = _patch_automation(
+            client,
+            battery,
+            automation.id,
+            {"parameters": {"sensor": battery.sensors[1].id}},
+        )
+    assert response.status_code == 403, response.json
+    # The sensor is in the stored config already, so the refusal does not say the edit adds it.
+    assert response.json["message"] == (
+        f"You cannot change this automation, because it reads data from sensor {someone_elses_sensor.id} (already in its definition),"
+        " which you cannot read data from yourself."
+    )
+    db.session.expire_all()
+    automation = db.session.get(Automation, automation.id)
+    assert automation.parameters == {"sensor": battery.sensors[0].id}
+    assert automation.generator_id == generator_id
+    assert automation.execution_user_id == creator_id
+
+    with app.test_client() as client:
+        response = _patch_automation(
+            client, battery, automation.id, {"run-as-me": True}
+        )
+    assert response.status_code == 403, response.json
+    assert f"sensor {someone_elses_sensor.id}" in response.json["message"]
+    db.session.expire_all()
+    automation = db.session.get(Automation, automation.id)
+    assert automation.execution_user_id == creator_id
+
+
+@pytest.mark.parametrize(
+    "requesting_user",
+    ["test_admin_user@seita.nl", "test_prosumer_user_2@seita.nl"],
+    indirect=True,
+)
+def test_patch_automation_hands_the_runs_to_someone_else(
+    app,
+    db,
+    add_battery_assets,
+    setup_roles_users,
+    requesting_user,
+):
+    """An admin, or an account-admin of the asset's organisation, can hand an automation to another user, which the asset's audit log records with both names."""
+    from flexmeasures.data.models.audit_log import AssetAuditLog
+
+    battery = add_battery_assets["Test battery"]
+    colleague_id = setup_roles_users["Test Prosumer User"]
+    with app.test_client() as client:
+        created = _post_forecast_automation(client, battery, battery.sensors[0].id, {})
+        response = _patch_automation(
+            client, battery, created["id"], {"run-as": colleague_id}
+        )
+    assert response.status_code == 200, response.json
+    assert response.json["runs-as"] == {
+        "id": colleague_id,
+        "name": "Test Prosumer User",
+    }
+    assert db.session.get(Automation, created["id"]).execution_user_id == colleague_id
+    audit_events = db.session.scalars(
+        select(AssetAuditLog.event).filter_by(affected_asset_id=battery.id)
+    ).all()
+    assert any(
+        f"runs as: {requesting_user.username} (user {requesting_user.id}) → Test Prosumer User (user {colleague_id})"
+        in event
+        for event in audit_events
+    ), audit_events
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_patch_automation_run_as_someone_else_is_for_admins(
+    app,
+    db,
+    add_battery_assets,
+    setup_roles_users,
+    requesting_user,
+):
+    """A member who manages the automation may not hand it to someone else, but naming themselves takes it over, as run-as-me does."""
+    battery = add_battery_assets["Test battery"]
+    colleague_id = setup_roles_users["Test Another Plain Prosumer User"]
+    with app.test_client() as client:
+        created = _post_forecast_automation(client, battery, battery.sensors[0].id, {})
+        response = _patch_automation(
+            client, battery, created["id"], {"run-as": colleague_id}
+        )
+    assert response.status_code == 403, response.json
+    assert response.json["message"] == (
+        "Only admins, the account admins of the asset's organisation and its consultants may choose someone else for an automation to run as."
+        " Send run-as-me to have it run as you."
+    )
+    automation = db.session.get(Automation, created["id"])
+    assert automation.execution_user_id == requesting_user.id
+
+    automation.execution_user_id = colleague_id
+    db.session.commit()
+    with app.test_client() as client:
+        response = _patch_automation(
+            client, battery, automation.id, {"run-as": requesting_user.id}
+        )
+    assert response.status_code == 200, response.json
+    assert automation.execution_user_id == requesting_user.id
+
+
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_patch_automation_refused_when_the_named_user_could_not_run_it(
+    app,
+    db,
+    add_battery_assets,
+    setup_roles_users,
+    requesting_user,
+):
+    """Handing the runs to a user who could not run the automation is refused, as the CLI refuses it, and leaves the whole edit undone."""
+    from flexmeasures.data.models.audit_log import AssetAuditLog
+
+    battery = add_battery_assets["Test battery"]
+    outsider_id = setup_roles_users["Test Dummy User"]
+    with app.test_client() as client:
+        created = _post_forecast_automation(client, battery, battery.sensors[0].id, {})
+        response = _patch_automation(
+            client,
+            battery,
+            created["id"],
+            {"run-as": outsider_id, "name": "Handed to an outsider"},
+        )
+    assert response.status_code == 403, response.json
+    assert response.json["message"].startswith(
+        "The automation was not changed, as the user to run it as could not run it:"
+        f" Test Dummy User (user {outsider_id}) does not have 'read' permission on"
+    ), response.json["message"]
+    # Its own reason, so neither a client nor the edit form takes it for a refusal of the user it runs as, which run-as-me answers.
+    assert response.json["reason"] == "named-run-user-lacks-access"
+    assert response.json["refusal"].startswith(
+        f"Test Dummy User (user {outsider_id}) does not have 'read' permission on"
+    )
+    db.session.expire_all()
+    automation = db.session.get(Automation, created["id"])
+    assert automation.name == "Forecasts to edit"
+    assert automation.execution_user_id == requesting_user.id
+    audit_events = db.session.scalars(
+        select(AssetAuditLog.event).filter_by(affected_asset_id=battery.id)
+    ).all()
+    assert not any("Handed to an outsider" in event for event in audit_events)
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user_2@seita.nl"], indirect=True
+)
+def test_patch_automation_run_as_a_user_you_cannot_see_is_refused_as_missing(
+    app,
+    db,
+    add_battery_assets,
+    setup_roles_users,
+    requesting_user,
+):
+    """A user of another organisation is refused just like a missing or inactive one, so the refusal tells nothing about them.
+
+    The refusal comes under `run-as`, as the other refusals of that field do.
+    """
+    battery = add_battery_assets["Test battery"]
+    inactive_id = setup_roles_users["Test Another Plain Prosumer User"]
+    db.session.get(type(requesting_user), inactive_id).active = False
+    db.session.commit()
+    with app.test_client() as client:
+        created = _post_forecast_automation(client, battery, battery.sensors[0].id, {})
+    for user_id in (setup_roles_users["Test Dummy User"], 987654, inactive_id):
+        with app.test_client() as client:
+            response = _patch_automation(
+                client, battery, created["id"], {"run-as": user_id}
+            )
+        assert response.status_code == 422, response.json
+        assert response.json["message"] == {
+            "json": {
+                "run-as": [
+                    f"User {user_id} does not exist, is inactive or is not one you may name, so the automation cannot run as them."
+                ]
+            }
+        }, response.json
+    assert (
+        db.session.get(Automation, created["id"]).execution_user_id
+        == requesting_user.id
+    )
+
+
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_patch_automation_run_as_and_run_as_me_are_exclusive(
+    app,
+    db,
+    add_battery_assets,
+    setup_roles_users,
+    requesting_user,
+):
+    battery = add_battery_assets["Test battery"]
+    with app.test_client() as client:
+        created = _post_forecast_automation(client, battery, battery.sensors[0].id, {})
+        response = _patch_automation(
+            client,
+            battery,
+            created["id"],
+            {"run-as": setup_roles_users["Test Prosumer User"], "run-as-me": True},
+        )
+    assert response.status_code == 422, response.json
+    assert "run-as cannot be combined with run-as-me" in json.dumps(
+        response.json["message"]
+    )
+
+
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_patch_automation_edit_with_a_new_run_user_is_checked_against_them(
+    app,
+    db,
+    add_battery_assets,
+    setup_roles_users,
+    requesting_user,
+):
+    """An edit that also hands the runs over is checked against the new run user, not against the one it replaces."""
+    battery = add_battery_assets["Test battery"]
+    with app.test_client() as client:
+        created = _post_forecast_automation(client, battery, battery.sensors[0].id, {})
+    automation = db.session.get(Automation, created["id"])
+    automation.execution_user_id = setup_roles_users["Test Dummy User"]
+    db.session.commit()
+    new_parameters = {"sensor": battery.sensors[1].id}
+
+    with app.test_client() as client:
+        response = _patch_automation(
+            client, battery, automation.id, {"parameters": new_parameters}
+        )
+    assert response.status_code == 403, response.json
+    assert response.json["reason"] == "run-user-lacks-access"
+
+    colleague_id = setup_roles_users["Test Prosumer User"]
+    with app.test_client() as client:
+        response = _patch_automation(
+            client,
+            battery,
+            automation.id,
+            {"parameters": new_parameters, "run-as": colleague_id},
+        )
+    assert response.status_code == 200, response.json
+    assert automation.parameters == new_parameters
+    assert automation.execution_user_id == colleague_id

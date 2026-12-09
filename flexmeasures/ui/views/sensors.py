@@ -1,18 +1,26 @@
 from datetime import timedelta
 
-from flask import current_app, request
+from flask import current_app, request, session
 from flask_classful import FlaskView, route
-from flask_security import login_required
+from flask_security import current_user, login_required
+from sqlalchemy import select
 from markupsafe import Markup
 from werkzeug.exceptions import Forbidden, NotFound
 from webargs.flaskparser import use_kwargs
 
 from flexmeasures.data import db
+from flexmeasures.data.models.charts.chart_types import (
+    DEFAULT_SENSOR_CHART_TYPE,
+    SENSOR_CHART_TYPE_REGISTRY,
+    SENSOR_CHART_TYPES,
+)
 from flexmeasures.data.schemas import StartEndTimeSchema
 from flexmeasures.data.services.automations import (
     describe_cronstr,
     get_automations_feeding_sensor,
 )
+from flexmeasures.data.models.data_sources import DataSource
+from flexmeasures.data.services.data_sources import first_source
 from flexmeasures.data.services.timerange import get_timerange
 from flexmeasures.data.services.sensors import flex_config_fields_left_without_sensor
 from flexmeasures import Sensor
@@ -101,6 +109,32 @@ def describe_fields_left_without_sensor(sensor: Sensor) -> tuple[str, Markup]:
     return confirm_note, toast
 
 
+def user_data_source_id() -> int | None:
+    """The data source that the current user's posted data is saved under (see get_or_create_source), if they have one yet."""
+    source = first_source(
+        select(DataSource).filter(
+            DataSource.type == "user", DataSource.user_id == current_user.id
+        )
+    )
+    return source.id if source else None
+
+
+def initial_chart_type(chart_types: list) -> str:
+    """The chart type the sensor page starts with: the one last chosen (as stored in the session), if it is among the given chart types.
+
+    A legacy name in the session (stored before the chart types had public names) is read as the public name it stands for.
+    Otherwise, the page starts with the default sensor chart type.
+
+    :param chart_types: the sensor chart types that apply to the sensor.
+    """
+    chart_type = SENSOR_CHART_TYPE_REGISTRY.public_name(
+        session.get("chart_type", DEFAULT_SENSOR_CHART_TYPE)
+    )
+    if chart_type in [chart_type.name for chart_type in chart_types]:
+        return chart_type
+    return DEFAULT_SENSOR_CHART_TYPE
+
+
 class SensorUI(FlaskView):
     """
     This view creates several new UI endpoints for viewing sensors.
@@ -138,9 +172,19 @@ class SensorUI(FlaskView):
         if can_trigger_forecasts:
             earliest, latest = get_timerange([sensor.id])
             has_enough_data = (latest - earliest) >= timedelta(days=2)
+        chart_types = [
+            chart_type
+            for chart_type in SENSOR_CHART_TYPES.values()
+            if chart_type.applies_to(sensor)
+        ]
         return render_flexmeasures_template(
             "sensors/index.html",
             sensor=sensor,
+            user_data_source_id=(
+                user_data_source_id() if can_create_children else None
+            ),
+            chart_types=chart_types,
+            chart_type=initial_chart_type(chart_types),
             user_can_update_sensor=user_can_update(sensor),
             user_can_delete_sensor=user_can_delete(sensor),
             user_can_delete_sensor_data=user_can_access(sensor, "delete-data"),

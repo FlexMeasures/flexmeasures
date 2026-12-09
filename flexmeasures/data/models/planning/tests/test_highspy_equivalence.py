@@ -106,6 +106,28 @@ def scenario_battery_with_prices():
     )
 
 
+def scenario_stock_delta_outrunning_the_battery():
+    """A battery whose stock delta outruns its power capacity in both directions, with a stock delta breach price.
+
+    Hours of heavy usage (0.8 MW against 0.5 MW of charging) alternate with hours of heavy gain,
+    so the slack is needed both to leave usage unserved and to leave gain unabsorbed.
+    Also exercises storage efficiency, since the slack enters the stock recursion before losses.
+    """
+    index = make_index()
+    prices = make_prices(index)
+    device_constraints = make_battery_constraints(storage_efficiency=0.99)
+    device_constraints["stock delta"] = [
+        -0.8 if (j // 6) % 2 == 0 else 0.8 for j in range(len(index))
+    ]
+    device_constraints["stock delta breach price"] = 1e4
+    return dict(
+        device_constraints=[device_constraints],
+        ems_constraints=initialize_df(COLUMNS, START, END, RESOLUTION),
+        commitments=[make_energy_commitment(index, prices)],
+        initial_stock=0.5,
+    )
+
+
 def scenario_battery_with_soc_targets():
     """A battery with a state of charge target halfway the schedule.
 
@@ -462,6 +484,7 @@ def scenario_tied_commitments():
     [
         scenario_battery_with_prices,
         scenario_battery_with_soc_targets,
+        scenario_stock_delta_outrunning_the_battery,
         scenario_battery_with_site_capacity_and_breach_prices,
         scenario_two_devices_with_stock_commitment,
         scenario_one_way_consumer,
@@ -502,6 +525,32 @@ def test_highspy_matches_pyomo(app, make_scenario):
         assert model_h.commitment_costs[c] == pytest.approx(
             model_p.commitment_costs[c], abs=1e-5
         )
+
+
+def test_highspy_matches_pyomo_on_the_stock_delta_slack(app):
+    """Both backends leave the same part of an outrunning stock delta unapplied, and only as much as needed."""
+    _, _, results_p, model_p = run_with_solver(
+        app, "appsi_highs", scenario_stock_delta_outrunning_the_battery
+    )
+    _, _, results_h, model_h = run_with_solver(
+        app, "highspy", scenario_stock_delta_outrunning_the_battery
+    )
+    assert results_p.solver.termination_condition == "optimal"
+    assert results_h.solver.termination_condition == "optimal"
+
+    assert list(model_p.sd) == list(model_h.sd) == [0]
+    slack_p = np.array([model_p.stock_delta_slack[0, j].value for j in model_p.j])
+    slack_h = np.array([model_h.stock_delta_slack[0, j].value for j in model_h.j])
+    np.testing.assert_allclose(slack_p, slack_h, atol=1e-5)
+
+    # Usage left unserved in the usage hours, gain left unabsorbed in the gain hours,
+    # and never more than the stock delta itself.
+    delta = scenario_stock_delta_outrunning_the_battery()["device_constraints"][0][
+        "stock delta"
+    ].to_numpy()
+    assert (slack_p * delta <= 1e-9).all()
+    assert (np.abs(slack_p) <= np.abs(delta) + 1e-9).all()
+    assert slack_p.max() > 0 and slack_p.min() < 0
 
 
 def test_highspy_matches_pyomo_when_infeasible(app):

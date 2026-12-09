@@ -72,6 +72,9 @@ class Config(object):
     SECURITY_RESET_PASSWORD_TEMPLATE: str = "admin/reset_password.html"
     SECURITY_TOKEN_AUTHENTICATION_HEADER: str = "Authorization"
     SECURITY_TOKEN_MAX_AGE: int = 60 * 60 * 6  # six hours
+    FLEXMEASURES_REFRESH_TOKEN_FAMILY_LIMIT: int = 1000
+    # Seconds after a rotation in which the previous refresh token is accepted once more (0 disables this)
+    FLEXMEASURES_REFRESH_TOKEN_REUSE_GRACE_PERIOD: int = 60
     # Browser cookies for UI sessions: not sent along with requests that other sites start (SameSite),
     # not readable by scripts (HttpOnly), and "remember me" lasts two weeks rather than Flask-Login's year.
     # Unless set by the host, they are Secure (HTTPS only) when FLEXMEASURES_FORCE_HTTPS is on (see resolve_cookie_security).
@@ -162,6 +165,12 @@ class Config(object):
     # and the first month when the domain was under the current owner's administration
     FLEXMEASURES_HOSTS_AND_AUTH_START: dict[str, str] = {"flexmeasures.io": "2021-01"}
     FLEXMEASURES_PLUGINS: list[str] | str = []  # str will be checked for commas
+    # Dotted import paths of callables to notify when a run of an automation flagged as critical fails.
+    # See flexmeasures.data.services.automation_failure_hooks.
+    # A plugin can register hooks instead, through its __automation_failure_hooks__.
+    FLEXMEASURES_CRITICAL_AUTOMATION_FAILURE_HOOKS: list[str] | str = (
+        []
+    )  # str will be checked for commas
     FLEXMEASURES_PROFILE_REQUESTS: bool = False
     FLEXMEASURES_PROFILER_CONFIG: dict = dict(
         async_mode="disabled",
@@ -204,6 +213,9 @@ class Config(object):
     )  # up to 3MB are allowed per request
     # Flask's limit on the body of any request (MAX_CONTENT_LENGTH) is not set here:
     # unless the host sets it, it is FLEXMEASURES_MAX_SENSOR_DATA_INGESTION_BYTES (see resolve_max_content_length).
+    FLEXMEASURES_MAX_REPEATED_SENSOR_VALUES: int | None = (
+        100_000  # values that one request to repeat sensor data may expand to, such as a year of 15-minute values (about 35,000)
+    )
     FLEXMEASURES_TASK_CHECK_AUTH_TOKEN: str | None = None
     FLEXMEASURES_REDIS_URL: str = "localhost"
     FLEXMEASURES_REDIS_PORT: int = 6379
@@ -226,6 +238,17 @@ class Config(object):
         "forecasting": timedelta(hours=1),
         "reporting": timedelta(minutes=15),
         "ingestion": timedelta(minutes=1),
+    }
+    # How long to keep the records of automation runs, per automation type ("default" for types not named), or one timedelta for all types.
+    # None keeps them forever. `flexmeasures jobs run-automations` deletes older runs once an hour.
+    FLEXMEASURES_AUTOMATION_DBLOGS_TTL: (
+        dict[str, timedelta | None] | timedelta | None
+    ) = {
+        "default": timedelta(days=60),
+        "scheduling": timedelta(days=90),
+        "forecasting": timedelta(days=60),
+        "reporting": timedelta(days=60),
+        "ingestion": timedelta(days=14),
     }
     # Failed attempts to authenticate (wrong password or two-factor code) allowed per email address and client address (see flexmeasures.auth.login_throttling)
     FLEXMEASURES_AUTHENTICATION_FAILURE_LIMIT: str = "10 per 15 minutes"

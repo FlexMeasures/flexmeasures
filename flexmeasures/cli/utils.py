@@ -18,6 +18,10 @@ from click_default_group import DefaultGroup
 from marshmallow import fields
 
 from flexmeasures.data.schemas.utils import MarshmallowClickMixin
+from flexmeasures.data.services.plan_quotas import (
+    PLAN_QUOTA_CHANGE_EFFECT,
+    PlanQuotaExceeded,
+)
 from flexmeasures.utils.time_utils import get_most_recent_hour, get_timezone
 from flexmeasures.utils.validation_utils import (
     validate_color_hex,
@@ -38,6 +42,19 @@ class MsgStyle(object):
     SUCCESS: dict[str, Any] = {"fg": "green"}
     WARN: dict[str, Any] = {"fg": "yellow"}
     ERROR: dict[str, Any] = {"fg": "red"}
+
+
+def warn_plan_quota_restrictions(*, editing: bool) -> None:
+    """Explain the effect of assigning or tightening a plan's quotas."""
+    prefix = (
+        "Tightening this plan affects organisations already on it immediately."
+        if editing
+        else "Assigning this plan can put an organisation at or above its quotas."
+    )
+    click.secho(
+        f"Warning: {prefix} {PLAN_QUOTA_CHANGE_EFFECT}",
+        **MsgStyle.WARN,
+    )
 
 
 class LogsClickExceptions:
@@ -79,6 +96,10 @@ class LogsClickExceptions:
     def invoke(self, ctx: click.Context):
         try:
             return super().invoke(ctx)  # type: ignore[misc]
+        except PlanQuotaExceeded as exc:
+            error = click.ClickException(str(exc))
+            self._log_click_exception(ctx, error)
+            raise error from exc
         except click.ClickException as exc:
             self._log_click_exception(ctx, exc)
             raise
@@ -285,6 +306,26 @@ def validate_unique(ctx, param, value):
     return value
 
 
+def assemble_automation_dependencies(
+    depends_on: tuple, allow_failure_of: tuple
+) -> list[dict[str, Any]]:
+    """Combine the automations given with --depends-on and --allow-failure-of into the dependencies an automation is given.
+
+    :raises click.UsageError: if --allow-failure-of names an automation that --depends-on does not.
+    """
+    upstream_ids = {upstream.id for upstream in depends_on}
+    stray_ids = sorted({upstream.id for upstream in allow_failure_of} - upstream_ids)
+    if stray_ids:
+        raise click.UsageError(
+            f"--allow-failure-of names {'automation' if len(stray_ids) == 1 else 'automations'} {', '.join(map(str, stray_ids))}, which --depends-on does not."
+        )
+    allowed_ids = {upstream.id for upstream in allow_failure_of}
+    return [
+        {"upstream": upstream, "allow_failure": upstream.id in allowed_ids}
+        for upstream in depends_on
+    ]
+
+
 def abort(message: str):
     click.secho(message, **MsgStyle.ERROR)
     raise click.Abort()
@@ -462,7 +503,8 @@ class NestedDictParamType(click.ParamType):
 
     Accepts both JSON double-quoted syntax (``{"key": "value"}``) and Python-literal
     single-quoted syntax (``{'key': 'value'}``).  Used for CLI options whose Marshmallow
-    field type is ``fields.List(fields.Nested(...))``.
+    field type is ``fields.List(fields.Nested(...))`` (one dict per occurrence) or
+    ``fields.Dict`` (a single dict).
     """
 
     name = "DICT"
@@ -471,16 +513,25 @@ class NestedDictParamType(click.ParamType):
         if isinstance(value, dict):
             return value
         try:
-            return json.loads(value)
+            parsed = json.loads(value)
         except json.JSONDecodeError:
             try:
-                return ast.literal_eval(value)
+                parsed = ast.literal_eval(value)
             except (ValueError, SyntaxError):
                 self.fail(
                     f"Cannot parse as a JSON object or Python-literal dict: {value!r}",
                     param,
                     ctx,
                 )
+        # A parsable non-object (e.g. a list or a number) would otherwise travel on,
+        # only to be rejected further downstream by Marshmallow with "Not a valid mapping type".
+        if not isinstance(parsed, dict):
+            self.fail(
+                f'Expected a mapping such as \'{{"key": "value"}}\', but got {type(parsed).__name__}: {value!r}',
+                param,
+                ctx,
+            )
+        return parsed
 
 
 class JSONOrFile(click.ParamType):
@@ -605,6 +656,9 @@ def add_cli_options_from_schema(
                     kwargs["type"] = NestedDictParamType()
                 else:
                     kwargs["type"] = str
+            elif isinstance(field, fields.Dict):
+                # The value is a single dict string; parse it at the Click level.
+                kwargs["type"] = NestedDictParamType()
 
             command = click.option(*options, **kwargs)(command)
 

@@ -18,7 +18,10 @@ from flexmeasures.data import db
 from flexmeasures.data.models.automations import Automation, AutomationRun
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.models.user import Role, User
-from flexmeasures.data.services.automations import AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS
+from flexmeasures.data.services.automations import (
+    AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS,
+    DIRECT_RUN_OF,
+)
 from flexmeasures.utils.time_utils import server_now
 
 EXECUTION_FAILED = "execution failed"
@@ -97,11 +100,13 @@ def _dispatch_failed_for_good(now: datetime):
     """Return the criterion for a run whose dispatch did not finish and will not be attempted again.
 
     No runner may hold a live claim on it, or it is still being dispatched.
+    A run waiting for the runs of other automations has not been dispatched yet, so it has not failed.
     Only a forecast run is dispatched again, until its attempts are used up (see `get_dispatchable_automation_runs`),
     so a run of any other type has failed for good after its first attempt.
     """
     return and_(
         AutomationRun.dispatch_completed_at.is_(None),
+        AutomationRun.dispatch_state != "waiting",
         or_(
             AutomationRun.claim_owner.is_(None),
             AutomationRun.claim_expires_at.is_(None),
@@ -116,6 +121,27 @@ def _dispatch_failed_for_good(now: datetime):
     )
 
 
+def unalerted_failure_criterion(stuck_after: timedelta, now: datetime):
+    """Return the criterion for a run that failed and was not reported yet, whether or not its automation is monitored.
+
+    A run failed when its execution failed, when its execution has been running for longer than ``stuck_after``,
+    or when its dispatch failed and will not be attempted again.
+    Pruning old runs (see `flexmeasures.data.services.automation_pruning`) uses it too, so that no failure is deleted before the monitor reported it.
+    A direct run of a job is never reported, as whoever performs it sees how it goes (see `direct_run_of_automation_job`),
+    so it is left out here, and pruned like any other run.
+    """
+    execution_failed = AutomationRun.execution_state == "failed"
+    stuck = and_(
+        AutomationRun.execution_state == "running",
+        AutomationRun.execution_started_at <= now - stuck_after,
+    )
+    return and_(
+        AutomationRun.alerted_at.is_(None),
+        ~AutomationRun.plan.has_key(DIRECT_RUN_OF),
+        or_(execution_failed, stuck, _dispatch_failed_for_good(now)),
+    )
+
+
 def get_unalerted_failed_automation_runs(
     stuck_after: timedelta,
     now: datetime | None = None,
@@ -126,6 +152,7 @@ def get_unalerted_failed_automation_runs(
     or when its dispatch failed and will not be attempted again.
     This holds for every automation type, although only the types that record their execution can fail on it.
     Runs of an automation that opted out of monitoring are left out, and stay unreported until it opts back in.
+    So are direct runs of a job, as whoever performs one sees how it goes.
 
     :param stuck_after: How long a run may execute before it counts as stuck.
     :param now:         The moment to judge by, which defaults to the server's current time.
@@ -133,18 +160,12 @@ def get_unalerted_failed_automation_runs(
     if now is None:
         now = server_now()
     now = now.astimezone(timezone.utc)
-    execution_failed = AutomationRun.execution_state == "failed"
-    stuck = and_(
-        AutomationRun.execution_state == "running",
-        AutomationRun.execution_started_at <= now - stuck_after,
-    )
     runs = db.session.scalars(
         select(AutomationRun)
         .join(AutomationRun.automation)
         .where(
             Automation.monitored.is_(True),
-            AutomationRun.alerted_at.is_(None),
-            or_(execution_failed, stuck, _dispatch_failed_for_good(now)),
+            unalerted_failure_criterion(stuck_after, now),
         )
         .options(
             selectinload(AutomationRun.automation)
