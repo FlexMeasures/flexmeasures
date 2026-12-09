@@ -8,6 +8,9 @@ import pytest
 
 from flexmeasures.data.models.planning.storage import StorageScheduler
 
+#: Every test runs under each solver backend (see conftest).
+RUN_UNDER_EACH_SOLVER = True
+
 HARD = StorageScheduler.HARD_KINK_PRICE
 TOLERANCE = 1e-9
 CHARGER = [(0.0, 0.0), (1.4, 7.4), (9.0, 11.0)]

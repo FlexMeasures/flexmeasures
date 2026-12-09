@@ -21,6 +21,9 @@ from flexmeasures.data.models.planning.storage import StorageScheduler
 from flexmeasures.data.models.planning.tests.test_reaction import START
 from flexmeasures.data.models.planning.tests.test_response_curve import evaluate
 
+#: Every test runs under each solver backend (see conftest).
+RUN_UNDER_EACH_SOLVER = True
+
 #: Write each case's numbers as a JSON line to this file, if set (for the comparison in the spike's notes).
 RESULTS_FILE = os.environ.get("CURVE_ENERGY_VALUE_RESULTS")
 
