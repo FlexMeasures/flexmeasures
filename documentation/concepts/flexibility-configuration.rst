@@ -600,7 +600,11 @@ A member the client does not control counts at its plan.
 What the cap leaves of the deviation passes to the devices after it, like anything a device does not absorb;
 so with a charger and a battery behind a feeder, and a PV panel outside it, extra sun the feeder cannot take is curtailed.
 A device held from moving (by its own mode policy, say) leaves the group's room to the devices after it.
-A breach-priced group limit is kept like a hard one; to cross it, the client needs a new schedule.
+Where a breach-priced limit narrows the range, the group also gets its ``hard-range`` (from its ``power-capacity``),
+and a ``curve`` of how far the group's flow pays to deviate per deviation of the uncontrolled power, as ``[deviation, group deviation]`` pairs (read like a device's curve).
+The client keeps the group within its range, widened towards its hard range as far as the curve goes at the deviation it sees:
+the group gives way where breaching its limit costs less than what the connection would cost otherwise (an export the site cannot take, say), and holds elsewhere.
+The curve counts each device's value of energy and the breach price, and walks the chain as the client does; it is sampled finely, so a jump shows as a steep step.
 Against the cost of these commitments stands what the energy is worth to the device itself, its marginal value:
 a device without a stock, such as a PV panel, values its power at nothing, as the plan does;
 a device with a stock values a kWh more (or less) by the best trade the plan leaves it with another slot, such as charging less later, or discharging more later,

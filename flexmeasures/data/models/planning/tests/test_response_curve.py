@@ -825,3 +825,84 @@ def test_a_jump_repeats_its_deviation_exactly(ranges, p, planned, kinks):
         [list(point) for point in zip(deviations, powers)], tolerance=0
     ):
         assert any(lo - 1e-12 <= low and high <= hi + 1e-12 for lo, hi in ranges)
+
+
+def _group_room(
+    group: dict, deviation: float, with_curve: bool = True
+) -> tuple[float, float]:
+    """The range a client keeps a group within at a deviation of the uncontrolled power: its breach-priced range, widened up to its hard range as far as its curve pays to go."""
+    from flexmeasures.data.models.planning.utils import evaluate_curve
+
+    low, high = group["range"]
+    if with_curve and "curve" in group:
+        move = evaluate_curve(group["curve"], deviation)
+        hard_low, hard_high = group["hard-range"]
+        high = min(hard_high, max(high, move))
+        low = max(hard_low, min(low, move))
+    return low, high
+
+
+@pytest.mark.parametrize(
+    "site_power_capacity, load_kw, gives_way",
+    [("100 kW", [-2, 6], False), ("1 kW", [-2, 0.5], True)],
+    ids=["breach-dearer", "breach-cheaper"],
+)
+def test_a_breach_priced_group_gets_a_curve_and_gives_way_only_where_that_pays(
+    app, db, site_power_capacity, load_kw, gives_way
+):
+    """A battery behind a feeder with a breach-priced 3 kW consumption limit stores the 2 kW surplus sun; 5 kW more sun comes.
+
+    The feeder is served with its breach-priced range (1 kW up), its hard range, and a curve of how far it pays to go past the range per deviation.
+    With room to export (a 100 kW connection), breaching the feeder costs more than exporting, so the curve stays within the range and the feeder holds.
+    Behind a 1 kW connection, exporting more is not possible, so the curve takes the feeder past its limit, and a client following it gives way:
+    capping the battery at the breach-priced range instead would push the site past its hard capacity.
+    """
+    from flexmeasures.data.models.planning.tests.test_reaction import (
+        _battery_flex_model,
+        _build_site,
+        _compute_reaction,
+    )
+
+    site, battery_power, load_sensor, price_fields, end = _build_site(
+        db,
+        site_name=f"Response curve (breach-priced feeder, {site_power_capacity})",
+        consumption_prices=[60, 50],
+        production_prices=[5, 5],
+        load_kw=load_kw,
+        n_hours=2,
+    )
+    feeder = _feeder(db, site)
+    data = _compute_reaction(
+        site,
+        battery_power,
+        load_sensor,
+        price_fields,
+        end,
+        site_power_capacity=site_power_capacity,
+        flex_model=[
+            _battery_flex_model(
+                battery_power, group={"sensor": feeder.id}, **{"soc-at-start": "0 MWh"}
+            ),
+            {
+                "sensor": feeder.id,
+                "power-capacity": "100 kW",
+                "consumption-capacity": "3 kW",
+            },
+        ],
+    )[battery_power.id]["data"]
+    rule = data.iloc[0]
+    (group,) = rule["groups"]
+    assert group["range"][1] == pytest.approx(0.003 - group["reference"], abs=1e-9)
+    assert group["hard-range"][1] == pytest.approx(0.1 - group["reference"], abs=1e-9)
+    assert "curve" in group
+    deviation = -0.005
+    setpoint = evaluate(rule["curve"], deviation)
+    _, high = _group_room(group, deviation)
+    capped = min(setpoint, rule["p"] + high)
+    if gives_way:
+        # The feeder gives way: the battery takes the sun the connection cannot export.
+        assert capped > 0.003 + 1e-6
+        _, soft_high = _group_room(group, deviation, with_curve=False)
+        assert min(setpoint, rule["p"] + soft_high) == pytest.approx(0.003, abs=1e-9)
+    else:
+        assert capped == pytest.approx(0.003, abs=1e-9)

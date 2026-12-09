@@ -235,14 +235,27 @@ def _build_reaction_response(  # noqa: C901
             ]
             if sign < 0:
                 sides = sides[::-1]
-            result.append(
-                {
-                    "group": group["group"],
-                    "members": list(group["members"]),
-                    "reference": reference,
-                    "range": sides,
-                }
-            )
+            served = {
+                "group": group["group"],
+                "members": list(group["members"]),
+                "reference": reference,
+                "range": sides,
+            }
+            if group.get("hard-range") is not None:
+                # A breach-priced limit: the hard range, and how far the group pays to go past the range per deviation of the uncontrolled power.
+                hard = [
+                    None if side is None else convert([side], slot)[0]
+                    for side in group["hard-range"]
+                ]
+                deviations = convert([point[0] for point in group["curve"]], slot)
+                moves = convert([point[1] for point in group["curve"]], slot)
+                curve = [list(point) for point in zip(deviations, moves)]
+                if sign < 0:
+                    hard = hard[::-1]
+                    curve = curve[::-1]
+                served["hard-range"] = hard
+                served["curve"] = curve
+            result.append(served)
         return result
 
     response_objects = []

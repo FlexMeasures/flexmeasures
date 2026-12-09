@@ -1396,6 +1396,21 @@ def make_schedule(  # noqa: C901
                                     float(side) if math.isfinite(side) else None
                                     for side in group["range"]
                                 ],
+                                # A breach-priced limit: the hard range next to it, and how far the group pays to go past it per deviation.
+                                **(
+                                    {
+                                        "hard-range": [
+                                            float(side) if math.isfinite(side) else None
+                                            for side in group["hard-range"]
+                                        ],
+                                        "curve": [
+                                            [float(x), float(y)]
+                                            for x, y in group.get("curve", [])
+                                        ],
+                                    }
+                                    if "hard-range" in group
+                                    else {}
+                                ),
                             }
                             for group in (groups or [])
                         ]
