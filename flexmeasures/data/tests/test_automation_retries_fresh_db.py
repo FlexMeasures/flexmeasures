@@ -410,6 +410,49 @@ def test_a_run_waiting_for_a_retry_is_not_reported_by_the_monitor(
     assert run.id not in {failed.run.id for failed in failed_runs}
 
 
+def test_two_runners_ticking_at_once_queue_a_retry_only_once(
+    app, fresh_db, retried_forecast_automation, first_cycle_fails_once
+):
+    """A runner that finds a retry already claimed by another runner ticking at the same time leaves it alone.
+
+    Both runners read the job as failed and due; the one that comes second must neither queue it again nor end the run's retries.
+    """
+    from sqlalchemy import update
+
+    from flexmeasures.data.services.automations import _requeue_due_jobs
+
+    _run_automations(app)
+    run = fresh_db.session.scalars(select(AutomationRun)).one()
+    jobs = _intents(run)
+    first_cycle = sorted(key for key in jobs if key.startswith("cycle"))[0]
+    _perform(app, jobs[first_cycle])
+    fresh_db.session.refresh(run)
+    assert jobs[first_cycle].status == "failed"
+
+    # The other runner queues the retry, after this runner read the job as still failed.
+    with fresh_db.engine.begin() as connection:
+        connection.execute(
+            update(AutomationRunJob)
+            .where(AutomationRunJob.id == jobs[first_cycle].id)
+            .values(status="queued", retry_count=1, retry_due_at=None)
+        )
+    queue = app.queues[jobs[first_cycle].queue]
+    queue.failed_job_registry.requeue(jobs[first_cycle].rq_job_id)
+    # `_perform` leaves a job's ID in its queue, so count what this runner adds to it.
+    n_listed = queue.job_ids.count(jobs[first_cycle].rq_job_id)
+
+    n_requeued = _requeue_due_jobs(run, DUE_AT + timedelta(minutes=10))
+    fresh_db.session.commit()
+
+    assert n_requeued == 0
+    fresh_db.session.refresh(run)
+    fresh_db.session.refresh(jobs[first_cycle])
+    assert run.execution_state == "running"
+    assert jobs[first_cycle].status == "queued"
+    assert jobs[first_cycle].retry_count == 1
+    assert queue.job_ids.count(jobs[first_cycle].rq_job_id) == n_listed
+
+
 def test_an_automation_can_set_how_often_and_how_far_apart_its_dispatch_is_retried(
     app,
     fresh_db,

@@ -1271,20 +1271,48 @@ def _mark_job_retried(job: AutomationRunJob) -> None:
     job.run.execution_state = "running"
 
 
+def _claim_job_retry(job: AutomationRunJob) -> bool:
+    """Claim the retry of a failed job of a run, so that of two runners ticking at once, only one queues it again (not committed yet).
+
+    The database decides which runner wins, as it does for dispatch (see `claim_existing_automation_run`):
+    the update only matches the job as this runner read it, still failed, waiting for a retry, and retried as often as it was then.
+    A second runner's update waits for the first one's to be committed, and then matches nothing.
+    The row stays locked until the claim is committed or rolled back, so a runner that fails to queue the job leaves it up for a retry.
+
+    :returns: whether this runner claimed the retry.
+    """
+    claimed = db.session.execute(
+        update(AutomationRunJob)
+        .where(
+            AutomationRunJob.id == job.id,
+            AutomationRunJob.status == "failed",
+            AutomationRunJob.retry_due_at.is_not(None),
+            AutomationRunJob.retry_count == job.retry_count,
+        )
+        .values(status="queued")
+        .execution_options(synchronize_session=False)
+    )
+    return claimed.rowcount == 1
+
+
 def _requeue_failed_job(
     job: AutomationRunJob, dependents: list[AutomationRunJob]
-) -> None:
+) -> bool:
     """Queue a failed job of a run again, under the job ID it had, and let the failed jobs waiting for it wait for it again.
 
     Each job keeps its arguments, so it computes what it was planned to compute.
     The jobs waiting for it go back to RQ's deferred registry, rather than into the queue,
     because RQ still knows they depend on this job, and queues them itself once it succeeds.
     Queueing them here, too, would run them twice.
+    Nothing is queued if another runner claimed the retry first (see `_claim_job_retry`).
 
     :param dependents:          the failed jobs of the run that wait for this job, directly or through one another.
+    :returns:                   whether this runner queued the job again.
     :raises NoSuchJobError:     if one of the jobs has left Redis since.
     :raises InvalidJobOperation: if the job is not listed as failed in Redis.
     """
+    if not _claim_job_retry(job):
+        return False
     rq_job = _fetch_rq_job(job)
     rq_dependents = [_fetch_rq_job(dependent) for dependent in dependents]
     queue = current_app.queues[job.queue]
@@ -1301,6 +1329,7 @@ def _requeue_failed_job(
     queue.failed_job_registry.requeue(rq_job)
     for retried in (job, *dependents):
         _mark_job_retried(retried)
+    return True
 
 
 def _failed_dependents(
@@ -1348,12 +1377,19 @@ def _requeue_due_jobs(run: AutomationRun, now: datetime) -> int:
             continue
         dependents = _failed_dependents(run, {job.logical_job_key}, retried)
         try:
-            _requeue_failed_job(job, dependents)
+            requeued = _requeue_failed_job(job, dependents)
         except (NoSuchJobError, InvalidJobOperation) as exc:
+            # Undo the claim on the job, which was not queued again after all.
+            db.session.rollback()
             run.last_error_type = exc.__class__.__name__
             run.last_error_message = f"Job {job.rq_job_id} could not be retried, as it is no longer listed as failed in its queue."
             _end_job_retries(run, now)
             return n_requeued
+        if not requeued:
+            # Another runner queued it again, and reports that; read the job anew, as this runner's copy is out of date.
+            db.session.expire(job)
+            retried.add(job.logical_job_key)
+            continue
         # Record each job as soon as it is back in Redis, so that a later failure does not lose what this one did.
         db.session.commit()
         retried.update(

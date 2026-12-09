@@ -526,6 +526,7 @@ queues a failed scheduling job again at least 10 minutes after it failed, and on
   and running them twice may not be safe.
 
 The runner (``flexmeasures jobs run-automations``) queues the retries on its tick, and a job that succeeds queues the jobs that waited for it right away.
+Several runners may tick at once: each retry is claimed in the database first, so only one of them queues it.
 So a retry is queued on the first tick once its delay has passed: with the runner ticking every minute, a ``PT10M`` retry comes 10 to 11 minutes after the failure, never sooner.
 
 Each automation has four settings for this, in the API, in ``flexmeasures add automation`` and ``flexmeasures edit automation``, and on the Automations page, under *Retries*:
