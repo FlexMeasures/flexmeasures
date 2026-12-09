@@ -65,7 +65,7 @@ from flexmeasures.utils.unit_utils import (
     is_currency_unit,
     is_energy_unit,
 )
-from flexmeasures.data.schemas.attributes import JSON
+from flexmeasures.data.schemas.attributes import JSON, validate_special_attributes
 from flexmeasures.data.schemas.times import (
     DurationField,
     AwareDateTimeField,
@@ -268,7 +268,14 @@ class SensorSchemaMixin(Schema):
                 "which controls whether off-clock datetimes are floored to a "
                 "non-instantaneous sensor's resolution, and `frequency`, which "
                 "rounds incoming instantaneous measurements to a configured "
-                "Pandas frequency."
+                "Pandas frequency. `cell-method` (`sum`, `mean`, `maximum`, "
+                "`minimum` or `point`, after the cell methods of the CF conventions) "
+                "says how each value relates to its interval, which decides how data "
+                "posted at another resolution is resampled: changes over the interval "
+                "(`sum`) are split and summed, levels, flows and prices (`mean`, the "
+                "default) are repeated and averaged, bounds (`maximum`, `minimum`) are "
+                "repeated and aggregated by maximum or minimum, and instants (`point`) "
+                "are repeated and the last value per interval is kept."
             ),
             example='{"consumption_is_positive": true, "floor_datetimes_to_resolution": true}',
         ),
@@ -278,6 +285,13 @@ class SensorSchemaMixin(Schema):
     def validate_unit(self, unit: str, **kwargs):
         if not is_valid_unit(unit):
             raise ValidationError(f"Unit '{unit}' cannot be handled.")
+
+    @validates("attributes")
+    def validate_attributes(self, attributes, **kwargs):
+        """Validate the attributes with a special meaning, such as `cell-method`."""
+        if isinstance(attributes, dict):
+            for key, value in attributes.items():
+                validate_special_attributes(key, value)
 
     @pre_load
     def set_default_timezone(self, data, **kwargs):
@@ -1065,7 +1079,7 @@ class SensorDataFileSchema(SensorDataFileDescriptionSchema):
         belief_time_measured_instantly = fields.pop("belief_time_measured_instantly")
         belief_time = fields.pop("prior", None)
         if belief_time is None and not belief_time_measured_instantly:
-            belief_time = pd.Timestamp.utcnow()
+            belief_time = pd.Timestamp.now("UTC")
 
         errors = {}
         for i, file in enumerate(files):

@@ -43,17 +43,19 @@
                     </div>
                 </div>
             </div>
-            <div id="chart-type-picker" class="leftside-dropdown dropdown mt-3" style="display: none">
+            {# The chart types listed in the registry of asset chart types (flexmeasures/data/models/charts/chart_types.py) that apply to this asset; the picker shows when there is a choice. #}
+            <div id="chart-type-picker" class="leftside-dropdown dropdown mt-3" style="display: {{ 'block' if chart_types | length > 1 else 'none' }}">
                 <button class="btn dropdown-toggle" type="button" id="chartTypeDropdown" data-bs-toggle="dropdown"
                     aria-haspopup="true" aria-expanded="false">
                     Select chart
                 </button>
                 <ul class="dropdown-menu center-aligned" aria-labelledby="chartTypeDropdown">
-                    <li><a class="dropdown-item" href="#" data-chart-type="chart_for_multiple_sensors">Default</a></li>
+                    {% for chart_type in chart_types %}
                     <li>
                         <a class="dropdown-item d-flex align-items-center" href="#"
-                            data-chart-type="chart_for_chargepoint_sessions">
-                            <span>Charge Points</span>
+                            data-chart-type="{{ chart_type.name }}">
+                            <span>{{ chart_type.label }}</span>
+                            {% if chart_type.name == "charge-point-sessions" %}
                             <i class="bi bi-info-circle" style="margin-left: 8px;" tabindex="0" data-bs-toggle="tooltip"
                                 data-bs-placement="right" data-bs-html="true" title="<div style='max-width: 300px;'>
                              <strong>This chart shows charge hub patterns.
@@ -71,8 +73,10 @@
                              <small>Marks the actual charging period, when energy is being delivered to the EV.</small>
                            </div>">
                             </i>
+                            {% endif %}
                         </a>
                     </li>
+                    {% endfor %}
                 </ul>
             </div>
 
@@ -204,7 +208,7 @@
                 document.querySelectorAll("[data-chart-type]").forEach((el) => {
                     el.addEventListener("click", (e) => {
                         const chartType = el.getAttribute("data-chart-type");
-                        if (chartType === "chart_for_chargepoint_sessions") {
+                        if (chartType === "charge-point-sessions") {
                             note.style.display = "block";
                         } else {
                             note.style.display = "none";
@@ -278,6 +282,13 @@
                             </button>
 
                             <div id="graphList" class="row"></div>
+                            {% if asset.sensors_to_show is not none %}
+                            <button type="button" id="useSuggestedGraphsBtn"
+                                class="btn btn-link btn-sm p-0 mt-2 text-secondary text-decoration-none small opacity-75"
+                                title="Forget the chosen graphs, so this asset shows suggested graphs again">
+                                Use suggested graphs
+                            </button>
+                            {% endif %}
                         </div>
 
                         <div class="col">
@@ -428,7 +439,11 @@
         const unitsSelect = document.getElementById("unitsSelect");
         const searchInput = document.getElementById("searchInput");
 
-        let sensorsToShow = {{ asset.sensors_to_show | tojson }};
+        // An asset without sensors_to_show (null) shows suggested graphs, so the editor starts from those.
+        // They are only saved once the user edits them; an empty list (no graphs) is a choice of its own.
+        const storedSensorsToShow = {{ asset.sensors_to_show | tojson }};
+        let graphsAreSuggested = storedSensorsToShow === null;
+        let sensorsToShow = graphsAreSuggested ? {{ asset.suggested_sensors_to_show() | tojson }} : storedSensorsToShow;
         const newFormat = sensorsToShowFormatter(sensorsToShow);
 
         let cachedFilteredSensors = []; // keeps track of the filtered sensors
@@ -449,7 +464,13 @@
 
         // getSensorToShow / setSensorToShow: Manages the 'sensors_to_show' graph data array.
         // Changing it triggers `renderGraphCards` which redraws all graph cards in the modal UI.
-        const [getSensorToShow, setSensorToShow] = createReactiveState(newFormat, renderGraphCards);
+        const [getSensorToShow, setSensorToShowState] = createReactiveState(newFormat, renderGraphCards);
+
+        // Every change to the graphs goes through here, so once the user edits suggested graphs, they are theirs to save.
+        function setSensorToShow(newSensorsToShow) {
+            graphsAreSuggested = false;
+            setSensorToShowState(newSensorsToShow);
+        }
 
         // editingIndex: Tracks the index of the graph whose title is actively being edited inline.
         const [editingIndex, setEditingIndex] = createReactiveState(null, () => { });
@@ -512,8 +533,36 @@
                 );
                 return;
             }
+            if (graphsAreSuggested) {
+                showToast("Nothing to save: these graphs are suggested. Edit them to choose the graphs of this asset.", "info");
+                return;
+            }
             await updateAssetSensorsToShow();
         };
+        // Only rendered once graphs have been chosen: unsets sensors_to_show, so the asset shows suggested graphs again.
+        const useSuggestedGraphsBtn = document.getElementById("useSuggestedGraphsBtn");
+        if (useSuggestedGraphsBtn) {
+            useSuggestedGraphsBtn.onclick = async function () {
+                if (!confirm("Forget the chosen graphs, and show suggested graphs for this asset?")) {
+                    return;
+                }
+                const response = await fetch(apiBasePath + "/api/v3_0/assets/{{ asset.id }}", {
+                    method: "PATCH",
+                    headers: {
+                        "Content-Type": "application/json",
+                    },
+                    body: JSON.stringify({ sensors_to_show: null }),
+                });
+                if (!response.ok) {
+                    const errorData = await response.json();
+                    const errorMessage = errorData?.message?.json || errorData?.error || response.statusText;
+                    showToast(`Failed to update the asset: ${errorMessage}`, "error");
+                    return;
+                }
+                // Reload, so the page and this dialogue start from the suggested graphs.
+                window.location.reload();
+            };
+        }
         addPlotBtn.onclick = async function () {
             if (activeCard()) {
                 const index = parseInt(activeCard().id.split("_")[1]);
@@ -1162,6 +1211,17 @@
             setSensorToShow(sensorsToShow);
         }
 
+        // Marks the graphs as suggested, while no graphs have been chosen for the asset.
+        function suggestedGraphsNote() {
+            const note = document.createElement("div");
+            note.id = "suggestedGraphsNote";
+            note.className = "alert alert-info mt-2";
+            note.setAttribute("role", "status");
+            note.textContent = "Suggested graphs: no graphs have been chosen for this asset yet, so these are suggested. "
+                + "Edit them and save to keep your choice (removing every graph and saving shows no graphs).";
+            return note;
+        }
+
         // Function to render the graph cards
         async function renderGraphCards() {
             if (!hasInitialized) {
@@ -1174,6 +1234,10 @@
             unavailableReferenceCount = 0;
             const oldSensorsToShow = getSensorToShow();
             const newSensorsToShow = [];
+
+            if (graphsAreSuggested) {
+                graphList.appendChild(suggestedGraphsNote());
+            }
 
             if (oldSensorsToShow.length === 0) {
                 return;
@@ -1545,30 +1609,7 @@
             return { plotIndex: -1, isSensors: false }; // Return -1 if not found
         }
 
-        async function showAssetChartSelection() {
-            let asset = await getAsset("{{ asset.id }}", false)
-            // Without the asset there are no chargepoints to offer a chart for,
-            // and the rest of the page should still load.
-            if (asset === null) {
-                return false;
-            }
-            for (let child of asset.child_assets) {
-                if (child['generic_asset_type']['name'] == 'smartbuilding.chargepoint') {
-                    return true;
-                };
-            };
-
-            return false;
-        }
-
-
         // ============== Page Events ============== //
-        const shouldShow = await showAssetChartSelection();
-        const chartTypeDropdown = document.getElementById('chart-type-picker');
-        if (shouldShow) {
-            chartTypeDropdown.style.display = 'block';
-        }
-
         formModal.addEventListener('shown.bs.modal', function () {
             hasSearchedSensors = false;
             cachedFilteredSensors = [];
@@ -1630,7 +1671,7 @@
 
                 // 5. Toggle the help note (Existing logic)
                 const note = document.getElementById("chartInfoNote");
-                if (chartType === "chart_for_chargepoint_sessions") {
+                if (chartType === "charge-point-sessions") {
                     note.style.display = "block";
                 } else {
                     note.style.display = "none";

@@ -278,3 +278,19 @@ def test_upload_sensor_data_refuses_replacement(
     response = upload(5)
     assert response.status_code == 403
     assert response.json["status"] == "INVALID_REPLACEMENT"
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_supplier_user_4@seita.nl"], indirect=True
+)
+def test_post_sensor_data_refuses_an_unknown_cell_method(
+    client, setup_api_fresh_test_data, requesting_user, db
+):
+    """A typo in the sensor's `cell-method` is not taken as the default: the POST is refused, naming the attribute."""
+    sensor = setup_api_fresh_test_data["some gas sensor"]
+    sensor.attributes["cell-method"] = "stock_change"
+    db.session.commit()
+    post_data = make_sensor_data_request_for_gas_sensor(num_values=6, unit="m³/h")
+    response = client.post(url_for("SensorAPI:post_data", id=sensor.id), json=post_data)
+    assert response.status_code == 422
+    assert "cell-method" in str(response.json)

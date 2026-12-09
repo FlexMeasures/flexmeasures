@@ -13,8 +13,11 @@ def stack_annotations(x: pd.DataFrame) -> pd.DataFrame:
     The list of strings results in a multi-line text encoding in the chart.
     """
     x = x.sort_values(["start", "belief_time"], ascending=True)
-    x["content"].iloc[0] = list(chain(*(x["content"].tolist())))
-    return x.head(1)
+    stacked_content = list(chain(*(x["content"].tolist())))
+    # Build a new row rather than setting a value through x["content"], which Copy-on-Write (pandas 3) ignores
+    first = x.head(1).copy()
+    first["content"] = pd.Series([stacked_content], index=first.index, dtype=object)
+    return first
 
 
 def prepare_annotations_for_chart(
@@ -41,6 +44,9 @@ def prepare_annotations_for_chart(
 
     # Stack annotations for the same event
     if not df.empty:
-        df = df.groupby("end", group_keys=False).apply(stack_annotations)
+        # Select all columns explicitly, because pandas 3 leaves the grouping column out of each group passed to apply
+        df = df.groupby("end", group_keys=False)[list(df.columns)].apply(
+            stack_annotations
+        )
 
     return df
