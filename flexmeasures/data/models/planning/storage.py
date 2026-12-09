@@ -5350,6 +5350,14 @@ class StorageScheduler(MetaStorageScheduler):
                 """The device's value of energy in slot ``t``, with the connection's marginal prices just below and above the planned connection power the curve sees."""
                 if values_up is None:
                     return None
+                if abs(curve_connection_power - planned_net[commodity][t]) <= tolerance:
+                    # The planned connection power, whose slopes are known already.
+                    return (
+                        float(plan_below[t]),
+                        float(plan_above[t]),
+                        float(values_up[t]),
+                        float(values_down[t]),
+                    )
                 below, above = self._connection_slopes(
                     commitments,
                     commodity,
