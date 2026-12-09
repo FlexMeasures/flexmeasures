@@ -98,7 +98,7 @@ def test_a_sensor_in_the_config_is_a_sensor_placeholder():
     placeholders = describe_placeholders(get_report_template("energy-costs"))
 
     assert {(p["section"], p["path"], p["kind"], p["label"]) for p in placeholders} == {
-        ("config", "consumption_price_sensor", "sensor", "Consumption price sensor"),
+        ("config", "consumption-price-sensor", "sensor", "Consumption price sensor"),
         ("parameters", "input[0].sensor", "sensor", "Input sensor"),
         ("parameters", "output[0].sensor", "sensor", "Output sensor"),
     }

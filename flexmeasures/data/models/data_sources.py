@@ -216,9 +216,17 @@ class DataGenerator:
             self._parameters = {}
 
         if parameters is None:
-            self._parameters.update(self._parameters_schema.dump(kwargs))
-        else:
-            self._parameters.update(parameters)
+            parameters = self._parameters_schema.dump(kwargs)
+
+        # A field this run sets replaces the one from the previous run in either spelling,
+        # so that a parameter stored in its legacy spelling does not meet this run's in the other, which the schema may refuse.
+        for legacy_key, canonical_key in getattr(
+            self._parameters_schema, "legacy_field_aliases", {}
+        ).items():
+            if legacy_key in parameters or canonical_key in parameters:
+                self._parameters.pop(legacy_key, None)
+                self._parameters.pop(canonical_key, None)
+        self._parameters.update(parameters)
 
         self._parameters = self._parameters_schema.load(self._parameters)
 

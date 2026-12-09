@@ -385,24 +385,232 @@ def test_report_parameters_name_their_belief_time_prior(
     assert "prior" in dumped and "belief_time" not in dumped
 
 
-def test_report_parameters_prefer_prior_over_a_leftover_belief_time(
+def test_report_parameters_refuse_prior_given_as_belief_time_too(
     db, app, setup_dummy_sensors
 ):
-    """Given both names, "prior" wins, as a data generator merges a new run's parameters into those of its previous run."""
+    """Given both names, the parameters are refused, as for any field given in both spellings."""
     from flexmeasures.data.schemas.reporting import ReporterParametersSchema
 
     sensor = setup_dummy_sensors[0]
-    loaded = ReporterParametersSchema().load(
-        {
-            "input": [{"sensor": sensor.id}],
-            "output": [{"sensor": sensor.id}],
-            "start": "2023-04-10T00:00:00+00:00",
-            "end": "2023-04-11T00:00:00+00:00",
-            "belief_time": "2023-04-11T06:00:00+00:00",
+    with pytest.raises(ValidationError) as e:
+        ReporterParametersSchema().load(
+            {
+                "input": [{"sensor": sensor.id}],
+                "output": [{"sensor": sensor.id}],
+                "start": "2023-04-10T00:00:00+00:00",
+                "end": "2023-04-11T00:00:00+00:00",
+                "belief_time": "2023-04-11T06:00:00+00:00",
+                "prior": "2023-04-12T06:00:00+00:00",
+            }
+        )
+    assert e.value.messages == {
+        "prior": ["Given as both 'prior' and 'belief_time'. Use only 'prior'."]
+    }
+
+
+def test_a_new_run_replaces_a_parameter_stored_in_its_legacy_spelling(
+    db, app, setup_dummy_sensors
+):
+    """A data generator merges the parameters of a new run into those it loaded for its previous run, whichever spelling either uses."""
+    from flexmeasures.data.models.reporting import Reporter
+
+    class EchoReporter(Reporter):
+        def _compute_report(self, **kwargs):
+            self.computed_with = kwargs
+            return []
+
+    sensor = setup_dummy_sensors[0]
+    reporter = EchoReporter()
+    # as stored by a previous run, in the spelling of v1.1
+    reporter._parameters = {
+        "input": [{"sensor": sensor.id}],
+        "output": [{"sensor": sensor.id}],
+        "start": "2023-04-10T00:00:00+00:00",
+        "end": "2023-04-11T00:00:00+00:00",
+        "belief_time": "2023-04-11T06:00:00+00:00",
+        "belief_horizon": "PT1H",
+    }
+    reporter.compute(
+        parameters={
             "prior": "2023-04-12T06:00:00+00:00",
+            "belief-horizon": "PT2H",
         }
     )
-    assert loaded["belief_time"].isoformat() == "2023-04-12T06:00:00+00:00"
+
+    assert reporter.computed_with["belief_time"].isoformat() == (
+        "2023-04-12T06:00:00+00:00"
+    )
+    assert reporter.computed_with["belief_horizon"].total_seconds() == 7200
+
+
+# Each multiword field of a report's parameters, as spelled in kebab-case and in snake_case, the schemas having it, and a value for it.
+PARAMETERS_IN_BOTH_SPELLINGS = [
+    (
+        "check-output-resolution",
+        "check_output_resolution",
+        False,
+        (
+            PandasReporterParametersSchema,
+            ProfitOrLossReporterParametersSchema,
+            AggregatorParametersSchema,
+        ),
+    ),
+    (
+        "belief-horizon",
+        "belief_horizon",
+        "PT1H",
+        (
+            PandasReporterParametersSchema,
+            ProfitOrLossReporterParametersSchema,
+            AggregatorParametersSchema,
+        ),
+    ),
+    (
+        "use-latest-version-only",
+        "use_latest_version_only",
+        True,
+        (PandasReporterParametersSchema,),
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "kebab, snake, value, schema_class",
+    [
+        (kebab, snake, value, schema_class)
+        for kebab, snake, value, schema_classes in PARAMETERS_IN_BOTH_SPELLINGS
+        for schema_class in schema_classes
+    ],
+)
+def test_report_parameters_load_both_spellings_alike_and_dump_kebab_case(
+    kebab, snake, value, schema_class, db, app, setup_dummy_sensors
+):
+    energy_sensor, _, currency_sensor, _ = setup_dummy_sensors
+    parameters = {
+        "input": [{"name": "energy", "sensor": energy_sensor.id}],
+        "output": [{"name": "output", "sensor": currency_sensor.id}],
+        "start": "2023-04-10T00:00:00+00:00",
+        "end": "2023-04-11T00:00:00+00:00",
+    }
+    schema = schema_class()
+
+    from_kebab = schema.load({**parameters, kebab: value})
+    from_snake = schema.load({**parameters, snake: value})
+
+    assert from_kebab == from_snake
+    assert snake in from_kebab
+    dumped = schema.dump(from_kebab)
+    assert kebab in dumped and snake not in dumped
+
+    with pytest.raises(ValidationError) as e:
+        schema.load({**parameters, kebab: value, snake: value})
+    assert e.value.messages == {
+        kebab: [f"Given as both '{kebab}' and '{snake}'. Use only '{kebab}'."]
+    }
+
+
+PANDAS_REPORTER_CONFIG = {
+    "required-input": [{"name": "sensor_1"}],
+    "required-output": [{"name": "final_output"}],
+    "transformations": [
+        {
+            "df-input": "sensor_1",
+            "df-output": "final_output",
+            "method": "copy",
+            "skip-if-empty": True,
+        }
+    ],
+}
+
+
+def _spelled_in_snake_case(config: dict) -> dict:
+    """The same config, spelled with underscores."""
+    if isinstance(config, dict):
+        return {
+            key.replace("-", "_"): _spelled_in_snake_case(value)
+            for key, value in config.items()
+        }
+    if isinstance(config, list):
+        return [_spelled_in_snake_case(value) for value in config]
+    return config
+
+
+def test_pandas_reporter_config_loads_both_spellings_alike_and_dumps_kebab_case(
+    db, app
+):
+    schema = PandasReporterConfigSchema()
+
+    from_kebab = schema.load(PANDAS_REPORTER_CONFIG)
+    from_snake = schema.load(_spelled_in_snake_case(PANDAS_REPORTER_CONFIG))
+
+    assert from_kebab == from_snake
+    assert from_kebab["transformations"][0]["skip_if_empty"] is True
+    assert schema.dump(from_kebab) == {**PANDAS_REPORTER_CONFIG, "droplevels": False}
+
+
+@pytest.mark.parametrize(
+    "config, messages",
+    [
+        (
+            {**PANDAS_REPORTER_CONFIG, "required_input": [{"name": "sensor_1"}]},
+            {
+                "required-input": [
+                    "Given as both 'required-input' and 'required_input'. Use only 'required-input'."
+                ]
+            },
+        ),
+        (
+            {
+                **PANDAS_REPORTER_CONFIG,
+                "transformations": [
+                    {**PANDAS_REPORTER_CONFIG["transformations"][0], "df_output": "x"}
+                ],
+            },
+            {
+                "transformations": {
+                    0: {
+                        "df-output": [
+                            "Given as both 'df-output' and 'df_output'. Use only 'df-output'."
+                        ]
+                    }
+                }
+            },
+        ),
+    ],
+    ids=["config", "transformation"],
+)
+def test_pandas_reporter_config_refuses_a_field_given_in_both_spellings(
+    config, messages, db, app
+):
+    with pytest.raises(ValidationError) as e:
+        PandasReporterConfigSchema().load(config)
+    assert e.value.messages == messages
+
+
+def test_profit_reporter_config_loads_both_spellings_alike_and_dumps_kebab_case(
+    db, app, setup_dummy_sensors
+):
+    price_sensor = setup_dummy_sensors[1]
+    config = {
+        "consumption-price-sensor": price_sensor.id,
+        "production-price-sensor": price_sensor.id,
+        "loss-is-positive": True,
+    }
+    schema = ProfitOrLossReporterConfigSchema()
+
+    from_kebab = schema.load(config)
+    from_snake = schema.load(_spelled_in_snake_case(config))
+
+    assert from_kebab == from_snake
+    assert schema.dump(from_kebab) == config
+
+    with pytest.raises(ValidationError) as e:
+        schema.load({**config, "loss_is_positive": False})
+    assert e.value.messages == {
+        "loss-is-positive": [
+            "Given as both 'loss-is-positive' and 'loss_is_positive'. Use only 'loss-is-positive'."
+        ]
+    }
 
 
 def _single_transformation_config(transformation: dict) -> dict:

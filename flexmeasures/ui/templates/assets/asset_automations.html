@@ -709,8 +709,8 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     },
     reporting: {
       generator: "PandasReporter",
-      config: '{"required_input": [{"name": "energy"}], "required_output": [{"name": "daily-energy"}], '
-        + '"transformations": [{"df_input": "energy", "df_output": "daily-energy", "method": "resample_events", "args": ["1D"], "kwargs": {"method": "sum"}}]}',
+      config: '{"required-input": [{"name": "energy"}], "required-output": [{"name": "daily-energy"}], '
+        + '"transformations": [{"df-input": "energy", "df-output": "daily-energy", "method": "resample_events", "args": ["1D"], "kwargs": {"method": "sum"}}]}',
       parameters: '{"input": [{"name": "energy", "sensor": 2092}], "output": [{"name": "daily-energy", "sensor": 2093}], "start-offset": "-1D,DB", "end-offset": "DB"}',
     },
   };

@@ -14,27 +14,47 @@ from flexmeasures.data.schemas.reporting import (
 
 from flexmeasures.data.schemas.io import Input
 from flexmeasures.data.schemas.sensors import SensorIdField
+from flexmeasures.data.schemas.utils import SupportsLegacyFieldAliases
 from flexmeasures.utils.unit_utils import is_currency_unit
 
 
-class ProfitOrLossReporterConfigSchema(ReporterConfigSchema):
+class ProfitOrLossReporterConfigSchema(
+    SupportsLegacyFieldAliases, ReporterConfigSchema
+):
     """Schema for the ProfitOrLossReporter configuration
+
+    Multiword fields are spelled in kebab-case, such as `consumption-price-sensor`.
+    Their snake_case spelling, which was the only one up to v1.1, is still accepted, but a field given in both spellings is refused.
 
     Example:
     .. code-block:: json
         {
             "production-price-sensor" : 1,
             "consumption-price-sensor" : 2,
-            "loss_is_positive" : true
+            "loss-is-positive" : true
         }
     """
 
-    consumption_price_sensor = SensorIdField(required=False)
-    production_price_sensor = SensorIdField(required=False)
+    refuse_both_spellings = True
+    legacy_field_aliases = {
+        "consumption_price_sensor": "consumption-price-sensor",
+        "production_price_sensor": "production-price-sensor",
+        "loss_is_positive": "loss-is-positive",
+    }
+
+    consumption_price_sensor = SensorIdField(
+        required=False, data_key="consumption-price-sensor"
+    )
+    production_price_sensor = SensorIdField(
+        required=False, data_key="production-price-sensor"
+    )
 
     # set this to True to get the losses as positive values, otherwise, profit is positive.
     loss_is_positive = fields.Bool(
-        load_default=False, dump_default=True, required=False
+        load_default=False,
+        dump_default=True,
+        required=False,
+        data_key="loss-is-positive",
     )
 
     @validates_schema
@@ -62,14 +82,14 @@ class ProfitOrLossReporterConfigSchema(ReporterConfigSchema):
     def validate_consumption_price_units(self, value, **kwargs):
         if not value.measures_energy_price:
             raise ValidationError(
-                f"`consumption_price_sensor` has wrong units. Expected `Energy / Currency` but got `{value.unit}`"
+                f"`consumption-price-sensor` has wrong units. Expected `Energy / Currency` but got `{value.unit}`"
             )
 
     @validates("production_price_sensor")
     def validate_production_price_units(self, value, **kwargs):
         if not value.measures_energy_price:
             raise ValidationError(
-                f"`production_price_sensor` has wrong units. Expected `Energy / Currency` but got `{value.unit}`"
+                f"`production-price-sensor` has wrong units. Expected `Energy / Currency` but got `{value.unit}`"
             )
 
 

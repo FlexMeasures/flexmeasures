@@ -67,7 +67,7 @@ def test_energy_costs_template_validates(app, fresh_db, setup_dummy_asset_fresh_
     reporter_class = app.data_generators["reporter"][template["reporter"]]
 
     # the config loads cleanly, once the price sensor placeholder is filled in
-    config = dict(template["config"], consumption_price_sensor=price_sensor.id)
+    config = {**template["config"], "consumption-price-sensor": price_sensor.id}
     assert find_placeholders(config) == []
     reporter_class._config_schema.load(config)
 
@@ -127,7 +127,7 @@ def test_energy_costs_template_computes_the_costs_of_a_kw_sensor(
     )
     fresh_db.session.commit()
 
-    config = dict(template["config"], consumption_price_sensor=price_sensor.id)
+    config = {**template["config"], "consumption-price-sensor": price_sensor.id}
     report = ProfitOrLossReporter(config=config).compute(
         parameters={
             "input": [{"sensor": power_sensor.id}],
@@ -664,7 +664,7 @@ def test_add_and_run_report_automation_with_template(
     # the reporter config came from the template
     template = get_report_template("self-consumption")
     stored_config = automation.generator.attributes["data_generator"]["config"]
-    assert stored_config["required_input"] == template["config"]["required_input"]
+    assert stored_config["required-input"] == template["config"]["required-input"]
     assert len(stored_config["transformations"]) == len(
         template["config"]["transformations"]
     )
@@ -714,7 +714,7 @@ def test_report_template_placeholders_must_be_filled(
     result = runner.invoke(add_report, ["--template", "energy-costs"])
     assert result.exit_code != 0
     assert "FILL_IN" in result.output
-    assert "config: consumption_price_sensor" in result.output
+    assert "config: consumption-price-sensor" in result.output
 
     # unknown templates are rejected, listing the available ones
     result = runner.invoke(
