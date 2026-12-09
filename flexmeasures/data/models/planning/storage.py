@@ -4862,6 +4862,9 @@ class StorageScheduler(MetaStorageScheduler):
         # below a soft minimum, more stock saves its breach price; at or above a soft maximum, more costs its breach price.
         gain_higher = np.zeros(n)
         cost_lower = np.zeros(n)
+        soft_limits = (
+            []
+        )  # (quantity, up price, down price) per soft stock commitment, for the piecewise values
         for c in commitments:
             if (
                 not isinstance(c, StockCommitment)
@@ -4882,6 +4885,7 @@ class StorageScheduler(MetaStorageScheduler):
             left = np.where(stock > quantity + stock_tolerance, up, down)
             gain_higher -= np.where(finite, right, 0)
             cost_lower -= np.where(finite, left, 0)
+            soft_limits.append((np.where(finite, quantity, np.nan), up, down))
 
         # Kept for the device's piecewise values (see :meth:`_device_energy_value_kinks`).
         self._exchange_inputs = getattr(self, "_exchange_inputs", {})
@@ -4897,6 +4901,9 @@ class StorageScheduler(MetaStorageScheduler):
             room_below=np.where(np.isfinite(b_min), stock - b_min, np.inf),
             gain_higher=gain_higher,
             cost_lower=cost_lower,
+            stock=stock,
+            soft_limits=soft_limits,
+            stock_tolerance=stock_tolerance,
             slope_below=np.asarray(slope_below, dtype=float),
             slope_above=np.asarray(slope_above, dtype=float),
         )
@@ -4979,7 +4986,6 @@ class StorageScheduler(MetaStorageScheduler):
         inputs = getattr(self, "_exchange_inputs", {}).get(d)
         if inputs is None:
             return None
-        hard = self.HARD_KINK_PRICE
         p = inputs["p"]
         n = len(p)
         rate_up, rate_down = inputs["rate_up"], inputs["rate_down"]
@@ -4989,6 +4995,79 @@ class StorageScheduler(MetaStorageScheduler):
             inputs["own_hi"] - p
         )  # what the device can still take more in a slot
         room_down_t2 = p - inputs["own_lo"]  # what it can still take less
+        # Per direction, the prices and rooms of the other slots, and the running sums of the soft limits' gains, so each slot's exchanges are a few array operations.
+        slots = np.arange(n)
+        other_price = {
+            1: slope_below
+            / rate_down,  # taking less in t' saves its marginal price below, per unit of stock
+            -1: slope_above
+            / rate_up,  # taking more in t' costs its marginal price above
+        }
+        other_room = {1: room_down_t2 * rate_down, -1: room_up_t2 * rate_up}
+        later_gains = {
+            1: np.concatenate([[0.0], np.cumsum(gain_higher)]),
+            -1: np.concatenate([[0.0], np.cumsum(cost_lower)]),
+        }
+        earlier_gains = {
+            1: np.concatenate([[0.0], np.cumsum(cost_lower)]),
+            -1: np.concatenate([[0.0], np.cumsum(gain_higher)]),
+        }
+
+        def exchanges_for(direction: int):
+            def build(t: int) -> list:
+                """The exchanges open to moving ``direction`` in ``t``, best first: (value, what the other slot allows in MW at t, the stock interval, which stock room it uses).
+
+                Moving up in t (more now) raises the stock from t until a later t', or lowers it from an earlier t' until t; moving down the other way round.
+                """
+                rate_t = rate_up[t] if direction == 1 else rate_down[t]
+                later = slots[t + 1 :]
+                later_gain = later_gains[direction][later] - later_gains[direction][t]
+                earlier = slots[:t]
+                earlier_gain = (
+                    earlier_gains[direction][t] - earlier_gains[direction][earlier]
+                )
+                values = np.concatenate(
+                    [
+                        (other_price[direction][later] + later_gain) * rate_t,
+                        (other_price[direction][earlier] - earlier_gain) * rate_t,
+                        # Keeping the energy to the end of the horizon (or doing without it).
+                        [
+                            (later_gains[direction][n] - later_gains[direction][t])
+                            * rate_t
+                        ],
+                    ]
+                )
+                caps = np.concatenate(
+                    [
+                        other_room[direction][later] / rate_t,
+                        other_room[direction][earlier] / rate_t,
+                        [np.inf],
+                    ]
+                )
+                later_room = "above" if direction == 1 else "below"
+                earlier_room = "below" if direction == 1 else "above"
+                intervals = (
+                    [(t, int(t2)) for t2 in later]
+                    + [(int(t2), t) for t2 in earlier]
+                    + [(t, n)]
+                )
+                rooms = (
+                    [later_room] * len(later)
+                    + [earlier_room] * len(earlier)
+                    + [later_room]
+                )
+                # Best first: the highest value for taking more, the lowest loss for taking less.
+                order = np.argsort(-values * direction, kind="stable")
+                return [
+                    (float(values[k]), float(caps[k]), intervals[k], rooms[k])
+                    for k in order
+                    if caps[k] > tolerance
+                ]
+
+            return build
+
+        exchange_table = {1: exchanges_for(1), -1: exchanges_for(-1)}
+
         kinks_per_slot = []
         for t in range(n):
             kinks = []
@@ -4996,68 +5075,19 @@ class StorageScheduler(MetaStorageScheduler):
                 # The exchanges open to moving ``direction`` in t: (value, what the other slot allows in MW at t, the stock interval, which stock room it uses).
                 # Moving up in t (more now) raises the stock from t until a later t', or lowers it from an earlier t' until t; moving down the other way round.
                 rate_t = rate_up[t] if direction == 1 else rate_down[t]
-                exchanges = []
-                gain = 0.0
-                for t2 in range(t + 1, n + 1):
-                    gain += (gain_higher if direction == 1 else cost_lower)[t2 - 1]
-                    room = "above" if direction == 1 else "below"
-                    if t2 == n:
-                        # Keeping the energy to the end of the horizon (or doing without it).
-                        exchanges.append((gain * rate_t, np.inf, (t, n), room))
-                        break
-                    if direction == 1:
-                        value = (slope_below[t2] / rate_down[t2] + gain) * rate_t
-                        cap = room_down_t2[t2] * rate_down[t2] / rate_t
-                    else:
-                        value = (slope_above[t2] / rate_up[t2] + gain) * rate_t
-                        cap = room_up_t2[t2] * rate_up[t2] / rate_t
-                    if cap > tolerance:
-                        exchanges.append((value, cap, (t, t2), room))
-                gain = 0.0
-                for t2 in range(t - 1, -1, -1):
-                    gain += (cost_lower if direction == 1 else gain_higher)[t2]
-                    room = "below" if direction == 1 else "above"
-                    if direction == 1:
-                        value = (slope_below[t2] / rate_down[t2] - gain) * rate_t
-                        cap = room_down_t2[t2] * rate_down[t2] / rate_t
-                    else:
-                        value = (slope_above[t2] / rate_up[t2] - gain) * rate_t
-                        cap = room_up_t2[t2] * rate_up[t2] / rate_t
-                    if cap > tolerance:
-                        exchanges.append((value, cap, (t2, t), room))
-                # Best first: the highest value for taking more, the lowest loss for taking less.
-                exchanges.sort(key=lambda e: -e[0] * direction)
-                rooms = {
-                    "above": inputs["room_above"].astype(float).copy(),
-                    "below": inputs["room_below"].astype(float).copy(),
-                }
-                steps = []  # (width in MW at t, value)
-                span = (
-                    inputs["reach_hi"][t] - p[t]
-                    if direction == 1
-                    else p[t] - inputs["reach_lo"][t]
-                )
-                filled = 0.0
-                for value, cap, (start, stop), room in exchanges:
-                    if filled >= span - tolerance:
-                        break
-                    stock_room = rooms[room][start:stop]
-                    fits = (
-                        float(np.min(stock_room)) / rate_t
-                        if len(stock_room)
-                        else np.inf
+                if inputs.get("soft_limits"):
+                    steps = self._fill_exchanges_with_soft_limits(
+                        inputs, t, direction, rate_t, tolerance
                     )
-                    width = min(cap, max(fits, 0.0))
-                    if width <= tolerance:
-                        continue
-                    if np.isfinite(width):
-                        rooms[room][start:stop] -= width * rate_t
-                    steps.append((width, value))
-                    filled += width
-                    if not np.isfinite(width):
-                        break
                 else:
-                    steps.append((np.inf, -hard * direction))
+                    steps = self._fill_exchanges(
+                        inputs,
+                        t,
+                        direction,
+                        rate_t,
+                        exchange_table[direction](t),
+                        tolerance,
+                    )
                 # The plan is the device's best choice where nothing deviates (see :meth:`_device_energy_values`).
                 # Only kinks within the device's reach matter: beyond its power limits it cannot move anyway.
                 reach = (
@@ -5083,6 +5113,199 @@ class StorageScheduler(MetaStorageScheduler):
                         break
             kinks_per_slot.append(kinks)
         return kinks_per_slot
+
+    def _fill_exchanges(
+        self,
+        inputs: dict,
+        t: int,
+        direction: int,
+        rate_t: float,
+        exchanges: list,
+        tolerance: float,
+    ) -> list[tuple[float, float]]:
+        """Fill the exchanges open to a device in slot ``t`` best first, as steps ``(width in MW at t, value)`` (see :meth:`_device_energy_value_kinks`).
+
+        Each exchange keeps one value however far it goes, as no soft stock limit bends it.
+        """
+        p = inputs["p"]
+        rooms = {
+            "above": inputs["room_above"].astype(float).copy(),
+            "below": inputs["room_below"].astype(float).copy(),
+        }
+        span = (
+            inputs["reach_hi"][t] - p[t]
+            if direction == 1
+            else p[t] - inputs["reach_lo"][t]
+        )
+        steps: list[tuple[float, float]] = []
+        filled = 0.0
+        # The exchanges with later slots all move the stock in slot t, and those with earlier slots all in slot t - 1:
+        # once the stock has no room left there, none of that family fits any more.
+        blocked = set()
+        for value, cap, (start, stop), room in exchanges:
+            if filled >= span - tolerance:
+                return steps
+            family = (room, start == t)
+            if family in blocked:
+                continue
+            common = t if start == t else t - 1
+            if rooms[room][common] <= tolerance * rate_t:
+                blocked.add(family)
+                continue
+            stock_room = rooms[room][start:stop]
+            fits = float(np.min(stock_room)) / rate_t if len(stock_room) else np.inf
+            width = min(cap, max(fits, 0.0))
+            if width <= tolerance:
+                continue
+            if np.isfinite(width):
+                rooms[room][start:stop] -= width * rate_t
+            steps.append((width, value))
+            filled += width
+            if not np.isfinite(width):
+                return steps
+        steps.append((np.inf, -self.HARD_KINK_PRICE * direction))
+        return steps
+
+    def _fill_exchanges_with_soft_limits(  # noqa: C901
+        self,
+        inputs: dict,
+        t: int,
+        direction: int,
+        rate_t: float,
+        tolerance: float,
+    ) -> list[tuple[float, float]]:
+        """Fill the exchanges open to a device in slot ``t`` best first, as steps ``(width in MW at t, value)``, where soft stock limits bend their values.
+
+        An exchange moves the stock off its plan on an interval of slots, and a soft stock limit on one of those slots
+        prices the stock from where it is crossed on (its breach price), not for the whole exchange or not at all.
+        So an exchange's value depends on how far the stock has moved already, on each slot of its interval:
+        the exchanges are filled in small steps, each up to the next point where some value changes
+        (an exchange's own room, the stock's room, or a soft limit crossed on some slot), always taking the best at that point.
+        The soft limits' costs are convex in the stock, so values only worsen as the stock moves further, and best first stays optimal.
+        """
+        p = inputs["p"]
+        n = len(p)
+        hard = self.HARD_KINK_PRICE
+        rate_up, rate_down = inputs["rate_up"], inputs["rate_down"]
+        slope_below, slope_above = inputs["slope_below"], inputs["slope_above"]
+        stock = inputs["stock"]
+        stock_tolerance = inputs["stock_tolerance"]
+        soft_limits = inputs["soft_limits"]
+        room_up_t2 = inputs["own_hi"] - p
+        room_down_t2 = p - inputs["own_lo"]
+        # How far the stock has moved off its plan, per slot, upwards ("above") and downwards ("below").
+        shift = {"above": np.zeros(n), "below": np.zeros(n)}
+        rooms = {
+            "above": inputs["room_above"].astype(float),
+            "below": inputs["room_below"].astype(float),
+        }
+
+        def soft_slopes(room: str) -> tuple[np.ndarray, np.ndarray]:
+            """Per slot, what moving the stock one unit further (up for "above", down for "below") gains, and how far it can move before that changes."""
+            gain = np.zeros(n)
+            reach = np.full(n, np.inf)
+            for quantity, up, down in soft_limits:
+                finite = np.isfinite(quantity)
+                if room == "above":
+                    level = stock + shift["above"]
+                    beyond = level >= quantity - stock_tolerance
+                    gain -= np.where(finite, np.where(beyond, up, down), 0)
+                    distance = np.where(finite & ~beyond, quantity - level, np.inf)
+                else:
+                    level = stock - shift["below"]
+                    beyond = level > quantity + stock_tolerance
+                    # Moving the stock down costs the left slope, which counts as a negative gain for the "below" values (see :meth:`_device_energy_values`).
+                    gain -= np.where(finite, np.where(beyond, up, down), 0)
+                    distance = np.where(finite & beyond, level - quantity, np.inf)
+                reach = np.minimum(
+                    reach, np.where(distance > stock_tolerance, distance, np.inf)
+                )
+            return gain, reach
+
+        # The exchanges, as arrays: with a later slot t' (the stock moves on t..t'-1), or an earlier one (on t'..t-1), and keeping it to the end (on t..n-1).
+        later = np.arange(t + 1, n)
+        earlier = np.arange(0, t)
+        later_room = "above" if direction == 1 else "below"
+        earlier_room = "below" if direction == 1 else "above"
+        if direction == 1:
+            other_price = slope_below / rate_down
+            other_room = room_down_t2 * rate_down
+        else:
+            other_price = slope_above / rate_up
+            other_room = room_up_t2 * rate_up
+        base = (
+            np.concatenate([other_price[later], other_price[earlier], [0.0]]) * rate_t
+        )
+        cap = np.concatenate(
+            [other_room[later] / rate_t, other_room[earlier] / rate_t, [np.inf]]
+        )
+        is_later = np.concatenate(
+            [np.ones(len(later), bool), np.zeros(len(earlier), bool), [True]]
+        )
+        # Each later interval starts at t and ends before ``end``; each earlier one starts at ``begin`` and ends at t - 1.
+        end = np.concatenate([later, np.full(len(earlier), t), [n]])
+        begin = np.concatenate([np.full(len(later), t), earlier, [t]])
+        sign = np.where(is_later, 1.0, -1.0)
+
+        def interval_sums(values: np.ndarray) -> np.ndarray:
+            """Per exchange, the sum of ``values`` over its interval."""
+            running = np.concatenate([[0.0], np.cumsum(values)])
+            return running[end] - running[begin]
+
+        def interval_minima(values: np.ndarray) -> np.ndarray:
+            """Per exchange, the minimum of ``values`` over its interval (inf for an empty one): running minima from t onwards, and from t - 1 backwards."""
+            forward = np.minimum.accumulate(values[t:]) if t < n else np.array([])
+            backward = (
+                np.minimum.accumulate(values[:t][::-1])[::-1] if t > 0 else np.array([])
+            )
+            result = np.full(len(base), np.inf)
+            has_later = is_later & (end > t)
+            result[has_later] = forward[end[has_later] - t - 1]
+            result[~is_later] = backward[begin[~is_later]]
+            return result
+
+        span = (
+            inputs["reach_hi"][t] - p[t]
+            if direction == 1
+            else p[t] - inputs["reach_lo"][t]
+        )
+        steps: list[tuple[float, float]] = []
+        filled = 0.0
+        # Each round exhausts an exchange, fills the stock somewhere, or crosses a soft limit somewhere, so this bounds the rounds.
+        for _ in range(len(base) + 2 * n * (len(soft_limits) + 1) + 2):
+            if filled >= span - tolerance:
+                break
+            values = np.empty(len(base))
+            room_left = np.empty(len(base))
+            soft_reach = np.empty(len(base))
+            for room, family in ((later_room, is_later), (earlier_room, ~is_later)):
+                gain, reach = soft_slopes(room)
+                values[family] = (
+                    base[family] + sign[family] * interval_sums(gain)[family] * rate_t
+                )
+                room_left[family] = interval_minima(rooms[room] - shift[room])[family]
+                soft_reach[family] = interval_minima(reach)[family]
+            open_ = (cap > tolerance) & (room_left > stock_tolerance)
+            if not open_.any():
+                steps.append((np.inf, -hard * direction))
+                return steps
+            candidates = np.flatnonzero(open_)
+            e = candidates[np.argmax(direction * values[candidates])]
+            value = float(values[e])
+            width = min(cap[e], room_left[e] / rate_t, soft_reach[e] / rate_t)
+            width = min(width, span - filled + tolerance)
+            if not np.isfinite(width):
+                steps.append((np.inf, value))
+                return steps
+            room = later_room if is_later[e] else earlier_room
+            shift[room][begin[e] : end[e]] += width * rate_t
+            cap[e] -= width
+            if steps and abs(steps[-1][1] - value) <= 1e-12:
+                steps[-1] = (steps[-1][0] + width, value)
+            else:
+                steps.append((width, value))
+            filled += width
+        return steps
 
     @staticmethod
     def _is_connection_commitment(c, commodity: str) -> bool:

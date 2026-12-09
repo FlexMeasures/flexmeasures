@@ -590,6 +590,52 @@ def test_a_value_of_energy_steps_down_where_an_exchange_runs_out():
     assert below == [(pytest.approx(-1.5), pytest.approx(hard - 50))]
 
 
+def test_a_soft_stock_limit_prices_an_exchange_from_where_it_is_crossed():
+    """As above, with 2 MW of stock room until slot 2, and a soft maximum 0.5 MW above the planned stock at the end of slot 0, breached at 100 per MW.
+
+    Taking more now and less in slot 1 is worth 80 for the first 0.5 MW, until the stock reaches the soft maximum, and 80 - 100 = -20 beyond it;
+    the exchange with slot 2 is then worth 60 - 100 = -40, as its stock crosses the same soft maximum, up to the stock's room.
+    A soft limit priced for the whole exchange or not at all (at the planned stock, below it) would miss the breach, and value both exchanges at 80 and 60 throughout.
+    """
+    scheduler = object.__new__(StorageScheduler)
+    hard = StorageScheduler.HARD_KINK_PRICE
+    ones = np.ones(3)
+    scheduler._exchange_inputs = {
+        0: dict(
+            p=np.zeros(3),
+            own_lo=-ones,
+            own_hi=ones,
+            reach_lo=-5 * ones,
+            reach_hi=5 * ones,
+            rate_up=ones,
+            rate_down=ones,
+            room_above=np.full(3, 2.0),
+            room_below=np.full(3, 1.5),
+            gain_higher=np.zeros(3),
+            cost_lower=np.zeros(3),
+            stock=np.zeros(3),
+            soft_limits=[
+                (np.array([0.5, np.nan, np.nan]), np.full(3, 100.0), np.zeros(3))
+            ],
+            stock_tolerance=1e-9,
+            slope_below=np.array([50.0, 80.0, 60.0]),
+            slope_above=np.array([200.0, 90.0, 70.0]),
+        )
+    }
+    kinks = scheduler._device_energy_value_kinks(0, 1e-9)[0]
+    above = sorted((pos, slope) for pos, slope in kinks if pos > 0)
+    assert [pos for pos, _ in above] == [
+        pytest.approx(0.5),
+        pytest.approx(1.0),
+        pytest.approx(2.0),
+    ]
+    assert [slope for _, slope in above] == [
+        pytest.approx(100),
+        pytest.approx(20),
+        pytest.approx(hard - 40),
+    ]
+
+
 @pytest.mark.parametrize("seed", [20, 43])
 def test_random_sites_where_the_chain_order_matters(app, db, monkeypatch, seed):
     """Two random sites where the battery, first in the chain, absorbs a deviation the PV panel after it could absorb for less.
