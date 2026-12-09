@@ -4063,6 +4063,12 @@ class StorageScheduler(MetaStorageScheduler):
     #: Whether a response curve, among powers of equal cost, prefers absorbing the deviation (see :meth:`_response_curve`).
     CURVE_TIE_ABSORB = False
 
+    #: How the response curves of a chain of reacting devices relate (only with :attr:`CURVE_DEVICE_VALUES`):
+    #: ``"series"`` builds each device's curve with the other devices at their plans, and the client walks the chain in flex-model order;
+    #: ``"joint"`` builds each device's curve with the devices after it in the chain taken into account (see :meth:`_downstream_costs`),
+    #: so that walking the chain in flex-model order gives the chain's joint optimum.
+    CURVE_CHAIN = "series"
+
     @staticmethod
     def _connection_cost(
         connection_power: float,
@@ -4101,6 +4107,7 @@ class StorageScheduler(MetaStorageScheduler):
         device_kinks: list[tuple[float, float]] = (),
         energy_value: tuple[float, float, float, float] | None = None,
         absorb_ties: bool = False,
+        downstream: list[dict] = (),
     ) -> tuple[list[float], list[float]]:
         """A device's setpoint as a function of the deviation ``dev = m_uncontrolled - reference`` it sees, as breakpoints ``(deviations, powers)``.
 
@@ -4130,6 +4137,10 @@ class StorageScheduler(MetaStorageScheduler):
                                           So a device at one of its own bounds, whose value the plan does not pin to the connection's price, moves only where that pays.
                                           Without it, the plan's marginal price stands for the device's value (see :meth:`_connection_cost`).
         :param absorb_ties:               Among powers of equal cost, prefer the one that keeps the connection nearest its planned power (absorbing the deviation), rather than the one nearest the device's plan.
+        :param downstream:                The devices after this one in the chain, each as a dict with its ``ranges``, plan ``p``, values ``value_up`` and ``value_down`` (see ``energy_value``) and ``device_kinks``.
+                                          With them (and ``energy_value``), the connection's cost is replaced by the least cost the later devices can make of it (see :func:`chain_costs`),
+                                          so the device absorbs only what they cannot absorb for less, and its curve is its share of the chain's joint optimum.
+                                          Without them, the other devices are taken to keep their plans.
         :returns:                         The breakpoints, as a list of deviations (ascending) and a list of powers (MW).
         """
         if energy_value is not None:
@@ -4154,23 +4165,49 @@ class StorageScheduler(MetaStorageScheduler):
         ]
         offset = planned_connection_power - p
 
+        # With later devices in the chain, the connection's cost becomes the least cost they can make of it, per combination of their ranges.
+        chain = None
+        if downstream and energy_value is not None:
+            chain = StorageScheduler._downstream_costs(
+                downstream,
+                planned_connection_power,
+                kinks,
+                reference_price,
+                tolerance,
+            )
+        # The options per range (and, with later devices, per combination of their ranges), and the range each belongs to.
+        keys = [
+            (i, c)
+            for i in range(len(ranges))
+            for c in range(len(chain) if chain is not None else 1)
+        ]
+        key_range = [i for i, _ in keys]
+
         def options(deviation: float) -> list[tuple[float, float, int, float]]:
-            """Per range, its best power and that power's cost, for one deviation.
+            """Per range (and combination of the later devices' ranges), its best power and that power's cost, for one deviation.
 
             The cost is convex and piecewise linear in the device's power, so its minimum within a range lies at a range end, at a kink, or (where it is flat) nearest the plan.
             """
             x = deviation + offset
             result = []
-            for i, (lo, hi) in enumerate(ranges):
+            for key, (i, c) in enumerate(keys):
+                lo, hi = ranges[i]
                 candidates = {lo, hi, p, planned_connection_power - x}
-                candidates.update(kink[0] - x for kink in kinks)
+                if chain is None:
+                    candidates.update(kink[0] - x for kink in kinks)
+                else:
+                    candidates.update(b - x for b in chain[c].xs)
                 candidates.update(kink[0] for kink in device_kinks)
                 best_option = None
                 for candidate in candidates:
                     power = float(min(max(candidate, lo), hi))
-                    cost = StorageScheduler._connection_cost(
-                        x + power, planned_connection_power, kinks, tolerance
-                    ) + StorageScheduler._connection_cost(
+                    if chain is None:
+                        connection = StorageScheduler._connection_cost(
+                            x + power, planned_connection_power, kinks, tolerance
+                        )
+                    else:
+                        connection = chain[c](x + power)
+                    cost = connection + StorageScheduler._connection_cost(
                         power, p, device_kinks, tolerance
                     )
                     if energy_value is not None:
@@ -4180,7 +4217,7 @@ class StorageScheduler(MetaStorageScheduler):
                     tie = abs(power - p)
                     if absorb_ties:
                         tie = abs(x + power - planned_connection_power) + 1e-6 * tie
-                    option = (cost, tie, i, power)
+                    option = (cost, tie, key, power)
                     if best_option is None or (round(cost, 9), option[1]) < (
                         round(best_option[0], 9),
                         best_option[1],
@@ -4190,13 +4227,18 @@ class StorageScheduler(MetaStorageScheduler):
             return result
 
         def best(deviation: float) -> tuple[int, float]:
-            cost, _, i, power = min(
+            cost, _, key, power = min(
                 options(deviation), key=lambda o: (round(o[0], 9), o[1])
             )
-            return i, power
+            return key, power
 
         # Deviations where a range's best power or cost changes slope: where one of its edges, or the plan, puts the connection on a kink.
-        positions = [kink[0] for kink in kinks] + [planned_connection_power]
+        if chain is None:
+            positions = [kink[0] for kink in kinks] + [planned_connection_power]
+        else:
+            positions = sorted(
+                {b for cost in chain for b in cost.xs} | {planned_connection_power}
+            )
         candidates = {0.0}
         for position in positions:
             for value in (
@@ -4214,8 +4256,8 @@ class StorageScheduler(MetaStorageScheduler):
             if d1 - d0 <= tolerance:
                 continue
             o0, o1 = options(d0 + 1e-9 * span), options(d1 - 1e-9 * span)
-            for a in range(len(ranges)):
-                for b in range(a + 1, len(ranges)):
+            for a in range(len(keys)):
+                for b in range(a + 1, len(keys)):
                     f0 = o0[a][0] - o0[b][0]
                     f1 = o1[a][0] - o1[b][0]
                     if f0 * f1 < 0:
@@ -4233,7 +4275,7 @@ class StorageScheduler(MetaStorageScheduler):
             pa = next(o[3] for o in options(da) if o[2] == i)
             pb = next(o[3] for o in options(db) if o[2] == i)
             slope = (pb - pa) / (db - da)
-            lo_i, hi_i = ranges[i]
+            lo_i, hi_i = ranges[key_range[i]]
             p0 = min(max(pa - slope * (da - d0), lo_i), hi_i)
             p1 = min(max(pb + slope * (d1 - db), lo_i), hi_i)
             if deviations and abs(deviations[-1] - d0) <= tolerance:
@@ -4278,6 +4320,59 @@ class StorageScheduler(MetaStorageScheduler):
                 for lo, hi in ranges
             ), f"A response segment runs through a hole: {pa} to {pb} in {ranges}."
         return deviations, powers
+
+    @staticmethod
+    def _downstream_costs(
+        downstream: list[dict],
+        planned_connection_power: float,
+        kinks: list[tuple[float, ...]],
+        reference_price: float,
+        tolerance: float,
+    ) -> list:
+        """The least cost the devices later in the chain can make of each connection power, per combination of their ranges (see :func:`chain_costs`).
+
+        The connection's cost is measured from ``reference_price``, as in :meth:`_response_curve`, and so is each later device's own cost:
+        moving ``u`` from its plan costs ``(reference_price - value_up) * u`` upwards and ``(reference_price - value_down) * u`` downwards,
+        plus the commitments on groups it belongs to.
+        """
+        from flexmeasures.data.models.planning.curve_chain import chain_costs, sample
+
+        connection = sample(
+            lambda z: StorageScheduler._connection_cost(
+                z, planned_connection_power, kinks, tolerance
+            ),
+            [kink[0] for kink in kinks] + [planned_connection_power],
+        )
+        devices = []
+        for device in downstream:
+            p_j = device["p"]
+            tilt_up = reference_price - device["value_up"]
+            tilt_down = reference_price - device["value_down"]
+            device_kinks = [
+                kink
+                for kink in device.get("device_kinks", ())
+                if np.isfinite(kink[0]) and kink[1] > 0
+            ]
+
+            def own_cost(u, p_j=p_j, up=tilt_up, down=tilt_down, dk=device_kinks):
+                return (
+                    up * max(u, 0.0)
+                    + down * min(u, 0.0)
+                    + StorageScheduler._connection_cost(p_j + u, p_j, dk, tolerance)
+                )
+
+            devices.append(
+                [
+                    sample(
+                        own_cost,
+                        [0.0] + [kink[0] - p_j for kink in device_kinks],
+                        lower=lo - p_j,
+                        upper=hi - p_j,
+                    )
+                    for lo, hi in device["ranges"]
+                ]
+            )
+        return chain_costs(connection, devices)
 
     def _kink_slopes(
         self,
@@ -5283,10 +5378,96 @@ class StorageScheduler(MetaStorageScheduler):
             commodity_to_devices, site_capacities, price_kink, commitments, n
         )
 
+        # Per reacting device: the commitments on its groups and the room their hard capacities leave it, and its own value of energy.
+        # Computed up front, as a device's curve may take the devices after it in the chain into account (see :attr:`CURVE_CHAIN`).
+        reacting = [
+            d
+            for d in range(num_flexible)
+            if d < len(device_models) and device_models[d].get("react")
+        ]
+        plan_slopes = {}
+        if self.CURVE_DEVICE_VALUES:
+            for commodity in {device_commodity[d] for d in reacting}:
+                plan_slopes[commodity] = self._connection_slopes(
+                    commitments,
+                    commodity,
+                    site_capacities.get(commodity, {}),
+                    planned_net[commodity],
+                    tolerance,
+                )
+        device_info: dict[int, dict] = {}
+        for d in reacting:
+            group_kinks, group_low, group_high = self._group_kinks(
+                d,
+                ems_schedule,
+                ems_constraints,
+                commitments,
+                [set(devices) for devices in commodity_to_devices.values()],
+                n,
+                commodity_to_devices_keys=list(commodity_to_devices),
+            )
+            info = dict(
+                group_kinks=group_kinks,
+                group_low=group_low,
+                group_high=group_high,
+                values_up=None,
+                values_down=None,
+            )
+            if self.CURVE_DEVICE_VALUES:
+                plan_below, plan_above = plan_slopes[device_commodity[d]]
+                info["values_up"], info["values_down"] = self._device_energy_values(
+                    d,
+                    ems_schedule,
+                    device_constraints,
+                    initial_stock,
+                    plan_below,
+                    plan_above,
+                    tolerance,
+                    commitments=commitments,
+                )
+            device_info[d] = info
+
+        def cut_ranges(d: int, t: int) -> list[tuple[float, float]]:
+            """Device ``d``'s ranges in slot ``t``, cut to the room its groups' hard capacities leave it."""
+            info = device_info[d]
+            cut = [
+                (max(lo, info["group_low"][t]), min(hi, info["group_high"][t]))
+                for lo, hi in device_ranges[d][t]
+            ]
+            return [(lo, hi) for lo, hi in cut if lo <= hi + tolerance]
+
+        def has_room(d: int, t: int) -> bool:
+            ranges = device_ranges[d][t]
+            return can_react[d] and (
+                len(ranges) > 1 or ranges[0][1] - ranges[0][0] > tolerance
+            )
+
+        def downstream_of(d: int, t: int) -> list[dict]:
+            """The devices after ``d`` in the chain that can move in slot ``t``, for its response curve, if :attr:`CURVE_CHAIN` is ``"joint"``."""
+            if self.CURVE_CHAIN != "joint" or not self.CURVE_DEVICE_VALUES:
+                return []
+            later = []
+            for d2 in reacting:
+                if d2 <= d or device_commodity[d2] != device_commodity[d]:
+                    continue
+                if not has_room(d2, t) or not cut_ranges(d2, t):
+                    continue
+                info = device_info[d2]
+                later.append(
+                    dict(
+                        ranges=cut_ranges(d2, t),
+                        p=float(ems_schedule[d2].iloc[t]),
+                        value_up=float(info["values_up"][t]),
+                        value_down=float(info["values_down"][t]),
+                        device_kinks=info["group_kinks"][t],
+                    )
+                )
+            return later
+
         entries = []
         for d in range(num_flexible):
             # Only a device that opted in gets reaction rules; the others get no entry, and so no `reaction` array.
-            if not (d < len(device_models) and device_models[d].get("react")):
+            if d not in device_info:
                 continue
             p = ems_schedule[d].to_numpy(dtype=float)
             commodity = device_commodity[d]
@@ -5303,48 +5484,21 @@ class StorageScheduler(MetaStorageScheduler):
             headrooms = []
             responses: list = []
             # The commitments on groups of devices this device belongs to, and the room their hard capacities leave it, for its response curve.
-            group_kinks, group_low, group_high = self._group_kinks(
-                d,
-                ems_schedule,
-                ems_constraints,
-                commitments,
-                [set(devices) for devices in commodity_to_devices.values()],
-                n,
-                commodity_to_devices_keys=list(commodity_to_devices),
-            )
+            group_kinks = device_info[d]["group_kinks"]
 
             def curve_ranges(t: int) -> list[tuple[float, float]]:
                 """The device's ranges in slot ``t``, cut to the room its groups' hard capacities leave it."""
-                cut = [
-                    (max(lo, group_low[t]), min(hi, group_high[t]))
-                    for lo, hi in device_ranges[d][t]
-                ]
-                return [(lo, hi) for lo, hi in cut if lo <= hi + tolerance]
+                return cut_ranges(d, t)
 
             device_kink_slopes = self._device_kinks_for(
                 d, kink_slopes.get(commodity, [[]] * n)
             )
-            values_up = values_down = None
+            values_up = device_info[d]["values_up"]
+            values_down = device_info[d]["values_down"]
             if self.CURVE_DEVICE_VALUES:
                 # With the device's own value of energy, every kink at the plan counts one way, measured from the slope below (see :meth:`_response_curve`).
                 device_kink_slopes = kink_slopes.get(commodity, [[]] * n)
-                plan_below, plan_above = self._connection_slopes(
-                    commitments,
-                    commodity,
-                    site_capacities.get(commodity, {}),
-                    planned_net[commodity],
-                    tolerance,
-                )
-                values_up, values_down = self._device_energy_values(
-                    d,
-                    ems_schedule,
-                    device_constraints,
-                    initial_stock,
-                    plan_below,
-                    plan_above,
-                    tolerance,
-                    commitments=commitments,
-                )
+                plan_below, plan_above = plan_slopes[commodity]
 
             def device_value(t: int, curve_connection_power: float):
                 """The device's value of energy in slot ``t``, with the connection's marginal prices just below and above the planned connection power the curve sees."""
@@ -5394,6 +5548,7 @@ class StorageScheduler(MetaStorageScheduler):
                         device_kinks=group_kinks[t],
                         energy_value=device_value(t, curve_connection_power),
                         absorb_ties=self.CURVE_TIE_ABSORB,
+                        downstream=downstream_of(d, t),
                     )
                 )
                 intended_power = intended[commodity][t]
@@ -5426,6 +5581,7 @@ class StorageScheduler(MetaStorageScheduler):
                         device_kinks=group_kinks[t],
                         energy_value=device_value(t, curve_connection_power),
                         absorb_ties=self.CURVE_TIE_ABSORB,
+                        downstream=downstream_of(d, t),
                     )
                 if at_kink:
                     # On the kink, the device absorbs every deviation, within its band.
