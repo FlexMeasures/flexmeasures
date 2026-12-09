@@ -25,6 +25,7 @@ from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.forecasting.exceptions import NotEnoughDataException
 from flexmeasures.data.models.forecasting.utils import (
     apply_forecast_post_processing,
+    data_to_bdf,
 )
 from flexmeasures.data.models.forecasting.pipelines import base as pipelines_base
 from flexmeasures.data.models.forecasting.pipelines.base import (
@@ -904,6 +905,54 @@ def test_filling_gives_each_regressor_exactly_one_component():
 
     assert list(filled.components) == ["meter-a", "meter-b"]
     np.testing.assert_allclose(filled.values(), [[1.0, 10.0], [2.0, 20.0], [3.0, 30.0]])
+
+
+def test_probabilistic_forecasts_keep_their_quantile_labels_across_horizons(app):
+    """Each forecast value is saved with the quantile it was predicted for, at every horizon.
+
+    The frame holds one row per viewpoint and quantile, and is expanded into one copy per horizon,
+    so the labels have to cycle through the rows once per horizon rather than repeat each row's label in a block.
+    With a single row the two orders agree, which is why this test needs several viewpoints and quantiles.
+    """
+    resolution = timedelta(hours=1)
+    sensor = Sensor(name="demand", event_resolution=resolution, generic_asset_id=1)
+    sensor.id = 1
+    quantiles = [0.1, 0.5, 0.9]
+    n_viewpoints, horizon = 2, 3
+    rows = []
+    for viewpoint in range(n_viewpoints):
+        moment = datetime(2025, 1, 1) + viewpoint * resolution
+        for q in quantiles:
+            # Each value says which quantile and horizon it belongs to, so a misplaced label shows.
+            rows.append(
+                {
+                    "event_start": moment,
+                    "belief_time": moment,
+                    "demand (ID: 1)_target": 0.0,
+                    "component": f"demand_{q}",
+                    **{f"{h}h": 100 * q + h for h in range(1, horizon + 1)},
+                }
+            )
+    data = pd.DataFrame(rows).set_index(
+        ["event_start", "belief_time", "demand (ID: 1)_target", "component"]
+    )
+
+    bdf = data_to_bdf(
+        data=data,
+        horizon=horizon,
+        probabilistic=True,
+        target_sensor=sensor,
+        sensor_to_save=sensor,
+        data_source=DataSource(name="test forecaster", type="forecaster"),
+        refresh_source=False,
+    )
+
+    df = bdf.reset_index()
+    steps_ahead = (df["event_start"] - df["belief_time"]) / resolution
+    assert len(df) == n_viewpoints * len(quantiles) * horizon
+    np.testing.assert_allclose(
+        df["event_value"], 100 * df["cumulative_probability"] + steps_ahead
+    )
 
 
 def test_forecast_post_processing_clips_and_snaps_values():
