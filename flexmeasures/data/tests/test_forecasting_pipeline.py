@@ -19,7 +19,11 @@ from timely_beliefs.sensors.func_store.knowledge_horizons import x_days_ago_at_y
 from flexmeasures.data.models.forecasting.custom_models import (
     base_model as base_model_module,
 )
-from flexmeasures.data.models.forecasting.custom_models.base_model import default_n_jobs
+from flexmeasures.data.models.forecasting import custom_models
+from flexmeasures.data.models.forecasting.custom_models.base_model import (
+    BaseModel,
+    default_n_jobs,
+)
 from flexmeasures.data.models.forecasting.custom_models.lgbm_model import CustomLGBM
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.forecasting.exceptions import NotEnoughDataException
@@ -3810,3 +3814,63 @@ def test_training_mutes_warnings_only_while_fitting():
         warnings.warn("raised after fitting", UserWarning)
 
     assert [str(w.message) for w in caught] == ["raised after fitting"]
+
+
+class ConstantModel(BaseModel):
+    """A stand-in model that forecasts the same value for every horizon, to see which model a forecaster runs."""
+
+    file_tag = "constant"
+    value = 42.0
+
+    def _setup(self) -> None:
+        self.fitted_on = None
+
+    def fit(self, series, past_covariates, future_covariates) -> None:
+        self.fitted_on = len(series)
+
+    def predict(self, series, past_covariates, future_covariates, num_samples=500):
+        index = pd.date_range(
+            series.end_time() + series.freq,
+            periods=self.max_forecast_horizon,
+            freq=series.freq,
+        )
+        return TimeSeries.from_times_and_values(
+            index, np.full(self.max_forecast_horizon, self.value)
+        )
+
+
+def test_train_predict_pipeline_forecasts_with_the_model_its_config_names(
+    app,
+    setup_fresh_test_forecast_data,
+    monkeypatch,
+    tmp_path,
+):
+    """The config's model field decides which model is trained, and names the file it is kept in."""
+    monkeypatch.setitem(
+        custom_models.MODEL_REGISTRY,
+        "ConstantModel",
+        f"{__name__}:ConstantModel",
+    )
+    sensor = setup_fresh_test_forecast_data["solar-sensor"]
+    pipeline = TrainPredictPipeline(
+        config={"train-start": "2025-01-01T00:00+00:00", "model": "ConstantModel"}
+    )
+    returns = pipeline.compute(
+        parameters={
+            "sensor": sensor.id,
+            "model-save-dir": str(tmp_path / "models"),
+            "output-path": None,
+            "start": "2025-01-08T00:00+00:00",
+            "end": "2025-01-08T03:00+00:00",
+            "max-forecast-horizon": "PT3H",
+            "forecast-frequency": "PT3H",
+            "probabilistic": False,
+            "dry-run": True,
+        }
+    )
+
+    forecasts = returns[0]["data"]
+    assert len(forecasts) == 3
+    assert (forecasts["event_value"] == ConstantModel.value).all()
+    (kept_model,) = (tmp_path / "models").iterdir()
+    assert kept_model.name.endswith("-constant.pkl")

@@ -1342,3 +1342,26 @@ def test_model_params_defaults_match_the_forecaster():
     lgbm_defaults = LGBMRegressor().get_params()
     for key, default in MODEL_PARAM_DEFAULTS.items():
         assert model.models_params.get(key, lgbm_defaults[key]) == default, key
+
+
+def test_forecaster_config_schema_refuses_an_unknown_model(app):
+    """A config naming a model that is not registered is refused, naming the models that are."""
+    with pytest.raises(ValidationError) as exc:
+        TrainPredictPipelineConfigSchema().load({"model": "NoSuchModel"})
+    (message,) = exc.value.messages["model"]
+    assert "Unknown model 'NoSuchModel'" in message
+    assert "CustomLGBM" in message
+
+
+def test_forecaster_config_schema_accepts_a_registered_model(app, monkeypatch):
+    """A model registered after the schema was defined (e.g. by a plugin) can be chosen, and LightGBM stays the default."""
+    from flexmeasures.data.models.forecasting import custom_models
+
+    monkeypatch.setitem(
+        custom_models.MODEL_REGISTRY, "PluginModel", "some_plugin.models:PluginModel"
+    )
+    assert TrainPredictPipelineConfigSchema().load({})["model"] == "CustomLGBM"
+    assert (
+        TrainPredictPipelineConfigSchema().load({"model": "PluginModel"})["model"]
+        == "PluginModel"
+    )

@@ -1,7 +1,10 @@
+from __future__ import annotations
+
 import logging
 import os
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from typing import Any, Callable
 
 from darts import TimeSeries
@@ -60,6 +63,49 @@ class BaseModel(ABC):
 
     max_forecast_horizon: int
     probabilistic: bool
+
+    # Short name used in the file name of a model kept with model-save-dir.
+    file_tag: str = "model"
+
+    @classmethod
+    def from_pipeline(
+        cls,
+        *,
+        max_forecast_horizon: int,
+        probabilistic: bool,
+        auto_regressive: bool,
+        use_past_covariates: bool,
+        use_future_covariates: bool,
+        ensure_positive: bool,
+        model_params: dict | None,
+        sensor_resolution: timedelta,
+        training_sample_count: int,
+    ) -> BaseModel:
+        """Set up the model the way the training pipeline asks for it.
+
+        The pipeline calls this for whichever model the forecaster config names,
+        so a model that needs more than the common arguments (e.g. lags derived from the sensor resolution) overrides it.
+        By default, the config's model params are passed on as keyword arguments.
+
+        :param max_forecast_horizon:  Number of sensor-resolution steps to forecast.
+        :param probabilistic:         Whether to forecast quantiles rather than a single value.
+        :param auto_regressive:       Whether the forecast is based on the target's history alone.
+        :param use_past_covariates:   Whether past regressors are passed to fit and predict.
+        :param use_future_covariates: Whether future regressors are passed to fit and predict.
+        :param ensure_positive:       Whether to clip negative forecasts to zero.
+        :param model_params:          The config's ``model-params``.
+        :param sensor_resolution:     Event resolution of the sensor being forecast.
+        :param training_sample_count: Number of target values in the training window.
+        """
+        return cls(
+            max_forecast_horizon=max_forecast_horizon,
+            probabilistic=probabilistic,
+            auto_regressive=auto_regressive,
+            use_past_covariates=use_past_covariates,
+            use_future_covariates=use_future_covariates,
+            ensure_positive=ensure_positive,
+            **(model_params or {}),
+        )
 
     def __init__(
         self,

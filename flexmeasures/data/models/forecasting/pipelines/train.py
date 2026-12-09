@@ -4,35 +4,27 @@ import os
 import pickle
 import warnings
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from darts import TimeSeries
 
 from flexmeasures import Sensor
 from flexmeasures.data.models.forecasting.exceptions import NotEnoughDataException
+from flexmeasures.data.models.forecasting.custom_models import (
+    DEFAULT_MODEL,
+    get_model_class,
+)
 from flexmeasures.data.models.forecasting.custom_models.base_model import BaseModel
-from flexmeasures.data.models.forecasting.custom_models.lgbm_model import (
-    CustomLGBM,
-    DEFAULT_SEASONAL_LAGS_STEPS,
+from flexmeasures.data.models.forecasting.custom_models.lgbm_model import (  # noqa: F401
+    derive_daily_lag_steps,  # imported from here by earlier callers
 )
 from flexmeasures.data.models.forecasting.pipelines.base import BasePipeline
 from flexmeasures.data.schemas.sensors import SensorReference
 
 
-def derive_daily_lag_steps(
-    sensor_resolution: timedelta, fallback_lag_steps: int = 24
-) -> int:
-    """Return a daily lag in sensor-resolution steps, if one exists."""
-    one_day = timedelta(days=1)
-    if one_day % sensor_resolution == timedelta(0):
-        return max(int(one_day / sensor_resolution), 1)
-    logging.warning(
-        "Sensor resolution %s does not evenly divide one day. Falling back to "
-        "%s seasonal lag steps.",
-        sensor_resolution,
-        fallback_lag_steps,
-    )
-    return fallback_lag_steps
+def model_file_name(sensor_id: int, counter: int, model: str = DEFAULT_MODEL) -> str:
+    """Name the file a trained model is kept in, when a model-save-dir is given."""
+    return f"sensor_{sensor_id}-cycle_{counter}-{get_model_class(model).file_tag}.pkl"
 
 
 class TrainPipeline(BasePipeline):
@@ -54,6 +46,7 @@ class TrainPipeline(BasePipeline):
         missing_threshold: float = 1.0,
         annotation_regressors: list[dict] | None = None,
         model_params: dict | None = None,
+        model: str = DEFAULT_MODEL,
     ) -> None:
         """
         Initialize the TrainPipeline.
@@ -71,11 +64,13 @@ class TrainPipeline(BasePipeline):
         :param probabilistic: Whether to use a probabilistic model.
         :param ensure_positive: Whether to ensure that predictions are positive.
         :param missing_threshold: Max fraction of missing data allowed before failure. Missing data under the threshold will be filled with our interpolation methods.
-        :param model_params: LightGBM parameter overrides, merged over the model's defaults.
+        :param model_params: Parameters for the model, e.g. LightGBM parameter overrides, merged over the model's defaults.
+        :param model: Name of the model to train, as registered in ``custom_models.MODEL_REGISTRY``.
         """
         self.model_save_dir = model_save_dir
         self.probabilistic = probabilistic
         self.model_params = model_params
+        self.model = model
         self.auto_regressive = (
             True
             if not past_regressors
@@ -163,30 +158,26 @@ class TrainPipeline(BasePipeline):
         )
         y_train = y_train_list[0]
 
-        models = {
-            f"sensor_{self.target_sensor.id}-cycle_{counter}-lgbm.pkl": CustomLGBM(
-                max_forecast_horizon=self.max_forecast_horizon,
-                probabilistic=self.probabilistic,
-                auto_regressive=self.auto_regressive,
-                use_past_covariates=past_covariates_list is not None,
-                use_future_covariates=future_covariates_list is not None,
-                ensure_positive=self.ensure_positive,
-                seasonal_lags_steps=[
-                    derive_daily_lag_steps(self.target_sensor.event_resolution),
-                    *DEFAULT_SEASONAL_LAGS_STEPS,
-                ],
-                training_sample_count=len(y_train),
-                models_params=self.model_params,
+        model = get_model_class(self.model).from_pipeline(
+            max_forecast_horizon=self.max_forecast_horizon,
+            probabilistic=self.probabilistic,
+            auto_regressive=self.auto_regressive,
+            use_past_covariates=past_covariates_list is not None,
+            use_future_covariates=future_covariates_list is not None,
+            ensure_positive=self.ensure_positive,
+            model_params=self.model_params,
+            sensor_resolution=self.target_sensor.event_resolution,
+            training_sample_count=len(y_train),
+        )
+        trained_model = self.train_model(
+            model=model,
+            future_covariates=future_covariates,
+            past_covariates=past_covariates,
+            y_train=y_train,
+        )
+        if self.model_save_dir is not None:
+            self.save_model(
+                trained_model,
+                model_file_name(self.target_sensor.id, counter, self.model),
             )
-        }
-
-        for model_name, model in models.items():
-            trained_model = self.train_model(
-                model=model,
-                future_covariates=future_covariates,
-                past_covariates=past_covariates,
-                y_train=y_train,
-            )
-            if self.model_save_dir is not None:
-                self.save_model(trained_model, model_name)
         return trained_model

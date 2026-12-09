@@ -7347,7 +7347,9 @@
         "properties": {
           "model": {
             "type": "string",
-            "default": "CustomLGBM"
+            "default": "CustomLGBM",
+            "description": "Which model to train and forecast with. Defaults to 'CustomLGBM' (LightGBM).",
+            "example": "CustomLGBM"
           },
           "future-regressors": {
             "type": "array",

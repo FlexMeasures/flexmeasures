@@ -20,9 +20,13 @@ from flask import current_app
 from flexmeasures.data import db
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.forecasting import Forecaster
+from flexmeasures.data.models.forecasting.custom_models import DEFAULT_MODEL
 from flexmeasures.data.models.forecasting.pipelines.base import BasePipeline
 from flexmeasures.data.models.forecasting.pipelines.predict import PredictPipeline
-from flexmeasures.data.models.forecasting.pipelines.train import TrainPipeline
+from flexmeasures.data.models.forecasting.pipelines.train import (
+    TrainPipeline,
+    model_file_name,
+)
 from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.schemas.forecasting.pipeline import (
     ForecasterParametersSchema,
@@ -402,6 +406,7 @@ class TrainPredictPipeline(Forecaster):
             missing_threshold=self._config.get("missing_threshold"),
             annotation_regressors=self._config.get("annotation_regressors", []),
             model_params=self._config.get("model_params"),
+            model=self._config.get("model", DEFAULT_MODEL),
         )
         logging.info(f"Training cycle from {train_start} to {train_end} started ...")
         train_start_time = time.time()
@@ -418,7 +423,11 @@ class TrainPredictPipeline(Forecaster):
             model_path=(
                 os.path.join(
                     self._parameters["model_save_dir"],
-                    f"sensor_{self._parameters['sensor'].id}-cycle_{counter}-lgbm.pkl",
+                    model_file_name(
+                        self._parameters["sensor"].id,
+                        counter,
+                        self._config.get("model", DEFAULT_MODEL),
+                    ),
                 )
                 if self._parameters["model_save_dir"] is not None
                 else None
