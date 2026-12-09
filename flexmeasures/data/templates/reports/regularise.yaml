@@ -62,7 +62,7 @@ parameters:
     # so that the regular values can be stored on the same sensor without being regularised again.
     - name: irregular
       sensor: FILL_IN
-      exclude_source_types: [reporter]
+      exclude-source-types: [reporter]
   output:
     # The sensor to store the regular values, in the unit of the readings, such as the same sensor.
     - name: regular

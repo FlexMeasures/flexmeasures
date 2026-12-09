@@ -63,6 +63,7 @@ from flexmeasures.data.services.automations import (
     AutomationSensorsUnknown,
     create_automation,
     RecurringAutomationFixesAMoment,
+    _source_refusal,
 )
 from flexmeasures.data.services.report_templates import (
     PLACEHOLDER,
@@ -1774,6 +1775,18 @@ def add_forecast(  # noqa: C901
         raise click.UsageError(
             f"Invalid forecasting configuration: {e.messages}"
         ) from e
+    if forecaster is None:
+        # A forecaster-type source may store a reporter (a sum of forecasts, see `AggregatorReporter.source_type`),
+        # so refuse it in the words a forecast automation refuses it with.
+        if source is not None:
+            click.secho(_source_refusal(source, "forecaster"), **MsgStyle.ERROR)
+        else:
+            click.secho(
+                f"Forecaster `{forecaster_class}` is not available."
+                " See `flexmeasures show forecasters` for the forecasters on this server.",
+                **MsgStyle.ERROR,
+            )
+        raise click.Abort()
 
     forecaster.set_job_trigger("CLI")
 
