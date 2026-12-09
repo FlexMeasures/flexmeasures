@@ -1302,25 +1302,28 @@ class TimedBelief(db.Model, tb.TimedBeliefDBMixin):
         )
 
         bdf_dict = {}
-        for sensor in sensors:
-            bdf = cls.search_session(
-                session=db.session,
-                sensor=sensor,
-                # Workaround (1st half) for https://github.com/FlexMeasures/flexmeasures/issues/484
-                event_ends_after=event_starts_after,
-                event_starts_before=event_ends_before,
-                beliefs_after=beliefs_after,
-                beliefs_before=beliefs_before,
-                horizons_at_least=horizons_at_least,
-                horizons_at_most=horizons_at_most,
-                source=parsed_sources,
-                **most_recent_filters,
-                custom_filter_criteria=source_criteria,
-                custom_join_targets=custom_join_targets,
-                # Look the view up once for all sensors, not once per sensor.
-                use_materialized_view=most_recent_beliefs_mview is not None,
-                most_recent_beliefs_mview=most_recent_beliefs_mview,
-            )
+        # Read every sensor's beliefs in as few queries as the filters allow: one per group of sensors that share timing, rather than one per sensor.
+        # Only the database reads are batched; the per-sensor post-processing below is unchanged.
+        # search_session_multi returns one frame per given sensor, in the order given, each the same as what search_session returns for that sensor alone.
+        raw_bdfs = cls.search_session_multi(
+            session=db.session,
+            sensors=sensors,
+            # Workaround (1st half) for https://github.com/FlexMeasures/flexmeasures/issues/484
+            event_ends_after=event_starts_after,
+            event_starts_before=event_ends_before,
+            beliefs_after=beliefs_after,
+            beliefs_before=beliefs_before,
+            horizons_at_least=horizons_at_least,
+            horizons_at_most=horizons_at_most,
+            source=parsed_sources,
+            **most_recent_filters,
+            custom_filter_criteria=source_criteria,
+            custom_join_targets=custom_join_targets,
+            # Look the view up once for all sensors, not once per sensor.
+            use_materialized_view=most_recent_beliefs_mview is not None,
+            most_recent_beliefs_mview=most_recent_beliefs_mview,
+        )
+        for bdf in raw_bdfs:
             if use_latest_version_per_event and not one_deterministic_belief_per_event:
                 # Asking for one belief per event settles the versions itself, family by family,
                 # so it does not need this pass first.

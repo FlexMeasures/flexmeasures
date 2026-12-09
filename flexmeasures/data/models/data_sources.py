@@ -26,6 +26,10 @@ if TYPE_CHECKING:
     from flexmeasures.data.models.user import Account, User
 
 
+class DataGeneratorUnavailable(NotImplementedError):
+    """Raised when a data source names a data generator that is not registered here, because the plugin defining it is not installed or not enabled."""
+
+
 class DataGenerator:
     __data_generator_base__: str | None = None
     _data_source: DataSource | None = None
@@ -559,6 +563,13 @@ class DataSource(db.Model, tb.BeliefSourceDBMixin):
         tb.BeliefSourceDBMixin.__init__(self, name=name)
         db.Model.__init__(self, **kwargs)
 
+    def forget_data_generator(self) -> None:
+        """Drop the data generator set up for this data source, so that the next use sets it up again from what is stored.
+
+        Setting it up deserializes its config, so a sensor the config names that was deleted since only shows once it is set up again.
+        """
+        self._data_generator = None
+
     @property
     def data_generator(self) -> DataGenerator:
         if self._data_generator:
@@ -594,7 +605,7 @@ class DataSource(db.Model, tb.BeliefSourceDBMixin):
                     self.model
                 ]
         if generator_class is None:
-            raise NotImplementedError(
+            raise DataGeneratorUnavailable(
                 f"Data generator '{self.type}/{self.model}' is unavailable. Install or enable its plugin on the server and worker."
             )
 

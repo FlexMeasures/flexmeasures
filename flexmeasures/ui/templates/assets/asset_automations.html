@@ -518,6 +518,17 @@ An active automation follows its cron recurrence in the timezone shown below. Th
                      title="From now on, every run of this automation checks your access, instead of that of the user it runs as now. Use this to take over an automation whose runs are refused, for instance because that user's account was deactivated, or they no longer have access to one of its sensors." style="font-size: 16px"></i>
                   </label>
                 </div>
+                <!-- Handing the runs to someone else is up to admins, and shown once the organisation's users are listed. -->
+                <div class="mb-3 d-none" id="editAutomationRunAsGroup">
+                  <label for="editAutomationRunAs" class="form-label">Run as someone else
+                    <i class="fa fa-info-circle ps-2" data-bs-toggle="tooltip" data-bs-placement="right"
+                     title="From now on, every run of this automation checks the access of the user you choose, for instance before a colleague leaves. The change is written to the asset's audit log." style="font-size: 16px"></i>
+                  </label>
+                  <select class="form-select" id="editAutomationRunAs" disabled>
+                    <option value="">Keep whom it runs as</option>
+                  </select>
+                  <div class="form-text" id="editAutomationRunAsNote"></div>
+                </div>
                 <div class="form-check mb-3">
                   <input class="form-check-input" type="checkbox" id="editAutomationActive">
                   <label class="form-check-label" for="editAutomationActive">Active</label>
@@ -617,6 +628,12 @@ An active automation follows its cron recurrence in the timezone shown below. Th
   const userCanRunAutomations = {{ user_can_create_children | tojson }};
   // Switching monitoring off silences the digest for whoever receives it, so only admins may, and the forms leave the field out for everyone else.
   const userCanChangeMonitoring = {{ user_can_change_monitoring | tojson }};
+  // Choosing someone else for an automation to run as is up to admins as well, and offered from the users of the asset's organisation (none for a public asset).
+  const userCanAssignRunUser = {{ user_can_assign_run_user | tojson }};
+  const assetAccountId = {{ asset.account_id | tojson }};
+  // A host admin or a consultant may pick from the users of another organisation than their own, which the picker's note then names.
+  const assetAccountName = {{ (asset.owner.name if asset.owner else None) | tojson }};
+  const currentUserAccountId = {{ current_user.account_id | tojson }};
   const automationTypes = {{ automation_types | tojson }};
   // The types whose tab shows even while it lists nothing; any other type's tab shows only while the listing holds one of its automations.
   const alwaysShownAutomationTypes = new Set({{ always_shown_automation_types | tojson }});
@@ -1693,9 +1710,48 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     return runsAs.id === currentUserId ? `Runs as you (${name}).` : `Runs as ${name}.`;
   }
 
+  /* The users the edit form offers to run an automation as: the active users of the asset's organisation, by name,
+     leaving out you, as Run as me says that, and whom it runs as already. */
+  function runUserOptions(users, runsAs) {
+    return users
+      .filter((user) => user.active !== false && user.id !== currentUserId && user.id !== runsAs?.id)
+      .map((user) => ({ id: user.id, name: user.username }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  const RUN_AS_USERS = currentUserAccountId === assetAccountId
+    ? "your organisation's users"
+    : `the users of ${assetAccountName ?? "the asset's organisation"}`;
+  const RUN_AS_NOTE = `Lists ${RUN_AS_USERS}. Saving checks that the chosen user can access every sensor this automation uses.`;
+
+  function fillRunUserPicker(users, runsAs) {
+    const picker = document.getElementById("editAutomationRunAs");
+    picker.length = 1;
+    for (const option of runUserOptions(users, runsAs)) {
+      picker.add(new Option(`${option.name} (user ${option.id})`, String(option.id)));
+    }
+    picker.value = "";
+    picker.disabled = false;
+    $("#editAutomationRunAsGroup").removeClass("d-none");
+  }
+
+  // The organisation's users are the same for every automation on the page, so they are asked for once.
+  let runUserCandidates = null;
+  function loadRunUserCandidates() {
+    if (runUserCandidates === null) {
+      runUserCandidates = $.ajax({ url: `/api/v3_0/users?account=${assetAccountId}`, method: "GET" });
+      // A failed request is asked again the next time the form opens.
+      runUserCandidates.fail(() => { runUserCandidates = null; });
+    }
+    return runUserCandidates;
+  }
+
   function resetEditAutomationDefinition() {
     $("#editAutomationParameters, #editAutomationConfig").val("").prop("disabled", true);
     $("#editAutomationRunAsMe").prop("checked", false).prop("disabled", true);
+    $("#editAutomationRunAs").val("").prop("disabled", true);
+    $("#editAutomationRunAsGroup").addClass("d-none");
+    $("#editAutomationRunAsNote").text(RUN_AS_NOTE);
     $("#editAutomationRunAsMeGroup").removeClass("d-none");
     $("#editAutomationRunsAs").text("");
     $("#editAutomationGenerator").text("");
@@ -1730,7 +1786,11 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         edited.config = config;
       }
     }
-    if ($("#editAutomationRunAsMe").is(":checked")) {
+    // The picker and Run as me clear each other, so at most one of them is set.
+    const runAs = $("#editAutomationRunAs").val();
+    if (runAs) {
+      edited["run-as"] = Number(runAs);
+    } else if ($("#editAutomationRunAsMe").is(":checked")) {
       edited["run-as-me"] = true;
     }
     return edited;
@@ -1851,10 +1911,46 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     );
   }
 
+  /* The one thing the viewer can do about a status, by its reason and by whether they may edit the automation.
+     A single action rather than a list, so the hover text stays short; the info panel keeps the full message and details. */
+  function statusHint(status) {
+    switch (status.reason) {
+      case "run-user-inactive":
+        return userCanManage
+          ? "Edit it and tick Run as me."
+          : "Ask your organisation admin to reactivate the user or take the runs over.";
+      case "definition-invalid":
+        return "Edit it to pick another sensor.";
+      case "plugin-unavailable":
+        return "Ask your host to install the plugin.";
+      case "jobs-failed":
+        return "Open its panel for the error and its jobs.";
+      default:
+        return "";
+    }
+  }
+
+  // Say on its row when an automation's runs are refused, or failing, as it otherwise looks like any other automation.
+  function statusBadge(automation) {
+    const status = automation.status || {};
+    const withHint = (message) => [message, statusHint(status)].filter(Boolean).join("\n");
+    if (status.state === "runs-refused") {
+      const title = withHint(status.message || "Its runs are refused.");
+      return ` <span class="badge bg-warning text-dark automation-runs-refused" title="${esc(title)}">runs refused</span>`;
+    }
+    if (status.state === "runs-failing") {
+      const title = withHint(status.message || "Its latest run failed.");
+      return ` <span class="badge bg-danger automation-runs-failing" title="${esc(title)}">runs failing</span>`;
+    }
+    return "";
+  }
+
   function AutomationRow(automation) {
     return {
       id: automation.id,
-      name: esc(automation.name) + (automation.critical ? ' <span class="badge bg-danger" title="Critical: a failed run is handed to this server\'s critical-automation-failure hooks.">critical</span>' : ""),
+      name: esc(automation.name)
+        + (automation.critical ? ' <span class="badge bg-danger" title="Critical: a failed run is handed to this server\'s critical-automation-failure hooks.">critical</span>' : "")
+        + statusBadge(automation),
       "asset-name": `<a href="/assets/${encodeURIComponent(automation.asset)}/automations">${esc(automation["asset-name"] || "")}</a>`,
       "created-at": createdAt(automation),
       // Sorted by activity first, then with the unmonitored ones of each kind together.
@@ -2252,6 +2348,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
   function makeAutomationsTable(automationType, automations) {
     const scope = includeChildAssets && assetHasChildren ? "on this asset or below it" : "on this asset";
     const columns = [
+      { data: "id", title: "ID", orderable: true },  // as on the other listings, so an automation can be told by its ID at a glance
       { data: "name", title: "Name" },
       ...(assetHasChildren && includeChildAssets ? [{ data: "asset-name", title: "Asset" }] : []),
       { data: "created-at", title: "Created At", render: renderSortable },
@@ -2263,7 +2360,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
       { data: "info", title: "", className: "text-center align-middle", orderable: false },
       ...(userCanManage || userCanRunAutomations ? [{ data: "actions", title: "", className: "text-center align-middle", orderable: false }] : []),
     ];
-    // The Asset column shifts the ones after it along, so order by where Created At actually sits.
+    // The ID column, and the Asset column when shown, shift the ones after them along, so order by where Created At actually sits.
     const createdAtColumn = columns.findIndex(column => column.data === "created-at");
     const table = $(`#automationsTable-${automationType}`);
     // The set of columns depends on the scope, so a scope change rebuilds rather than redraws.
@@ -2459,11 +2556,17 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     });
   }
 
+  /* Whether the API refused something for the user the automation runs as, which taking the automation over solves. */
+  function refusedForRunUser(xhr) {
+    const reason = xhr.responseJSON?.reason;
+    return xhr.status === 403 && (reason === "run-user-inactive" || reason === "run-user-lacks-access");
+  }
+
   /* Why an edit was refused, as the edit form says it.
      A refusal for the user the automation runs as tells API clients to send run-as-me, while the form has a checkbox for that. */
   function editRefusalText(xhr) {
     const response = xhr.responseJSON;
-    if (xhr.status === 403 && response?.reason === "run-user-lacks-access") {
+    if (refusedForRunUser(xhr)) {
       return `${response.refusal} Tick Run as me and save again to take over.`;
     }
     return apiError(xhr, "Could not update the automation.");
@@ -2623,6 +2726,24 @@ An active automation follows its cron recurrence in the timezone shown below. Th
           if (Number($("#editAutomationId").val()) === automation.id) {
             editAutomationLoaded = loadedEditDefinition(automation, res);
             fillEditAutomationDefinition(editAutomationLoaded);
+            if (userCanAssignRunUser && assetAccountId !== null) {
+              const runsAs = editAutomationLoaded.runsAs;
+              loadRunUserCandidates().then(
+                (users) => {
+                  if (Number($("#editAutomationId").val()) === automation.id) {
+                    fillRunUserPicker(users, runsAs);
+                  }
+                },
+                (xhr) => {
+                  if (Number($("#editAutomationId").val()) === automation.id) {
+                    $("#editAutomationRunAsGroup").removeClass("d-none");
+                    $("#editAutomationRunAsNote").text(
+                      `Could not list ${RUN_AS_USERS}: ${automationAjaxErrorMessage(xhr)}.`
+                    );
+                  }
+                }
+              );
+            }
           }
         },
         error: function (xhr) {
@@ -2707,6 +2828,18 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         setNewAutomationDraft(true);
       }
       $("#newAutomationErr").addClass("d-none");
+    });
+
+    // Choosing someone to run as and running as yourself are two answers to the same question, so picking one clears the other.
+    $("#editAutomationRunAs").on("change", function () {
+      if ($(this).val()) {
+        $("#editAutomationRunAsMe").prop("checked", false);
+      }
+    });
+    $("#editAutomationRunAsMe").on("change", function () {
+      if ($(this).is(":checked")) {
+        $("#editAutomationRunAs").val("");
+      }
     });
 
     $("#editAutomationForm").submit(function (event) {
@@ -3164,7 +3297,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         error: function (xhr) {
           // The API tells its clients to send run-as-me, while on this page that is the Run as me box in the edit form.
           const response = xhr.responseJSON;
-          const reason = xhr.status === 403 && response?.reason === "run-user-lacks-access"
+          const reason = refusedForRunUser(xhr)
             ? `${response.refusal.replace(/\.+$/, "")}. Open Edit, tick Run as me and save to take it over`
             : automationAjaxErrorMessage(xhr);
           showAutomationsError(`Could not run automation ${automationId}: ${reason}.`);

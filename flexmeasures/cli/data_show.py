@@ -548,6 +548,7 @@ def list_automations(
                     automation.cronstr,
                     automation.timezone,
                     _runs_as(automation),
+                    _status(automation),
                 )
                 for automation in automations
             ],
@@ -562,6 +563,7 @@ def list_automations(
                 "Cron",
                 "Timezone",
                 "Runs as",
+                "Status",
             ],
         )
     )
@@ -575,6 +577,16 @@ def _runs_as(automation: Automation) -> str:
         # Set up through the CLI, which is trusted, so its runs check nobody's access.
         return "nobody (CLI)"
     return describe_run_user(automation.execution_user_id)
+
+
+def _status(automation: Automation, with_message: bool = False) -> str:
+    """Say whether the automation's runs can start and work, as stored on it, and if not, why not."""
+    status = automation.status
+    if automation.status_reason is not None:
+        status += f" ({automation.status_reason})"
+    if with_message and automation.status_message is not None:
+        status += f": {automation.status_message}"
+    return status
 
 
 def _show_automation(automation: Automation):
@@ -603,6 +615,7 @@ def _show_automation(automation: Automation):
                 ),
                 ("Timezone", automation.timezone),
                 ("Runs as", _runs_as(automation)),
+                ("Status", _status(automation, with_message=True)),
                 ("Created at", automation.created_at.isoformat()),
                 ("Cursor", automation.cursor.isoformat()),
                 (

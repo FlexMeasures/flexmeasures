@@ -59,6 +59,12 @@ from flexmeasures.data.queries.generic_assets import (
     asset_is_in_subtree,
     descendants_cte,
 )
+from flexmeasures.data.services.automation_status import (
+    note_dispatch_failed,
+    note_dispatch_queued,
+    note_run_executed_and_commit,
+    refresh_automation_status,
+)
 from flexmeasures.data.services.report_templates import refuse_unfilled_placeholders
 from flexmeasures.data.services.utils import failed_job_reason
 from flexmeasures.data.services.data_generators import (
@@ -1120,6 +1126,7 @@ def mark_automation_run_dispatch_queued(
     run.claim_owner = None
     run.claim_expires_at = None
     _finish_attempt(attempt, "queued", run.queued_job_count)
+    note_dispatch_queued(run)
     db.session.commit()
 
 
@@ -1151,6 +1158,8 @@ def mark_automation_run_dispatch_failed(
     )
     _finish_attempt(attempt, run.dispatch_state, queued_count, error)
     db.session.commit()
+    # Only now, as working out the status may roll back the session, which would lose the record of the failure.
+    note_dispatch_failed(run.id)
     if _dispatch_was_given_up(run):
         # No runner will pick this occurrence up again, so this is the moment FlexMeasures gives up on dispatching it:
         # only scheduled forecasts and schedules are dispatched again, and only while they have attempts left (see `get_dispatchable_automation_runs`).
@@ -1483,6 +1492,7 @@ def record_automation_job_succeeded(
         run.last_error_type = None
         run.last_error_message = None
     db.session.commit()
+    note_run_executed_and_commit(run.id)
     _release_runs_waiting_for_ended_run(run)
 
 
@@ -1575,6 +1585,8 @@ def _record_automation_job_failure(
         run.last_error_type = error_type
         run.last_error_message = error_message
     db.session.commit()
+    # Only now, so that a failure to work out the status cannot lose the record of the job's failure.
+    note_run_executed_and_commit(run.id)
     if run.execution_state == "failed":
         from flexmeasures.data.services.automation_failure_hooks import (
             notify_critical_automation_failure,
@@ -2456,6 +2468,40 @@ class AutomationSensorsUnknown(Exception):
     """
 
 
+def _flatten_validation_messages(messages: Any, path: str = ""):
+    """Yield each message of a marshmallow `ValidationError` with the path to its field, such as "past-regressors[0]"."""
+    if isinstance(messages, dict):
+        for key, value in messages.items():
+            if key == "_schema":
+                # An error about the schema as a whole belongs to the field holding it.
+                sub_path = path
+            elif isinstance(key, int):
+                sub_path = f"{path}[{key}]"
+            else:
+                sub_path = f"{path}.{key}" if path else str(key)
+            yield from _flatten_validation_messages(value, sub_path)
+    elif isinstance(messages, (list, tuple)):
+        for message in messages:
+            yield from _flatten_validation_messages(message, path)
+    else:
+        yield path, str(messages)
+
+
+def describe_automation_error(exc: Exception) -> str:
+    """Say what went wrong in one line, for an automation's status message and the CLI.
+
+    A marshmallow `ValidationError` holds its messages in a nested dict, which reads poorly as it is,
+    so its messages are listed by field path instead, e.g. "past-regressors[0]: No sensor found with ID 10.",
+    several joined with "; ". Any other error is described by its own message.
+    """
+    if not isinstance(exc, ValidationError):
+        return str(exc)
+    return "; ".join(
+        f"{path}: {message}" if path else message
+        for path, message in _flatten_validation_messages(exc.messages)
+    )
+
+
 def resolve_schedule_automation_sensors(
     parameters: dict, asset_id: int, automation_timezone: str | None = None
 ) -> dict[str, list[Sensor]]:
@@ -2507,7 +2553,7 @@ def resolve_schedule_automation_sensors(
             # and the caller goes on to render a response through it.
             db.session.rollback()
         raise AutomationSensorsUnknown(
-            f"Could not determine the sensors of schedule automation on asset {asset_id}: {exc}"
+            f"Could not determine the sensors of schedule automation on asset {asset_id}: {describe_automation_error(exc)}"
         ) from exc
 
     resolved_trigger = {
@@ -2554,7 +2600,7 @@ def resolve_automation_sensors(
             )
         except (NotImplementedError, ValidationError, ValueError) as exc:
             raise AutomationSensorsUnknown(
-                f"Could not determine the sensors of schedule automation {automation.id}: {exc}"
+                f"Could not determine the sensors of schedule automation {automation.id}: {describe_automation_error(exc)}"
             ) from exc
     generator = generator_of_run(automation, automation_run)
     if generator is None:
@@ -2581,7 +2627,7 @@ def resolve_automation_sensors(
         )
     except (NotImplementedError, ValidationError) as e:
         raise AutomationSensorsUnknown(
-            f"Could not determine the sensors of automation {automation.id}: {e}"
+            f"Could not determine the sensors of automation {automation.id}: {describe_automation_error(e)}"
         ) from e
 
 
@@ -3357,6 +3403,7 @@ def create_automation(
         automation.execution_user_id = _current_user_id()
     if dependencies:
         set_automation_dependencies(automation, dependencies, origin=origin)
+    refresh_automation_status(automation)
     return automation, warnings
 
 
@@ -3390,14 +3437,37 @@ class RunUserLacksAccess(Forbidden):
     """An edit refused because the user whom the automation runs as could not run the edited definition.
 
     The refusal itself is kept apart from how to take over the runs, which the API and the edit form each say in their own way.
+    The reason names the kind of refusal for machines, as `RunsRefused` does.
     """
 
-    def __init__(self, refusal: str, editor: str):
+    def __init__(
+        self, refusal: str, editor: str, reason: str = "run-user-lacks-access"
+    ):
         super().__init__()
         self.refusal = refusal
+        self.reason = reason
         self.api_message = (
             f"{refusal} Send run-as-me to have it run as you, {editor}, instead."
         )
+
+
+class UnnameableRunUser(ValueError):
+    """A user named to run an automation who does not exist, is inactive, or is not one the user making the change may see.
+
+    The three are refused alike, so that the refusal tells nothing about users of other organisations;
+    an interface reports it against the field naming the user (`run-as` in the API).
+    """
+
+
+class AssignedRunUserLacksAccess(Forbidden):
+    """An edit refused because the user it names for the automation to run as could not run it, as every run would then be refused.
+
+    The refusal says why (see `run_user_problem`), and leaves it to the interface to say that nothing was changed.
+    """
+
+    def __init__(self, refusal: str):
+        super().__init__(refusal)
+        self.refusal = refusal
 
 
 def describe_run_user(user_id: int | None) -> str:
@@ -3798,6 +3868,7 @@ def _check_run_user_access(automation: Automation, prepared: PreparedAutomation)
             f"You cannot change this automation while it runs as {describe_run_user(automation.execution_user_id)},"
             " who is missing or inactive.",
             editor,
+            reason="run-user-inactive",
         )
     kept_sensor_ids = current_sensor_ids(automation)
     for role, permission, _, _ in SENSOR_ROLES:
@@ -3870,6 +3941,27 @@ def _take_over_runs(automation: Automation) -> list[str]:
     return _set_run_user(automation, _current_user_id())
 
 
+def _change_run_user(
+    automation: Automation, run_as_editor: bool, run_as_user_id: int | None
+) -> list[str]:
+    """Make the user making a change, or the named user, the one whom the automation runs as, if either was asked for.
+
+    A named user is checked on the edited automation, so against what it computes from now on.
+
+    :returns: a list of (human-readable) changes; empty if nothing changed.
+    :raises AssignedRunUserLacksAccess: if the named user could not run the automation.
+    """
+    if run_as_editor:
+        return _take_over_runs(automation)
+    if run_as_user_id is None:
+        return []
+    changes = _set_run_user(automation, run_as_user_id)
+    problem = run_user_problem(automation, named=True)
+    if problem is not None:
+        raise AssignedRunUserLacksAccess(problem)
+    return changes
+
+
 def _set_run_user(automation: Automation, user_id: int) -> list[str]:
     """Make the given user the one whom the automation runs as.
 
@@ -3905,14 +3997,25 @@ def _validate_automation_edit(
             "Only a user making the change can have the automation run as them."
         )
     if run_as_user_id is not None:
-        if check_permissions or run_as_editor:
+        if run_as_editor:
             raise ValueError(
-                "Only the CLI, which is trusted, can have the automation run as someone else."
+                "Name either the user to run the automation as, or have it run as you, not both."
             )
         run_as_user = db.session.get(User, run_as_user_id)
-        if run_as_user is None or not run_as_user.active:
-            raise ValueError(
-                f"User {run_as_user_id} is missing or inactive, so the automation cannot run as them."
+        # A user whom the editor may not see is refused alike, so that the refusal tells nothing about them.
+        if (
+            run_as_user is None
+            or not run_as_user.active
+            or (check_permissions and not _current_user_may_see_user(run_as_user))
+        ):
+            # The CLI sees every user, so for it the refusal can be precise.
+            why = (
+                "does not exist, is inactive or is not one you may name"
+                if check_permissions
+                else "is missing or inactive"
+            )
+            raise UnnameableRunUser(
+                f"User {run_as_user_id} {why}, so the automation cannot run as them."
             )
     # Taking over the runs alone validates the current definition, as the sensors it names are then checked against someone else.
     if not run_as_editor and all(
@@ -3929,26 +4032,47 @@ def _validate_automation_edit(
         source=source,
         check_permissions=check_permissions,
     )
-    if check_permissions and not run_as_editor:
+    # A newly named run user is checked once the edit is applied (see `update_automation`), so the current one need not pass.
+    if check_permissions and not run_as_editor and run_as_user_id is None:
         _check_run_user_access(automation, prepared)
     return prepared
 
 
-def user_may_change_monitoring(user, asset) -> bool:
-    """Tell whether the user may switch the monitoring of the asset's automations on or off.
+def _current_user_may_see_user(user) -> bool:
+    """Tell whether the user making a change may see the given user, as the users listing would show them."""
+    from flask_security import current_user
 
-    Switching it off silences the digest for whoever receives it, so it is up to admins:
-    the host's admins, and the account-admins of the organisation owning the asset.
-    Members and consultants may not, although they may manage the automations otherwise.
+    from flexmeasures.data.automations import user_has_permission
+
+    return user_has_permission(current_user, user, "read")
+
+
+def user_administers_automations(user, asset) -> bool:
+    """Tell whether the user may make the decisions about the asset's automations that are up to admins.
+
+    These are switching their monitoring on or off, which silences the digest for whoever receives it,
+    and choosing someone else for an automation to run as, whose access its runs then use without them choosing to take it over.
+    They are up to the host's admins, the account-admins of the organisation owning the asset,
+    and the consultants of its consultancy, who may already create and update things in that organisation, users included.
+    Members may not, although they may manage the automations otherwise.
     """
-    from flexmeasures.auth.policy import ACCOUNT_ADMIN_ROLE, user_has_admin_access
+    from flexmeasures.auth.policy import (
+        ACCOUNT_ADMIN_ROLE,
+        CONSULTANT_ROLE,
+        user_has_admin_access,
+    )
 
     if user_has_admin_access(user, "update"):
         return True
+    if asset.account_id is None:
+        return False
+    if user.account_id == asset.account_id and user.has_role(ACCOUNT_ADMIN_ROLE):
+        return True
+    consultancy_id = asset.owner.consultancy_account_id
     return (
-        asset.account_id is not None
-        and user.account_id == asset.account_id
-        and user.has_role(ACCOUNT_ADMIN_ROLE)
+        consultancy_id is not None
+        and user.account_id == consultancy_id
+        and user.has_role(CONSULTANT_ROLE)
     )
 
 
@@ -4069,10 +4193,13 @@ def update_automation(
     who stays the same, so that nobody's access widens without them knowing.
     Set `run_as_editor` as well to make the user making the change the one whom the automation runs as, instead;
     the sensors of the (edited) definition are then checked against that user's access only.
-    The CLI, which is trusted, can instead name the user to run as, with `run_as_user_id`;
-    whether that user may run the automation is up to the caller to check (see `run_user_problem`).
+    Or name another user to run as, with `run_as_user_id`: the CLI, which is trusted, may name anyone,
+    while a user making the change may only name a user they may see, and naming themselves is taking over;
+    whether they may choose for someone else at all is up to the caller to check (see `user_administers_automations`).
+    The edited automation is then checked against the access of the named user, as the CLI did before (see `run_user_problem`).
 
     An audit log record is added to the asset.
+    When an edit is refused, the caller rolls the session back, as some changes may already be made.
 
     :param dependencies:        the automations whose runs this automation's runs wait for, replacing the ones it had; None leaves them as they are.
     The retry settings are described on `Automation`; `UNCHANGED` leaves a setting as it is, and None restores its default.
@@ -4080,11 +4207,16 @@ def update_automation(
                                 including that they may read the upstream automations named in `dependencies`.
     :returns: a list of (human-readable) changes; empty if nothing changed.
     :raises marshmallow.ValidationError: if the new definition, or the dependencies, are not possible.
+    :raises ValueError: if the named user is missing, inactive, or not one the user making the change may see.
+    :raises AssignedRunUserLacksAccess: if the named user could not run the edited automation.
     :raises werkzeug.exceptions.Forbidden: if a sensor, or the named data source, is not accessible to the user,
                                            or a sensor is not accessible to the user whom the automation runs as.
     """
     from flexmeasures.data.models.audit_log import AssetAuditLog
 
+    # Naming yourself is taking the runs over, which needs no admin, and is checked against your own access only.
+    if check_permissions and run_as_user_id == _current_user_id():
+        run_as_editor, run_as_user_id = True, None
     # Check everything before changing anything, so that a refused update leaves the automation as it was.
     retry_settings = {
         name: value
@@ -4142,10 +4274,7 @@ def update_automation(
         definition_changes = _apply_automation_edit(automation, prepared)
         changes.extend(definition_changes)
         new_revision = bool(definition_changes)
-    if run_as_editor:
-        changes.extend(_take_over_runs(automation))
-    if run_as_user_id is not None:
-        changes.extend(_set_run_user(automation, run_as_user_id))
+    changes.extend(_change_run_user(automation, run_as_editor, run_as_user_id))
     if reset_cursor or new_revision:
         # A new revision keeps the durable runs of the old and the new schedule (or definition) apart,
         # even where they fall on the same scheduled UTC time.
@@ -4166,6 +4295,8 @@ def update_automation(
             automation.asset,
             f"Updated automation '{automation.name}' ({automation.id}): {'; '.join(changes)}. Via {origin}.",
         )
+    # An edit is also how a refused automation gets fixed (say, by taking over its runs), so its status is worked out anew.
+    refresh_automation_status(automation)
     return changes + dependency_changes
 
 
@@ -4418,10 +4549,12 @@ def check_run_access(
         )
 
 
-def run_user_problem(automation: Automation) -> str | None:
+def run_user_problem(automation: Automation, named: bool = False) -> str | None:
     """Say why the user whom an automation runs as could not run it, as every run would be refused, or None if they could.
 
     The answer says nothing about how to take the runs over, which is up to the interface asking.
+    For a user just named to run it (`named`), whom it does not run as once the edit is refused,
+    the answer speaks of that user alone, e.g. "Ann (user 4) does not have 'read' permission on sensor 10."
     """
     from flexmeasures.data.automations import RunsRefused
 
@@ -4430,7 +4563,7 @@ def run_user_problem(automation: Automation) -> str | None:
     except AutomationSensorsUnknown as exc:
         return str(exc)
     except RunsRefused as exc:
-        return exc.refusal
+        return exc.user_problem if named else exc.refusal
     return None
 
 

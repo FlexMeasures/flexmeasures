@@ -95,6 +95,10 @@ from flexmeasures.data.schemas.scheduling import (
 )
 from flexmeasures.data.schemas.units import UnitField
 from flexmeasures.data.services.sensors import get_sensor_stats
+from flexmeasures.data.services.automation_status import (
+    commit_refreshed_automation_statuses,
+)
+from flexmeasures.data.services.automations import get_automations_involving_sensor
 from flexmeasures.data.services.sensors import delete_sensor as delete_sensor_and_data
 from flexmeasures.data.services.sensors import sensor_contains_data
 from flexmeasures.data.services.scheduling import (
@@ -547,6 +551,34 @@ class TriggerScheduleKwargsSchema(SupportsLegacyFieldAliases, Schema):
     )
 
 
+def regular_series(values: pd.Series, resolution: timedelta) -> list[dict]:
+    """Split values indexed by event start into regular series, in the shape of posted sensor data.
+
+    A new series starts wherever two events are not one resolution apart in absolute time,
+    such as around a clock change that values on their local time cannot follow in fixed steps.
+    Slots without a value are given as null.
+    """
+    if values.empty:
+        return []
+    if resolution == timedelta(0):
+        breaks = [0, len(values)]
+    else:
+        steps = values.index.to_series().diff().iloc[1:]
+        breaks = [0] + [i + 1 for i, step in enumerate(steps) if step != resolution]
+        breaks.append(len(values))
+    chunks = []
+    for first, last in zip(breaks[:-1], breaks[1:]):
+        chunk = values.iloc[first:last]
+        chunks.append(
+            dict(
+                start=isodate.datetime_isoformat(chunk.index[0]),
+                duration=duration_isoformat(len(chunk) * resolution),
+                values=chunk.astype(object).where(chunk.notna(), None).tolist(),
+            )
+        )
+    return chunks
+
+
 def _only_sensors_in_fitting_units(
     sensor_query, compatible_unit: str | None, unit_dimension: str | None
 ):
@@ -950,7 +982,14 @@ class SensorAPI(FlaskView):
         "post-data",
         ctx_arg_name="sensor",
     )
-    def post_data(self, id: int, sensor: Sensor, sensor_data: dict):
+    def post_data(
+        self,
+        id: int,
+        sensor: Sensor,
+        sensor_data: dict,
+        dry_run: bool = False,
+        expanded: dict | None = None,
+    ):
         """
         .. :quickref: Data; Post sensor data
         ---
@@ -969,6 +1008,26 @@ class SensorAPI(FlaskView):
             The list of values may include null values.
             The request body is limited by FLEXMEASURES_MAX_SENSOR_DATA_INGESTION_BYTES
             (3 MiB by default).
+
+            **Repeating values.**
+            With `repeat` and `until`, the values are a pattern (such as one day of SoC limits) that is saved, and then repeated daily, on the same weekday only, on workdays or on weekends, until the given date.
+            The pattern itself is saved too, unless the repeat days leave out the day it starts on (such as a Saturday pattern repeated on workdays).
+            The pattern may be at most one day long when repeated daily, on workdays or on weekends, or one week long when repeated on the same weekday,
+            it may not be finer than the sensor's resolution, and the sensor may not record instantaneous values.
+            Each repeat lands on the same local time in the sensor's timezone, also across daylight saving time transitions (¹).
+            The response then includes a `report`, which counts the values saved, lists the clock changes that left out, repeated or moved a value, and counts the clock changes checked.
+            Repeating is limited to one year after the pattern starts, and to FLEXMEASURES_MAX_REPEATED_SENSOR_VALUES values (100,000 by default).
+
+            **Dry run.**
+            With `dry-run`, nothing is saved, and the response holds the values that would be saved (`data`), in the sensor's unit and at its resolution, plus the `report` when repeating.
+            A dry run is always answered directly, rather than as a job.
+            `data` lists the values in the shape of posted sensor data, as regular series in time order (¹), with null values filling the gaps between repeats.
+
+            (¹) On a clock change, repeats stay on the local wall-clock time.
+            On fall-back, the repeated hour gets an extra event (reported under `duplicated`).
+            On spring-forward, a value whose slot the clock skips entirely is left out (`omitted`),
+            and a slot the clock skips in part starts when the clock resumes and keeps its full duration, so it may overlap the next slot (`shifted`).
+            In a dry run, `data` is therefore always a list of regular series: usually one, more when an event falls off the sensor's resolution grid (such as around half-hour clock changes).
 
           security:
             - ApiAuthKey: []
@@ -989,11 +1048,44 @@ class SensorAPI(FlaskView):
                       "start": "2021-06-07T00:00:00+02:00"
                       "duration": "PT1H"
                       "unit": "m³/h"
+                  repeat_dry_run:
+                    summary: Check what repeating two hourly SoC minima daily would save
+                    value:
+                      "values": [80, 90]
+                      "start": "2026-11-02T06:00:00+01:00"
+                      "duration": "PT2H"
+                      "unit": "kWh"
+                      "repeat": "daily"
+                      "until": "2026-11-03"
+                      "dry-run": true
           responses:
             202:
               description: ACCEPTED
             200:
               description: PROCESSED
+              content:
+                application/json:
+                  examples:
+                    repeat_dry_run:
+                      summary: What repeating two hourly SoC minima daily would save
+                      value:
+                        data:
+                          - start: "2026-11-02T06:00:00+01:00"
+                            duration: "PT26H"
+                            values: [80, 90, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, 80, 90]
+                            unit: "kWh"
+                        report:
+                          n-values: 4
+                          period: "daily"
+                          n-occurrences: 1
+                          pattern-included: true
+                          n-omitted: 0
+                          n-duplicated: 0
+                          n-shifted: 0
+                          n-transitions-checked: 0
+                          transitions: []
+                        status: PROCESSED
+                        message: Request has been processed.
             400:
               description: INVALID_REQUEST
             401:
@@ -1007,12 +1099,31 @@ class SensorAPI(FlaskView):
           tags:
             - Sensors
         """
+        report = None
+        if expanded is not None and expanded["report"] is not None:
+            report = {
+                "n-values": int(expanded["values"].notna().sum()),
+                **expanded["report"].to_dict(),
+            }
+        if dry_run:
+            response, code = request_processed()
+            response["data"] = [
+                dict(chunk, unit=expanded["unit"])
+                for chunk in regular_series(
+                    expanded["values"], resolution=sensor.event_resolution
+                )
+            ]
+            if report is not None:
+                response["report"] = report
+            return response, code
         response, code = process_sensor_data_ingestion(
             sensor_id=sensor.id,
             user_id=current_user.id,
             sensor_data=sensor_data,
             force_synchronous=use_legacy_job_responses(sensor.generic_asset),
         )
+        if report is not None:
+            response = dict(response, report=report)
         return response, code
 
     @route("/<id>/data", methods=["GET"])
@@ -2037,8 +2148,15 @@ class SensorAPI(FlaskView):
         sensor_name = sensor.name
         if sensor_contains_data(sensor):
             check_access(sensor, "delete-data")
+        # An automation refers to its sensors by ID, which no foreign key protects, so its runs are refused once one is gone.
+        # Finding them works out the sensors of every automation, which is acceptable for something as rare as deleting a sensor.
+        involved_automations = get_automations_involving_sensor(sensor)
         delete_sensor_and_data(sensor)
         db.session.commit()
+        # This comes after the commit, as working out a status may roll back the session.
+        commit_refreshed_automation_statuses(
+            involved_automations, after=f"sensor {id} was deleted"
+        )
         current_app.logger.info("Deleted sensor '%s'." % sensor_name)
         return {}, 204
 

@@ -67,6 +67,8 @@ Automations are active by default (use ``--inactive`` to create them in deactiva
 Use ``flexmeasures edit automation`` to rename, re-schedule (``--cron``), change the timezone, activate or deactivate an automation, and ``flexmeasures delete automation`` to remove one.
 These changes are recorded in the asset's audit log.
 
+.. _automation_edit:
+
 Editing what an automation computes
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -96,11 +98,16 @@ To have the automation run as you from then on, tick *Run as me* in the *Edit* f
 the sensors are then checked against your access only, and the switch is written to the asset's audit log.
 Use this to take over an automation whose runs are refused, for instance because that user's account was deactivated, or they no longer have access to one of its sensors.
 
+Admins, the account admins of the asset's organisation and its consultants can also hand the automation to someone else, for instance before a colleague leaves:
+pick that user under *Run as someone else* in the *Edit* form, which lists the users of the asset's organisation, or send their ID as ``run-as`` with the PATCH request.
+The change is refused when that user could not run the automation, as every run would then be refused, and it is written to the asset's audit log, naming both users.
+Other users who manage the automation can only take it over themselves.
+
 An automation set up through the CLI runs as nobody, as the CLI is trusted, so its runs check nobody's access.
 An edit of it through the API or the UI is checked against the editor's access only, and its runs stay unchecked, unless the editor takes it over.
 An edit through the CLI is not checked against anyone's access either,
-but it warns when the user the automation runs as could not run what it now computes, as every run would then be refused;
-``flexmeasures edit automation --run-as <user ID>`` then picks another user to run it as.
+but an edit of what the automation computes is refused when the user it runs as could not run it, as every run would then be refused, and other edits warn about this;
+``flexmeasures edit automation --run-as <user ID>`` picks another user to run it as, and is refused, too, when that user could not run it.
 
 Runs before and after such a change are kept apart by a new revision, while the cursor (see :ref:`automation_cursor`) stays where it was, as which runs are due has not changed.
 A run planned before the change, including one being retried and the jobs it already queued, still computes with the parameters and the data source it was planned with.
@@ -569,7 +576,7 @@ Untick *Monitored* on the Automations page, create it with ``flexmeasures add au
 Its runs are then left out of every digest.
 They are not marked as reported, though, so once the automation is monitored again, the next digest reports the runs that failed in the meantime,
 saying how many of them failed while it was not monitored, and when monitoring was switched back on.
-Only the host's admins and the account-admins of the asset's organisation may switch monitoring off or on, as it decides what the recipients of the digest hear about.
+Only the host's admins, the account-admins of the asset's organisation and its consultants may switch monitoring off or on, as it decides what the recipients of the digest hear about.
 Switching it off only keeps the automation out of these digests; the automation runs as before.
 
 The digest goes to :ref:`default_monitoring_mail_recipients`, or to whoever you name with ``--recipient`` (a user ID or an email address, as often as needed).
@@ -637,6 +644,38 @@ Conversely, a sensor's page lists the automations that write data to it.
 ..    :scale: 40%
 
 |
+
+.. _automation_status:
+
+Whether an automation can run
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+An automation can look like any other while every run of it is refused,
+for instance because the user it runs as was deactivated, or a sensor it reads from was deleted,
+or while its runs start, but their jobs fail, for instance because the asset it schedules no longer has a price.
+Its status says so: the page marks such an automation *runs refused* or *runs failing* (hover the badge to read why),
+the API gives a ``status`` with each automation, and ``flexmeasures show automations`` has a *Status* column.
+
+The status is ``ok`` when runs can start, and ``runs-refused`` when they cannot, with one of these reasons:
+
+- ``run-user-inactive``: the user the automation runs as was deactivated or deleted.
+- ``run-user-lacks-access``: that user may not read one of its sensors, or may not record data on one it writes to.
+- ``plugin-unavailable``: the plugin that defines its type, or its data generator, is not installed or not enabled on this server.
+- ``definition-invalid``: its parameters or configuration no longer hold, say because a sensor they name was deleted.
+
+For example, ``{"state": "runs-refused", "reason": "run-user-inactive", "message": "Automation 6 runs as former-colleague (user 12), who is missing or inactive.", "since": "2026-12-01T09:00:00+00:00"}``.
+
+Runs that can start are ``runs-failing`` when the jobs of the latest run that ended failed, with the reason ``jobs-failed`` and the error they failed on,
+for example ``"Its latest run failed on ValueError: Missing consumption price for commodity 'electricity'."``.
+The next run that works sets the status back to ``ok``, and so does an edit of the automation's definition or recurrence, until one of its runs fails again.
+More reasons may be added later.
+
+The status is stored on the automation rather than worked out each time, so that listing many automations stays fast.
+It is updated after each run, and when the automation is created or edited, when the user it runs as is changed or deleted, and when a sensor it involves is deleted.
+Other changes, such as a plugin being uninstalled or an organisation losing access to a sensor, show after the automation's next run.
+An automation that existed before statuses were introduced reads ``unknown`` until then.
+The runs themselves record how each of their jobs went (see :ref:`automation_runs`).
+To fix refused runs, edit the automation, for instance to take over its runs (see :ref:`automation_edit`).
 
 Each row's *Actions* menu also offers *Copy*, which opens the creation form with that automation's type, recurrence, timezone and parameters filled in, and its data source already selected.
 It is a starting point for a variation on an existing automation, such as the same forecast on a different recurrence, rather than a command of its own: nothing is created until you submit the form, and you can change anything in it first.

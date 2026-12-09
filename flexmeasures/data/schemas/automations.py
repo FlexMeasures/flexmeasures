@@ -377,6 +377,24 @@ class AutomationUpdateSchema(Schema):
             "example": True,
         },
     )
+    run_as = fields.Int(
+        data_key="run-as",
+        metadata={
+            "description": "ID of the user to have the automation run as from now on, so that every run checks their access."
+            " Only admins and the account-admins of the asset's organisation may name someone else; naming yourself is the same as `run-as-me`."
+            " The change is refused when that user could not run the automation, as every run would then be refused.",
+            "example": 2,
+        },
+    )
+
+    @validates_schema
+    def validate_run_user_is_named_once(self, data: dict, **kwargs):
+        """Running as yourself and running as someone else are two answers to the same question, so they are exclusive."""
+        if data.get("run_as_me") and data.get("run_as") is not None:
+            raise ValidationError(
+                "run-as cannot be combined with run-as-me: name the user to run as, or have it run as you.",
+                field_name="run-as",
+            )
 
     @validates_schema
     def validate_generator_is_named_once(self, data: dict, **kwargs):
@@ -470,10 +488,29 @@ class AutomationSchema(ma.SQLAlchemySchema):
         data_key="runs-as",
         dump_only=True,
         metadata={
-            "description": "The user whose access every run of the automation checks: its creator, unless someone took it over with `run-as-me`."
+            "description": "The user whose access every run of the automation checks: its creator, unless someone took it over with `run-as-me`, or chose someone else with `run-as`."
             " Null for an automation set up through the CLI, which is trusted, so that its runs check nobody's access."
             " The name is null if that user no longer exists.",
             "example": {"id": 2, "name": "toy-user"},
+        },
+    )
+    status = fields.Method(
+        serialize="dump_status",
+        dump_only=True,
+        metadata={
+            "description": "Whether the automation's runs can start, and whether they work."
+            " The `state` is `ok`, `runs-refused`, `runs-failing`, or `unknown` until it was first checked."
+            " Refused runs come with a `reason` (`run-user-inactive`, `run-user-lacks-access`, `plugin-unavailable` or `definition-invalid`) and a `message`."
+            " Failing runs, whose jobs failed in the latest run that ended since the automation's definition or recurrence last changed, come with the reason `jobs-failed` and a `message` saying on what."
+            " The list of reasons may grow."
+            " `since` says when the state last changed."
+            " It is updated after each run, and when the automation, the user it runs as, or a sensor it involves changes.",
+            "example": {
+                "state": "runs-refused",
+                "reason": "run-user-inactive",
+                "message": "Automation 6 runs as former-colleague (user 12), who is missing or inactive.",
+                "since": "2026-12-01T09:00:00+00:00",
+            },
         },
     )
     monitored = ma.auto_field(
@@ -550,6 +587,14 @@ class AutomationSchema(ma.SQLAlchemySchema):
         )
 
         return serialize_automation_dependencies(automation)
+
+    def dump_status(self, automation: Automation) -> dict:
+        """Say whether the automation's runs can start, as stored on it."""
+        from flexmeasures.data.services.automation_status import (
+            serialize_automation_status,
+        )
+
+        return serialize_automation_status(automation)
 
     def dump_runs_as(self, automation: Automation) -> dict | None:
         """Name the user whom the automation runs as, as nothing else shows it."""
