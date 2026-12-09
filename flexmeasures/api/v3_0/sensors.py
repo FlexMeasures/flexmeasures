@@ -1801,6 +1801,7 @@ class SensorAPI(FlaskView):
                         type: array
                         description: |
                           Per-slot reaction curves, only present when the device's flex-model set ``react`` to true.
+                          Experimental: not part of the stable API v3, and its design may still change, without a deprecation period.
                           Each object corresponds to one schedule value and describes how the device should react locally to a deviation at the connection.
                           The client sets the device to the curve's value at ``m_uncontrolled - reference``, with ``m_uncontrolled = meter - sum of the power of the devices that set react`` (measured where a device's curve is not flat, planned where it is), in the order of the flex-model, each device taking the deviation left by the devices before it.
                           Absorbing a deviation costs the device energy that nothing in the rules makes up for, so a controller following the rules must trigger a new schedule after absorbing, once the state of charge has drifted by a set amount from the plan, and in any case before a target, and when a deviation goes beyond the curve's ends.
