@@ -2487,21 +2487,28 @@ def test_trigger_automation_refused_for_an_inactive_run_user(
     run_user.active = False
     db.session.commit()
 
-    with app.test_client() as client:
-        response = client.post(
-            url_for(
-                "AssetAPI:trigger_automation",
-                id=battery.id,
-                automation_id=automation.id,
+    try:
+        with app.test_client() as client:
+            response = client.post(
+                url_for(
+                    "AssetAPI:trigger_automation",
+                    id=battery.id,
+                    automation_id=automation.id,
+                )
             )
+        assert response.status_code == 403, response.json
+        assert response.json["reason"] == "run-user-inactive"
+        assert response.json["refusal"].endswith("who is missing or inactive.")
+        db.session.expire_all()
+        assert (
+            db.session.get(Automation, automation.id).status_reason
+            == "run-user-inactive"
         )
-    assert response.status_code == 403, response.json
-    assert response.json["reason"] == "run-user-inactive"
-    assert response.json["refusal"].endswith("who is missing or inactive.")
-    db.session.expire_all()
-    assert (
-        db.session.get(Automation, automation.id).status_reason == "run-user-inactive"
-    )
+    finally:
+        # The module's tests share the users, and `undo_new_rows` leaves changes to existing rows to each test.
+        db.session.rollback()
+        db.session.get(User, run_user.id).active = True
+        db.session.commit()
 
 
 @pytest.mark.parametrize(

@@ -67,6 +67,17 @@ def run_as(db, automation: Automation, username: str) -> Automation:
     return automation
 
 
+def run_as_a_user_lacking_access(db, automation: Automation) -> Automation:
+    """Have the automation run as a user of another organisation, as when its run user lost access after the runs were handed to them.
+
+    Naming such a user in an edit is refused, so the run user is set directly, and the status worked out as an edit would.
+    """
+    automation.execution_user_id = user(db, "Test Dummy User").id
+    refresh_automation_status(automation)
+    db.session.commit()
+    return automation
+
+
 def a_run(db, automation: Automation, revision: int | None = None) -> AutomationRun:
     # Each run of an automation is due an hour after the one before, as a run per occurrence is all there can be.
     earlier_runs = len(
@@ -111,8 +122,7 @@ def test_runs_are_refused_while_the_run_user_is_inactive(fresh_db, forecast_auto
 
 
 def test_runs_are_refused_when_the_run_user_lacks_access(fresh_db, forecast_automation):
-    # Editing it to run as a user of another organisation is refused through the API, but the trusted CLI can do it.
-    automation = run_as(fresh_db, forecast_automation, "Test Dummy User")
+    automation = run_as_a_user_lacking_access(fresh_db, forecast_automation)
 
     assert automation.status == "runs-refused"
     assert automation.status_reason == "run-user-lacks-access"
@@ -214,7 +224,7 @@ def test_a_dispatch_failing_for_another_reason_keeps_the_automation_able_to_run(
 
 
 def test_taking_over_the_runs_clears_the_refusal(fresh_db, forecast_automation):
-    automation = run_as(fresh_db, forecast_automation, "Test Dummy User")
+    automation = run_as_a_user_lacking_access(fresh_db, forecast_automation)
     assert automation.status == "runs-refused"
 
     automation = run_as(fresh_db, automation, "Test Prosumer User")
@@ -288,7 +298,7 @@ def test_a_runner_slot_works_out_the_status_of_automations_made_before_it_existe
 def test_cli_shows_why_runs_are_refused(app, fresh_db, forecast_automation):
     from flexmeasures.cli.data_show import list_automations
 
-    run_as(fresh_db, forecast_automation, "Test Dummy User")
+    run_as_a_user_lacking_access(fresh_db, forecast_automation)
 
     listing = app.test_cli_runner().invoke(list_automations)
     assert listing.exit_code == 0, listing.output
@@ -425,7 +435,7 @@ def test_a_run_ending_after_a_later_one_leaves_the_status_alone(
 def test_a_job_ending_leaves_refused_runs_refused(fresh_db, forecast_automation):
     """Jobs queued before the runs were refused can still end after, which says nothing about whether new runs can start."""
     run = a_queued_run(fresh_db, forecast_automation)
-    run_as(fresh_db, forecast_automation, "Test Dummy User")
+    run_as_a_user_lacking_access(fresh_db, forecast_automation)
     dummy = user(fresh_db, "Test Dummy User")
     dummy.active = False
     refresh_automation_status(forecast_automation)
