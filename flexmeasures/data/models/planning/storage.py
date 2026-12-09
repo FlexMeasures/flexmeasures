@@ -4060,6 +4060,9 @@ class StorageScheduler(MetaStorageScheduler):
     #: falling back to the exchange where that LP is not available.
     CURVE_DEVICE_VALUES = True
 
+    #: Whether a response curve, among powers of equal cost, prefers absorbing the deviation (see :meth:`_response_curve`).
+    CURVE_TIE_ABSORB = False
+
     @staticmethod
     def _connection_cost(
         connection_power: float,
@@ -4096,7 +4099,8 @@ class StorageScheduler(MetaStorageScheduler):
         kinks: list[tuple[float, float]],
         tolerance: float,
         device_kinks: list[tuple[float, float]] = (),
-        energy_value: tuple[float, float, float] | None = None,
+        energy_value: tuple[float, float, float, float] | None = None,
+        absorb_ties: bool = False,
     ) -> tuple[list[float], list[float]]:
         """A device's setpoint as a function of the deviation ``dev = m_uncontrolled - reference`` it sees, as breakpoints ``(deviations, powers)``.
 
@@ -4125,6 +4129,7 @@ class StorageScheduler(MetaStorageScheduler):
                                           and the device's own value tilts the cost by ``r - value_up`` per MW above its plan and ``r - value_down`` per MW below it.
                                           So a device at one of its own bounds, whose value the plan does not pin to the connection's price, moves only where that pays.
                                           Without it, the plan's marginal price stands for the device's value (see :meth:`_connection_cost`).
+        :param absorb_ties:               Among powers of equal cost, prefer the one that keeps the connection nearest its planned power (absorbing the deviation), rather than the one nearest the device's plan.
         :returns:                         The breakpoints, as a list of deviations (ascending) and a list of powers (MW).
         """
         if energy_value is not None:
@@ -4157,7 +4162,7 @@ class StorageScheduler(MetaStorageScheduler):
             x = deviation + offset
             result = []
             for i, (lo, hi) in enumerate(ranges):
-                candidates = {lo, hi, p}
+                candidates = {lo, hi, p, planned_connection_power - x}
                 candidates.update(kink[0] - x for kink in kinks)
                 candidates.update(kink[0] for kink in device_kinks)
                 best_option = None
@@ -4172,7 +4177,10 @@ class StorageScheduler(MetaStorageScheduler):
                         cost += tilt_up * max(power - p, 0.0) + tilt_down * min(
                             power - p, 0.0
                         )
-                    option = (cost, abs(power - p), i, power)
+                    tie = abs(power - p)
+                    if absorb_ties:
+                        tie = abs(x + power - planned_connection_power) + 1e-6 * tie
+                    option = (cost, tie, i, power)
                     if best_option is None or (round(cost, 9), option[1]) < (
                         round(best_option[0], 9),
                         best_option[1],
@@ -5377,6 +5385,7 @@ class StorageScheduler(MetaStorageScheduler):
                         tolerance,
                         device_kinks=group_kinks[t],
                         energy_value=device_value(t, curve_connection_power),
+                        absorb_ties=self.CURVE_TIE_ABSORB,
                     )
                 )
                 intended_power = intended[commodity][t]
@@ -5408,6 +5417,7 @@ class StorageScheduler(MetaStorageScheduler):
                         tolerance,
                         device_kinks=group_kinks[t],
                         energy_value=device_value(t, curve_connection_power),
+                        absorb_ties=self.CURVE_TIE_ABSORB,
                     )
                 if at_kink:
                     # On the kink, the device absorbs every deviation, within its band.

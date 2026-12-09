@@ -193,6 +193,10 @@ def _in_series(rules: dict[int, pd.Series], order: list[int], deviation: float):
     residual = deviation
     for sensor_id in order:
         rule = rules[sensor_id]
+        if rule["curve"] is None:
+            # No curve: the device keeps to its plan.
+            setpoints[sensor_id] = rule["p"]
+            continue
         setpoint = evaluate(rule["curve"], residual)
         setpoints[sensor_id] = setpoint
         residual += setpoint - rule["p"]
@@ -670,3 +674,23 @@ def test_a_battery_short_of_a_soft_target_takes_a_drop_in_load_at_a_capacity(
     for mode in ("value", "duals", "directional"):
         assert outcome[mode]["regret_eur"] == pytest.approx(0, abs=1e-6), mode
         assert outcome[mode]["setpoints_kw"][str(("battery", 0))] == pytest.approx(6)
+
+
+def test_absorbing_ties_holds_the_connection_where_holding_the_plan_costs_the_same():
+    """A battery planned at 1 MW, on a site importing 3 MW, values its energy at the import price: absorbing a deviation off the price kink costs nothing either way.
+
+    By default, the battery keeps its plan, letting deviations pass until the connection reaches the price kink;
+    leaning towards absorbing on a tie, it absorbs them, keeping the connection at its plan within its band.
+    """
+    kinks = [(0.0, 100.0)]
+    value = (200.0, 200.0, 200.0, 200.0)
+    hold = StorageScheduler._response_curve(
+        [(-5.0, 5.0)], 1.0, 3.0, kinks, 1e-9, energy_value=value
+    )
+    absorb = StorageScheduler._response_curve(
+        [(-5.0, 5.0)], 1.0, 3.0, kinks, 1e-9, energy_value=value, absorb_ties=True
+    )
+    assert evaluate(hold, -1.0) == pytest.approx(1.0)
+    assert evaluate(hold, -5.0) == pytest.approx(3.0)
+    assert evaluate(absorb, -1.0) == pytest.approx(2.0)
+    assert evaluate(absorb, 2.0) == pytest.approx(-1.0)
