@@ -57,6 +57,9 @@ from flexmeasures.data.services.automations import (
     run_automation_chain,
     skip_stale_automation_runs,
 )
+from flexmeasures.data.services.automation_status import (
+    refresh_unknown_automation_statuses,
+)
 from flexmeasures.data.services.automation_pruning import (
     prune_automation_runs_if_due,
 )
@@ -165,6 +168,13 @@ def run_automations(max_catchup: int | None):
     if not claimed_runs and not report:
         click.secho(f"No automations due at {now}.", **MsgStyle.SUCCESS)
     n_run, n_failed = _dispatch_claimed_runs(claimed_runs)
+    # Once-off, after upgrading past the migration that added automation statuses: to be removed, see issue #2984.
+    n_unknown = refresh_unknown_automation_statuses()
+    if n_unknown:
+        click.secho(
+            f"Worked out the status of {pluralize('automation', n_unknown, include_count=True)} that had none yet.",
+            **MsgStyle.SUCCESS,
+        )
     _prune_automation_runs(now)
     if n_failed:
         click.secho(f"{n_run} automation(s) ran, {n_failed} failed.", **MsgStyle.ERROR)

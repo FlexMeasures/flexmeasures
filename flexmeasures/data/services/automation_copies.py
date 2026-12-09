@@ -32,6 +32,7 @@ from flexmeasures.data.services.automations import (
     set_automation_dependencies,
     validate_automation_output_scope,
 )
+from flexmeasures.data.services.automation_status import refresh_automation_statuses
 from flexmeasures.data.services.data_sources import get_or_create_source
 
 # The automation types whose output sensors have to sit in the automation's own asset subtree, as `create_automation` requires.
@@ -245,6 +246,7 @@ def _copy_automation(
     )
     db.session.add(copied_automation)
     db.session.flush()
+    refresh_automation_statuses([copied_automation])
     return copied_automation
 
 

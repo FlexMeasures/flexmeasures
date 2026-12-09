@@ -58,6 +58,10 @@ from flexmeasures.data.schemas.automations import (
     AutomationSchema,
     AutomationUpdateSchema,
 )
+from flexmeasures.data.services.automation_status import (
+    automations_involving_assets,
+    commit_refreshed_automation_statuses,
+)
 from flexmeasures.data.services.automations import (
     AssignedRunUserLacksAccess,
     UnnameableRunUser,
@@ -165,8 +169,9 @@ def _runs_refused_response(refused: RunsRefused) -> tuple[dict, int]:
     return {
         "message": f"{refused.refusal} Send run-as-me in a PATCH of this automation to have it run as you instead.",
         "status": "INVALID_SENDER",
-        # As for a refused edit: the refusal without how to take over, and a code to recognise it by.
-        "reason": "run-user-lacks-access",
+        # As for a refused edit: the refusal without how to take over, and a code to recognise it by,
+        # the same code the automation's status gives (`run-user-inactive` or `run-user-lacks-access`).
+        "reason": refused.reason,
         "refusal": refused.refusal,
     }, 403
 
@@ -1294,8 +1299,14 @@ class AssetAPI(FlaskView):
             check_access(descendant, "edit-assets")
         if asset_contains_data(asset):
             check_access(asset, "delete-data")
+        # An automation elsewhere may read from a sensor of this asset or its offspring, whose runs are refused once it is gone.
+        involved_automations = automations_involving_assets([asset])
         delete_asset(asset)
         db.session.commit()
+        # This comes after the commit, as working out a status may roll back the session.
+        commit_refreshed_automation_statuses(
+            involved_automations, after=f"asset {id} was deleted"
+        )
         return {}, 204
 
     @route("/<id>/chart", strict_slashes=False)  # strict on next version? see #1014
@@ -2241,7 +2252,7 @@ class AssetAPI(FlaskView):
             New `parameters`, a new `data-generator` or `config`, or another `source` are validated as on creation, including the access checks on the sensors involved.
             Every run of the automation checks the access of the user it runs as (`runs-as`: its creator, at first), who stays the same,
             so the sensors involved are checked against the access of both the user making the change and that user.
-            When that user's access falls short, the 403 response carries `reason: run-user-lacks-access`.
+            When that user may not run the edited automation, the 403 response carries `reason: run-user-inactive` (they are missing or inactive) or `reason: run-user-lacks-access` (their access falls short).
             Set `run-as-me` to have the automation run as the user making the change from then on, instead;
             the sensors are then checked against that user's access only, and the switch is written to the asset's audit log.
             Use this to take over an automation whose runs are refused, for instance because that user's account was deactivated, or they no longer have access to one of its sensors.
@@ -2381,7 +2392,7 @@ class AssetAPI(FlaskView):
                 "message": e.api_message,
                 "status": "INVALID_SENDER",
                 # The refusal without how to take over, and a code to recognise it by, for clients with their own way to take over.
-                "reason": "run-user-lacks-access",
+                "reason": e.reason,
                 "refusal": e.refusal,
             }, 403
         except ValidationError as e:
@@ -2632,7 +2643,7 @@ class AssetAPI(FlaskView):
             403:
               description: |
                 INVALID_SENDER.
-                When the user the automation runs as (`runs-as`) may not run it, the response carries `reason: run-user-lacks-access`,
+                When the user the automation runs as (`runs-as`) may not run it, the response carries `reason: run-user-inactive` (they are missing or inactive) or `reason: run-user-lacks-access` (their access falls short),
                 and `refusal` says why, without how to take over (with `run-as-me`, see the PATCH endpoint).
             404:
               description: NOT_FOUND
