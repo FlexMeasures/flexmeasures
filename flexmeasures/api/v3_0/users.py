@@ -8,7 +8,7 @@ from webargs.flaskparser import use_kwargs, use_args
 from flask_security import current_user, auth_required
 from flask_security.recoverable import send_reset_password_instructions
 from flask_json import as_json
-from werkzeug.exceptions import Forbidden
+from werkzeug.exceptions import Forbidden, UnprocessableEntity
 from flexmeasures.auth.policy import (
     can_manage_user_with_roles,
     can_modify_role,
@@ -27,6 +27,7 @@ from flexmeasures.data.services.automation_status import (
     commit_refreshed_automation_statuses,
 )
 from flexmeasures.data.services.users import (
+    InvalidFlexMeasuresUser,
     reset_password,
     remove_cookie_and_token_access,
     send_email_change_notice,
@@ -51,6 +52,15 @@ account_schema = AccountSchema()
 
 
 class AuthRequestSchema(Schema):
+    include_refresh_token = fields.Bool(
+        data_key="include-refresh-token",
+        attribute="include-refresh-token",
+        load_default=False,
+        metadata={
+            "description": "Also issue a rotating refresh token and access-token expires-in (seconds).",
+            "example": True,
+        },
+    )
     email = fields.Str(
         required=True, metadata={"description": "The user's email address."}
     )
@@ -326,12 +336,17 @@ class UserAPI(FlaskView):
         """
         from flexmeasures.data.services.users import create_user
 
-        created_user = create_user(
-            username=user_data["username"],
-            email=user_data["email"],
-            account_name=user_data["account"].name,
-            password=user_data["email"],  # This will be set to a random password below
-        )
+        try:
+            created_user = create_user(
+                username=user_data["username"],
+                email=user_data["email"],
+                account_name=user_data["account"].name,
+                # This will be set to a random password below
+                password=user_data["email"],
+            )
+        except InvalidFlexMeasuresUser as exc:
+            # For instance, an email address whose domain accepts no mail.
+            raise UnprocessableEntity(str(exc)) from exc
         set_random_password(created_user)
         send_reset_password_instructions(created_user)
         db.session.commit()

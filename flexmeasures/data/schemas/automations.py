@@ -294,6 +294,24 @@ class AutomationUpdateSchema(Schema):
             "example": True,
         },
     )
+    run_as = fields.Int(
+        data_key="run-as",
+        metadata={
+            "description": "ID of the user to have the automation run as from now on, so that every run checks their access."
+            " Only admins and the account-admins of the asset's organisation may name someone else; naming yourself is the same as `run-as-me`."
+            " The change is refused when that user could not run the automation, as every run would then be refused.",
+            "example": 2,
+        },
+    )
+
+    @validates_schema
+    def validate_run_user_is_named_once(self, data: dict, **kwargs):
+        """Running as yourself and running as someone else are two answers to the same question, so they are exclusive."""
+        if data.get("run_as_me") and data.get("run_as") is not None:
+            raise ValidationError(
+                "run-as cannot be combined with run-as-me: name the user to run as, or have it run as you.",
+                field_name="run-as",
+            )
 
     @validates_schema
     def validate_generator_is_named_once(self, data: dict, **kwargs):
@@ -387,7 +405,7 @@ class AutomationSchema(ma.SQLAlchemySchema):
         data_key="runs-as",
         dump_only=True,
         metadata={
-            "description": "The user whose access every run of the automation checks: its creator, unless someone took it over with `run-as-me`."
+            "description": "The user whose access every run of the automation checks: its creator, unless someone took it over with `run-as-me`, or chose someone else with `run-as`."
             " Null for an automation set up through the CLI, which is trusted, so that its runs check nobody's access."
             " The name is null if that user no longer exists.",
             "example": {"id": 2, "name": "toy-user"},

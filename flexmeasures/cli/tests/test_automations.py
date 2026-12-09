@@ -571,8 +571,9 @@ def test_edit_automation_refuses_or_warns_about_and_sets_the_run_user(
     assert result.exit_code != 0
     assert (
         f"Automation {automation.id} was not changed, as the user named with --run-as could not run it:"
+        f" Test Supplier User (user {supplier_id}) does not have"
         in " ".join(result.output.split())
-    )
+    ), result.output
     fresh_db.session.expire_all()
     automation = fresh_db.session.get(Automation, automation.id)
     assert automation.execution_user_id == admin_id

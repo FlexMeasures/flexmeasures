@@ -17,6 +17,10 @@ Creating an automation
 
 In the UI, the *New automation* button on the asset's *Automations* page opens a form for a new automation on that asset.
 It asks for the same things as the CLI below: a name, the type, the recurrence and its timezone, the task's parameters, and either an existing data source to reuse or the data generator and its configuration.
+The type starts as that of the tab in front, so the button on the *Reporting* tab starts a report.
+Closing the form keeps what was typed into it, and the button opens that draft again, until *Clear form* empties it or the automation is created.
+The draft also outlasts a reload or a visit to another page, for as long as the browser tab stays open, except for a picked data source.
+A report can also start from one of the :ref:`report_templates`, which leaves only its sensors and a few values to fill in.
 
 .. image:: https://github.com/FlexMeasures/screenshots/raw/main/screenshot_automation_new.png
     :align: center
@@ -94,11 +98,16 @@ To have the automation run as you from then on, tick *Run as me* in the *Edit* f
 the sensors are then checked against your access only, and the switch is written to the asset's audit log.
 Use this to take over an automation whose runs are refused, for instance because that user's account was deactivated, or they no longer have access to one of its sensors.
 
+Admins, the account admins of the asset's organisation and its consultants can also hand the automation to someone else, for instance before a colleague leaves:
+pick that user under *Run as someone else* in the *Edit* form, which lists the users of the asset's organisation, or send their ID as ``run-as`` with the PATCH request.
+The change is refused when that user could not run the automation, as every run would then be refused, and it is written to the asset's audit log, naming both users.
+Other users who manage the automation can only take it over themselves.
+
 An automation set up through the CLI runs as nobody, as the CLI is trusted, so its runs check nobody's access.
 An edit of it through the API or the UI is checked against the editor's access only, and its runs stay unchecked, unless the editor takes it over.
 An edit through the CLI is not checked against anyone's access either,
-but it warns when the user the automation runs as could not run what it now computes, as every run would then be refused;
-``flexmeasures edit automation --run-as <user ID>`` then picks another user to run it as.
+but an edit of what the automation computes is refused when the user it runs as could not run it, as every run would then be refused, and other edits warn about this;
+``flexmeasures edit automation --run-as <user ID>`` picks another user to run it as, and is refused, too, when that user could not run it.
 
 Runs before and after such a change are kept apart by a new revision, while the cursor (see :ref:`automation_cursor`) stays where it was, as which runs are due has not changed.
 A run planned before the change, including one being retried and the jobs it already queued, still computes with the parameters and the data source it was planned with.
@@ -515,7 +524,7 @@ Untick *Monitored* on the Automations page, create it with ``flexmeasures add au
 Its runs are then left out of every digest.
 They are not marked as reported, though, so once the automation is monitored again, the next digest reports the runs that failed in the meantime,
 saying how many of them failed while it was not monitored, and when monitoring was switched back on.
-Only the host's admins and the account-admins of the asset's organisation may switch monitoring off or on, as it decides what the recipients of the digest hear about.
+Only the host's admins, the account-admins of the asset's organisation and its consultants may switch monitoring off or on, as it decides what the recipients of the digest hear about.
 Switching it off only keeps the automation out of these digests; the automation runs as before.
 
 The digest goes to :ref:`default_monitoring_mail_recipients`, or to whoever you name with ``--recipient`` (a user ID or an email address, as often as needed).

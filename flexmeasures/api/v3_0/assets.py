@@ -63,6 +63,8 @@ from flexmeasures.data.services.automation_status import (
     commit_refreshed_automation_statuses,
 )
 from flexmeasures.data.services.automations import (
+    AssignedRunUserLacksAccess,
+    UnnameableRunUser,
     AutomationSensorsUnknown,
     RunUserLacksAccess,
     create_automation,
@@ -80,9 +82,8 @@ from flexmeasures.data.services.automations import (
     resolve_automation_sensors,
     run_automation_chain,
     update_automation,
-    user_may_change_monitoring,
+    user_administers_automations,
 )
-from flexmeasures.data.models.charts import ASSET_CHART_BUILDERS
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
 from flexmeasures.data.models.reporting import Reporter
 from flexmeasures.data.queries.generic_assets import (
@@ -104,6 +105,11 @@ from flexmeasures.data.schemas.generic_assets import (
     GenericAssetSchema as AssetSchema,
     GenericAssetIdField as AssetIdField,
     GenericAssetTypeSchema as AssetTypeSchema,
+)
+from flexmeasures.data.models.charts.chart_types import DEFAULT_ASSET_CHART_TYPE
+from flexmeasures.data.schemas.charts import (
+    AssetChartTypeField,
+    describe_asset_chart_types,
 )
 from flexmeasures.data.schemas.scheduling import AssetTriggerSchema
 from flexmeasures.data.schemas.utils import SupportsLegacyFieldAliases
@@ -235,12 +241,6 @@ class AssetTriggerOpenAPISchema(AssetTriggerSchema):
     )
 
 
-def validate_asset_chart_type(chart_type: str):
-    """Refuse a chart type an asset cannot be drawn as."""
-    if chart_type not in ASSET_CHART_BUILDERS:
-        raise ValidationError(f"Unknown chart type '{chart_type}'.")
-
-
 class AssetChartKwargsSchema(EventWindowSchema, BeliefTimeFilterSchema):
     legacy_field_aliases = {
         **EventWindowSchema.legacy_field_aliases,
@@ -301,13 +301,16 @@ class AssetChartKwargsSchema(EventWindowSchema, BeliefTimeFilterSchema):
             description="Chart width in pixels; without it, the chart is scaled to the full width of its container.",
         ),
     )
-    chart_type = fields.Str(
+    chart_type = AssetChartTypeField(
         data_key="chart-type",
         required=False,
-        # Checked without OneOf, which would list the current names in the API docs: public chart type names replace them in v1.2.0 (#2795).
-        validate=validate_asset_chart_type,
+        load_default=DEFAULT_ASSET_CHART_TYPE,
+        accept_legacy_names=True,
         metadata=dict(
-            description="The chart to draw; leave it out for the asset's default chart.",
+            description=f"Which chart to draw (default: '{DEFAULT_ASSET_CHART_TYPE}'): "
+            f"{describe_asset_chart_types(include_legacy_names=True)}. "
+            "Plugins may register more chart types.",
+            example=DEFAULT_ASSET_CHART_TYPE,
         ),
     )
 
@@ -319,6 +322,7 @@ class AssetChartDataKwargsSchema(EventWindowSchema, BeliefTimeFilterSchema):
         "use_latest_version_per_event": "use-latest-version-per-event",
         "most_recent_beliefs_only": "most-recent-beliefs-only",
         "compress_json": "compress-json",
+        "chart_type": "chart-type",
     }
 
     use_latest_version_per_event = fields.Boolean(
@@ -343,14 +347,15 @@ class AssetChartDataKwargsSchema(EventWindowSchema, BeliefTimeFilterSchema):
             description="If true, compress the JSON response.",
         ),
     )
-    # For the asset page only, so left out of the API docs (see AssetChartDataOpenAPISchema):
-    # its values are the names of the chart functions, which public chart type names replace in v1.2.0 (see issue #2795).
-    chart_type = fields.Str(
+    chart_type = AssetChartTypeField(
         data_key="chart-type",
         required=False,
+        accept_legacy_names=True,
+        empty_means_absent=True,
         metadata=dict(
-            description="Return only the data that this chart type draws, e.g. 'chart_for_multiple_sensors' or 'chart_for_chargepoint_sessions'; without it, return the data of every sensor in the asset's sensors_to_show.",
-            example="chart_for_multiple_sensors",
+            description=f"Return only the data of the sensors that this chart type draws: {describe_asset_chart_types(include_legacy_names=True)}. "
+            "Without it, or with an empty value, return the data of every sensor in the asset's sensors_to_show.",
+            example=DEFAULT_ASSET_CHART_TYPE,
         ),
     )
 
@@ -382,16 +387,10 @@ class AssetChartOpenAPISchema(AssetChartKwargsSchema):
 
 
 class AssetChartDataOpenAPISchema(AssetChartDataKwargsSchema):
-    """Doc-only variant of `AssetChartDataKwargsSchema`; see `AssetChartOpenAPISchema`.
-
-    It also hides `chart_type`, which only the asset page uses for now.
-    """
+    """Doc-only variant of `AssetChartDataKwargsSchema`; see `AssetChartOpenAPISchema`."""
 
     def __init__(self, *args, **kwargs):
-        kwargs["exclude"] = list(kwargs.get("exclude", [])) + [
-            "beliefs_after",
-            "chart_type",
-        ]
+        kwargs["exclude"] = list(kwargs.get("exclude", [])) + ["beliefs_after"]
         super().__init__(*args, **kwargs)
 
 
@@ -434,7 +433,7 @@ class AssetJobsQuerySchema(Schema):
         load_default=None,
         validate=validate.OneOf(ASSET_JOB_QUEUES),
         metadata={
-            "description": "Only list the jobs of this queue: forecasting, scheduling or reporting.",
+            "description": "Only list the jobs of this queue: forecasting, scheduling, reporting or ingestion.",
         },
     )
 
@@ -632,8 +631,11 @@ def _check_copy_target_access(
 
 
 # Switching monitoring off silences the digest for whoever receives it, so it is not up to everyone who manages automations.
-MONITORING_IS_FOR_ADMINS = (
-    "Only admins may switch the monitoring of an automation on or off."
+MONITORING_IS_FOR_ADMINS = "Only admins, the account admins of the asset's organisation and its consultants may switch the monitoring of an automation on or off."
+# Every run uses the access of the user an automation runs as, without them choosing to take it over, so choosing them is up to admins too.
+CHOOSING_THE_RUN_USER_IS_FOR_ADMINS = (
+    "Only admins, the account admins of the asset's organisation and its consultants may choose someone else for an automation to run as."
+    " Send run-as-me to have it run as you."
 )
 
 
@@ -2186,9 +2188,9 @@ class AssetAPI(FlaskView):
           tags:
             - Assets
         """
-        if automation_data.get("monitored") is False and not user_may_change_monitoring(
-            current_user, asset
-        ):
+        if automation_data.get(
+            "monitored"
+        ) is False and not user_administers_automations(current_user, asset):
             return invalid_sender(message=MONITORING_IS_FOR_ADMINS)
         try:
             _refuse_too_frequent_automation(
@@ -2254,6 +2256,9 @@ class AssetAPI(FlaskView):
             Set `run-as-me` to have the automation run as the user making the change from then on, instead;
             the sensors are then checked against that user's access only, and the switch is written to the asset's audit log.
             Use this to take over an automation whose runs are refused, for instance because that user's account was deactivated, or they no longer have access to one of its sensors.
+            Admins, the account admins of the asset's organisation and its consultants can instead hand the automation to someone else, by sending that user's ID as `run-as` (for instance, before a colleague leaves).
+            The change is refused (403, with `reason: named-run-user-lacks-access` and the `refusal`) when that user could not run the automation, as every run would then be refused,
+            and a user who does not exist, is inactive, or is not one you may see, is refused alike (422, under `run-as`).
             An automation set up through the CLI runs as nobody, as the CLI is trusted:
             an edit of it is checked against the access of the user making the change only, and its runs stay unchecked.
             A new `config` replaces the current one as a whole, so it has to repeat any setting to keep.
@@ -2313,6 +2318,12 @@ class AssetAPI(FlaskView):
                       Every run checks your access from now on, for example because the runs of the user it ran as are refused.
                     value:
                       run-as-me: true
+                  run_as:
+                    summary: Hand the automation's runs to someone else
+                    description: >-
+                      Every run checks the access of user 2 from now on. Only for admins, the account admins of the asset's organisation and its consultants.
+                    value:
+                      run-as: 2
                   stop-monitoring:
                     summary: Stop reporting the automation's failed runs
                     value:
@@ -2340,9 +2351,16 @@ class AssetAPI(FlaskView):
         if (
             monitored is not None
             and monitored != automation.monitored
-            and not user_may_change_monitoring(current_user, asset)
+            and not user_administers_automations(current_user, asset)
         ):
             return invalid_sender(message=MONITORING_IS_FOR_ADMINS)
+        run_as = automation_data.pop("run_as", None)
+        if (
+            run_as is not None
+            and run_as != current_user.id
+            and not user_administers_automations(current_user, asset)
+        ):
+            return invalid_sender(message=CHOOSING_THE_RUN_USER_IS_FOR_ADMINS)
         try:
             _refuse_too_frequent_automation(automation_data, automation.type)
             if automation_data.get("active") and not automation.active:
@@ -2356,8 +2374,19 @@ class AssetAPI(FlaskView):
                 origin="API",
                 check_permissions=True,
                 run_as_editor=automation_data.pop("run_as_me", False),
+                run_as_user_id=run_as,
                 **automation_data,
             )
+        except AssignedRunUserLacksAccess as e:
+            # The run user is set before they are checked, so the edit is undone as a whole.
+            db.session.rollback()
+            return {
+                "message": f"The automation was not changed, as the user to run it as could not run it: {e.refusal}",
+                "status": "INVALID_SENDER",
+                # Not run-user-lacks-access: it is not the user the automation runs as, so taking it over is no answer.
+                "reason": "named-run-user-lacks-access",
+                "refusal": e.refusal,
+            }, 403
         except RunUserLacksAccess as e:
             return {
                 "message": e.api_message,
@@ -2371,6 +2400,9 @@ class AssetAPI(FlaskView):
             return unprocessable_entity(e.messages)
         except AutomationSensorsUnknown as e:
             return unprocessable_entity(str(e))
+        except UnnameableRunUser as e:
+            # Under the field, as the other refusals of `run-as` are, so a client (or the edit form) can show it next to it.
+            return unprocessable_entity({"run-as": [str(e)]})
         except ValueError as e:
             return unprocessable_entity(str(e))
         db.session.commit()
@@ -2921,7 +2953,8 @@ class AssetAPI(FlaskView):
             Each job names the asset it happened on, in `asset_id` and `asset_name`.
             Each job also says in `can_rerun` whether you may re-run it now with [POST /api/v3_0/jobs/<uuid>/rerun](#/Jobs/post_api_v3_0_jobs__uuid__rerun), which requires it to have failed.
 
-            Pass `queue` to only list the jobs of one queue: `forecasting`, `scheduling` or `reporting`.
+            Pass `queue` to only list the jobs of one queue: `forecasting`, `scheduling`, `reporting` or `ingestion`.
+            The `ingestion` queue holds sensor data uploads and, by default, the jobs of automations defined by plugins.
             On a paginated response, `num-records` still counts all jobs, and `filtered-records` counts the jobs of that queue.
           security:
             - ApiKeyAuth: []
