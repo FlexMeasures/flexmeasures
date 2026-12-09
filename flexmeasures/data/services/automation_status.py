@@ -17,6 +17,8 @@ So it is stored on the automation, and kept up to date:
 - when a user whom automations run as is changed or deleted (see `automations_run_by`),
 - and when a sensor an automation involves is deleted, also along with its asset (see `automations_involving_assets`).
 
+Automations made before the status was introduced get theirs on a runner's next slot (see `refresh_unknown_automation_statuses`).
+
 Refused runs come first, as runs that cannot start say nothing about whether their jobs would work.
 Failing runs come next: the latest run of the automation's current revision whose jobs ended, failed.
 An edit that starts a new revision so starts with a clean slate, as its runs have yet to show whether the edit fixed things.
@@ -265,6 +267,27 @@ def commit_refreshed_automation_statuses(
         current_app.logger.warning(
             f"Could not record the status of automations {[automation.id for automation in automations]} after {after}: {exc.__class__.__name__}: {exc}"
         )
+
+
+def refresh_unknown_automation_statuses() -> int:
+    """Work out the status of the automations that have none yet, commit it, and return how many there were.
+
+    Automations made before the status was introduced start out as `unknown`.
+    Working out a status takes the app with its plugins, so the migration cannot, and a runner's slot does it instead, once:
+    after that, slots find none, as new automations get their status when they are created.
+    One whose status cannot be worked out stays `unknown`, and is tried again on the next slot.
+    """
+    # Once-off, for instances upgrading past the migration that added the status: to be removed, see issue #2984.
+    automations = list(
+        db.session.scalars(
+            select(Automation).filter(Automation.status == STATUS_UNKNOWN)
+        ).unique()
+    )
+    if automations:
+        commit_refreshed_automation_statuses(
+            automations, after="the upgrade that introduced automation statuses"
+        )
+    return len(automations)
 
 
 def note_dispatch_queued(run: AutomationRun) -> None:

@@ -244,6 +244,47 @@ def test_deleting_the_run_user_refuses_the_runs(app, fresh_db, forecast_automati
     assert automation.status_reason == "run-user-inactive"
 
 
+@pytest.mark.parametrize(
+    "run_user_active, expected_status, expected_reason",
+    [(True, "ok", None), (False, "runs-refused", "run-user-inactive")],
+)
+def test_a_runner_slot_works_out_the_status_of_automations_made_before_it_existed(
+    app,
+    fresh_db,
+    forecast_automation,
+    run_user_active,
+    expected_status,
+    expected_reason,
+):
+    """Automations made before the migration that added the status start as unknown, also inactive ones, and the next runner slot works theirs out, once."""
+    from flexmeasures.cli.jobs import run_automations
+
+    automation = run_as(fresh_db, forecast_automation, "Test Prosumer User")
+    user(fresh_db, "Test Prosumer User").active = run_user_active
+    automation.active = False
+    automation.status, automation.status_reason, automation.status_message = (
+        "unknown",
+        None,
+        None,
+    )
+    automation.status_changed_at = None
+    fresh_db.session.commit()
+
+    result = app.test_cli_runner().invoke(run_automations)
+    assert result.exit_code == 0, result.output
+    assert "Worked out the status of 1 automation that had none yet." in result.output
+
+    automation = fresh_db.session.get(Automation, automation.id)
+    assert automation.status == expected_status
+    assert automation.status_reason == expected_reason
+    assert automation.status_changed_at is not None
+
+    # Later slots find none left to work out.
+    result = app.test_cli_runner().invoke(run_automations)
+    assert result.exit_code == 0, result.output
+    assert "Worked out the status" not in result.output
+
+
 def test_cli_shows_why_runs_are_refused(app, fresh_db, forecast_automation):
     from flexmeasures.cli.data_show import list_automations
 
