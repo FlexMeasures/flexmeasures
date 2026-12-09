@@ -827,6 +827,8 @@ def device_scheduler_highspy(  # noqa C901
         ),
         col_value=col_value,
         optimal=status == highspy.HighsModelStatus.kOptimal,
+        col_ems=col_ems,
+        D=D,
     )
 
     return planned_power, planned_costs, results, model
@@ -843,7 +845,9 @@ def marginal_stock_values(  # noqa: C901
     and the resulting LP is solved again.
 
     - ``"duals"``: one solve; both values are the negative row dual of the stock balance (one value, where the LP is degenerate any within the range).
-    - ``"directional"``: two more solves per group and slot, adding ``epsilon`` units of stock to the balance either way, for the one-sided values.
+    - ``"directional"``: two more solves per group and slot, adding ``epsilon`` units of stock to the balance either way, for the one-sided values,
+      with the devices outside the group held at their plans in that slot:
+      a device reacts in series, before or after the others, so its value must not count on another device moving in the same slot.
       Where less stock is infeasible, it costs :data:`math.inf`; where more is, it saves ``-inf``.
 
     Returns None where the model was not solved to optimality by this backend.
@@ -876,6 +880,8 @@ def marginal_stock_values(  # noqa: C901
     if h.getModelStatus() != highspy.HighsModelStatus.kOptimal:
         return None
     base = h.getInfo().objective_function_value
+    # The re-solved LP's own solution, at which pinning a column leaves the objective as is.
+    lp_value = np.asarray(h.getSolution().col_value)
     T = lp["T"]
     result = {}
     if method == "duals":
@@ -887,11 +893,22 @@ def marginal_stock_values(  # noqa: C901
     lp_model = h.getLp()
     row_lower = np.asarray(lp_model.row_lower_)
     row_upper = np.asarray(lp_model.row_upper_)
+    col_ems, D = lp["col_ems"], lp["D"]
+    col_lower = np.asarray(lp_model.col_lower_)
+    col_upper = np.asarray(lp_model.col_upper_)
+    group_of = lp["device_to_group"]
     for g_key, (row0, _) in lp["balance_rows"].items():
         up = np.empty(T)
         down = np.empty(T)
+        others = [d for d in range(D) if group_of.get(d) != g_key]
         for j in range(T):
             row = row0 + j
+            # Hold the other devices at their plans in this slot.
+            pinned = np.array([col_ems + d * T + j for d in others], dtype=np.int32)
+            if len(pinned):
+                h.changeColsBounds(
+                    len(pinned), pinned, lp_value[pinned], lp_value[pinned]
+                )
             values = []
             for step in (epsilon, -epsilon):
                 h.changeRowBounds(row, row_lower[row] + step, row_upper[row] + step)
@@ -901,6 +918,10 @@ def marginal_stock_values(  # noqa: C901
                 else:
                     values.append(np.inf)
                 h.changeRowBounds(row, row_lower[row], row_upper[row])
+            if len(pinned):
+                h.changeColsBounds(
+                    len(pinned), pinned, col_lower[pinned], col_upper[pinned]
+                )
             up[j] = (base - values[0]) / epsilon
             down[j] = (values[1] - base) / epsilon
         result[g_key] = (up, down)
