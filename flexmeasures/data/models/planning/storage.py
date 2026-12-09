@@ -6364,17 +6364,14 @@ class StorageScheduler(MetaStorageScheduler):
                         and device_commodity[d] == device_commodity[d0]
                     ]
 
-                    def curve_of(d: int):
-                        soft = by_device[d]["_soft_curves"][t]
-                        return (
-                            soft
-                            if soft is not None
-                            else by_device[d]["data"]["curve"].iloc[t]
-                        )
+                    def curve_of(d: int, soft: bool = False):
+                        if soft and by_device[d]["_soft_curves"][t] is not None:
+                            return by_device[d]["_soft_curves"][t]
+                        return by_device[d]["data"]["curve"].iloc[t]
 
                     span = 0.0
                     for d in chain:
-                        curve = curve_of(d)
+                        curve = curve_of(d, soft=True)
                         if curve is not None:
                             span += (
                                 max(curve[1])
@@ -6384,6 +6381,7 @@ class StorageScheduler(MetaStorageScheduler):
                     span = max(span, 1e-6)
                     grid = np.linspace(-span, span, points)
                     member_sensors = set(group["members"])
+                    soft_low, soft_high = group["range"]
                     moves = np.zeros(points)
                     for i, x in enumerate(grid):
                         residual = float(x)
@@ -6394,9 +6392,23 @@ class StorageScheduler(MetaStorageScheduler):
                                 continue
                             p = float(ems_schedule[d].iloc[t])
                             move = evaluate_curve(list(zip(*curve)), residual) - p
-                            residual += move
                             if by_device[d]["sensor"] in member_sensors:
+                                # A member's curve with the group's breach-priced kinks takes the others at their plans,
+                                # so what it says about breaching counts beyond the member's own kink only:
+                                # the member moves within the room the members before it leave, plus the breach that pays to it.
+                                soft_curve = curve_of(d, soft=True)
+                                soft_move = (
+                                    evaluate_curve(list(zip(*soft_curve)), residual) - p
+                                )
+                                up = max(soft_high - moved, 0.0) + max(
+                                    soft_move - soft_high, 0.0
+                                )
+                                down = min(soft_low - moved, 0.0) + min(
+                                    soft_move - soft_low, 0.0
+                                )
+                                move = min(max(move, down), up)
                                 moved += move
+                            residual += move
                         moves[i] = moved
                     # Thin to the points where the slope changes.
                     keep = [0]

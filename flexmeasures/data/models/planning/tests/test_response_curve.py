@@ -626,6 +626,12 @@ def test_each_device_gets_its_groups_reference_and_range(app, db, feeder_model):
     for deviation in np.linspace(-0.02, 0.0, 41):
         setpoints = _in_series_within_groups(rules, float(deviation))
         assert sum(setpoints) <= 0.003 + 1e-9, (deviation, setpoints)
+        for rule in rules:
+            (group,) = rule["groups"]
+            # A breach-priced feeder's curve keeps it within its range here: breaching it never pays, whichever battery comes first.
+            assert _group_room(group, float(deviation))[1] == pytest.approx(
+                group["range"][1], abs=1e-9
+            ), (deviation, group.get("curve"))
     assert sum(_in_series_within_groups(rules, -0.005)) == pytest.approx(
         0.003, abs=1e-9
     )
