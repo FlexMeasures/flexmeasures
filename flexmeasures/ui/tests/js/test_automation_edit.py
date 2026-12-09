@@ -199,6 +199,26 @@ def test_a_row_says_when_runs_are_refused_or_failing(assert_js):
     """))
 
 
+def test_a_status_badge_hints_at_one_action(assert_js):
+    """Below the message, the badge's hover text names the one thing the viewer can do about it, which for an inactive run user depends on whether they may edit."""
+    viewer_script = automation_script(can_manage=False, can_run=False)
+    assert_js(edit_page_js(f"""
+        const viewer = new Function({json.dumps(viewer_script)} + "\\nreturn {{ statusBadge }};")();
+        const title = (badge) => new DOMParser().parseFromString(badge, "text/html").querySelector("span").title;
+        const inactive = {{status: {{state: "runs-refused", reason: "run-user-inactive", message: "Runs as user 9, who is inactive."}}}};
+        eq("an editor is told to take the runs over", title(page.statusBadge(inactive)),
+           "Runs as user 9, who is inactive.\\nEdit it and tick Run as me.");
+        eq("anyone else is told whom to ask", title(viewer.statusBadge(inactive)),
+           "Runs as user 9, who is inactive.\\nAsk your organisation admin to reactivate the user or take the runs over.");
+        const hintOf = (reason, state = "runs-refused") => title(page.statusBadge({{status: {{state, reason, message: "M."}}}})).split("\\n")[1];
+        eq("an invalid definition", hintOf("definition-invalid"), "Edit it to pick another sensor.");
+        eq("a missing plugin", hintOf("plugin-unavailable"), "Ask your host to install the plugin.");
+        eq("failing runs", hintOf("jobs-failed", "runs-failing"), "Open its panel for the error and its jobs.");
+        eq("a reason without an action keeps just the message",
+           title(page.statusBadge({{status: {{state: "runs-refused", reason: "run-user-lacks-access", message: "M."}}}})), "M.");
+    """))
+
+
 def test_sensors_you_cannot_read_are_named_by_id_only(assert_js):
     """The details list a sensor the viewer may not read by its ID, without a link to a page they cannot open."""
     assert_js(edit_page_js("""

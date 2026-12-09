@@ -1161,15 +1161,35 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     );
   }
 
+  /* The one thing the viewer can do about a status, by its reason and by whether they may edit the automation.
+     A single action rather than a list, so the hover text stays short; the info panel keeps the full message and details. */
+  function statusHint(status) {
+    switch (status.reason) {
+      case "run-user-inactive":
+        return userCanManage
+          ? "Edit it and tick Run as me."
+          : "Ask your organisation admin to reactivate the user or take the runs over.";
+      case "definition-invalid":
+        return "Edit it to pick another sensor.";
+      case "plugin-unavailable":
+        return "Ask your host to install the plugin.";
+      case "jobs-failed":
+        return "Open its panel for the error and its jobs.";
+      default:
+        return "";
+    }
+  }
+
   // Say on its row when an automation's runs are refused, or failing, as it otherwise looks like any other automation.
   function statusBadge(automation) {
     const status = automation.status || {};
+    const withHint = (message) => [message, statusHint(status)].filter(Boolean).join("\n");
     if (status.state === "runs-refused") {
-      const title = status.message || "Its runs are refused.";
+      const title = withHint(status.message || "Its runs are refused.");
       return ` <span class="badge bg-warning text-dark automation-runs-refused" title="${esc(title)}">runs refused</span>`;
     }
     if (status.state === "runs-failing") {
-      const title = status.message || "Its latest run failed.";
+      const title = withHint(status.message || "Its latest run failed.");
       return ` <span class="badge bg-danger automation-runs-failing" title="${esc(title)}">runs failing</span>`;
     }
     return "";
