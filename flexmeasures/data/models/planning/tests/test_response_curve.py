@@ -757,15 +757,15 @@ def test_scheduler_counts_the_peak_breach_in_the_curve(app, db, monkeypatch):
             "site-consumption-breach-price": "1000 EUR/kW",
         },
     )
-    # The battery has a stock, so its kinks cost both ways (see _device_kinks_for): (position, slope) only.
+    # Compared as (position, slope): whether a kink keeps its side depends on how the curve values the battery's energy (see CURVE_DEVICE_VALUES).
     (planned, kinks), (peak_planned, peak_kinks) = seen[:2]
     assert planned == pytest.approx(0.002, abs=1e-9)
-    assert [k for k in kinks if k[0] == pytest.approx(0.005, abs=1e-9)] == [
+    assert [k[:2] for k in kinks if k[0] == pytest.approx(0.005, abs=1e-9)] == [
         (pytest.approx(0.005, abs=1e-9), pytest.approx(1e6))
     ]
     # In the second hour, which sets the peak alone, moving back saves the peak price down to the capacity: the peak kink lies there, below the plan.
     assert peak_planned == pytest.approx(0.005, abs=1e-9)
-    assert [k for k in peak_kinks if k[0] == pytest.approx(0.004, abs=1e-9)] == [
+    assert [k[:2] for k in peak_kinks if k[0] == pytest.approx(0.004, abs=1e-9)] == [
         (pytest.approx(0.004, abs=1e-9), pytest.approx(1e6))
     ] * 2
 
