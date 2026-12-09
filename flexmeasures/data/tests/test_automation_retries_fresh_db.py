@@ -248,6 +248,8 @@ def test_retries_stop_once_the_next_run_is_due(
     fresh_db.session.refresh(run)
     assert run.execution_state == "running"
     notify.assert_not_called()
+    # While the job waits for its retry, the automation's runs are not said to be failing.
+    assert retried_forecast_automation.status != "runs-failing"
 
     # The automation runs daily, so its next run is due a day after this one.
     retry_failed_automation_jobs(DUE_AT + timedelta(days=1))
@@ -258,8 +260,11 @@ def test_retries_stop_once_the_next_run_is_due(
     assert jobs[first_cycle].retry_due_at is None
     assert run.execution_state == "failed"
     assert run.execution_completed_at is not None
-    # The run failed for good only now, which is when the critical-failure hooks hear of it.
+    # The run failed for good only now, which is when the critical-failure hooks hear of it,
+    # and when the automation's status says its runs are failing.
     notify.assert_called_once_with(run, "execution")
+    fresh_db.session.refresh(retried_forecast_automation)
+    assert retried_forecast_automation.status == "runs-failing"
 
 
 def test_retries_stop_once_the_automation_is_deactivated(

@@ -1372,6 +1372,8 @@ def _end_job_retries(run: AutomationRun, now: datetime) -> None:
         job.retry_due_at = None
     _refresh_run_execution_state(run, now)
     db.session.commit()
+    # Only now, so that a failure to work out the status cannot lose the record of the run's end.
+    note_run_executed_and_commit(run.id)
     if run.execution_state == "failed":
         from flexmeasures.data.services.automation_failure_hooks import (
             notify_critical_automation_failure,
