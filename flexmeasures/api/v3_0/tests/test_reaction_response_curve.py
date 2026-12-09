@@ -152,3 +152,35 @@ def test_a_cost_ordered_chain_serves_each_devices_rank(sign):
     assert "rank" not in reactions[1]
     # Without ranks (a series chain), none are served.
     assert "rank" not in _serve(_meta([BATTERY_CURVE]), [0.0])[0]
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+def test_groups_are_served_with_their_reference_and_range_in_kw(sign):
+    """A device behind a feeder gets the feeder's own reference and range next to its curve, in the served unit and sign; a side without a limit stays null."""
+    meta = _meta([BATTERY_CURVE])
+    meta["groups"] = [
+        [
+            {
+                "group": "asset:7",
+                "members": [1, 2],
+                "reference": 0.002,
+                "range": [None, 0.001],
+            }
+        ]
+    ]
+    (served,) = _serve(meta, [0.0], sign=sign)
+    (group,) = served["groups"]
+    assert group["group"] == "asset:7"
+    assert group["members"] == [1, 2]
+    assert group["reference"] == pytest.approx(2.0 * sign)
+    if sign > 0:
+        assert group["range"][0] is None
+        assert group["range"][1] == pytest.approx(1.0)
+    else:
+        assert group["range"][0] == pytest.approx(-1.0)
+        assert group["range"][1] is None
+
+
+def test_a_device_in_no_group_gets_no_groups():
+    (served,) = _serve(_meta([BATTERY_CURVE]), [0.0])
+    assert "groups" not in served

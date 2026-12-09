@@ -577,11 +577,31 @@ Clients must evaluate any curve this way, whatever its number of points, rather 
 For each deviation, the setpoint is the power, among the device's ranges, that minimises the cost of every commitment the device moves, with every kink at once.
 At the connection, these are the price kink (the consumption price less the production price), hard site capacities, breach-priced ones (their breach price),
 and custom commitments in the flex-context's ``commitments`` (their up price less their down price, at their baseline), such as a stepped tariff.
-On a group of devices the device belongs to, these are the group's hard ``power-capacity``, its breach-priced ``consumption-capacity`` and ``production-capacity`` (see :ref:`intermediate_power_constraints`),
-and custom commitments scoped to some devices.
-A deviation of the uncontrolled power moves the connection, but not a group: the group's flow moves only with the device itself, taking the group's other devices to keep their plans.
-So a battery behind a feeder absorbs extra sun only up to the feeder's limit, and lets the rest pass to the connection, unless crossing the feeder's limit costs less than what passes.
-Against that cost stands what the energy is worth to the device itself, its marginal value:
+Custom commitments scoped to some devices count too, taking the other devices they cover to keep their plans.
+The capacities of a group of devices the device belongs to (see :ref:`intermediate_power_constraints`) are not in the curve:
+each group comes with the device's reaction object, under ``groups``, with its own reference and range, and the client keeps the group within them.
+
+.. code-block:: json
+
+    {
+        "reference": 1.5,
+        "curve": [[-6.0, 9.5], [4.0, -0.5]],
+        "groups": [
+            {"group": "asset:12", "members": [3, 4], "reference": 4.5, "range": [-10.5, 1.5]}
+        ]
+    }
+
+The group's reference is its planned flow (here a charger planned at 4.5 kW and a battery at 0 kW behind a 6 kW feeder),
+and its range the lowest and highest deviation of the group's flow from it that its limits allow (``null`` on a side without a limit):
+its hard ``power-capacity``, and its breach-priced ``consumption-capacity`` and ``production-capacity`` where the plan keeps within them.
+The client caps the device's setpoint so that the group's flow stays within ``reference + range``,
+given what the group's other members (``members``, by power sensor) run at that moment: the setpoints of those before it in the order of the flex-model, and the power of the others.
+A member the client does not control counts at its plan.
+What the cap leaves of the deviation passes to the devices after it, like anything a device does not absorb;
+so with a charger and a battery behind a feeder, and a PV panel outside it, extra sun the feeder cannot take is curtailed.
+A device held from moving (by its own mode policy, say) leaves the group's room to the devices after it.
+A breach-priced group limit is kept like a hard one; to cross it, the client needs a new schedule.
+Against the cost of these commitments stands what the energy is worth to the device itself, its marginal value:
 a device without a stock, such as a PV panel, values its power at nothing, as the plan does;
 a device with a stock values a kWh more (or less) by the best trade the plan leaves it with another slot, such as charging less later, or discharging more later,
 and only where its stock stays within its limits in between (soft limits count as hard ones here).
