@@ -36,7 +36,6 @@ KNOWN_SNAKE_CASE_WIRE_NAMES = frozenset(
         "user_id",
         "asset_type",
         "belief_horizon",
-        "belief_time",
         "beliefs_after",
         "beliefs_before",
         "check_output_resolution",
@@ -84,7 +83,6 @@ KNOWN_SNAKE_CASE_WIRE_NAMES = frozenset(
         "max_staleness",
         "most_recent_beliefs_only",
         "most_recent_events_only",
-        "most_recent_only",
         "one_deterministic_belief_per_event",
         "one_deterministic_belief_per_event_per_source",
         "only_latest",
@@ -107,8 +105,6 @@ KNOWN_SNAKE_CASE_WIRE_NAMES = frozenset(
         "sum_multiple",
         "use_as_default",
         "use_latest_version_only",
-        "use_latest_version_per_event",
-        "user_source_ids",
     }
 )
 

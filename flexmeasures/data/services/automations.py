@@ -57,6 +57,12 @@ from flexmeasures.data.queries.generic_assets import (
     asset_is_in_subtree,
     descendants_cte,
 )
+from flexmeasures.data.services.automation_status import (
+    note_dispatch_failed,
+    note_dispatch_queued,
+    note_run_executed_and_commit,
+    refresh_automation_status,
+)
 from flexmeasures.data.services.report_templates import refuse_unfilled_placeholders
 from flexmeasures.data.services.utils import failed_job_reason
 from flexmeasures.data.services.data_generators import (
@@ -1090,6 +1096,7 @@ def mark_automation_run_dispatch_queued(
     run.claim_owner = None
     run.claim_expires_at = None
     _finish_attempt(attempt, "queued", run.queued_job_count)
+    note_dispatch_queued(run)
     db.session.commit()
 
 
@@ -1119,6 +1126,8 @@ def mark_automation_run_dispatch_failed(
     run.claim_expires_at = _now_utc() + _retry_delay(run.attempt_count)
     _finish_attempt(attempt, run.dispatch_state, queued_count, error)
     db.session.commit()
+    # Only now, as working out the status may roll back the session, which would lose the record of the failure.
+    note_dispatch_failed(run.id)
     if _dispatch_was_given_up(run):
         # No runner will pick this occurrence up again, so this is the moment FlexMeasures gives up on dispatching it:
         # only scheduled forecasts and schedules are dispatched again, and only while they have attempts left (see `get_dispatchable_automation_runs`).
@@ -1197,6 +1206,7 @@ def record_automation_job_succeeded(
     intent.finished_at = now
     _refresh_run_execution_state(intent.run, now)
     db.session.commit()
+    note_run_executed_and_commit(intent.run_id)
     _release_runs_waiting_for_ended_run(intent.run)
 
 
@@ -1284,6 +1294,8 @@ def _record_automation_job_failure(
         run.last_error_type = error_type
         run.last_error_message = error_message
     db.session.commit()
+    # Only now, so that a failure to work out the status cannot lose the record of the job's failure.
+    note_run_executed_and_commit(run.id)
     if run.execution_state == "failed":
         from flexmeasures.data.services.automation_failure_hooks import (
             notify_critical_automation_failure,
@@ -2165,6 +2177,40 @@ class AutomationSensorsUnknown(Exception):
     """
 
 
+def _flatten_validation_messages(messages: Any, path: str = ""):
+    """Yield each message of a marshmallow `ValidationError` with the path to its field, such as "past-regressors[0]"."""
+    if isinstance(messages, dict):
+        for key, value in messages.items():
+            if key == "_schema":
+                # An error about the schema as a whole belongs to the field holding it.
+                sub_path = path
+            elif isinstance(key, int):
+                sub_path = f"{path}[{key}]"
+            else:
+                sub_path = f"{path}.{key}" if path else str(key)
+            yield from _flatten_validation_messages(value, sub_path)
+    elif isinstance(messages, (list, tuple)):
+        for message in messages:
+            yield from _flatten_validation_messages(message, path)
+    else:
+        yield path, str(messages)
+
+
+def describe_automation_error(exc: Exception) -> str:
+    """Say what went wrong in one line, for an automation's status message and the CLI.
+
+    A marshmallow `ValidationError` holds its messages in a nested dict, which reads poorly as it is,
+    so its messages are listed by field path instead, e.g. "past-regressors[0]: No sensor found with ID 10.",
+    several joined with "; ". Any other error is described by its own message.
+    """
+    if not isinstance(exc, ValidationError):
+        return str(exc)
+    return "; ".join(
+        f"{path}: {message}" if path else message
+        for path, message in _flatten_validation_messages(exc.messages)
+    )
+
+
 def resolve_schedule_automation_sensors(
     parameters: dict, asset_id: int, automation_timezone: str | None = None
 ) -> dict[str, list[Sensor]]:
@@ -2216,7 +2262,7 @@ def resolve_schedule_automation_sensors(
             # and the caller goes on to render a response through it.
             db.session.rollback()
         raise AutomationSensorsUnknown(
-            f"Could not determine the sensors of schedule automation on asset {asset_id}: {exc}"
+            f"Could not determine the sensors of schedule automation on asset {asset_id}: {describe_automation_error(exc)}"
         ) from exc
 
     resolved_trigger = {
@@ -2263,7 +2309,7 @@ def resolve_automation_sensors(
             )
         except (NotImplementedError, ValidationError, ValueError) as exc:
             raise AutomationSensorsUnknown(
-                f"Could not determine the sensors of schedule automation {automation.id}: {exc}"
+                f"Could not determine the sensors of schedule automation {automation.id}: {describe_automation_error(exc)}"
             ) from exc
     generator = generator_of_run(automation, automation_run)
     if generator is None:
@@ -2290,7 +2336,7 @@ def resolve_automation_sensors(
         )
     except (NotImplementedError, ValidationError) as e:
         raise AutomationSensorsUnknown(
-            f"Could not determine the sensors of automation {automation.id}: {e}"
+            f"Could not determine the sensors of automation {automation.id}: {describe_automation_error(e)}"
         ) from e
 
 
@@ -3053,6 +3099,7 @@ def create_automation(
         automation.execution_user_id = _current_user_id()
     if dependencies:
         set_automation_dependencies(automation, dependencies, origin=origin)
+    refresh_automation_status(automation)
     return automation, warnings
 
 
@@ -3086,11 +3133,15 @@ class RunUserLacksAccess(Forbidden):
     """An edit refused because the user whom the automation runs as could not run the edited definition.
 
     The refusal itself is kept apart from how to take over the runs, which the API and the edit form each say in their own way.
+    The reason names the kind of refusal for machines, as `RunsRefused` does.
     """
 
-    def __init__(self, refusal: str, editor: str):
+    def __init__(
+        self, refusal: str, editor: str, reason: str = "run-user-lacks-access"
+    ):
         super().__init__()
         self.refusal = refusal
+        self.reason = reason
         self.api_message = (
             f"{refusal} Send run-as-me to have it run as you, {editor}, instead."
         )
@@ -3513,6 +3564,7 @@ def _check_run_user_access(automation: Automation, prepared: PreparedAutomation)
             f"You cannot change this automation while it runs as {describe_run_user(automation.execution_user_id)},"
             " who is missing or inactive.",
             editor,
+            reason="run-user-inactive",
         )
     kept_sensor_ids = current_sensor_ids(automation)
     for role, permission, _, _ in SENSOR_ROLES:
@@ -3697,13 +3749,15 @@ def user_administers_automations(user, asset) -> bool:
     These are switching their monitoring on or off, which silences the digest for whoever receives it,
     and choosing someone else for an automation to run as, whose access its runs then use without them choosing to take it over.
     They are up to the host's admins, the account-admins of the organisation owning the asset,
-    and the consultants of its consultancy, who may already create and update things in that organisation, users included.
+    and the consultants of its consultancy or of any consultancy above it in the chain,
+    who may already create and update things in that organisation, users included.
     Members may not, although they may manage the automations otherwise.
     """
     from flexmeasures.auth.policy import (
         ACCOUNT_ADMIN_ROLE,
         CONSULTANT_ROLE,
         user_has_admin_access,
+        user_is_consultancy_ancestor_of,
     )
 
     if user_has_admin_access(user, "update"):
@@ -3712,11 +3766,8 @@ def user_administers_automations(user, asset) -> bool:
         return False
     if user.account_id == asset.account_id and user.has_role(ACCOUNT_ADMIN_ROLE):
         return True
-    consultancy_id = asset.owner.consultancy_account_id
-    return (
-        consultancy_id is not None
-        and user.account_id == consultancy_id
-        and user.has_role(CONSULTANT_ROLE)
+    return user.has_role(CONSULTANT_ROLE) and user_is_consultancy_ancestor_of(
+        user, asset.owner
     )
 
 
@@ -3845,6 +3896,8 @@ def update_automation(
             automation.asset,
             f"Updated automation '{automation.name}' ({automation.id}): {'; '.join(changes)}. Via {origin}.",
         )
+    # An edit is also how a refused automation gets fixed (say, by taking over its runs), so its status is worked out anew.
+    refresh_automation_status(automation)
     return changes + dependency_changes
 
 

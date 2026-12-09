@@ -1825,10 +1825,46 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     );
   }
 
+  /* The one thing the viewer can do about a status, by its reason and by whether they may edit the automation.
+     A single action rather than a list, so the hover text stays short; the info panel keeps the full message and details. */
+  function statusHint(status) {
+    switch (status.reason) {
+      case "run-user-inactive":
+        return userCanManage
+          ? "Edit it and tick Run as me."
+          : "Ask your organisation admin to reactivate the user or take the runs over.";
+      case "definition-invalid":
+        return "Edit it to pick another sensor.";
+      case "plugin-unavailable":
+        return "Ask your host to install the plugin.";
+      case "jobs-failed":
+        return "Open its panel for the error and its jobs.";
+      default:
+        return "";
+    }
+  }
+
+  // Say on its row when an automation's runs are refused, or failing, as it otherwise looks like any other automation.
+  function statusBadge(automation) {
+    const status = automation.status || {};
+    const withHint = (message) => [message, statusHint(status)].filter(Boolean).join("\n");
+    if (status.state === "runs-refused") {
+      const title = withHint(status.message || "Its runs are refused.");
+      return ` <span class="badge bg-warning text-dark automation-runs-refused" title="${esc(title)}">runs refused</span>`;
+    }
+    if (status.state === "runs-failing") {
+      const title = withHint(status.message || "Its latest run failed.");
+      return ` <span class="badge bg-danger automation-runs-failing" title="${esc(title)}">runs failing</span>`;
+    }
+    return "";
+  }
+
   function AutomationRow(automation) {
     return {
       id: automation.id,
-      name: esc(automation.name) + (automation.critical ? ' <span class="badge bg-danger" title="Critical: a failed run is handed to this server\'s critical-automation-failure hooks.">critical</span>' : ""),
+      name: esc(automation.name)
+        + (automation.critical ? ' <span class="badge bg-danger" title="Critical: a failed run is handed to this server\'s critical-automation-failure hooks.">critical</span>' : "")
+        + statusBadge(automation),
       "asset-name": `<a href="/assets/${encodeURIComponent(automation.asset)}/automations">${esc(automation["asset-name"] || "")}</a>`,
       "created-at": createdAt(automation),
       // Sorted by activity first, then with the unmonitored ones of each kind together.
@@ -2226,6 +2262,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
   function makeAutomationsTable(automationType, automations) {
     const scope = includeChildAssets && assetHasChildren ? "on this asset or below it" : "on this asset";
     const columns = [
+      { data: "id", title: "ID", orderable: true },  // as on the other listings, so an automation can be told by its ID at a glance
       { data: "name", title: "Name" },
       ...(assetHasChildren && includeChildAssets ? [{ data: "asset-name", title: "Asset" }] : []),
       { data: "created-at", title: "Created At", render: renderSortable },
@@ -2237,7 +2274,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
       { data: "info", title: "", className: "text-center align-middle", orderable: false },
       ...(userCanManage || userCanRunAutomations ? [{ data: "actions", title: "", className: "text-center align-middle", orderable: false }] : []),
     ];
-    // The Asset column shifts the ones after it along, so order by where Created At actually sits.
+    // The ID column, and the Asset column when shown, shift the ones after them along, so order by where Created At actually sits.
     const createdAtColumn = columns.findIndex(column => column.data === "created-at");
     const table = $(`#automationsTable-${automationType}`);
     // The set of columns depends on the scope, so a scope change rebuilds rather than redraws.
@@ -2433,11 +2470,17 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     });
   }
 
+  /* Whether the API refused something for the user the automation runs as, which taking the automation over solves. */
+  function refusedForRunUser(xhr) {
+    const reason = xhr.responseJSON?.reason;
+    return xhr.status === 403 && (reason === "run-user-inactive" || reason === "run-user-lacks-access");
+  }
+
   /* Why an edit was refused, as the edit form says it.
      A refusal for the user the automation runs as tells API clients to send run-as-me, while the form has a checkbox for that. */
   function editRefusalText(xhr) {
     const response = xhr.responseJSON;
-    if (xhr.status === 403 && response?.reason === "run-user-lacks-access") {
+    if (refusedForRunUser(xhr)) {
       return `${response.refusal} Tick Run as me and save again to take over.`;
     }
     return apiError(xhr, "Could not update the automation.");
@@ -3164,7 +3207,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         error: function (xhr) {
           // The API tells its clients to send run-as-me, while on this page that is the Run as me box in the edit form.
           const response = xhr.responseJSON;
-          const reason = xhr.status === 403 && response?.reason === "run-user-lacks-access"
+          const reason = refusedForRunUser(xhr)
             ? `${response.refusal.replace(/\.+$/, "")}. Open Edit, tick Run as me and save to take it over`
             : automationAjaxErrorMessage(xhr);
           showAutomationsError(`Could not run automation ${automationId}: ${reason}.`);

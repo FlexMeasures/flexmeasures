@@ -32,6 +32,7 @@ from flexmeasures.data.services.automations import (
     set_automation_dependencies,
     validate_automation_output_scope,
 )
+from flexmeasures.data.services.automation_status import refresh_automation_statuses
 from flexmeasures.data.services.data_sources import get_or_create_source
 
 # The automation types whose output sensors have to sit in the automation's own asset subtree, as `create_automation` requires.
@@ -245,6 +246,7 @@ def _copy_automation(
     )
     db.session.add(copied_automation)
     db.session.flush()
+    refresh_automation_statuses([copied_automation])
     return copied_automation
 
 
@@ -428,7 +430,10 @@ def _account_can_read(
     if owner_account_id == destination_account_id:
         return True
     owner = db.session.get(Account, owner_account_id)
-    return owner is not None and owner.consultancy_account_id == destination_account_id
+    return owner is not None and any(
+        ancestor.id == destination_account_id
+        for ancestor in owner.get_consultancy_ancestors()
+    )
 
 
 def _output_sensors(automation_type: str, parameters: dict) -> list[Sensor]:
@@ -521,11 +526,20 @@ class _ReferenceRemapper:
         :raises AutomationNotCopyable: if a reference can be neither remapped nor safely kept.
         """
         remapped = deepcopy(data)
+        # A field may also be stored under a legacy spelling its schema still accepts,
+        # such as `user_source_ids` for `user-source-ids` in a reporter's input.
+        legacy_keys: dict[str, list[str]] = {}
+        for legacy_key, canonical_key in getattr(
+            schema, "legacy_field_aliases", {}
+        ).items():
+            legacy_keys.setdefault(canonical_key, []).append(legacy_key)
         for field_name, field in schema.fields.items():
             key = field.data_key or field_name
-            if key not in remapped:
-                continue
-            remapped[key] = self._remap_value(remapped[key], field)
+            for stored_key in [key, *legacy_keys.get(key, [])]:
+                if stored_key in remapped:
+                    remapped[stored_key] = self._remap_value(
+                        remapped[stored_key], field
+                    )
         return remapped
 
     def _remap_value(self, value, field: fields.Field):
