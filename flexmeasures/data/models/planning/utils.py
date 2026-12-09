@@ -656,17 +656,19 @@ def evaluate_curve(curve: list[list[float]], deviation: float) -> float:
     return setpoints[-1]
 
 
-def curve_reach(curve: list[list[float]]) -> list[list[float]]:
+def curve_reach(curve: list[list[float]], tolerance: float = 1e-9) -> list[list[float]]:
     """The setpoints a reaction curve can give, as sorted, disjoint ``[min, max]`` ranges.
 
     Each segment between two points of distinct deviations reaches the setpoints between its ends; a single point reaches just its setpoint.
+    Two points whose deviations differ by no more than ``tolerance`` are a jump, not a segment: float noise must not fill a hole between two modes.
 
-    :param curve:  The curve's points, ``[deviation, setpoint]`` with ascending deviations.
-    :returns:      The ranges.
+    :param curve:      The curve's points, ``[deviation, setpoint]`` with ascending deviations.
+    :param tolerance:  The largest difference in deviation still taken as the same deviation.
+    :returns:          The ranges.
     """
     ranges = [[point[1], point[1]] for point in curve]
     for (d0, s0), (d1, s1) in zip(curve, curve[1:]):
-        if d1 > d0:
+        if d1 - d0 > tolerance:
             ranges.append([min(s0, s1), max(s0, s1)])
     merged: list[list[float]] = []
     for low, high in sorted(ranges):
