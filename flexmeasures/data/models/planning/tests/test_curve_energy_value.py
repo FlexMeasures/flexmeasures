@@ -18,6 +18,7 @@ import pytest
 from scipy.optimize import linprog
 
 from flexmeasures.data.models.planning.storage import StorageScheduler
+from flexmeasures.data.models.planning.tests.test_reaction import START
 from flexmeasures.data.models.planning.tests.test_response_curve import evaluate
 
 #: Write each case's numbers as a JSON line to this file, if set (for the comparison in the spike's notes).
@@ -34,6 +35,7 @@ def _site_cost(  # noqa: C901
     hard_export: float = np.inf,
     soft_import: float = np.inf,
     breach_price: float = 0.0,
+    soft_export: float = np.inf,
     pinned: dict[tuple[str, int], float] | None = None,
 ) -> tuple[float, dict]:
     """The least cost of the site over the horizon (EUR, hourly slots, MW and EUR/MWh), and the devices' powers in the first slot.
@@ -89,6 +91,14 @@ def _site_cost(  # noqa: C901
             row[brk(t)] = -1
             a_ub.append(row)
             b_ub.append(soft_import)
+        if np.isfinite(soft_export):
+            row = np.zeros(nvar)
+            row[exp(t)] = 1
+            row[brk(t)] = -1
+            a_ub.append(row)
+            b_ub.append(soft_export)
+        if np.isfinite(soft_import) or np.isfinite(soft_export):
+            # The window's largest breach, priced once.
             row = np.zeros(nvar)
             row[brk(t)] = 1
             row[peak] = -1
@@ -105,9 +115,33 @@ def _site_cost(  # noqa: C901
             b_ub.append(b["soc_max"] - b["soc_start"])
             a_ub.append(-row)
             b_ub.append(b["soc_start"] - b["soc_min"])
+    for i, b in enumerate(batteries):
+        # Soft stock minima: a shortage per slot, priced per slot, and its largest priced once.
+        for t, minimum in (b.get("soft_min") or {}).items():
+            short = len(cost)
+            cost = np.append(cost, b["soft_price"])
+            bounds.append((0, None))
+            peak_short = len(cost)
+            cost = np.append(cost, b["soft_price"])
+            bounds.append((0, None))
+            a_ub = [np.append(row, np.zeros(len(cost) - len(row))) for row in a_ub]
+            a_eq = [np.append(row, np.zeros(len(cost) - len(row))) for row in a_eq]
+            row = np.zeros(len(cost))
+            row[[battery(i, k) for k in range(t + 1)]] = -1
+            row[short] = -1
+            a_ub.append(row)
+            b_ub.append(b["soc_start"] - minimum)
+            row = np.zeros(len(cost))
+            row[short] = 1
+            row[peak_short] = -1
+            a_ub.append(row)
+            b_ub.append(0)
+    nvar = len(cost)
+    a_ub = [np.append(row, np.zeros(nvar - len(row))) for row in a_ub]
     for i, p in enumerate(pvs):
         for t in range(n):
-            bounds[pv(i, t)] = (-p["sun"], 0)
+            sun = p["sun"][t] if isinstance(p["sun"], list) else p["sun"]
+            bounds[pv(i, t)] = (-sun, 0)
     for (kind, i), value in pinned.items():
         index = battery(i, 0) if kind == "battery" else pv(i, 0)
         bounds[index] = (value, value)
@@ -187,10 +221,19 @@ def _record(name: str, deviation: float, outcome: dict):
             )
 
 
+#: The ways to value a device's energy, by label: the plan's marginal price (206fd39ef), the one-device exchange, and the re-solved LP's duals and one-sided derivatives.
+MODES = (
+    ("value", True),
+    ("plan_price", False),
+    ("duals", "duals"),
+    ("directional", "directional"),
+)
+
+
 def _compare(monkeypatch, name, case, order, deviation, **kwargs):
     """Regret (EUR) and setpoints (kW) with the devices' own values, and with the plan's marginal price standing in for them."""
     outcome = {}
-    for label, device_values in (("value", True), ("plan_price", False)):
+    for label, device_values in MODES:
         rules = _curves(monkeypatch, device_values, **kwargs)
         setpoints = _in_series(rules, order, deviation)
         regret, best = _regret(case, setpoints, deviation)
@@ -253,6 +296,7 @@ def test_curtailed_pv_takes_a_rise_in_load_at_an_export_limit(app, db, monkeypat
         monkeypatch, "pv-export-limit-rise", case, [pv.id], 0.002, **kwargs
     )
     assert outcome["value"]["regret_eur"] == pytest.approx(0, abs=1e-6)
+    assert outcome["directional"]["regret_eur"] == pytest.approx(0, abs=1e-6)
     assert outcome["value"]["setpoints_kw"][str(("pv", 0))] == pytest.approx(-8)
     assert outcome["plan_price"]["regret_eur"] > 0.1
 
@@ -315,6 +359,7 @@ def test_a_full_battery_leaves_a_rise_in_load_to_curtailed_pv(app, db, monkeypat
         **kwargs,
     )
     assert outcome["value"]["regret_eur"] == pytest.approx(0, abs=1e-6)
+    assert outcome["directional"]["regret_eur"] == pytest.approx(0, abs=1e-6)
     assert outcome["value"]["setpoints_kw"][str(("battery", 0))] == pytest.approx(10)
     assert outcome["plan_price"]["regret_eur"] > 0.1
 
@@ -375,6 +420,7 @@ def test_a_battery_discharging_all_it_can_keeps_discharging_when_the_load_drops(
         **kwargs,
     )
     assert outcome["value"]["regret_eur"] == pytest.approx(0, abs=1e-6)
+    assert outcome["directional"]["regret_eur"] == pytest.approx(0, abs=1e-6)
     assert outcome["value"]["setpoints_kw"][str(("battery", 0))] == pytest.approx(-5)
     assert outcome["plan_price"]["regret_eur"] > 0.1
 
@@ -432,6 +478,7 @@ def test_pv_fills_an_import_capacity_at_a_negative_price(app, db, monkeypatch):
         **kwargs,
     )
     assert outcome["value"]["regret_eur"] == pytest.approx(0, abs=1e-6)
+    assert outcome["directional"]["regret_eur"] == pytest.approx(0, abs=1e-6)
     assert outcome["value"]["setpoints_kw"][str(("pv", 0))] == pytest.approx(-1)
     assert outcome["plan_price"]["regret_eur"] > 0.01
 
@@ -542,3 +589,84 @@ def test_random_sites_regret_no_more_with_device_values(app, db, monkeypatch, se
         **kwargs,
     )
     assert outcome["value"]["regret_eur"] <= outcome["plan_price"]["regret_eur"] + 1e-6
+
+
+def test_a_battery_short_of_a_soft_target_takes_a_drop_in_load_at_a_capacity(
+    app, db, monkeypatch
+):
+    """A 10 kW battery charges 5 kW, up to a 6 kW hard import capacity (1 kW of load), towards a soft target of 20 kWh it cannot reach in 3 hours.
+
+    Later hours are cheaper (20 EUR/MWh) than now (100 EUR/MWh), but every kWh it misses costs 500 EUR/MWh.
+    When the load drops by 1 kW, the battery should charge 1 kW more: it saves on the shortfall, not on a later hour.
+    Valuing the stock by an exchange with another slot only, it holds its plan.
+    """
+    from flexmeasures.data.models.planning.tests.test_reaction import (
+        _battery_flex_model,
+        _build_site,
+    )
+
+    site, battery_power, load_sensor, price_fields, end = _build_site(
+        db,
+        site_name="Curve value (battery short of a soft target)",
+        consumption_prices=[100, 20, 20],
+        production_prices=[0, 0, 0],
+        load_kw=[1, 1, 1],
+        n_hours=3,
+    )
+    kwargs = dict(
+        site=site,
+        battery_power=battery_power,
+        load_sensor=load_sensor,
+        price_fields=price_fields,
+        end=end,
+        site_power_capacity="6 kW",
+        flex_context_extra={
+            "relax-soc-constraints": True,
+            "soc-minima-breach-price": "0.5 EUR/kWh",
+        },
+        flex_model=[
+            _battery_flex_model(
+                battery_power,
+                **{
+                    "soc-at-start": "0 MWh",
+                    "soc-max": "0.03 MWh",
+                    "soc-minima": [
+                        {
+                            "datetime": (START + pd.Timedelta(hours=3)).isoformat(),
+                            "value": "20 kWh",
+                        }
+                    ],
+                },
+            )
+        ],
+    )
+    case = dict(
+        load=[0.001] * 3,
+        import_price=[100, 20, 20],
+        export_price=[0, 0, 0],
+        batteries=[
+            {
+                "power": 0.01,
+                "soc_min": 0,
+                "soc_max": 0.03,
+                "soc_start": 0,
+                "soft_min": {2: 0.02},
+                "soft_price": 500,
+            }
+        ],
+        pvs=[],
+        hard_import=0.006,
+        hard_export=0.006,
+        devices={battery_power.id: ("battery", 0)},
+    )
+    outcome = _compare(
+        monkeypatch,
+        "battery-short-of-soft-target-drop",
+        case,
+        [battery_power.id],
+        -0.001,
+        **kwargs,
+    )
+    for mode in ("value", "duals", "directional"):
+        assert outcome[mode]["regret_eur"] == pytest.approx(0, abs=1e-6), mode
+        assert outcome[mode]["setpoints_kw"][str(("battery", 0))] == pytest.approx(6)

@@ -4055,6 +4055,9 @@ class StorageScheduler(MetaStorageScheduler):
 
     #: Whether a response curve weighs the connection's cost against the device's own marginal value of energy (see :meth:`_device_energy_values`),
     #: rather than taking the plan's marginal price for it, with a capacity at the plan counted one way for a device without a stock.
+    #: ``True`` values a stock by the best one-device exchange the plan leaves it;
+    #: ``"duals"`` and ``"directional"`` by the plan's LP re-solved with its binaries fixed (see :func:`~flexmeasures.data.models.planning.highspy_optimization.marginal_stock_values`),
+    #: falling back to the exchange where that LP is not available.
     CURVE_DEVICE_VALUES = True
 
     @staticmethod
@@ -4483,6 +4486,7 @@ class StorageScheduler(MetaStorageScheduler):
         slope_below: np.ndarray,
         slope_above: np.ndarray,
         tolerance: float,
+        commitments: list = (),
     ) -> tuple[np.ndarray, np.ndarray]:
         """Per slot, device ``d``'s marginal value of energy: what it gains per MW it takes beyond its plan, and what it loses per MW it takes less (price per MW).
 
@@ -4542,7 +4546,25 @@ class StorageScheduler(MetaStorageScheduler):
         rate_up = np.where(p < -tolerance, 1 / eta_down, eta_up)
         rate_down = np.where(p > tolerance, eta_up, 1 / eta_down)
 
-        # The planned stock of the device's stock group, and its limits (soft ones counted as hard).
+        # Exact values, from the plan's LP re-solved with its binaries fixed (see :func:`marginal_stock_values`).
+        stock_values = getattr(self, "_stock_values", None)
+        if self.CURVE_DEVICE_VALUES in ("duals", "directional") and stock_values:
+            group = self._stock_value_groups.get(d)
+            if group in stock_values:
+                stock_up, stock_down = stock_values[group]
+                b = self._stock_value_b[group]
+                with np.errstate(invalid="ignore"):
+                    value_up = np.nan_to_num(
+                        stock_up * b * rate_up, nan=-hard, posinf=hard, neginf=-hard
+                    )
+                    value_down = np.nan_to_num(
+                        stock_down * b * rate_down, nan=hard, posinf=hard, neginf=-hard
+                    )
+                value_up = np.minimum(np.clip(value_up, -hard, hard), slope_above)
+                value_down = np.maximum(np.clip(value_down, -hard, hard), slope_below)
+                return value_up, value_down
+
+        # The planned stock of the device's stock group, its hard limits, and its soft ones (breach-priced stock commitments).
         group_devices = [d]
         for devices in (self.stock_groups or {}).values():
             if d in devices:
@@ -4550,16 +4572,11 @@ class StorageScheduler(MetaStorageScheduler):
                 break
         d0 = group_devices[0]
         dcg = device_constraints[d0]
-        limits = dcg.attrs.get("reaction_stock_limits", dcg)
-        smax = limits["max"].astype(float).to_numpy()
-        smin = limits["min"].astype(float).to_numpy()
-        seq = limits["equals"].astype(float).to_numpy()
-        b_max = initial_stock[d0] + np.where(
-            np.isnan(seq), np.where(np.isnan(smax), np.inf, smax), seq
-        )
-        b_min = initial_stock[d0] + np.where(
-            np.isnan(seq), np.where(np.isnan(smin), -np.inf, smin), seq
-        )
+        smax = dcg["max"].astype(float).to_numpy()
+        smin = dcg["min"].astype(float).to_numpy()
+        seq = dcg["equals"].astype(float).to_numpy()
+        b_max = np.where(np.isnan(seq), np.where(np.isnan(smax), np.inf, smax), seq)
+        b_min = np.where(np.isnan(seq), np.where(np.isnan(smin), -np.inf, smin), seq)
         changes = np.zeros(n)
         for k in group_devices:
             changes += (
@@ -4576,49 +4593,90 @@ class StorageScheduler(MetaStorageScheduler):
                 .fillna(1)
                 .to_numpy(),
             )
-        stock = initial_stock[d0] + np.cumsum(changes)  # at the end of each slot
+        stock = np.cumsum(
+            changes
+        )  # at the end of each slot, relative to the initial stock, as the limits are
         stock_tolerance = max(tolerance, 1e-9)
         room_above = stock < b_max - stock_tolerance
         room_below = stock > b_min + stock_tolerance
+        # Per slot, what a unit more stock saves, and a unit less costs, on the soft limits (stock commitments priced per slot):
+        # below a soft minimum, more stock saves its breach price; at or above a soft maximum, more costs its breach price.
+        gain_higher = np.zeros(n)
+        cost_lower = np.zeros(n)
+        for c in commitments:
+            if (
+                not isinstance(c, StockCommitment)
+                or getattr(c, "_type", "each") != "each"
+            ):
+                continue
+            devices = c.device if isinstance(c.device, pd.Series) else [c.device]
+            if not any(dev in group_devices for dev in np.atleast_1d(devices)):
+                continue
+            quantity = np.asarray(c.quantity, dtype=float)[:n]
+            up = np.nan_to_num(np.asarray(c.upwards_deviation_price, dtype=float)[:n])
+            down = np.nan_to_num(
+                np.asarray(c.downwards_deviation_price, dtype=float)[:n]
+            )
+            finite = np.isfinite(quantity)
+            # The commitment's cost slope just above and just below the planned stock.
+            right = np.where(stock >= quantity - stock_tolerance, up, down)
+            left = np.where(stock > quantity + stock_tolerance, up, down)
+            gain_higher -= np.where(finite, right, 0)
+            cost_lower -= np.where(finite, left, 0)
 
         value_up = np.full(n, -hard)
         value_down = np.full(n, hard)
         for t in range(n):
             # Later slots: more now keeps the stock higher from t until t' (exclusive), less now keeps it lower.
             higher_ok = lower_ok = True
+            higher_gain = lower_cost = 0.0
             for t2 in range(t + 1, n):
                 higher_ok = higher_ok and room_above[t2 - 1]
                 lower_ok = lower_ok and room_below[t2 - 1]
+                higher_gain += gain_higher[t2 - 1]
+                lower_cost += cost_lower[t2 - 1]
                 if not (higher_ok or lower_ok):
                     break
                 if higher_ok and can_down[t2]:
                     value_up[t] = max(
-                        value_up[t], slope_below[t2] * rate_up[t] / rate_down[t2]
+                        value_up[t],
+                        (slope_below[t2] / rate_down[t2] + higher_gain) * rate_up[t],
                     )
                 if lower_ok and can_up[t2]:
                     value_down[t] = min(
-                        value_down[t], slope_above[t2] * rate_down[t] / rate_up[t2]
+                        value_down[t],
+                        (slope_above[t2] / rate_up[t2] + lower_cost) * rate_down[t],
                     )
             else:
-                # Keeping the energy to the end of the horizon, or doing without it, is worth nothing.
+                # Keeping the energy to the end of the horizon, or doing without it, is worth only what it does on the soft limits on the way.
                 if higher_ok and room_above[n - 1]:
-                    value_up[t] = max(value_up[t], 0.0)
+                    value_up[t] = max(
+                        value_up[t], (higher_gain + gain_higher[n - 1]) * rate_up[t]
+                    )
                 if lower_ok and room_below[n - 1]:
-                    value_down[t] = min(value_down[t], 0.0)
+                    value_down[t] = min(
+                        value_down[t], (lower_cost + cost_lower[n - 1]) * rate_down[t]
+                    )
             # Earlier slots: less in t' and more now keeps the stock lower from t' until t (exclusive), and the other way round.
             higher_ok = lower_ok = True
+            higher_cost = lower_gain = 0.0
             for t2 in range(t - 1, -1, -1):
                 lower_ok = lower_ok and room_below[t2]
                 higher_ok = higher_ok and room_above[t2]
+                # Less stock between t' and t costs on the soft limits, more saves.
+                higher_cost += cost_lower[t2]
+                lower_gain += gain_higher[t2]
                 if not (higher_ok or lower_ok):
                     break
                 if lower_ok and can_down[t2]:
                     value_up[t] = max(
-                        value_up[t], slope_below[t2] * rate_up[t] / rate_down[t2]
+                        value_up[t],
+                        (slope_below[t2] / rate_down[t2] - higher_cost) * rate_up[t],
                     )
                 if higher_ok and can_up[t2]:
                     value_down[t] = min(
-                        value_down[t], slope_above[t2] * rate_down[t] / rate_up[t2]
+                        value_down[t],
+                        (slope_above[t2] / rate_up[t2] - lower_gain) * rate_down[t],
                     )
         # The plan is the device's best choice where nothing deviates: no more is worth more than it costs, no less saves more than it is worth.
         value_up = np.minimum(value_up, slope_above)
@@ -5277,6 +5335,7 @@ class StorageScheduler(MetaStorageScheduler):
                     plan_below,
                     plan_above,
                     tolerance,
+                    commitments=commitments,
                 )
 
             def device_value(t: int, curve_connection_power: float):
@@ -5460,6 +5519,23 @@ class StorageScheduler(MetaStorageScheduler):
         )
         if "infeasible" in (tc := scheduler_results.solver.termination_condition):
             raise InfeasibleProblemException(tc)
+        self._stock_values = None
+        if self.include_reaction and self.CURVE_DEVICE_VALUES in (
+            "duals",
+            "directional",
+        ):
+            from flexmeasures.data.models.planning.highspy_optimization import (
+                marginal_stock_values,
+            )
+
+            self._stock_values = marginal_stock_values(
+                model, method=self.CURVE_DEVICE_VALUES
+            )
+            lp = getattr(model, "lp", None) or {}
+            self._stock_value_groups = lp.get("device_to_group", {})
+            self._stock_value_b = {
+                g: b for g, (_, b) in lp.get("balance_rows", {}).items()
+            }
         device_constraints = self._apply_stock_delta_slack(
             device_constraints,
             model,
