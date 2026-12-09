@@ -1323,7 +1323,7 @@ class TimedBelief(db.Model, tb.TimedBeliefDBMixin):
             use_materialized_view=most_recent_beliefs_mview is not None,
             most_recent_beliefs_mview=most_recent_beliefs_mview,
         )
-        for sensor, bdf in zip(sensors, raw_bdfs):
+        for bdf in raw_bdfs:
             if use_latest_version_per_event and not one_deterministic_belief_per_event:
                 # Asking for one belief per event settles the versions itself, family by family,
                 # so it does not need this pass first.
