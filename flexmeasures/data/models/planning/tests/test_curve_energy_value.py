@@ -40,12 +40,14 @@ def _site_cost(  # noqa: C901
     breach_price: float = 0.0,
     soft_export: float = np.inf,
     pinned: dict[tuple[str, int], float] | None = None,
+    peak_breach_price: float | None = None,
 ) -> tuple[float, dict]:
     """The least cost of the site over the horizon (EUR, hourly slots, MW and EUR/MWh), and the devices' powers in the first slot.
 
     ``batteries`` have a ``power`` capacity and stock limits ``soc_min``/``soc_max`` and ``soc_start`` (MWh);
     ``pvs`` produce up to ``sun`` (MW).
     ``pinned`` fixes the power of a device (``("battery", i)`` or ``("pv", i)``) in the first slot.
+    ``peak_breach_price`` prices the window's largest breach once (by default at ``breach_price``; 0 for a stepped tariff, which prices each slot only).
     """
     pinned = pinned or {}
     n = len(load)
@@ -107,7 +109,7 @@ def _site_cost(  # noqa: C901
             row[peak] = -1
             a_ub.append(row)
             b_ub.append(0)
-    cost[peak] = breach_price
+    cost[peak] = breach_price if peak_breach_price is None else peak_breach_price
     bounds[peak] = (0, None)
     for i, b in enumerate(batteries):
         for t in range(n):
@@ -851,3 +853,107 @@ def test_absorbing_ties_holds_the_connection_where_holding_the_plan_costs_the_sa
     assert evaluate(hold, -5.0) == pytest.approx(3.0)
     assert evaluate(absorb, -1.0) == pytest.approx(2.0)
     assert evaluate(absorb, 2.0) == pytest.approx(-1.0)
+
+
+#: Spot prices per hour of the day on the demo rig (EUR/kWh); import costs 0.12 EUR/kWh more.
+RIG_SPOT = [
+    0.08,
+    0.07,
+    0.07,
+    0.06,
+    0.06,
+    0.07,
+    0.10,
+    0.16,
+    0.18,
+    0.14,
+    0.08,
+    0.03,
+    0.00,
+    -0.01,
+    0.01,
+    0.05,
+    0.12,
+    0.22,
+    0.26,
+    0.24,
+    0.18,
+    0.14,
+    0.11,
+    0.09,
+]
+
+
+@pytest.mark.parametrize("sun_hours", [5, 0], ids=["sun-to-refill", "no-sun-later"])
+def test_a_battery_under_a_stepped_tariff_takes_a_rise_in_load_when_refilling_later_is_cheaper(
+    app, db, monkeypatch, sun_hours
+):
+    """The rig's stepped-tariff case (K3), from 12:00: a battery stores 1.5 kW of surplus sun, and import above 3 kW costs 200 EUR/MWh more.
+
+    A 4 kW rise in load: the battery takes all of it (charging 1.5 kW less and discharging 2.5 kW), so the import stays at 0,
+    where the step at 3 kW never binds. That is optimal where the sun of the next hours can refill the battery for less than importing now:
+    the energy it gives up is worth only the feed-in price it would otherwise earn, at most 0.05 EUR/kWh, against 0.12 EUR/kWh for importing.
+    Without sun later, refilling means importing in the evening, so the battery should let the import rise up to the step instead.
+    """
+    from flexmeasures.data.models.planning.tests.test_reaction import (
+        _battery_flex_model,
+        _build_site,
+    )
+
+    n = 12
+    spot = [RIG_SPOT[(12 + t) % 24] * 1000 for t in range(n)]
+    imports = [price + 120 for price in spot]
+    load_kw = [1.5 - (3 if t < max(sun_hours, 1) else 0) for t in range(n)]
+    site, battery_power, load_sensor, price_fields, end = _build_site(
+        db,
+        site_name=f"Curve value (stepped tariff, K3, {sun_hours} sun hours)",
+        consumption_prices=imports,
+        production_prices=spot,
+        load_kw=load_kw,
+        n_hours=n,
+    )
+    kwargs = dict(
+        site=site,
+        battery_power=battery_power,
+        load_sensor=load_sensor,
+        price_fields=price_fields,
+        end=end,
+        site_power_capacity="17 kW",
+        flex_context_extra={
+            "commitments": [
+                {"name": "import step", "baseline": "3 kW", "up-price": "200 EUR/MWh"}
+            ]
+        },
+        flex_model=[
+            _battery_flex_model(
+                battery_power,
+                **{
+                    "power-capacity": "5 kW",
+                    "soc-max": "0.01 MWh",
+                    "soc-at-start": "0.005 MWh",
+                },
+            )
+        ],
+    )
+    case = dict(
+        load=[kw / 1000 for kw in load_kw],
+        import_price=imports,
+        export_price=spot,
+        batteries=[{"power": 0.005, "soc_min": 0, "soc_max": 0.01, "soc_start": 0.005}],
+        pvs=[],
+        hard_import=0.017,
+        hard_export=0.017,
+        soft_import=0.003,
+        breach_price=200,
+        peak_breach_price=0,
+        devices={battery_power.id: ("battery", 0)},
+    )
+    outcome = _compare(
+        monkeypatch,
+        f"stepped-tariff-k3-{sun_hours}-sun-hours",
+        case,
+        [battery_power.id],
+        0.004,
+        **kwargs,
+    )
+    assert outcome["joint_steps"]["regret_eur"] == pytest.approx(0, abs=1e-6), outcome
