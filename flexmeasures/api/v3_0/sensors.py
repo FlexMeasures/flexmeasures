@@ -169,11 +169,6 @@ def _build_reaction_response(  # noqa: C901
         {
             "reference": reaction_meta["reference"],
             "curve": pd.Series(reaction_meta["curve"], index=rule_index, dtype=object),
-            "rank": pd.Series(
-                reaction_meta.get("rank") or [None] * len(rule_index),
-                index=rule_index,
-                dtype=object,
-            ),
             "groups": pd.Series(
                 reaction_meta.get("groups") or [None] * len(rule_index),
                 index=rule_index,
@@ -202,13 +197,9 @@ def _build_reaction_response(  # noqa: C901
     def served(
         reference: float,
         curve: list[list[float]],
-        rank=None,
         groups: list[dict] | None = None,
     ) -> dict:
-        """A reaction object, with the deprecated fields derived from the curve, and the device's groups where it belongs to any.
-
-        A cost-ordered chain also serves the device's ``rank``: its place in the chain for a rise and for a drop of the uncontrolled power, in the served sign convention.
-        """
+        """A reaction object, with the deprecated fields derived from the curve, and the device's groups where it belongs to any."""
         band = curve_reach(curve)
         moves = band[0][0] != band[-1][1]
         response_object = {
@@ -217,9 +208,6 @@ def _build_reaction_response(  # noqa: C901
             "react": 1.0 if moves else 0.0,
             "band": band,
         }
-        if rank is not None:
-            rise, drop = rank if sign > 0 else rank[::-1]
-            response_object["rank"] = {"rise": int(rise), "drop": int(drop)}
         if groups:
             response_object["groups"] = groups
         return response_object
@@ -288,13 +276,10 @@ def _build_reaction_response(  # noqa: C901
                     ]
                     for deviation, setpoint in curve
                 ]
-                ranks = list(window["rank"])
-                rank = ranks[0] if all(r == ranks[0] for r in ranks) else None
                 response_objects.append(
                     served(
                         convert([first["reference"]], slot)[0],
                         curve,
-                        rank,
                         served_groups(first["groups"], slot),
                     )
                 )

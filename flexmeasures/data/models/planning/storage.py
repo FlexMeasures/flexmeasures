@@ -4061,17 +4061,11 @@ class StorageScheduler(MetaStorageScheduler):
 
     #: Whether a response curve weighs the connection's cost against the device's own marginal value of energy (see :meth:`_device_energy_values`),
     #: rather than taking the plan's marginal price for it, with a capacity at the plan counted one way for a device without a stock.
-    #: ``True`` values a stock by the best one-device exchange the plan leaves it;
-    #: ``"duals"`` and ``"directional"`` by the plan's LP re-solved with its binaries fixed (see :func:`~flexmeasures.data.models.planning.highspy_optimization.marginal_stock_values`),
-    #: falling back to the exchange where that LP is not available.
+    #: ``True`` values a stock by the best one-device exchange the plan leaves it.
     CURVE_DEVICE_VALUES = True
-
-    #: Whether a response curve, among powers of equal cost, prefers absorbing the deviation (see :meth:`_response_curve`).
-    CURVE_TIE_ABSORB = False
 
     #: How the response curves of a chain of reacting devices relate (only with :attr:`CURVE_DEVICE_VALUES`):
     #: ``"series"`` builds each device's curve with the other devices at their plans, and the client walks the chain in flex-model order;
-    #: ``"ordered"`` does the same, and also ranks the devices per slot and direction by their cost of absorbing, for the client to walk the chain in that order (the ``rank`` of each slot);
     #: ``"joint"`` builds each device's curve with the devices after it in the chain taken into account (see :meth:`_downstream_costs`),
     #: so that walking the chain in flex-model order gives the chain's joint optimum.
     CURVE_CHAIN = "joint"
@@ -4119,7 +4113,6 @@ class StorageScheduler(MetaStorageScheduler):
         tolerance: float,
         device_kinks: list[tuple[float, float]] = (),
         energy_value: tuple[float, float, float, float] | None = None,
-        absorb_ties: bool = False,
         downstream: list[dict] = (),
     ) -> tuple[list[float], list[float]]:
         """A device's setpoint as a function of the deviation ``dev = m_uncontrolled - reference`` it sees, as breakpoints ``(deviations, powers)``.
@@ -4149,7 +4142,6 @@ class StorageScheduler(MetaStorageScheduler):
                                           and the device's own value tilts the cost by ``r - value_up`` per MW above its plan and ``r - value_down`` per MW below it.
                                           So a device at one of its own bounds, whose value the plan does not pin to the connection's price, moves only where that pays.
                                           Without it, the plan's marginal price stands for the device's value (see :meth:`_connection_cost`).
-        :param absorb_ties:               Among powers of equal cost, prefer the one that keeps the connection nearest its planned power (absorbing the deviation), rather than the one nearest the device's plan.
         :param downstream:                The devices after this one in the chain, each as a dict with its ``ranges``, plan ``p``, values ``value_up`` and ``value_down`` (see ``energy_value``) and ``device_kinks``.
                                           With them (and ``energy_value``), the connection's cost is replaced by the least cost the later devices can make of it (see :func:`chain_costs`),
                                           so the device absorbs only what they cannot absorb for less, and its curve is its share of the chain's joint optimum.
@@ -4297,8 +4289,6 @@ class StorageScheduler(MetaStorageScheduler):
                         + tilt_down * np.minimum(power - p, 0.0)
                     )
                 tie = np.abs(power - p)
-                if absorb_ties:
-                    tie = np.abs(x + power - planned_connection_power) + 1e-6 * tie
                 lowest = np.min(cost, axis=1, keepdims=True)
                 j = np.argmin(np.where(cost <= lowest + 1e-9, tie, np.inf), axis=1)
                 costs[:, key] = cost[rows, j]
@@ -4805,24 +4795,6 @@ class StorageScheduler(MetaStorageScheduler):
         eta_down = dc["derivative down efficiency"].astype(float).fillna(1).to_numpy()
         rate_up = np.where(p < -tolerance, 1 / eta_down, eta_up)
         rate_down = np.where(p > tolerance, eta_up, 1 / eta_down)
-
-        # Exact values, from the plan's LP re-solved with its binaries fixed (see :func:`marginal_stock_values`).
-        stock_values = getattr(self, "_stock_values", None)
-        if self.CURVE_DEVICE_VALUES in ("duals", "directional") and stock_values:
-            group = self._stock_value_groups.get(d)
-            if group in stock_values:
-                stock_up, stock_down = stock_values[group]
-                b = self._stock_value_b[group]
-                with np.errstate(invalid="ignore"):
-                    value_up = np.nan_to_num(
-                        stock_up * b * rate_up, nan=-hard, posinf=hard, neginf=-hard
-                    )
-                    value_down = np.nan_to_num(
-                        stock_down * b * rate_down, nan=hard, posinf=hard, neginf=-hard
-                    )
-                value_up = np.minimum(np.clip(value_up, -hard, hard), slope_above)
-                value_down = np.maximum(np.clip(value_down, -hard, hard), slope_below)
-                return value_up, value_down
 
         # The planned stock of the device's stock group, its hard limits, and its soft ones (breach-priced stock commitments).
         group_devices = [d]
@@ -6123,25 +6095,6 @@ class StorageScheduler(MetaStorageScheduler):
                 )
             return later
 
-        # Per reacting device and slot, its place in the chain for a rise and for a drop of the uncontrolled power, if :attr:`CURVE_CHAIN` is ``"ordered"``:
-        # a rise is absorbed first by the device that loses least by taking less (its ``value_down``), a drop by the one that gains most by taking more (its ``value_up``),
-        # ties in flex-model order.
-        ranks: dict[int, list] = {d: [None] * n for d in reacting}
-        if self.CURVE_CHAIN == "ordered" and self.CURVE_DEVICE_VALUES:
-            for t in range(n):
-                for commodity in {device_commodity[d] for d in reacting}:
-                    chain = [d for d in reacting if device_commodity[d] == commodity]
-                    rise = sorted(
-                        chain,
-                        key=lambda d: (float(device_info[d]["values_down"][t]), d),
-                    )
-                    drop = sorted(
-                        chain,
-                        key=lambda d: (-float(device_info[d]["values_up"][t]), d),
-                    )
-                    for d in chain:
-                        ranks[d][t] = (rise.index(d), drop.index(d))
-
         entries = []
         for d in range(num_flexible):
             # Only a device that opted in gets reaction rules; the others get no entry, and so no `reaction` array.
@@ -6221,7 +6174,6 @@ class StorageScheduler(MetaStorageScheduler):
                     tolerance,
                     device_kinks=device_info[d]["group_kinks_all"][t],
                     energy_value=device_value(t, curve_connection_power),
-                    absorb_ties=self.CURVE_TIE_ABSORB,
                     downstream=downstream_of(d, t, all_kinks=True),
                 )
 
@@ -6247,7 +6199,6 @@ class StorageScheduler(MetaStorageScheduler):
                         tolerance,
                         device_kinks=group_kinks[t],
                         energy_value=device_value(t, curve_connection_power),
-                        absorb_ties=self.CURVE_TIE_ABSORB,
                         downstream=downstream_of(d, t),
                     )
                 )
@@ -6281,7 +6232,6 @@ class StorageScheduler(MetaStorageScheduler):
                         tolerance,
                         device_kinks=group_kinks[t],
                         energy_value=device_value(t, curve_connection_power),
-                        absorb_ties=self.CURVE_TIE_ABSORB,
                         downstream=downstream_of(d, t),
                     )
                     soft_responses[t] = soft_response(t, curve_connection_power)
@@ -6333,7 +6283,6 @@ class StorageScheduler(MetaStorageScheduler):
                     "band": pd.Series(bands, index=index, dtype=object),
                     "headroom": pd.Series(headrooms, index=index, dtype=object),
                     "curve": pd.Series(responses, index=index, dtype=object),
-                    "rank": pd.Series(ranks[d], index=index, dtype=object),
                     "groups": pd.Series(groups, index=index, dtype=object),
                 },
                 index=index,
@@ -6500,23 +6449,6 @@ class StorageScheduler(MetaStorageScheduler):
         )
         if "infeasible" in (tc := scheduler_results.solver.termination_condition):
             raise InfeasibleProblemException(tc)
-        self._stock_values = None
-        if self.include_reaction and self.CURVE_DEVICE_VALUES in (
-            "duals",
-            "directional",
-        ):
-            from flexmeasures.data.models.planning.highspy_optimization import (
-                marginal_stock_values,
-            )
-
-            self._stock_values = marginal_stock_values(
-                model, method=self.CURVE_DEVICE_VALUES
-            )
-            lp = getattr(model, "lp", None) or {}
-            self._stock_value_groups = lp.get("device_to_group", {})
-            self._stock_value_b = {
-                g: b for g, (_, b) in lp.get("balance_rows", {}).items()
-            }
         device_constraints = self._apply_stock_delta_slack(
             device_constraints,
             model,

@@ -139,22 +139,6 @@ def test_legacy_rules_without_a_curve_are_served_as_before():
 
 
 @pytest.mark.parametrize("sign", [1, -1])
-def test_a_cost_ordered_chain_serves_each_devices_rank(sign):
-    """A cost-ordered chain stores each device's place per slot, for a rise and for a drop of the uncontrolled power;
-    a production-positive convention swaps them, as a rise in its served deviations is a drop in the stored ones.
-    """
-    meta = _meta([BATTERY_CURVE, BATTERY_CURVE])
-    meta["rank"] = [[0, 1], None]
-    reactions = _serve(meta, [0.0, 0.0], sign=sign)
-    assert reactions[0]["rank"] == (
-        {"rise": 0, "drop": 1} if sign > 0 else {"rise": 1, "drop": 0}
-    )
-    assert "rank" not in reactions[1]
-    # Without ranks (a series chain), none are served.
-    assert "rank" not in _serve(_meta([BATTERY_CURVE]), [0.0])[0]
-
-
-@pytest.mark.parametrize("sign", [1, -1])
 def test_groups_are_served_with_their_reference_and_range_in_kw(sign):
     """A device behind a feeder gets the feeder's own reference and range next to its curve, in the served unit and sign; a side without a limit stays null."""
     meta = _meta([BATTERY_CURVE])

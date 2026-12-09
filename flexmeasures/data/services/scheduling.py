@@ -1422,12 +1422,6 @@ def make_schedule(  # noqa: C901
                     else None
                 ),
             }
-            if "rank" in df and any(rank is not None for rank in df["rank"]):
-                # The device's place in the chain per slot, for a rise and for a drop of the uncontrolled power (a cost-ordered chain).
-                reaction_rules[result["sensor"].id]["rank"] = [
-                    None if rank is None else [int(rank[0]), int(rank[1])]
-                    for rank in df["rank"]
-                ]
             continue
         if "sensor" not in result:
             continue

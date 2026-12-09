@@ -196,11 +196,6 @@ class _RowBuilder:
         self._index.append(index.ravel())
         self._value.append(value.ravel())
 
-    @property
-    def n_rows(self) -> int:
-        """The number of rows kept so far, i.e. the index the next kept row gets."""
-        return int(sum(len(lower) for lower in self._lower))
-
     def add_row(self, lower: float, upper: float, index: list, value: list) -> None:
         self.add_uniform_rows(
             np.array([lower]),
@@ -428,9 +423,6 @@ def device_scheduler_highspy(  # noqa C901
     # As a row: stock[g,j] - a_j * stock[g,j-1]
     #           - b_j * sum_dev(down/down_eff + up*up_eff) = b_j * sum_dev(delta)
     # (with the a_0 * initial_stock term moved to the RHS for j=0)
-    balance_rows = (
-        {}
-    )  # group key -> (index of its row for j = 0, loss coefficients b), for the marginal stock values
     for g_key in stock_group_keys:
         gi = group_index[g_key]
         devs = group_to_devices[g_key]
@@ -438,7 +430,6 @@ def device_scheduler_highspy(  # noqa C901
         a, b = _loss_coefficient_arrays(eff[d0])
         delta_sum = delta[devs].sum(axis=0)
         init = _initial_stock_of(d0)
-        balance_rows[g_key] = (rows.n_rows, np.asarray(b, dtype=float))
 
         # j = 0
         idx0 = [col_stock + gi * T]
@@ -804,125 +795,4 @@ def device_scheduler_highspy(  # noqa C901
         {(d, j): float(slack_values[d][j]) for d in slack_devices for j in range(T)}
     )
 
-    # Kept for the marginal value of each stock (see :func:`marginal_stock_values`), which re-solves this model as an LP.
-    model.lp = dict(
-        highs=h,
-        T=T,
-        balance_rows=balance_rows,
-        device_to_group=dict(device_to_group),
-        sign_cols=(col_sign + ks).astype(np.int32),
-        fixed_cols=np.concatenate(
-            [
-                (
-                    np.arange(col_csign, col_csign + C, dtype=np.int32)
-                    if col_csign is not None
-                    else np.zeros(0, dtype=np.int32)
-                ),
-                (
-                    np.arange(col_band, col_alpha, dtype=np.int32)
-                    if band_pairs
-                    else np.zeros(0, dtype=np.int32)
-                ),
-            ]
-        ),
-        col_value=col_value,
-        optimal=status == highspy.HighsModelStatus.kOptimal,
-        col_ems=col_ems,
-        D=D,
-    )
-
     return planned_power, planned_costs, results, model
-
-
-def marginal_stock_values(  # noqa: C901
-    model: HighspyModel, method: str = "directional", epsilon: float = 1e-5
-) -> dict | None:
-    """Per stock group, the marginal value of its stock at the end of each slot, as ``(value_up, value_down)`` arrays (price per stock unit).
-
-    ``value_up`` is what one unit more stock saves, and ``value_down`` what one unit less costs, with every other device and slot re-planned:
-    the plan's binaries are fixed (operation modes, and the signs of commitments with a non-convex cost),
-    the devices' charge/discharge signs are relaxed (they only keep a device from charging and discharging at once),
-    and the resulting LP is solved again.
-
-    - ``"duals"``: one solve; both values are the negative row dual of the stock balance (one value, where the LP is degenerate any within the range).
-    - ``"directional"``: two more solves per group and slot, adding ``epsilon`` units of stock to the balance either way, for the one-sided values,
-      with the devices outside the group held at their plans in that slot:
-      a device reacts in series, before or after the others, so its value must not count on another device moving in the same slot.
-      Where less stock is infeasible, it costs :data:`math.inf`; where more is, it saves ``-inf``.
-
-    Returns None where the model was not solved to optimality by this backend.
-    """
-    import highspy
-
-    lp = getattr(model, "lp", None)
-    if not lp or not lp["optimal"]:
-        return None
-    h = lp["highs"]
-    col_value = lp["col_value"]
-    fixed = lp["fixed_cols"]
-    sign_cols = lp["sign_cols"]
-    integer_cols = np.concatenate([fixed, sign_cols]).astype(np.int32)
-    if len(integer_cols):
-        h.changeColsIntegrality(
-            len(integer_cols),
-            integer_cols,
-            np.full(
-                len(integer_cols),
-                int(highspy.HighsVarType.kContinuous),
-                dtype=np.uint8,
-            ),
-        )
-    if len(fixed):
-        values = np.round(col_value[fixed])
-        h.changeColsBounds(len(fixed), fixed, values, values)
-    h.setOptionValue("output_flag", False)
-    h.run()
-    if h.getModelStatus() != highspy.HighsModelStatus.kOptimal:
-        return None
-    base = h.getInfo().objective_function_value
-    # The re-solved LP's own solution, at which pinning a column leaves the objective as is.
-    lp_value = np.asarray(h.getSolution().col_value)
-    T = lp["T"]
-    result = {}
-    if method == "duals":
-        row_dual = np.asarray(h.getSolution().row_dual)
-        for g_key, (row0, _) in lp["balance_rows"].items():
-            value = -row_dual[row0 : row0 + T]
-            result[g_key] = (value.copy(), value.copy())
-        return result
-    lp_model = h.getLp()
-    row_lower = np.asarray(lp_model.row_lower_)
-    row_upper = np.asarray(lp_model.row_upper_)
-    col_ems, D = lp["col_ems"], lp["D"]
-    col_lower = np.asarray(lp_model.col_lower_)
-    col_upper = np.asarray(lp_model.col_upper_)
-    group_of = lp["device_to_group"]
-    for g_key, (row0, _) in lp["balance_rows"].items():
-        up = np.empty(T)
-        down = np.empty(T)
-        others = [d for d in range(D) if group_of.get(d) != g_key]
-        for j in range(T):
-            row = row0 + j
-            # Hold the other devices at their plans in this slot.
-            pinned = np.array([col_ems + d * T + j for d in others], dtype=np.int32)
-            if len(pinned):
-                h.changeColsBounds(
-                    len(pinned), pinned, lp_value[pinned], lp_value[pinned]
-                )
-            values = []
-            for step in (epsilon, -epsilon):
-                h.changeRowBounds(row, row_lower[row] + step, row_upper[row] + step)
-                h.run()
-                if h.getModelStatus() == highspy.HighsModelStatus.kOptimal:
-                    values.append(h.getInfo().objective_function_value)
-                else:
-                    values.append(np.inf)
-                h.changeRowBounds(row, row_lower[row], row_upper[row])
-            if len(pinned):
-                h.changeColsBounds(
-                    len(pinned), pinned, col_lower[pinned], col_upper[pinned]
-                )
-            up[j] = (base - values[0]) / epsilon
-            down[j] = (values[1] - base) / epsilon
-        result[g_key] = (up, down)
-    return result

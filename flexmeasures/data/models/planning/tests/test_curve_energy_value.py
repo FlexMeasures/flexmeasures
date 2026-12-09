@@ -216,22 +216,6 @@ def _in_series(rules: dict[int, pd.Series], order: list[int], deviation: float):
     return setpoints
 
 
-def _ranked_order(
-    rules: dict[int, pd.Series], order: list[int], deviation: float
-) -> list[int]:
-    """The chain order a client walks for this deviation, by the devices' ranks for a rise (positive deviation) or a drop, if served; else flex-model order."""
-    side = 0 if deviation > 0 else 1
-
-    def rank(sensor_id):
-        r = rules[sensor_id].get("rank")
-        return (
-            r[side] if r is not None else order.index(sensor_id),
-            order.index(sensor_id),
-        )
-
-    return sorted(order, key=rank)
-
-
 def _regret(case: dict, setpoints: dict, deviation: float) -> tuple[float, dict]:
     """What reacting with ``setpoints`` costs more than reacting optimally, both re-planned optimally for the rest of the horizon (EUR)."""
     load = list(case["load"])
@@ -254,13 +238,11 @@ def _record(name: str, deviation: float, outcome: dict):
             )
 
 
-#: The ways to value a device's energy, by label: the plan's marginal price (206fd39ef), the one-device exchange, and the re-solved LP's duals and one-sided derivatives.
+#: The ways to build a device's curve, by label: with the plan's marginal price for its value of energy, or with the one-device exchange,
+#: each device on its own ("series") or aware of the devices after it in the chain ("joint"), with or without stepped values.
 MODES = (
     ("value", True, "series"),
     ("plan_price", False, "series"),
-    ("duals", "duals", "series"),
-    ("directional", "directional", "series"),
-    ("ordered", True, "ordered"),
     ("joint", True, "joint"),
     ("value_steps", True, "series", True),
     ("joint_steps", True, "joint", True),
@@ -269,12 +251,12 @@ MODES = (
 
 def _compare(monkeypatch, name, case, order, deviation, **kwargs):
     """Regret (EUR) and setpoints (kW) with the devices' own values, and with the plan's marginal price standing in for them,
-    and with the chain ordered by cost ("ordered") or each curve aware of the devices after it ("joint").
+    and with each curve aware of the devices after it ("joint").
     """
     outcome = {}
     for label, device_values, chain, *steps in MODES:
         rules = _curves(monkeypatch, device_values, chain, *steps, **kwargs)
-        setpoints = _in_series(rules, _ranked_order(rules, order, deviation), deviation)
+        setpoints = _in_series(rules, order, deviation)
         regret, best = _regret(case, setpoints, deviation)
         outcome[label] = {
             "regret_eur": regret,
@@ -335,7 +317,6 @@ def test_curtailed_pv_takes_a_rise_in_load_at_an_export_limit(app, db, monkeypat
         monkeypatch, "pv-export-limit-rise", case, [pv.id], 0.002, **kwargs
     )
     assert outcome["value"]["regret_eur"] == pytest.approx(0, abs=1e-6)
-    assert outcome["directional"]["regret_eur"] == pytest.approx(0, abs=1e-6)
     assert outcome["value"]["setpoints_kw"][str(("pv", 0))] == pytest.approx(-8)
     assert outcome["plan_price"]["regret_eur"] > 0.1
 
@@ -398,7 +379,6 @@ def test_a_full_battery_leaves_a_rise_in_load_to_curtailed_pv(app, db, monkeypat
         **kwargs,
     )
     assert outcome["value"]["regret_eur"] == pytest.approx(0, abs=1e-6)
-    assert outcome["directional"]["regret_eur"] == pytest.approx(0, abs=1e-6)
     assert outcome["value"]["setpoints_kw"][str(("battery", 0))] == pytest.approx(10)
     assert outcome["plan_price"]["regret_eur"] > 0.1
 
@@ -459,7 +439,6 @@ def test_a_battery_discharging_all_it_can_keeps_discharging_when_the_load_drops(
         **kwargs,
     )
     assert outcome["value"]["regret_eur"] == pytest.approx(0, abs=1e-6)
-    assert outcome["directional"]["regret_eur"] == pytest.approx(0, abs=1e-6)
     assert outcome["value"]["setpoints_kw"][str(("battery", 0))] == pytest.approx(-5)
     assert outcome["plan_price"]["regret_eur"] > 0.1
 
@@ -517,7 +496,6 @@ def test_pv_fills_an_import_capacity_at_a_negative_price(app, db, monkeypatch):
         **kwargs,
     )
     assert outcome["value"]["regret_eur"] == pytest.approx(0, abs=1e-6)
-    assert outcome["directional"]["regret_eur"] == pytest.approx(0, abs=1e-6)
     assert outcome["value"]["setpoints_kw"][str(("pv", 0))] == pytest.approx(-1)
     assert outcome["plan_price"]["regret_eur"] > 0.01
 
@@ -531,7 +509,6 @@ def test_random_sites_regret_no_more_with_device_values(app, db, monkeypatch, se
     """
     outcome = _random_site_outcome(db, monkeypatch, seed)
     assert outcome["value"]["regret_eur"] <= outcome["plan_price"]["regret_eur"] + 1e-6
-    assert outcome["ordered"]["regret_eur"] <= outcome["value"]["regret_eur"] + 1e-6
     assert outcome["joint"]["regret_eur"] <= outcome["value"]["regret_eur"] + 1e-6
     assert outcome["joint_steps"]["regret_eur"] <= (
         outcome["joint"]["regret_eur"] + 1e-6
@@ -647,7 +624,6 @@ def test_random_sites_where_the_chain_order_matters(app, db, monkeypatch, seed):
     """
     outcome = _random_site_outcome(db, monkeypatch, seed)
     assert outcome["value"]["regret_eur"] > 1e-3
-    assert outcome["ordered"]["regret_eur"] == pytest.approx(0, abs=1e-6)
     assert outcome["joint"]["regret_eur"] == pytest.approx(0, abs=1e-6)
 
 
@@ -830,29 +806,23 @@ def test_a_battery_short_of_a_soft_target_takes_a_drop_in_load_at_a_capacity(
         -0.001,
         **kwargs,
     )
-    for mode in ("value", "duals", "directional"):
+    for mode in ("value",):
         assert outcome[mode]["regret_eur"] == pytest.approx(0, abs=1e-6), mode
         assert outcome[mode]["setpoints_kw"][str(("battery", 0))] == pytest.approx(6)
 
 
-def test_absorbing_ties_holds_the_connection_where_holding_the_plan_costs_the_same():
+def test_on_a_tie_a_battery_keeps_its_plan():
     """A battery planned at 1 MW, on a site importing 3 MW, values its energy at the import price: absorbing a deviation off the price kink costs nothing either way.
 
-    By default, the battery keeps its plan, letting deviations pass until the connection reaches the price kink;
-    leaning towards absorbing on a tie, it absorbs them, keeping the connection at its plan within its band.
+    The battery keeps its plan, letting deviations pass until the connection reaches the price kink.
     """
     kinks = [(0.0, 100.0)]
     value = (200.0, 200.0, 200.0, 200.0)
     hold = StorageScheduler._response_curve(
         [(-5.0, 5.0)], 1.0, 3.0, kinks, 1e-9, energy_value=value
     )
-    absorb = StorageScheduler._response_curve(
-        [(-5.0, 5.0)], 1.0, 3.0, kinks, 1e-9, energy_value=value, absorb_ties=True
-    )
     assert evaluate(hold, -1.0) == pytest.approx(1.0)
     assert evaluate(hold, -5.0) == pytest.approx(3.0)
-    assert evaluate(absorb, -1.0) == pytest.approx(2.0)
-    assert evaluate(absorb, 2.0) == pytest.approx(-1.0)
 
 
 #: Spot prices per hour of the day on the demo rig (EUR/kWh); import costs 0.12 EUR/kWh more.
