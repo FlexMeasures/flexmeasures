@@ -141,11 +141,12 @@ def unalerted_failure_criterion(stuck_after: timedelta, now: datetime):
         AutomationRun.execution_state == "running",
         AutomationRun.execution_started_at <= now - stuck_after,
         # A run whose failed jobs wait to be retried is not stuck, and is reported once its retries end, if they do not make up for the failure.
+        # Only a runner queues a retry, though, so a retry that has been due for longer than ``stuck_after`` means no runner came, and the run is stuck after all.
         not_(
             AutomationRun.job_intents.any(
                 and_(
                     AutomationRunJob.status == "failed",
-                    AutomationRunJob.retry_due_at.is_not(None),
+                    AutomationRunJob.retry_due_at > now - stuck_after,
                 )
             )
         ),

@@ -403,11 +403,34 @@ def test_a_run_waiting_for_a_retry_is_not_reported_by_the_monitor(
     jobs = _intents(run)
     _perform(app, jobs[sorted(key for key in jobs if key.startswith("cycle"))[0]])
 
+    # The run has been executing for longer than the stuck threshold, but its retry, due 10 minutes in, is not overdue by as much yet.
     failed_runs = get_unalerted_failed_automation_runs(
-        timedelta(minutes=1), now=DUE_AT + timedelta(hours=7)
+        timedelta(minutes=30), now=DUE_AT + timedelta(minutes=35)
     )
 
     assert run.id not in {failed.run.id for failed in failed_runs}
+
+
+def test_a_run_whose_retry_no_runner_queued_is_reported_as_stuck(
+    app, fresh_db, retried_forecast_automation, first_cycle_fails_once
+):
+    """A run whose retry has been due for longer than the stuck threshold is reported as stuck, as no runner came to queue the retry."""
+    from flexmeasures.data.services.automation_monitoring import (
+        STUCK,
+        get_unalerted_failed_automation_runs,
+    )
+
+    _run_automations(app)
+    run = fresh_db.session.scalars(select(AutomationRun)).one()
+    jobs = _intents(run)
+    _perform(app, jobs[sorted(key for key in jobs if key.startswith("cycle"))[0]])
+
+    # The retry was due 10 minutes in, so 45 minutes in, it is 35 minutes overdue.
+    failed_runs = get_unalerted_failed_automation_runs(
+        timedelta(minutes=30), now=DUE_AT + timedelta(minutes=45)
+    )
+
+    assert {failed.run.id: failed.reason for failed in failed_runs} == {run.id: STUCK}
 
 
 def test_two_runners_ticking_at_once_queue_a_retry_only_once(

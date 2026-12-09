@@ -521,6 +521,7 @@ queues a failed scheduling job again at least 10 minutes after it failed, and on
 - While a failed job is still to be retried, its run counts as running, rather than failed.
   So the run is neither reported by ``flexmeasures monitor automations`` nor handed to the critical-failure hooks,
   and the runs that wait for it keep waiting, until its retries succeed, or run out.
+  Only a runner queues a retry, though, so a run whose retry has been due for longer than the monitor's ``--stuck-after-minutes`` is reported as stuck, as no runner came to queue it.
   A run whose retries made up for every failure has succeeded, and each of its jobs records how often it was retried.
 - Runs on demand, and report and plugin runs, are not retried: their jobs take a fresh ID on each dispatch,
   and running them twice may not be safe.
