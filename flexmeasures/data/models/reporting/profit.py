@@ -37,7 +37,7 @@ class ProfitOrLossReporter(Reporter):
 
     This sign convention can be adapted to your needs:
         - The power/energy convention can be inverted by setting the sensor attribute `consumption_is_positive` to True.
-        - The output (gains/losses) sign can be inverted by setting the reporter config attribute `loss_is_positive` to False.
+        - The output (gains/losses) sign can be inverted by setting the reporter config field `loss-is-positive` to True.
 
     """
 
