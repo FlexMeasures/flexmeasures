@@ -169,6 +169,11 @@ def _build_reaction_response(
         {
             "reference": reaction_meta["reference"],
             "curve": pd.Series(reaction_meta["curve"], index=rule_index, dtype=object),
+            "rank": pd.Series(
+                reaction_meta.get("rank") or [None] * len(rule_index),
+                index=rule_index,
+                dtype=object,
+            ),
         },
         index=rule_index,
     )
@@ -189,16 +194,23 @@ def _build_reaction_response(
                 )
         return [sign * float(value) + 0.0 for value in converted]
 
-    def served(reference: float, curve: list[list[float]]) -> dict:
-        """A reaction object, with the deprecated fields derived from the curve."""
+    def served(reference: float, curve: list[list[float]], rank=None) -> dict:
+        """A reaction object, with the deprecated fields derived from the curve.
+
+        A cost-ordered chain also serves the device's ``rank``: its place in the chain for a rise and for a drop of the uncontrolled power, in the served sign convention.
+        """
         band = curve_reach(curve)
         moves = band[0][0] != band[-1][1]
-        return {
+        response_object = {
             "reference": reference,
             "curve": curve,
             "react": 1.0 if moves else 0.0,
             "band": band,
         }
+        if rank is not None:
+            rise, drop = rank if sign > 0 else rank[::-1]
+            response_object["rank"] = {"rise": int(rise), "drop": int(drop)}
+        return response_object
 
     response_objects = []
     for slot, value in values.items():
@@ -234,8 +246,10 @@ def _build_reaction_response(
                     ]
                     for deviation, setpoint in curve
                 ]
+                ranks = list(window["rank"])
+                rank = ranks[0] if all(r == ranks[0] for r in ranks) else None
                 response_objects.append(
-                    served(convert([first["reference"]], slot)[0], curve)
+                    served(convert([first["reference"]], slot)[0], curve, rank)
                 )
                 continue
         if agree:

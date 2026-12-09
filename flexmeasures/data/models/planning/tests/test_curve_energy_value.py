@@ -176,13 +176,16 @@ def _pv_sensor(db, site, name="pv power"):
     return sensor
 
 
-def _curves(monkeypatch, device_values: bool, **kwargs) -> dict[int, pd.Series]:
-    """The first slot's rule of each reacting device, by sensor id, with or without the devices' own values of energy."""
+def _curves(
+    monkeypatch, device_values: bool, chain: str = "series", **kwargs
+) -> dict[int, pd.Series]:
+    """The first slot's rule of each reacting device, by sensor id, with or without the devices' own values of energy, for a chain built as ``chain`` (see :attr:`StorageScheduler.CURVE_CHAIN`)."""
     from flexmeasures.data.models.planning.tests.test_reaction import (
         _compute_reaction,
     )
 
     monkeypatch.setattr(StorageScheduler, "CURVE_DEVICE_VALUES", device_values)
+    monkeypatch.setattr(StorageScheduler, "CURVE_CHAIN", chain)
     rules = _compute_reaction(**kwargs)
     return {sensor_id: rule["data"].iloc[0] for sensor_id, rule in rules.items()}
 
@@ -201,6 +204,22 @@ def _in_series(rules: dict[int, pd.Series], order: list[int], deviation: float):
         setpoints[sensor_id] = setpoint
         residual += setpoint - rule["p"]
     return setpoints
+
+
+def _ranked_order(
+    rules: dict[int, pd.Series], order: list[int], deviation: float
+) -> list[int]:
+    """The chain order a client walks for this deviation, by the devices' ranks for a rise (positive deviation) or a drop, if served; else flex-model order."""
+    side = 0 if deviation > 0 else 1
+
+    def rank(sensor_id):
+        r = rules[sensor_id].get("rank")
+        return (
+            r[side] if r is not None else order.index(sensor_id),
+            order.index(sensor_id),
+        )
+
+    return sorted(order, key=rank)
 
 
 def _regret(case: dict, setpoints: dict, deviation: float) -> tuple[float, dict]:
@@ -227,19 +246,23 @@ def _record(name: str, deviation: float, outcome: dict):
 
 #: The ways to value a device's energy, by label: the plan's marginal price (206fd39ef), the one-device exchange, and the re-solved LP's duals and one-sided derivatives.
 MODES = (
-    ("value", True),
-    ("plan_price", False),
-    ("duals", "duals"),
-    ("directional", "directional"),
+    ("value", True, "series"),
+    ("plan_price", False, "series"),
+    ("duals", "duals", "series"),
+    ("directional", "directional", "series"),
+    ("ordered", True, "ordered"),
+    ("joint", True, "joint"),
 )
 
 
 def _compare(monkeypatch, name, case, order, deviation, **kwargs):
-    """Regret (EUR) and setpoints (kW) with the devices' own values, and with the plan's marginal price standing in for them."""
+    """Regret (EUR) and setpoints (kW) with the devices' own values, and with the plan's marginal price standing in for them,
+    and with the chain ordered by cost ("ordered") or each curve aware of the devices after it ("joint").
+    """
     outcome = {}
-    for label, device_values in MODES:
-        rules = _curves(monkeypatch, device_values, **kwargs)
-        setpoints = _in_series(rules, order, deviation)
+    for label, device_values, chain in MODES:
+        rules = _curves(monkeypatch, device_values, chain, **kwargs)
+        setpoints = _in_series(rules, _ranked_order(rules, order, deviation), deviation)
         regret, best = _regret(case, setpoints, deviation)
         outcome[label] = {
             "regret_eur": regret,
@@ -491,8 +514,30 @@ def test_pv_fills_an_import_capacity_at_a_negative_price(app, db, monkeypatch):
 def test_random_sites_regret_no_more_with_device_values(app, db, monkeypatch, seed):
     """Random small sites (a battery and a PV panel, random prices, loads and capacities) and a random deviation in the first slot.
 
-    Weighing each device's own value of energy should never leave more regret than the plan's marginal price standing in for it.
+    Weighing each device's own value of energy should never leave more regret than the plan's marginal price standing in for it,
+    and a cost-ordered chain, or curves aware of the devices after them, never more than series curves.
     """
+    outcome = _random_site_outcome(db, monkeypatch, seed)
+    assert outcome["value"]["regret_eur"] <= outcome["plan_price"]["regret_eur"] + 1e-6
+    assert outcome["ordered"]["regret_eur"] <= outcome["value"]["regret_eur"] + 1e-6
+    assert outcome["joint"]["regret_eur"] <= outcome["value"]["regret_eur"] + 1e-6
+
+
+@pytest.mark.parametrize("seed", [20, 43])
+def test_random_sites_where_the_chain_order_matters(app, db, monkeypatch, seed):
+    """Two random sites where the battery, first in the chain, absorbs a deviation the PV panel after it could absorb for less.
+
+    Walked in flex-model order with the other device at its plan, the battery's curve leaves regret;
+    a chain ordered by the devices' cost of absorbing, or curves aware of the devices after them, leave none.
+    """
+    outcome = _random_site_outcome(db, monkeypatch, seed)
+    assert outcome["value"]["regret_eur"] > 1e-3
+    assert outcome["ordered"]["regret_eur"] == pytest.approx(0, abs=1e-6)
+    assert outcome["joint"]["regret_eur"] == pytest.approx(0, abs=1e-6)
+
+
+def _random_site_outcome(db, monkeypatch, seed: int) -> dict:
+    """Build random site ``seed``, deviate its first slot, and compare the regret of each way to build the curves (see :func:`_compare`)."""
     from flexmeasures.data.models.planning.tests.test_reaction import (
         _battery_flex_model,
         _build_site,
@@ -584,7 +629,7 @@ def test_random_sites_regret_no_more_with_device_values(app, db, monkeypatch, se
         )
     except AssertionError:
         pytest.skip("infeasible site")
-    outcome = _compare(
+    return _compare(
         monkeypatch,
         f"random-{seed}",
         case,
@@ -592,7 +637,6 @@ def test_random_sites_regret_no_more_with_device_values(app, db, monkeypatch, se
         deviation / 1000,
         **kwargs,
     )
-    assert outcome["value"]["regret_eur"] <= outcome["plan_price"]["regret_eur"] + 1e-6
 
 
 def test_a_battery_short_of_a_soft_target_takes_a_drop_in_load_at_a_capacity(

@@ -4065,6 +4065,7 @@ class StorageScheduler(MetaStorageScheduler):
 
     #: How the response curves of a chain of reacting devices relate (only with :attr:`CURVE_DEVICE_VALUES`):
     #: ``"series"`` builds each device's curve with the other devices at their plans, and the client walks the chain in flex-model order;
+    #: ``"ordered"`` does the same, and also ranks the devices per slot and direction by their cost of absorbing, for the client to walk the chain in that order (the ``rank`` of each slot);
     #: ``"joint"`` builds each device's curve with the devices after it in the chain taken into account (see :meth:`_downstream_costs`),
     #: so that walking the chain in flex-model order gives the chain's joint optimum.
     CURVE_CHAIN = "series"
@@ -5464,6 +5465,25 @@ class StorageScheduler(MetaStorageScheduler):
                 )
             return later
 
+        # Per reacting device and slot, its place in the chain for a rise and for a drop of the uncontrolled power, if :attr:`CURVE_CHAIN` is ``"ordered"``:
+        # a rise is absorbed first by the device that loses least by taking less (its ``value_down``), a drop by the one that gains most by taking more (its ``value_up``),
+        # ties in flex-model order.
+        ranks: dict[int, list] = {d: [None] * n for d in reacting}
+        if self.CURVE_CHAIN == "ordered" and self.CURVE_DEVICE_VALUES:
+            for t in range(n):
+                for commodity in {device_commodity[d] for d in reacting}:
+                    chain = [d for d in reacting if device_commodity[d] == commodity]
+                    rise = sorted(
+                        chain,
+                        key=lambda d: (float(device_info[d]["values_down"][t]), d),
+                    )
+                    drop = sorted(
+                        chain,
+                        key=lambda d: (-float(device_info[d]["values_up"][t]), d),
+                    )
+                    for d in chain:
+                        ranks[d][t] = (rise.index(d), drop.index(d))
+
         entries = []
         for d in range(num_flexible):
             # Only a device that opted in gets reaction rules; the others get no entry, and so no `reaction` array.
@@ -5630,6 +5650,7 @@ class StorageScheduler(MetaStorageScheduler):
                     "band": pd.Series(bands, index=index, dtype=object),
                     "headroom": pd.Series(headrooms, index=index, dtype=object),
                     "curve": pd.Series(responses, index=index, dtype=object),
+                    "rank": pd.Series(ranks[d], index=index, dtype=object),
                 },
                 index=index,
             )
