@@ -1598,6 +1598,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
   function makeAutomationsTable(automationType, automations) {
     const scope = includeChildAssets && assetHasChildren ? "on this asset or below it" : "on this asset";
     const columns = [
+      { data: "id", title: "ID", orderable: true },  // as on the other listings, so an automation can be told by its ID at a glance
       { data: "name", title: "Name" },
       ...(assetHasChildren && includeChildAssets ? [{ data: "asset-name", title: "Asset" }] : []),
       { data: "created-at", title: "Created At", render: renderSortable },
@@ -1609,7 +1610,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
       { data: "info", title: "", className: "text-center align-middle", orderable: false },
       ...(userCanManage || userCanRunAutomations ? [{ data: "actions", title: "", className: "text-center align-middle", orderable: false }] : []),
     ];
-    // The Asset column shifts the ones after it along, so order by where Created At actually sits.
+    // The ID column, and the Asset column when shown, shift the ones after them along, so order by where Created At actually sits.
     const createdAtColumn = columns.findIndex(column => column.data === "created-at");
     const table = $(`#automationsTable-${automationType}`);
     // The set of columns depends on the scope, so a scope change rebuilds rather than redraws.
