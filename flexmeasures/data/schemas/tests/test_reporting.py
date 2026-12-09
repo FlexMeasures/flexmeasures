@@ -613,6 +613,48 @@ def test_profit_reporter_config_loads_both_spellings_alike_and_dumps_kebab_case(
     }
 
 
+@pytest.mark.parametrize(
+    "criterion, value",
+    [
+        ("event-starts-after", "2023-04-10T00:00:00+00:00"),
+        ("event_starts_after", "2023-04-10T00:00:00+00:00"),
+        ("event-ends-before", "2023-04-11T00:00:00+00:00"),
+        ("prior", "2023-04-10T12:00:00+00:00"),
+        ("belief_time", "2023-04-10T12:00:00+00:00"),
+        ("horizons-at-most", "PT1H"),
+        ("horizons_at_most", "PT1H"),
+        ("one-deterministic-belief-per-event", True),
+    ],
+)
+def test_aggregator_refuses_an_input_naming_a_criterion_it_sets_itself(
+    criterion, value, db, app, setup_dummy_sensors
+):
+    """The AggregatorReporter sets these search criteria itself, so an input naming one would pass it to the search twice."""
+    sensor = setup_dummy_sensors[0]
+    with pytest.raises(ValidationError) as e:
+        AggregatorParametersSchema().load(
+            {
+                "input": [
+                    {"sensor": sensor.id},
+                    {"sensor": sensor.id, criterion: value},
+                ],
+                "output": [{"sensor": sensor.id}],
+                "start": "2023-04-10T00:00:00+00:00",
+                "end": "2023-04-11T00:00:00+00:00",
+            }
+        )
+    (message,) = e.value.messages["input"][1]
+    assert message.startswith(
+        "The AggregatorReporter sets these search criteria itself, so an input cannot:"
+    )
+    kebab_case_criterion = {
+        "event_starts_after": "event-starts-after",
+        "belief_time": "prior",
+        "horizons_at_most": "horizons-at-most",
+    }.get(criterion, criterion)
+    assert f"`{kebab_case_criterion}`" in message
+
+
 def _single_transformation_config(transformation: dict) -> dict:
     return {
         "required_input": [{"name": "sensor_1"}],
