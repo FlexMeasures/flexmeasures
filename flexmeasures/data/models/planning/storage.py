@@ -4190,54 +4190,120 @@ class StorageScheduler(MetaStorageScheduler):
         ]
         key_range = [i for i, _ in keys]
 
-        def options(deviation: float) -> list[tuple[float, float, int, float]]:
-            """Per range (and combination of the later devices' ranges), its best power and that power's cost, for one deviation.
+        def connection_costs(z: np.ndarray, planned: float, kink_list) -> np.ndarray:
+            """:meth:`_connection_cost` for an array of connection powers."""
+            cost = np.zeros_like(z)
+            for position, slope, *side in kink_list:
+                if position > planned + tolerance:
+                    cost += slope * np.maximum(z - position, 0.0)
+                elif position < planned - tolerance:
+                    cost += slope * np.maximum(position - z, 0.0)
+                elif side and side[0]:
+                    cost += slope * np.maximum(side[0] * (z - position), 0.0)
+                else:
+                    cost += slope * np.abs(z - position)
+            return cost
+
+        def pwl_costs(f, z: np.ndarray) -> np.ndarray:
+            """A convex piecewise-linear cost (see :class:`~flexmeasures.data.models.planning.curve_chain.ConvexPWL`) for an array of arguments."""
+            xs = np.asarray(f.xs, dtype=float)
+            ys = np.asarray(f.ys, dtype=float)
+            cost = np.interp(z, xs, ys)
+            below, above = z < xs[0], z > xs[-1]
+            cost = np.where(
+                below,
+                (
+                    ys[0] + f.left_slope * (z - xs[0])
+                    if f.left_slope is not None
+                    else np.inf
+                ),
+                cost,
+            )
+            cost = np.where(
+                above,
+                (
+                    ys[-1] + f.right_slope * (z - xs[-1])
+                    if f.right_slope is not None
+                    else np.inf
+                ),
+                cost,
+            )
+            return cost
+
+        # Per key, the candidate powers that do not depend on the deviation, and the connection powers whose candidates do (shifted by it).
+        static_candidates = []
+        moving_candidates = []
+        for i, c in keys:
+            lo, hi = ranges[i]
+            static_candidates.append(
+                np.array([lo, hi, p] + [kink[0] for kink in device_kinks], dtype=float)
+            )
+            moving_candidates.append(
+                np.array(
+                    [planned_connection_power]
+                    + (
+                        [kink[0] for kink in kinks]
+                        if chain is None
+                        else list(chain[c].xs)
+                    ),
+                    dtype=float,
+                )
+            )
+
+        def options_many(
+            deviations: np.ndarray,
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            """Per deviation and per range (and combination of the later devices' ranges), its best power, that power's cost, and its tie-break, as arrays ``(cost, tie, power)`` of shape (deviations, keys).
 
             The cost is convex and piecewise linear in the device's power, so its minimum within a range lies at a range end, at a kink, or (where it is flat) nearest the plan.
+            Costs within 1e-9 of each other count as equal.
             """
-            x = deviation + offset
-            result = []
+            x = np.asarray(deviations, dtype=float)[:, None] + offset
+            costs = np.empty((x.shape[0], len(keys)))
+            ties = np.empty_like(costs)
+            powers = np.empty_like(costs)
+            rows = np.arange(x.shape[0])
             for key, (i, c) in enumerate(keys):
                 lo, hi = ranges[i]
-                candidates = {lo, hi, p, planned_connection_power - x}
+                power = np.clip(
+                    np.concatenate(
+                        [
+                            np.broadcast_to(
+                                static_candidates[key],
+                                (x.shape[0], len(static_candidates[key])),
+                            ),
+                            moving_candidates[key][None, :] - x,
+                        ],
+                        axis=1,
+                    ),
+                    lo,
+                    hi,
+                )
                 if chain is None:
-                    candidates.update(kink[0] - x for kink in kinks)
+                    cost = connection_costs(x + power, planned_connection_power, kinks)
                 else:
-                    candidates.update(b - x for b in chain[c].xs)
-                candidates.update(kink[0] for kink in device_kinks)
-                best_option = None
-                for candidate in candidates:
-                    power = float(min(max(candidate, lo), hi))
-                    if chain is None:
-                        connection = StorageScheduler._connection_cost(
-                            x + power, planned_connection_power, kinks, tolerance
-                        )
-                    else:
-                        connection = chain[c](x + power)
-                    cost = connection + StorageScheduler._connection_cost(
-                        power, p, device_kinks, tolerance
+                    cost = pwl_costs(chain[c], x + power)
+                cost = cost + connection_costs(power, p, device_kinks)
+                if energy_value is not None:
+                    cost = (
+                        cost
+                        + tilt_up * np.maximum(power - p, 0.0)
+                        + tilt_down * np.minimum(power - p, 0.0)
                     )
-                    if energy_value is not None:
-                        cost += tilt_up * max(power - p, 0.0) + tilt_down * min(
-                            power - p, 0.0
-                        )
-                    tie = abs(power - p)
-                    if absorb_ties:
-                        tie = abs(x + power - planned_connection_power) + 1e-6 * tie
-                    option = (cost, tie, key, power)
-                    if best_option is None or (round(cost, 9), option[1]) < (
-                        round(best_option[0], 9),
-                        best_option[1],
-                    ):
-                        best_option = option
-                result.append(best_option)
-            return result
+                tie = np.abs(power - p)
+                if absorb_ties:
+                    tie = np.abs(x + power - planned_connection_power) + 1e-6 * tie
+                lowest = np.min(cost, axis=1, keepdims=True)
+                j = np.argmin(np.where(cost <= lowest + 1e-9, tie, np.inf), axis=1)
+                costs[:, key] = cost[rows, j]
+                ties[:, key] = tie[rows, j]
+                powers[:, key] = power[rows, j]
+            return costs, ties, powers
 
-        def best(deviation: float) -> tuple[int, float]:
-            cost, _, key, power = min(
-                options(deviation), key=lambda o: (round(o[0], 9), o[1])
-            )
-            return key, power
+        def best_keys(costs: np.ndarray, ties: np.ndarray) -> np.ndarray:
+            """Per deviation, the key with the lowest cost, and among costs within 1e-9 of it the lowest tie-break (the first on a tie)."""
+            lowest = np.min(costs, axis=1, keepdims=True)
+            return np.argmin(np.where(costs <= lowest + 1e-9, ties, np.inf), axis=1)
 
         # Deviations where a range's best power or cost changes slope: where one of its edges, or the plan, puts the connection on a kink.
         if chain is None:
@@ -4259,28 +4325,45 @@ class StorageScheduler(MetaStorageScheduler):
         span = max(1.0, candidates[-1] - candidates[0])
         grid = [candidates[0] - span] + candidates + [candidates[-1] + span]
         points = set(grid)
-        for d0, d1 in zip(grid, grid[1:]):
-            if d1 - d0 <= tolerance:
-                continue
-            o0, o1 = options(d0 + 1e-9 * span), options(d1 - 1e-9 * span)
+        intervals = [(d0, d1) for d0, d1 in zip(grid, grid[1:]) if d1 - d0 > tolerance]
+        if intervals and len(keys) > 1:
+            starts = np.array([d0 for d0, _ in intervals])
+            ends = np.array([d1 for _, d1 in intervals])
+            c0, _, _ = options_many(starts + 1e-9 * span)
+            c1, _, _ = options_many(ends - 1e-9 * span)
             for a in range(len(keys)):
                 for b in range(a + 1, len(keys)):
-                    f0 = o0[a][0] - o0[b][0]
-                    f1 = o1[a][0] - o1[b][0]
-                    if f0 * f1 < 0:
-                        points.add(d0 + (d1 - d0) * f0 / (f0 - f1))
+                    f0 = c0[:, a] - c0[:, b]
+                    f1 = c1[:, a] - c1[:, b]
+                    crossing = f0 * f1 < 0
+                    if crossing.any():
+                        points.update(
+                            (
+                                starts[crossing]
+                                + (ends[crossing] - starts[crossing])
+                                * f0[crossing]
+                                / (f0[crossing] - f1[crossing])
+                            ).tolist()
+                        )
         points = sorted(points)
 
         deviations: list[float] = []
         powers: list[float] = []
-        for d0, d1 in zip(points, points[1:]):
-            if d1 - d0 <= tolerance:
-                continue
-            i, _ = best(0.5 * (d0 + d1))
+        segments = [
+            (d0, d1) for d0, d1 in zip(points, points[1:]) if d1 - d0 > tolerance
+        ]
+        lefts = np.array([d0 for d0, _ in segments])
+        rights = np.array([d1 for _, d1 in segments])
+        mid_costs, mid_ties, _ = options_many(0.5 * (lefts + rights))
+        chosen = best_keys(mid_costs, mid_ties)
+        _, _, powers_a = options_many(lefts + 0.25 * (rights - lefts))
+        _, _, powers_b = options_many(lefts + 0.75 * (rights - lefts))
+        for k, (d0, d1) in enumerate(segments):
+            i = int(chosen[k])
             # The chosen range's power is linear within the segment; extend it to both ends from two inner points, as right at an end its best power may tie with another.
             da, db = d0 + 0.25 * (d1 - d0), d0 + 0.75 * (d1 - d0)
-            pa = next(o[3] for o in options(da) if o[2] == i)
-            pb = next(o[3] for o in options(db) if o[2] == i)
+            pa = float(powers_a[k, i])
+            pb = float(powers_b[k, i])
             slope = (pb - pa) / (db - da)
             lo_i, hi_i = ranges[key_range[i]]
             p0 = min(max(pa - slope * (da - d0), lo_i), hi_i)
