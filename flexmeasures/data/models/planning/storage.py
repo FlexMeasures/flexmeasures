@@ -4235,13 +4235,14 @@ class StorageScheduler(MetaStorageScheduler):
             ), f"A response segment runs through a hole: {pa} to {pb} in {ranges}."
         return deviations, powers
 
-    def _kink_slopes(
+    def _kink_slopes(  # noqa: C901
         self,
         commodity_to_devices: dict[str, list[int]],
         site_capacities: dict[str, dict[str, np.ndarray]],
         price_kink: dict[str, np.ndarray],
         commitments: list,
         n: int,
+        planned_net: dict[str, np.ndarray] | None = None,
     ) -> dict[str, list[list[tuple[float, float]]]]:
         """Per commodity and slot, the connection's kinks as ``(position, slope)``, for the response curves (see :meth:`_response_curve`).
 
@@ -4251,7 +4252,7 @@ class StorageScheduler(MetaStorageScheduler):
         a breach-priced one adds its breach price;
         a custom commitment on the commodity's whole connection (the flex-context's ``commitments``, not scoped to some devices) adds its up price less its down price at its baseline.
         Commitments on groups of devices are kinks in a device's own power (see :meth:`_group_kinks`).
-        Not yet included: the window's peak breach ("any breach").
+        Given the planned connection power per commodity (``planned_net``), the window's peak breach ("any breach") adds a kink too (see :meth:`_peak_breach_kinks`).
         """
         consumption_prices: dict[str, np.ndarray] = {}
         production_prices: dict[str, np.ndarray] = {}
@@ -4327,8 +4328,63 @@ class StorageScheduler(MetaStorageScheduler):
                     )
                 kinks += self._custom_connection_kinks(commitments, commodity, t)
                 per_slot.append(kinks)
+            if planned_net is not None and commodity in planned_net:
+                for t, kinks in enumerate(
+                    self._peak_breach_kinks(
+                        commitments, commodity, planned_net[commodity], n
+                    )
+                ):
+                    per_slot[t] += kinks
             slopes[commodity] = per_slot
         return slopes
+
+    @staticmethod
+    def _peak_breach_kinks(
+        commitments: list, commodity: str, net: np.ndarray, n: int
+    ) -> list[list[tuple[float, float, int]]]:
+        """Per slot, the kinks of the commodity's peak breach commitments ("any breach"), as ``(position, slope, side)`` in connection power.
+
+        A peak breach commitment prices the largest breach of a soft capacity within each group of slots once (named ``<commodity> any consumption breach`` or ``<commodity> any production breach``).
+        Seen from one slot, with the other slots keeping their plans, its cost is its price times how far the slot's breach goes beyond the largest breach planned in the group's other slots (or beyond the capacity, if they breach nothing):
+        a kink at the capacity moved out by that breach, costing only beyond it, with the peak breach price as slope.
+        Where the slot itself sets the group's peak, alone, the kink lies between the plan and the capacity, so moving back towards it saves the peak price, until the other slots' peak.
+        Breaches before the window, such as an earlier peak in a billing month, are not known here.
+        """
+        kinks: list[list[tuple[float, float, int]]] = [[] for _ in range(n)]
+        for c in commitments:
+            name = getattr(c, "name", None)
+            for suffix, sign, price_attr in (
+                (" any consumption breach", 1, "upwards_deviation_price"),
+                (" any production breach", -1, "downwards_deviation_price"),
+            ):
+                if not (isinstance(name, str) and name == commodity + suffix):
+                    continue
+                capacity = np.asarray(c.quantity, dtype=float)[:n]
+                slope = sign * np.asarray(getattr(c, price_attr), dtype=float)[:n]
+                groups = (
+                    np.asarray(c.group)[:n]
+                    if getattr(c, "group", None) is not None
+                    else np.zeros(n)
+                )
+                with np.errstate(invalid="ignore"):
+                    breach = np.where(
+                        np.isfinite(capacity),
+                        np.maximum(sign * (net[:n] - capacity), 0.0),
+                        0.0,
+                    )
+                for t in range(n):
+                    if not (
+                        np.isfinite(capacity[t])
+                        and np.isfinite(slope[t])
+                        and slope[t] > 0
+                    ):
+                        continue
+                    others = (groups == groups[t]) & (np.arange(n) != t)
+                    peak = float(np.max(breach[others])) if others.any() else 0.0
+                    kinks[t].append(
+                        (float(capacity[t] + sign * peak), float(slope[t]), sign)
+                    )
+        return kinks
 
     @staticmethod
     def _custom_connection_kinks(
@@ -4966,7 +5022,12 @@ class StorageScheduler(MetaStorageScheduler):
         # Per commodity and slot, the connection's kinks with the slope each adds to its cost, for the response curves (see :meth:`_response_curve`):
         # the price kink (the consumption price less the production price), hard site capacities, and breach-priced ones (their breach price).
         kink_slopes = self._kink_slopes(
-            commodity_to_devices, site_capacities, price_kink, commitments, n
+            commodity_to_devices,
+            site_capacities,
+            price_kink,
+            commitments,
+            n,
+            planned_net=planned_net,
         )
 
         entries = []

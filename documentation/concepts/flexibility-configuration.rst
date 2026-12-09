@@ -585,7 +585,10 @@ Between the kinks around the plan, the plan's own marginal price holds, so a dev
 So at a hard capacity a device jumps to its next mode exactly where its current mode stops keeping the connection within it,
 at a breach-priced one where the breach costs as much as over-absorbing past another kink, and on the price kink halfway across the hole.
 Right after a jump, the device absorbs more than needed, by a margin that shrinks to nothing as the deviation grows towards the next mode.
-Not yet counted in the curve: the window's peak breach (the "any breach" part of a breach price).
+The peak breach of a breach-priced site capacity (the "any breach" part of its breach price, charged once for the largest breach in the window) counts too, as one more kink:
+seen from one slot, with the other slots keeping their plans, it costs its price beyond the largest breach the plan has in the other slots, or beyond the capacity where they breach nothing.
+So a device absorbs a deviation that would raise the peak more readily than one that stays within a breach the window has anyway.
+Breaches before the schedule's start, such as an earlier peak in the same billing month, are not known to the curve.
 
 The curve says which mode the cost prefers at each deviation; whether and when the device actually changes mode is up to the client's own policy for the device,
 such as a minimum time between two mode changes, or a minimum time in a mode, against flapping around a jump.

@@ -507,3 +507,138 @@ def test_scheduler_curtails_no_pv_to_fill_an_import_capacity_but_charges_the_bat
     assert evaluate(battery["curve"], 0.0) == pytest.approx(0.006, abs=1e-9)
     assert evaluate(panel["curve"], -0.002) == pytest.approx(-0.003, abs=1e-9)
     assert evaluate(battery["curve"], -0.002) == pytest.approx(0.008, abs=1e-9)
+
+
+def _peak_commitment(net_capacity, price, sign=1, groups=None):
+    """A stand-in for a peak breach commitment ("any breach") on the electricity connection."""
+    from types import SimpleNamespace
+
+    n = len(net_capacity)
+    prices = pd.Series([price] * n)
+    return SimpleNamespace(
+        name="electricity "
+        + ("any consumption breach" if sign == 1 else "any production breach"),
+        quantity=pd.Series(net_capacity),
+        upwards_deviation_price=prices if sign == 1 else pd.Series([0.0] * n),
+        downwards_deviation_price=-prices if sign == -1 else pd.Series([0.0] * n),
+        group=pd.Series(groups if groups is not None else [0] * n),
+    )
+
+
+@pytest.mark.parametrize(
+    "net, expected",
+    [
+        # The first slot imports below the capacity: going beyond costs the peak price only past the 2 kW the other slots breach already.
+        ([3.0, 6.0, 5.0, 6.0], [6.0, 6.0, 6.0, 6.0]),
+        # The second slot sets the peak alone: moving it back saves the peak price, down to the 1 kW the third slot breaches.
+        ([3.0, 6.0, 5.0, 4.0], [6.0, 5.0, 6.0, 6.0]),
+        # No slot breaches: the peak price applies right from the capacity.
+        ([3.0, 3.0, 3.0, 3.0], [4.0, 4.0, 4.0, 4.0]),
+    ],
+)
+def test_the_peak_breach_is_a_kink_beyond_what_the_other_slots_breach(net, expected):
+    kinks = StorageScheduler._peak_breach_kinks(
+        [_peak_commitment([4.0] * 4, 2.0)], "electricity", np.array(net), 4
+    )
+    assert [slot for slot in kinks] == [[(position, 2.0, 1)] for position in expected]
+
+
+def test_the_peak_breach_counts_per_group_of_slots_and_for_production_too():
+    kinks = StorageScheduler._peak_breach_kinks(
+        [_peak_commitment([-1.0] * 4, 3.0, sign=-1, groups=[0, 0, 1, 1])],
+        "electricity",
+        np.array([-1.5, -0.5, -0.5, -3.0]),
+        4,
+    )
+    assert kinks == [
+        [(-1.0, 3.0, -1)],
+        [(-1.5, 3.0, -1)],
+        [(-3.0, 3.0, -1)],
+        [(-1.0, 3.0, -1)],
+    ]
+
+
+def test_the_peak_breach_moves_a_jump_at_a_breach_priced_limit():
+    """As in the trade between a breach and crossing the price kink above, with a cheap breach (0.01) and other slots already breaching the export limit by 0.3 kW.
+
+    Without the peak breach, the charger would jump at a breach of 0.364 kW; the peak price (1) makes every breach past 0.3 kW dear,
+    so it jumps at a breach of about 0.306 kW instead.
+    """
+    ranges, p, planned = [(0.0, 0.0), (1.4, 7.4)], 0.0, -0.5
+    kinks = [(-1.0, 0.01, -1), (0.0, 0.1)]
+    peak = StorageScheduler._peak_breach_kinks(
+        [_peak_commitment([-1.0, -1.0], 1.0, sign=-1)],
+        "electricity",
+        np.array([planned, -1.3]),
+        2,
+    )[0]
+    assert peak == [(-1.3, 1.0, -1)]
+
+    def jump(curve):
+        deviations, _ = curve
+        return [d for d0, d in zip(deviations, deviations[1:]) if abs(d - d0) <= 1e-9]
+
+    without = StorageScheduler._response_curve(ranges, p, planned, kinks, TOLERANCE)
+    with_peak = StorageScheduler._response_curve(
+        ranges, p, planned, kinks + peak, TOLERANCE
+    )
+    assert jump(without) == pytest.approx([-(0.5 + 0.04 / 0.11)], abs=1e-6)
+    assert jump(with_peak) == pytest.approx([-(0.5 + 0.34 / 1.11)], abs=1e-6)
+
+
+def test_scheduler_counts_the_peak_breach_in_the_curve(app, db, monkeypatch):
+    """A battery of 1 kW, empty at the start, on a site with a breach-priced import capacity of 4 kW: a 6 kW load in the second hour breaches it by 1 kW even with the battery discharging.
+
+    In the first hour, the site imports below the capacity, and its curve sees the peak breach as a kink 1 kW beyond the capacity, where the second hour's breach ends;
+    without it, the curve would see only the breach price of each slot, at the capacity.
+    """
+    from flexmeasures.data.models.planning.tests.test_reaction import (
+        _battery_flex_model,
+        _build_site,
+        _compute_reaction,
+    )
+
+    site, battery_power, load_sensor, price_fields, end = _build_site(
+        db,
+        site_name="Response curve (peak breach)",
+        consumption_prices=[50, 60],
+        production_prices=[5, 5],
+        load_kw=[1, 6],
+        n_hours=2,
+    )
+    seen = []
+    curve = StorageScheduler._response_curve
+
+    def spy(ranges, p, planned, kinks, *args, **kwargs):
+        seen.append((planned, list(kinks)))
+        return curve(ranges, p, planned, kinks, *args, **kwargs)
+
+    monkeypatch.setattr(StorageScheduler, "_response_curve", staticmethod(spy))
+    _compute_reaction(
+        site,
+        battery_power,
+        load_sensor,
+        price_fields,
+        end,
+        site_power_capacity="100 kW",
+        flex_model=[
+            _battery_flex_model(
+                battery_power, **{"power-capacity": "1 kW", "soc-at-start": "0 MWh"}
+            )
+        ],
+        flex_context_extra={
+            "site-consumption-capacity": "4 kW",
+            "site-consumption-breach-price": "1000 EUR/kW",
+        },
+    )
+    # The battery has a stock, so its kinks cost both ways (see _device_kinks_for): (position, slope) only.
+    (planned, kinks), (peak_planned, peak_kinks) = seen[:2]
+    assert planned == pytest.approx(0.002, abs=1e-9)
+    assert [k for k in kinks if k[0] == pytest.approx(0.005, abs=1e-9)] == [
+        (pytest.approx(0.005, abs=1e-9), pytest.approx(1e6))
+    ]
+    # In the second hour, which sets the peak alone, moving back saves the peak price down to the capacity: the peak kink lies there, below the plan.
+    assert peak_planned == pytest.approx(0.005, abs=1e-9)
+    assert [k for k in peak_kinks if k[0] == pytest.approx(0.004, abs=1e-9)] == [
+        (pytest.approx(0.004, abs=1e-9), pytest.approx(1e6))
+    ] * 2
