@@ -1517,7 +1517,12 @@ class SensorIdOrReferenceField(fields.Raw):
             sensor = self.sensor_id_field.deserialize(value, attr, data, **kwargs)
             return SensorReference(sensor=sensor) if self.always_reference else sensor
 
-        sensor_reference = self.sensor_reference_schema.load(value)
+        try:
+            sensor_reference = self.sensor_reference_schema.load(value)
+        except ValidationError as error:
+            # Pass on the messages only: marshmallow would keep the fields that did load as this field's value,
+            # and hand that dict to the validators of this field, which expect a sensor or a sensor reference.
+            raise ValidationError(error.messages) from error
         # A bare sensor is enough unless the reference asks for filtering or cleaning.
         if (
             not self.always_reference

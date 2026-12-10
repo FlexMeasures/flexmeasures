@@ -699,6 +699,34 @@ def test_profit_reporter_price_reference_refuses_a_key_it_does_not_know(
 
 
 @pytest.mark.parametrize(
+    "reference, field, message",
+    [
+        ({"source-types": ["market"]}, "sensor", "Missing data for required field."),
+        (
+            {"sensor": 999999, "source-types": ["market"]},
+            "sensor",
+            "No sensor found with ID 999999.",
+        ),
+        ({"sensor": "PRICE", "source-types": "market"}, "source-types", "Not a valid"),
+    ],
+)
+def test_profit_reporter_price_reference_is_refused_for_the_mistake_in_it(
+    reference, field, message, db, app, setup_dummy_sensors
+):
+    """A mistake in a price reference that sets something valid, too, is refused for that mistake.
+
+    The fields that did load used to reach the validator of the price's unit as a dict, which crashed on it.
+    """
+    reference = {
+        key: setup_dummy_sensors[1].id if value == "PRICE" else value
+        for key, value in reference.items()
+    }
+    with pytest.raises(ValidationError) as e:
+        ProfitOrLossReporterConfigSchema().load({"consumption-price": reference})
+    assert message in str(e.value.messages["consumption-price"][field])
+
+
+@pytest.mark.parametrize(
     "criterion, value",
     [
         ("event-starts-after", "2023-04-10T00:00:00+00:00"),
