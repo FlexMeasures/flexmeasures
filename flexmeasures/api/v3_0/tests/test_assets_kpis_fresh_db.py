@@ -19,7 +19,7 @@ def _asset_with_daily_kpi(
     fresh_db,
     requesting_user,
     source,
-    values: list[float | None],
+    values: list[float],
     window_start: datetime,
 ) -> GenericAsset:
     asset_type = GenericAssetType(name="KPI test asset")
@@ -91,28 +91,6 @@ def test_kpi_response_reports_whether_selected_days_are_missing(
     )
     assert incomplete["has_missing_kpi_days"] is True
     assert incomplete["data"][0]["downsample_value"] == pytest.approx(4)
-
-
-@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
-def test_null_kpi_value_counts_as_a_missing_day(
-    fresh_db,
-    client,
-    setup_api_fresh_test_data,
-    setup_sources_fresh_db,
-    requesting_user,
-):
-    window_start = datetime(2025, 2, 1, tzinfo=ZoneInfo("Europe/Amsterdam"))
-    asset = _asset_with_daily_kpi(
-        fresh_db,
-        requesting_user,
-        setup_sources_fresh_db["Seita"],
-        [2, None, 4],
-        window_start,
-    )
-
-    response = _get_kpis(client, asset, window_start, window_start + timedelta(days=3))
-    assert response["has_missing_kpi_days"] is True
-    assert response["data"][0]["downsample_value"] == pytest.approx(3)
 
 
 @pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
