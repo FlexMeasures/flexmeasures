@@ -8,7 +8,9 @@ This migration renames the keys in the stored configs and recomputes their hashe
 
 The ProfitOrLossReporter's prices were also renamed, from ``consumption_price_sensor`` to ``consumption-price`` (and likewise for production),
 and are now dumped as a sensor reference, such as ``{"sensor": 2}``, rather than as a bare sensor ID.
-So this migration stores them as that reference, exactly as the reporter dumps it, or the hashes would differ.
+So this migration stores them as that reference, exactly as the reporter dumps it, or the hashes would differ:
+with the sensor only, as the reporter leaves the source filters a reference does not set out of its dump.
+A downgrade leaves a ProfitOrLossReporter's data source alone if a price reference filters by source, which a bare sensor ID cannot say.
 
 Only the data sources of FlexMeasures' own PandasReporter and ProfitOrLossReporter are migrated, recognised by their model.
 A plugin's reporter may have a config schema of its own that knows only the snake_case spelling, so its data sources are left alone.
@@ -105,6 +107,12 @@ def _rename_config(model: str, config: dict, to_kebab_case: bool) -> bool:
     A ProfitOrLossReporter's prices are respelled with their keys: as sensor references once in kebab-case, and as bare sensor IDs before.
     """
     if model == "ProfitOrLossReporter" and not to_kebab_case:
+        if any(
+            isinstance(config.get(key), dict) and set(config[key]) != {"sensor"}
+            for key in PRICE_KEYS
+        ):
+            # A reference filtering by source has no spelling as a bare sensor ID.
+            return False
         _respell_prices(config, as_reference=False)
     renamed = _rename(config, _keys(CONFIG_KEYS[model], to_kebab_case))
     if model == "ProfitOrLossReporter" and to_kebab_case:

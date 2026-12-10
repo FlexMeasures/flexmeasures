@@ -661,16 +661,41 @@ def test_profit_reporter_config_refuses_a_field_given_in_two_spellings(
     assert e.value.messages == messages
 
 
-def test_profit_reporter_price_reference_takes_only_a_sensor(
+def test_profit_reporter_price_reference_takes_source_filters(
     db, app, setup_dummy_sensors
 ):
-    """A price reference refuses a key it does not have, such as the fallback value other sensor references take."""
+    """A price reference takes the source filters of a sensor reference, and is dumped with the filters it sets only."""
+    price_sensor = setup_dummy_sensors[1]
+    schema = ProfitOrLossReporterConfigSchema()
+    config = {
+        "consumption-price": {
+            "sensor": price_sensor.id,
+            "source-types": ["market"],
+            "exclude-source-types": ["forecaster"],
+        },
+        "production-price": {"sensor": price_sensor.id},
+        "loss-is-positive": False,
+    }
+
+    loaded = schema.load(config)
+
+    assert loaded["consumption_price_sensor"].source_types == ["market"]
+    assert loaded["consumption_price_sensor"].exclude_source_types == ["forecaster"]
+    assert loaded["production_price_sensor"].source_types is None
+    assert schema.dump(loaded) == config
+
+
+@pytest.mark.parametrize("key", ["source-type", "user-source-ids", "default", "lower"])
+def test_profit_reporter_price_reference_refuses_a_key_it_does_not_know(
+    key, db, app, setup_dummy_sensors
+):
+    """A price reference takes a sensor and source filters only, so not a misspelt filter, nor the fallback value or bounds other sensor references take."""
     price_sensor = setup_dummy_sensors[1]
     with pytest.raises(ValidationError) as e:
         ProfitOrLossReporterConfigSchema().load(
-            {"consumption-price": {"sensor": price_sensor.id, "default": "1 EUR/MWh"}}
+            {"consumption-price": {"sensor": price_sensor.id, key: ["market"]}}
         )
-    assert "default" in str(e.value.messages)
+    assert f"A sensor reference does not take `{key}`" in str(e.value.messages)
 
 
 @pytest.mark.parametrize(

@@ -142,6 +142,78 @@ def test_energy_costs_template_computes_the_costs_of_a_kw_sensor(
     assert report.values[0, 0] == pytest.approx(12)
 
 
+@pytest.mark.parametrize(
+    "source_filter, expected_costs",
+    [
+        ({"sources": ["MARKET"]}, 12),
+        ({"exclude-source-types": ["forecaster"]}, 12),
+        ({"source-types": ["forecaster"]}, 48),
+    ],
+)
+def test_energy_costs_are_computed_with_the_prices_its_reference_filters_on(
+    app, fresh_db, setup_dummy_asset_fresh_db, source_filter, expected_costs
+):
+    """A price reference filtering by source has the costs computed with the prices of those sources only."""
+    from flexmeasures.data.models.reporting.profit import ProfitOrLossReporter
+
+    template = get_report_template("energy-costs")
+    asset = fresh_db.session.get(GenericAsset, setup_dummy_asset_fresh_db)
+    price_sensor, power_sensor, cost_sensor = (
+        Sensor(name, generic_asset=asset, event_resolution=resolution, unit=unit)
+        for name, resolution, unit in [
+            ("price per kWh", timedelta(hours=1), "EUR/kWh"),
+            ("consumption", timedelta(hours=1), "kW"),
+            ("daily costs", timedelta(days=1), "EUR"),
+        ]
+    )
+    market = DataSource("market", type="market")
+    forecaster = DataSource("price forecaster", type="forecaster")
+    fresh_db.session.add_all([price_sensor, power_sensor, cost_sensor])
+    fresh_db.session.add_all([market, forecaster])
+    fresh_db.session.flush()
+    day = datetime(2023, 4, 10, tzinfo=timezone.utc)
+    fresh_db.session.add_all(
+        [
+            TimedBelief(
+                event_start=day + timedelta(hours=t),
+                belief_time=day - timedelta(days=1),
+                event_value=value,
+                sensor=sensor,
+                source=source,
+            )
+            for t in range(24)
+            # 2 kW of consumption (negative by default), at 0.25 EUR/kWh on the market, and at 1 EUR/kWh as forecast
+            for sensor, value, source in (
+                (power_sensor, -2, market),
+                (price_sensor, 0.25, market),
+                (price_sensor, 1, forecaster),
+            )
+        ]
+    )
+    fresh_db.session.commit()
+    source_filter = {
+        key: [market.id if value == "MARKET" else value for value in values]
+        for key, values in source_filter.items()
+    }
+
+    config = {
+        **template["config"],
+        "consumption-price": {"sensor": price_sensor.id, **source_filter},
+    }
+    report = ProfitOrLossReporter(config=config).compute(
+        parameters={
+            "input": [{"sensor": power_sensor.id}],
+            "output": [{"sensor": cost_sensor.id}],
+            "start": day.isoformat(),
+            "end": (day + timedelta(days=1)).isoformat(),
+        }
+    )[0]["data"]
+
+    # 48 kWh, at the price of the sources filtered on
+    assert len(report) == 1
+    assert report.values[0, 0] == pytest.approx(expected_costs)
+
+
 def test_self_consumption_template_validates(app, fresh_db, setup_dummy_data_fresh_db):
     """The self-consumption template validates against the PandasReporter schemas, once sensors are filled in."""
     template = get_report_template("self-consumption")

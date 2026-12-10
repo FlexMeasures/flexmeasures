@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any
 
+import timely_beliefs as tb
 
 from flexmeasures.data.models.reporting import (
     INPUT_BOUND_KEYS,
@@ -65,6 +66,21 @@ class ProfitOrLossReporter(Reporter):
         price = self._config.get(field)
         return SensorReference(sensor=price) if isinstance(price, Sensor) else price
 
+    @staticmethod
+    def _read_prices(price: SensorReference, **search_criteria) -> tb.BeliefsDataFrame:
+        """Read the prices a price reference points at: those of its sensor that pass its source filters."""
+        return price.sensor.search_beliefs(
+            source=price.sources,
+            source_types=price.source_types,
+            exclude_source_types=price.exclude_source_types,
+            source_account_ids=(
+                [account.id for account in price.source_account]
+                if price.source_account
+                else None
+            ),
+            **search_criteria,
+        )
+
     def _compute_report(
         self,
         start: datetime,
@@ -85,12 +101,10 @@ class ProfitOrLossReporter(Reporter):
                             It is used to filter input, and to assign a recording time to output.
         """
 
-        production_price_sensor: Sensor = self._price_reference(
-            "production_price_sensor"
-        ).sensor
-        consumption_price_sensor: Sensor = self._price_reference(
-            "consumption_price_sensor"
-        ).sensor
+        production_price_reference = self._price_reference("production_price_sensor")
+        consumption_price_reference = self._price_reference("consumption_price_sensor")
+        production_price_sensor: Sensor = production_price_reference.sensor
+        consumption_price_sensor: Sensor = consumption_price_reference.sensor
         loss_is_positive: bool = self._config.get("loss_is_positive", False)
 
         input_sensor: Sensor = input[0]["sensor"]  # power or energy sensor
@@ -103,7 +117,8 @@ class ProfitOrLossReporter(Reporter):
 
         # get prices
         production_price = simplify_index(
-            production_price_sensor.search_beliefs(
+            self._read_prices(
+                production_price_reference,
                 event_starts_after=start,
                 event_ends_before=end,
                 beliefs_before=belief_time,
@@ -114,7 +129,8 @@ class ProfitOrLossReporter(Reporter):
         )
         production_price = production_price.tz_convert(timezone)
         consumption_price = simplify_index(
-            consumption_price_sensor.search_beliefs(
+            self._read_prices(
+                consumption_price_reference,
                 event_starts_after=start,
                 event_ends_before=end,
                 beliefs_before=belief_time,

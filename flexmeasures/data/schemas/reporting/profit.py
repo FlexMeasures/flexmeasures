@@ -18,7 +18,14 @@ from flexmeasures.data.schemas.utils import SupportsLegacyFieldAliases
 from flexmeasures.utils.unit_utils import is_currency_unit
 
 # The fields of a sensor reference that the price references of the ProfitOrLossReporter take, by their attribute names.
-PRICE_REFERENCE_FIELDS = ("sensor",)
+# Besides the sensor, these are the source filters of a sensor reference (see `SENSOR_REFERENCE_SOURCE_FILTER_KEYS`).
+PRICE_REFERENCE_FIELDS = (
+    "sensor",
+    "source_types",
+    "exclude_source_types",
+    "sources",
+    "source_account",
+)
 
 
 class ProfitOrLossReporterConfigSchema(
@@ -27,6 +34,8 @@ class ProfitOrLossReporterConfigSchema(
     """Schema for the ProfitOrLossReporter configuration
 
     Each price is a sensor reference, such as `{"sensor": 2}`. A bare sensor ID is still accepted, and is dumped as a reference.
+    The reference can say which of the sensor's data to use, with the source filters of a sensor reference:
+    `source-types`, `exclude-source-types`, `sources` and `source-account`.
 
     Multiword fields are spelled in kebab-case, such as `consumption-price`.
     The spellings the fields had before are still accepted, but a field given in two spellings is refused:
@@ -37,7 +46,7 @@ class ProfitOrLossReporterConfigSchema(
     .. code-block:: json
         {
             "production-price" : {"sensor": 1},
-            "consumption-price" : {"sensor": 2},
+            "consumption-price" : {"sensor": 2, "exclude-source-types": ["forecaster"]},
             "loss-is-positive" : true
         }
     """

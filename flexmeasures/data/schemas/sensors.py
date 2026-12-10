@@ -1484,6 +1484,7 @@ class SensorIdOrReferenceField(fields.Raw):
     :param reference_fields:    The fields of `SensorReferenceSchema` a reference may carry here, by their attribute names.
                                 By default, all of them.
     :param always_reference:    If True, a bare sensor ID loads as a `SensorReference` too, and the field always dumps a reference,
+                                leaving out the source filters it does not set,
                                 so that a sensor is dumped the same way, however it was given.
                                 By default, a sensor given without source filters and bounds loads as a `Sensor`, and dumps as its ID.
     """
@@ -1529,8 +1530,15 @@ class SensorIdOrReferenceField(fields.Raw):
     def _serialize(
         self, value: Sensor | SensorReference, attr, obj, **kwargs
     ) -> int | dict[str, Any]:
-        if self.always_reference and isinstance(value, Sensor):
-            value = SensorReference(sensor=value)
+        if self.always_reference:
+            if isinstance(value, Sensor):
+                value = SensorReference(sensor=value)
+            # A filter that is not set is left out, so that a reference without filters is dumped as when it was given as a bare ID.
+            return {
+                key: item
+                for key, item in self.sensor_reference_schema.dump(value).items()
+                if item is not None
+            }
         if isinstance(value, SensorReference):
             return self.sensor_reference_schema.dump(value)
         return self.sensor_id_field._serialize(value, attr, obj, **kwargs)

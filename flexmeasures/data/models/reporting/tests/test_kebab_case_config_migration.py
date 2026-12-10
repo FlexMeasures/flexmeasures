@@ -144,6 +144,38 @@ def test_a_reporter_keeps_its_data_source_across_the_migration(
     )
 
 
+def test_a_price_reference_filtering_by_source_gets_a_data_source_of_its_own(
+    migration, app, db, profit_report
+):
+    """A reporter whose price reference filters by source computes something else, so it does not record under the migrated source.
+
+    And a downgrade leaves its source alone, as a bare sensor ID cannot say which sources to read.
+    """
+    # The data sources are shared within this module, and the test above leaves its own downgraded.
+    migration.upgrade()
+    db.session.expire_all()
+    reporter = _profit_reporter(db)
+    config = reporter.get_data_source_attributes()["data_generator"]["config"]
+    filtering_config = deepcopy(config)
+    filtering_config["consumption-price"]["exclude-source-types"] = ["forecaster"]
+    filtering_reporter = ProfitOrLossReporter(config=filtering_config)
+    filtering_attributes = filtering_reporter.get_data_source_attributes()
+    assert filtering_attributes["data_generator"]["config"] == filtering_config
+
+    assert filtering_reporter.data_source.id != reporter.data_source.id
+    filtering_source_id = filtering_reporter.data_source.id
+    db.session.flush()
+
+    migration.downgrade()
+    db.session.expire_all()
+
+    filtering_source = db.session.get(DataSource, filtering_source_id)
+    assert filtering_source.attributes == filtering_attributes
+    assert filtering_source.attributes_hash == DataSource.hash_attributes(
+        filtering_attributes
+    )
+
+
 def test_the_migration_leaves_the_data_sources_of_other_reporters_alone(
     migration, app, db
 ):
