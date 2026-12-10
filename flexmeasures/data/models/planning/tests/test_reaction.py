@@ -909,7 +909,8 @@ def test_off_the_kink_exporting_absorbs_what_crosses_the_kink(app, db):
     so the battery discharges 5 kW in the first slot, all exported, and serves the load with the remaining 3 kWh in the second.
     The first slot is off the kink: its band is [-8, 10] kW, where the empty battery caps it below,
     and 1 kW of extra load leaves the setpoint at -5 kW, and 1 kW of extra production too.
-    6 kW of extra load leave it at -5 kW as well: each kWh discharged now to avoid importing at 100 is missing from the second slot, where it also saves 100.
+    6 kW of extra load leave it at -5 kW as well: discharging 1 kWh more now saves importing it at 100 now, but costs importing it at 100 in the second slot, where the battery then lacks it.
+    That is a tie, which the curve breaks towards the plan.
     The second slot holds the connection at zero, so it is at the kink and keeps its full band.
     """
     site, battery_power, load_sensor, price_fields, end = _build_site(
@@ -1968,10 +1969,6 @@ def test_planned_breach_at_a_traded_window_peak_holds_the_planned_connection_pow
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="The curve does not yet price raising the window's peak breach: it lets a rise of the uncontrolled load pass, where a re-plan curtails the load.",
-)
 @pytest.mark.parametrize("direction", ["consumption", "production"])
 def test_curve_holds_a_traded_window_peak(app, db, direction):
     """The site of :func:`test_planned_breach_at_a_traded_window_peak_holds_the_planned_connection_power`: a 1 kW rise of the uncontrolled load in either slot should leave the connection at the planned 7 kW."""
