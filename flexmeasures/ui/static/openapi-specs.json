@@ -1028,9 +1028,17 @@
                       "type": "string",
                       "description": "Unit of the schedule's values."
                     },
+                    "sign-convention": {
+                      "type": "string",
+                      "enum": [
+                        "consumption-positive",
+                        "production-positive"
+                      ],
+                      "description": "The sign convention of the schedule's values, and of any <code>reaction</code> objects, always stated, also where the request left it at the default.\nFor a <code>wysiwyg</code> request, it is the convention in which the sensor stores its values (consumption-positive where its <code>consumption_is_positive</code> attribute is true).\n"
+                    },
                     "reaction": {
                       "type": "array",
-                      "description": "Per-slot reaction curves, only present when the device's flex-model set <code>react</code> to true.\nExperimental: not part of the stable API v3, and its design may still change, without a deprecation period.\nEach object corresponds to one schedule value and describes how the device should react locally to a deviation at the connection.\nThe client sets the device to the curve's value at <code>m_uncontrolled - reference</code>, with <code>m_uncontrolled = meter - sum of the power of the devices that set react</code> (measured where a device's curve is not flat, planned where it is), in the order of the flex-model, each device taking the deviation left by the devices before it.\nAbsorbing a deviation costs the device energy that nothing in the rules makes up for, so a controller following the rules must trigger a new schedule after absorbing, once the state of charge has drifted by a set amount from the plan, and in any case before a target, and when a deviation goes beyond the curve's ends.\nOn a sensor coarser than the scheduling resolution, a slot whose sub-slot curves disagree gets the mean of the sub-slot references, and a single point at the value as its curve.\nValues share the schedule's unit and sign convention, and every value is a finite number.\n",
+                      "description": "Per-slot reaction curves, only present when the device's flex-model set <code>react</code> to true.\nExperimental: not part of the stable API v3, and its design may still change, without a deprecation period.\nEach object corresponds to one schedule value and describes how the device should react locally to a deviation at the connection.\nThe client sets the device to the curve's value at <code>m_uncontrolled - reference</code>, with <code>m_uncontrolled = meter - sum of the power of the devices that set react</code> (measured where a device's curve is not flat, planned where it is), in the order of the flex-model, each device taking the deviation left by the devices before it.\nAbsorbing a deviation costs the device energy that nothing in the rules makes up for, so a controller following the rules must trigger a new schedule after absorbing, once the state of charge has drifted by a set amount from the plan, and in any case before a target, and when a deviation goes beyond the curve's ends.\nOn a sensor coarser than the scheduling resolution, a slot whose sub-slot curves disagree gets the mean of the sub-slot references, and a single point at the value as its curve.\nValues share the schedule's unit and its <code>sign-convention</code>, and every value is a finite number:\nthe schedule values, <code>reference</code>, both axes of <code>curve</code> and each group's <code>reference</code> and <code>range</code>.\nA deviation is the uncontrolled power minus the reference in that convention (consumption-positive: a positive deviation is more uncontrolled consumption),\nso a device absorbing a deviation one to one has a slope of -1 in either convention.\n",
                       "items": {
                         "type": "object",
                         "properties": {
@@ -1040,7 +1048,7 @@
                           },
                           "curve": {
                             "type": "array",
-                            "description": "The device's setpoint for each deviation from the reference, as [deviation, setpoint] pairs with ascending deviations.\nLinear between two points and flat beyond the first and last; a repeated deviation is a jump between two operation modes, and right at a jump the setpoint on the side of zero deviation applies.\nEach setpoint minimises the cost of every commitment the device moves at the connection: the price kink, site capacities, and custom commitments.\nThe capacities of groups the device belongs to are left to the client, by way of <code>groups</code>.\nWhether and when the device changes mode near a jump is the client's policy. Clients must evaluate curves of any number of points.\nA slot where the device does not react gets a single point at the scheduled value.\n",
+                            "description": "The device's setpoint for each deviation from the reference, as [deviation, setpoint] pairs with ascending deviations.\nLinear between two points and flat beyond the first and last; a repeated deviation is a jump between two operation modes, and right at a jump the setpoint on the side of zero deviation applies. At a jump at exactly zero deviation, the device keeps its scheduled value.\nEach setpoint minimises the cost of every commitment the device moves at the connection: the price kink, site capacities, and custom commitments.\nThe capacities of groups the device belongs to are left to the client, by way of <code>groups</code>.\nWhether and when the device changes mode near a jump is the client's policy. Clients must evaluate curves of any number of points.\nA slot where the device does not react gets a single point at the scheduled value.\n",
                             "items": {
                               "type": "array",
                               "items": {
@@ -1048,22 +1056,6 @@
                               },
                               "minItems": 2,
                               "maxItems": 2
-                            }
-                          },
-                          "react": {
-                            "type": "number",
-                            "deprecated": true,
-                            "description": "Derived from the curve, for clients written before it; 1 where the curve moves at all, 0 where it is flat."
-                          },
-                          "band": {
-                            "type": "array",
-                            "deprecated": true,
-                            "description": "Derived from the curve, for clients written before it; every setpoint the curve reaches, as [min, max] pairs.",
-                            "items": {
-                              "type": "array",
-                              "items": {
-                                "type": "number"
-                              }
                             }
                           },
                           "groups": {

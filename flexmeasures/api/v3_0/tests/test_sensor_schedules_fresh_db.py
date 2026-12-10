@@ -882,6 +882,13 @@ def test_get_schedule_sign_convention_json_flex_model(
         )
         assert get_response.status_code == 200
         values = get_response.json["values"]
+        # The response states the convention it serves, a wysiwyg request resolved by how the output sensor stores its values.
+        expected_convention = (
+            sign_convention
+            if sign_convention != ScheduleSignConvention.WYSIWYG
+            else f"{output_type}-positive"
+        )
+        assert get_response.json["sign-convention"] == expected_convention
 
     assert len(values) > 0
     assert any(v != 0 for v in values), "Schedule should have non-zero values"
@@ -894,6 +901,8 @@ def test_get_schedule_sign_convention_json_flex_model(
         )
         assert main_response.status_code == 200
         main_values = main_response.json["values"]
+        # Also where the request left it at the default.
+        assert main_response.json["sign-convention"] == "consumption-positive"
 
     _assert_schedule_sign_convention(output_type, sign_convention, main_values, values)
 

@@ -552,11 +552,16 @@ Where the plan traded that peak (a device could have gone further beyond the lim
 A slot alone at the peak is no kink: a drop there lowers the peak as much as a rise raises it.
 The plan sits on such a kink, so a deviation there is best absorbed by the device.
 
-Each schedule value of such a device then comes with an entry of the ``reaction`` array, served by ``GET /api/v3_0/sensors/<id>/schedules/<uuid>``, holding:
+Each schedule value of such a device then comes with an entry of the ``reaction`` array, served by ``GET /api/v3_0/sensors/<id>/schedules/<uuid>``.
+Its values share one sign convention with the schedule values: the one the response states as ``sign-convention`` (``consumption-positive`` by default, or ``production-positive``).
+That goes for the ``reference``, both axes of the ``curve``, and each group's ``reference`` and ``range``.
+A deviation is the uncontrolled power minus the reference in that convention: consumption-positive, a positive deviation is more uncontrolled consumption (or less production).
+So a device absorbing a deviation one to one has a slope of -1 in either convention.
+The examples below are consumption-positive.
+Each entry holds:
 
 - ``reference``: the uncontrolled power the plan is balanced against, in the schedule's unit, uncontrolled as the client sees it: everything at the connection but the devices that set ``react``. Usually this is the power the plan assumed for it: the uncontrolled forecast, plus the plans of the flexible devices that did not set ``react``, so that a device deviating from its plan counts as a deviation. Where a device's operation modes make the plan miss the price kink (the power that would balance the connection falls in a gap between two of its ranges, and the plan sits at the gap's edge), it is the balance point instead: the forecast shifted by the plan's miss, which is the negative of the planned device power where the plan holds the connection at zero, and the capacity minus the planned device power where a capacity binds;
-- ``curve``: the device's setpoint for each deviation from the reference, as a list of ``[deviation, setpoint]`` pairs in the schedule's unit and sign convention, with ascending deviations (see :ref:`reaction_curve`). Where the device does not react in a slot, the curve is a single point at the scheduled value, so it gives the plan whatever the deviation;
-- ``react`` and ``band`` (deprecated): derived from the curve, for clients written before it. The band is every setpoint the curve reaches, as a list of ``[min, max]`` pairs; react is ``1`` where the curve moves at all, and ``0`` where it is flat. These clients apply ``clip(p - react * deviation, band)``, rounding a value in a hole between two ranges to the edge on the side of the device's current mode. They will be dropped in a later version.
+- ``curve``: the device's setpoint for each deviation from the reference, as a list of ``[deviation, setpoint]`` pairs in the schedule's unit and sign convention, with ascending deviations (see :ref:`reaction_curve`). Where the device does not react in a slot, the curve is a single point at the scheduled value, so it gives the plan whatever the deviation.
 
 The client evaluates the reaction itself.
 Writing ``p`` for the scheduled value, ``meter`` for the measured net power at the connection and ``m_uncontrolled`` for ``meter - Σ device power``,
@@ -578,20 +583,23 @@ The reaction curve
 
 The curve is linear between two points and flat beyond its first and last point.
 A repeated deviation is a jump between two of the device's operation modes; right at a jump, the setpoint on the side of zero deviation applies, so the device moves only once it must.
+A jump at exactly zero deviation has no such side: there, the device keeps its scheduled value (one of the jump's two setpoints).
 No segment between two different deviations runs through a hole between the device's modes.
 Clients must evaluate any curve this way, whatever its number of points, rather than assume a shape: later versions of FlexMeasures may serve curves with more points for the same device.
 
 Where the curve slopes, the device absorbs the deviation; where it is flat, the device lets the deviation pass to the connection, as absorbing it would cost more than letting it through.
-For example, a battery planned at 0 kW gets the curve below: it absorbs a deviation one to one beyond the kinks around its plan, up to its power capacity,
+For example, a battery planned at 0 kW gets the curve below (consumption-positive): it absorbs a deviation one to one beyond the kinks around its plan, up to its power capacity,
 and lets the deviation pass between them.
+Served production-positive, the same curve is ``[[-14.5, 5], [-9.5, 0], [2.5, 0], [7.5, -5]]``: both axes negated, and the points in reverse order, so the deviations ascend again.
 
 .. figure:: https://raw.githubusercontent.com/FlexMeasures/screenshots/main/reaction-curves/reaction-curve-battery.png
     :width: 600px
 
     A battery's curve ``[[-7.5, 5], [-2.5, 0], [9.5, 0], [14.5, -5]]``: absorb, let pass, absorb.
 
-For each deviation, the setpoint is the power, among the device's ranges, that minimises the cost of every commitment the device moves, with every kink at once.
-At the connection, these are the price kink (the consumption price less the production price), hard site capacities, breach-priced ones (their breach price),
+For each deviation, the setpoint is the power, among the device's ranges, that minimises the cost of every commitment the device moves, with every kink at once,
+without taking the connection past a hard site capacity: that is a constraint, not a price, so no value the device puts on its energy outweighs it (where no power keeps the connection within it, the one that crosses it least wins).
+At the connection, the commitments are the price kink (the consumption price less the production price), breach-priced site capacities (their breach price),
 and custom commitments in the flex-context's ``commitments`` (their up price less their down price, at their baseline), such as a stepped tariff.
 Custom commitments scoped to some devices count too, taking the other devices they cover to keep their plans.
 The capacities of a group of devices the device belongs to (see :ref:`intermediate_power_constraints`) are not in the curve:

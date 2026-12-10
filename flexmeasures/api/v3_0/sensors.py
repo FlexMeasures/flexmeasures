@@ -267,7 +267,8 @@ def _build_reaction_response(  # noqa: C901
             curve = [list(point) for point in zip(deviations, setpoints)]
             if sign < 0:
                 curve = curve[::-1]
-            if abs(evaluate_curve(curve, 0.0) - value) <= tolerance:
+            # Reversing the curve also reverses a jump at exactly zero deviation, so at zero the curve gives the plan, whichever of the jump's points comes first.
+            if abs(evaluate_curve(curve, 0.0, plan=value) - value) <= tolerance:
                 # Snap setpoints within the rounding tolerance onto the served value, so the curve gives the plan exactly.
                 curve = [
                     [
@@ -1805,6 +1806,15 @@ class SensorAPI(FlaskView):
                         type: string
                         description: Unit of the schedule's values.
 
+                      sign-convention:
+                        type: string
+                        enum:
+                          - consumption-positive
+                          - production-positive
+                        description: |
+                          The sign convention of the schedule's values, and of any ``reaction`` objects, always stated, also where the request left it at the default.
+                          For a ``wysiwyg`` request, it is the convention in which the sensor stores its values (consumption-positive where its ``consumption_is_positive`` attribute is true).
+
                       reaction:
                         type: array
                         description: |
@@ -1814,7 +1824,10 @@ class SensorAPI(FlaskView):
                           The client sets the device to the curve's value at ``m_uncontrolled - reference``, with ``m_uncontrolled = meter - sum of the power of the devices that set react`` (measured where a device's curve is not flat, planned where it is), in the order of the flex-model, each device taking the deviation left by the devices before it.
                           Absorbing a deviation costs the device energy that nothing in the rules makes up for, so a controller following the rules must trigger a new schedule after absorbing, once the state of charge has drifted by a set amount from the plan, and in any case before a target, and when a deviation goes beyond the curve's ends.
                           On a sensor coarser than the scheduling resolution, a slot whose sub-slot curves disagree gets the mean of the sub-slot references, and a single point at the value as its curve.
-                          Values share the schedule's unit and sign convention, and every value is a finite number.
+                          Values share the schedule's unit and its ``sign-convention``, and every value is a finite number:
+                          the schedule values, ``reference``, both axes of ``curve`` and each group's ``reference`` and ``range``.
+                          A deviation is the uncontrolled power minus the reference in that convention (consumption-positive: a positive deviation is more uncontrolled consumption),
+                          so a device absorbing a deviation one to one has a slope of -1 in either convention.
                         items:
                           type: object
                           properties:
@@ -1825,7 +1838,7 @@ class SensorAPI(FlaskView):
                               type: array
                               description: |
                                 The device's setpoint for each deviation from the reference, as [deviation, setpoint] pairs with ascending deviations.
-                                Linear between two points and flat beyond the first and last; a repeated deviation is a jump between two operation modes, and right at a jump the setpoint on the side of zero deviation applies.
+                                Linear between two points and flat beyond the first and last; a repeated deviation is a jump between two operation modes, and right at a jump the setpoint on the side of zero deviation applies. At a jump at exactly zero deviation, the device keeps its scheduled value.
                                 Each setpoint minimises the cost of every commitment the device moves at the connection: the price kink, site capacities, and custom commitments.
                                 The capacities of groups the device belongs to are left to the client, by way of ``groups``.
                                 Whether and when the device changes mode near a jump is the client's policy. Clients must evaluate curves of any number of points.
@@ -1836,18 +1849,6 @@ class SensorAPI(FlaskView):
                                   type: number
                                 minItems: 2
                                 maxItems: 2
-                            react:
-                              type: number
-                              deprecated: true
-                              description: Derived from the curve, for clients written before it; 1 where the curve moves at all, 0 where it is flat.
-                            band:
-                              type: array
-                              deprecated: true
-                              description: Derived from the curve, for clients written before it; every setpoint the curve reaches, as [min, max] pairs.
-                              items:
-                                type: array
-                                items:
-                                  type: number
                             groups:
                               type: array
                               description: |
@@ -2076,12 +2077,23 @@ class SensorAPI(FlaskView):
                 event_resolution=resolution,
             )
 
-        response = dict(
-            values=consumption_schedule.tolist(),
-            start=isodate.datetime_isoformat(start),
-            duration=duration_isoformat(duration),
-            unit=unit,
-        )
+        # The convention the values (and any reaction rules) are served in, resolved for a wysiwyg request by how the sensor stores them.
+        if sign_convention == ScheduleSignConvention.WYSIWYG:
+            served_sign_convention = (
+                ScheduleSignConvention.CONSUMPTION_POSITIVE
+                if sensor.get_attribute("consumption_is_positive", False)
+                else ScheduleSignConvention.PRODUCTION_POSITIVE
+            )
+        else:
+            served_sign_convention = sign_convention
+
+        response = {
+            "values": consumption_schedule.tolist(),
+            "start": isodate.datetime_isoformat(start),
+            "duration": duration_isoformat(duration),
+            "unit": unit,
+            "sign-convention": served_sign_convention,
+        }
 
         # Optionally add per-slot reaction rules (opt-in via the flex-model field `react`),
         # aligned with the served schedule values.

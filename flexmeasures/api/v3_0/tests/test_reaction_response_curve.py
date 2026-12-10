@@ -73,6 +73,26 @@ def test_curve_is_served_as_pairs_in_kw_with_ascending_deviations(sign):
     assert evaluate_curve(reaction["curve"], sign * -9.9) == pytest.approx(sign * 7.4)
 
 
+@pytest.mark.parametrize("sign", [1, -1])
+def test_a_jump_at_zero_deviation_is_served_under_either_sign(sign):
+    """An on/off pump planned on at a hard capacity jumps off at exactly zero deviation; the jump is served under either sign, not a flat curve.
+
+    A production-positive convention reverses the jump's two points, so at exactly zero deviation the curve gives the plan, whichever of them comes first.
+    """
+    jump_at_zero = [[0.0, 0.003], [0.0, 0.0]]
+    reaction = _serve(
+        _meta([jump_at_zero], references=[0.007]), [sign * 3.0], sign=sign
+    )[0]
+    assert reaction["react"] == 1
+    assert len(reaction["curve"]) == 2
+    assert evaluate_curve(reaction["curve"], 0.0, plan=sign * 3.0) == pytest.approx(
+        sign * 3.0
+    )
+    # 1 kW more uncontrolled consumption switches the pump off; 1 kW less keeps it on.
+    assert evaluate_curve(reaction["curve"], sign * 1.0) == 0
+    assert evaluate_curve(reaction["curve"], sign * -1.0) == pytest.approx(sign * 3.0)
+
+
 def test_deprecated_fields_are_derived_from_the_curve():
     """The band is every setpoint the curve reaches, react is 1 where it moves; no headroom is served."""
     reaction = _serve(_meta([CHARGER_CURVE]), [0.0])[0]
@@ -83,6 +103,25 @@ def test_deprecated_fields_are_derived_from_the_curve():
         pytest.approx([9.0, 11.0]),
     ]
     assert "headroom" not in reaction
+
+
+def test_deprecated_fields_are_served_but_not_documented():
+    """``react`` and ``band`` are still served for clients of the release candidates, but the published specs document only the curve (they go before v1.2.0)."""
+    import json
+    from importlib.resources import files
+
+    specs = json.loads(
+        files("flexmeasures.ui").joinpath("static/openapi-specs.json").read_text()
+    )
+    schedule = specs["paths"]["/api/v3_0/sensors/{id}/schedules/{uuid}"]["get"]
+    reaction = schedule["responses"]["200"]["content"]["application/json"]["schema"][
+        "properties"
+    ]["reaction"]
+    documented = reaction["items"]["properties"]
+    assert "curve" in documented
+    assert "react" not in documented
+    assert "band" not in documented
+    assert "react" in _serve(_meta([CHARGER_CURVE]), [0.0])[0]
 
 
 def test_a_curve_beyond_react_band_and_headroom_is_served_as_is():
