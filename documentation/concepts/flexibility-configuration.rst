@@ -578,6 +578,7 @@ The reaction curve
 
 The curve is linear between two points and flat beyond its first and last point.
 A repeated deviation is a jump between two of the device's operation modes; right at a jump, the setpoint on the side of zero deviation applies, so the device moves only once it must.
+A jump at exactly zero deviation has no such side: there, the device keeps its scheduled value (one of the jump's two setpoints).
 No segment between two different deviations runs through a hole between the device's modes.
 Clients must evaluate any curve this way, whatever its number of points, rather than assume a shape: later versions of FlexMeasures may serve curves with more points for the same device.
 

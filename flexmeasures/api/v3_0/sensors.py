@@ -259,7 +259,8 @@ def _build_reaction_response(  # noqa: C901
             curve = [list(point) for point in zip(deviations, setpoints)]
             if sign < 0:
                 curve = curve[::-1]
-            if abs(evaluate_curve(curve, 0.0) - value) <= tolerance:
+            # Reversing the curve also reverses a jump at exactly zero deviation, so at zero the curve gives the plan, whichever of the jump's points comes first.
+            if abs(evaluate_curve(curve, 0.0, plan=value) - value) <= tolerance:
                 # Snap setpoints within the rounding tolerance onto the served value, so the curve gives the plan exactly.
                 curve = [
                     [
@@ -1817,7 +1818,7 @@ class SensorAPI(FlaskView):
                               type: array
                               description: |
                                 The device's setpoint for each deviation from the reference, as [deviation, setpoint] pairs with ascending deviations.
-                                Linear between two points and flat beyond the first and last; a repeated deviation is a jump between two operation modes, and right at a jump the setpoint on the side of zero deviation applies.
+                                Linear between two points and flat beyond the first and last; a repeated deviation is a jump between two operation modes, and right at a jump the setpoint on the side of zero deviation applies. At a jump at exactly zero deviation, the device keeps its scheduled value.
                                 Each setpoint minimises the cost of every commitment the device moves at the connection: the price kink, site capacities, and custom commitments.
                                 The capacities of groups the device belongs to are left to the client, by way of ``groups``.
                                 Whether and when the device changes mode near a jump is the client's policy. Clients must evaluate curves of any number of points.

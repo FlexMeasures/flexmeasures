@@ -625,15 +625,20 @@ def solver_output_kept_off_our_log_handlers(solver) -> Iterator[None]:
             console.close()
 
 
-def evaluate_curve(curve: list[list[float]], deviation: float) -> float:
+def evaluate_curve(
+    curve: list[list[float]], deviation: float, plan: float | None = None
+) -> float:
     """The setpoint a reaction curve gives for a deviation, as a client evaluates it (see :ref:`reaction_rules`).
 
     The curve is a list of ``[deviation, setpoint]`` pairs with ascending deviations.
     The setpoint is linear between two points and flat beyond the first and last point;
     a repeated deviation is a jump, and right at a jump the setpoint on the side of zero deviation applies.
+    A jump at exactly zero deviation has no such side: there, the setpoint nearest the plan applies, so the device keeps to its plan.
+    Without a plan, it is the first of the jump's points, as the scheduler stores its consumption-positive curves.
 
     :param curve:      The curve's points.
     :param deviation:  The deviation from the reference.
+    :param plan:       The device's scheduled value, in the curve's unit and sign convention; needed only for a jump at exactly zero deviation.
     :returns:          The setpoint.
     """
     deviations = [point[0] for point in curve]
@@ -645,6 +650,9 @@ def evaluate_curve(curve: list[list[float]], deviation: float) -> float:
     # The points at exactly this deviation: one, or two or more at a jump.
     at = [i for i, d in enumerate(deviations) if d == deviation]
     if at:
+        if deviation == 0 and plan is not None:
+            # A jump at exactly zero deviation: the point nearest the plan.
+            return min((setpoints[i] for i in at), key=lambda s: abs(s - plan))
         # At a jump, the point nearer zero deviation: the last one coming from below zero, the first one coming from above.
         return setpoints[at[-1]] if deviation < 0 else setpoints[at[0]]
     for i in range(len(deviations) - 1):
