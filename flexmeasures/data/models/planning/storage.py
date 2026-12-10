@@ -4689,12 +4689,15 @@ class StorageScheduler(MetaStorageScheduler):
         caps: dict[str, np.ndarray],
         connection_power: np.ndarray,
         tolerance: float,
+        peak_kinks: list[list[tuple[float, float, int]]] | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Per slot, the connection's marginal price just below and just above the given connection power (price per MW).
 
         It sums, over the commitments on the commodity's whole connection (each slot on its own: the energy prices, breach-priced capacities and custom commitments),
         the up price of those whose baseline lies below the power, and the down price of the others;
         a hard capacity right at the power adds :attr:`HARD_KINK_PRICE` beyond it.
+        The window's peak breach is priced across slots, so it is given per slot as ``peak_kinks`` (see :meth:`_peak_breach_kinks`), with the other slots at their plans:
+        each adds its slope beyond its position, so a slot at the window's peak breach pays the peak price for going further.
         """
         n = len(connection_power)
         below = np.zeros(n)
@@ -4727,6 +4730,24 @@ class StorageScheduler(MetaStorageScheduler):
                     self.HARD_KINK_PRICE,
                     0,
                 )
+        for t, kinks in enumerate((peak_kinks or [])[:n]):
+            for position, slope, side in kinks:
+                if side > 0:
+                    # A consumption peak costs above its position: just above it, and just below too once the power is beyond it.
+                    above[t] += (
+                        slope if connection_power[t] >= position - tolerance else 0
+                    )
+                    below[t] += (
+                        slope if connection_power[t] > position + tolerance else 0
+                    )
+                else:
+                    # A production peak costs below its position: just below it, and just above too once the power is beyond it.
+                    below[t] -= (
+                        slope if connection_power[t] <= position + tolerance else 0
+                    )
+                    above[t] -= (
+                        slope if connection_power[t] < position - tolerance else 0
+                    )
         return below, above
 
     def _device_energy_values(  # noqa: C901
@@ -5937,14 +5958,20 @@ class StorageScheduler(MetaStorageScheduler):
             if d < len(device_models) and device_models[d].get("react")
         ]
         plan_slopes = {}
+        peak_kinks: dict[str, list] = {}
         if self.CURVE_DEVICE_VALUES:
             for commodity in {device_commodity[d] for d in reacting}:
+                # The window's peak breach, seen from each slot with the other slots at their plans (see :meth:`_peak_breach_kinks`).
+                peak_kinks[commodity] = self._peak_breach_kinks(
+                    commitments, commodity, planned_net[commodity], n
+                )
                 plan_slopes[commodity] = self._connection_slopes(
                     commitments,
                     commodity,
                     site_capacities.get(commodity, {}),
                     planned_net[commodity],
                     tolerance,
+                    peak_kinks=peak_kinks[commodity],
                 )
         device_info: dict[int, dict] = {}
         for d in reacting:
@@ -6095,6 +6122,7 @@ class StorageScheduler(MetaStorageScheduler):
                     site_capacities.get(commodity, {}),
                     np.full(n, curve_connection_power),
                     tolerance,
+                    peak_kinks=peak_kinks.get(commodity),
                 )
                 return (
                     float(below[t]),

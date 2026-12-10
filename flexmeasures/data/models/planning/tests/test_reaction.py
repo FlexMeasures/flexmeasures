@@ -1968,10 +1968,6 @@ def test_planned_breach_at_a_traded_window_peak_holds_the_planned_connection_pow
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="The curve does not yet price raising the window's peak breach: it lets a rise of the uncontrolled load pass, where a re-plan curtails the load.",
-)
 @pytest.mark.parametrize("direction", ["consumption", "production"])
 def test_curve_holds_a_traded_window_peak(app, db, direction):
     """The site of :func:`test_planned_breach_at_a_traded_window_peak_holds_the_planned_connection_power`: a 1 kW rise of the uncontrolled load in either slot should leave the connection at the planned 7 kW."""
