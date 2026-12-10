@@ -1798,6 +1798,15 @@ class SensorAPI(FlaskView):
                         type: string
                         description: Unit of the schedule's values.
 
+                      sign-convention:
+                        type: string
+                        enum:
+                          - consumption-positive
+                          - production-positive
+                        description: |
+                          The sign convention of the schedule's values, and of any ``reaction`` objects, always stated, also where the request left it at the default.
+                          For a ``wysiwyg`` request, it is the convention in which the sensor stores its values (consumption-positive where its ``consumption_is_positive`` attribute is true).
+
                       reaction:
                         type: array
                         description: |
@@ -1807,7 +1816,10 @@ class SensorAPI(FlaskView):
                           The client sets the device to the curve's value at ``m_uncontrolled - reference``, with ``m_uncontrolled = meter - sum of the power of the devices that set react`` (measured where a device's curve is not flat, planned where it is), in the order of the flex-model, each device taking the deviation left by the devices before it.
                           Absorbing a deviation costs the device energy that nothing in the rules makes up for, so a controller following the rules must trigger a new schedule after absorbing, once the state of charge has drifted by a set amount from the plan, and in any case before a target, and when a deviation goes beyond the curve's ends.
                           On a sensor coarser than the scheduling resolution, a slot whose sub-slot curves disagree gets the mean of the sub-slot references, and a single point at the value as its curve.
-                          Values share the schedule's unit and sign convention, and every value is a finite number.
+                          Values share the schedule's unit and its ``sign-convention``, and every value is a finite number:
+                          the schedule values, ``reference``, both axes of ``curve`` and each group's ``reference`` and ``range``.
+                          A deviation is the uncontrolled power minus the reference in that convention (consumption-positive: a positive deviation is more uncontrolled consumption),
+                          so a device absorbing a deviation one to one has a slope of -1 in either convention.
                         items:
                           type: object
                           properties:
@@ -2057,12 +2069,23 @@ class SensorAPI(FlaskView):
                 event_resolution=resolution,
             )
 
-        response = dict(
-            values=consumption_schedule.tolist(),
-            start=isodate.datetime_isoformat(start),
-            duration=duration_isoformat(duration),
-            unit=unit,
-        )
+        # The convention the values (and any reaction rules) are served in, resolved for a wysiwyg request by how the sensor stores them.
+        if sign_convention == ScheduleSignConvention.WYSIWYG:
+            served_sign_convention = (
+                ScheduleSignConvention.CONSUMPTION_POSITIVE
+                if sensor.get_attribute("consumption_is_positive", False)
+                else ScheduleSignConvention.PRODUCTION_POSITIVE
+            )
+        else:
+            served_sign_convention = sign_convention
+
+        response = {
+            "values": consumption_schedule.tolist(),
+            "start": isodate.datetime_isoformat(start),
+            "duration": duration_isoformat(duration),
+            "unit": unit,
+            "sign-convention": served_sign_convention,
+        }
 
         # Optionally add per-slot reaction rules (opt-in via the flex-model field `react`),
         # aligned with the served schedule values.
