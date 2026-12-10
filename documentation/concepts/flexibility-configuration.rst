@@ -671,6 +671,11 @@ and then gives way kW for kW, up to what its members can take together: 15.4 kW 
 Towards positive deviations, the curve only follows the battery charging less, within the range, so it changes nothing there.
 The group curve widens the range only for a deviation of the uncontrolled power, as only that lies on its axis:
 a surprise of a flexible device has to fit within the range as served, so for that, the client holds the group at a breach-priced limit, even where breaching it would pay.
+Mostly, that only costs money (a car that arrives early waits, where breaching would pay).
+But a curtailable PV panel that fails to curtail, inside or outside the group, is such a surprise too:
+the client holds the group at its breach-priced limit rather than let its batteries take the extra sun, so the site can go past its hard export limit, by up to the surprise.
+A client that counts a deviation it cannot control (a PV panel not curtailing, a battery found full) as uncontrolled power when it reads the curves would avoid this;
+FlexMeasures may serve something for that later.
 Against the cost of these commitments stands what the energy is worth to the device itself, its marginal value:
 a device without a stock, such as a PV panel, values its power at nothing, as the plan does;
 a device with a stock values a kWh more (or less) by the best trade the plan leaves it with another slot, such as charging less later, or discharging more later,
