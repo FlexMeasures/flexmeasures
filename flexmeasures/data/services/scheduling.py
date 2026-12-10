@@ -1364,11 +1364,6 @@ def make_schedule(  # noqa: C901
                     ]
                     for power_ranges in df["band"]
                 ],
-                # A side where the device never reacts is infinite in the rule data, and None (JSON null) here.
-                "headroom": [
-                    [float(side) if math.isfinite(side) else None for side in headroom]
-                    for headroom in df["headroom"]
-                ],
                 # The response curve per slot, as [deviation, setpoint] pairs, or None where the device does not react.
                 "curve": (
                     [

@@ -109,7 +109,7 @@ def test_on_the_price_kink_a_hole_is_crossed_halfway():
 
 @pytest.mark.parametrize("seed", range(40))
 def test_without_holes_the_curve_is_todays_rule(seed):
-    """A device without holes, such as a battery, gets the curve of today's rule: clip(p - excess, band), with the headroom to the nearest kinks."""
+    """A device without holes, such as a battery, gets the curve of the rule the curve replaced: clip(p - excess, band), with the headroom to the nearest kinks."""
     rng = np.random.default_rng(seed)
     lo, hi = sorted(rng.uniform(-10, 10, 2))
     p = float(rng.uniform(lo, hi))
@@ -236,7 +236,7 @@ def _total_cost(connection_power, device_power, c0, p, kinks, device_kinks=()):
 
 
 def _legacy_setpoint(p, band, c0, known_kinks, deviation):
-    """The #2965 rule: clip(p - excess, band), with the headroom to the nearest kinks it knows (the price kink and site capacities), zero on a kink."""
+    """The rule the curve replaced: clip(p - excess, band), with the headroom to the nearest kinks it knows (the price kink and site capacities), zero on a kink."""
     high = min((k - c0 for k in known_kinks if k >= c0), default=np.inf)
     low = max((k - c0 for k in known_kinks if k <= c0), default=-np.inf)
     excess = deviation - np.clip(deviation, low, high)
@@ -246,7 +246,7 @@ def _legacy_setpoint(p, band, c0, known_kinks, deviation):
 def test_a_stepped_tariff_is_a_kink_the_curve_holds():
     """A custom commitment steps up the import price above 5 kW: the curve discharges the battery to keep the import at the step.
 
-    The #2965 rule knows only the price kink and the site capacity, so it lets an import of 7 kW pass, and pays the step on 2 kW.
+    The rule the curve replaced knows only the price kink and the site capacity, so it lets an import of 7 kW pass, and pays the step on 2 kW.
     """
     price_kink, step, hard = (0.0, 0.05), (5.0, 0.1), (17.0, HARD)
     kinks = [price_kink, step, hard]
@@ -401,8 +401,7 @@ def test_scheduler_caps_the_curve_at_a_feeder_limit(app, db, feeder_model):
 def test_scheduler_holds_a_stepped_tariff_from_a_custom_commitment(app, db):
     """A custom commitment raises the import price above 5 kW; the site imports 3 kW and the battery charges up to the step, as later hours cost more.
 
-    The plan sits on the step, so the curve absorbs a deviation either way, keeping the import at 5 kW;
-    the #2965 rule does not know the step, and lets more load pass (its headroom on that side is above zero).
+    The plan sits on the step, so the curve absorbs a deviation either way, keeping the import at 5 kW.
     """
     from flexmeasures.data.models.planning.tests.test_reaction import (
         _build_site,
@@ -434,7 +433,48 @@ def test_scheduler_holds_a_stepped_tariff_from_a_custom_commitment(app, db):
     assert evaluate(rule["curve"], 0.0) == pytest.approx(0.002, abs=1e-9)
     assert evaluate(rule["curve"], 0.001) == pytest.approx(0.001, abs=1e-9)
     assert evaluate(rule["curve"], -0.001) == pytest.approx(0.003, abs=1e-9)
-    assert rule["headroom"][1] > 0
+
+
+def test_scheduler_serves_a_curve_for_a_stepped_tariff_without_a_price_kink_or_site_capacity(
+    app, db
+):
+    """The stepped tariff of :func:`test_scheduler_holds_a_stepped_tariff_from_a_custom_commitment`, with feed-in paid as much as import and no site capacity.
+
+    Without a price kink or a site capacity, the step is the only kink the connection's cost has, and the curve holds it all the same:
+    1 kW more load makes the battery charge 1 kW less, keeping the import at 5 kW, and 1 kW less load makes it charge 1 kW more.
+    The step is a custom commitment, which only the curve knows about; it must not be dropped for lack of any other kink.
+    """
+    from flexmeasures.data.models.planning.tests.test_reaction import (
+        _build_site,
+        _compute_reaction,
+    )
+
+    site, battery_power, load_sensor, price_fields, end = _build_site(
+        db,
+        site_name="Response curve (stepped tariff, no price kink, no site capacity)",
+        consumption_prices=[50, 60, 70, 80],
+        production_prices=[50, 60, 70, 80],
+        load_kw=3,
+        n_hours=4,
+    )
+    data = _compute_reaction(
+        site,
+        battery_power,
+        load_sensor,
+        price_fields,
+        end,
+        site_power_capacity=None,
+        flex_context_extra={
+            "commitments": [
+                {"name": "import step", "baseline": "5 kW", "up-price": "100 EUR/MWh"}
+            ]
+        },
+    )[battery_power.id]["data"]
+    rule = data.iloc[0]
+    assert rule["curve"] is not None, "the step is a kink, so the battery reacts"
+    assert evaluate(rule["curve"], 0.0) == pytest.approx(0.002, abs=1e-9)
+    assert evaluate(rule["curve"], 0.001) == pytest.approx(0.001, abs=1e-9)
+    assert evaluate(rule["curve"], -0.001) == pytest.approx(0.003, abs=1e-9)
 
 
 def test_a_device_without_a_stock_does_not_move_back_within_a_capacity():
