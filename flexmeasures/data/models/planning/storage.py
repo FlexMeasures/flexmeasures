@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import itertools
 import operator
 import re
@@ -6038,6 +6039,10 @@ class StorageScheduler(MetaStorageScheduler):
             info["group_kinks_all"] = [
                 [kink[:2] for kink in slot] for slot in info["group_kinks"]
             ]
+            # The same, with each kink's group label, so that the group curves can move a group's kinks to the room the other members leave.
+            info["group_kinks_labeled"] = [
+                [tuple(kink) for kink in slot] for slot in info["group_kinks"]
+            ]
             # Kinks of the device's own value of energy carry no group label, and stay.
             info["group_kinks"] = [
                 [
@@ -6111,6 +6116,7 @@ class StorageScheduler(MetaStorageScheduler):
                 "hard-range" in group for slot in groups for group in slot
             )
             soft_responses: list = []
+            soft_curve_at: list = [None] * n
 
             def curve_ranges(t: int) -> list[tuple[float, float]]:
                 """The device's ranges in slot ``t``; the room its groups leave it is the client's to keep (see :meth:`_group_limits`)."""
@@ -6154,19 +6160,26 @@ class StorageScheduler(MetaStorageScheduler):
                 )
 
             def soft_response(t: int, curve_connection_power: float):
-                """The device's curve with its groups' breach-priced kinks counted, for the group curves (see :meth:`_group_curves`)."""
+                """The device's curve with its groups' breach-priced kinks counted, for the group curves (see :meth:`_group_curves`).
+
+                Also keeps, in ``soft_curve_at``, how to build it again with one group's kinks moved,
+                for a group curve to count the room the other members leave the device.
+                """
+                soft_curve_at[t] = None
                 if not in_soft_group:
                     return None
-                return self._response_curve(
+                build = functools.partial(
+                    self._response_curve,
                     curve_ranges(t),
                     float(p[t]),
                     curve_connection_power,
                     device_kink_slopes[t],
                     tolerance,
-                    device_kinks=device_info[d]["group_kinks_all"][t],
                     energy_value=device_value(t, curve_connection_power),
                     downstream=downstream_of(d, t, all_kinks=True),
                 )
+                soft_curve_at[t] = (build, device_info[d]["group_kinks_labeled"][t])
+                return build(device_kinks=device_info[d]["group_kinks_all"][t])
 
             for t in range(n):
                 soft_responses.append(None)
@@ -6237,6 +6250,7 @@ class StorageScheduler(MetaStorageScheduler):
                     bands.append([(float(p[t]), float(p[t]))])
                     # The device keeps to its plan, so it gives its groups no room to breach either (see :meth:`_group_curves`).
                     soft_responses[t] = None
+                    soft_curve_at[t] = None
                     continue
                 reacts[t] = 1.0
                 bands.append(ranges)
@@ -6263,12 +6277,14 @@ class StorageScheduler(MetaStorageScheduler):
                     "retrigger_on_band_exit": retrigger_on_band_exit,
                     "_device": d,
                     "_soft_curves": soft_responses,
+                    "_soft_curve_at": soft_curve_at,
                 }
             )
         self._group_curves(entries, reacting, device_commodity, ems_schedule, n)
         for entry in entries:
             entry.pop("_device")
             entry.pop("_soft_curves")
+            entry.pop("_soft_curve_at")
         return entries
 
     @staticmethod
@@ -6323,6 +6339,42 @@ class StorageScheduler(MetaStorageScheduler):
                     member_sensors = set(group["members"])
                     soft_low, soft_high = group["range"]
                     hard_low, hard_high = group["hard-range"]
+                    label = f"group:{group['group']}"
+                    penalty_cache: dict = {}
+
+                    def penalty_curve(d: int, side: int):
+                        """Member ``d``'s curve with this group's breach price on its whole move up (``side`` 1) or down (``side`` -1), or None.
+
+                        Its soft curve has the group's kink where the other members' plans put it, at ``p + soft_high`` (or ``p + soft_low``) in its own power;
+                        moved to its plan, the breach costs from the first kW on.
+                        With the room the members before it leave at ``room``, the member's move with the group's kink there is its move without the kink where that stays within the room,
+                        and otherwise the room, or further where even the breach price from the first kW on pays (its move on this curve, if it moves that way):
+                        for costs that grow ever steeper, the cheapest move past a kink is either at the kink or where it would be with the kink's price paid throughout.
+                        """
+                        key = (d, side)
+                        if key in penalty_cache:
+                            return penalty_cache[key]
+                        stored = by_device[d]["_soft_curve_at"][t]
+                        curve = None
+                        if stored is not None:
+                            build, kinks = stored
+                            p = float(ems_schedule[d].iloc[t])
+                            limit = p + (soft_high if side > 0 else soft_low)
+                            moved_kinks = []
+                            for kink in kinks:
+                                if (
+                                    len(kink) > 2
+                                    and kink[2] == label
+                                    and abs(kink[0] - limit) <= tolerance
+                                ):
+                                    moved_kinks.append((p, kink[1]))
+                                else:
+                                    moved_kinks.append(kink[:2])
+                            if moved_kinks != [kink[:2] for kink in kinks]:
+                                # Only a side with a breach-priced limit of this group has a breach to pay.
+                                curve = build(device_kinks=moved_kinks)
+                        penalty_cache[key] = curve
+                        return curve
 
                     def walk(x: float, stage: int | None = None) -> list[float]:
                         """Walk the chain at deviation ``x``.
@@ -6342,29 +6394,29 @@ class StorageScheduler(MetaStorageScheduler):
                             p = float(ems_schedule[d].iloc[t])
                             move = evaluate_curve(list(zip(*curve)), residual) - p
                             if by_device[d]["sensor"] in member_sensors:
-                                # A member's curve with the group's breach-priced kinks takes the others at their plans,
-                                # so what it says about breaching counts beyond the member's own kink only:
-                                # the member moves within the room the members before it leave, plus the breach that pays to it.
-                                soft_curve = curve_of(d, soft=True)
-                                soft_move = (
-                                    evaluate_curve(list(zip(*soft_curve)), residual) - p
-                                )
-                                up = max(soft_high - moved, 0.0) + max(
-                                    soft_move - soft_high, 0.0
-                                )
-                                down = min(soft_low - moved, 0.0) + min(
-                                    soft_move - soft_low, 0.0
-                                )
+                                # The member moves freely within the room the members before it leave,
+                                # and past it as far as breaching pays to it (see ``penalty_curve``).
+                                room_high = soft_high - moved
+                                room_low = soft_low - moved
+                                quantities = [residual, room_high, room_low]
+                                up, down = max(room_high, 0.0), min(room_low, 0.0)
+                                for side in (1, -1):
+                                    curve_pen = penalty_curve(d, side)
+                                    if curve_pen is None:
+                                        continue
+                                    move_pen = (
+                                        evaluate_curve(list(zip(*curve_pen)), residual)
+                                        - p
+                                    )
+                                    if side > 0:
+                                        quantities.append(move_pen - up)
+                                        up = max(up, move_pen)
+                                    else:
+                                        quantities.append(move_pen - down)
+                                        down = min(down, move_pen)
+                                quantities += [move - up, move - down]
                                 if k == stage:
-                                    return [
-                                        residual,
-                                        soft_high - moved,
-                                        soft_move - soft_high,
-                                        soft_low - moved,
-                                        soft_move - soft_low,
-                                        move - up,
-                                        move - down,
-                                    ]
+                                    return quantities
                                 move = min(max(move, down), up)
                                 moved += move
                             elif k == stage:
@@ -6413,6 +6465,11 @@ class StorageScheduler(MetaStorageScheduler):
                         soft_curve = curve_of(d, soft=True)
                         if soft_curve is not None:
                             curve_points |= set(soft_curve[0])
+                        if by_device[d]["sensor"] in member_sensors:
+                            for side in (1, -1):
+                                curve_pen = penalty_curve(d, side)
+                                if curve_pen is not None:
+                                    curve_points |= set(curve_pen[0])
                         # Where the device's residual crosses a point of its curves,
                         xs = split(
                             xs, k, lambda i: sorted(curve_points) if i == 0 else []
