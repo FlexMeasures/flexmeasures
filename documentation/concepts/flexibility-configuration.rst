@@ -649,22 +649,26 @@ The client keeps the group within its range, widened as far as the curve goes at
 the group gives way where breaching its limit costs less than what the connection would cost otherwise (an export the site cannot take, say), and holds elsewhere.
 The curve never goes past the group's hard ``power-capacity``, so it holds all a client needs of it.
 The curve counts each device's value of energy and the breach price, and walks the chain as the client does; it is exact, with a point wherever the chain has a kink, and a repeated deviation where it jumps.
-For example, the same charger and battery behind a feeder with a physical ``power-capacity`` of 100 kW and a breach-priced ``consumption-capacity`` of 6 kW,
-at a site with a hard export limit of 10 kW, get
+Each member moves freely within the room the members before it leave, and past it where breaching pays to it, so the curve reaches what all members can take together, whatever their order.
+For example, take a charger (idle, or charging between 1.4 and 7.4 kW) and a 10 kW battery, both empty, behind a feeder with a physical ``power-capacity`` of 100 kW and a breach-priced ``consumption-capacity`` of 6 kW,
+at a site with a hard export limit of 10 kW and 2 kW of surplus sun, which the plan stores in the battery while the charger idles (the charger comes first in the flex-model).
+The feeder then gets
 
 .. code-block:: json
 
     {
         "group": {"asset": 12},
         "members": [{"sensor": 3}, {"sensor": 4}],
-        "reference": 4.5,
-        "range": [-104.5, 1.5],
-        "curve": [[-88.5, 10.0], [-27.5, 10.0], [-19.0, 1.5], [-1.5, 1.5], [9.5, -9.5], [88.5, -9.5]]
+        "reference": 2.0,
+        "range": [-102.0, 4.0],
+        "curve": [[-60.8, 15.4], [-25.4, 15.4], [-14.0, 4.0], [-4.0, 4.0], [2.0, -2.0], [60.8, -2.0]]
     }
 
-The range's low side is the 100 kW physical capacity, as the feeder has no breach-priced production capacity, and its high side the 6 kW breach-priced one.
-The feeder holds at 6 kW (1.5 kW over its plan) until the deviation passes −19 kW, beyond which the export limit would be breached otherwise,
-and then gives way, up to what its members can take (10 kW over its plan); towards positive deviations the curve stays within the range, so it changes nothing there.
+The range's low side is the 100 kW physical capacity, as the feeder has no breach-priced production capacity, and its high side the 6 kW breach-priced one, 4 kW above the plan.
+The battery takes the first 4 kW of extra sun within that room, as storing it is worth more than exporting it.
+The feeder then holds at 6 kW until the deviation passes −14 kW, beyond which the export limit would be breached otherwise,
+and then gives way kW for kW, up to what its members can take together: 15.4 kW over its plan (the battery's remaining 8 kW and the charger's 7.4 kW), from −25.4 kW on.
+Towards positive deviations, the curve only follows the battery charging less, within the range, so it changes nothing there.
 The group curve widens the range only for a deviation of the uncontrolled power, as only that lies on its axis:
 a surprise of a flexible device has to fit within the range as served, so for that, the client holds the group at a breach-priced limit, even where breaching it would pay.
 Against the cost of these commitments stands what the energy is worth to the device itself, its marginal value:
