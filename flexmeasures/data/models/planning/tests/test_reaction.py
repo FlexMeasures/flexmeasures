@@ -909,7 +909,8 @@ def test_off_the_kink_exporting_absorbs_what_crosses_the_kink(app, db):
     so the battery discharges 5 kW in the first slot, all exported, and serves the load with the remaining 3 kWh in the second.
     The first slot is off the kink: its band is [-8, 10] kW, where the empty battery caps it below,
     and 1 kW of extra load leaves the setpoint at -5 kW, and 1 kW of extra production too.
-    6 kW of extra load leave it at -5 kW as well: each kWh discharged now to avoid importing at 100 is missing from the second slot, where it also saves 100.
+    6 kW of extra load leave it at -5 kW as well: discharging 1 kWh more now saves importing it at 100 now, but costs importing it at 100 in the second slot, where the battery then lacks it.
+    That is a tie, which the curve breaks towards the plan.
     The second slot holds the connection at zero, so it is at the kink and keeps its full band.
     """
     site, battery_power, load_sensor, price_fields, end = _build_site(
