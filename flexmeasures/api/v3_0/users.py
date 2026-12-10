@@ -22,6 +22,10 @@ from flexmeasures.api.common.utils.api_utils import get_accessible_accounts
 from flexmeasures.data.queries.users import query_users_by_search_terms
 from flexmeasures.data.schemas.account import AccountSchema
 from flexmeasures.data.schemas.users import UserSchema
+from flexmeasures.data.services.automation_status import (
+    automations_run_by,
+    commit_refreshed_automation_statuses,
+)
 from flexmeasures.data.services.users import (
     InvalidFlexMeasuresUser,
     reset_password,
@@ -48,6 +52,15 @@ account_schema = AccountSchema()
 
 
 class AuthRequestSchema(Schema):
+    include_refresh_token = fields.Bool(
+        data_key="include-refresh-token",
+        attribute="include-refresh-token",
+        load_default=False,
+        metadata={
+            "description": "Also issue a rotating refresh token and access-token expires-in (seconds).",
+            "example": True,
+        },
+    )
     email = fields.Str(
         required=True, metadata={"description": "The user's email address."}
     )
@@ -536,6 +549,12 @@ class UserAPI(FlaskView):
             # commit only if the previous address could be told about the change
             send_email_change_notice(user, old_email)
         db.session.commit()
+        if any(k in user_data for k in ("active", "flexmeasures_roles", "username")):
+            # Whether the automations that run as this user can run follows from their roles and whether they are active,
+            # and their status names them. This comes after the commit, as working it out may roll back the session.
+            commit_refreshed_automation_statuses(
+                automations_run_by([user.id]), after=f"user {user.id} was edited"
+            )
         return user_schema.dump(user), 200
 
     @route("/<id>/password-reset", methods=["PATCH"])

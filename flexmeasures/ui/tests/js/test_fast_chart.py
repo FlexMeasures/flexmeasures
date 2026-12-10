@@ -746,6 +746,166 @@ def test_shift_click_pins_several_annotations(assert_js):
         """)
 
 
+def test_draft_values_overlay_a_level_line_per_slot(assert_js):
+    """Neighbouring slots join with a step, and a gap between slots breaks the line."""
+    assert_js("""
+        import { buildDraftValuesSeries } from "/js/fast-chart.js";
+        const HOUR = 3600 * 1000;
+        const draft = (h, value) => ({ start: new Date(h * HOUR), end: new Date((h + 1) * HOUR), value });
+        const series = buildDraftValuesSeries([draft(0, 1), draft(1, 2), draft(3, 4)], 0);
+        eq("each slot is drawn from its start to its end, with a break before the gap", series.data, [
+            [0, 1], [HOUR, 1],
+            [HOUR, 2], [2 * HOUR, 2],
+            [3 * HOUR, null],
+            [3 * HOUR, 4], [4 * HOUR, 4],
+        ]);
+        eq("draft values have their own legend entry", series.name, "Draft values");
+        eq("and a dashed line", series.lineStyle.type, "dashed");
+        eq("a gap is not bridged", series.connectNulls, false);
+        """)
+
+
+def test_draft_value_tooltip_reads_the_slot_under_the_pointer(assert_js):
+    assert_js("""
+        import { draftValueAt } from "/js/fast-chart.js";
+        const HOUR = 3600 * 1000;
+        const drafts = [
+            { start: new Date(0), end: new Date(HOUR), value: 1 },
+            { start: new Date(HOUR), end: new Date(2 * HOUR), value: 2 },
+        ];
+        eq("inside a slot, that slot's value", draftValueAt(drafts, HOUR / 2).value, 1);
+        eq("where two slots meet, the later slot's value", draftValueAt(drafts, HOUR).value, 2);
+        eq("at the end of the last slot, its value", draftValueAt(drafts, 2 * HOUR).value, 2);
+        eq("outside the draft values, none", draftValueAt(drafts, 3 * HOUR), null);
+        """)
+
+
+def test_a_preview_overlays_the_values_to_save_and_rings_what_they_supersede(assert_js):
+    assert_js("""
+        import { buildPreviewValuesSeries, buildSupersededValuesSeries } from "/js/fast-chart.js";
+        const HOUR = 3600 * 1000;
+        const slot = (h, value) => ({ start: new Date(h * HOUR), end: new Date((h + 1) * HOUR), value });
+        const values = buildPreviewValuesSeries([slot(0, 1), slot(24, 1)], 0);
+        eq("the values to save are drawn like draft values, broken between repeats", values.data, [
+            [0, 1], [HOUR, 1], [24 * HOUR, null], [24 * HOUR, 1], [25 * HOUR, 1],
+        ]);
+        eq("as a solid line, with their own legend entry", [values.name, values.lineStyle.type], ["Values to save", undefined]);
+        const superseded = buildSupersededValuesSeries([{ start: new Date(0), end: new Date(HOUR), existing: 5, proposed: 1 }], 0);
+        eq("a superseded value is ringed at its existing value, in the middle of its slot", superseded.data, [[HOUR / 2, 5]]);
+        eq("with its own legend entry", superseded.name, "Superseded values");
+        eq("as a ring", superseded.symbol, "emptyCircle");
+        """)
+
+
+def test_the_hover_marker_goes_to_the_draft_point_nearest_the_pointer(assert_js):
+    """The index is that of the point in the draft values series, counting the null that breaks the line at a gap."""
+    assert_js("""
+        import { buildDraftValuesSeries, draftPointIndex } from "/js/fast-chart.js";
+        const HOUR = 3600 * 1000;
+        const draft = (h, value) => ({ start: new Date(h * HOUR), end: new Date((h + 1) * HOUR), value });
+        const drafts = [draft(0, 1), draft(1, 2), draft(3, 4)];
+        const data = buildDraftValuesSeries(drafts, 0).data;
+        const pointAt = (k, time) => data[draftPointIndex(drafts, drafts[k], time)];
+        eq("in the first half of a slot, its start", pointAt(0, HOUR * 0.2), [0, 1]);
+        eq("in the second half, its end", pointAt(0, HOUR * 0.8), [HOUR, 1]);
+        eq("a later slot is counted past the earlier ones", pointAt(1, HOUR * 1.8), [2 * HOUR, 2]);
+        eq("and past the null that breaks the line at a gap", pointAt(2, HOUR * 3.2), [3 * HOUR, 4]);
+        eq("also at its end", pointAt(2, HOUR * 3.9), [4 * HOUR, 4]);
+        """)
+
+
+def test_one_hover_marker_shows_while_moving_along_the_draft_values(
+    assert_js, echarts_available
+):
+    """Moving the pointer along the dashed draft values line moves its hover marker, rather than leaving a trail of markers until the pointer leaves the chart.
+
+    The draft values line has no symbols of its own, so ECharts adds one for each highlighted point, which only a downplay of that point removes.
+    """
+    assert_js(LOAD_ECHARTS + """
+        const { renderFastChart } = await import("/js/fast-chart.js?draft-hover-trail");
+        const container = document.createElement("div");
+        container.id = "draft-hover-trail";
+        container.style.cssText = "width: 1000px; height: 500px;";
+        document.body.appendChild(container);
+        const start = Date.parse("2026-01-01T00:00:00Z");
+        const hour = 3600000;
+        const rows = [0, 1, 2, 3, 4, 5, 6, 7].map((i) => ({
+            event_start: start + i * hour, event_value: 10, belief_horizon: 0,
+            sensor: {id: 1, name: "Power", unit: "kW", event_resolution: hour},
+            source: {id: 1, name: "Meter"},
+        }));
+        const draftValues = [1, 2, 3, 4, 5, 6].map((h) => ({start: new Date(start + h * hour), end: new Date(start + (h + 1) * hour), value: 50}));
+        renderFastChart(container.id, rows, {
+            chartType: "line", groupSpec: [{title: "One", sensorIds: [1]}], timeWindow: {start, end: start + 8 * hour}, draftValues,
+        });
+        const chart = echarts.getInstanceByDom(container);
+        const draftIndex = chart.getOption().series.findIndex((s) => s.name === "Draft values");
+        check("the chart draws the draft values", draftIndex >= 0, draftIndex);
+        const markers = () => {
+            const data = chart.getModel().getSeriesByIndex(draftIndex).getData();
+            let n = 0;
+            for (let i = 0; i < data.count(); i++) if (data.getItemGraphicEl(i)) n++;
+            return n;
+        };
+        const target = container.querySelector("canvas");
+        const rect = container.getBoundingClientRect();
+        const moveTo = async (hours) => {
+            const [x, y] = chart.convertToPixel({xAxisIndex: 0, yAxisIndex: 0}, [start + hours * hour, 50]);
+            target.dispatchEvent(new MouseEvent("mousemove", {clientX: rect.left + x, clientY: rect.top + y, bubbles: true}));
+            await new Promise((resolve) => setTimeout(resolve, 150));
+        };
+        await moveTo(1.2);
+        eq("hovering a draft value shows its marker", markers(), 1);
+        for (const hours of [1.8, 2.2, 3.2, 4.8, 5.2]) await moveTo(hours);
+        eq("moving along the line keeps one marker", markers(), 1);
+    """)
+
+
+def test_drawing_room_reaches_an_empty_plot(assert_js):
+    """The room to draw in stretches the y-axis, also on a plot without any values yet, where ECharts ignores function-valued bounds."""
+    assert_js("""
+        import { fitYAxisToDraw } from "/js/fast-chart.js";
+        const empty = { yAxis: [{ type: "value" }], series: [{ yAxisIndex: 0, data: [] }] };
+        fitYAxisToDraw(empty, 50, null);
+        eq("an empty plot gets fixed bounds from 0 up to the highest value", [empty.yAxis[0].min, empty.yAxis[0].max], [0, 50]);
+        const negative = { yAxis: [{ type: "value" }], series: [] };
+        fitYAxisToDraw(negative, null, -20);
+        eq("and from the lowest value up to 0", [negative.yAxis[0].min, negative.yAxis[0].max], [-20, 0]);
+        const both = { yAxis: [{ type: "value" }], series: [] };
+        fitYAxisToDraw(both, 30, -10);
+        eq("or between both", [both.yAxis[0].min, both.yAxis[0].max], [-10, 30]);
+        const swapped = { yAxis: [{ type: "value" }], series: [] };
+        fitYAxisToDraw(swapped, -10, 30);
+        eq("a lowest value above the highest is read the other way round", [swapped.yAxis[0].min, swapped.yAxis[0].max], [-10, 30]);
+        """)
+
+
+def test_drawing_room_stretches_a_plot_with_values(assert_js):
+    """With values, the axis follows them where they reach further, and the room to draw in where they do not."""
+    assert_js("""
+        import { fitYAxisToDraw } from "/js/fast-chart.js";
+        const withData = () => ({ yAxis: [{ type: "value" }], series: [{ yAxisIndex: 0, data: [[0, 70]] }] });
+        const up = withData();
+        fitYAxisToDraw(up, 50, null);
+        eq("the values reach higher", up.yAxis[0].max({ min: 5, max: 70 }), 70);
+        eq("they do not", up.yAxis[0].max({ min: 5, max: 10 }), 50);
+        eq("the bottom is left to the axis", up.yAxis[0].min, undefined);
+        const down = withData();
+        fitYAxisToDraw(down, null, -40);
+        eq("the room reaches lower", down.yAxis[0].min({ min: 5, max: 70 }), -40);
+        eq("the values reach lower", down.yAxis[0].min({ min: -90, max: 70 }), -90);
+        const zero = withData();
+        fitYAxisToDraw(zero, null, 10);
+        eq("an axis that includes zero keeps it", zero.yAxis[0].min({ min: 20, max: 70 }), 0);
+        const fitted = { yAxis: [{ type: "value", scale: true }], series: [{ yAxisIndex: 0, data: [[0, 70]] }] };
+        fitYAxisToDraw(fitted, null, 10);
+        eq("one fitted to the data need not", fitted.yAxis[0].min({ min: 20, max: 70 }), 10);
+        const floor = { yAxis: [{ type: "value", min: (v) => Math.min(v.min, -5) }], series: [{ yAxisIndex: 0, data: [[0, 70]] }] };
+        fitYAxisToDraw(floor, null, -2);
+        eq("its own bound still applies", floor.yAxis[0].min({ min: 20, max: 70 }), -5);
+        """)
+
+
 def test_image_exports_show_the_replay_ruler(assert_js):
     """On screen, the ruler is drawn outside the chart option, so the export has to add it back."""
     assert_js("""
@@ -1045,6 +1205,17 @@ def test_charge_point_companion_titles_match_whatever_the_case_of_their_first_le
             eq(`"${title}" is not a companion graph`, isChargePointCompanionTitle(title, names), false);
         }
         """.replace("CHARGE_POINT_CHART_NAMES", json.dumps(CHARGE_POINT_CHART_NAMES)))
+
+
+def test_a_preview_takes_the_place_of_the_draft_values(assert_js):
+    """The values to save include the draft values, so during a preview the draft values are not drawn, and the legend names them once."""
+    assert_js("""
+        import { showsDraftValues } from "/js/fast-chart.js";
+        const drafts = [{ start: new Date(0), end: new Date(3600 * 1000), value: 1 }];
+        eq("draft values are drawn", showsDraftValues({ draftValues: drafts }), true);
+        eq("but not during a preview", showsDraftValues({ draftValues: drafts, previewValues: { points: drafts, superseded: [] } }), false);
+        eq("nor without any", showsDraftValues({ draftValues: [] }), false);
+        """)
 
 
 def test_the_charge_point_chart_names_passed_in_drive_the_sessions_chart(assert_js):

@@ -83,6 +83,18 @@ ABSOLUTE_SOC_CONSTRAINT_FIELDS = (
 )
 
 
+#: The fields that constrain a stock, which a device pinned at zero power without a recent state of charge goes without.
+_SOC_CONSTRAINT_FIELDS = (
+    "soc-min",
+    "soc-max",
+    "soc-minima",
+    "soc-maxima",
+    "soc-targets",
+    "soc-gain",
+    "soc-usage",
+)
+
+
 def _has_absolute_soc_constraints(flex_model: dict) -> bool:
     """Return whether a serialized or deserialized model constrains absolute SoC.
 
@@ -395,9 +407,27 @@ class MetaStorageScheduler(Scheduler):
             # Without this, soc_at_start stays None and the scheduler applies no stock constraints,
             # so the device could discharge more energy than its store holds.
             if soc_at_start[d0] is None:
-                resolved_soc_at_start = self._resolve_stock_soc_at_start(
-                    stock_model, sensor=sensors[d0], stock_key=stock_id
-                )
+                try:
+                    resolved_soc_at_start = self._resolve_stock_soc_at_start(
+                        stock_model, sensor=sensors[d0], stock_key=stock_id
+                    )
+                except ValueError:
+                    # A stock whose devices are pinned at zero power throughout the schedule cannot change,
+                    # such as a charger without a car, so its starting stock does not matter:
+                    # it gets no stock constraints, as a device without a state of charge.
+                    if not all(
+                        self._is_pinned_idle(
+                            flex_model[d], (start, end), resolution, belief_time
+                        )
+                        for d in devices
+                    ):
+                        raise
+                    current_app.logger.info(
+                        f"No recent state of charge for stock {stock_id}, "
+                        "but its devices are pinned at zero power throughout the schedule: "
+                        "scheduling it without stock constraints."
+                    )
+                    continue
                 if resolved_soc_at_start is not None:
                     soc_at_start[d0] = resolved_soc_at_start
             soc_targets[d0] = stock_model.get("soc_targets")
@@ -2749,10 +2779,28 @@ class MetaStorageScheduler(Scheduler):
             sensor = self.sensor
 
         if not self.has_soc_at_start_in(flex_model) and "state-of-charge" in flex_model:
-            flex_model["soc-at-start"] = (
-                str(self._resolve_soc_at_start_from_state_of_charge(flex_model, sensor))
-                + "MWh"
-            )
+            try:
+                flex_model["soc-at-start"] = (
+                    str(
+                        self._resolve_soc_at_start_from_state_of_charge(
+                            flex_model, sensor
+                        )
+                    )
+                    + "MWh"
+                )
+            except ValueError:
+                # A device pinned at zero power throughout the schedule cannot change its stock, such as a charger without a car,
+                # so its starting stock does not matter: it gets no stock constraints, as a device without a state of charge.
+                if not self._is_pinned_idle_in_raw(flex_model, sensor):
+                    raise
+                current_app.logger.info(
+                    f"No recent state of charge for sensor {sensor.id if sensor else None}, "
+                    "but the device is pinned at zero power throughout the schedule: "
+                    "scheduling it without stock constraints."
+                )
+                for field in _SOC_CONSTRAINT_FIELDS:
+                    flex_model.pop(field, None)
+                return flex_model
 
         if not self.has_soc_at_start_in(flex_model) and _has_absolute_soc_constraints(
             flex_model
@@ -2846,6 +2894,68 @@ class MetaStorageScheduler(Scheduler):
                 f"Power capacity on asset {asset.id} is not defined in the flex-model."
             )
         return power_capacities
+
+    @staticmethod
+    def _is_pinned_idle(
+        flex_model_d: dict,
+        query_window: tuple[datetime, datetime],
+        resolution: timedelta,
+        belief_time: datetime | None = None,
+    ) -> bool:
+        """Return whether a device's power is pinned at zero throughout the schedule.
+
+        That is, its power capacity is given and zero over the whole window,
+        or its consumption capacity and its production capacity are both given, and zero over the whole window.
+        A capacity that is missing, unknown somewhere, or above zero anywhere leaves the device able to move power.
+
+        :param flex_model_d: The device's deserialized flex-model entry.
+        :param query_window: The schedule's start and end.
+        :param resolution:   The schedule's resolution.
+        :param belief_time:  The schedule's belief time, for capacities given as sensors.
+        """
+
+        def is_zero_throughout(capacity) -> bool:
+            if capacity is None:
+                return False
+            series = get_continuous_series_sensor_or_quantity(
+                variable_quantity=capacity,
+                unit="MW",
+                query_window=query_window,
+                resolution=resolution,
+                beliefs_before=belief_time,
+            )
+            return not (
+                series.empty or series.isna().any() or (series.abs() > 1e-9).any()
+            )
+
+        if is_zero_throughout(flex_model_d.get("power_capacity_in_mw")):
+            return True
+        return all(
+            is_zero_throughout(flex_model_d.get(field))
+            for field in ("consumption_capacity", "production_capacity")
+        )
+
+    def _is_pinned_idle_in_raw(
+        self, flex_model: dict, sensor: Sensor | None = None
+    ) -> bool:
+        """Return whether a device's power is pinned at zero throughout the schedule, for a flex-model not yet deserialized (see :meth:`_is_pinned_idle`)."""
+        if sensor is None:
+            sensor = self.sensor
+        schema = StorageFlexModelSchema(start=self.start, sensor=sensor)
+        deserialized = {}
+        for field, data_key in (
+            ("power_capacity_in_mw", "power-capacity"),
+            ("consumption_capacity", "consumption-capacity"),
+            ("production_capacity", "production-capacity"),
+        ):
+            if flex_model.get(data_key) is not None:
+                deserialized[field] = schema.fields[field].deserialize(
+                    flex_model[data_key], data_key, flex_model
+                )
+        resolution = self.resolution or (sensor.event_resolution if sensor else None)
+        return self._is_pinned_idle(
+            deserialized, (self.start, self.end), resolution, self.belief_time
+        )
 
     @staticmethod
     def _default_missing_directional_capacity_to_zero(flex_model_d: dict) -> None:
@@ -4046,11 +4156,21 @@ class StorageScheduler(MetaStorageScheduler):
         ems_constraints: list[pd.DataFrame],
         commitments: list,
         tolerance: float,
+        room: dict[str, tuple[np.ndarray, np.ndarray]] | None = None,
     ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
         """Per commodity and slot, the connection powers at which the plan sits on a price kink, NaN where it does not.
 
         Two kinks are returned: the price kink at zero, where the production price is below the consumption price or at or below zero,
         and the capacity kink, where the plan sits at the site capacity (within the float tolerance).
+        A site capacity is a kink whether it is hard or breach-priced (soft), since the cost jumps by the breach price where the connection crosses it.
+        Where the plan breaches a soft capacity on purpose, it is not at that capacity kink:
+        the cost of the connection beyond it rises linearly (by the energy and breach prices), so the plan's own trade-off holds there.
+        Only the window's largest breach is priced once more (the "any breach" price, per group of slots with the same capacity and price),
+        so where two or more slots tie at that peak, and the plan traded it against its devices, the planned connection power is a capacity kink in each of them:
+        a rise in one of them would raise the peak, while a drop leaves it to the others (see :meth:`_at_traded_peak_breach`).
+        The plan traded the peak where, in the slots at it, a flexible device could still have moved the connection further beyond the capacity, and one back towards it (``room``, per commodity: up, down);
+        where the devices went no further, the peak only reflects how far they go, so the peak is not a kink.
+        Where both a hard and a soft capacity bind, the capacity kink is at the hard one.
         A plan held just below the capacity by a device's operation modes is not at the capacity kink; it may still be at the price kink.
         """
         n = len(ems_schedule[0])
@@ -4058,9 +4178,26 @@ class StorageScheduler(MetaStorageScheduler):
         # Per-commodity energy prices, as embedded in the net-energy commitments.
         consumption_prices = {}
         production_prices = {}
+        # Per-commodity soft site capacities, as embedded in the breach commitments, NaN where breaching them costs nothing.
+        soft_consumption_capacities = {}
+        soft_production_capacities = {}
         for c in commitments:
             name = getattr(c, "name", None)
-            if isinstance(name, str) and name.endswith(" net energy"):
+            if isinstance(name, str) and name.endswith(" all consumption breaches"):
+                commodity = name[: -len(" all consumption breaches")]
+                quantity = np.asarray(c.quantity, dtype=float)[:n]
+                price = np.asarray(c.upwards_deviation_price, dtype=float)[:n]
+                soft_consumption_capacities[commodity] = np.where(
+                    price > 0, quantity, np.nan
+                )
+            elif isinstance(name, str) and name.endswith(" all production breaches"):
+                commodity = name[: -len(" all production breaches")]
+                quantity = np.asarray(c.quantity, dtype=float)[:n]
+                price = np.asarray(c.downwards_deviation_price, dtype=float)[:n]
+                soft_production_capacities[commodity] = np.where(
+                    price < 0, quantity, np.nan
+                )
+            elif isinstance(name, str) and name.endswith(" net energy"):
                 commodity = name[: -len(" net energy")]
                 consumption_prices[commodity] = np.asarray(
                     c.upwards_deviation_price, dtype=float
@@ -4069,6 +4206,7 @@ class StorageScheduler(MetaStorageScheduler):
                     c.downwards_deviation_price, dtype=float
                 )[:n]
 
+        peak_breaches = self._peak_breach_capacities(commitments, n)
         ems_constraint_groups = self.ems_constraint_groups or []
         price_kink_by_commodity = {}
         capacity_kink_by_commodity = {}
@@ -4086,6 +4224,25 @@ class StorageScheduler(MetaStorageScheduler):
                 production_cheaper = (down < up) & ~np.isclose(down, up)
                 price_kink[production_cheaper | (down <= 0)] = 0.0
 
+            # A soft capacity is a kink where the plan sits at it. Beyond it (a planned breach) the cost is linear, so no kink there.
+            soft_max = soft_consumption_capacities.get(commodity, np.full(n, np.nan))
+            soft_min = soft_production_capacities.get(commodity, np.full(n, np.nan))
+            with np.errstate(invalid="ignore"):
+                at_soft_max = ~np.isnan(soft_max) & (
+                    np.abs(net - soft_max) <= tolerance
+                )
+                at_soft_min = ~np.isnan(soft_min) & (
+                    np.abs(net - soft_min) <= tolerance
+                )
+            capacity_kink[at_soft_max] = soft_max[at_soft_max]
+            capacity_kink[at_soft_min] = soft_min[at_soft_min]
+
+            # The window's peak breach, where the plan traded it against its devices, is a kink at the planned connection power.
+            at_peak = self._at_traded_peak_breaches(
+                peak_breaches, commodity, net, room, tolerance
+            )
+            capacity_kink[at_peak] = net[at_peak]
+
             for g, group_devices in enumerate(ems_constraint_groups):
                 if set(group_devices) != device_set:
                     continue
@@ -4100,6 +4257,96 @@ class StorageScheduler(MetaStorageScheduler):
             price_kink_by_commodity[commodity] = price_kink
             capacity_kink_by_commodity[commodity] = capacity_kink
         return price_kink_by_commodity, capacity_kink_by_commodity
+
+    @staticmethod
+    def _peak_breach_capacities(
+        commitments: list, n: int
+    ) -> dict[tuple[str, int], tuple[np.ndarray, np.ndarray]]:
+        """Per commodity and direction (1 for consumption, -1 for production), the soft capacity of its peak breach commitment and its groups of slots.
+
+        The peak breach commitments (named ``<commodity> any consumption breach`` and ``<commodity> any production breach``) price the largest breach of each group of slots once.
+        The capacity is NaN where that price is zero.
+        """
+        peak_breaches = {}
+        for c in commitments:
+            name = getattr(c, "name", None)
+            for suffix, sign, price_attr in (
+                (" any consumption breach", 1, "upwards_deviation_price"),
+                (" any production breach", -1, "downwards_deviation_price"),
+            ):
+                if not (isinstance(name, str) and name.endswith(suffix)):
+                    continue
+                quantity = np.asarray(c.quantity, dtype=float)[:n]
+                price = np.asarray(getattr(c, price_attr), dtype=float)[:n]
+                peak_breaches[(name[: -len(suffix)], sign)] = (
+                    np.where(sign * price > 0, quantity, np.nan),
+                    np.asarray(c.group)[:n],
+                )
+        return peak_breaches
+
+    @classmethod
+    def _at_traded_peak_breaches(
+        cls,
+        peak_breaches: dict[tuple[str, int], tuple[np.ndarray, np.ndarray]],
+        commodity: str,
+        net: np.ndarray,
+        room: dict[str, tuple[np.ndarray, np.ndarray]] | None,
+        tolerance: float,
+    ) -> np.ndarray:
+        """Per slot, whether the planned connection power ``net`` of the commodity sits at a tied and traded peak breach, in either direction (see :meth:`_at_traded_peak_breach`)."""
+        n = len(net)
+        room_up, room_down = (room or {}).get(
+            commodity, (np.zeros(n, dtype=bool), np.zeros(n, dtype=bool))
+        )
+        at_peak = np.zeros(n, dtype=bool)
+        for sign, room_beyond, room_back in (
+            (1, room_up, room_down),
+            (-1, room_down, room_up),
+        ):
+            if (commodity, sign) not in peak_breaches:
+                continue
+            capacity, groups = peak_breaches[(commodity, sign)]
+            at_peak |= cls._at_traded_peak_breach(
+                sign * (net - capacity), groups, room_beyond, room_back, tolerance
+            )
+        return at_peak
+
+    @staticmethod
+    def _at_traded_peak_breach(
+        breach: np.ndarray,
+        groups: np.ndarray,
+        room_beyond: np.ndarray,
+        room_back: np.ndarray,
+        tolerance: float,
+    ) -> np.ndarray:
+        """Per slot, whether the plan sits at the peak breach of its group of slots, tied with another slot, and traded that peak.
+
+        ``breach`` is how far the planned connection power is beyond the soft capacity (NaN where its peak breach costs nothing),
+        ``groups`` the groups of slots whose peak breach is priced once,
+        and ``room_beyond`` and ``room_back`` whether a flexible device could still have moved the connection further beyond the capacity, or back towards it.
+        Only where two or more slots tie at the peak (within the float tolerance) is the planned connection power a kink:
+        a rise in one of them raises the peak, while a drop in one of them leaves it to the others.
+        In a slot alone at the peak, a drop lowers the peak as much as a rise raises it, so the peak price adds to the cost on both sides alike.
+        The plan traded a tied peak where, in the slots at it, it left room both ways:
+        room beyond shows the plan stopped raising the peak because of its price, rather than because its devices went no further,
+        and room back shows it did not lower the peak either, where a drop costs no peak price.
+        """
+        at_peak = np.zeros(len(breach), dtype=bool)
+        with np.errstate(invalid="ignore"):
+            breached = ~np.isnan(breach) & (breach > tolerance)
+        for group in np.unique(groups):
+            in_group = breached & (groups == group)
+            if not in_group.any():
+                continue
+            peak = np.max(breach[in_group])
+            at_group_peak = in_group & (breach >= peak - tolerance)
+            if (
+                at_group_peak.sum() > 1
+                and (at_group_peak & room_beyond).any()
+                and (at_group_peak & room_back).any()
+            ):
+                at_peak |= at_group_peak
+        return at_peak
 
     def _compute_reaction_rules(  # noqa: C901
         self,
@@ -4124,7 +4371,7 @@ class StorageScheduler(MetaStorageScheduler):
           the device could reach the power that balances the connection at it (regardless of its stock),
           and its band (see below) is more than a single point.
           The plan is at the kink when its connection power equals the intended power (within the float tolerance),
-          when it misses the kink only because of the device's operation modes (see :meth:`_mode_shaped_miss`), or when a capacity binds;
+          when it misses the kink only because of the device's operation modes (see :meth:`_mode_shaped_miss`), or when a capacity binds (hard, or breach-priced and met, or breached at the window's traded peak breach, see :meth:`_intended_connection_power`);
           otherwise it is off the kink.
           A capacity kink out of the device's reach falls back to the price kink, where there is one.
           Shares in between are reserved for a later version.
@@ -4207,6 +4454,34 @@ class StorageScheduler(MetaStorageScheduler):
                 tolerance,
             )
 
+        # Per commodity and slot, whether a flexible device (reacting or not) could still move the connection up or down within its band,
+        # in any direction, as the plan could (the reaction directions only limit the client).
+        room = {
+            c: (np.zeros(n, dtype=bool), np.zeros(n, dtype=bool))
+            for c in commodity_to_devices
+        }
+        for d in range(num_flexible):
+            commodity = device_commodity[d]
+            if commodity not in room:
+                continue
+            ranges = device_ranges[d]
+            if device_directions[d] != set(REACTION_DIRECTIONS):
+                ranges, _ = self._device_band_ranges(
+                    d,
+                    ems_schedule,
+                    device_constraints,
+                    initial_stock,
+                    set(REACTION_DIRECTIONS),
+                    tolerance,
+                )
+            p = ems_schedule[d].to_numpy(dtype=float)
+            room[commodity][0][:] |= np.array(
+                [ranges[t][-1][1] > p[t] + tolerance for t in range(n)], dtype=bool
+            )
+            room[commodity][1][:] |= np.array(
+                [ranges[t][0][0] < p[t] - tolerance for t in range(n)], dtype=bool
+            )
+
         # Per commodity: the planned power of the reacting devices (what the client subtracts from the meter),
         # whose complement in the planned net power is the uncontrolled power as planned.
         reacting_plan = {c: np.zeros(n) for c in commodity_to_devices}
@@ -4226,7 +4501,12 @@ class StorageScheduler(MetaStorageScheduler):
                 np.zeros(n),
             )
         price_kink, capacity_kink = self._intended_connection_power(
-            commodity_to_devices, ems_schedule, ems_constraints, commitments, tolerance
+            commodity_to_devices,
+            ems_schedule,
+            ems_constraints,
+            commitments,
+            tolerance,
+            room=room,
         )
 
         entries = []
