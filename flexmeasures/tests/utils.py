@@ -1,9 +1,25 @@
 from __future__ import annotations
 
+import math
+
 from sqlalchemy import select, event
 from fakeredis import FakeStrictRedis
 
 from flexmeasures.data.models.time_series import Sensor
+
+
+def math_sqrt_error_message() -> str:
+    """The message of the ``ValueError`` that ``math.sqrt(-1)`` raises, on the running Python.
+
+    Tests fail a job with ``math.sqrt(-1)`` and check the message it stores.
+    Python 3.14 reworded that message from "math domain error" to "expected a nonnegative input, got -1.0",
+    so tests ask the running Python for it rather than spell it out.
+    """
+    try:
+        math.sqrt(-1)
+    except ValueError as exc:
+        return str(exc)
+    raise AssertionError("math.sqrt(-1) did not raise a ValueError")
 
 
 def get_test_sensor(db) -> Sensor | None:

@@ -78,11 +78,17 @@ This parameterizes the computation (from which sensors does data come from, whic
 .. note::
     In addition to filtering by specific data source IDs (``source`` / ``sources``), reporter input data can be filtered using:
 
-    - ``source_types``: list of source type names to include (e.g. ``["forecaster", "scheduler"]``)
-    - ``exclude_source_types``: list of source type names to exclude
-    - ``account_id``: list of account IDs to include only data from sources belonging to those accounts (a data source belongs to the organisation it records for, whether a user or a forecaster, scheduler or reporter recorded the data: see :ref:`data_source_filters`)
+    - ``source-types``: list of source type names to include (e.g. ``["forecaster", "scheduler"]``)
+    - ``exclude-source-types``: list of source type names to exclude
+    - ``source-account``: list of organisation IDs, to include only data from sources belonging to those organisations (a data source belongs to the organisation it records for, whether a user or a forecaster, scheduler or reporter recorded the data: see :ref:`data_source_filters`)
 
     These correspond to the same filters available on ``Sensor.search_beliefs``.
+
+.. note::
+    The fields of an input entry are spelled in kebab-case, such as ``source-types`` and ``most-recent-beliefs-only``.
+    Up to v1.1, they were spelled in snake_case (``source_types``), which is still accepted for the fields an input had then, so existing reports and automations keep working.
+    Two of them were also renamed, to the names report parameters and sensor references use for the same filter: ``belief_time`` is now ``prior``, and ``source_account_ids`` is now ``source-account``.
+    An input entry giving a field in both spellings is refused.
 
 .. note::
     An input entry can also clean the readings it asks for, before the report is computed, with the same ``lower``, ``upper`` and ``snap`` fields a forecaster's regressors and a flex-config sensor reference take (see :ref:`data_cleaning_on_input`).
@@ -248,8 +254,8 @@ and parameters that read only the forecasts of each house
 
     {
         "input": [
-            {"sensor": 11, "source_types": ["forecaster"]},
-            {"sensor": 12, "source_types": ["forecaster"]}
+            {"sensor": 11, "source-types": ["forecaster"]},
+            {"sensor": 12, "source-types": ["forecaster"]}
         ],
         "output": [
             {"sensor": 10}
@@ -398,3 +404,15 @@ For example, this sets up a daily self-consumption report in which only the sens
       " > parameters.yml
     $ flexmeasures add automation --asset 3 --name "Daily self-consumption report" \
         --cron "0 1 * * *" --type reporting --template self-consumption --parameters parameters.yml
+
+In the UI, the same report can be set up from the *New automation* form on the asset's *Automations* page.
+Choose the type ``reporting`` and a report template, and the form lays out one field per placeholder:
+a sensor search for each sensor, listing the sensors on that asset first, and a number input for any other value, such as a bound (a decimal comma counts as a point).
+Each sensor search only offers sensors in a unit that fits the field, as the template's ``form`` block says:
+a unit to convert to (``kW`` also offers sensors in ``MW`` or ``kWh``) or a dimension (such as ``energy price``, in any currency),
+and, for sensors that have to share a unit, such as the input and output of ``clipped-values``, the unit of the sensor picked first.
+The recommended rolling window is filled in, and can be changed, but not left out.
+For ``aggregate-sensors``, *Add input* adds another sensor to the sum, and each input has a weight next to it: 1 adds the sensor, and -1 subtracts it.
+The form refuses to create the automation while a field is still empty, and so does the API (``POST /api/v3_0/assets/<id>/automations``).
+To edit a template beyond its placeholders, *Edit as JSON instead* copies it, as filled in so far, into the fields that define a report by hand.
+The templates themselves can be listed with ``GET /api/v3_0/report-templates``, which also describes each placeholder.

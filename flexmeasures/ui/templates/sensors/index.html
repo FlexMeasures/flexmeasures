@@ -239,6 +239,132 @@ For the data, note the following:
                           </div>
                       </div>
                   {% endif %}
+                  {% if user_can_create_children_sensor %}
+                      <div class="sidepanel-container">
+                          <div class="sidepanel-label">Draft values</div>
+                          <div id="draftValuesPanel" class="sidepanel-content" style="text-align: left;">
+                              <div data-draft-unavailable class="form-text text-white d-none"></div>
+                              <div data-draft-controls>
+                                  <div class="small text-white-50 mb-2">Step 1 of 2 &middot; Sketch values</div>
+                                  <div class="d-flex gap-3 mb-1 small">
+                                      <a href="#" data-draft-draw class="link-light" role="button" aria-pressed="false"
+                                          title="Press and drag across the chart: where you draw is when, and how high is the value."><i class="fa fa-pencil me-1"></i><span data-draft-draw-text>Draw on chart</span></a>
+                                      <a href="#" data-draft-record class="link-light" role="button" aria-pressed="false"
+                                          title="Drag across the chart to choose a time range, or click a single event, then type a value below."><i class="fa fa-crosshairs me-1"></i><span data-draft-record-text>Select on chart</span></a>
+                                  </div>
+                                  <div data-draft-drawing class="mb-3 d-none">
+                                      <div class="form-text text-white mb-1">
+                                          Press and drag across the chart: the height of your line is the value. Draw again over a part to change it.
+                                      </div>
+                                      <label for="draftDrawMax" class="form-label small mb-0">Highest value you want to draw{% if sensor.unit %} ({{ sensor.unit }}){% endif %}</label>
+                                      <input id="draftDrawMax" data-draft-draw-max class="form-control" type="number" step="any" aria-describedby="draftDrawScaleHelp" />
+                                      <label for="draftDrawMin" class="form-label small mb-0 mt-2">Lowest value you want to draw{% if sensor.unit %} ({{ sensor.unit }}){% endif %}</label>
+                                      <input id="draftDrawMin" data-draft-draw-min class="form-control" type="number" step="any" aria-describedby="draftDrawScaleHelp" />
+                                      <div id="draftDrawScaleHelp" class="form-text text-white">The chart makes room between these values, so you can draw above or below the data it shows, also below zero.</div>
+                                  </div>
+                                  <div data-draft-typed>
+                                  <div class="mb-3">
+                                      <label for="draftStart" class="form-label fw-bold d-block">
+                                          Time range
+                                          <i class="fa fa-info-circle ms-1" style="color: white; cursor: pointer;"
+                                              title="Enter a start and a duration, or click Select on chart and drag across the chart (or click a single event). The range is widened to whole events of the sensor."></i>
+                                      </label>
+                                      <label for="draftStart" class="form-label small mb-0">Start</label>
+                                      <input id="draftStart" data-draft-start class="form-control" type="datetime-local" step="60" />
+                                      <label for="draftDuration" class="form-label small mb-0 mt-2">
+                                          Duration
+                                          <i class="fa fa-info-circle ms-1" style="color: white; cursor: pointer;"
+                                              title="As in the API: an ISO 8601 duration in whole minutes, e.g. PT15M, PT2H or P1D (always 24 hours)."></i>
+                                      </label>
+                                      <input id="draftDuration" data-draft-duration class="form-control" type="text" placeholder="PT2H" autocomplete="off" />
+                                      <div class="invalid-feedback">Please use an ISO 8601 duration in whole minutes, e.g. PT15M, PT2H or P1D.</div>
+                                      <div id="draftSelection" data-draft-selection class="form-text text-white"></div>
+                                  </div>
+                                  <div class="mb-3">
+                                      <label for="draftValue" class="form-label fw-bold">Value{% if sensor.unit %} ({{ sensor.unit }}){% endif %}</label>
+                                      <div class="input-group">
+                                          <input id="draftValue" data-draft-value class="form-control" type="number" step="any"
+                                              aria-describedby="draftSelection" />
+                                          <button data-draft-add type="button" class="btn btn-light" disabled>Add</button>
+                                      </div>
+                                  </div>
+                                  </div>
+                                  <div class="mb-3">
+                                      <div class="fw-bold mb-1">Draft values <span data-draft-count class="badge rounded-pill bg-light text-dark ms-1 d-none"></span></div>
+                                      <div data-draft-empty class="form-text text-white">None yet: choose a time range and a value, then click Add.</div>
+                                      <ul data-draft-list class="list-group list-group-flush overflow-auto text-dark" style="max-height: 200px;"></ul>
+                                  </div>
+                                  <div class="d-flex align-items-center gap-2">
+                                      <a href="#" data-draft-cancel class="small link-light d-none" role="button">Discard</a>
+                                      <button data-draft-save type="button" class="btn btn-sm btn-responsive create-button ms-auto" disabled
+                                          title="Save the draft values as they are, without repeating them"
+                                          style="border: 1px solid var(--light-gray);">Save</button>
+                                      <button data-draft-next type="button" class="btn btn-sm btn-responsive create-button" disabled
+                                          title="Choose whether to repeat the draft values, and see what will be saved before saving"
+                                          style="border: 1px solid var(--light-gray);">Preview<i class="fa fa-chevron-right ms-1"></i></button>
+                                  </div>
+                              </div>
+                              <div id="draftPreviewStep" data-preview-step class="d-none">
+                                  <div class="small text-white-50 mb-2">Step 2 of 2 &middot; Repeat and save</div>
+                                  <div data-preview-summary class="mb-3"></div>
+                                  <div class="mb-3">
+                                      <label for="draftRepeat" class="form-label fw-bold">
+                                          Repeat
+                                          <i class="fa fa-info-circle ms-1" style="color: white; cursor: pointer;"
+                                              title="Repeats keep the local time in {{ sensor.timezone }}: a value at 07:00 stays at 07:00 after a clock change. Draft values repeated every week may span at most one week, and those repeated on other days at most one day."></i>
+                                      </label>
+                                      <select id="draftRepeat" data-preview-repeat class="form-select">
+                                          <option value="none" selected>Do not repeat</option>
+                                          <option value="daily">Every day</option>
+                                          <option value="workdays">Every workday (Mon–Fri)</option>
+                                          <option value="weekends">Every weekend day (Sat–Sun)</option>
+                                          <option value="same-weekday">Every week</option>
+                                      </select>
+                                  </div>
+                                  <div data-preview-until-group class="mb-3 d-none">
+                                      <label for="draftRepeatUntil" class="form-label fw-bold">
+                                          Until
+                                          <i class="fa fa-info-circle ms-1" style="color: white; cursor: pointer;"
+                                              title="The last day to repeat on, at most one year after the draft values start."></i>
+                                      </label>
+                                      <input id="draftRepeatUntil" data-preview-until class="form-control" type="date" />
+                                  </div>
+                                  <div data-preview-error class="alert alert-danger small py-1 px-2 mb-2 d-none" role="alert"></div>
+                                  <a href="#" data-preview-run class="small link-light d-none" role="button">Try again</a>
+                                  <div data-preview-busy class="small mb-3 d-none" aria-live="polite">
+                                      <span class="spinner-border spinner-border-sm me-2" role="status"></span>Previewing&hellip;
+                                  </div>
+                                  <div data-preview-result class="d-none mb-3" aria-live="polite">
+                                      <div class="d-flex justify-content-between align-items-baseline mb-1">
+                                          <span class="fw-bold">Will be saved</span>
+                                          <span class="small">Zoom to: <a href="#" data-preview-show-drafts class="link-light" role="button">drafts</a> &middot; <a href="#" data-preview-show-all class="link-light" role="button">all</a></span>
+                                      </div>
+                                      <dl class="small mb-1">
+                                          <div class="d-flex justify-content-between"><dt class="fw-normal">Values</dt><dd data-preview-create class="mb-0"></dd></div>
+                                          <div class="d-flex justify-content-between"><dt class="fw-normal">Omitted (clock skips)</dt><dd data-preview-omitted class="mb-0"></dd></div>
+                                          <div class="d-flex justify-content-between"><dt class="fw-normal">Written twice (clock repeats)</dt><dd data-preview-duplicated class="mb-0"></dd></div>
+                                          <div class="d-flex justify-content-between"><dt data-preview-superseded-label class="fw-normal">Updating your earlier values</dt><dd data-preview-superseded class="mb-0"></dd></div>
+                                          <div class="d-flex justify-content-between"><dt class="fw-normal" title="Values from other sources, such as a meter, are not updated by yours: the new values are saved alongside them.">Other sources' values, kept alongside</dt><dd data-preview-alongside class="mb-0"></dd></div>
+                                      </dl>
+                                      <div data-preview-existing-group class="mb-2 d-none">
+                                          <label for="draftExisting" class="form-label small mb-0">Where you saved values before</label>
+                                          <select id="draftExisting" data-preview-existing class="form-select form-select-sm">
+                                              <option value="replace" selected>Update them with the new values</option>
+                                              <option value="keep">Keep them, and only fill the gaps</option>
+                                          </select>
+                                      </div>
+                                      <ul data-preview-warnings class="alert alert-warning small py-1 ps-4 pe-2 mb-1 d-none"></ul>
+                                  </div>
+                                  <div class="d-flex align-items-center gap-3">
+                                      <a href="#" data-preview-back class="small link-light" role="button"><i class="fa fa-chevron-left me-1"></i>Back</a>
+                                      <a href="#" data-preview-discard class="small link-light" role="button">Discard</a>
+                                      <button data-preview-confirm type="button" class="btn btn-sm btn-responsive create-button ms-auto" disabled
+                                          style="border: 1px solid var(--light-gray);">Save</button>
+                                  </div>
+                              </div>
+                          </div>
+                      </div>
+                  {% endif %}
 
                   {% if user_can_delete_sensor_data %}
                   <div class="sidepanel-container">
@@ -285,15 +411,15 @@ For the data, note the following:
                   {% endif %}
                   </div><!-- end .sidepanel -->
 
+                  {# The chart types listed in the registry of sensor chart types (flexmeasures/data/models/charts/chart_types.py) that apply to this sensor. #}
                   <div id="chart-type-picker" class="leftside-dropdown dropdown mt-3">
                       <button class="btn dropdown-toggle" type="button" id="chartTypeDropdown" data-bs-toggle="dropdown" aria-haspopup="true" aria-expanded="false">
                           Select chart
                       </button>
                       <ul class="dropdown-menu center-aligned" aria-labelledby="chartTypeDropdown">
-                          <li><a class="dropdown-item" href="#" data-chart-type="bar_chart">Bar chart</a></li>
-                          <li><a class="dropdown-item" href="#" data-chart-type="histogram">Histogram</a></li>
-                          <li><a class="dropdown-item" href="#" data-chart-type="daily_heatmap">Daily heatmap</a></li>
-                          <li><a class="dropdown-item" href="#" data-chart-type="weekly_heatmap">Weekly heatmap</a></li>
+                          {% for chart_type in chart_types %}
+                          <li><a class="dropdown-item" href="#" data-chart-type="{{ chart_type.name }}">{{ chart_type.label }}</a></li>
+                          {% endfor %}
                       </ul>
                   </div>
 
@@ -713,7 +839,12 @@ For the data, note the following:
 
             if (!response.ok) {
                 const errorData = await response.json();
-                showToast("Error triggering forecast: " + (errorData.message || response.statusText), "error");
+                let message = errorData.message || response.statusText;
+                if (response.status === 429) {
+                    const { errorWithRetryAfter } = await import("{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}");
+                    message = errorWithRetryAfter(message, response.headers.get("Retry-After"));
+                }
+                showToast("Error triggering forecast: " + message, "error");
                 button.classList.remove('d-none');
                 spinner.classList.add('d-none');
                 return;

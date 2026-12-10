@@ -1047,6 +1047,12 @@ body .dataTables_wrapper .dataTables_paginate .paginate_button.current:hover {
             transition: transform 0.3s, visibility 0s;
         }
     }
+    /* Kept open while the user works on the chart, e.g. comparing a preview with the data, whatever the pointer. */
+    .sidepanel-container.sidepanel-pinned > .sidepanel-content {
+        transform: translateX(0);
+        visibility: visible;
+        transition: transform 0.3s, visibility 0s;
+    }
     @media (hover: none) {
         .sidepanel-container > .sidepanel-content.sidepanel-show {
             transform: translateX(0);
@@ -2228,4 +2234,54 @@ body.touched [title]:hover:after {
 .fm-je-container .je-modal textarea {
   width: 100% !important;
   box-sizing: border-box;
+}
+
+/* ---- Draft values panel: the Draw on chart toggle while drawing ---- *
+ * Highlighted in the secondary colour (FlexMeasures mango by default),  *
+ * with a soft pulse, so it is clear the chart is in drawing mode.       */
+[data-draft-draw][aria-pressed="true"] {
+  background: var(--secondary-color);
+  color: var(--black) !important;
+  border-radius: 4px;
+  padding: 0 6px;
+  margin: 0 -6px;
+  text-decoration: none;
+  animation: draft-draw-pulse 1.6s ease-out infinite;
+}
+
+@keyframes draft-draw-pulse {
+  0% { box-shadow: 0 0 0 0 var(--secondary-color); }
+  70% { box-shadow: 0 0 0 6px var(--secondary-transparent); }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-draft-draw][aria-pressed="true"] {
+    animation: none;
+  }
+}
+
+#runScheduleModal label {
+  color: var(--primary-color);
+  font-size: 1.1rem;
+  font-weight: 600;
+}
+
+#runScheduleModal label.form-check-label {
+  color: inherit;
+  font-size: 1rem;
+  font-weight: 400;
+}
+
+#runScheduleModal .run-schedule-button-wrapper button:disabled {
+  pointer-events: none;
+}
+
+/* "Run schedule" is a submit button: undo the site-wide `button[type="submit"]` sizing, so it looks like "Close" next to it. */
+#runScheduleModal .modal-footer button[type="submit"] {
+  padding: var(--bs-btn-padding-y) var(--bs-btn-padding-x);
+  font-size: var(--bs-btn-font-size);
+  line-height: var(--bs-btn-line-height);
+  border: var(--bs-btn-border-width) solid var(--bs-btn-border-color);
+  margin-top: 0;
 }
