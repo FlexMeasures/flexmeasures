@@ -238,6 +238,10 @@ def _copy_automation(
         # Criticality is inherited: a variation on a critical automation is critical until said otherwise.
         critical=automation.critical,
         monitored=automation.monitored,
+        max_dispatch_attempts=automation.max_dispatch_attempts,
+        dispatch_retry_delay=automation.dispatch_retry_delay,
+        max_job_retries=automation.max_job_retries,
+        job_retry_delay=automation.job_retry_delay,
         generator_id=generator.id,
         parameters=parameters,
         # A fresh cursor, so that the copy does not inherit the original's run history.
@@ -430,7 +434,10 @@ def _account_can_read(
     if owner_account_id == destination_account_id:
         return True
     owner = db.session.get(Account, owner_account_id)
-    return owner is not None and owner.consultancy_account_id == destination_account_id
+    return owner is not None and any(
+        ancestor.id == destination_account_id
+        for ancestor in owner.get_consultancy_ancestors()
+    )
 
 
 def _output_sensors(automation_type: str, parameters: dict) -> list[Sensor]:

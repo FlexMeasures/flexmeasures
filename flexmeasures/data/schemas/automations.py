@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from croniter import croniter
@@ -18,13 +18,86 @@ from flexmeasures.data import db, ma
 from flexmeasures.data.automations import validate_automation_type
 from flexmeasures.data.models.automations import Automation
 from flexmeasures.data.schemas.sources import DataSourceIdField
-from flexmeasures.data.schemas.times import TimezoneField
+from flexmeasures.data.schemas.times import DurationField, TimezoneField
 from flexmeasures.data.schemas.utils import (
     get_by_id,
     FMValidationError,
     MarshmallowClickMixin,
     with_appcontext_if_needed,
 )
+
+# The longest an automation may wait before retrying, which keeps a retry close to the run it belongs to.
+MAX_RETRY_DELAY = timedelta(days=1)
+MAX_DISPATCH_ATTEMPTS = 20
+MAX_JOB_RETRIES = 10
+
+
+class RetryDelayField(DurationField):
+    """A positive ISO 8601 duration of at most a day, in whole minutes, such as PT10M, to wait before a retry."""
+
+    def _deserialize(self, value, attr, data, **kwargs) -> timedelta:
+        delay = super()._deserialize(value, attr, data, **kwargs)
+        if not isinstance(delay, timedelta):
+            raise ValidationError(
+                f"{value} is not a fixed duration; give one in days, hours and minutes, such as PT10M."
+            )
+        if not timedelta(0) < delay <= MAX_RETRY_DELAY:
+            raise ValidationError(
+                f"A retry delay has to be longer than zero and at most {MAX_RETRY_DELAY.days} day."
+            )
+        return delay
+
+    def _serialize(self, value, attr, obj, **kwargs):
+        if value is None:
+            return None
+        return super()._serialize(value, attr, obj, **kwargs)
+
+
+RETRY_SETTING_DESCRIPTIONS = {
+    "max_dispatch_attempts": "How often a runner may try to queue the jobs of one scheduled run, the first try included,"
+    f" before giving up on it (1 to {MAX_DISPATCH_ATTEMPTS}). Null keeps the default of 5."
+    " Only forecast and schedule automations retry; for other types, leave it null.",
+    "dispatch_retry_delay": "How long to wait before trying again to queue the jobs of a run, after a try that failed, as an ISO 8601 duration of at most a day, such as PT10M."
+    " Null waits longer after each try: not at all after the first, then 1, 2, 4 minutes, and so on, up to an hour.",
+    "max_job_retries": "How often a failed job of a scheduled run is queued again, before the run counts as failed"
+    f" (0 to {MAX_JOB_RETRIES}). Defaults to 0, which does not retry failed jobs."
+    " Only failed jobs and the jobs waiting for them are queued again, and only until the automation's next run is due."
+    " Only forecast and schedule automations retry; for other types, leave it 0.",
+    "job_retry_delay": "How long a failed job waits before it is queued again, as an ISO 8601 duration of at most a day, such as PT10M."
+    " Null waits 1 minute.",
+}
+
+
+RETRY_SETTING_EXAMPLES = {
+    "max_dispatch_attempts": 5,
+    "dispatch_retry_delay": "PT5M",
+    "max_job_retries": 2,
+    "job_retry_delay": "PT10M",
+}
+
+
+def retry_setting_field(name: str, for_update: bool = False) -> fields.Field:
+    """A field setting how an automation retries, for a request schema.
+
+    On creation, a field left out takes its default; on an update, a field left out keeps the current value, and null restores the default.
+    """
+    kwargs: dict = dict(
+        data_key=name.replace("_", "-"),
+        allow_none=True,
+        metadata={
+            "description": RETRY_SETTING_DESCRIPTIONS[name],
+            "example": RETRY_SETTING_EXAMPLES[name],
+        },
+    )
+    if not for_update:
+        kwargs["load_default"] = 0 if name == "max_job_retries" else None
+    if name == "max_dispatch_attempts":
+        return fields.Int(
+            validate=validate.Range(min=1, max=MAX_DISPATCH_ATTEMPTS), **kwargs
+        )
+    if name == "max_job_retries":
+        return fields.Int(validate=validate.Range(min=0, max=MAX_JOB_RETRIES), **kwargs)
+    return RetryDelayField(**kwargs)
 
 
 class CronField(MarshmallowClickMixin, fields.Str):
@@ -159,6 +232,10 @@ class AutomationCreationSchema(Schema):
             "example": True,
         },
     )
+    max_dispatch_attempts = retry_setting_field("max_dispatch_attempts")
+    dispatch_retry_delay = retry_setting_field("dispatch_retry_delay")
+    max_job_retries = retry_setting_field("max_job_retries")
+    job_retry_delay = retry_setting_field("job_retry_delay")
     parameters = fields.Dict(keys=fields.Str(), load_default=dict)
     generator_class = fields.Str(
         data_key="data-generator",
@@ -257,6 +334,12 @@ class AutomationUpdateSchema(Schema):
             "example": True,
         },
     )
+    max_dispatch_attempts = retry_setting_field(
+        "max_dispatch_attempts", for_update=True
+    )
+    dispatch_retry_delay = retry_setting_field("dispatch_retry_delay", for_update=True)
+    max_job_retries = retry_setting_field("max_job_retries", for_update=True)
+    job_retry_delay = retry_setting_field("job_retry_delay", for_update=True)
     parameters = fields.Dict(
         keys=fields.Str(),
         metadata={
@@ -434,6 +517,41 @@ class AutomationSchema(ma.SQLAlchemySchema):
         metadata={
             "description": "Whether `flexmeasures monitor automations` reports this automation's failed runs. Runs that failed while it was not monitored are reported once it is monitored again.",
             "example": True,
+        },
+    )
+    max_dispatch_attempts = fields.Int(
+        data_key="max-dispatch-attempts",
+        dump_only=True,
+        allow_none=True,
+        metadata={
+            "description": RETRY_SETTING_DESCRIPTIONS["max_dispatch_attempts"],
+            "example": None,
+        },
+    )
+    dispatch_retry_delay = RetryDelayField(
+        data_key="dispatch-retry-delay",
+        dump_only=True,
+        allow_none=True,
+        metadata={
+            "description": RETRY_SETTING_DESCRIPTIONS["dispatch_retry_delay"],
+            "example": None,
+        },
+    )
+    max_job_retries = fields.Int(
+        data_key="max-job-retries",
+        dump_only=True,
+        metadata={
+            "description": RETRY_SETTING_DESCRIPTIONS["max_job_retries"],
+            "example": 2,
+        },
+    )
+    job_retry_delay = RetryDelayField(
+        data_key="job-retry-delay",
+        dump_only=True,
+        allow_none=True,
+        metadata={
+            "description": RETRY_SETTING_DESCRIPTIONS["job_retry_delay"],
+            "example": "PT10M",
         },
     )
 

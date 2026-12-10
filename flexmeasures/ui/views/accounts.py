@@ -12,6 +12,7 @@ from flexmeasures.auth.policy import (
     user_has_admin_access,
     check_access,
     FlexMeasuresPlatform,
+    CONSULTANCY_ACCOUNT_ROLE,
 )
 
 from flexmeasures.ui.utils.view_utils import render_flexmeasures_template, ICON_MAPPING
@@ -48,7 +49,7 @@ class AccountCrudUI(FlaskView):
             accessible_accounts = get_accounts()
         else:
             accessible_accounts = [current_user.account] + (
-                current_user.account.consultancy_client_accounts
+                current_user.account.get_all_client_accounts()
                 if "consultant" in current_user.roles
                 else []
             )
@@ -72,18 +73,34 @@ class AccountCrudUI(FlaskView):
         """/accounts/new"""
         check_access(FlexMeasuresPlatform.init(), "edit-account")
         user_is_admin = user_has_admin_access(current_user, "read")
-        potential_consultant_accounts = get_accounts() if user_is_admin else []
+        if user_is_admin:
+            potential_consultant_accounts = get_accounts()
+        else:
+            # Consultants may attach the new account to their own account, or to any of
+            # their client accounts (at any depth) that is a consultancy itself.
+            potential_consultant_accounts = [current_user.account] + [
+                client
+                for client in current_user.account.get_all_client_accounts()
+                if client.has_role(CONSULTANCY_ACCOUNT_ROLE)
+            ]
         selected_consultancy_account_id = request.args.get(
             "consultancy_account_id", default=None, type=int
         )
+        if selected_consultancy_account_id is not None and not any(
+            account.id == selected_consultancy_account_id
+            for account in potential_consultant_accounts
+        ):
+            # Not an account this user may attach the new account to
+            selected_consultancy_account_id = None
         selected_consultancy_account_name = None
-        if user_is_admin and selected_consultancy_account_id is not None:
+        if selected_consultancy_account_id is not None:
             selected_consultancy_account = db.session.get(
                 Account, selected_consultancy_account_id
             )
             if selected_consultancy_account is not None:
                 selected_consultancy_account_name = selected_consultancy_account.name
-        elif not user_is_admin:
+        if not user_is_admin and selected_consultancy_account_id is None:
+            selected_consultancy_account_id = current_user.account.id
             selected_consultancy_account_name = current_user.account.name
         return render_flexmeasures_template(
             "accounts/account_create.html",
@@ -141,7 +158,16 @@ class AccountCrudUI(FlaskView):
 
         user_is_admin = user_has_admin_access(current_user, "read")
         can_add_client_account = user_can_add_accounts() and (
-            user_is_admin or account.id == current_user.account.id
+            user_is_admin
+            or account.id == current_user.account.id
+            or (
+                # a consultancy client of the current user's account may get new clients of its own
+                account.has_role(CONSULTANCY_ACCOUNT_ROLE)
+                and any(
+                    client.id == account.id
+                    for client in current_user.account.get_all_client_accounts()
+                )
+            )
         )
 
         account_role_options = {
