@@ -1224,6 +1224,87 @@ def test_a_group_curve_holds_the_group_where_breaching_does_not_pay(app, db, mem
         assert sum(setpoints) - sum(float(rule["p"]) for rule in rules) <= high + 1e-9
 
 
+@pytest.mark.parametrize(
+    "load_kw, expected_curve_kw",
+    [
+        (
+            [-2, 2],
+            [[-60.8, 15.4], [-25.4, 15.4], [-14, 4], [-4, 4], [2, -2], [60.8, -2]],
+        ),
+        (
+            [-9, 2],
+            [[-54.8, 11.4], [-18.4, 11.4], [-7, 0], [3, 0], [9, -6], [54.8, -6]],
+        ),
+    ],
+    ids=["below the limit (the docs example)", "at the limit"],
+)
+def test_a_charger_and_a_battery_behind_a_feeder_give_way_together(
+    app, db, load_kw, expected_curve_kw
+):
+    """The group curve of the docs: a charger (idle, or 1.4 to 7.4 kW) and a 10 kW battery, both empty, behind a feeder with a breach-priced 6 kW consumption limit (100 kW physical),
+    at a site with a hard 10 kW export limit and surplus sun.
+
+    With 2 kW of surplus sun, the battery stores it and the charger idles, so the feeder has 4 kW of room:
+    the battery takes the first 4 kW of extra sun, the feeder then holds until the export limit binds at -14 kW,
+    and then gives way kW for kW, up to what both can take together (the battery's remaining 8 kW and the charger's 7.4 kW).
+    With 9 kW, the battery stores 6 kW, at the feeder's limit, which the feeder holds until the export limit binds at -7 kW.
+    Either way, a client following the curves keeps the site within its export limit until both are full.
+    """
+    from flexmeasures.data.models.planning.tests.test_reaction import (
+        _battery_flex_model,
+        _build_site,
+        _charger,
+        _compute_reaction,
+    )
+
+    site, battery_power, load_sensor, price_fields, end = _build_site(
+        db,
+        site_name=f"Charger and battery behind a feeder (load {load_kw})",
+        consumption_prices=[60, 50],
+        production_prices=[5, 5],
+        load_kw=load_kw,
+        n_hours=2,
+    )
+    feeder = _feeder(db, site)
+    charger = _member_power(db, site, "charger power")
+    computed = _compute_reaction(
+        site,
+        battery_power,
+        load_sensor,
+        price_fields,
+        end,
+        site_power_capacity="10 kW",
+        flex_model=[
+            _charger(charger, group={"sensor": feeder.id}),
+            _battery_flex_model(
+                battery_power,
+                group={"sensor": feeder.id},
+                **{"soc-at-start": "0 MWh", "power-capacity": "10 kW"},
+            ),
+            {
+                "sensor": feeder.id,
+                "power-capacity": "100 kW",
+                "consumption-capacity": "6 kW",
+            },
+        ],
+    )
+    rules = []
+    for sensor in (charger, battery_power):
+        rule = computed[sensor.id]["data"].iloc[0].to_dict()
+        rule["sensor"] = sensor
+        rules.append(rule)
+    (group,) = rules[0]["groups"]
+    np.testing.assert_allclose(
+        np.array(group["curve"]) * 1000, expected_curve_kw, atol=1e-6
+    )
+    reference = float(rules[0]["reference"])
+    for deviation in np.linspace(-0.030, 0.010, 801):
+        setpoints = _in_series_with_group_curves(rules, float(deviation))
+        site_flow = reference + deviation + sum(setpoints)
+        if sum(setpoints) < 0.0174 - 1e-9:
+            assert site_flow >= -0.010 - 1e-9, (deviation, site_flow, setpoints)
+
+
 def test_an_inflexible_load_behind_a_feeder_is_served_as_its_member(app, db):
     """A 1 kW base load joins a feeder's group through its own flex-model entry, as the battery does, and is served among the feeder's members.
 

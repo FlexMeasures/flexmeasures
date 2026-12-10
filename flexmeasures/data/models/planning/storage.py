@@ -6361,6 +6361,7 @@ class StorageScheduler(MetaStorageScheduler):
                             p = float(ems_schedule[d].iloc[t])
                             limit = p + (soft_high if side > 0 else soft_low)
                             moved_kinks = []
+                            matched = False
                             for kink in kinks:
                                 if (
                                     len(kink) > 2
@@ -6368,9 +6369,10 @@ class StorageScheduler(MetaStorageScheduler):
                                     and abs(kink[0] - limit) <= tolerance
                                 ):
                                     moved_kinks.append((p, kink[1]))
+                                    matched = True
                                 else:
                                     moved_kinks.append(kink[:2])
-                            if moved_kinks != [kink[:2] for kink in kinks]:
+                            if matched:
                                 # Only a side with a breach-priced limit of this group has a breach to pay.
                                 curve = build(device_kinks=moved_kinks)
                         penalty_cache[key] = curve
