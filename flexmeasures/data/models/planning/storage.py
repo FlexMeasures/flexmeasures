@@ -6250,14 +6250,18 @@ class StorageScheduler(MetaStorageScheduler):
         device_commodity: dict,
         ems_schedule: list[pd.Series],
         n: int,
-        points: int = 801,
+        tolerance: float = 1e-9,
     ) -> None:
         """Add to each group with a breach-priced limit a curve of how far its flow pays to deviate, per deviation of the uncontrolled power, as ``[deviation, group deviation]`` pairs (MW).
 
         The client keeps such a group within its breach-priced range, unless the curve takes it further at the deviation it sees (up to the hard range):
         then breaching the group's limit costs less than what the connection would cost otherwise, so the group gives way.
         The curve walks the chain with each device's curve counting its groups' breach-priced kinks, and sums the moves of the group's members.
-        Sampled on a grid and thinned to the points where its slope changes; a jump becomes a steep step one grid step wide.
+        The curve is exact: every device's curve is piecewise linear in the residual deviation it sees, so the walk is piecewise linear in the deviation,
+        and its breakpoints are found device by device, in chain order:
+        where the residual a device sees crosses a point of its curves, where a member's cap starts or stops binding, and where the group meets its hard range.
+        Between two breakpoints the walk is linear, so it is evaluated inside each piece and extended to the piece's ends;
+        where the two sides of a breakpoint differ, the curve jumps there (a repeated deviation, as in a device's curve).
         """
         by_device = {entry["_device"]: entry for entry in entries}
         for entry in entries:
@@ -6288,16 +6292,24 @@ class StorageScheduler(MetaStorageScheduler):
                                 + max(abs(x) for x in curve[0])
                             )
                     span = max(span, 1e-6)
-                    grid = np.linspace(-span, span, points)
                     member_sensors = set(group["members"])
                     soft_low, soft_high = group["range"]
-                    moves = np.zeros(points)
-                    for i, x in enumerate(grid):
+                    hard_low, hard_high = group["hard-range"]
+
+                    def walk(x: float, stage: int | None = None) -> list[float]:
+                        """Walk the chain at deviation ``x``.
+
+                        With a ``stage``, stop at that device of the chain and return what decides its move:
+                        first the residual it sees, then (for a member) the quantities whose sign change makes its cap start or stop binding.
+                        Without one, return the members' summed move.
+                        """
                         residual = float(x)
                         moved = 0.0
-                        for d in chain:
+                        for k, d in enumerate(chain):
                             curve = curve_of(d)
                             if curve is None:
+                                if k == stage:
+                                    return [residual]
                                 continue
                             p = float(ems_schedule[d].iloc[t])
                             move = evaluate_curve(list(zip(*curve)), residual) - p
@@ -6315,24 +6327,101 @@ class StorageScheduler(MetaStorageScheduler):
                                 down = min(soft_low - moved, 0.0) + min(
                                     soft_move - soft_low, 0.0
                                 )
+                                if k == stage:
+                                    return [
+                                        residual,
+                                        soft_high - moved,
+                                        soft_move - soft_high,
+                                        soft_low - moved,
+                                        soft_move - soft_low,
+                                        move - up,
+                                        move - down,
+                                    ]
                                 move = min(max(move, down), up)
                                 moved += move
+                            elif k == stage:
+                                return [residual]
                             residual += move
-                        moves[i] = moved
-                    # Never past the group's hard range, so that the curve's span is all a client needs of it (the hard range itself is not served).
-                    hard_low, hard_high = group["hard-range"]
-                    moves = np.clip(moves, hard_low, hard_high)
-                    # Thin to the points where the slope changes.
-                    keep = [0]
-                    for i in range(1, points - 1):
-                        slope_in = (moves[i] - moves[keep[-1]]) / (
-                            grid[i] - grid[keep[-1]]
+                        return [moved]
+
+                    def ends(a: float, b: float, stage: int | None = None):
+                        """The walk's quantities at both ends of a piece ``(a, b)`` on which it is linear, as the limits from inside the piece."""
+                        v1 = walk(a + (b - a) / 3, stage)
+                        v2 = walk(a + 2 * (b - a) / 3, stage)
+                        return (
+                            [2 * u1 - u2 for u1, u2 in zip(v1, v2)],
+                            [2 * u2 - u1 for u1, u2 in zip(v1, v2)],
                         )
-                        slope_out = (moves[i + 1] - moves[i]) / (grid[i + 1] - grid[i])
-                        if abs(slope_in - slope_out) > 1e-6:
-                            keep.append(i)
-                    keep.append(points - 1)
-                    curve = [[float(grid[i]), float(moves[i])] for i in keep]
+
+                    def split(
+                        xs: list[float], stage: int | None, levels_of
+                    ) -> list[float]:
+                        """Add to the breakpoints ``xs`` where a quantity of the walk crosses one of its levels inside a piece."""
+                        found = []
+                        for a, b in zip(xs, xs[1:]):
+                            at_a, at_b = ends(a, b, stage)
+                            for i, (va, vb) in enumerate(zip(at_a, at_b)):
+                                if vb == va:
+                                    continue
+                                for level in levels_of(i):
+                                    if min(va, vb) < level < max(va, vb):
+                                        found.append(
+                                            a + (level - va) / (vb - va) * (b - a)
+                                        )
+                        # Float noise must not split a breakpoint in two.
+                        merged = []
+                        for x in sorted(xs + found):
+                            if not merged or x - merged[-1] > 1e-12:
+                                merged.append(x)
+                        merged[-1] = xs[-1]
+                        return merged
+
+                    xs = [-span, span]
+                    for k, d in enumerate(chain):
+                        curve = curve_of(d)
+                        if curve is None:
+                            continue
+                        curve_points = set(curve[0])
+                        soft_curve = curve_of(d, soft=True)
+                        if soft_curve is not None:
+                            curve_points |= set(soft_curve[0])
+                        # Where the device's residual crosses a point of its curves,
+                        xs = split(
+                            xs, k, lambda i: sorted(curve_points) if i == 0 else []
+                        )
+                        # and where a member's cap starts or stops binding.
+                        if by_device[d]["sensor"] in member_sensors:
+                            xs = split(xs, k, lambda i: [0.0] if i > 0 else [])
+                    # Never past the group's hard range, so that the curve's span is all a client needs of it (the hard range itself is not served).
+                    xs = split(xs, None, lambda i: [hard_low, hard_high])
+                    # Each breakpoint gets the walk's limits from either side: one point, or two at a jump.
+                    pieces = [ends(a, b) for a, b in zip(xs, xs[1:])]
+                    points = [[xs[0], pieces[0][0][0]]]
+                    for i in range(1, len(xs) - 1):
+                        left, right = pieces[i - 1][1][0], pieces[i][0][0]
+                        if abs(left - right) > tolerance:
+                            points += [[xs[i], left], [xs[i], right]]
+                        else:
+                            points.append([xs[i], right])
+                    points.append([xs[-1], pieces[-1][1][0]])
+                    points = [
+                        [float(x), float(min(max(move, hard_low), hard_high)) + 0.0]
+                        for x, move in points
+                    ]
+                    # Thin to the points where the slope changes, keeping both points of a jump.
+                    curve = [points[0]]
+                    for i in range(1, len(points) - 1):
+                        (x0, y0), (x1, y1), (x2, y2) = (
+                            curve[-1],
+                            points[i],
+                            points[i + 1],
+                        )
+                        if x1 == x0 or x2 == x1:
+                            curve.append(points[i])
+                            continue
+                        if abs((y1 - y0) / (x1 - x0) - (y2 - y1) / (x2 - x1)) > 1e-6:
+                            curve.append(points[i])
+                    curve.append(points[-1])
                     # The same group of every member in this slot gets the same curve.
                     for other in entries:
                         for g in other["data"]["groups"].iloc[t] or []:

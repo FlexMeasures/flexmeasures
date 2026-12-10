@@ -641,7 +641,7 @@ as ``[deviation, group deviation]`` pairs (read like a device's curve).
 The client keeps the group within its range, widened as far as the curve goes at the deviation it sees:
 the group gives way where breaching its limit costs less than what the connection would cost otherwise (an export the site cannot take, say), and holds elsewhere.
 The curve never goes past the group's hard ``power-capacity``, so it holds all a client needs of it.
-The curve counts each device's value of energy and the breach price, and walks the chain as the client does; it is sampled finely, so a jump shows as a steep step.
+The curve counts each device's value of energy and the breach price, and walks the chain as the client does; it is exact, with a point wherever the chain has a kink, and a repeated deviation where it jumps.
 For example, the same charger and battery behind a feeder with a physical ``power-capacity`` of 100 kW and a breach-priced ``consumption-capacity`` of 6 kW,
 at a site with a hard export limit of 10 kW, get
 
@@ -652,12 +652,11 @@ at a site with a hard export limit of 10 kW, get
         "members": [{"sensor": 3}, {"sensor": 4}],
         "reference": 4.5,
         "range": [-104.5, 1.5],
-        "curve": [[-88.5, 10.0], [-27.66, 10.0], [-27.44, 9.93], [-19.03, 1.53], [-18.81, 1.5],
-                  [-1.55, 1.5], [-1.33, 1.33], [9.29, -9.29], [9.51, -9.5], [88.5, -9.5]]
+        "curve": [[-88.5, 10.0], [-27.5, 10.0], [-19.0, 1.5], [-1.5, 1.5], [9.5, -9.5], [88.5, -9.5]]
     }
 
 The range's low side is the 100 kW physical capacity, as the feeder has no breach-priced production capacity, and its high side the 6 kW breach-priced one.
-The feeder holds at 6 kW (1.5 kW over its plan) until the deviation passes about −18.8 kW, beyond which the export limit would be breached otherwise,
+The feeder holds at 6 kW (1.5 kW over its plan) until the deviation passes −19 kW, beyond which the export limit would be breached otherwise,
 and then gives way, up to what its members can take (10 kW over its plan); towards positive deviations the curve stays within the range, so it changes nothing there.
 The group curve widens the range only for a deviation of the uncontrolled power, as only that lies on its axis:
 a surprise of a flexible device has to fit within the range as served, so for that, the client holds the group at a breach-priced limit, even where breaching it would pay.

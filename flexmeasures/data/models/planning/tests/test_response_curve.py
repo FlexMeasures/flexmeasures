@@ -968,6 +968,74 @@ def test_a_breach_priced_group_gets_a_curve_and_gives_way_only_where_that_pays(
         assert capped == pytest.approx(0.003, abs=1e-9)
 
 
+def test_a_group_curve_has_its_kinks_exactly_where_the_chain_has_them(app, db):
+    """The group curve is exact, not sampled: its kinks lie exactly where the chain's do.
+
+    A 10 kW battery behind a feeder with a breach-priced 3 kW consumption limit stores the 2 kW surplus sun, behind a 1 kW connection (the breach-cheaper case above).
+    The feeder gives way to all sun the connection cannot export, until the battery is full at a deviation of -9 kW.
+    A client following the curve then keeps the site within its 1 kW export limit at every deviation the battery still has room for, also just before it is full,
+    where a curve sampled on a grid cut the corner and let the site go past its hard limit.
+    """
+    from flexmeasures.data.models.planning.tests.test_reaction import (
+        _battery_flex_model,
+        _build_site,
+        _compute_reaction,
+    )
+    from flexmeasures.data.models.planning.utils import evaluate_curve
+
+    site, battery_power, load_sensor, price_fields, end = _build_site(
+        db,
+        site_name="Response curve (exact group curve)",
+        consumption_prices=[60, 50],
+        production_prices=[5, 5],
+        load_kw=[-2, 0.5],
+        n_hours=2,
+    )
+    feeder = _feeder(db, site)
+    rule = _compute_reaction(
+        site,
+        battery_power,
+        load_sensor,
+        price_fields,
+        end,
+        site_power_capacity="1 kW",
+        flex_model=[
+            _battery_flex_model(
+                battery_power,
+                group={"sensor": feeder.id},
+                **{"soc-at-start": "0 MWh", "power-capacity": "10 kW"},
+            ),
+            {
+                "sensor": feeder.id,
+                "power-capacity": "100 kW",
+                "consumption-capacity": "3 kW",
+            },
+        ],
+    )[battery_power.id]["data"].iloc[0]
+    (group,) = rule["groups"]
+    # The kinks of the chain: the battery is full at -9 kW, and the feeder starts to give way at -0.5 kW.
+    deviations = [point[0] for point in group["curve"]]
+    for kink in (-0.009, -0.0005):
+        assert any(abs(deviation - kink) <= 1e-12 for deviation in deviations), (
+            kink,
+            group["curve"],
+        )
+    reference = float(rule["reference"])
+    for deviation in np.linspace(-0.012, 0, 241):
+        setpoint = evaluate(rule["curve"], deviation)
+        _, high = _group_room(group, deviation)
+        capped = min(setpoint, rule["p"] + high)
+        site_flow = reference + deviation + capped
+        if capped < 0.010 - 1e-9:
+            # The battery has room left, so the site keeps within its 1 kW export limit.
+            assert site_flow >= -0.001 - 1e-9, (deviation, site_flow, capped)
+        # And the curve says exactly how far the feeder gives way: all the sun the connection cannot export, up to a full battery.
+        expected = min(max(-deviation - 0.0005, 0.0), 0.010 - rule["p"])
+        assert evaluate_curve(group["curve"], deviation) == pytest.approx(
+            expected, abs=1e-9
+        ), deviation
+
+
 def test_an_inflexible_load_behind_a_feeder_is_served_as_its_member(app, db):
     """A 1 kW base load joins a feeder's group through its own flex-model entry, as the battery does, and is served among the feeder's members.
 
