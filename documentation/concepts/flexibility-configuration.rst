@@ -676,6 +676,9 @@ But a curtailable PV panel that fails to curtail, inside or outside the group, i
 the client holds the group at its breach-priced limit rather than let its batteries take the extra sun, so the site can go past its hard export limit, by up to the surprise.
 A client that counts a deviation it cannot control (a PV panel not curtailing, a battery found full) as uncontrolled power when it reads the curves would avoid this;
 FlexMeasures may serve something for that later.
+The group's ``range`` and ``curve`` come with the reaction object of each of its members, rather than with a schedule of the group itself:
+a group referenced by its ``asset`` has no power sensor, so no schedule of its own, and the client caps each member by the group as it walks the chain,
+so it finds what it needs with the device it is setting, in the one response it already reads for it.
 Against the cost of these commitments stands what the energy is worth to the device itself, its marginal value:
 a device without a stock, such as a PV panel, values its power at nothing, as the plan does;
 a device with a stock values a kWh more (or less) by the best trade the plan leaves it with another slot, such as charging less later, or discharging more later,
