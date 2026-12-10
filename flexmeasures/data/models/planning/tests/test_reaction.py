@@ -25,7 +25,7 @@ import pytest
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
 from flexmeasures.data.models.planning.storage import StorageScheduler
-from flexmeasures.data.models.planning.utils import initialize_index
+from flexmeasures.data.models.planning.utils import evaluate_curve, initialize_index
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
 from flexmeasures.data.services.utils import get_or_create_model
 
@@ -2191,3 +2191,68 @@ def test_peak_breach_hold_needs_a_tie_a_peak_price_and_a_traded_peak():
     np.testing.assert_array_equal(
         capacity_kink([8.0, 7.0, 6.0], 1.0, some, some), [np.nan] * 3
     )
+
+
+@pytest.mark.parametrize(
+    "load_kw, pump_kw, capacity_kw",
+    [(7, 3, 10), (500, 250, 750)],
+    ids=["3 kW", "250 kW"],
+)
+def test_hard_site_capacity_is_a_constraint_not_a_price(
+    app, db, load_kw, pump_kw, capacity_kw
+):
+    """An on/off heat pump planned on, with a hard state-of-charge target and the site at its hard import capacity, switches off as soon as the uncontrolled load rises.
+
+    One hourly slot of two (powers in kW, consumption positive): the pump (0 or ``pump_kw``) must reach its target by the end of the second hour,
+    and import is dearer then, so it runs in the first hour, where the uncontrolled load fills the rest of the hard ``capacity_kw``.
+    The hard target makes the energy worth a lot to the pump, but no price for it may take the connection past a hard capacity:
+    the curve jumps off at exactly zero deviation, and with any rise of the load the connection stays within the capacity.
+    """
+    site, pump, load, price_fields, end = _build_site(
+        db,
+        site_name=f"Reaction site (on/off pump at a hard capacity of {capacity_kw} kW)",
+        consumption_prices=[10, 100],
+        production_prices=[5, 5],
+        load_kw=load_kw,
+        n_hours=2,
+    )
+    flex_model = _battery_flex_model(
+        pump,
+        **{
+            "power-capacity": f"{pump_kw} kW",
+            "soc-at-start": "0 MWh",
+            "soc-max": f"{pump_kw / 1000} MWh",
+            "soc-targets": [
+                {
+                    "datetime": (START + 2 * RESOLUTION).isoformat(),
+                    "value": f"{pump_kw / 1000} MWh",
+                }
+            ],
+            "operation-modes": [
+                {"consumption-range": ["0 kW", "0 kW"]},
+                {"consumption-range": [f"{pump_kw} kW", f"{pump_kw} kW"]},
+            ],
+        },
+    )
+    row = _compute_reaction(
+        site,
+        pump,
+        load,
+        price_fields,
+        end,
+        site_power_capacity=f"{capacity_kw} kW",
+        flex_model=[flex_model],
+    )[pump.id]["data"].iloc[0]
+    assert row["p"] == pytest.approx(pump_kw / 1000, abs=TOLERANCE)
+    deviations, powers = row["curve"]
+    curve = [[float(d), float(s)] for d, s in zip(deviations, powers)]
+    jumps = [
+        d0
+        for (d0, s0), (d1, s1) in zip(curve, curve[1:])
+        if d0 == d1 and s0 == pytest.approx(pump_kw / 1000) and s1 == 0
+    ]
+    assert jumps == [pytest.approx(0, abs=1e-9)], curve
+    for rise_kw in (0.001, 0.01, 1):
+        setpoint = evaluate_curve(curve, rise_kw / 1000)
+        assert setpoint == 0
+        assert row["reference"] + rise_kw / 1000 + setpoint <= capacity_kw / 1000

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import operator
 import re
 from collections.abc import Iterable
@@ -4121,6 +4122,8 @@ class StorageScheduler(MetaStorageScheduler):
         and the kinks of commitments on a group of devices the device belongs to (a soft intermediate constraint, or a custom commitment scoped to some devices), as ``device_kinks`` in the device's own power.
         A deviation of the uncontrolled power moves the connection, but not a group of devices: the group's flow only moves with the device itself (the other devices are taken to keep their plans).
         Among powers of equal cost, the one nearest the plan wins, so a deviation between the kinks around the plan passes.
+        A hard site capacity (a kink at :attr:`HARD_KINK_PRICE`) is a constraint, not a price: no setpoint takes the connection (after the later devices in the chain) past it where another setpoint keeps it within,
+        however much the device values its energy; where none can, the setpoint that crosses it least wins.
         So, at a hard capacity, a device jumps to its next mode exactly where its current mode's top (or bottom) stops keeping the connection within it;
         at a breach-priced one, where the breach costs as much as over-absorbing past another kink; on the price kink, halfway across the hole.
 
@@ -4147,6 +4150,29 @@ class StorageScheduler(MetaStorageScheduler):
                                           Without them, the other devices are taken to keep their plans.
         :returns:                         The breakpoints, as a list of deviations (ascending) and a list of powers (MW).
         """
+        # The hard site capacities, as the highest and lowest connection power they allow, before the kinks at the plan are replaced below.
+        hard_max = min(
+            (
+                kink[0]
+                for kink in kinks
+                if kink[1] >= StorageScheduler.HARD_KINK_PRICE
+                and len(kink) > 2
+                and kink[2] > 0
+                and np.isfinite(kink[0])
+            ),
+            default=np.inf,
+        )
+        hard_min = max(
+            (
+                kink[0]
+                for kink in kinks
+                if kink[1] >= StorageScheduler.HARD_KINK_PRICE
+                and len(kink) > 2
+                and kink[2] < 0
+                and np.isfinite(kink[0])
+            ),
+            default=-np.inf,
+        )
         if energy_value is not None:
             slope_below, slope_above, value_up, value_down = energy_value
             # A reference price between the connection's slopes at the plan, as near the device's values as that allows, keeps the numbers small.
@@ -4179,6 +4205,32 @@ class StorageScheduler(MetaStorageScheduler):
                 reference_price,
                 tolerance,
             )
+        # Per combination of the later devices' ranges (in the order of :func:`chain_costs`), how far they can move the connection down and up from their plans.
+        room_down = [0.0]
+        room_up = [0.0]
+        if chain is not None:
+            combinations = list(
+                itertools.product(*[device["ranges"] for device in downstream])
+            )
+            room_down = [
+                sum(
+                    lo - device["p"] for (lo, _), device in zip(combination, downstream)
+                )
+                for combination in combinations
+            ] or [0.0]
+            room_up = [
+                sum(
+                    hi - device["p"] for (_, hi), device in zip(combination, downstream)
+                )
+                for combination in combinations
+            ] or [0.0]
+
+        def hard_breach(z: np.ndarray, c: int) -> np.ndarray:
+            """How far the connection power (after the later devices of combination ``c`` move as far as they can) crosses a hard site capacity."""
+            return np.maximum(z + room_down[c] - hard_max, 0.0) + np.maximum(
+                hard_min - (z + room_up[c]), 0.0
+            )
+
         # The options per range (and, with later devices, per combination of their ranges), and the range each belongs to.
         keys = [
             (i, c)
@@ -4242,23 +4294,30 @@ class StorageScheduler(MetaStorageScheduler):
                         [kink[0] for kink in kinks]
                         if chain is None
                         else list(chain[c].xs)
-                    ),
+                    )
+                    + [
+                        limit
+                        for limit in (hard_max - room_down[c], hard_min - room_up[c])
+                        if np.isfinite(limit)
+                    ],
                     dtype=float,
                 )
             )
 
         def options_many(
             deviations: np.ndarray,
-        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-            """Per deviation and per range (and combination of the later devices' ranges), its best power, that power's cost, and its tie-break, as arrays ``(cost, tie, power)`` of shape (deviations, keys).
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            """Per deviation and per range (and combination of the later devices' ranges), its best power, that power's cost, its tie-break and its breach of a hard site capacity, as arrays ``(cost, tie, power, breach)`` of shape (deviations, keys).
 
-            The cost is convex and piecewise linear in the device's power, so its minimum within a range lies at a range end, at a kink, or (where it is flat) nearest the plan.
-            Costs within 1e-9 of each other count as equal.
+            The best power crosses a hard site capacity least; among those, the cost is convex and piecewise linear in the device's power,
+            so its minimum within a range lies at a range end, at a kink, at a hard capacity, or (where it is flat) nearest the plan.
+            Costs within 1e-9 of each other count as equal, and so do breaches within the tolerance.
             """
             x = np.asarray(deviations, dtype=float)[:, None] + offset
             costs = np.empty((x.shape[0], len(keys)))
             ties = np.empty_like(costs)
             powers = np.empty_like(costs)
+            breaches = np.empty_like(costs)
             rows = np.arange(x.shape[0])
             for key, (i, c) in enumerate(keys):
                 lo, hi = ranges[i]
@@ -4288,15 +4347,23 @@ class StorageScheduler(MetaStorageScheduler):
                         + tilt_down * np.minimum(power - p, 0.0)
                     )
                 tie = np.abs(power - p)
+                breach = hard_breach(x + power, c)
+                least = np.min(breach, axis=1, keepdims=True)
+                cost = np.where(breach <= least + tolerance, cost, np.inf)
                 lowest = np.min(cost, axis=1, keepdims=True)
                 j = np.argmin(np.where(cost <= lowest + 1e-9, tie, np.inf), axis=1)
                 costs[:, key] = cost[rows, j]
                 ties[:, key] = tie[rows, j]
                 powers[:, key] = power[rows, j]
-            return costs, ties, powers
+                breaches[:, key] = breach[rows, j]
+            return costs, ties, powers, breaches
 
-        def best_keys(costs: np.ndarray, ties: np.ndarray) -> np.ndarray:
-            """Per deviation, the key with the lowest cost, and among costs within 1e-9 of it the lowest tie-break (the first on a tie)."""
+        def best_keys(
+            costs: np.ndarray, ties: np.ndarray, breaches: np.ndarray
+        ) -> np.ndarray:
+            """Per deviation, among the keys that cross a hard site capacity least, the one with the lowest cost, and among costs within 1e-9 of it the lowest tie-break (the first on a tie)."""
+            least = np.min(breaches, axis=1, keepdims=True)
+            costs = np.where(breaches <= least + tolerance, costs, np.inf)
             lowest = np.min(costs, axis=1, keepdims=True)
             return np.argmin(np.where(costs <= lowest + 1e-9, ties, np.inf), axis=1)
 
@@ -4307,6 +4374,13 @@ class StorageScheduler(MetaStorageScheduler):
             positions = sorted(
                 {b for cost in chain for b in cost.xs} | {planned_connection_power}
             )
+        # Where a range's best power starts to cross a hard site capacity (after the later devices move as far as they can).
+        positions += [
+            limit
+            for c in range(len(room_down))
+            for limit in (hard_max - room_down[c], hard_min - room_up[c])
+            if np.isfinite(limit)
+        ]
         candidates = {0.0}
         for position in positions:
             for value in (
@@ -4324,22 +4398,25 @@ class StorageScheduler(MetaStorageScheduler):
         if intervals and len(keys) > 1:
             starts = np.array([d0 for d0, _ in intervals])
             ends = np.array([d1 for _, d1 in intervals])
-            c0, _, _ = options_many(starts + 1e-9 * span)
-            c1, _, _ = options_many(ends - 1e-9 * span)
-            for a in range(len(keys)):
-                for b in range(a + 1, len(keys)):
-                    f0 = c0[:, a] - c0[:, b]
-                    f1 = c1[:, a] - c1[:, b]
-                    crossing = f0 * f1 < 0
-                    if crossing.any():
-                        points.update(
-                            (
-                                starts[crossing]
-                                + (ends[crossing] - starts[crossing])
-                                * f0[crossing]
-                                / (f0[crossing] - f1[crossing])
-                            ).tolist()
-                        )
+            c0, _, _, b0 = options_many(starts + 1e-9 * span)
+            c1, _, _, b1 = options_many(ends - 1e-9 * span)
+            # Where two ranges' costs cross, and where two ranges that both cross a hard site capacity cross it equally far.
+            for v0, v1 in ((c0, c1), (b0, b1)):
+                for a in range(len(keys)):
+                    for b in range(a + 1, len(keys)):
+                        with np.errstate(invalid="ignore"):
+                            f0 = v0[:, a] - v0[:, b]
+                            f1 = v1[:, a] - v1[:, b]
+                            crossing = np.isfinite(f0) & np.isfinite(f1) & (f0 * f1 < 0)
+                        if crossing.any():
+                            points.update(
+                                (
+                                    starts[crossing]
+                                    + (ends[crossing] - starts[crossing])
+                                    * f0[crossing]
+                                    / (f0[crossing] - f1[crossing])
+                                ).tolist()
+                            )
         points = sorted(points)
 
         deviations: list[float] = []
@@ -4349,10 +4426,10 @@ class StorageScheduler(MetaStorageScheduler):
         ]
         lefts = np.array([d0 for d0, _ in segments])
         rights = np.array([d1 for _, d1 in segments])
-        mid_costs, mid_ties, _ = options_many(0.5 * (lefts + rights))
-        chosen = best_keys(mid_costs, mid_ties)
-        _, _, powers_a = options_many(lefts + 0.25 * (rights - lefts))
-        _, _, powers_b = options_many(lefts + 0.75 * (rights - lefts))
+        mid_costs, mid_ties, _, mid_breaches = options_many(0.5 * (lefts + rights))
+        chosen = best_keys(mid_costs, mid_ties, mid_breaches)
+        _, _, powers_a, _ = options_many(lefts + 0.25 * (rights - lefts))
+        _, _, powers_b, _ = options_many(lefts + 0.75 * (rights - lefts))
         for k, (d0, d1) in enumerate(segments):
             i = int(chosen[k])
             # The chosen range's power is linear within the segment; extend it to both ends from two inner points, as right at an end its best power may tie with another.

@@ -591,8 +591,9 @@ and lets the deviation pass between them.
 
     A battery's curve ``[[-7.5, 5], [-2.5, 0], [9.5, 0], [14.5, -5]]``: absorb, let pass, absorb.
 
-For each deviation, the setpoint is the power, among the device's ranges, that minimises the cost of every commitment the device moves, with every kink at once.
-At the connection, these are the price kink (the consumption price less the production price), hard site capacities, breach-priced ones (their breach price),
+For each deviation, the setpoint is the power, among the device's ranges, that minimises the cost of every commitment the device moves, with every kink at once,
+without taking the connection past a hard site capacity: that is a constraint, not a price, so no value the device puts on its energy outweighs it (where no power keeps the connection within it, the one that crosses it least wins).
+At the connection, the commitments are the price kink (the consumption price less the production price), breach-priced site capacities (their breach price),
 and custom commitments in the flex-context's ``commitments`` (their up price less their down price, at their baseline), such as a stepped tariff.
 Custom commitments scoped to some devices count too, taking the other devices they cover to keep their plans.
 The capacities of a group of devices the device belongs to (see :ref:`intermediate_power_constraints`) are not in the curve:
