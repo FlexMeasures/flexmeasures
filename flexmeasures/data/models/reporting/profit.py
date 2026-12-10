@@ -14,6 +14,7 @@ from flexmeasures.data.schemas.reporting.profit import (
     ProfitOrLossReporterParametersSchema,
 )
 from flexmeasures.data.models.time_series import Sensor
+from flexmeasures.data.schemas.sensors import SensorReference
 from flexmeasures.utils.time_utils import server_now, to_calendar_offset
 from flexmeasures.data.queries.utils import simplify_index
 from flexmeasures.utils.unit_utils import ur, determine_stock_unit, is_currency_unit
@@ -59,6 +60,11 @@ class ProfitOrLossReporter(Reporter):
             self._config.get("production_price_sensor"),
         )
 
+    def _price_reference(self, field: str) -> SensorReference:
+        """The price reference loaded for a config field, also for a config passed deserialized with a sensor there."""
+        price = self._config.get(field)
+        return SensorReference(sensor=price) if isinstance(price, Sensor) else price
+
     def _compute_report(
         self,
         start: datetime,
@@ -79,8 +85,12 @@ class ProfitOrLossReporter(Reporter):
                             It is used to filter input, and to assign a recording time to output.
         """
 
-        production_price_sensor: Sensor = self._config.get("production_price_sensor")
-        consumption_price_sensor: Sensor = self._config.get("consumption_price_sensor")
+        production_price_sensor: Sensor = self._price_reference(
+            "production_price_sensor"
+        ).sensor
+        consumption_price_sensor: Sensor = self._price_reference(
+            "consumption_price_sensor"
+        ).sensor
         loss_is_positive: bool = self._config.get("loss_is_positive", False)
 
         input_sensor: Sensor = input[0]["sensor"]  # power or energy sensor

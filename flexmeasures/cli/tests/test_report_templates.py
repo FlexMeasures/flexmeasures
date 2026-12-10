@@ -67,7 +67,7 @@ def test_energy_costs_template_validates(app, fresh_db, setup_dummy_asset_fresh_
     reporter_class = app.data_generators["reporter"][template["reporter"]]
 
     # the config loads cleanly, once the price sensor placeholder is filled in
-    config = {**template["config"], "consumption-price-sensor": price_sensor.id}
+    config = {**template["config"], "consumption-price": {"sensor": price_sensor.id}}
     assert find_placeholders(config) == []
     reporter_class._config_schema.load(config)
 
@@ -127,7 +127,7 @@ def test_energy_costs_template_computes_the_costs_of_a_kw_sensor(
     )
     fresh_db.session.commit()
 
-    config = {**template["config"], "consumption-price-sensor": price_sensor.id}
+    config = {**template["config"], "consumption-price": {"sensor": price_sensor.id}}
     report = ProfitOrLossReporter(config=config).compute(
         parameters={
             "input": [{"sensor": power_sensor.id}],
@@ -714,7 +714,7 @@ def test_report_template_placeholders_must_be_filled(
     result = runner.invoke(add_report, ["--template", "energy-costs"])
     assert result.exit_code != 0
     assert "FILL_IN" in result.output
-    assert "config: consumption-price-sensor" in result.output
+    assert "config: consumption-price.sensor" in result.output
 
     # unknown templates are rejected, listing the available ones
     result = runner.invoke(
@@ -804,13 +804,16 @@ def test_add_report_template_rejects_non_mapping_override(
     "config",
     [
         {"consumption_price_sensor": "PRICE"},
-        {"consumption-price-sensor": "PRICE", "loss_is_positive": False},
+        {"consumption-price-sensor": "PRICE"},
+        {"consumption-price": "PRICE"},
+        {"consumption-price": {"sensor": "PRICE"}, "loss_is_positive": False},
     ],
+    ids=["oldest spelling", "older spelling", "bare ID", "legacy loss-is-positive"],
 )
 def test_add_report_template_takes_an_override_in_its_legacy_spelling(
     app, fresh_db, setup_dummy_asset_fresh_db, tmp_path, config
 ):
-    """A config field given in its snake_case spelling replaces the template's kebab-case field, rather than meeting it."""
+    """A config field given in a legacy spelling replaces the template's field, rather than meeting it."""
     from flexmeasures.cli.data_add import add_report
 
     asset = fresh_db.session.get(GenericAsset, setup_dummy_asset_fresh_db)
@@ -824,7 +827,7 @@ def test_add_report_template_takes_an_override_in_its_legacy_spelling(
     )
     fresh_db.session.add_all([price, power, costs])
     fresh_db.session.commit()
-    config = {k: (price.id if v == "PRICE" else v) for k, v in config.items()}
+    config = yaml.safe_load(yaml.dump(config).replace("PRICE", str(price.id)))
     (tmp_path / "config.yml").write_text(yaml.dump(config))
     (tmp_path / "parameters.yml").write_text(
         yaml.dump({"input": [{"sensor": power.id}], "output": [{"sensor": costs.id}]})

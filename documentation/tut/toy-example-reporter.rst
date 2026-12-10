@@ -91,7 +91,9 @@ That's because reporters belong to a bigger category of classes that also contai
      12  FlexMeasures             ProfitOrLossReporter             {
                                                                        "data_generator": {
                                                                            "config": {
-                                                                               "consumption-price-sensor": 7,
+                                                                               "consumption-price": {
+                                                                                   "sensor": 7
+                                                                               },
                                                                                "loss-is-positive": true
                                                                            }
                                                                        }

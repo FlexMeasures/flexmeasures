@@ -30,17 +30,22 @@ SNAKE_CASE_SPELLING = {
     "df-input": "df_input",
     "df-output": "df_output",
     "skip-if-empty": "skip_if_empty",
-    "consumption-price-sensor": "consumption_price_sensor",
-    "production-price-sensor": "production_price_sensor",
+    "consumption-price": "consumption_price_sensor",
+    "production-price": "production_price_sensor",
     "loss-is-positive": "loss_is_positive",
 }
+
+# The ProfitOrLossReporter's prices, which were stored as a bare sensor ID up to v1.1, rather than as a sensor reference.
+PRICES = ("consumption-price", "production-price")
 
 
 def _in_snake_case(obj):
     """The same config, spelled as it was stored up to v1.1."""
     if isinstance(obj, dict):
         return {
-            SNAKE_CASE_SPELLING.get(key, key): _in_snake_case(value)
+            SNAKE_CASE_SPELLING.get(key, key): (
+                value["sensor"] if key in PRICES else _in_snake_case(value)
+            )
             for key, value in obj.items()
         }
     if isinstance(obj, list):
@@ -83,8 +88,8 @@ def _profit_reporter(db) -> ProfitOrLossReporter:
     ).scalar_one()
     return ProfitOrLossReporter(
         config={
-            "consumption-price-sensor": epex_da.id,
-            "production-price-sensor": epex_da_production.id,
+            "consumption-price": {"sensor": epex_da.id},
+            "production-price": {"sensor": epex_da_production.id},
             "loss-is-positive": True,
         }
     )
@@ -104,6 +109,12 @@ def test_a_reporter_keeps_its_data_source_across_the_migration(
     attributes = reporter.get_data_source_attributes()
     snake_case_attributes = _in_snake_case(attributes)
     assert snake_case_attributes != attributes, "Nothing to migrate in this config."
+    if reporter_name == "ProfitOrLossReporter":
+        assert snake_case_attributes["data_generator"]["config"] == {
+            "consumption_price_sensor": reporter.input_sensors[0].id,
+            "production_price_sensor": reporter.input_sensors[1].id,
+            "loss_is_positive": True,
+        }
 
     # The data source this reporter recorded under up to v1.1.
     old_source = get_or_create_source(
@@ -115,8 +126,13 @@ def test_a_reporter_keeps_its_data_source_across_the_migration(
     migration.upgrade()
     db.session.expire_all()
 
+    # The reporter finds its source again: the migrated config has the hash of a freshly dumped one.
     assert make_reporter().data_source.id == old_source.id
-    assert db.session.get(DataSource, old_source.id).attributes == attributes
+    migrated_source = db.session.get(DataSource, old_source.id)
+    assert migrated_source.attributes == attributes
+    assert migrated_source.attributes_hash == DataSource.hash_attributes(
+        make_reporter().get_data_source_attributes()
+    )
 
     migration.downgrade()
     db.session.expire_all()

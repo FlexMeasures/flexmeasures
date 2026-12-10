@@ -94,11 +94,11 @@ def test_sensor_placeholders_say_which_sensors_fit():
 
 
 def test_a_sensor_in_the_config_is_a_sensor_placeholder():
-    """The price sensor of the energy-costs template sits in the reporter config, under a key of its own."""
+    """The price sensor of the energy-costs template sits in the reporter config, in a sensor reference, and is labelled by the key of that reference."""
     placeholders = describe_placeholders(get_report_template("energy-costs"))
 
     assert {(p["section"], p["path"], p["kind"], p["label"]) for p in placeholders} == {
-        ("config", "consumption-price-sensor", "sensor", "Consumption price sensor"),
+        ("config", "consumption-price.sensor", "sensor", "Consumption price sensor"),
         ("parameters", "input[0].sensor", "sensor", "Input sensor"),
         ("parameters", "output[0].sensor", "sensor", "Output sensor"),
     }

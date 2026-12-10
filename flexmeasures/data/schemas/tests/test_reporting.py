@@ -587,30 +587,90 @@ def test_pandas_reporter_config_refuses_a_field_given_in_both_spellings(
     assert e.value.messages == messages
 
 
-def test_profit_reporter_config_loads_both_spellings_alike_and_dumps_kebab_case(
-    db, app, setup_dummy_sensors
+@pytest.mark.parametrize(
+    "consumption_key, production_key",
+    [
+        ("consumption-price", "production-price"),
+        ("consumption-price-sensor", "production-price-sensor"),
+        ("consumption_price_sensor", "production_price_sensor"),
+    ],
+)
+@pytest.mark.parametrize("as_reference", [True, False])
+def test_profit_reporter_config_loads_each_spelling_alike_and_dumps_price_references(
+    consumption_key, production_key, as_reference, db, app, setup_dummy_sensors
 ):
+    """Each spelling of the price fields, holding a sensor reference or a bare sensor ID, loads alike, and is dumped as `consumption-price` holding a reference."""
     price_sensor = setup_dummy_sensors[1]
     config = {
-        "consumption-price-sensor": price_sensor.id,
-        "production-price-sensor": price_sensor.id,
+        "consumption-price": {"sensor": price_sensor.id},
+        "production-price": {"sensor": price_sensor.id},
         "loss-is-positive": True,
     }
     schema = ProfitOrLossReporterConfigSchema()
+    price = {"sensor": price_sensor.id} if as_reference else price_sensor.id
 
-    from_kebab = schema.load(config)
-    from_snake = schema.load(_spelled_in_snake_case(config))
+    loaded = schema.load(
+        {consumption_key: price, production_key: price, "loss_is_positive": True}
+    )
 
-    assert from_kebab == from_snake
-    assert schema.dump(from_kebab) == config
+    assert loaded == schema.load(config)
+    assert loaded["consumption_price_sensor"].sensor == price_sensor
+    assert schema.dump(loaded) == config
 
-    with pytest.raises(ValidationError) as e:
-        schema.load({**config, "loss_is_positive": False})
-    assert e.value.messages == {
-        "loss-is-positive": [
-            "Given as both 'loss-is-positive' and 'loss_is_positive'. Use only 'loss-is-positive'."
-        ]
+
+@pytest.mark.parametrize(
+    "extra, messages",
+    [
+        (
+            {"loss_is_positive": False},
+            {
+                "loss-is-positive": [
+                    "Given as both 'loss-is-positive' and 'loss_is_positive'. Use only 'loss-is-positive'."
+                ]
+            },
+        ),
+        (
+            {"consumption-price-sensor": 2},
+            {
+                "consumption-price": [
+                    "Given as both 'consumption-price' and 'consumption-price-sensor'. Use only 'consumption-price'."
+                ]
+            },
+        ),
+        (
+            {"production_price_sensor": 2, "production-price-sensor": 2},
+            {
+                "production-price": [
+                    "Given as both 'production_price_sensor' and 'production-price-sensor'. Use only 'production-price'."
+                ]
+            },
+        ),
+    ],
+    ids=["canonical and legacy", "canonical and older", "two legacy spellings"],
+)
+def test_profit_reporter_config_refuses_a_field_given_in_two_spellings(
+    extra, messages, db, app, setup_dummy_sensors
+):
+    price_sensor = setup_dummy_sensors[1]
+    config = {
+        "consumption-price": {"sensor": price_sensor.id},
+        "loss-is-positive": True,
     }
+    with pytest.raises(ValidationError) as e:
+        ProfitOrLossReporterConfigSchema().load({**config, **extra})
+    assert e.value.messages == messages
+
+
+def test_profit_reporter_price_reference_takes_only_a_sensor(
+    db, app, setup_dummy_sensors
+):
+    """A price reference refuses a key it does not have, such as the fallback value other sensor references take."""
+    price_sensor = setup_dummy_sensors[1]
+    with pytest.raises(ValidationError) as e:
+        ProfitOrLossReporterConfigSchema().load(
+            {"consumption-price": {"sensor": price_sensor.id, "default": "1 EUR/MWh"}}
+        )
+    assert "default" in str(e.value.messages)
 
 
 @pytest.mark.parametrize(

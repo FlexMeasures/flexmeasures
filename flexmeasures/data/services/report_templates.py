@@ -66,8 +66,8 @@ def without_fields_given_in_another_spelling(
 ) -> dict:
     """Leave out the template's fields that the user gives in another spelling.
 
-    A template spells its fields in kebab-case, while a user may still give a field in its legacy snake_case spelling,
-    such as ``consumption_price_sensor`` for the template's ``consumption-price-sensor``.
+    A template spells its fields as they are named now, while a user may still give a field in a legacy spelling,
+    such as ``consumption_price_sensor`` or ``consumption-price-sensor`` for the template's ``consumption-price``.
     The user's field should then replace the template's, rather than meet it, which the schema refuses as a field given in both spellings.
 
     :param legacy_field_aliases: each legacy spelling with the field it stands for, as `SupportsLegacyFieldAliases` takes them.
@@ -154,7 +154,7 @@ def _location_path(location: tuple) -> str:
 
 
 def _is_sensor_key(key: Any) -> bool:
-    """Whether a placeholder under this key takes a sensor ID, as ``sensor`` and ``consumption_price_sensor`` do."""
+    """Whether a placeholder under this key takes a sensor ID, as ``sensor`` and a key ending in ``-sensor`` do."""
     return isinstance(key, str) and (
         key == "sensor" or key.endswith(("_sensor", "-sensor"))
     )
@@ -164,7 +164,8 @@ def _placeholder_label(section_content: dict, location: tuple) -> str:
     """A short label for a placeholder, for a form to put next to the field filling it in.
 
     A sensor in an input or output description is labelled by that description's name, such as ``Input sensor: production``,
-    and any other placeholder by its own key, such as ``Lower`` or ``Consumption price sensor``.
+    the sensor of any other sensor reference by the key of that reference, such as ``Consumption price sensor`` for ``consumption-price``,
+    and any other placeholder by its own key, such as ``Lower``.
     """
     key = location[-1]
     parent = section_content
@@ -174,6 +175,8 @@ def _placeholder_label(section_content: dict, location: tuple) -> str:
         label = f"{str(location[0]).capitalize()} sensor"
         name = parent.get("name") if isinstance(parent, dict) else None
         return f"{label}: {name}" if name else label
+    if key == "sensor" and len(location) >= 2 and isinstance(location[-2], str):
+        key = f"{location[-2]} sensor"
     return str(key).replace("_", " ").replace("-", " ").capitalize()
 
 

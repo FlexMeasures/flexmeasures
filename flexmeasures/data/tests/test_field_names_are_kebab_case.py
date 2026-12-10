@@ -18,7 +18,7 @@ from flexmeasures.data.services.report_templates import list_report_templates
 SNAKE_CASE_FIELDS: set[tuple[str, str]] = set()
 
 
-# The form maps keyed by the path of a placeholder, such as config.consumption-price-sensor, rather than by field names.
+# The form maps keyed by the path of a placeholder, such as config.consumption-price.sensor, rather than by field names.
 FORM_MAPS_KEYED_BY_PATH = ("labels", "units", "dimensions")
 
 # The config keys whose content a user names, rather than FlexMeasures:

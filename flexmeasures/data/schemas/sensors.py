@@ -7,7 +7,7 @@ from difflib import get_close_matches
 import numbers
 import pytz
 from pytz.exceptions import UnknownTimeZoneError
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Sequence
 
 if TYPE_CHECKING:
     from flexmeasures.data.models.data_sources import DataSource
@@ -1479,9 +1479,22 @@ class InflexibleDeviceSchema(SensorReferenceSchema):
 
 
 class SensorIdOrReferenceField(fields.Raw):
-    """Field accepting either a sensor ID or a sensor reference, which may filter by source and carry cleaning bounds."""
+    """Field accepting either a sensor ID or a sensor reference, which may filter by source and carry cleaning bounds.
 
-    def __init__(self, *args, **kwargs):
+    :param reference_fields:    The fields of `SensorReferenceSchema` a reference may carry here, by their attribute names.
+                                By default, all of them.
+    :param always_reference:    If True, a bare sensor ID loads as a `SensorReference` too, and the field always dumps a reference,
+                                so that a sensor is dumped the same way, however it was given.
+                                By default, a sensor given without source filters and bounds loads as a `Sensor`, and dumps as its ID.
+    """
+
+    def __init__(
+        self,
+        *args,
+        reference_fields: Sequence[str] | None = None,
+        always_reference: bool = False,
+        **kwargs,
+    ):
         metadata = dict(kwargs.pop("metadata", {}))
         metadata.setdefault(
             "oneOf",
@@ -1493,18 +1506,22 @@ class SensorIdOrReferenceField(fields.Raw):
         kwargs["metadata"] = metadata
         super().__init__(*args, **kwargs)
         self.sensor_id_field = SensorIdField()
-        self.sensor_reference_schema = SensorReferenceSchema()
+        self.sensor_reference_schema = SensorReferenceSchema(only=reference_fields)
+        self.always_reference = always_reference
 
     def _deserialize(
         self, value: Any, attr, data, **kwargs
     ) -> Sensor | SensorReference:
         if not isinstance(value, dict):
-            return self.sensor_id_field.deserialize(value, attr, data, **kwargs)
+            sensor = self.sensor_id_field.deserialize(value, attr, data, **kwargs)
+            return SensorReference(sensor=sensor) if self.always_reference else sensor
 
         sensor_reference = self.sensor_reference_schema.load(value)
         # A bare sensor is enough unless the reference asks for filtering or cleaning.
-        if SENSOR_REFERENCE_SOURCE_FILTER_KEYS.isdisjoint(value) and not _sets_bounds(
-            value
+        if (
+            not self.always_reference
+            and SENSOR_REFERENCE_SOURCE_FILTER_KEYS.isdisjoint(value)
+            and not _sets_bounds(value)
         ):
             return sensor_reference["sensor"]
         return SensorReference(**sensor_reference)
@@ -1512,6 +1529,8 @@ class SensorIdOrReferenceField(fields.Raw):
     def _serialize(
         self, value: Sensor | SensorReference, attr, obj, **kwargs
     ) -> int | dict[str, Any]:
+        if self.always_reference and isinstance(value, Sensor):
+            value = SensorReference(sensor=value)
         if isinstance(value, SensorReference):
             return self.sensor_reference_schema.dump(value)
         return self.sensor_id_field._serialize(value, attr, obj, **kwargs)

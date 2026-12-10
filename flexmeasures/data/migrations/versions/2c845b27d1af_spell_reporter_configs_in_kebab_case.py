@@ -6,6 +6,10 @@ so without this migration their next report would be recorded under a new data s
 splitting a sensor's reports between two sources.
 This migration renames the keys in the stored configs and recomputes their hashes, so each reporter keeps its data source.
 
+The ProfitOrLossReporter's prices were also renamed, from ``consumption_price_sensor`` to ``consumption-price`` (and likewise for production),
+and are now dumped as a sensor reference, such as ``{"sensor": 2}``, rather than as a bare sensor ID.
+So this migration stores them as that reference, exactly as the reporter dumps it, or the hashes would differ.
+
 Only the data sources of FlexMeasures' own PandasReporter and ProfitOrLossReporter are migrated, recognised by their model.
 A plugin's reporter may have a config schema of its own that knows only the snake_case spelling, so its data sources are left alone.
 No other data source can already hold a renamed config, as these reporters refused kebab-case config fields before, so the new hashes clash with none.
@@ -35,11 +39,14 @@ CONFIG_KEYS = {
         "required_output": "required-output",
     },
     "ProfitOrLossReporter": {
-        "consumption_price_sensor": "consumption-price-sensor",
-        "production_price_sensor": "production-price-sensor",
+        "consumption_price_sensor": "consumption-price",
+        "production_price_sensor": "production-price",
         "loss_is_positive": "loss-is-positive",
     },
 }
+
+# The ProfitOrLossReporter's prices, which changed from a bare sensor ID to a sensor reference, by their kebab-case keys.
+PRICE_KEYS = ("consumption-price", "production-price")
 
 # The keys renamed in each of a PandasReporter's transformations.
 TRANSFORMATION_KEYS = {
@@ -74,9 +81,34 @@ def _keys(keys: dict[str, str], to_kebab_case: bool) -> dict[str, str]:
     return keys if to_kebab_case else {new: old for old, new in keys.items()}
 
 
+def _respell_prices(config: dict, as_reference: bool) -> bool:
+    """Turn each price in a stored ProfitOrLossReporter config, under its kebab-case key, into a sensor reference in place.
+
+    Or, with `as_reference` set to False, turn each reference back into the bare sensor ID it holds.
+    Says whether any was changed.
+    """
+    changed = False
+    for key in PRICE_KEYS:
+        price = config.get(key)
+        if as_reference and price is not None and not isinstance(price, dict):
+            config[key] = {"sensor": price}
+            changed = True
+        elif not as_reference and isinstance(price, dict) and "sensor" in price:
+            config[key] = price["sensor"]
+            changed = True
+    return changed
+
+
 def _rename_config(model: str, config: dict, to_kebab_case: bool) -> bool:
-    """Rename the keys of a stored config in place, and say whether any was renamed."""
+    """Rename the keys of a stored config in place, and say whether any was renamed.
+
+    A ProfitOrLossReporter's prices are respelled with their keys: as sensor references once in kebab-case, and as bare sensor IDs before.
+    """
+    if model == "ProfitOrLossReporter" and not to_kebab_case:
+        _respell_prices(config, as_reference=False)
     renamed = _rename(config, _keys(CONFIG_KEYS[model], to_kebab_case))
+    if model == "ProfitOrLossReporter" and to_kebab_case:
+        _respell_prices(config, as_reference=True)
     if model == "PandasReporter":
         for transformation in config.get("transformations") or []:
             if isinstance(transformation, dict):
@@ -113,10 +145,10 @@ def _migrate(to_kebab_case: bool):
 
 
 def upgrade():
-    """Rename the snake_case keys of the stored configs to kebab-case, and recompute their hashes."""
+    """Rename the snake_case keys of the stored configs to kebab-case, store prices as sensor references, and recompute the hashes."""
     _migrate(to_kebab_case=True)
 
 
 def downgrade():
-    """Rename the kebab-case keys of the stored configs back to snake_case, and recompute their hashes."""
+    """Rename the kebab-case keys of the stored configs back to snake_case, store prices as bare sensor IDs, and recompute the hashes."""
     _migrate(to_kebab_case=False)

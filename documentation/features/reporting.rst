@@ -87,8 +87,9 @@ This parameterizes the computation (from which sensors does data come from, whic
 .. note::
     The fields of an input entry are spelled in kebab-case, such as ``source-types`` and ``most-recent-beliefs-only``.
     So are the other fields of a report's parameters, such as ``check-output-resolution`` and ``belief-horizon``,
-    and the fields of the configs of the ``PandasReporter`` (such as ``required-input`` and, in its transformations, ``df-input``) and of the ``ProfitOrLossReporter`` (such as ``consumption-price-sensor``).
+    and the fields of the configs of the ``PandasReporter`` (such as ``required-input`` and, in its transformations, ``df-input``) and of the ``ProfitOrLossReporter`` (such as ``loss-is-positive``).
     Up to v1.1, they were spelled in snake_case (``source_types``), which is still accepted for the fields they had then, so existing reports and automations keep working.
+    The prices of the ``ProfitOrLossReporter`` were also renamed, to the names the flex-context uses: ``consumption_price_sensor`` is now ``consumption-price`` and ``production_price_sensor`` is now ``production-price``, each taking a sensor reference, such as ``{"sensor": 1}``. A bare sensor ID is still accepted.
     Two input fields were also renamed, to the names report parameters and sensor references use for the same filter: ``belief_time`` is now ``prior``, and ``source_account_ids`` is now ``source-account``.
     Parameters, a config or an input entry giving a field in both spellings are refused.
 
@@ -311,7 +312,7 @@ Our data source has ``ProfitOrLossReporter`` as model attribute and these config
     {
       "data_generator": {
         "config": {
-          "consumption-price-sensor": 1
+          "consumption-price": {"sensor": 1}
         }
       }
     }
