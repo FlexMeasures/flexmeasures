@@ -1841,18 +1841,6 @@ class SensorAPI(FlaskView):
                                   type: number
                                 minItems: 2
                                 maxItems: 2
-                            react:
-                              type: number
-                              deprecated: true
-                              description: Derived from the curve, for clients written before it; 1 where the curve moves at all, 0 where it is flat.
-                            band:
-                              type: array
-                              deprecated: true
-                              description: Derived from the curve, for clients written before it; every setpoint the curve reaches, as [min, max] pairs.
-                              items:
-                                type: array
-                                items:
-                                  type: number
                             groups:
                               type: array
                               description: |

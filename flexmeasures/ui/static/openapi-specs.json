@@ -1058,22 +1058,6 @@
                               "maxItems": 2
                             }
                           },
-                          "react": {
-                            "type": "number",
-                            "deprecated": true,
-                            "description": "Derived from the curve, for clients written before it; 1 where the curve moves at all, 0 where it is flat."
-                          },
-                          "band": {
-                            "type": "array",
-                            "deprecated": true,
-                            "description": "Derived from the curve, for clients written before it; every setpoint the curve reaches, as [min, max] pairs.",
-                            "items": {
-                              "type": "array",
-                              "items": {
-                                "type": "number"
-                              }
-                            }
-                          },
                           "groups": {
                             "type": "array",
                             "description": "Only present where the device belongs to a group of devices with its own capacities, such as a feeder or a hybrid inverter.\nPer group, its own reference (its planned flow) and the range within which its flow may deviate from it.\nThe client caps the device's setpoint so that the group's flow stays within <code>reference + range</code>,\ngiven what the group's other members (<code>members</code>, by power sensor) run at that moment, and their plans for those it does not know;\nwhat the cap leaves of the deviation passes to the devices after it in the order of the flex-model, as any deviation a device does not absorb.\n",

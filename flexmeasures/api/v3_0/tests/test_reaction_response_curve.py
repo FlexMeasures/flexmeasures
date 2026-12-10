@@ -105,6 +105,25 @@ def test_deprecated_fields_are_derived_from_the_curve():
     assert "headroom" not in reaction
 
 
+def test_deprecated_fields_are_served_but_not_documented():
+    """``react`` and ``band`` are still served for clients of the release candidates, but the published specs document only the curve (they go before v1.2.0)."""
+    import json
+    from importlib.resources import files
+
+    specs = json.loads(
+        files("flexmeasures.ui").joinpath("static/openapi-specs.json").read_text()
+    )
+    schedule = specs["paths"]["/api/v3_0/sensors/{id}/schedules/{uuid}"]["get"]
+    reaction = schedule["responses"]["200"]["content"]["application/json"]["schema"][
+        "properties"
+    ]["reaction"]
+    documented = reaction["items"]["properties"]
+    assert "curve" in documented
+    assert "react" not in documented
+    assert "band" not in documented
+    assert "react" in _serve(_meta([CHARGER_CURVE]), [0.0])[0]
+
+
 def test_a_curve_beyond_react_band_and_headroom_is_served_as_is():
     """A slope that changes within the band is served point by point; the derived band still covers it."""
     reaction = _serve(
