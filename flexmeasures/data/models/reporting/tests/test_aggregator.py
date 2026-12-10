@@ -340,6 +340,25 @@ def test_queue_a_pv_group_report_without_input_or_output(
     assert job.meta["sensor_id"] == aggregate_sensor.id
 
 
+def test_refuse_to_queue_a_report_without_input_or_group(
+    setup_pv_group, db, app, clean_redis
+):
+    """A report that names no input and no group reads from nowhere, so it is refused before a job is queued, rather than failing in the worker."""
+    _, _, aggregate_sensor, _, _, _, _, _ = setup_pv_group
+
+    reporter = AggregatorReporter()
+    with pytest.raises(ValidationError, match="no sensor to read from"):
+        reporter.compute(
+            as_job=True,
+            start=datetime(2026, 6, 1, tzinfo=utc),
+            end=datetime(2026, 6, 2, tzinfo=utc),
+            output=[dict(sensor=aggregate_sensor)],
+            belief_horizon=timedelta(0),
+        )
+
+    assert app.queues["reporting"].count == 0
+
+
 def test_group_leaves_out_the_weather_sensor(setup_pv_group, db):
     """The temperature sensor sits in the group's subtree but declares no membership, so it is not aggregated."""
     _, pv_group, _, _, _, temperature, _, _ = setup_pv_group

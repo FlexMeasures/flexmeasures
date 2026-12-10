@@ -56,6 +56,16 @@ def create_reporting_job(reporter: "Reporter", queue: str = "reporting") -> Job:
                 ]
             }
         )
+    # Likewise, a reporter's own schema may leave the input out (the AggregatorReporter, which can read a device group instead),
+    # so refuse a report that reads from nowhere, rather than queue a job that can only fail in the worker.
+    if not parameters.get("input") and not reporter.input_sensors:
+        raise ValidationError(
+            {
+                "input": [
+                    "The report has no sensor to read from: name one in the input parameters."
+                ]
+            }
+        )
 
     # The reporting worker runs in a separate process, so the data source has to be committed before the job is enqueued.
     # Note that reporter.data_source may have only just created it, and that our views do not auto-commit.
