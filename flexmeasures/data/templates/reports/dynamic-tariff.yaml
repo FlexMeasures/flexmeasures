@@ -7,6 +7,24 @@
 name: dynamic-tariff
 description: Dynamic electricity tariff, from the day-ahead price plus the energy tax and a supplier surcharge, with VAT added.
 reporter: PandasReporter
+# How the New automation form in the UI presents this template; the CLI does not use it.
+form:
+  # A short summary, shown when hovering over the template in the form's list.
+  summary: "Your energy price: the day-ahead price plus taxes, a supplier surcharge and VAT."
+  # What each sensor search offers (see the units and dimensions in the energy-costs template):
+  # energy prices for the day-ahead price, the tax, the surcharge and the tariff, all in the same unit, and a percentage for the VAT rate.
+  units:
+    parameters.input[3].sensor: "%"
+  dimensions:
+    parameters.input[0].sensor: energy price
+    parameters.input[1].sensor: energy price
+    parameters.input[2].sensor: energy price
+    parameters.output[0].sensor: energy price
+  same-unit:
+    - parameters.input[0].sensor
+    - parameters.input[1].sensor
+    - parameters.input[2].sensor
+    - parameters.output[0].sensor
 config:
   required_input:
     # The day-ahead price, the energy tax and the surcharge should be recorded in the same unit, such as EUR/MWh.

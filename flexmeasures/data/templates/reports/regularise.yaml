@@ -6,6 +6,18 @@
 name: regularise
 description: Irregular sensor readings put on a regular grid, interpolating between the readings around each grid point.
 reporter: PandasReporter
+# How the New automation form in the UI presents this template; the CLI does not use it.
+form:
+  # A short summary, shown when hovering over the template in the form's list.
+  summary: "Puts readings taken at irregular times onto a regular 15-minute grid."
+  # Help text under each field, moved from the comments on the parameters below, which the loaded template no longer carries.
+  help:
+    parameters.input[*].sensor: "The sensor recording the irregular readings (data written by reporters is not read back as a reading)."
+    parameters.output[0].sensor: "The sensor to store the regularised readings; same unit as the input, and its event resolution is the grid step (15 minutes, by default)."
+  # The output takes the input's values as they are, so once one sensor is picked, the other search only offers sensors in the same unit.
+  same-unit:
+    - parameters.input[0].sensor
+    - parameters.output[0].sensor
 config:
   # Each reading is used as one value per moment, without its belief time and source.
   droplevels: true
@@ -50,7 +62,7 @@ parameters:
     # so that the regular values can be stored on the same sensor without being regularised again.
     - name: irregular
       sensor: FILL_IN
-      exclude_source_types: [reporter]
+      exclude-source-types: [reporter]
   output:
     # The sensor to store the regular values, in the unit of the readings, such as the same sensor.
     - name: regular

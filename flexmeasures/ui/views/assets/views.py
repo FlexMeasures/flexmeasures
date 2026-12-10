@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 import json
 from sqlalchemy import select
 from flask import redirect, url_for, current_app, request, session
@@ -11,7 +12,7 @@ from pytz import all_timezones
 
 from flexmeasures.data import db
 from flexmeasures.data.automations import get_automation_types
-from flexmeasures.data.services.automations import user_may_change_monitoring
+from flexmeasures.data.services.automations import user_administers_automations
 from flexmeasures.auth.policy import check_access
 from flexmeasures.auth.error_handling import unauthorized_handler
 from flexmeasures.data.schemas import StartEndTimeSchema
@@ -38,6 +39,7 @@ from flexmeasures.ui.views import (
     ATTRIBUTES_FIELD_DESCRIPTION,
 )
 from flexmeasures.ui.utils.auth_utils import (
+    user_can_access,
     user_can_create_assets,
     user_can_create_children,
     user_can_delete,
@@ -59,6 +61,7 @@ from flexmeasures.data.services.sensors import (
     get_asset_sensors_metadata,
 )
 from flexmeasures.ui.utils.view_utils import available_units
+from flexmeasures.data.models.charts.chart_types import ASSET_CHART_TYPES
 
 """
 Asset crud view.
@@ -240,6 +243,7 @@ class AssetCrudUI(FlaskView):
             current_asset_sensors=current_asset_sensors,
             site_asset=site_asset,
             user_can_create_children=user_can_create_children(asset),
+            user_can_trigger_schedules=user_can_access(asset, "trigger-schedules"),
             mapboxAccessToken=current_app.config.get("MAPBOX_ACCESS_TOKEN", ""),
             current_page="Context",
             available_units=available_units(),
@@ -299,28 +303,48 @@ class AssetCrudUI(FlaskView):
             if session.get("automations_page_include_child_assets", True)
             else [asset]
         )
-        automation_types_shown_at_first = set(always_shown_automation_types) | {
+        # Each tab also says how many automations it lists, counted here for the first listing, as the monitoring filter starts at showing all of them.
+        automation_counts_at_first = Counter(
             automation.type
             for asset_in_scope in assets_in_scope
             for automation in asset_in_scope.automations
+        )
+        automation_types_shown_at_first = set(always_shown_automation_types) | set(
+            automation_counts_at_first
+        )
+
+        automation_types = {
+            type_id: handler.display_name
+            for type_id, handler in registered_types.items()
+        } | {
+            automation.type: f"{automation.type} (plugin unavailable)"
+            for asset_it_can_list in assets_it_can_list
+            for automation in asset_it_can_list.automations
+            if automation.type not in registered_types
         }
+        # The page opens on the first tab with automations in it, rather than on an empty one next to it.
+        # An asset without any opens on the first built-in tab, as a plugin type's tab is hidden while it lists nothing,
+        # and after that the tab stays where the user puts it.
+        automation_type_open_at_first = next(
+            (
+                type_id
+                for type_id in automation_types
+                if automation_counts_at_first[type_id] > 0
+            ),
+            next(
+                iter(always_shown_automation_types), next(iter(automation_types), None)
+            ),
+        )
 
         return render_flexmeasures_template(
             "assets/asset_automations.html",
             asset=asset,
             available_timezones=all_timezones,
-            automation_types={
-                type_id: handler.display_name
-                for type_id, handler in registered_types.items()
-            }
-            | {
-                automation.type: f"{automation.type} (plugin unavailable)"
-                for asset_it_can_list in assets_it_can_list
-                for automation in asset_it_can_list.automations
-                if automation.type not in registered_types
-            },
+            automation_types=automation_types,
             always_shown_automation_types=always_shown_automation_types,
             automation_types_shown_at_first=automation_types_shown_at_first,
+            automation_counts_at_first=automation_counts_at_first,
+            automation_type_open_at_first=automation_type_open_at_first,
             # Only an installed plugin type can be created, so a type whose plugin is gone gets a tab but no place in the creation form.
             # Its data sources are recorded under the generator's base, which is what narrows the form's source picker to sources of this type.
             plugin_automation_types=[
@@ -344,7 +368,10 @@ class AssetCrudUI(FlaskView):
             # Managing an automation is gated like running one, so both follow create-children.
             user_can_manage_automations=user_can_create_children(asset),
             user_can_create_children=user_can_create_children(asset),
-            user_can_change_monitoring=user_may_change_monitoring(current_user, asset),
+            user_can_change_monitoring=user_administers_automations(
+                current_user, asset
+            ),
+            user_can_assign_run_user=user_administers_automations(current_user, asset),
             current_page="Automations",
         )
 
@@ -472,6 +499,11 @@ class AssetCrudUI(FlaskView):
             has_kpis=has_kpis,
             asset_kpis=asset_kpis,
             available_units=available_units(),
+            chart_types=[
+                chart_type
+                for chart_type in ASSET_CHART_TYPES.values()
+                if chart_type.applies_to(asset)
+            ],
             current_page="Graphs",
         )
 
@@ -557,6 +589,13 @@ class AssetCrudUI(FlaskView):
             parent_is_readable
             and "power-capacity" in (asset.parent_asset.flex_model or {})
         )
+        # No need to suggest joining the parent's group to an asset that has joined it already.
+        own_group = (asset.flex_model or {}).get("group")
+        joined_parent_group = bool(
+            parent_asset_id is not None
+            and isinstance(own_group, dict)
+            and str(own_group.get("asset")) == str(parent_asset_id)
+        )
         own_has_power_capacity = "power-capacity" in (asset.flex_model or {})
         has_child_assets = bool(asset.child_assets)
 
@@ -618,6 +657,7 @@ class AssetCrudUI(FlaskView):
             parent_asset_id=parent_asset_id,
             parent_asset_name=parent_asset_name,
             parent_has_power_capacity=parent_has_power_capacity,
+            joined_parent_group=joined_parent_group,
             own_has_power_capacity=own_has_power_capacity,
             has_child_assets=has_child_assets,
         )
