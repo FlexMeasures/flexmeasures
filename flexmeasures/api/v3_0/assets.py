@@ -3569,7 +3569,7 @@ class AssetAPI(FlaskView):
             # but a total that included them would count one event under two adjacent selections.
             event_starts = beliefs.index.get_level_values("event_start")
             beliefs = beliefs[(event_starts >= start) & (event_starts < end)]
-            values = beliefs["event_value"].dropna()
+            values = beliefs["event_value"]
             if (
                 sensor.event_resolution == timedelta(days=1)
                 and len(values) < expected_kpi_days
