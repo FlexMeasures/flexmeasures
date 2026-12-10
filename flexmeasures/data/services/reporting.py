@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
 from flask import current_app
-from marshmallow import Schema
+from marshmallow import Schema, ValidationError
 from rq import get_current_job
 from rq.job import Job
 
@@ -45,7 +45,17 @@ def create_reporting_job(reporter: "Reporter", queue: str = "reporting") -> Job:
             if field in parameters
         }
     )
-    output_sensor_ids = [output["sensor"] for output in parameters["output"]]
+    # A reporter's own schema may leave the output out, when the reporter can find it elsewhere (the AggregatorReporter, from its device group, say).
+    # So ask the reporter which sensors it records on, and refuse a report that records nowhere, before anything is stored or queued.
+    output_sensor_ids = [sensor.id for sensor in reporter.output_sensors]
+    if not output_sensor_ids:
+        raise ValidationError(
+            {
+                "output": [
+                    "The report has no sensor to record on: name one in the output parameters."
+                ]
+            }
+        )
 
     # The reporting worker runs in a separate process, so the data source has to be committed before the job is enqueued.
     # Note that reporter.data_source may have only just created it, and that our views do not auto-commit.
