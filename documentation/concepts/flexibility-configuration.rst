@@ -574,6 +574,13 @@ the deviation handed to the next device is the deviation minus what the devices 
 So a client needs to know every device that set ``react``, and their order: the flex-model it sent with the trigger says so.
 Where ``react`` is set in a flex-model stored on the asset instead, the client finds those devices among the sensors the finished job lists in its result's ``outputs`` (``GET /api/v3_0/jobs/<uuid>``):
 they are the ones whose schedule comes with a ``reaction`` array; their order is that of the stored flex-model.
+The order is that of the flex-model the scheduler ends up with, merging the trigger's flex-model with the ones stored on assets:
+with every flex-model stored on assets, it follows the asset tree (the site first, then each child asset by asset ID, followed by its own children);
+where the trigger passes flex-models too, the devices with a flex-model only on their asset come first, and the trigger's devices follow in the trigger's order
+(see ``collect_flex_config`` in ``flexmeasures/data/models/planning/__init__.py``).
+To set the order, list every device in the trigger: an entry with just its ``asset`` is enough, as the rest of its flex-model then comes from the asset.
+With the default joint chain, the total the devices move should not depend on the order, but which device takes a deviation does:
+of two equal batteries, swapping their order swaps which of them takes it.
 A client that cannot measure one of them, or knows no plan for it, cannot compute the deviation, and should follow the plan.
 
 .. _reaction_curve:
