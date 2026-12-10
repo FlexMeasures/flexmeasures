@@ -7807,6 +7807,48 @@
             "description": "Whether `flexmeasures monitor automations` reports this automation's failed runs. Runs that failed while it was not monitored are reported once it is monitored again. Only the host's admins and the account-admins of the asset's organisation may create an unmonitored automation.",
             "example": true
           },
+          "max-dispatch-attempts": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "default": null,
+            "minimum": 1,
+            "maximum": 20,
+            "description": "How often a runner may try to queue the jobs of one scheduled run, the first try included, before giving up on it (1 to 20). Null keeps the default of 5. Only forecast and schedule automations retry; for other types, leave it null.",
+            "example": 5
+          },
+          "dispatch-retry-delay": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null,
+            "description": "How long to wait before trying again to queue the jobs of a run, after a try that failed, as an ISO 8601 duration of at most a day, such as PT10M. Null waits longer after each try: not at all after the first, then 1, 2, 4 minutes, and so on, up to an hour.",
+            "example": "PT5M",
+            "format": "duration"
+          },
+          "max-job-retries": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "default": 0,
+            "minimum": 0,
+            "maximum": 10,
+            "description": "How often a failed job of a scheduled run is queued again, before the run counts as failed (0 to 10). Defaults to 0, which does not retry failed jobs. Only failed jobs and the jobs waiting for them are queued again, and only until the automation's next run is due. Only forecast and schedule automations retry; for other types, leave it 0.",
+            "example": 2
+          },
+          "job-retry-delay": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null,
+            "description": "How long a failed job waits before it is queued again, as an ISO 8601 duration of at most a day, such as PT10M. Null waits 1 minute.",
+            "example": "PT10M",
+            "format": "duration"
+          },
           "parameters": {
             "type": "object",
             "additionalProperties": {}
@@ -7893,6 +7935,44 @@
             "type": "boolean",
             "description": "Whether `flexmeasures monitor automations` reports this automation's failed runs. Runs that failed while it was not monitored are reported once it is monitored again. Only the host's admins and the account-admins of the asset's organisation may change it.",
             "example": true
+          },
+          "max-dispatch-attempts": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 20,
+            "description": "How often a runner may try to queue the jobs of one scheduled run, the first try included, before giving up on it (1 to 20). Null keeps the default of 5. Only forecast and schedule automations retry; for other types, leave it null.",
+            "example": 5
+          },
+          "dispatch-retry-delay": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How long to wait before trying again to queue the jobs of a run, after a try that failed, as an ISO 8601 duration of at most a day, such as PT10M. Null waits longer after each try: not at all after the first, then 1, 2, 4 minutes, and so on, up to an hour.",
+            "example": "PT5M",
+            "format": "duration"
+          },
+          "max-job-retries": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 10,
+            "description": "How often a failed job of a scheduled run is queued again, before the run counts as failed (0 to 10). Defaults to 0, which does not retry failed jobs. Only failed jobs and the jobs waiting for them are queued again, and only until the automation's next run is due. Only forecast and schedule automations retry; for other types, leave it 0.",
+            "example": 2
+          },
+          "job-retry-delay": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How long a failed job waits before it is queued again, as an ISO 8601 duration of at most a day, such as PT10M. Null waits 1 minute.",
+            "example": "PT10M",
+            "format": "duration"
           },
           "parameters": {
             "type": "object",

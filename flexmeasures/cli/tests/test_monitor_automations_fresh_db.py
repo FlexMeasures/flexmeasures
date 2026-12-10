@@ -10,6 +10,7 @@ from sqlalchemy import select
 
 from flexmeasures.cli.tests.utils import to_flags
 from flexmeasures.data.models.automations import Automation, AutomationRun
+from flexmeasures.data.services.automations import AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS
 
 RECIPIENT = "ops@example.test"
 DUE_AT = datetime(2026, 8, 5, 1, 0, tzinfo=timezone.utc)
@@ -232,7 +233,7 @@ def test_a_forecast_dispatch_is_reported_once_its_attempts_are_used_up(
 
 
 def test_which_runs_count_as_failed(fresh_db, forecast_automation):
-    """Failures are judged the same way for every automation type, except that only a forecast run is dispatched again."""
+    """Failures are judged the same way for every automation type, except that only a forecast or schedule run is dispatched again."""
     from flexmeasures.data.services.automation_monitoring import (
         get_unalerted_failed_automation_runs,
     )
@@ -249,12 +250,13 @@ def test_which_runs_count_as_failed(fresh_db, forecast_automation):
             execution_state="running",
             execution_started_at=DUE_AT - timedelta(hours=7),
         ).id: "stuck",
-        # A schedule run is never dispatched again, so its first failed attempt is its last.
+        # A schedule run is dispatched again until its attempts are used up.
         add(
             3,
             automation_type="scheduling",
             dispatch_state="failed",
             dispatch_completed_at=None,
+            attempt_count=AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS,
             claim_expires_at=DUE_AT + timedelta(minutes=1),
         ).id: "dispatch failed",
         # A runner which died mid-dispatch leaves its claim behind, until its lease runs out.
@@ -276,6 +278,14 @@ def test_which_runs_count_as_failed(fresh_db, forecast_automation):
         ),
         # A forecast run with attempts to spare will be dispatched again.
         add(7, dispatch_state="failed", dispatch_completed_at=None),
+        # So will a schedule run.
+        add(
+            11,
+            automation_type="scheduling",
+            dispatch_state="failed",
+            dispatch_completed_at=None,
+            attempt_count=1,
+        ),
         # A runner is still dispatching this one.
         add(
             8,
@@ -322,6 +332,8 @@ def test_repeated_failures_are_collapsed_per_automation(
         automation_type="scheduling",
         dispatch_state="failed",
         dispatch_completed_at=None,
+        # Its attempts are used up, so it will not be dispatched again.
+        attempt_count=AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS,
     )
 
     result, outbox = monitor(app)
