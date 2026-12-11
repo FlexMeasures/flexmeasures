@@ -175,9 +175,10 @@ class ProfitOrLossReporter(Reporter):
             _result = result.copy()
 
             # resample result to the event_resolution of the output sensor
+            # a period without prices has no value, rather than 0 (which reads as free energy)
             _result = _result.resample(
                 to_calendar_offset(output_sensor.event_resolution)
-            ).sum()
+            ).sum(min_count=1)
 
             # convert BeliefsSeries into a BeliefsDataFrame
             _result["belief_time"] = belief_time
