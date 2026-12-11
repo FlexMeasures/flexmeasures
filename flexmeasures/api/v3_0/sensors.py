@@ -24,6 +24,7 @@ from webargs.flaskparser import use_args, use_kwargs
 from sqlalchemy import delete, exists, select, or_
 
 from flexmeasures.api.common.responses import (
+    conflicting_annotation,
     request_accepted_for_processing,
     request_processed,
     unrecognized_event,
@@ -65,6 +66,7 @@ from flexmeasures.data import db
 from flexmeasures.data.models.annotations import (
     AccountAnnotationRelationship,
     Annotation,
+    AnnotationConflict,
     GenericAssetAnnotationRelationship,
     SensorAnnotationRelationship,
     get_or_create_annotation,
@@ -95,6 +97,10 @@ from flexmeasures.data.schemas.scheduling import (
 )
 from flexmeasures.data.schemas.units import UnitField
 from flexmeasures.data.services.sensors import get_sensor_stats
+from flexmeasures.data.services.automation_status import (
+    commit_refreshed_automation_statuses,
+)
+from flexmeasures.data.services.automations import get_automations_involving_sensor
 from flexmeasures.data.services.sensors import delete_sensor as delete_sensor_and_data
 from flexmeasures.data.services.sensors import sensor_contains_data
 from flexmeasures.data.services.scheduling import (
@@ -103,7 +109,7 @@ from flexmeasures.data.services.scheduling import (
 )
 from flexmeasures.utils.time_utils import duration_isoformat, server_now
 from flexmeasures.utils.flexmeasures_inflection import join_words_into_a_list
-from flexmeasures.utils.unit_utils import convert_units
+from flexmeasures.utils.unit_utils import convert_units, unit_fits
 from flexmeasures.data.models.forecasting import Forecaster
 from flexmeasures.data.services.data_sources import get_data_generator
 from flexmeasures.data.services.data_generators import (
@@ -469,6 +475,20 @@ class SensorKwargsSchema(SupportsLegacyFieldAliases, Schema):
         ),
     )
     unit = UnitField(required=False)
+    compatible_unit = UnitField(
+        data_key="compatible-unit",
+        required=False,
+        metadata=dict(
+            description="Return only sensors whose unit converts to this unit: for instance, kW also returns sensors in MW or in kWh. A sensor without a unit counts as dimensionless.",
+        ),
+    )
+    unit_dimension = fields.Str(
+        data_key="unit-dimension",
+        required=False,
+        metadata=dict(
+            description="Return only sensors whose unit has this dimension, such as power, energy, energy price, currency or percentage.",
+        ),
+    )
 
 
 class TriggerScheduleKwargsSchema(SupportsLegacyFieldAliases, Schema):
@@ -533,6 +553,54 @@ class TriggerScheduleKwargsSchema(SupportsLegacyFieldAliases, Schema):
     )
 
 
+def regular_series(values: pd.Series, resolution: timedelta) -> list[dict]:
+    """Split values indexed by event start into regular series, in the shape of posted sensor data.
+
+    A new series starts wherever two events are not one resolution apart in absolute time,
+    such as around a clock change that values on their local time cannot follow in fixed steps.
+    Slots without a value are given as null.
+    """
+    if values.empty:
+        return []
+    if resolution == timedelta(0):
+        breaks = [0, len(values)]
+    else:
+        steps = values.index.to_series().diff().iloc[1:]
+        breaks = [0] + [i + 1 for i, step in enumerate(steps) if step != resolution]
+        breaks.append(len(values))
+    chunks = []
+    for first, last in zip(breaks[:-1], breaks[1:]):
+        chunk = values.iloc[first:last]
+        chunks.append(
+            dict(
+                start=isodate.datetime_isoformat(chunk.index[0]),
+                duration=duration_isoformat(len(chunk) * resolution),
+                values=chunk.astype(object).where(chunk.notna(), None).tolist(),
+            )
+        )
+    return chunks
+
+
+def _only_sensors_in_fitting_units(
+    sensor_query, compatible_unit: str | None, unit_dimension: str | None
+):
+    """Narrow a sensor query to the sensors whose unit converts to the compatible unit, and has the unit dimension, for whichever is given.
+
+    Units are free text, which the database cannot convert between, so the units in use are checked here, each once.
+    """
+    if compatible_unit is None and unit_dimension is None:
+        return sensor_query
+    units_in_use = db.session.scalars(
+        sensor_query.with_only_columns(Sensor.unit).distinct().order_by(None)
+    ).all()
+    fitting_units = [
+        unit
+        for unit in units_in_use
+        if unit_fits(unit, compatible_unit=compatible_unit, dimension=unit_dimension)
+    ]
+    return sensor_query.filter(Sensor.unit.in_(fitting_units))
+
+
 class SensorAPI(FlaskView):
     route_base = "/sensors"
     trailing_slash = False
@@ -551,6 +619,8 @@ class SensorAPI(FlaskView):
         per_page: int | None = None,
         filter: list[str] | None = None,
         unit: str | None = None,
+        compatible_unit: str | None = None,
+        unit_dimension: str | None = None,
     ):
         """
         .. :quickref: Sensors; Get list of sensors
@@ -577,6 +647,8 @@ class SensorAPI(FlaskView):
 
             The `filter` parameter allows you to search for sensors by name, account name, asset name, or sensor ID prefix.
             The `unit` parameter allows you to filter by unit.
+            The `compatible-unit` parameter returns only sensors whose unit converts to the given unit (for instance, `kW` also returns sensors in `MW` or `kWh`),
+            and the `unit-dimension` parameter only those whose unit has the given dimension, such as `energy price`.
 
             For the pagination of the sensor list, you can use the `page` and `per-page` query parameters (legacy alias: `per_page`). If `page` is omitted,
             all accessible sensors are returned, without pagination. If `page` is provided, the response is paginated, using `per-page` (default 10) to
@@ -691,12 +763,9 @@ class SensorAPI(FlaskView):
 
             if include_consultancy_clients:
                 if current_user.has_role("consultant"):
-                    consultancy_accounts = (
-                        db.session.query(Account)
-                        .filter(Account.consultancy_account_id == account.id)
-                        .all()
+                    account_ids.extend(
+                        client.id for client in account.get_all_client_accounts()
                     )
-                    account_ids.extend([acc.id for acc in consultancy_accounts])
 
             filter_statement = GenericAsset.account_id.in_(account_ids)
         else:
@@ -723,6 +792,10 @@ class SensorAPI(FlaskView):
 
         if unit:
             sensor_query = sensor_query.filter(Sensor.unit == unit)
+
+        sensor_query = _only_sensors_in_fitting_units(
+            sensor_query, compatible_unit, unit_dimension
+        )
 
         sensors = (
             db.session.scalars(sensor_query).all()
@@ -908,7 +981,14 @@ class SensorAPI(FlaskView):
         "post-data",
         ctx_arg_name="sensor",
     )
-    def post_data(self, id: int, sensor: Sensor, sensor_data: dict):
+    def post_data(
+        self,
+        id: int,
+        sensor: Sensor,
+        sensor_data: dict,
+        dry_run: bool = False,
+        expanded: dict | None = None,
+    ):
         """
         .. :quickref: Data; Post sensor data
         ---
@@ -927,6 +1007,26 @@ class SensorAPI(FlaskView):
             The list of values may include null values.
             The request body is limited by FLEXMEASURES_MAX_SENSOR_DATA_INGESTION_BYTES
             (3 MiB by default).
+
+            **Repeating values.**
+            With `repeat` and `until`, the values are a pattern (such as one day of SoC limits) that is saved, and then repeated daily, on the same weekday only, on workdays or on weekends, until the given date.
+            The pattern itself is saved too, unless the repeat days leave out the day it starts on (such as a Saturday pattern repeated on workdays).
+            The pattern may be at most one day long when repeated daily, on workdays or on weekends, or one week long when repeated on the same weekday,
+            it may not be finer than the sensor's resolution, and the sensor may not record instantaneous values.
+            Each repeat lands on the same local time in the sensor's timezone, also across daylight saving time transitions (¹).
+            The response then includes a `report`, which counts the values saved, lists the clock changes that left out, repeated or moved a value, and counts the clock changes checked.
+            Repeating is limited to one year after the pattern starts, and to FLEXMEASURES_MAX_REPEATED_SENSOR_VALUES values (100,000 by default).
+
+            **Dry run.**
+            With `dry-run`, nothing is saved, and the response holds the values that would be saved (`data`), in the sensor's unit and at its resolution, plus the `report` when repeating.
+            A dry run is always answered directly, rather than as a job.
+            `data` lists the values in the shape of posted sensor data, as regular series in time order (¹), with null values filling the gaps between repeats.
+
+            (¹) On a clock change, repeats stay on the local wall-clock time.
+            On fall-back, the repeated hour gets an extra event (reported under `duplicated`).
+            On spring-forward, a value whose slot the clock skips entirely is left out (`omitted`),
+            and a slot the clock skips in part starts when the clock resumes and keeps its full duration, so it may overlap the next slot (`shifted`).
+            In a dry run, `data` is therefore always a list of regular series: usually one, more when an event falls off the sensor's resolution grid (such as around half-hour clock changes).
 
           security:
             - ApiAuthKey: []
@@ -947,11 +1047,44 @@ class SensorAPI(FlaskView):
                       "start": "2021-06-07T00:00:00+02:00"
                       "duration": "PT1H"
                       "unit": "m³/h"
+                  repeat_dry_run:
+                    summary: Check what repeating two hourly SoC minima daily would save
+                    value:
+                      "values": [80, 90]
+                      "start": "2026-11-02T06:00:00+01:00"
+                      "duration": "PT2H"
+                      "unit": "kWh"
+                      "repeat": "daily"
+                      "until": "2026-11-03"
+                      "dry-run": true
           responses:
             202:
               description: ACCEPTED
             200:
               description: PROCESSED
+              content:
+                application/json:
+                  examples:
+                    repeat_dry_run:
+                      summary: What repeating two hourly SoC minima daily would save
+                      value:
+                        data:
+                          - start: "2026-11-02T06:00:00+01:00"
+                            duration: "PT26H"
+                            values: [80, 90, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, 80, 90]
+                            unit: "kWh"
+                        report:
+                          n-values: 4
+                          period: "daily"
+                          n-occurrences: 1
+                          pattern-included: true
+                          n-omitted: 0
+                          n-duplicated: 0
+                          n-shifted: 0
+                          n-transitions-checked: 0
+                          transitions: []
+                        status: PROCESSED
+                        message: Request has been processed.
             400:
               description: INVALID_REQUEST
             401:
@@ -965,12 +1098,31 @@ class SensorAPI(FlaskView):
           tags:
             - Sensors
         """
+        report = None
+        if expanded is not None and expanded["report"] is not None:
+            report = {
+                "n-values": int(expanded["values"].notna().sum()),
+                **expanded["report"].to_dict(),
+            }
+        if dry_run:
+            response, code = request_processed()
+            response["data"] = [
+                dict(chunk, unit=expanded["unit"])
+                for chunk in regular_series(
+                    expanded["values"], resolution=sensor.event_resolution
+                )
+            ]
+            if report is not None:
+                response["report"] = report
+            return response, code
         response, code = process_sensor_data_ingestion(
             sensor_id=sensor.id,
             user_id=current_user.id,
             sensor_data=sensor_data,
             force_synchronous=use_legacy_job_responses(sensor.generic_asset),
         )
+        if report is not None:
+            response = dict(response, report=report)
         return response, code
 
     @route("/<id>/data", methods=["GET"])
@@ -1995,8 +2147,15 @@ class SensorAPI(FlaskView):
         sensor_name = sensor.name
         if sensor_contains_data(sensor):
             check_access(sensor, "delete-data")
+        # An automation refers to its sensors by ID, which no foreign key protects, so its runs are refused once one is gone.
+        # Finding them works out the sensors of every automation, which is acceptable for something as rare as deleting a sensor.
+        involved_automations = get_automations_involving_sensor(sensor)
         delete_sensor_and_data(sensor)
         db.session.commit()
+        # This comes after the commit, as working out a status may roll back the session.
+        commit_refreshed_automation_statuses(
+            involved_automations, after=f"sensor {id} was deleted"
+        )
         current_app.logger.info("Deleted sensor '%s'." % sensor_name)
         return {}, 204
 
@@ -2774,6 +2933,10 @@ class SensorAPI(FlaskView):
           description: |
             This endpoint creates a new :ref:`annotation <annotations>` on a sensor.
 
+            Posting an annotation that already exists (same content, start, prior, type and source) returns it with status 200.
+            With a prior, a different end updates the end of the existing annotation,
+            unless it is also linked to other sensors, assets or organisations: then the request is refused with status 409.
+
           security:
             - ApiKeyAuth: []
           parameters:
@@ -2798,6 +2961,8 @@ class SensorAPI(FlaskView):
               description: UNAUTHORIZED
             403:
               description: INVALID_SENDER
+            409:
+              description: CONFLICT
             422:
               description: UNPROCESSABLE_ENTITY
           tags:
@@ -2806,7 +2971,10 @@ class SensorAPI(FlaskView):
         """
 
         # Use get_or_create to handle duplicates gracefully
-        annotation, is_new = get_or_create_annotation(annotation)
+        try:
+            annotation, is_new = get_or_create_annotation(annotation, annotated=sensor)
+        except AnnotationConflict as exc:
+            return conflicting_annotation(str(exc))
 
         # Link annotation to sensor
         if annotation not in sensor.annotations:

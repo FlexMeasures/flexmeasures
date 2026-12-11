@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from cron_descriptor import get_description, Options
 from croniter import croniter
 from croniter.croniter import CroniterError
+import humanize
 import isodate
 import pandas as pd
 from isodate.isoerror import ISO8601Error
@@ -28,8 +29,9 @@ from flask import current_app
 from marshmallow import ValidationError
 from rq import get_current_job
 from redis.exceptions import RedisError
+from rq.exceptions import InvalidJobOperation, NoSuchJobError
 from rq.job import Job, JobStatus
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import selectinload
 from werkzeug.exceptions import Forbidden
@@ -57,6 +59,13 @@ from flexmeasures.data.queries.generic_assets import (
     asset_is_in_subtree,
     descendants_cte,
 )
+from flexmeasures.data.services.automation_status import (
+    note_dispatch_failed,
+    note_dispatch_queued,
+    note_run_executed_and_commit,
+    refresh_automation_status,
+)
+from flexmeasures.data.services.report_templates import refuse_unfilled_placeholders
 from flexmeasures.data.services.utils import failed_job_reason
 from flexmeasures.data.services.data_generators import (
     annotation_sources,
@@ -78,6 +87,27 @@ FAILED_UPSTREAMS_ELSEWHERE = "failed-upstreams-elsewhere"
 _tick_report: ContextVar[list[dict[str, Any]] | None] = ContextVar(
     "automation_tick_report", default=None
 )
+
+
+# While a job of an automation is performed directly (see `direct_run_of_automation_job`), its run, mapped to the run that records the direct run instead.
+_direct_run_redirect: ContextVar[dict[int, int] | None] = ContextVar(
+    "automation_direct_run_redirect", default=None
+)
+# The key in a run's plan that marks it as the record of a direct run of another run's job.
+DIRECT_RUN_OF = "direct-run-of"
+
+
+def _recording_run_id(run_id: int | None) -> int | None:
+    """Return the run to record a job's start and outcome on, which is another run while that job is performed directly."""
+    redirect = _direct_run_redirect.get()
+    if run_id is None or not redirect:
+        return run_id
+    return redirect.get(run_id, run_id)
+
+
+def is_direct_run(run: AutomationRun) -> bool:
+    """Whether a run records a direct run of another run's job (see `direct_run_of_automation_job`), rather than a run of the automation itself."""
+    return DIRECT_RUN_OF in (run.plan or {})
 
 
 def _tick_report_position() -> int:
@@ -128,6 +158,8 @@ AUTOMATION_RUN_RESUMABLE_DISPATCH_STATES = (
 # The jobs of other types, such as reports and plugin types, take a fresh ID on every dispatch,
 # so retrying one could queue the same work twice; such a run is recorded and reported, but left where it failed.
 AUTOMATION_RUN_RETRIED_TYPES = ("forecasting", "scheduling")
+# How long a failed job waits before it is queued again, for an automation that retries its failed jobs without saying how long to wait.
+AUTOMATION_JOB_DEFAULT_RETRY_DELAY = timedelta(minutes=1)
 # The error type of a run skipped for being older than a runner's catch-up bound (see `skip_stale_automation_runs`).
 MISSED_RUN_TOO_OLD = "MissedRunTooOld"
 
@@ -182,6 +214,31 @@ def _retry_delay(attempt_count: int) -> timedelta:
     doubling = attempt_count - 2
     delay = AUTOMATION_RUN_FIRST_RETRY_DELAY * (2**doubling)
     return min(delay, AUTOMATION_RUN_MAX_RETRY_DELAY)
+
+
+def max_dispatch_attempts(automation: Automation) -> int:
+    """How often a runner may attempt to dispatch one run of this automation, which the automation may set itself."""
+    if automation.max_dispatch_attempts is None:
+        return AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS
+    return automation.max_dispatch_attempts
+
+
+def max_dispatch_attempts_criterion():
+    """Return the SQL counterpart of `max_dispatch_attempts`, for a query that joins the automation."""
+    return func.coalesce(
+        Automation.max_dispatch_attempts, AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS
+    )
+
+
+def dispatch_retry_delay(automation: Automation, attempt_count: int) -> timedelta:
+    """How long to wait before a run of this automation may be dispatched again, after this many attempts.
+
+    An automation that sets a delay waits exactly that long before every retry,
+    and otherwise the delay grows with each attempt (see `_retry_delay`).
+    """
+    if automation.dispatch_retry_delay is not None:
+        return automation.dispatch_retry_delay
+    return _retry_delay(attempt_count)
 
 
 def _claim_is_available(now: datetime):
@@ -343,7 +400,7 @@ def claim_existing_automation_run(
             AutomationRun.id == run.id,
             AutomationRun.dispatch_state.in_(dispatch_states),
             AutomationRun.dispatch_completed_at.is_(None),
-            AutomationRun.attempt_count < AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS,
+            AutomationRun.attempt_count < max_dispatch_attempts(run.automation),
             _claim_is_available(now),
         )
         .values(
@@ -419,7 +476,7 @@ def skip_stale_automation_runs(
             AutomationRun.dispatch_completed_at.is_(None),
             AutomationRun.first_enqueued_at.is_(None),
             # A run which used up its attempts failed for good, and is left for monitoring to report.
-            AutomationRun.attempt_count < AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS,
+            AutomationRun.attempt_count < max_dispatch_attempts_criterion(),
             AutomationRun.scheduled_at < oldest_allowed,
             _claim_is_available(now),
         )
@@ -454,6 +511,7 @@ def get_dispatchable_automation_runs(
     token = _tick_report.set(report)
     try:
         reconcile_unfinished_automation_jobs()
+        retry_failed_automation_jobs(now)
         give_up_abandoned_on_demand_runs(now)
     finally:
         _tick_report.reset(token)
@@ -474,7 +532,7 @@ def get_dispatchable_automation_runs(
             AutomationRun.dispatch_state.in_(AUTOMATION_RUN_RESUMABLE_DISPATCH_STATES),
             AutomationRun.dispatch_completed_at.is_(None),
             # A run which used up its attempts is left as it is, rather than dispatched again every minute.
-            AutomationRun.attempt_count < AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS,
+            AutomationRun.attempt_count < max_dispatch_attempts_criterion(),
             _claim_is_available(now),
         )
         .order_by(AutomationRun.scheduled_at, AutomationRun.id)
@@ -549,7 +607,7 @@ def _dispatch_was_given_up(run: AutomationRun) -> bool:
         and (
             run.trigger == "on-demand"
             or run.automation_type not in AUTOMATION_RUN_RETRIED_TYPES
-            or run.attempt_count >= AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS
+            or run.attempt_count >= max_dispatch_attempts(run.automation)
         )
     )
 
@@ -973,6 +1031,9 @@ def _release_runs_waiting_for_ended_run(run: AutomationRun) -> None:
     """
     if run.execution_completed_at is None and not _dispatch_was_given_up(run):
         return
+    if is_direct_run(run):
+        # Nothing waits for a direct run of a job, as the runs waiting for the original run go by that run (see `direct_run_of_automation_job`).
+        return
     try:
         release_automation_runs_waiting_for(run)
     except SQLAlchemyError as exc:
@@ -1098,6 +1159,7 @@ def mark_automation_run_dispatch_queued(
     run.claim_owner = None
     run.claim_expires_at = None
     _finish_attempt(attempt, "queued", run.queued_job_count)
+    note_dispatch_queued(run)
     db.session.commit()
 
 
@@ -1122,11 +1184,15 @@ def mark_automation_run_dispatch_failed(
     run.last_error_type = error.__class__.__name__
     run.last_error_message = str(error)
     # Hand the occurrence back rather than making the next runner wait out this attempt's lease,
-    # but not before the delay this attempt earned (see `_retry_delay`).
+    # but not before the delay this attempt earned (see `dispatch_retry_delay`).
     run.claim_owner = None
-    run.claim_expires_at = _now_utc() + _retry_delay(run.attempt_count)
+    run.claim_expires_at = _now_utc() + dispatch_retry_delay(
+        run.automation, run.attempt_count
+    )
     _finish_attempt(attempt, run.dispatch_state, queued_count, error)
     db.session.commit()
+    # Only now, as working out the status may roll back the session, which would lose the record of the failure.
+    note_dispatch_failed(run.id)
     if _dispatch_was_given_up(run):
         # No runner will pick this occurrence up again, so this is the moment FlexMeasures gives up on dispatching it:
         # only scheduled forecasts and schedules are dispatched again, and only while they have attempts left (see `get_dispatchable_automation_runs`).
@@ -1142,6 +1208,7 @@ def record_automation_job_started(
     run_id: int | None, logical_job_key: str | None
 ) -> None:
     """Record that a worker started an automation-created job."""
+    run_id = _recording_run_id(run_id)
     if run_id is None or logical_job_key is None:
         return
     now = _now_utc()
@@ -1160,24 +1227,315 @@ def record_automation_job_started(
     db.session.commit()
 
 
+def job_retry_delay(automation: Automation) -> timedelta:
+    """How long a failed job of this automation waits before it is queued again."""
+    if automation.job_retry_delay is not None:
+        return automation.job_retry_delay
+    return AUTOMATION_JOB_DEFAULT_RETRY_DELAY
+
+
+def _job_retries_end_reason(run: AutomationRun, now: datetime) -> str | None:
+    """Say why the failed jobs of this run are not (or no longer) retried, or return None if they may be.
+
+    Only the scheduled runs of the types whose jobs can safely run twice are retried (see `AUTOMATION_RUN_RETRIED_TYPES`).
+    Retries stop once the automation's next run is due, as that run computes the same results anew,
+    and a schedule computed for an older run must not overwrite a newer one.
+    They also stop once the automation is deactivated.
+    """
+    automation = run.automation
+    if (
+        run.trigger != "schedule"
+        or run.automation_type not in AUTOMATION_RUN_RETRIED_TYPES
+        or automation.max_job_retries <= 0
+    ):
+        return "its automation does not retry failed jobs"
+    if not automation.active:
+        return "its automation was deactivated"
+    next_run = get_next_scheduled_run(automation, run.scheduled_at)
+    if next_run is None:
+        # The automation is active, so its recurrence or timezone cannot be read, which leaves no way to tell when its next run takes over.
+        return "its automation's recurrence does not say when its next run is due"
+    if next_run <= floor_to_minute(now):
+        return "its automation's next run is due"
+    failed = [job for job in run.job_intents if job.status == "failed"]
+    if any(job.retry_count >= automation.max_job_retries for job in failed):
+        return f"a job failed after {pluralize('retry', automation.max_job_retries, include_count=True)}, the most its automation allows"
+    return None
+
+
+def _run_has_job_retry_pending(run: AutomationRun) -> bool:
+    """Whether a failed job of this run is still to be queued again."""
+    return any(
+        job.status == "failed" and job.retry_due_at is not None
+        for job in run.job_intents
+    )
+
+
+def _plan_job_retries(run: AutomationRun, now: datetime) -> str | None:
+    """Keep the failed jobs of a run up for a retry, if they all are, and otherwise give up on retrying any of them.
+
+    A run only succeeds once each of its jobs did, so a failed job that will not be retried leaves no point in retrying the others.
+    Each failed job says when it is due to be retried; this only clears that once the run's retries end.
+
+    :returns: why the retries ended, or None if they continue.
+    """
+    reason = _job_retries_end_reason(run, now)
+    if reason is not None:
+        for job in run.job_intents:
+            job.retry_due_at = None
+    return reason
+
+
+def _fetch_rq_job(job: AutomationRunJob) -> Job:
+    """Fetch the RQ job that a job of a run was queued as.
+
+    :raises NoSuchJobError: if the job has left Redis since.
+    """
+    queue = current_app.queues[job.queue]
+    return Job.fetch(
+        job.rq_job_id, connection=queue.connection, serializer=queue.serializer
+    )
+
+
+def _mark_job_retried(job: AutomationRunJob) -> None:
+    """Record on a job of a run that it was put back in its queue (not committed yet)."""
+    job.status = "queued"
+    job.retry_count += 1
+    job.retry_due_at = None
+    job.started_at = None
+    job.finished_at = None
+    job.run.execution_state = "running"
+
+
+def _claim_job_retry(job: AutomationRunJob) -> bool:
+    """Claim the retry of a failed job of a run, so that of two runners ticking at once, only one queues it again (not committed yet).
+
+    The database decides which runner wins, as it does for dispatch (see `claim_existing_automation_run`):
+    the update only matches the job as this runner read it, still failed, waiting for a retry, and retried as often as it was then.
+    A second runner's update waits for the first one's to be committed, and then matches nothing.
+    The row stays locked until the claim is committed or rolled back, so a runner that fails to queue the job leaves it up for a retry.
+
+    :returns: whether this runner claimed the retry.
+    """
+    claimed = db.session.execute(
+        update(AutomationRunJob)
+        .where(
+            AutomationRunJob.id == job.id,
+            AutomationRunJob.status == "failed",
+            AutomationRunJob.retry_due_at.is_not(None),
+            AutomationRunJob.retry_count == job.retry_count,
+        )
+        .values(status="queued")
+        .execution_options(synchronize_session=False)
+    )
+    return claimed.rowcount == 1
+
+
+def _requeue_failed_job(
+    job: AutomationRunJob, dependents: list[AutomationRunJob]
+) -> bool:
+    """Queue a failed job of a run again, under the job ID it had, and let the failed jobs waiting for it wait for it again.
+
+    Each job keeps its arguments, so it computes what it was planned to compute.
+    The jobs waiting for it go back to RQ's deferred registry, rather than into the queue,
+    because RQ still knows they depend on this job, and queues them itself once it succeeds.
+    Queueing them here, too, would run them twice.
+    Nothing is queued if another runner claimed the retry first (see `_claim_job_retry`).
+
+    :param dependents:          the failed jobs of the run that wait for this job, directly or through one another.
+    :returns:                   whether this runner queued the job again.
+    :raises NoSuchJobError:     if one of the jobs has left Redis since.
+    :raises InvalidJobOperation: if the job is not listed as failed in Redis.
+    """
+    if not _claim_job_retry(job):
+        return False
+    rq_job = _fetch_rq_job(job)
+    rq_dependents = [_fetch_rq_job(dependent) for dependent in dependents]
+    queue = current_app.queues[job.queue]
+    for rq_dependent in rq_dependents:
+        # The status page reads a job's error from its meta, which would otherwise outlive the retry.
+        rq_dependent.meta.pop("exception", None)
+        rq_dependent.save_meta()
+        dependent_queue = current_app.queues[rq_dependent.origin]
+        dependent_queue.failed_job_registry.remove(rq_dependent)
+        rq_dependent.set_status(JobStatus.DEFERRED)
+        dependent_queue.deferred_job_registry.add(rq_dependent)
+    rq_job.meta.pop("exception", None)
+    rq_job.save_meta()
+    queue.failed_job_registry.requeue(rq_job)
+    for retried in (job, *dependents):
+        _mark_job_retried(retried)
+    return True
+
+
+def _failed_dependents(
+    run: AutomationRun, keys: set[str], skip: set[str]
+) -> list[AutomationRunJob]:
+    """Return the failed jobs of a run that wait for one of these jobs, directly or through one another, in the order they were planned."""
+    waiting = set(keys)
+    dependents = []
+    changed = True
+    while changed:
+        changed = False
+        for job in run.job_intents:
+            if (
+                job.status == "failed"
+                and job.logical_job_key not in waiting
+                and job.logical_job_key not in skip
+                and waiting.intersection(job.depends_on or [])
+            ):
+                waiting.add(job.logical_job_key)
+                dependents.append(job)
+                changed = True
+    return dependents
+
+
+def _requeue_due_jobs(run: AutomationRun, now: datetime) -> tuple[int, str | None]:
+    """Queue again each failed job of a run that is due for a retry, and whose dependencies all succeeded.
+
+    A job that failed because one before it did, such as a later device of a sequential schedule or a wrap-up job,
+    waits for that one again, and runs once it succeeded (see `_requeue_failed_job`).
+    A run whose job cannot be queued again ends as failed, as it can no longer succeed,
+    also after other jobs of it were queued again.
+
+    :returns: how many jobs were queued again, not counting the jobs that wait for them,
+              and why the run's retries ended, or None if they did not.
+    """
+    statuses = {job.logical_job_key: job.status for job in run.job_intents}
+    retried: set[str] = set()
+    n_requeued = 0
+    for job in run.job_intents:
+        if (
+            job.status != "failed"
+            or job.logical_job_key in retried
+            or job.retry_due_at is None
+            or job.retry_due_at > now
+            or any(statuses.get(key) != "succeeded" for key in job.depends_on or [])
+        ):
+            continue
+        dependents = _failed_dependents(run, {job.logical_job_key}, retried)
+        try:
+            requeued = _requeue_failed_job(job, dependents)
+        except (NoSuchJobError, InvalidJobOperation) as exc:
+            # Undo the claim on the job, which was not queued again after all.
+            db.session.rollback()
+            run.last_error_type = exc.__class__.__name__
+            run.last_error_message = f"Job {job.rq_job_id} could not be retried, as it is no longer listed as failed in its queue."
+            _end_job_retries(run, now)
+            return n_requeued, run.last_error_message
+        if not requeued:
+            # Another runner queued it again, and reports that; read the job anew, as this runner's copy is out of date.
+            db.session.expire(job)
+            retried.add(job.logical_job_key)
+            continue
+        # Record each job as soon as it is back in Redis, so that a later failure does not lose what this one did.
+        db.session.commit()
+        retried.update(
+            {
+                job.logical_job_key,
+                *(dependent.logical_job_key for dependent in dependents),
+            }
+        )
+        n_requeued += 1
+    return n_requeued, None
+
+
+def _end_job_retries(run: AutomationRun, now: datetime) -> None:
+    """Give up on retrying the failed jobs of a run, which ends it as failed, and act on that as on any other failed run."""
+    for job in run.job_intents:
+        job.retry_due_at = None
+    _refresh_run_execution_state(run, now)
+    db.session.commit()
+    # Only now, so that a failure to work out the status cannot lose the record of the run's end.
+    note_run_executed_and_commit(run.id)
+    if run.execution_state == "failed":
+        from flexmeasures.data.services.automation_failure_hooks import (
+            notify_critical_automation_failure,
+        )
+
+        notify_critical_automation_failure(run, "execution")
+    _release_runs_waiting_for_ended_run(run)
+
+
+def retry_failed_automation_jobs(now: datetime | None = None) -> None:
+    """Queue again the failed jobs of automation runs that are due for a retry, or give up on them once their retries ended.
+
+    An automation retries a failed job up to its ``max_job_retries``, waiting its ``job_retry_delay`` before each retry,
+    and only until its next run is due (see `_job_retries_end_reason`).
+    Only the failed jobs and the jobs that failed because of them are queued again; jobs that succeeded are not run twice.
+    The jobs that failed because of an earlier job wait for it again, and RQ queues them once it succeeded.
+    """
+    if now is None:
+        now = _now_utc()
+    runs = db.session.scalars(
+        select(AutomationRun)
+        .where(
+            AutomationRun.job_intents.any(
+                and_(
+                    AutomationRunJob.status == "failed",
+                    AutomationRunJob.retry_due_at.is_not(None),
+                )
+            )
+        )
+        .order_by(AutomationRun.scheduled_at, AutomationRun.id)
+    ).all()
+    for run in runs:
+        position = _tick_report_position()
+        reason = _job_retries_end_reason(run, now)
+        if reason is not None:
+            _end_job_retries(run, now)
+            _report_to_tick(
+                run,
+                "retries-ended",
+                f"{reason[0].upper()}{reason[1:]}.",
+                position,
+            )
+            continue
+        try:
+            n_requeued, end_reason = _requeue_due_jobs(run, now)
+        except RedisError as exc:
+            db.session.rollback()
+            current_app.logger.warning(
+                f"Could not retry the failed jobs of automation run {run.id}: {exc}"
+            )
+            continue
+        if n_requeued:
+            _report_to_tick(
+                run,
+                "retried",
+                f"{pluralize('failed job', n_requeued, include_count=True)} queued again.",
+                position,
+            )
+            position += 1
+        if end_reason is not None:
+            # A job could not be queued again, which ended the run's retries (see `_requeue_due_jobs`), also when others were.
+            _report_to_tick(run, "retries-ended", end_reason, position)
+
+
 def _refresh_run_execution_state(run: AutomationRun, now: datetime) -> None:
     """Derive a run's execution state from the state of all the jobs it created.
 
     A failed job keeps the whole run failed:
     a later job succeeding, as the wrap-up job does whatever became of the cycle jobs it reports on,
     must not put the run back to 'running' and bury the failure.
+    A failed job that is still to be retried is the exception (see `_plan_job_retries`):
+    its run keeps running until the retries succeed, or run out.
     """
     statuses = [job.status for job in run.job_intents]
     finished = all(status in ("succeeded", "failed", "canceled") for status in statuses)
-    if "failed" in statuses:
+    retry_pending = _run_has_job_retry_pending(run)
+    if "failed" in statuses and not retry_pending:
         run.execution_state = "failed"
     elif finished and all(status == "succeeded" for status in statuses):
         run.execution_state = "succeeded"
     else:
         run.execution_state = "running"
-    if finished or (
-        run.execution_state == "failed"
-        and not any(status == "running" for status in statuses)
+    if not retry_pending and (
+        finished
+        or (
+            run.execution_state == "failed"
+            and not any(status == "running" for status in statuses)
+        )
     ):
         # A failed run is over once nothing of it is running any more:
         # the jobs it has left are a wrap-up that reports on a job which failed, or cycles a failed job blocks.
@@ -1189,6 +1547,7 @@ def record_automation_job_succeeded(
     run_id: int | None, logical_job_key: str | None
 ) -> None:
     """Record that a worker finished an automation-created job successfully."""
+    run_id = _recording_run_id(run_id)
     if run_id is None or logical_job_key is None:
         return
     now = _now_utc()
@@ -1201,9 +1560,17 @@ def record_automation_job_succeeded(
         return
     intent.status = "succeeded"
     intent.finished_at = now
-    _refresh_run_execution_state(intent.run, now)
+    run = intent.run
+    _refresh_run_execution_state(run, now)
+    if run.execution_state == "succeeded" and any(
+        job.retry_count for job in run.job_intents
+    ):
+        # The retries made up for every failure, which each job still records, so the run no longer reports one.
+        run.last_error_type = None
+        run.last_error_message = None
     db.session.commit()
-    _release_runs_waiting_for_ended_run(intent.run)
+    note_run_executed_and_commit(run.id)
+    _release_runs_waiting_for_ended_run(run)
 
 
 def record_automation_job_failed(
@@ -1260,6 +1627,7 @@ def _record_automation_job_failure(
     Roll back first, so that the failure is still recorded.
     The job's own uncommitted work is lost either way, since it is failing.
     """
+    run_id = _recording_run_id(run_id)
     if run_id is None or logical_job_key is None:
         return
     db.session.rollback()
@@ -1284,11 +1652,18 @@ def _record_automation_job_failure(
     intent.last_error_type = error_type
     intent.last_error_message = error_message
     run = intent.run
+    # A job failed for an earlier failure only needs that one to be fixed, so it waits for no delay of its own.
+    intent.retry_due_at = (
+        now if keeps_run_error else now + job_retry_delay(run.automation)
+    )
+    _plan_job_retries(run, now)
     _refresh_run_execution_state(run, now)
     if not (keeps_run_error and run.last_error_type is not None):
         run.last_error_type = error_type
         run.last_error_message = error_message
     db.session.commit()
+    # Only now, so that a failure to work out the status cannot lose the record of the job's failure.
+    note_run_executed_and_commit(run.id)
     if run.execution_state == "failed":
         from flexmeasures.data.services.automation_failure_hooks import (
             notify_critical_automation_failure,
@@ -1332,6 +1707,8 @@ def reconcile_unfinished_automation_jobs() -> None:
         .where(
             AutomationRun.execution_completed_at.is_(None),
             AutomationRunJob.status.in_(("queued", "running")),
+            # A direct run's job is performed by a CLI process rather than a worker, so Redis knows nothing of how it goes.
+            ~AutomationRun.plan.has_key(DIRECT_RUN_OF),
         )
         .order_by(AutomationRunJob.id)
     ):
@@ -1490,6 +1867,117 @@ def _logical_job_key(run_id: int, rq_job_id: str) -> str | None:
             run_id=run_id, rq_job_id=rq_job_id
         )
     )
+
+
+def _automation_run_of_job(rq_job: Job) -> tuple[AutomationRunJob, int] | None:
+    """Return the record of an automation's job on the run that queued it, and that run's ID, or None if the job is not recorded on a run.
+
+    A schedule, report or plugin job names its run in its trigger, and its run recorded it under its RQ ID (see `record_outcome_on_automation_run`).
+    A forecast job is handed its run and the key it was recorded under as arguments (see `run_train_predict_cycle_job`).
+    """
+    run_id = (rq_job.meta.get("trigger") or {}).get("automation_run_id")
+    if run_id is None:
+        run_id = rq_job.kwargs.get("automation_run_id")
+    if run_id is None:
+        return None
+    logical_job_key = _logical_job_key(run_id, rq_job.id) or rq_job.kwargs.get(
+        "logical_job_key"
+    )
+    if logical_job_key is None:
+        return None
+    intent = db.session.scalars(
+        select(AutomationRunJob).filter_by(
+            run_id=run_id, logical_job_key=logical_job_key
+        )
+    ).one_or_none()
+    if intent is None:
+        return None
+    return intent, run_id
+
+
+def _new_direct_run(original_intent: AutomationRunJob, rq_job: Job) -> AutomationRun:
+    """Record a run on demand for a direct run of a job of another run, with that job on it, and commit it.
+
+    The run is recorded as already dispatched, so that no runner queues its job (see `get_dispatchable_automation_runs`).
+    It computes what the job of the original run computes, so it takes that run's revision, parameters and generator.
+    """
+    original = original_intent.run
+    automation = original.automation
+    now = _now_utc()
+    run = _new_on_demand_run(automation, floor_to_minute(now), "queued")
+    run.revision = original.revision
+    run.generator_id = original.generator_id
+    run.parameters = dict(original.parameters or {})
+    run.plan = {
+        **dict(run.plan or {}),
+        "revision": original.revision,
+        "generator_id": original.generator_id,
+        DIRECT_RUN_OF: {"run": original.id, "job": rq_job.id},
+    }
+    owner = _runner_owner()
+    run.claimed_at = now
+    run.attempt_count = 1
+    run.first_enqueued_at = now
+    run.dispatch_completed_at = now
+    db.session.flush()
+    attempt = _new_attempt(run, owner, now)
+    _finish_attempt(attempt, "queued", 1)
+    db.session.add(
+        AutomationRunJob(
+            run=run,
+            logical_job_key=original_intent.logical_job_key,
+            # A job is recorded on one run only, so this record of it gets an ID of its own.
+            rq_job_id=f"direct-run-{run.id}-{rq_job.id}",
+            queue=original_intent.queue,
+            kind=original_intent.kind,
+            status="queued",
+            enqueued_at=now,
+        )
+    )
+    db.session.commit()
+    return run
+
+
+@contextmanager
+def direct_run_of_automation_job(rq_job: Job):
+    """Record the direct run of an automation's job (see `flexmeasures jobs run-job --direct-run`) on a run of its own, while it lasts.
+
+    Performed directly, a job reports its start and outcome to the run that queued it, as it would on a worker.
+    That run is left as it was, though, such as failed with the error it failed on, so its job's reports go to a new run on demand instead,
+    which is marked as a direct run of the original run and job in its plan.
+    The beliefs the job saves then have a run that shows it ran.
+    That new run pages nobody when it fails, and is left out of the reports on failed runs, as whoever performs it sees the outcome right away.
+    Nothing waits for it, either, as the runs waiting for the original run go by the original run.
+
+    Yields the new run, or None for a job that no run recorded, which is performed without recording anything.
+    """
+    found = _automation_run_of_job(rq_job)
+    if found is None:
+        yield None
+        return
+    original_intent, original_run_id = found
+    run = _new_direct_run(original_intent, rq_job)
+    run_id, logical_job_key = run.id, original_intent.logical_job_key
+    token = _direct_run_redirect.set({original_run_id: run_id})
+    try:
+        yield run
+    except BaseException as exc:
+        # A job usually records its own failure, but not, for instance, one interrupted at a breakpoint, which would otherwise stay running.
+        _record_automation_job_failure(
+            run_id, logical_job_key, exc.__class__.__name__, str(exc)
+        )
+        raise
+    else:
+        # A job whose function records nothing itself still ended.
+        intent = db.session.scalars(
+            select(AutomationRunJob).filter_by(
+                run_id=run_id, logical_job_key=logical_job_key
+            )
+        ).one()
+        if intent.status not in ("succeeded", "failed"):
+            record_automation_job_succeeded(run_id, logical_job_key)
+    finally:
+        _direct_run_redirect.reset(token)
 
 
 # Fields naming a sensor that a scheduler records its results on, rather than reads from.
@@ -2057,6 +2545,40 @@ class AutomationSensorsUnknown(Exception):
     """
 
 
+def _flatten_validation_messages(messages: Any, path: str = ""):
+    """Yield each message of a marshmallow `ValidationError` with the path to its field, such as "past-regressors[0]"."""
+    if isinstance(messages, dict):
+        for key, value in messages.items():
+            if key == "_schema":
+                # An error about the schema as a whole belongs to the field holding it.
+                sub_path = path
+            elif isinstance(key, int):
+                sub_path = f"{path}[{key}]"
+            else:
+                sub_path = f"{path}.{key}" if path else str(key)
+            yield from _flatten_validation_messages(value, sub_path)
+    elif isinstance(messages, (list, tuple)):
+        for message in messages:
+            yield from _flatten_validation_messages(message, path)
+    else:
+        yield path, str(messages)
+
+
+def describe_automation_error(exc: Exception) -> str:
+    """Say what went wrong in one line, for an automation's status message and the CLI.
+
+    A marshmallow `ValidationError` holds its messages in a nested dict, which reads poorly as it is,
+    so its messages are listed by field path instead, e.g. "past-regressors[0]: No sensor found with ID 10.",
+    several joined with "; ". Any other error is described by its own message.
+    """
+    if not isinstance(exc, ValidationError):
+        return str(exc)
+    return "; ".join(
+        f"{path}: {message}" if path else message
+        for path, message in _flatten_validation_messages(exc.messages)
+    )
+
+
 def resolve_schedule_automation_sensors(
     parameters: dict, asset_id: int, automation_timezone: str | None = None
 ) -> dict[str, list[Sensor]]:
@@ -2108,7 +2630,7 @@ def resolve_schedule_automation_sensors(
             # and the caller goes on to render a response through it.
             db.session.rollback()
         raise AutomationSensorsUnknown(
-            f"Could not determine the sensors of schedule automation on asset {asset_id}: {exc}"
+            f"Could not determine the sensors of schedule automation on asset {asset_id}: {describe_automation_error(exc)}"
         ) from exc
 
     resolved_trigger = {
@@ -2155,7 +2677,7 @@ def resolve_automation_sensors(
             )
         except (NotImplementedError, ValidationError, ValueError) as exc:
             raise AutomationSensorsUnknown(
-                f"Could not determine the sensors of schedule automation {automation.id}: {exc}"
+                f"Could not determine the sensors of schedule automation {automation.id}: {describe_automation_error(exc)}"
             ) from exc
     generator = generator_of_run(automation, automation_run)
     if generator is None:
@@ -2182,7 +2704,7 @@ def resolve_automation_sensors(
         )
     except (NotImplementedError, ValidationError) as e:
         raise AutomationSensorsUnknown(
-            f"Could not determine the sensors of automation {automation.id}: {e}"
+            f"Could not determine the sensors of automation {automation.id}: {describe_automation_error(e)}"
         ) from e
 
 
@@ -2805,9 +3327,49 @@ def _prepare_forecast_automation(
     if forecaster is None:
         # With a source, the class and its config come from the source, so the source is what failed.
         if source is not None:
-            raise ValueError(f"Data source {source.id} does not store a forecaster.")
+            raise ValueError(_source_refusal(source, "forecaster"))
         raise ValueError(f"Could not set up forecaster '{model}'.")
     return forecaster, deserialized_parameters, warnings
+
+
+# The automation type that runs each kind of data generator a source can store, to point a user at the type that would accept their source.
+AUTOMATION_TYPE_PER_GENERATOR_KIND = {
+    "forecaster": "forecasting",
+    "reporter": "reporting",
+}
+
+
+def _source_refusal(source, wanted: str) -> str:
+    """Say why a source cannot be used for an automation that needs a data generator of the wanted kind, and what to change.
+
+    A source's type says what its data counts as, which need not be the kind of data generator it stores:
+    a sum of forecasts is saved under a forecaster-type source by a reporter (see `AggregatorReporter.source_type`).
+    So the refusal names what the source stores, and the automation type that would accept it.
+
+    :param wanted:  "forecaster" or "reporter".
+    """
+    try:
+        data_generator = source.data_generator
+    except NotImplementedError:
+        data_generator = None
+    if isinstance(data_generator, Reporter):
+        stored = "reporter"
+    elif isinstance(data_generator, Forecaster):
+        stored = "forecaster"
+    else:
+        return f"Data source {source.id} does not store a {wanted}."
+    if stored == wanted:
+        # Refused for another reason, such as its stored config failing to load.
+        return f"Data source {source.id} stores a {wanted} that could not be set up."
+    what_it_is = f"a {stored} ({source.model})"
+    if source.type == wanted:
+        # Its type is what the user sees, so say why the source is of that type all the same.
+        data = {"forecaster": "forecasts", "reporter": "reports"}[wanted]
+        what_it_is += f" computing {data} from other {data}, such as their sum"
+    return (
+        f"Source {source.id} is not a {wanted}, but {what_it_is}."
+        f' To use this source, set the automation type to "{AUTOMATION_TYPE_PER_GENERATOR_KIND[stored]}".'
+    )
 
 
 def _prepare_report_automation(
@@ -2841,7 +3403,7 @@ def _prepare_report_automation(
     if reporter is None:
         # With a source, the class and its config come from the source, so the source is what failed.
         if source is not None:
-            raise ValueError(f"Data source {source.id} does not store a reporter.")
+            raise ValueError(_source_refusal(source, "reporter"))
         raise ValueError(f"Could not set up reporter '{generator_class}'.")
     # Validate with the chosen reporter's own parameters schema,
     # which may extend the base ReporterParametersSchema.
@@ -2868,10 +3430,15 @@ def create_automation(
     check_permissions: bool = False,
     dependencies: list[dict[str, Any]] | None = None,
     monitored: bool = True,
+    max_dispatch_attempts: int | None = None,
+    dispatch_retry_delay: timedelta | None = None,
+    max_job_retries: int = 0,
+    job_retry_delay: timedelta | None = None,
 ) -> tuple[Automation, list[str]]:
     """Create an automation through its registered handler, without committing.
 
     :param dependencies:    the automations whose runs this automation's runs wait for (see `set_automation_dependencies`).
+    The retry settings are described on `Automation`; None keeps a setting's default.
     """
     from flexmeasures.data.automations import (
         get_automation_handler,
@@ -2879,6 +3446,13 @@ def create_automation(
     )
 
     validate_automation_type(automation_type)
+    retry_settings = dict(
+        max_dispatch_attempts=max_dispatch_attempts,
+        dispatch_retry_delay=dispatch_retry_delay,
+        max_job_retries=max_job_retries,
+        job_retry_delay=job_retry_delay,
+    )
+    validate_retry_settings(automation_type, retry_settings)
     if dependencies:
         # Check these first, so that nothing is set up for an automation that is refused.
         validate_automation_dependencies(
@@ -2899,12 +3473,14 @@ def create_automation(
         origin=origin,
         check_permissions=check_permissions,
     )
-    # Set here rather than by the handler, so that no handler, a plugin's included, needs to know about monitoring.
+    # Set here rather than by the handler, so that no handler, a plugin's included, needs to know about monitoring, or retries.
     automation.monitored = monitored
+    _set_retry_settings(automation, retry_settings)
     if check_permissions:
         automation.execution_user_id = _current_user_id()
     if dependencies:
         set_automation_dependencies(automation, dependencies, origin=origin)
+    refresh_automation_status(automation)
     return automation, warnings
 
 
@@ -2938,14 +3514,37 @@ class RunUserLacksAccess(Forbidden):
     """An edit refused because the user whom the automation runs as could not run the edited definition.
 
     The refusal itself is kept apart from how to take over the runs, which the API and the edit form each say in their own way.
+    The reason names the kind of refusal for machines, as `RunsRefused` does.
     """
 
-    def __init__(self, refusal: str, editor: str):
+    def __init__(
+        self, refusal: str, editor: str, reason: str = "run-user-lacks-access"
+    ):
         super().__init__()
         self.refusal = refusal
+        self.reason = reason
         self.api_message = (
             f"{refusal} Send run-as-me to have it run as you, {editor}, instead."
         )
+
+
+class UnnameableRunUser(ValueError):
+    """A user named to run an automation who does not exist, is inactive, or is not one the user making the change may see.
+
+    The three are refused alike, so that the refusal tells nothing about users of other organisations;
+    an interface reports it against the field naming the user (`run-as` in the API).
+    """
+
+
+class AssignedRunUserLacksAccess(Forbidden):
+    """An edit refused because the user it names for the automation to run as could not run it, as every run would then be refused.
+
+    The refusal says why (see `run_user_problem`), and leaves it to the interface to say that nothing was changed.
+    """
+
+    def __init__(self, refusal: str):
+        super().__init__(refusal)
+        self.refusal = refusal
 
 
 def describe_run_user(user_id: int | None) -> str:
@@ -3118,6 +3717,8 @@ def _prepare_builtin_automation(
         input_sensors = schedule_sensors["input_sensors"]
         output_sensors = schedule_sensors["output_sensors"]
     elif automation_type == "reporting":
+        # A report started from a template names what is still missing, rather than failing on the placeholder later.
+        refuse_unfilled_placeholders(config, parameters)
         reporter, deserialized_parameters, report_warnings = _prepare_report_automation(
             parameters, cronstr, timezone, generator_class, config, source
         )
@@ -3344,6 +3945,7 @@ def _check_run_user_access(automation: Automation, prepared: PreparedAutomation)
             f"You cannot change this automation while it runs as {describe_run_user(automation.execution_user_id)},"
             " who is missing or inactive.",
             editor,
+            reason="run-user-inactive",
         )
     kept_sensor_ids = current_sensor_ids(automation)
     for role, permission, _, _ in SENSOR_ROLES:
@@ -3416,6 +4018,27 @@ def _take_over_runs(automation: Automation) -> list[str]:
     return _set_run_user(automation, _current_user_id())
 
 
+def _change_run_user(
+    automation: Automation, run_as_editor: bool, run_as_user_id: int | None
+) -> list[str]:
+    """Make the user making a change, or the named user, the one whom the automation runs as, if either was asked for.
+
+    A named user is checked on the edited automation, so against what it computes from now on.
+
+    :returns: a list of (human-readable) changes; empty if nothing changed.
+    :raises AssignedRunUserLacksAccess: if the named user could not run the automation.
+    """
+    if run_as_editor:
+        return _take_over_runs(automation)
+    if run_as_user_id is None:
+        return []
+    changes = _set_run_user(automation, run_as_user_id)
+    problem = run_user_problem(automation, named=True)
+    if problem is not None:
+        raise AssignedRunUserLacksAccess(problem)
+    return changes
+
+
 def _set_run_user(automation: Automation, user_id: int) -> list[str]:
     """Make the given user the one whom the automation runs as.
 
@@ -3451,14 +4074,25 @@ def _validate_automation_edit(
             "Only a user making the change can have the automation run as them."
         )
     if run_as_user_id is not None:
-        if check_permissions or run_as_editor:
+        if run_as_editor:
             raise ValueError(
-                "Only the CLI, which is trusted, can have the automation run as someone else."
+                "Name either the user to run the automation as, or have it run as you, not both."
             )
         run_as_user = db.session.get(User, run_as_user_id)
-        if run_as_user is None or not run_as_user.active:
-            raise ValueError(
-                f"User {run_as_user_id} is missing or inactive, so the automation cannot run as them."
+        # A user whom the editor may not see is refused alike, so that the refusal tells nothing about them.
+        if (
+            run_as_user is None
+            or not run_as_user.active
+            or (check_permissions and not _current_user_may_see_user(run_as_user))
+        ):
+            # The CLI sees every user, so for it the refusal can be precise.
+            why = (
+                "does not exist, is inactive or is not one you may name"
+                if check_permissions
+                else "is missing or inactive"
+            )
+            raise UnnameableRunUser(
+                f"User {run_as_user_id} {why}, so the automation cannot run as them."
             )
     # Taking over the runs alone validates the current definition, as the sensors it names are then checked against someone else.
     if not run_as_editor and all(
@@ -3475,27 +4109,124 @@ def _validate_automation_edit(
         source=source,
         check_permissions=check_permissions,
     )
-    if check_permissions and not run_as_editor:
+    # A newly named run user is checked once the edit is applied (see `update_automation`), so the current one need not pass.
+    if check_permissions and not run_as_editor and run_as_user_id is None:
         _check_run_user_access(automation, prepared)
     return prepared
 
 
-def user_may_change_monitoring(user, asset) -> bool:
-    """Tell whether the user may switch the monitoring of the asset's automations on or off.
+def _current_user_may_see_user(user) -> bool:
+    """Tell whether the user making a change may see the given user, as the users listing would show them."""
+    from flask_security import current_user
 
-    Switching it off silences the digest for whoever receives it, so it is up to admins:
-    the host's admins, and the account-admins of the organisation owning the asset.
-    Members and consultants may not, although they may manage the automations otherwise.
+    from flexmeasures.data.automations import user_has_permission
+
+    return user_has_permission(current_user, user, "read")
+
+
+def user_administers_automations(user, asset) -> bool:
+    """Tell whether the user may make the decisions about the asset's automations that are up to admins.
+
+    These are switching their monitoring on or off, which silences the digest for whoever receives it,
+    and choosing someone else for an automation to run as, whose access its runs then use without them choosing to take it over.
+    They are up to the host's admins, the account-admins of the organisation owning the asset,
+    and the consultants of its consultancy or of any consultancy above it in the chain,
+    who may already create and update things in that organisation, users included.
+    Members may not, although they may manage the automations otherwise.
     """
-    from flexmeasures.auth.policy import ACCOUNT_ADMIN_ROLE, user_has_admin_access
+    from flexmeasures.auth.policy import (
+        ACCOUNT_ADMIN_ROLE,
+        CONSULTANT_ROLE,
+        user_has_admin_access,
+        user_is_consultancy_ancestor_of,
+    )
 
     if user_has_admin_access(user, "update"):
         return True
-    return (
-        asset.account_id is not None
-        and user.account_id == asset.account_id
-        and user.has_role(ACCOUNT_ADMIN_ROLE)
+    if asset.account_id is None:
+        return False
+    if user.account_id == asset.account_id and user.has_role(ACCOUNT_ADMIN_ROLE):
+        return True
+    return user.has_role(CONSULTANT_ROLE) and user_is_consultancy_ancestor_of(
+        user, asset.owner
     )
+
+
+# Leaves an optional setting as it is, where None has a meaning of its own (see `update_automation`).
+UNCHANGED = object()
+
+RETRY_SETTING_LABELS = {
+    "max_dispatch_attempts": "max dispatch attempts",
+    "dispatch_retry_delay": "dispatch retry delay",
+    "max_job_retries": "max job retries",
+    "job_retry_delay": "job retry delay",
+}
+
+
+def describe_retry_settings(automation: Automation) -> tuple[str, str]:
+    """Describe how a run of this automation is retried, when its dispatch fails, and when one of its jobs fails."""
+    if automation.type not in AUTOMATION_RUN_RETRIED_TYPES:
+        return ("not retried",) * 2
+    attempts = pluralize(
+        "attempt", max_dispatch_attempts(automation), include_count=True
+    )
+    if automation.dispatch_retry_delay is None:
+        dispatch = f"up to {attempts}, waiting longer after each"
+    else:
+        dispatch = f"up to {attempts}, {humanize.naturaldelta(automation.dispatch_retry_delay)} apart"
+    if automation.max_job_retries <= 0:
+        return dispatch, "not retried"
+    retries = pluralize("retry", automation.max_job_retries, include_count=True)
+    return (
+        dispatch,
+        f"up to {retries} per job, {humanize.naturaldelta(job_retry_delay(automation))} apart, until the next run is due",
+    )
+
+
+def validate_retry_settings(automation_type: str, settings: dict[str, Any]) -> None:
+    """Refuse retry settings for an automation type whose runs are not retried, as they would be silently ignored.
+
+    :raises marshmallow.ValidationError: naming each setting that is refused.
+    """
+    if automation_type in AUTOMATION_RUN_RETRIED_TYPES:
+        return
+    refused = {
+        name.replace("_", "-"): [
+            f"Only forecast and schedule automations are retried, so a {automation_type} automation cannot set this."
+        ]
+        for name, value in settings.items()
+        if value not in (None, 0)
+    }
+    if refused:
+        raise ValidationError(refused)
+
+
+def _describe_retry_setting(value: Any) -> str:
+    if value is None:
+        return "default"
+    if isinstance(value, timedelta):
+        return isodate.duration_isoformat(value)
+    return str(value)
+
+
+def _set_retry_settings(automation: Automation, settings: dict[str, Any]) -> list[str]:
+    """Set how an automation retries, and describe what changed (not committed yet).
+
+    :param settings: the settings to set, by their name on `Automation`; a setting left out stays as it is, and None restores its default.
+    """
+    changes = []
+    for name, value in settings.items():
+        if name == "max_job_retries" and value is None:
+            value = 0
+        current = getattr(automation, name)
+        if value == current:
+            continue
+        if automation.id is not None:
+            changes.append(
+                f"{RETRY_SETTING_LABELS[name]}: {_describe_retry_setting(current)} → {_describe_retry_setting(value)}"
+            )
+        setattr(automation, name, value)
+    return changes
 
 
 def update_automation(
@@ -3515,6 +4246,10 @@ def update_automation(
     check_permissions: bool = False,
     run_as_editor: bool = False,
     run_as_user_id: int | None = None,
+    max_dispatch_attempts: int | None | object = UNCHANGED,
+    dispatch_retry_delay: timedelta | None | object = UNCHANGED,
+    max_job_retries: int | None | object = UNCHANGED,
+    job_retry_delay: timedelta | None | object = UNCHANGED,
 ) -> list[str]:
     """Update an automation (not committed yet).
 
@@ -3534,22 +4269,42 @@ def update_automation(
     who stays the same, so that nobody's access widens without them knowing.
     Set `run_as_editor` as well to make the user making the change the one whom the automation runs as, instead;
     the sensors of the (edited) definition are then checked against that user's access only.
-    The CLI, which is trusted, can instead name the user to run as, with `run_as_user_id`;
-    whether that user may run the automation is up to the caller to check (see `run_user_problem`).
+    Or name another user to run as, with `run_as_user_id`: the CLI, which is trusted, may name anyone,
+    while a user making the change may only name a user they may see, and naming themselves is taking over;
+    whether they may choose for someone else at all is up to the caller to check (see `user_administers_automations`).
+    The edited automation is then checked against the access of the named user, as the CLI did before (see `run_user_problem`).
 
     An audit log record is added to the asset.
+    When an edit is refused, the caller rolls the session back, as some changes may already be made.
 
     :param dependencies:        the automations whose runs this automation's runs wait for, replacing the ones it had; None leaves them as they are.
+    The retry settings are described on `Automation`; `UNCHANGED` leaves a setting as it is, and None restores its default.
     :param check_permissions:   whether to check the change against the user making it (see above),
                                 including that they may read the upstream automations named in `dependencies`.
     :returns: a list of (human-readable) changes; empty if nothing changed.
     :raises marshmallow.ValidationError: if the new definition, or the dependencies, are not possible.
+    :raises ValueError: if the named user is missing, inactive, or not one the user making the change may see.
+    :raises AssignedRunUserLacksAccess: if the named user could not run the edited automation.
     :raises werkzeug.exceptions.Forbidden: if a sensor, or the named data source, is not accessible to the user,
                                            or a sensor is not accessible to the user whom the automation runs as.
     """
     from flexmeasures.data.models.audit_log import AssetAuditLog
 
+    # Naming yourself is taking the runs over, which needs no admin, and is checked against your own access only.
+    if check_permissions and run_as_user_id == _current_user_id():
+        run_as_editor, run_as_user_id = True, None
     # Check everything before changing anything, so that a refused update leaves the automation as it was.
+    retry_settings = {
+        name: value
+        for name, value in dict(
+            max_dispatch_attempts=max_dispatch_attempts,
+            dispatch_retry_delay=dispatch_retry_delay,
+            max_job_retries=max_job_retries,
+            job_retry_delay=job_retry_delay,
+        ).items()
+        if value is not UNCHANGED
+    }
+    validate_retry_settings(automation.type, retry_settings)
     if dependencies is not None:
         validate_automation_dependencies(
             automation, dependencies, check_permissions=check_permissions
@@ -3590,14 +4345,12 @@ def update_automation(
         automation.active = active
     changes.extend(_set_criticality(automation, critical))
     changes.extend(_set_monitoring(automation, monitored))
+    changes.extend(_set_retry_settings(automation, retry_settings))
     if prepared is not None:
         definition_changes = _apply_automation_edit(automation, prepared)
         changes.extend(definition_changes)
         new_revision = bool(definition_changes)
-    if run_as_editor:
-        changes.extend(_take_over_runs(automation))
-    if run_as_user_id is not None:
-        changes.extend(_set_run_user(automation, run_as_user_id))
+    changes.extend(_change_run_user(automation, run_as_editor, run_as_user_id))
     if reset_cursor or new_revision:
         # A new revision keeps the durable runs of the old and the new schedule (or definition) apart,
         # even where they fall on the same scheduled UTC time.
@@ -3618,6 +4371,8 @@ def update_automation(
             automation.asset,
             f"Updated automation '{automation.name}' ({automation.id}): {'; '.join(changes)}. Via {origin}.",
         )
+    # An edit is also how a refused automation gets fixed (say, by taking over its runs), so its status is worked out anew.
+    refresh_automation_status(automation)
     return changes + dependency_changes
 
 
@@ -3870,10 +4625,12 @@ def check_run_access(
         )
 
 
-def run_user_problem(automation: Automation) -> str | None:
+def run_user_problem(automation: Automation, named: bool = False) -> str | None:
     """Say why the user whom an automation runs as could not run it, as every run would be refused, or None if they could.
 
     The answer says nothing about how to take the runs over, which is up to the interface asking.
+    For a user just named to run it (`named`), whom it does not run as once the edit is refused,
+    the answer speaks of that user alone, e.g. "Ann (user 4) does not have 'read' permission on sensor 10."
     """
     from flexmeasures.data.automations import RunsRefused
 
@@ -3882,7 +4639,7 @@ def run_user_problem(automation: Automation) -> str | None:
     except AutomationSensorsUnknown as exc:
         return str(exc)
     except RunsRefused as exc:
-        return exc.refusal
+        return exc.user_problem if named else exc.refusal
     return None
 
 
@@ -3928,6 +4685,8 @@ def serialize_automation_run(run: AutomationRun) -> dict[str, Any]:
         ),
         # What the run found of the upstream runs it waits for, when it last looked (see `check_upstream_runs`).
         "upstream-runs": list((run.plan or {}).get("upstream-runs", [])),
+        # The run and job this run performed directly, if it is a direct run (see `direct_run_of_automation_job`).
+        "direct-run-of": (run.plan or {}).get(DIRECT_RUN_OF),
         "claim-owner": run.claim_owner,
         "claim-expires-at": (
             run.claim_expires_at.isoformat() if run.claim_expires_at else None
@@ -3988,6 +4747,11 @@ def serialize_automation_run(run: AutomationRun) -> dict[str, Any]:
                     }
                     if intent.last_error_type or intent.last_error_message
                     else None
+                ),
+                "retry-count": intent.retry_count,
+                # When the job is queued again, while it waits for a retry.
+                "retry-due-at": (
+                    intent.retry_due_at.isoformat() if intent.retry_due_at else None
                 ),
             }
             for intent in run.job_intents

@@ -571,8 +571,9 @@ def test_edit_automation_refuses_or_warns_about_and_sets_the_run_user(
     assert result.exit_code != 0
     assert (
         f"Automation {automation.id} was not changed, as the user named with --run-as could not run it:"
+        f" Test Supplier User (user {supplier_id}) does not have"
         in " ".join(result.output.split())
-    )
+    ), result.output
     fresh_db.session.expire_all()
     automation = fresh_db.session.get(Automation, automation.id)
     assert automation.execution_user_id == admin_id
@@ -1781,7 +1782,8 @@ def test_a_report_automation_names_a_source_that_stores_no_reporter(
     result = runner.invoke(add_automation, cli_input)
     assert result.exit_code != 0
     assert (
-        f"Data source {forecaster_source_id} does not store a reporter."
+        f"Source {forecaster_source_id} is not a reporter, but a forecaster (TrainPredictPipeline)."
+        ' To use this source, set the automation type to "forecasting".'
         in result.output
     )
     assert "'None'" not in result.output
@@ -3206,6 +3208,7 @@ def automation_row_cell(output: str, name: str, header: str) -> str:
         "Cron",
         "Timezone",
         "Runs as",
+        "Status",
     ]
     lines = output.splitlines()
     header_line = next(line for line in lines if all(h in line for h in headers))
