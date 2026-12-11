@@ -15,8 +15,8 @@ In our main changelog:
 - The 'Infrastructure / Support' section targets plugin developers and hosts.
 
 Finally, please note that the API and CLI keep additional changelogs:
-- `documentation/api/changelog.rst`
-- `documentation/cli/changelog.rst`
+- `documentation/api/change_log.rst`
+- `documentation/cli/change_log.rst`
 -->
 
 ## Look & Feel

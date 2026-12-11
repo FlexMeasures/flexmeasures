@@ -11,8 +11,8 @@ extend it; never add a second entry for the same PR.
 | File | Audience |
 |------|----------|
 | `documentation/changelog.rst` | Main changelog — API/CLI/UI users and plugin developers |
-| `documentation/api/changelog.rst` | API-specific changes |
-| `documentation/cli/changelog.rst` | CLI-specific changes |
+| `documentation/api/change_log.rst` | API-specific changes |
+| `documentation/cli/change_log.rst` | CLI-specific changes |
 
 ## Entry format
 
