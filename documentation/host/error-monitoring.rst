@@ -39,7 +39,7 @@ If you run distinct filters, such as separate checks per account, account group 
 Monitoring automations
 -----------------------
 
-The CLI task ``flexmeasures monitor automations`` emails a digest of the automation runs that failed since its last check, with repeated failures collapsed per automation.
+The CLI task ``flexmeasures monitor automations`` emails a digest of the automation runs that failed since its last check, and of those skipped because an automation in another organisation, or on a public asset, failed, with repeated failures and skips collapsed per automation.
 Run it from cron, for instance every hour; see :ref:`monitoring_automations` for what it reports.
 
 .. code-block:: bash

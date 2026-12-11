@@ -1,4 +1,4 @@
-"""Tests for `flexmeasures monitor automations`, which emails a digest of failed automation runs."""
+"""Tests for `flexmeasures monitor automations`, which emails a digest of failed automation runs (see `test_monitor_automation_skips_fresh_db` for skipped runs)."""
 
 from __future__ import annotations
 
@@ -123,7 +123,7 @@ def test_a_failed_forecast_is_reported_once(app, fresh_db, forecast_automation):
     assert result.exit_code == 0, result.output
     assert len(outbox) == 1
     assert outbox[0].bcc == [RECIPIENT]
-    assert outbox[0].subject == "Failed runs of 1 automation(s)"
+    assert outbox[0].subject == "Failed runs of 1 automation"
     body = outbox[0].body
     assert (
         f"Automation {forecast_automation.id} 'Monitored forecasts' (forecasting)"
@@ -340,6 +340,8 @@ def test_repeated_failures_are_collapsed_per_automation(
 
     assert result.exit_code == 0, result.output
     assert len(outbox) == 1
+    assert outbox[0].subject == "Failed runs of 1 automation"
+    assert "Reported 4 failed runs of 1 automation to" in result.output
     body = outbox[0].body
     assert body.count(f"Automation {forecast_automation.id} ") == 1
     assert (
@@ -456,6 +458,8 @@ def test_users_hear_only_about_the_automations_they_may_read(
     host_digests = [message for message in outbox if message.bcc]
     assert len(host_digests) == 1
     assert host_digests[0].bcc == [RECIPIENT]
+    assert host_digests[0].subject == "Failed runs of 3 automations"
+    assert "Reported 3 failed runs of 3 automations to" in result.output
     for automation in (prosumer, client, public):
         assert f"Automation {automation.id} " in host_digests[0].body
     digests = emails_by_user(outbox)
@@ -475,7 +479,10 @@ def test_users_hear_only_about_the_automations_they_may_read(
         assert f"Automation {public.id} " not in body
         assert "These automations on assets you look after" in body
         assert "check the logs" not in body
-    assert "Sent a digest of failed automation runs to 3 user(s)." in result.output
+    assert (
+        "Sent a digest of failed or skipped automation runs to 3 user(s)."
+        in result.output
+    )
 
 
 def test_user_digests_are_off_by_default(app, fresh_db, automations_per_organisation):
@@ -514,7 +521,10 @@ def test_a_user_digest_that_cannot_be_sent_is_not_sent_again(
         "test_prosumer_user_2@seita.nl",
         "test_consultant_client@seita.nl",
     }
-    assert "Sent a digest of failed automation runs to 2 user(s)." in result.output
+    assert (
+        "Sent a digest of failed or skipped automation runs to 2 user(s)."
+        in result.output
+    )
     assert "Could not send a digest to test_consultant@seita.nl." in result.output
     assert all(
         run.alerted_at is not None

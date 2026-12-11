@@ -108,7 +108,7 @@ of which some are referred to in this documentation.
 ================================================= =======================================
 ``flexmeasures monitor latest-run``               Check if the given task's last successful execution happened less than the allowed time ago.
 ``flexmeasures monitor last-seen``                Check if given users last contact (via a request) happened less than the allowed time ago.
-``flexmeasures monitor automations``              Email a digest of the automation runs that failed since the last check.
+``flexmeasures monitor automations``              Email a digest of the automation runs that failed since the last check, or were skipped because an automation in another organisation failed.
 ================================================= =======================================
 
 

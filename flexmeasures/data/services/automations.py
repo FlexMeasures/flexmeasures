@@ -79,6 +79,10 @@ from flexmeasures.utils.time_utils import apply_offset_chain, get_timezone, serv
 AUTOMATION_RUN_CLAIM_LEASE = timedelta(minutes=10)
 # The error type recorded on a waiting run canceled as its automation was deactivated (see `_cancel_waiting_scheduled_runs`).
 AUTOMATION_DEACTIVATED = "AutomationDeactivated"
+# The error type recorded on a run skipped as an upstream run it waits for did not succeed (see `_skip_automation_run`).
+UPSTREAM_RUN_FAILED = "UpstreamRunFailed"
+# The plan key of a skipped run under which it records the failed upstream automations in another organisation, or on a public asset (see `_skip_automation_run`).
+FAILED_UPSTREAMS_ELSEWHERE = "failed-upstreams-elsewhere"
 # What a runner's tick did beyond claiming runs, while it collects that (see `get_dispatchable_automation_runs`).
 _tick_report: ContextVar[list[dict[str, Any]] | None] = ContextVar(
     "automation_tick_report", default=None
@@ -920,7 +924,13 @@ def _skip_automation_run(
     """End a run without queueing any jobs, as an upstream run it waits for did not succeed."""
     # Only the upstream runs whose failure is not allowed for are why the run is skipped.
     reason = f"Skipped: {_describe_upstream_runs([upstream for upstream in found if not upstream['allow-failure']], ('failed', 'passed-over'))}"
-    run = _end_skipped_run(claimed_run, "UpstreamRunFailed", reason)
+    failed_elsewhere = _failed_upstreams_elsewhere(claimed_run.run, found)
+    if failed_elsewhere:
+        claimed_run.run.plan = {
+            **dict(claimed_run.run.plan or {}),
+            FAILED_UPSTREAMS_ELSEWHERE: failed_elsewhere,
+        }
+    run = _end_skipped_run(claimed_run, UPSTREAM_RUN_FAILED, reason)
     return {
         "run_id": run.id,
         "job_id": None,
@@ -928,6 +938,29 @@ def _skip_automation_run(
         "dispatch_state": "skipped",
         "message": reason,
     }
+
+
+def _failed_upstreams_elsewhere(
+    run: AutomationRun, found: list[dict[str, Any]]
+) -> list[int]:
+    """Return the failed upstream automations, in another organisation or on a public asset, that a run is skipped for.
+
+    The monitor reports such a skip to the run's organisation (see `get_unreported_cross_organisation_skips`),
+    and this is recorded when the run is skipped, as the upstream automation may be deleted before the monitor gets to it.
+    An upstream automation that was passed over, rather than failing, does not count, as within one organisation that is not reported either.
+    """
+    account_id = run.automation.asset.account_id
+    failed_elsewhere = []
+    for upstream in found:
+        if upstream["state"] != "failed" or upstream["allow-failure"]:
+            continue
+        upstream_automation = db.session.get(Automation, upstream["automation"])
+        if (
+            upstream_automation is not None
+            and upstream_automation.asset.account_id != account_id
+        ):
+            failed_elsewhere.append(upstream_automation.id)
+    return failed_elsewhere
 
 
 def release_waiting_automation_run(run: AutomationRun) -> dict[str, Any] | None:
