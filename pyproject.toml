@@ -74,7 +74,8 @@ dependencies = [
     "tabulate>=0.9.0",
     # 4.2.0: stopped declaring single-column indexes on event_start and sensor_id, which migration b7e5a2c40f18 drops.
     # 5.0.0: supports pandas 3, and resamples whole days by calendar days (resolution_to_offset), as to_calendar_offset does here.
-    "timely-beliefs>=5.0.0",
+    # 5.0.1: converts search bounds to UTC, so shifting them across a DST transition no longer drops beliefs (timely-beliefs PR #279).
+    "timely-beliefs>=5.0.1",
     "python-dotenv>=1.2.1",
     # see GH#607 for issue on this pin
     "sqlalchemy>=2.0",

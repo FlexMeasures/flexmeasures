@@ -66,6 +66,7 @@ Infrastructure / Support
 
 Bugfixes
 -----------
+* Searching sensor data with a time bound in a regional timezone, such as ``Europe/Amsterdam``, no longer misses data around a daylight saving time change when running on pandas 3; this requires timely-beliefs 5.0.1 or newer [see `PR #2990 <https://www.github.com/FlexMeasures/flexmeasures/pull/2990>`_ and `timely-beliefs PR #279 <https://www.github.com/SeitaBV/timely-beliefs/pull/279>`_]
 * A storage device pinned at zero power throughout a schedule, such as a charge point without a car (its power capacity, or both its consumption and production capacity, at zero), is scheduled without a recent state-of-charge reading, rather than failing the schedule; it gets no state-of-charge constraints, as its stock cannot change [see `PR #2973 <https://www.github.com/FlexMeasures/flexmeasures/pull/2973>`_]
 * KPI cards now say when some selected days have no results and that their values use only days where the project was run [see `PR #2824 <https://www.github.com/FlexMeasures/flexmeasures/pull/2824>`_]
 * In the Charge Points chart, a Power flow by type graph now shows only the charge points power also when its title starts with a lowercase letter [see `PR #2803 <https://www.github.com/FlexMeasures/flexmeasures/pull/2803>`_]

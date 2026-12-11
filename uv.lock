@@ -1565,7 +1565,7 @@ requires-dist = [
     { name = "setuptools", specifier = ">=84.1.0" },
     { name = "sqlalchemy", specifier = ">=2.0" },
     { name = "tabulate", specifier = ">=0.9.0" },
-    { name = "timely-beliefs", specifier = ">=5.0.0" },
+    { name = "timely-beliefs", specifier = ">=5.0.1" },
     { name = "tldextract", specifier = ">=5.3.1" },
     { name = "uniplot", specifier = ">=0.25.0" },
     { name = "urllib3", specifier = ">=2.7.0" },
@@ -4952,7 +4952,7 @@ wheels = [
 
 [[package]]
 name = "timely-beliefs"
-version = "5.0.0"
+version = "5.0.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "importlib-metadata" },
@@ -4968,9 +4968,9 @@ dependencies = [
     { name = "pytz" },
     { name = "sqlalchemy" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/46/a8/7ab279d19e28d82567077ac35ce266f869788d0be96c229b2715d9a3e017/timely_beliefs-5.0.0.tar.gz", hash = "sha256:73164207eefca7c9f68d1ed0331aa5039ae62fad71dec1475f8fb25f0c022fc2", size = 846929, upload-time = "2026-12-02T16:26:12.981Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/0e/30/b4b5dc8f0fa99282801f741cd0b7835bc6e94303087138118dcd71247665/timely_beliefs-5.0.1.tar.gz", hash = "sha256:2988fb2acf74d69807669b06e7b7b816038a8c0de1826494fe594eb8e46c8f28", size = 848690, upload-time = "2026-12-11T10:52:03.401Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/24/43/cabdaa4cec6c7577c7d8a84cc7d9ca5f6728eb6ec3f2beed215f932992f7/timely_beliefs-5.0.0-py2.py3-none-any.whl", hash = "sha256:76824fab964410f4fe67307ec69edb96b4dcf16812e62973c10e43b081a936e9", size = 861574, upload-time = "2026-12-02T16:26:10.968Z" },
+    { url = "https://files.pythonhosted.org/packages/35/1c/23b951d03f6fa60e3a452edd2dd00dda43925e1bc21476629098c3a060fc/timely_beliefs-5.0.1-py2.py3-none-any.whl", hash = "sha256:ea1e1cf73bf10cb71541fbb73bea1c0add662f0a301ab58a769238976334e84f", size = 863456, upload-time = "2026-12-11T10:52:01.635Z" },
 ]
 
 [[package]]
