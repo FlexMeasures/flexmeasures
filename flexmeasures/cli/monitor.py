@@ -672,7 +672,9 @@ def compose_automation_digest(
     """
     subjects = []
     if failures:
-        subjects.append(f"Failed runs of {len(failures)} automation(s)")
+        subjects.append(
+            f"Failed runs of {pluralize('automation', len(failures), include_count=True)}"
+        )
     if skips:
         subjects.append(
             f"skipped runs of {pluralize('automation', len(skips), include_count=True)}"
@@ -828,7 +830,7 @@ def monitor_automations(
     reported = []
     if failed_runs:
         reported.append(
-            f"{len(failed_runs)} failed run(s) of {len(failures)} automation(s)"
+            f"{pluralize('failed run', len(failed_runs), include_count=True)} of {pluralize('automation', len(failures), include_count=True)}"
         )
     if skipped_runs:
         reported.append(

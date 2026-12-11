@@ -201,7 +201,7 @@ def test_a_skip_for_a_public_automation_reaches_the_organisation_once(
 
     # Nobody but the host hears about the public price check's failure itself.
     assert host_digest.subject == (
-        "Failed runs of 1 automation(s), and skipped runs of 1 automation"
+        "Failed runs of 1 automation, and skipped runs of 1 automation"
     )
     assert set(user_digests) == {PROSUMER_ADMIN}
     body = user_digests[PROSUMER_ADMIN]
@@ -233,7 +233,7 @@ def test_a_skip_for_a_public_automation_reaches_the_organisation_once(
         "on assets you look after ", ""
     )
     assert (
-        "Reported 1 failed run(s) of 1 automation(s), and 1 skipped run of 1 automation"
+        "Reported 1 failed run of 1 automation, and 1 skipped run of 1 automation"
         in result.output
     )
     assert run_of(fresh_db, schedule).alerted_at is not None
@@ -472,7 +472,7 @@ def test_a_chain_crossing_back_into_another_organisation_is_reported_to_each(
         in skip_section(host_digest.body)
     )
     assert host_digest.subject == (
-        "Failed runs of 1 automation(s), and skipped runs of 2 automations"
+        "Failed runs of 1 automation, and skipped runs of 2 automations"
     )
 
 
@@ -487,7 +487,7 @@ def test_a_skip_within_one_organisation_stays_out_of_the_digest(
 
     result, host_digest, user_digests = monitor(app)
 
-    assert host_digest.subject == "Failed runs of 1 automation(s)"
+    assert host_digest.subject == "Failed runs of 1 automation"
     assert skip_section(host_digest.body) == ""
     assert skip_section(user_digests[PROSUMER_ADMIN]) == ""
     assert run_of(fresh_db, flows).alerted_at is None
