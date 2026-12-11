@@ -13,6 +13,7 @@ For changelog entries, please take into account the intended audience.
 In our main changelog:
 - The 'New features' section targets API / CLI / UI users.
 - The 'Infrastructure / Support' section targets plugin developers and hosts.
+- An entry links its PR only, not the issues that PR closes or follows up on (the PR links those).
 
 Finally, please note that the API and CLI keep additional changelogs:
 - `documentation/api/change_log.rst`
