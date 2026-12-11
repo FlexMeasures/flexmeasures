@@ -604,6 +604,115 @@ def loss_coefficients(efficiency: float) -> tuple[float, float]:
     return efficiency, (efficiency - 1) / math.log(efficiency)
 
 
+def _column(df: pd.DataFrame, name: str) -> np.ndarray:
+    """Return a DataFrame column as a float array (NaN featuring as np.nan)."""
+    return df[name].astype(float).to_numpy()
+
+
+def _column_or_default(df: pd.DataFrame, name: str, default: float) -> np.ndarray:
+    """Return a DataFrame column as a float array, with missing column or NaN values replaced by a default.
+
+    Mirrors e.g. ``device_efficiency`` in the Pyomo implementation
+    ("assume perfect efficiency if no efficiency information is available").
+    """
+    if name not in df.columns:
+        return np.full(len(df), float(default))
+    values = df[name].astype(float).to_numpy()
+    return np.where(np.isnan(values), float(default), values)
+
+
+def loss_coefficient_arrays(efficiency: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized version of :func:`loss_coefficients`.
+
+    stock[j] = a[j] * stock[j-1] + b[j] * change[j]
+    """
+    if np.any((efficiency != 1) & (efficiency <= 0)):
+        # Mirror math.log raising on non-positive efficiencies
+        raise ValueError("math domain error")
+    a = efficiency.astype(float)
+    b = np.ones_like(a)
+    mask = a != 1
+    b[mask] = (a[mask] - 1) / np.log(a[mask])
+    return a, b
+
+
+@dataclass
+class DeviceBounds:
+    """The devices' bounds and coefficients, as arrays of shape (devices, time steps).
+
+    These are the vectorized versions of the Pyomo implementation's Param rules (``device_max_select`` and so on),
+    with a missing bound featuring as plus or minus infinity.
+    The direct HiGHS backend builds its model from them.
+    They are gathered here, rather than in that backend, so that other derivations can share them.
+    """
+
+    stock_min: np.ndarray
+    stock_max: np.ndarray
+    derivative_min: np.ndarray
+    derivative_max: np.ndarray
+    efficiency: np.ndarray
+    derivative_down_efficiency: np.ndarray
+    derivative_up_efficiency: np.ndarray
+    stock_delta: np.ndarray
+
+
+def device_bounds(device_constraints: list[pd.DataFrame]) -> DeviceBounds:
+    """Gather the :class:`DeviceBounds` from the device constraints, which must have their "stock delta" column filled in."""
+    D = len(device_constraints)
+    T = len(device_constraints[0].index)
+
+    stock_min = np.empty((D, T))  # device_min_select
+    stock_max = np.empty((D, T))  # device_max_select
+    deriv_min = np.empty((D, T))  # device_derivative_min_select
+    deriv_max = np.empty((D, T))  # device_derivative_max_select
+    eff = np.empty((D, T))  # device_efficiency
+    down_eff = np.empty((D, T))  # device_derivative_down_efficiency
+    up_eff = np.empty((D, T))  # device_derivative_up_efficiency
+    delta = np.empty((D, T))  # stock delta
+
+    with np.errstate(invalid="ignore"):
+        for d in range(D):
+            dc = device_constraints[d]
+            minv = _column(dc, "min")
+            maxv = _column(dc, "max")
+            eqv = _column(dc, "equals")
+            # make min <= equals <= max where equals is given (see Pyomo reference)
+            eq_hi = np.where(np.isnan(eqv), np.nan, np.fmax(eqv, minv))
+            eq_lo = np.where(np.isnan(eqv), np.nan, np.fmin(eqv, maxv))
+            stock_max[d] = np.where(
+                np.isnan(maxv) & np.isnan(eqv), infinity, np.fmin(maxv, eq_hi)
+            )
+            stock_min[d] = np.where(
+                np.isnan(minv) & np.isnan(eqv), -infinity, np.fmax(minv, eq_lo)
+            )
+
+            dminv = _column(dc, "derivative min")
+            dmaxv = _column(dc, "derivative max")
+            deqv = _column(dc, "derivative equals")
+            deriv_max[d] = np.where(
+                np.isnan(dmaxv) & np.isnan(deqv), infinity, np.fmin(dmaxv, deqv)
+            )
+            deriv_min[d] = np.where(
+                np.isnan(dminv) & np.isnan(deqv), -infinity, np.fmax(dminv, deqv)
+            )
+
+            eff[d] = _column_or_default(dc, "efficiency", 1)
+            down_eff[d] = _column_or_default(dc, "derivative down efficiency", 1)
+            up_eff[d] = _column_or_default(dc, "derivative up efficiency", 1)
+            delta[d] = _column(dc, "stock delta")
+
+    return DeviceBounds(
+        stock_min=stock_min,
+        stock_max=stock_max,
+        derivative_min=deriv_min,
+        derivative_max=deriv_max,
+        efficiency=eff,
+        derivative_down_efficiency=down_eff,
+        derivative_up_efficiency=up_eff,
+        stock_delta=delta,
+    )
+
+
 @dataclass
 class StockDeltaSlackSpec:
     """The stock delta slack of one device: how much of its stock delta it may leave out, and at what cost.
@@ -741,6 +850,26 @@ class SchedulingProblem:
             d = int(d)
             return self.initial_stock[d] if d < len(self.initial_stock) else 0
         return self.initial_stock
+
+    @cached_property
+    def device_bounds(self) -> DeviceBounds:
+        """The devices' bounds and coefficients as (device, time step) arrays, gathered on first use."""
+        return device_bounds(self.device_constraints)
+
+    @cached_property
+    def ems_bounds(self) -> list[tuple[np.ndarray, np.ndarray]]:
+        """Per EMS constraint, the (minimum, maximum) summed flow of its devices per time step, a missing limit featuring as infinity."""
+        bounds = []
+        for ems_constraints in self.ems_constraints_list:
+            v_min = _column(ems_constraints, "derivative min")
+            v_max = _column(ems_constraints, "derivative max")
+            bounds.append(
+                (
+                    np.where(np.isnan(v_min), -infinity, v_min),
+                    np.where(np.isnan(v_max), infinity, v_max),
+                )
+            )
+        return bounds
 
     @cached_property
     def commodity_devices(self) -> dict:

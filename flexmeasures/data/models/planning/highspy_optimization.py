@@ -38,6 +38,7 @@ from flexmeasures.data.models.planning.scheduling_problem import (
     aggregate_commodity_costs,
     aggregate_subcommitment_costs,
     header_price,
+    loss_coefficient_arrays,
     planned_power_per_device,
     prepare_scheduling_problem,
     solver_options,
@@ -121,38 +122,6 @@ class HighspyModel:
         self.device_power_sign = _IndexedVarView({})
         self.sd: list = []
         self.stock_delta_slack = _IndexedVarView({})
-
-
-def _column(df: pd.DataFrame, name: str) -> np.ndarray:
-    """Return a DataFrame column as a float array (NaN featuring as np.nan)."""
-    return df[name].astype(float).to_numpy()
-
-
-def _column_or_default(df: pd.DataFrame, name: str, default: float) -> np.ndarray:
-    """Return a DataFrame column as a float array, with missing column or NaN values replaced by a default.
-
-    Mirrors e.g. ``device_efficiency`` in the Pyomo implementation
-    ("assume perfect efficiency if no efficiency information is available").
-    """
-    if name not in df.columns:
-        return np.full(len(df), float(default))
-    values = df[name].astype(float).to_numpy()
-    return np.where(np.isnan(values), float(default), values)
-
-
-def _loss_coefficient_arrays(efficiency: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Vectorized version of ``_loss_coefficients`` in the Pyomo implementation.
-
-    stock[j] = a[j] * stock[j-1] + b[j] * change[j]
-    """
-    if np.any((efficiency != 1) & (efficiency <= 0)):
-        # Mirror math.log raising on non-positive efficiencies
-        raise ValueError("math domain error")
-    a = efficiency.astype(float)
-    b = np.ones_like(a)
-    mask = a != 1
-    b[mask] = (a[mask] - 1) / np.log(a[mask])
-    return a, b
 
 
 class _RowBuilder:
@@ -291,45 +260,16 @@ def device_scheduler_highspy(  # noqa C901
     T = len(device_constraints[0].index)
     C = len(commitments)
 
-    stock_min = np.empty((D, T))  # device_min_select
-    stock_max = np.empty((D, T))  # device_max_select
-    deriv_min = np.empty((D, T))  # device_derivative_min_select
-    deriv_max = np.empty((D, T))  # device_derivative_max_select
-    eff = np.empty((D, T))  # device_efficiency
-    down_eff = np.empty((D, T))  # device_derivative_down_efficiency
-    up_eff = np.empty((D, T))  # device_derivative_up_efficiency
-    delta = np.empty((D, T))  # stock delta
-
-    with np.errstate(invalid="ignore"):
-        for d in range(D):
-            dc = device_constraints[d]
-            minv = _column(dc, "min")
-            maxv = _column(dc, "max")
-            eqv = _column(dc, "equals")
-            # make min <= equals <= max where equals is given (see Pyomo reference)
-            eq_hi = np.where(np.isnan(eqv), np.nan, np.fmax(eqv, minv))
-            eq_lo = np.where(np.isnan(eqv), np.nan, np.fmin(eqv, maxv))
-            stock_max[d] = np.where(
-                np.isnan(maxv) & np.isnan(eqv), infinity, np.fmin(maxv, eq_hi)
-            )
-            stock_min[d] = np.where(
-                np.isnan(minv) & np.isnan(eqv), -infinity, np.fmax(minv, eq_lo)
-            )
-
-            dminv = _column(dc, "derivative min")
-            dmaxv = _column(dc, "derivative max")
-            deqv = _column(dc, "derivative equals")
-            deriv_max[d] = np.where(
-                np.isnan(dmaxv) & np.isnan(deqv), infinity, np.fmin(dmaxv, deqv)
-            )
-            deriv_min[d] = np.where(
-                np.isnan(dminv) & np.isnan(deqv), -infinity, np.fmax(dminv, deqv)
-            )
-
-            eff[d] = _column_or_default(dc, "efficiency", 1)
-            down_eff[d] = _column_or_default(dc, "derivative down efficiency", 1)
-            up_eff[d] = _column_or_default(dc, "derivative up efficiency", 1)
-            delta[d] = _column(dc, "stock delta")
+    # Gathered once by the scheduling problem (see DeviceBounds).
+    bounds = problem.device_bounds
+    stock_min = bounds.stock_min  # device_min_select
+    stock_max = bounds.stock_max  # device_max_select
+    deriv_min = bounds.derivative_min  # device_derivative_min_select
+    deriv_max = bounds.derivative_max  # device_derivative_max_select
+    eff = bounds.efficiency  # device_efficiency
+    down_eff = bounds.derivative_down_efficiency  # device_derivative_down_efficiency
+    up_eff = bounds.derivative_up_efficiency  # device_derivative_up_efficiency
+    delta = bounds.stock_delta  # stock delta
 
     # ---------------------------------------------------------------
     # Column (variable) layout
@@ -427,7 +367,7 @@ def device_scheduler_highspy(  # noqa C901
         gi = group_index[g_key]
         devs = group_to_devices[g_key]
         d0 = devs[0]
-        a, b = _loss_coefficient_arrays(eff[d0])
+        a, b = loss_coefficient_arrays(eff[d0])
         delta_sum = delta[devs].sum(axis=0)
         init = _initial_stock_of(d0)
 
@@ -509,14 +449,11 @@ def device_scheduler_highspy(  # noqa C901
     )
 
     # ems_derivative_bounds: ems min <= sum of device flows <= ems max
-    for g, ems_df in enumerate(ems_constraints_list):
+    for g in range(len(ems_constraints_list)):
         devices = ems_constraint_device_groups[g]
         if not devices:
             continue
-        v_max = _column(ems_df, "derivative max")
-        v_min = _column(ems_df, "derivative min")
-        ems_max = np.where(np.isnan(v_max), infinity, v_max)
-        ems_min = np.where(np.isnan(v_min), -infinity, v_min)
+        ems_min, ems_max = problem.ems_bounds[g]
         js = np.arange(T)
         idx = np.column_stack([col_ems + int(d) * T + js for d in devices])
         rows.add_uniform_rows(ems_min, ems_max, idx, np.ones_like(idx, dtype=float))
