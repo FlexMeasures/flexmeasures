@@ -41,6 +41,7 @@ from flexmeasures.data.models.planning.scheduling_problem import (
     loss_coefficient_arrays,
     planned_power_per_device,
     prepare_scheduling_problem,
+    solve_under_commitment_big_ms,
     solver_options,
 )
 
@@ -172,6 +173,11 @@ class _RowBuilder:
             np.array([index], dtype=np.int64),
             np.array([value], dtype=float),
         )
+
+    @property
+    def n_rows(self) -> int:
+        """The number of rows added (and kept) so far."""
+        return sum(len(lower) for lower in self._lower)
 
     def build(self):
         if not self._lower:
@@ -462,8 +468,12 @@ def device_scheduler_highspy(  # noqa C901
 
     # commitment_up/down_derivative_sign (only for non-convex cost curves):
     # up deviation active only if sign points up, down deviation only if down
+    commitment_sign_rows = None
     if col_csign is not None and C > 0:
         cs = np.arange(C)
+        # Both families are kept in full (each row has a finite upper bound),
+        # so their row indices follow from the rows added so far.
+        commitment_sign_rows = rows.n_rows + cs
         # up_dev - Mc * sign <= 0
         rows.add_uniform_rows(
             np.full(C, -infinity),
@@ -654,29 +664,49 @@ def device_scheduler_highspy(  # noqa C901
     if nrow > 0:
         h.addRows(nrow, row_lower, row_upper, nnz, row_starts, a_index, a_value)
 
-    h.run()
+    def solve(new_Mc):
+        """Solve the model under these commitment big-Ms (see solve_under_commitment_big_ms)."""
+        if new_Mc is not None and new_Mc is not Mc and commitment_sign_rows is not None:
+            for c in range(C):
+                up_row = int(commitment_sign_rows[c])
+                down_row = up_row + C
+                # up_dev - Mc * sign <= 0
+                h.changeCoeff(up_row, col_csign + c, -float(new_Mc[c]))
+                # -down_dev + Mc * sign <= Mc
+                h.changeCoeff(down_row, col_csign + c, float(new_Mc[c]))
+                h.changeRowBounds(down_row, -infinity, float(new_Mc[c]))
 
-    status = h.getModelStatus()
-    termination_condition = {
-        highspy.HighsModelStatus.kOptimal: "optimal",
-        highspy.HighsModelStatus.kInfeasible: "infeasible",
-        highspy.HighsModelStatus.kUnboundedOrInfeasible: "infeasibleOrUnbounded",
-        highspy.HighsModelStatus.kUnbounded: "unbounded",
-        highspy.HighsModelStatus.kTimeLimit: "maxTimeLimit",
-        highspy.HighsModelStatus.kIterationLimit: "maxIterations",
-    }.get(status, str(status))
-    results = HighspySolverResults(
-        termination_condition,
-        "ok" if status == highspy.HighsModelStatus.kOptimal else "warning",
-    )
+        h.run()
 
-    solution = h.getSolution()
-    if solution.value_valid:
-        col_value = np.asarray(solution.col_value)
-    else:
-        # Mirror the Pyomo path: when no feasible solution was found, the
-        # variables keep their initial values (all zeros).
-        col_value = np.zeros(ncol)
+        status = h.getModelStatus()
+        termination_condition = {
+            highspy.HighsModelStatus.kOptimal: "optimal",
+            highspy.HighsModelStatus.kInfeasible: "infeasible",
+            highspy.HighsModelStatus.kUnboundedOrInfeasible: "infeasibleOrUnbounded",
+            highspy.HighsModelStatus.kUnbounded: "unbounded",
+            highspy.HighsModelStatus.kTimeLimit: "maxTimeLimit",
+            highspy.HighsModelStatus.kIterationLimit: "maxIterations",
+        }.get(status, str(status))
+        results = HighspySolverResults(
+            termination_condition,
+            "ok" if status == highspy.HighsModelStatus.kOptimal else "warning",
+        )
+
+        solution = h.getSolution()
+        if solution.value_valid:
+            col_value = np.asarray(solution.col_value)
+        else:
+            # Mirror the Pyomo path: when no feasible solution was found, the variables keep their initial values (all zeros).
+            col_value = np.zeros(ncol)
+        return (
+            termination_condition,
+            col_value[col_cup : col_cup + C],
+            col_value[col_cdown : col_cdown + C],
+            results,
+            col_value,
+        )
+
+    *_, results, col_value = solve_under_commitment_big_ms(problem, solve)
 
     # ---------------------------------------------------------------
     # Extract results (mirroring the Pyomo path's return contract)

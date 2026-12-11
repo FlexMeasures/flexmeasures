@@ -774,8 +774,11 @@ def stock_delta_slack_specs(
 
 #: Relative headroom of a commitment's Mc over the bound derived for its deviations.
 #: A deviation at its derived bound then stays clear of Mc,
-#: so a deviation that does sit at Mc tells that the bound was under-estimated.
+#: so a deviation that does sit at Mc tells that the bound was under-estimated (see :func:`commitment_big_m_failure`).
 MC_HEADROOM = 0.01
+
+#: A deviation within this relative distance of its Mc is taken to sit at it.
+MC_HIT_TOLERANCE = 1e-6
 
 #: The loose Mc is multiplied by this where the model leaves some flow unbounded,
 #: for want of anything that bounds it.
@@ -1023,7 +1026,9 @@ class _ExpressionEnclosures:
 def loose_commitment_big_m(problem: SchedulingProblem) -> float:
     """One Mc that is safe for every commitment, by being crude: every magnitude in the problem, added up over devices and time steps.
 
-    This is the value to fall back on for a commitment whose deviation :func:`commitment_deviation_bounds` could not bound.
+    This is the value to fall back on:
+    for a commitment whose deviation :func:`commitment_deviation_bounds` could not bound,
+    and for solving again when a solve with the derived bounds cannot be trusted (see :func:`commitment_big_m_failure`).
     It is assembled independently of the derived bounds, so that an under-estimate there is not repeated here,
     and it leaves the LP relaxation as weak as a big-M makes it.
 
@@ -1101,6 +1106,92 @@ def commitment_big_ms(problem: SchedulingProblem) -> np.ndarray:
         np.maximum(deviation_bounds * (1 + MC_HEADROOM), 1.0),
         problem.loose_Mc,
     )
+
+
+def commitment_big_m_failure(
+    problem: SchedulingProblem,
+    Mc: np.ndarray,
+    termination_condition,
+    upwards_deviations: Sequence[float],
+    downwards_deviations: Sequence[float],
+) -> str | None:
+    """Why the outcome of a solve under these commitment big-Ms cannot be trusted, or None when it can.
+
+    An Mc that under-estimates a deviation cuts off part of the feasible region,
+    which shows as a problem that turns out infeasible, or as a deviation that sits at its Mc,
+    which :data:`MC_HEADROOM` puts out of reach of any deviation within its derived bound.
+    A deviation that its rows leave free in the direction it took is not counted (see :func:`_deviation_is_determined`).
+    The model builders then solve again under the loose Mc (see :func:`loose_commitment_big_m`),
+    so that an under-estimate costs solve time and a line in the log, rather than a schedule.
+    """
+    if "infeasible" in str(termination_condition).lower():
+        return "the problem is infeasible"
+    upwards = np.abs(np.asarray(upwards_deviations, dtype=float))
+    downwards = np.abs(np.asarray(downwards_deviations, dtype=float))
+    at_Mc = np.asarray(Mc) * (1 - MC_HIT_TOLERANCE)
+    hits = [
+        int(c)
+        for c in np.flatnonzero((upwards >= at_Mc) | (downwards >= at_Mc))
+        if any(
+            _deviation_is_determined(problem.commitment_headers[c], column)
+            for column, deviations in zip(PRICE_COLUMNS, (upwards, downwards))
+            if deviations[c] >= at_Mc[c]
+        )
+    ]
+    if hits:
+        c = hits[0]
+        identity = _identify_commitment(
+            problem.commitment_headers[c], problem.commitment_mapping[c]
+        )
+        return f"the deviation of {identity} sits at its Mc of {float(Mc[c]):g}" + (
+            f" (as do {len(hits) - 1} more)" if len(hits) > 1 else ""
+        )
+    return None
+
+
+def solve_under_commitment_big_ms(problem: SchedulingProblem, solve):
+    """Solve under the derived commitment big-Ms, and again under the loose Mc when the outcome cannot be trusted.
+
+    This is the safety net under :func:`commitment_deviation_bounds`, shared by both model builders:
+    should a bound ever under-estimate a deviation, that costs a second solve and an error in the log,
+    rather than a missing or a wrong schedule.
+
+    :param solve:   Called with the Mc of each sub-commitment (or None under a convex cost curve, which needs none),
+                    to solve the model under it and return ``(termination condition, upwards deviations, downwards deviations)``,
+                    followed by anything else the model builder wants back.
+    :returns:       What ``solve`` returned for the solve that stands.
+    """
+    if problem.convex_cost_curve:
+        return solve(None)
+    Mc = problem.Mc
+    outcome = solve(Mc)
+    failure = commitment_big_m_failure(problem, Mc, *outcome[:3])
+    if failure is None or not (Mc < problem.loose_Mc).any():
+        return outcome
+    loose_outcome = solve(np.maximum(Mc, problem.loose_Mc))
+    still_infeasible = "infeasible" in str(loose_outcome[0]).lower()
+    if "infeasible" in str(outcome[0]).lower() and still_infeasible:
+        # Infeasible either way, so Mc had nothing to do with it.
+        return loose_outcome
+    current_app.logger.error(
+        "The big-M bounding the commitment deviations (Mc) may have been derived too tight for this scheduling problem:"
+        f" {failure}. Solved again under the loose Mc of {problem.loose_Mc:g}, with outcome '{loose_outcome[0]}'."
+        " The schedule stands, but please report this, as it points at a bound that commitment_deviation_bounds misses."
+    )
+    return loose_outcome
+
+
+def _deviation_is_determined(header: SubCommitmentHeader, price_column: str) -> bool:
+    """Whether the model's rows determine a sub-commitment's deviation in the direction that ``price_column`` prices.
+
+    A sub-commitment that carries one price column only (a half of a group of several time steps) has rows that bind on one side,
+    which leaves its deviation in that column's direction free to grow.
+    Nothing but Mc and the price then decides where the solver leaves it:
+    at an arbitrary value when it is free of charge, and at Mc itself when it is rewarded,
+    in which case the problem is unbounded but for Mc, whatever its value.
+    Either way, finding such a deviation at Mc says nothing about Mc.
+    """
+    return header["price columns"] != (price_column,)
 
 
 @dataclass
