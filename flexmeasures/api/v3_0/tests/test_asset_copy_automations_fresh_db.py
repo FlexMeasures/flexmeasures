@@ -690,15 +690,14 @@ def test_a_report_automation_is_copied(fresh_db, automated_site):
     "stored_price",
     [
         lambda sensor_id: {"consumption-price": {"sensor": sensor_id}},
-        lambda sensor_id: {"consumption-price-sensor": sensor_id},
         lambda sensor_id: {"consumption_price_sensor": sensor_id},
     ],
-    ids=["reference", "older spelling", "oldest spelling"],
+    ids=["reference", "legacy spelling"],
 )
 def test_a_copied_report_automation_points_its_price_reference_at_the_copied_sensor(
     fresh_db, automated_site, stored_price
 ):
-    """The price a ProfitOrLossReporter reads is remapped inside its sensor reference, and under the spellings a stored config may still have."""
+    """The price a ProfitOrLossReporter reads is remapped inside its sensor reference, and under the legacy spelling a stored config may still have."""
     site = automated_site["site"]
     price, costs = (
         Sensor(name, generic_asset=site, event_resolution=resolution, unit=unit)

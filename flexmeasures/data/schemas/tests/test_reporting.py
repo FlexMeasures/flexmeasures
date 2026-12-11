@@ -591,7 +591,6 @@ def test_pandas_reporter_config_refuses_a_field_given_in_both_spellings(
     "consumption_key, production_key",
     [
         ("consumption-price", "production-price"),
-        ("consumption-price-sensor", "production-price-sensor"),
         ("consumption_price_sensor", "production_price_sensor"),
     ],
 )
@@ -619,6 +618,21 @@ def test_profit_reporter_config_loads_each_spelling_alike_and_dumps_price_refere
 
 
 @pytest.mark.parametrize(
+    "field", ["consumption-price-sensor", "production-price-sensor"]
+)
+@pytest.mark.parametrize("alone", [True, False])
+def test_profit_reporter_config_refuses_the_price_sensor_spellings_no_release_had(
+    field, alone, db, app, setup_dummy_sensors
+):
+    """`consumption-price-sensor` and `production-price-sensor` never were fields of this config in a release, so they are unknown fields, alone or next to a price."""
+    price_sensor = setup_dummy_sensors[1]
+    config = {} if alone else {"consumption-price": {"sensor": price_sensor.id}}
+    with pytest.raises(ValidationError) as e:
+        ProfitOrLossReporterConfigSchema().load({**config, field: price_sensor.id})
+    assert e.value.messages[field] == ["Unknown field."]
+
+
+@pytest.mark.parametrize(
     "extra, messages",
     [
         (
@@ -630,23 +644,15 @@ def test_profit_reporter_config_loads_each_spelling_alike_and_dumps_price_refere
             },
         ),
         (
-            {"consumption-price-sensor": 2},
+            {"consumption_price_sensor": 2},
             {
                 "consumption-price": [
-                    "Given as both 'consumption-price' and 'consumption-price-sensor'. Use only 'consumption-price'."
-                ]
-            },
-        ),
-        (
-            {"production_price_sensor": 2, "production-price-sensor": 2},
-            {
-                "production-price": [
-                    "Given as both 'production_price_sensor' and 'production-price-sensor'. Use only 'production-price'."
+                    "Given as both 'consumption-price' and 'consumption_price_sensor'. Use only 'consumption-price'."
                 ]
             },
         ),
     ],
-    ids=["canonical and legacy", "canonical and older", "two legacy spellings"],
+    ids=["loss-is-positive", "consumption-price"],
 )
 def test_profit_reporter_config_refuses_a_field_given_in_two_spellings(
     extra, messages, db, app, setup_dummy_sensors

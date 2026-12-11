@@ -876,11 +876,10 @@ def test_add_report_template_rejects_non_mapping_override(
     "config",
     [
         {"consumption_price_sensor": "PRICE"},
-        {"consumption-price-sensor": "PRICE"},
         {"consumption-price": "PRICE"},
         {"consumption-price": {"sensor": "PRICE"}, "loss_is_positive": False},
     ],
-    ids=["oldest spelling", "older spelling", "bare ID", "legacy loss-is-positive"],
+    ids=["legacy spelling", "bare ID", "legacy loss-is-positive"],
 )
 def test_add_report_template_takes_an_override_in_its_legacy_spelling(
     app, fresh_db, setup_dummy_asset_fresh_db, tmp_path, config

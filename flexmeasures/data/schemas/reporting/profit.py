@@ -38,9 +38,8 @@ class ProfitOrLossReporterConfigSchema(
     `source-types`, `exclude-source-types`, `sources` and `source-account`.
 
     Multiword fields are spelled in kebab-case, such as `consumption-price`.
-    The spellings the fields had before are still accepted, but a field given in two spellings is refused:
-    `consumption_price_sensor` and `production_price_sensor`, which were the only spellings up to v1.1,
-    `consumption-price-sensor` and `production-price-sensor`, and `loss_is_positive`.
+    The spellings the fields had up to v1.1 are still accepted, but a field given in two spellings is refused:
+    `consumption_price_sensor`, `production_price_sensor` and `loss_is_positive`.
 
     Example:
     .. code-block:: json
@@ -54,9 +53,7 @@ class ProfitOrLossReporterConfigSchema(
     refuse_both_spellings = True
     legacy_field_aliases = {
         "consumption_price_sensor": "consumption-price",
-        "consumption-price-sensor": "consumption-price",
         "production_price_sensor": "production-price",
-        "production-price-sensor": "production-price",
         "loss_is_positive": "loss-is-positive",
     }
 

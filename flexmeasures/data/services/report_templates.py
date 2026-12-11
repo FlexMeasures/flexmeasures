@@ -67,7 +67,7 @@ def without_fields_given_in_another_spelling(
     """Leave out the template's fields that the user gives in another spelling.
 
     A template spells its fields as they are named now, while a user may still give a field in a legacy spelling,
-    such as ``consumption_price_sensor`` or ``consumption-price-sensor`` for the template's ``consumption-price``.
+    such as ``consumption_price_sensor`` for the template's ``consumption-price``.
     The user's field should then replace the template's, rather than meet it, which the schema refuses as a field given in both spellings.
 
     :param legacy_field_aliases: each legacy spelling with the field it stands for, as `SupportsLegacyFieldAliases` takes them.
