@@ -33,6 +33,7 @@ For a PR that does not exist yet, fill in the most likely next number before pus
 
 Link the PR only, not the issues it closes or follows up on: the PR already links those, so readers reach them from there.
 An entry may still link an outside reference that explains a behaviour, such as an upstream issue in a dependency.
+The pre-commit hook `no-issue-links-in-changelogs` refuses a link to a FlexMeasures issue in any of the three changelogs.
 
 ## Guessing the number of a PR that does not exist yet
 
