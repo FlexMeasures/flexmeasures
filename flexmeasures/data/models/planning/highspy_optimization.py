@@ -246,7 +246,9 @@ def device_scheduler_highspy(  # noqa C901
     device_group_lookup = problem.device_group_lookup
     convex_cost_curve = problem.convex_cost_curve
     merged_constituents = problem.merged_constituents
-    Md, Mc = problem.Md, problem.Mc
+    Md = problem.Md
+    # Only the commitment-sign constraints of a non-convex cost curve use Mc, so it is not derived otherwise.
+    Mc = None if convex_cost_curve else problem.Mc
     band_lookup = problem.band_lookup
     coupling_device_specs = problem.coupling_device_specs
     balance_group_specs = problem.balance_group_specs
@@ -260,7 +262,7 @@ def device_scheduler_highspy(  # noqa C901
     T = len(device_constraints[0].index)
     C = len(commitments)
 
-    # Gathered once by the scheduling problem (see DeviceBounds).
+    # Shared with the derivation of the commitments' big-Ms, so the two cannot disagree on a device's bounds.
     bounds = problem.device_bounds
     stock_min = bounds.stock_min  # device_min_select
     stock_max = bounds.stock_max  # device_max_select
@@ -462,17 +464,19 @@ def device_scheduler_highspy(  # noqa C901
     # up deviation active only if sign points up, down deviation only if down
     if col_csign is not None and C > 0:
         cs = np.arange(C)
+        # up_dev - Mc * sign <= 0
         rows.add_uniform_rows(
             np.full(C, -infinity),
             np.zeros(C),
             np.column_stack([col_cup + cs, col_csign + cs]),
-            np.tile([1.0, -Mc], (C, 1)),
+            np.column_stack([np.ones(C), -Mc]),
         )
+        # -down_dev + Mc * sign <= Mc
         rows.add_uniform_rows(
             np.full(C, -infinity),
-            np.full(C, float(Mc)),
+            Mc,
             np.column_stack([col_cdown + cs, col_csign + cs]),
-            np.tile([-1.0, Mc], (C, 1)),
+            np.column_stack([-np.ones(C), Mc]),
         )
 
     # grouped_commitment_equalities:

@@ -11,6 +11,8 @@ import pytest
 from flexmeasures.data.models.planning import FlowCommitment, StockCommitment
 from flexmeasures.data.models.planning.linear_optimization import device_scheduler
 from flexmeasures.data.models.planning.scheduling_problem import (
+    MC_HEADROOM,
+    commitment_deviation_bounds,
     prepare_scheduling_problem,
 )
 from flexmeasures.data.models.planning.utils import initialize_df
@@ -47,8 +49,8 @@ def make_index() -> pd.DatetimeIndex:
     return initialize_df(COLUMNS, START, END, RESOLUTION).index
 
 
-def test_Mc_covers_flow_limits_per_step_plus_the_committed_quantity():
-    """For flow commitments, a deviation spans at most the committed quantity plus one time step's summed flow limits."""
+def test_deviation_bound_of_a_flow_commitment_covers_one_step_of_flow_limits_plus_the_committed_quantity():
+    """A flow commitment's deviation spans at most the committed quantity plus one time step's summed flow limits."""
     commitment = FlowCommitment(
         name="energy",
         quantity=-100,
@@ -62,11 +64,13 @@ def test_Mc_covers_flow_limits_per_step_plus_the_committed_quantity():
         commitments=[commitment],
     )
     assert problem.Md == 2
-    assert problem.Mc == 0.5 + 2 + 100
+    # One sub-commitment per time step, each at most 0.5 + 2 above the committed quantity of -100.
+    np.testing.assert_allclose(commitment_deviation_bounds(problem), [102.5] * 4)
+    np.testing.assert_allclose(problem.Mc, [102.5 * (1 + MC_HEADROOM)] * 4)
 
 
-def test_Mc_covers_the_horizon_for_stock_commitments():
-    """A stock commitment's deviation accumulates flows since the start, so Mc must cover the whole horizon."""
+def test_deviation_bound_of_a_stock_commitment_accumulates_its_own_device_flows():
+    """A stock commitment's deviation accumulates the flows of its own device since the start, and no other device's."""
     index = make_index()
     commitment = StockCommitment(
         name="soc",
@@ -81,11 +85,14 @@ def test_Mc_covers_the_horizon_for_stock_commitments():
         ems_constraints=initialize_df(COLUMNS, START, END, RESOLUTION),
         commitments=[commitment],
     )
-    # 4 time steps of 0.5 + 2 flow limits each, plus the committed quantity.
-    assert problem.Mc == 4 * 2.5 + 0.5
+    # By the end of step j, the stock of device 0 has moved by 0.5 per step at most, away from the committed 0.5.
+    np.testing.assert_allclose(
+        commitment_deviation_bounds(problem),
+        [1 * 0.5 + 0.5, 2 * 0.5 + 0.5, 3 * 0.5 + 0.5, 4 * 0.5 + 0.5],
+    )
 
 
-def test_Mc_scales_stock_changes_by_conversion_efficiencies_and_stock_deltas():
+def test_deviation_bound_of_a_stock_commitment_follows_conversion_efficiencies_and_stock_deltas():
     """A stock change passes through the derivative efficiencies and includes the stock delta, unlike a raw flow."""
     index = make_index()
     commitment = StockCommitment(
@@ -105,17 +112,59 @@ def test_Mc_scales_stock_changes_by_conversion_efficiencies_and_stock_deltas():
         ems_constraints=initialize_df(COLUMNS, START, END, RESOLUTION),
         commitments=[commitment],
     )
-    # 4 time steps of 0.5 flow scaled by the worst-case conversion gain max(2, 1/0.5) plus a 0.25 stock delta,
-    # plus the committed quantity.
-    assert problem.Mc == 4 * (0.5 * 2 + 0.25) + 0.5
+    # Per step, the stock moves between -0.5 / 0.5 + 0.25 = -0.75 and 0.5 * 2 + 0.25 = 1.25,
+    # and the deviation is the larger distance from the committed 0.5 to either end of what that adds up to.
+    np.testing.assert_allclose(
+        commitment_deviation_bounds(problem),
+        [
+            max(abs(steps * 1.25 - 0.5), abs(steps * -0.75 - 0.5))
+            for steps in (1, 2, 3, 4)
+        ],
+    )
+
+
+def test_a_stock_commitment_does_not_loosen_the_bound_of_a_flow_commitment():
+    """Each commitment gets the bound of its own expression: a horizon of accumulated flows is no concern of a flow commitment."""
+    index = make_index()
+    flow_commitment = FlowCommitment(
+        name="energy",
+        quantity=0,
+        upwards_deviation_price=1,
+        downwards_deviation_price=-1,
+        index=index,
+    )
+    stock_commitment = StockCommitment(
+        name="soc",
+        quantity=0,
+        upwards_deviation_price=1,
+        downwards_deviation_price=-1,
+        device=pd.Series(0, index=index),
+        index=index,
+    )
+    problem = prepare_scheduling_problem(
+        device_constraints=[make_device_constraints(2)],
+        ems_constraints=initialize_df(COLUMNS, START, END, RESOLUTION),
+        commitments=[flow_commitment, stock_commitment],
+    )
+    np.testing.assert_allclose(
+        commitment_deviation_bounds(problem), [2, 2, 2, 2, 2, 4, 6, 8]
+    )
 
 
 def test_Mc_is_at_least_one():
+    commitment = FlowCommitment(
+        name="energy",
+        quantity=0,
+        upwards_deviation_price=1,
+        downwards_deviation_price=-1,
+        index=make_index(),
+    )
     problem = prepare_scheduling_problem(
         device_constraints=[make_device_constraints(0.001)],
         ems_constraints=initialize_df(COLUMNS, START, END, RESOLUTION),
+        commitments=[commitment],
     )
-    assert problem.Mc == 1
+    np.testing.assert_array_equal(problem.Mc, [1] * 4)
 
 
 def test_large_committed_quantity_remains_feasible_under_a_non_convex_cost_curve():

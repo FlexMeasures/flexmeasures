@@ -284,7 +284,7 @@ def device_scheduler(  # noqa C901
     device_group_lookup = problem.device_group_lookup
     convex_cost_curve = problem.convex_cost_curve
     merged_constituents = problem.merged_constituents
-    Md, Mc = problem.Md, problem.Mc
+    Md = problem.Md
     band_lookup = problem.band_lookup
     _initial_stock_of = problem.initial_stock_of
     coupling_device_specs = problem.coupling_device_specs
@@ -619,11 +619,16 @@ def device_scheduler(  # noqa C901
 
     def commitment_up_derivative_sign(m, c):
         """Up deviation active only if sign points up."""
-        return m.commitment_upwards_deviation[c] <= Mc * m.commitment_sign[c]
+        return (
+            m.commitment_upwards_deviation[c]
+            <= m.commitment_big_m[c] * m.commitment_sign[c]
+        )
 
     def commitment_down_derivative_sign(m, c):
         """Down deviation active only if sign points down."""
-        return -m.commitment_downwards_deviation[c] <= Mc * (1 - m.commitment_sign[c])
+        return -m.commitment_downwards_deviation[c] <= m.commitment_big_m[c] * (
+            1 - m.commitment_sign[c]
+        )
 
     def ems_flow_commitment_equalities(m, c, j):
         """Couple EMS flow commitments to device flows, optionally filtered by commodity."""
@@ -691,6 +696,11 @@ def device_scheduler(  # noqa C901
     )
     model.ems_power_bounds = Constraint(model.eg, model.j, rule=ems_derivative_bounds)
     if not convex_cost_curve:
+        # Mc, per commitment: derived from the model's own bounds (see SchedulingProblem.Mc).
+        # Mutable, so that the model can be solved again under the loose Mc.
+        model.commitment_big_m = Param(
+            model.c, initialize=dict(enumerate(problem.Mc.tolist())), mutable=True
+        )
         model.commitment_up_derivative_sign_con = Constraint(
             model.c, rule=commitment_up_derivative_sign
         )

@@ -157,10 +157,10 @@ def test_create_simultaneous_jobs(
     # The optimum is degenerate (both devices face the same prices),
     # so the split records which vertex the solver lands on, and model changes may move it.
     # When one does, update the expectation deliberately, as a record of the change's fairness impact.
-    # PR #2411 (tightened Mc, changing the sign-constraint coefficients) moved the EV costs from €2.2375 to €2.3125,
+    # The sign-constraint coefficients are such a change: under one Mc for all commitments the EV costs can come out at €2.3125 instead,
     # which happens to match the split seen under the old per-device commitment binding of issue #2379;
-    # that semantics is now pinned directly by the commitment-cost assertion below, rather than by the split.
-    expected_ev_costs = 2.3125
+    # that semantics is pinned directly by the commitment-cost assertion below, rather than by the split.
+    expected_ev_costs = 2.2375
     expected_battery_costs = expected_total_cost - expected_ev_costs
     np.testing.assert_approx_equal(
         ev_costs,
