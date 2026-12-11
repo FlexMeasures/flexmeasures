@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from copy import deepcopy
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
 from flask import current_app
+from marshmallow import Schema, ValidationError
 from rq import get_current_job
 from rq.job import Job
 
@@ -27,14 +29,44 @@ if TYPE_CHECKING:
 def create_reporting_job(reporter: "Reporter", queue: str = "reporting") -> Job:
     """Queue a job that computes a report and stores its results."""
     parameters = reporter._parameters_schema.dump(reporter._parameters)
-    ReporterParametersSchema(only=("input", "output")).load(
+    # Validate the dataflow with the reporter's own input and output fields, which may relax the base schema's
+    # (a reporter that finds its own input, say), and with the base schema's fields where the reporter's schema has none.
+    # Only the fields are taken over, not the schema's own validators, which may need other parameters, such as start.
+    own_fields = getattr(reporter._parameters_schema, "fields", {})
+    base_fields = ReporterParametersSchema().fields
+    Schema.from_dict(
+        {
+            name: deepcopy(own_fields.get(name, base_fields[name]))
+            for name in ("input", "output")
+        }
+    )().load(
         {
             field: parameters[field]
             for field in ("input", "output")
             if field in parameters
         }
     )
-    output_sensor_ids = [output["sensor"] for output in parameters["output"]]
+    # A reporter's own schema may leave the output out, when the reporter can find it elsewhere (the AggregatorReporter, from its device group, say).
+    # So ask the reporter which sensors it records on, and refuse a report that records nowhere, before anything is stored or queued.
+    output_sensor_ids = [sensor.id for sensor in reporter.output_sensors]
+    if not output_sensor_ids:
+        raise ValidationError(
+            {
+                "output": [
+                    "The report has no sensor to record on: name one in the output parameters."
+                ]
+            }
+        )
+    # Likewise, a reporter's own schema may leave the input out (the AggregatorReporter, which can read a device group instead),
+    # so refuse a report that reads from nowhere, rather than queue a job that can only fail in the worker.
+    if not parameters.get("input") and not reporter.input_sensors:
+        raise ValidationError(
+            {
+                "input": [
+                    "The report has no sensor to read from: name one in the input parameters."
+                ]
+            }
+        )
 
     # The reporting worker runs in a separate process, so the data source has to be committed before the job is enqueued.
     # Note that reporter.data_source may have only just created it, and that our views do not auto-commit.
