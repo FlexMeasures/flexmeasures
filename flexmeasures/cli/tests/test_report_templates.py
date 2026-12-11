@@ -148,10 +148,17 @@ def test_energy_costs_template_computes_the_costs_of_a_kw_sensor(
         ({"sources": ["MARKET"]}, 12),
         ({"exclude-source-types": ["forecaster"]}, 12),
         ({"source-types": ["forecaster"]}, 48),
+        ({"source-account": ["SUPPLIER"]}, 12),
+        ({"source-account": ["PROSUMER"]}, 48),
     ],
 )
 def test_energy_costs_are_computed_with_the_prices_its_reference_filters_on(
-    app, fresh_db, setup_dummy_asset_fresh_db, source_filter, expected_costs
+    app,
+    fresh_db,
+    setup_dummy_asset_fresh_db,
+    setup_accounts_fresh_db,
+    source_filter,
+    expected_costs,
 ):
     """A price reference filtering by source has the costs computed with the prices of those sources only."""
     from flexmeasures.data.models.reporting.profit import ProfitOrLossReporter
@@ -166,8 +173,14 @@ def test_energy_costs_are_computed_with_the_prices_its_reference_filters_on(
             ("daily costs", timedelta(days=1), "EUR"),
         ]
     )
-    market = DataSource("market", type="market")
-    forecaster = DataSource("price forecaster", type="forecaster")
+    # The market's prices belong to the supplier's organisation, and the forecaster's to the prosumer's.
+    supplier, prosumer = (
+        setup_accounts_fresh_db[name] for name in ("Supplier", "Prosumer")
+    )
+    market = DataSource("market", type="market", account_id=supplier.id)
+    forecaster = DataSource(
+        "price forecaster", type="forecaster", account_id=prosumer.id
+    )
     fresh_db.session.add_all([price_sensor, power_sensor, cost_sensor])
     fresh_db.session.add_all([market, forecaster])
     fresh_db.session.flush()
@@ -191,8 +204,9 @@ def test_energy_costs_are_computed_with_the_prices_its_reference_filters_on(
         ]
     )
     fresh_db.session.commit()
+    ids = {"MARKET": market.id, "SUPPLIER": supplier.id, "PROSUMER": prosumer.id}
     source_filter = {
-        key: [market.id if value == "MARKET" else value for value in values]
+        key: [ids.get(value, value) for value in values]
         for key, values in source_filter.items()
     }
 
