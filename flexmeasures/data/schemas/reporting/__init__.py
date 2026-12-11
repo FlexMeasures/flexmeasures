@@ -1,10 +1,11 @@
-from marshmallow import Schema, fields, pre_load, validate
+from marshmallow import Schema, fields, validate
 
 from flexmeasures.data.schemas.sources import DataSourceIdField
 from flexmeasures.data.schemas.account import AccountIdOrListField
 
 from flexmeasures.data.schemas import AwareDateTimeField, DurationField
 from flexmeasures.data.schemas.io import Input, Output
+from flexmeasures.data.schemas.utils import SupportsLegacyFieldAliases
 
 
 class ReporterConfigSchema(Schema):
@@ -16,11 +17,27 @@ class ReporterConfigSchema(Schema):
     pass
 
 
-class ReporterParametersSchema(Schema):
+class ReporterParametersSchema(SupportsLegacyFieldAliases, Schema):
     """
     This schema is used to validate the parameters to the method `compute` of the Reporter class.
     Inherit from this class to extend this schema with your own parameters.
+
+    Multiword fields are spelled in kebab-case, such as `check-output-resolution`.
+    Their snake_case spelling, such as `check_output_resolution`, is still accepted, so that existing reports keep working,
+    but a field given in both spellings is refused.
     """
+
+    refuse_both_spellings = True
+
+    # The snake_case spelling of each multiword field these parameters had up to v1.1, which was the only spelling then,
+    # and "belief_time", the name report parameters used for "prior" up to v1.0.
+    # Fields added later are spelled in kebab-case only.
+    # A subclass adding a field of its own extends this dict, rather than replacing it.
+    legacy_field_aliases = {
+        "belief_time": "prior",
+        "check_output_resolution": "check-output-resolution",
+        "belief_horizon": "belief-horizon",
+    }
 
     input = fields.List(
         fields.Nested(Input()),
@@ -37,23 +54,10 @@ class ReporterParametersSchema(Schema):
 
     resolution = DurationField(required=False)
     belief_time = AwareDateTimeField(required=False, data_key="prior")
-    check_output_resolution = fields.Bool(required=False)
-    belief_horizon = DurationField(required=False)
-
-    @pre_load
-    def accept_legacy_belief_time(self, data, **kwargs):
-        """Accept "belief_time", the name report parameters used for "prior" up to v1.0.
-
-        Where both are given, "prior" wins, unlike for other legacy aliases (see `SupportsLegacyFieldAliases`):
-        a data generator merges the parameters of a new run into those it loaded for its previous run,
-        so a stale "belief_time" left over from that load can meet the new run's "prior".
-        """
-        if not hasattr(data, "items") or "belief_time" not in data:
-            return data
-        data = dict(data)
-        legacy_belief_time = data.pop("belief_time")
-        data.setdefault("prior", legacy_belief_time)
-        return data
+    check_output_resolution = fields.Bool(
+        required=False, data_key="check-output-resolution"
+    )
+    belief_horizon = DurationField(required=False, data_key="belief-horizon")
 
 
 class ReportTriggerSchema(Schema):

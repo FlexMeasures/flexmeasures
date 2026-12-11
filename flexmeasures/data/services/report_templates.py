@@ -61,19 +61,46 @@ def get_report_template_text(name: str) -> str | None:
     return path.read_text()
 
 
+def without_fields_given_in_another_spelling(
+    template_fields: dict, user_fields: dict, legacy_field_aliases: dict[str, str]
+) -> dict:
+    """Leave out the template's fields that the user gives in another spelling.
+
+    A template spells its fields as they are named now, while a user may still give a field in a legacy spelling,
+    such as ``consumption_price_sensor`` for the template's ``consumption-price``.
+    The user's field should then replace the template's, rather than meet it, which the schema refuses as a field given in both spellings.
+
+    :param legacy_field_aliases: each legacy spelling with the field it stands for, as `SupportsLegacyFieldAliases` takes them.
+    """
+
+    def canonical(key: str) -> str:
+        return legacy_field_aliases.get(key, key)
+
+    given = {canonical(key) for key in user_fields}
+    return {
+        key: value
+        for key, value in template_fields.items()
+        if key in user_fields or canonical(key) not in given
+    }
+
+
 def merge_template_parameters(
     template_parameters: dict,
     user_parameters: dict,
     user_provided_timing: bool = False,
+    legacy_field_aliases: dict[str, str] | None = None,
 ) -> dict:
     """Merge user-provided report parameters on top of a template's parameters skeleton.
 
-    Top-level keys provided by the user win. Timing fields are treated as a group:
+    Top-level keys provided by the user win, also over a template's key the user gives in another spelling
+    (see `without_fields_given_in_another_spelling`). Timing fields are treated as a group:
     if the user provides any timing field (or `user_provided_timing` is set, e.g.
     because timing was given through CLI options), the template's recommended
     timing fields are dropped altogether.
     """
-    merged = dict(template_parameters)
+    merged = without_fields_given_in_another_spelling(
+        template_parameters, user_parameters, legacy_field_aliases or {}
+    )
     if user_provided_timing or any(field in user_parameters for field in TIMING_FIELDS):
         for field in TIMING_FIELDS:
             merged.pop(field, None)
@@ -127,7 +154,7 @@ def _location_path(location: tuple) -> str:
 
 
 def _is_sensor_key(key: Any) -> bool:
-    """Whether a placeholder under this key takes a sensor ID, as ``sensor`` and ``consumption_price_sensor`` do."""
+    """Whether a placeholder under this key takes a sensor ID, as ``sensor`` and a key ending in ``-sensor`` do."""
     return isinstance(key, str) and (
         key == "sensor" or key.endswith(("_sensor", "-sensor"))
     )
@@ -137,7 +164,8 @@ def _placeholder_label(section_content: dict, location: tuple) -> str:
     """A short label for a placeholder, for a form to put next to the field filling it in.
 
     A sensor in an input or output description is labelled by that description's name, such as ``Input sensor: production``,
-    and any other placeholder by its own key, such as ``Lower`` or ``Consumption price sensor``.
+    the sensor of any other sensor reference by the key of that reference, such as ``Consumption price sensor`` for ``consumption-price``,
+    and any other placeholder by its own key, such as ``Lower``.
     """
     key = location[-1]
     parent = section_content
@@ -147,6 +175,8 @@ def _placeholder_label(section_content: dict, location: tuple) -> str:
         label = f"{str(location[0]).capitalize()} sensor"
         name = parent.get("name") if isinstance(parent, dict) else None
         return f"{label}: {name}" if name else label
+    if key == "sensor" and len(location) >= 2 and isinstance(location[-2], str):
+        key = f"{location[-2]} sensor"
     return str(key).replace("_", " ").replace("-", " ").capitalize()
 
 
