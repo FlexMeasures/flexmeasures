@@ -67,7 +67,7 @@ def test_energy_costs_template_validates(app, fresh_db, setup_dummy_asset_fresh_
     reporter_class = app.data_generators["reporter"][template["reporter"]]
 
     # the config loads cleanly, once the price sensor placeholder is filled in
-    config = dict(template["config"], consumption_price_sensor=price_sensor.id)
+    config = {**template["config"], "consumption-price": {"sensor": price_sensor.id}}
     assert find_placeholders(config) == []
     reporter_class._config_schema.load(config)
 
@@ -127,7 +127,7 @@ def test_energy_costs_template_computes_the_costs_of_a_kw_sensor(
     )
     fresh_db.session.commit()
 
-    config = dict(template["config"], consumption_price_sensor=price_sensor.id)
+    config = {**template["config"], "consumption-price": {"sensor": price_sensor.id}}
     report = ProfitOrLossReporter(config=config).compute(
         parameters={
             "input": [{"sensor": power_sensor.id}],
@@ -140,6 +140,92 @@ def test_energy_costs_template_computes_the_costs_of_a_kw_sensor(
     # 48 kWh at 0.25 EUR/kWh, as a positive cost
     assert len(report) == 1
     assert report.values[0, 0] == pytest.approx(12)
+
+
+@pytest.mark.parametrize(
+    "source_filter, expected_costs",
+    [
+        ({"sources": ["MARKET"]}, 12),
+        ({"exclude-source-types": ["forecaster"]}, 12),
+        ({"source-types": ["forecaster"]}, 48),
+        ({"source-account": ["SUPPLIER"]}, 12),
+        ({"source-account": ["PROSUMER"]}, 48),
+    ],
+)
+def test_energy_costs_are_computed_with_the_prices_its_reference_filters_on(
+    app,
+    fresh_db,
+    setup_dummy_asset_fresh_db,
+    setup_accounts_fresh_db,
+    source_filter,
+    expected_costs,
+):
+    """A price reference filtering by source has the costs computed with the prices of those sources only."""
+    from flexmeasures.data.models.reporting.profit import ProfitOrLossReporter
+
+    template = get_report_template("energy-costs")
+    asset = fresh_db.session.get(GenericAsset, setup_dummy_asset_fresh_db)
+    price_sensor, power_sensor, cost_sensor = (
+        Sensor(name, generic_asset=asset, event_resolution=resolution, unit=unit)
+        for name, resolution, unit in [
+            ("price per kWh", timedelta(hours=1), "EUR/kWh"),
+            ("consumption", timedelta(hours=1), "kW"),
+            ("daily costs", timedelta(days=1), "EUR"),
+        ]
+    )
+    # The market's prices belong to the supplier's organisation, and the forecaster's to the prosumer's.
+    supplier, prosumer = (
+        setup_accounts_fresh_db[name] for name in ("Supplier", "Prosumer")
+    )
+    market = DataSource("market", type="market", account_id=supplier.id)
+    forecaster = DataSource(
+        "price forecaster", type="forecaster", account_id=prosumer.id
+    )
+    fresh_db.session.add_all([price_sensor, power_sensor, cost_sensor])
+    fresh_db.session.add_all([market, forecaster])
+    fresh_db.session.flush()
+    day = datetime(2023, 4, 10, tzinfo=timezone.utc)
+    fresh_db.session.add_all(
+        [
+            TimedBelief(
+                event_start=day + timedelta(hours=t),
+                belief_time=day - timedelta(days=1),
+                event_value=value,
+                sensor=sensor,
+                source=source,
+            )
+            for t in range(24)
+            # 2 kW of consumption (negative by default), at 0.25 EUR/kWh on the market, and at 1 EUR/kWh as forecast
+            for sensor, value, source in (
+                (power_sensor, -2, market),
+                (price_sensor, 0.25, market),
+                (price_sensor, 1, forecaster),
+            )
+        ]
+    )
+    fresh_db.session.commit()
+    ids = {"MARKET": market.id, "SUPPLIER": supplier.id, "PROSUMER": prosumer.id}
+    source_filter = {
+        key: [ids.get(value, value) for value in values]
+        for key, values in source_filter.items()
+    }
+
+    config = {
+        **template["config"],
+        "consumption-price": {"sensor": price_sensor.id, **source_filter},
+    }
+    report = ProfitOrLossReporter(config=config).compute(
+        parameters={
+            "input": [{"sensor": power_sensor.id}],
+            "output": [{"sensor": cost_sensor.id}],
+            "start": day.isoformat(),
+            "end": (day + timedelta(days=1)).isoformat(),
+        }
+    )[0]["data"]
+
+    # 48 kWh, at the price of the sources filtered on
+    assert len(report) == 1
+    assert report.values[0, 0] == pytest.approx(expected_costs)
 
 
 def test_self_consumption_template_validates(app, fresh_db, setup_dummy_data_fresh_db):
@@ -664,7 +750,7 @@ def test_add_and_run_report_automation_with_template(
     # the reporter config came from the template
     template = get_report_template("self-consumption")
     stored_config = automation.generator.attributes["data_generator"]["config"]
-    assert stored_config["required_input"] == template["config"]["required_input"]
+    assert stored_config["required-input"] == template["config"]["required-input"]
     assert len(stored_config["transformations"]) == len(
         template["config"]["transformations"]
     )
@@ -714,7 +800,7 @@ def test_report_template_placeholders_must_be_filled(
     result = runner.invoke(add_report, ["--template", "energy-costs"])
     assert result.exit_code != 0
     assert "FILL_IN" in result.output
-    assert "config: consumption_price_sensor" in result.output
+    assert "config: consumption-price.sensor" in result.output
 
     # unknown templates are rejected, listing the available ones
     result = runner.invoke(
@@ -798,6 +884,110 @@ def test_add_report_template_rejects_non_mapping_override(
 
     assert result.exit_code != 0
     assert f"The {option} file must contain a YAML or JSON object" in result.output
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"consumption_price_sensor": "PRICE"},
+        {"consumption-price": "PRICE"},
+        {"consumption-price": {"sensor": "PRICE"}, "loss_is_positive": False},
+    ],
+    ids=["legacy spelling", "bare ID", "legacy loss-is-positive"],
+)
+def test_add_report_template_takes_an_override_in_its_legacy_spelling(
+    app, fresh_db, setup_dummy_asset_fresh_db, tmp_path, config
+):
+    """A config field given in a legacy spelling replaces the template's field, rather than meeting it."""
+    from flexmeasures.cli.data_add import add_report
+
+    asset = fresh_db.session.get(GenericAsset, setup_dummy_asset_fresh_db)
+    price, power, costs = (
+        Sensor(name, generic_asset=asset, event_resolution=resolution, unit=unit)
+        for name, resolution, unit in [
+            ("price", timedelta(hours=1), "EUR/MWh"),
+            ("power", timedelta(hours=1), "MW"),
+            ("costs", timedelta(days=1), "EUR"),
+        ]
+    )
+    fresh_db.session.add_all([price, power, costs])
+    fresh_db.session.commit()
+    config = yaml.safe_load(yaml.dump(config).replace("PRICE", str(price.id)))
+    (tmp_path / "config.yml").write_text(yaml.dump(config))
+    (tmp_path / "parameters.yml").write_text(
+        yaml.dump({"input": [{"sensor": power.id}], "output": [{"sensor": costs.id}]})
+    )
+
+    result = app.test_cli_runner().invoke(
+        add_report,
+        [
+            "--template", "energy-costs",
+            "--config", str(tmp_path / "config.yml"),
+            "--parameters", str(tmp_path / "parameters.yml"),
+            "--start", "2023-04-10T00:00:00+00:00",
+            "--end", "2023-04-11T00:00:00+00:00",
+            "--dry-run",
+        ],
+    )  # fmt: skip
+
+    assert result.exit_code == 0, result.output or result.exception
+
+
+def test_add_report_template_takes_a_parameter_in_its_legacy_spelling(
+    app, fresh_db, setup_dummy_asset_fresh_db, tmp_path
+):
+    """A parameter given in its snake_case spelling replaces the template's kebab-case one, rather than meeting it.
+
+    The regularise template switches off the check of the output resolution, as it computes moments on a grid.
+    With the check switched back on, in the legacy spelling, the report is refused for an output sensor recording 15-minute events.
+    """
+    from flexmeasures.cli.data_add import add_report
+
+    template_parameters = get_report_template("regularise")["parameters"]
+    assert template_parameters["check-output-resolution"] is False
+    asset = fresh_db.session.get(GenericAsset, setup_dummy_asset_fresh_db)
+    irregular, regular = (
+        Sensor(name, generic_asset=asset, event_resolution=resolution, unit="kWh")
+        for name, resolution in [
+            ("irregular readings", timedelta(0)),
+            ("regular readings", timedelta(minutes=15)),
+        ]
+    )
+    fresh_db.session.add_all([irregular, regular])
+    fresh_db.session.flush()
+    start = datetime(2023, 4, 10, tzinfo=timezone.utc)
+    for minutes, value in [(5, 10), (20, 40), (50, 70)]:
+        _save_values(
+            fresh_db,
+            irregular,
+            start + timedelta(minutes=minutes),
+            [value],
+            timedelta(0),
+        )
+    fresh_db.session.commit()
+    (tmp_path / "parameters.yml").write_text(
+        yaml.dump(
+            {
+                "input": [{"name": "irregular", "sensor": irregular.id}],
+                "output": [{"name": "regular", "sensor": regular.id}],
+                "check_output_resolution": True,
+            }
+        )
+    )
+
+    # the user's value is the one used: the check is on, and refuses the moments computed for a sensor of 15-minute events
+    with pytest.raises(AssertionError, match="should match that of the output sensor"):
+        app.test_cli_runner().invoke(
+            add_report,
+            [
+                "--template", "regularise",
+                "--parameters", str(tmp_path / "parameters.yml"),
+                "--start", "2023-04-10T00:00:00+00:00",
+                "--end", "2023-04-10T01:00:00+00:00",
+                "--dry-run",
+            ],
+            catch_exceptions=False,
+        )  # fmt: skip
 
 
 def test_self_consumption_is_undefined_without_production(

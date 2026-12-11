@@ -71,6 +71,7 @@ from flexmeasures.data.services.report_templates import (
     get_report_template,
     list_report_templates,
     merge_template_parameters,
+    without_fields_given_in_another_spelling,
 )
 from flexmeasures.data.services.data_sources import (
     get_or_create_source,
@@ -1586,11 +1587,25 @@ def _apply_report_template(
         )
         raise click.Abort()
     reporter_class = reporter_class or template.get("reporter")
-    config = {**(template.get("config") or {}), **config}
+    # A field the user gives in its legacy spelling replaces the template's, which is spelled in kebab-case.
+    reporter = app.data_generators["reporter"].get(reporter_class)
+    config_aliases = getattr(
+        getattr(reporter, "_config_schema", None), "legacy_field_aliases", {}
+    )
+    parameters_aliases = getattr(
+        getattr(reporter, "_parameters_schema", None), "legacy_field_aliases", {}
+    )
+    config = {
+        **without_fields_given_in_another_spelling(
+            template.get("config") or {}, config, config_aliases
+        ),
+        **config,
+    }
     parameters = merge_template_parameters(
         template.get("parameters") or {},
         parameters,
         user_provided_timing=user_provided_timing,
+        legacy_field_aliases=parameters_aliases,
     )
     return reporter_class, config, parameters
 
