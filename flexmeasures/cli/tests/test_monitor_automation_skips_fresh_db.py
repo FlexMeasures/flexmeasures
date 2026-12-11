@@ -23,6 +23,7 @@ from flexmeasures.data.services.automations import (
     dispatch_automation_run,
     get_dispatchable_automation_runs,
 )
+from flexmeasures.data.services.generic_assets import delete_asset
 from flexmeasures.data.services.users import create_user
 from flexmeasures.data.tests.plugins.mock_ingestion import (
     MockIngestionGenerator,
@@ -270,6 +271,77 @@ def test_a_skip_is_reported_after_its_upstream_automation_is_deleted(
     )
     assert "because: Check prices" in section
     assert "error of automation" not in section
+    assert run_of(fresh_db, schedule).alerted_at is not None
+
+
+def test_a_skip_is_reported_after_its_upstream_automations_asset_is_deleted(
+    app, fresh_db, make_automation
+):
+    """A battery schedule skipped as a public price check failed is still reported to the battery's organisation,
+    after the price check's asset was deleted, along with its automations and their runs, before the monitor ran.
+    """
+    prices = make_automation("Check prices", "public", value=-1)
+    schedule = make_automation("Battery schedule", "prosumer", depends_on=[prices])
+    run_chain(app, fresh_db, prices)
+    schedule_run = run_of(fresh_db, schedule)
+    assert schedule_run.execution_state == "skipped"
+    prices_id, prices_run_id = prices.id, run_of(fresh_db, prices).id
+    delete_asset(prices.asset)
+    fresh_db.session.commit()
+    fresh_db.session.expire_all()
+    assert fresh_db.session.get(Automation, prices_id) is None
+    assert fresh_db.session.get(AutomationRun, prices_run_id) is None
+
+    result, host_digest, user_digests = monitor(app)
+
+    assert set(user_digests) == {PROSUMER_ADMIN}
+    section = skip_section(user_digests[PROSUMER_ADMIN])
+    assert f"Automation {schedule.id} 'Battery schedule'" in section
+    assert (
+        f"skipped once, last at 2026-08-05 01:00 UTC (run {schedule_run.id})" in section
+    )
+    assert "because: Check prices" in section
+    assert "error of automation" not in section
+    assert run_of(fresh_db, schedule).alerted_at is not None
+
+
+def test_a_skip_is_reported_after_its_upstream_automations_organisation_is_deleted(
+    app, fresh_db, make_automation
+):
+    """A battery schedule skipped as a client's readings failed is still reported to the battery's organisation,
+    after the client organisation was deleted, along with its users, assets, automations and their runs, before the monitor ran.
+    """
+    from flexmeasures.cli.data_delete import delete_account
+
+    readings = make_automation("Snap meter readings", "client", value=-1)
+    schedule = make_automation("Battery schedule", "prosumer", depends_on=[readings])
+    run_chain(app, fresh_db, readings)
+    schedule_run = run_of(fresh_db, schedule)
+    assert schedule_run.execution_state == "skipped"
+    readings_id, readings_run_id = readings.id, run_of(fresh_db, readings).id
+    client_id = readings.asset.account_id
+    result = app.test_cli_runner().invoke(
+        delete_account, ["--id", str(client_id), "--force"]
+    )
+    assert result.exit_code == 0, result.output
+    fresh_db.session.expire_all()
+    assert fresh_db.session.get(Account, client_id) is None
+    assert fresh_db.session.get(Automation, readings_id) is None
+    assert fresh_db.session.get(AutomationRun, readings_run_id) is None
+
+    result, host_digest, user_digests = monitor(app)
+
+    assert set(user_digests) == {PROSUMER_ADMIN}
+    section = skip_section(user_digests[PROSUMER_ADMIN])
+    assert f"Automation {schedule.id} 'Battery schedule'" in section
+    assert (
+        f"skipped once, last at 2026-08-05 01:00 UTC (run {schedule_run.id})" in section
+    )
+    assert "because: Snap meter readings" in section
+    assert "error of automation" not in section
+    assert skip_section(host_digest.body) == section.replace(
+        "on assets you look after ", ""
+    )
     assert run_of(fresh_db, schedule).alerted_at is not None
 
 
