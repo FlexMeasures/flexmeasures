@@ -57,6 +57,9 @@ from flexmeasures.data.services.automations import (
     run_automation_chain,
     skip_stale_automation_runs,
 )
+from flexmeasures.data.services.automation_status import (
+    refresh_unknown_automation_statuses,
+)
 from flexmeasures.data.services.automation_pruning import (
     prune_automation_runs_if_due,
 )
@@ -151,12 +154,19 @@ def run_automations(max_catchup: int | None):
     for event in report:
         run = event["run"]
         failed = run.execution_state in ("failed", "skipped", "canceled")
+        state = (
+            run.execution_state
+            if failed or event["event"] == "retried"
+            else run.dispatch_state
+        )
         click.secho(
-            f"Automation {run.automation_id} ('{run.automation.name}') run {run.id}, scheduled for {format_automation_time(run.automation, run.scheduled_at)}, is {run.execution_state if failed else run.dispatch_state}"
+            f"Automation {run.automation_id} ('{run.automation.name}') run {run.id}, scheduled for {format_automation_time(run.automation, run.scheduled_at)}, is {state}"
             + {
                 "reconciled": ", as its job ended without saying so",
                 "abandoned": ", as its dispatch was abandoned",
                 "released": ", as the runs it waits for ended",
+                "retried": ", as its failed jobs are retried",
+                "retries-ended": ", as its failed jobs are not retried any more",
             }[event["event"]]
             + "."
             + (f" {event['message']}" if event["message"] else ""),
@@ -165,6 +175,13 @@ def run_automations(max_catchup: int | None):
     if not claimed_runs and not report:
         click.secho(f"No automations due at {now}.", **MsgStyle.SUCCESS)
     n_run, n_failed = _dispatch_claimed_runs(claimed_runs)
+    # Once-off, after upgrading past the migration that added automation statuses: to be removed, see issue #2984.
+    n_unknown = refresh_unknown_automation_statuses()
+    if n_unknown:
+        click.secho(
+            f"Worked out the status of {pluralize('automation', n_unknown, include_count=True)} that had none yet.",
+            **MsgStyle.SUCCESS,
+        )
     _prune_automation_runs(now)
     if n_failed:
         click.secho(f"{n_run} automation(s) ran, {n_failed} failed.", **MsgStyle.ERROR)

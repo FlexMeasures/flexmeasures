@@ -3226,6 +3226,7 @@ def automation_row_cell(output: str, name: str, header: str) -> str:
         "Cron",
         "Timezone",
         "Runs as",
+        "Status",
     ]
     lines = output.splitlines()
     header_line = next(line for line in lines if all(h in line for h in headers))

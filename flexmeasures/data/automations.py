@@ -386,7 +386,7 @@ def get_automation_handler(type_id: str) -> AutomationHandler:
     try:
         return get_automation_types()[type_id]
     except KeyError as exc:
-        raise NotImplementedError(
+        raise AutomationTypeUnavailable(
             f"Automation type '{type_id}' is unavailable. Install or enable its plugin on the server and worker."
         ) from exc
 
@@ -455,15 +455,27 @@ class RunsRefused(Forbidden):
 
     The refusal says why, without saying how to take the runs over, as the CLI, the API and the edit form each do that in their own way.
     Where the refusal is stored and shown later (the last error of a run), it stays without such a hint.
+    The reason names the kind of refusal for machines, as an automation's status does (see `flexmeasures.data.services.automation_status`).
     The user's problem says the same about the user alone, without saying the automation runs as them,
     for a user named to run it, whom it does not run as as long as the edit naming them is refused.
     """
 
-    def __init__(self, refusal: str, automation_id: int, user_problem: str = ""):
+    def __init__(
+        self,
+        refusal: str,
+        automation_id: int,
+        reason: str = "run-user-lacks-access",
+        user_problem: str = "",
+    ):
         super().__init__(refusal)
         self.refusal = refusal
         self.automation_id = automation_id
+        self.reason = reason
         self.user_problem = user_problem or refusal
+
+
+class AutomationTypeUnavailable(NotImplementedError):
+    """Raised when an automation's type is not registered here, because the plugin defining it is not installed or not enabled."""
 
 
 def check_execution_access(automation, sensors):
@@ -486,6 +498,7 @@ def check_execution_access(automation, sensors):
         raise RunsRefused(
             f"Automation {automation.id} runs as {run_user}, who is missing or inactive.",
             automation.id,
+            reason="run-user-inactive",
             user_problem=f"{run_user} is missing or inactive.",
         )
     for entities, permission in (

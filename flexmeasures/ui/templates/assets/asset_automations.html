@@ -395,6 +395,33 @@ An active automation follows its cron recurrence in the timezone shown below. Th
                   <div class="form-text">Only admins can switch monitoring off or on.</div>
                   {% endif %}
                 </div>
+                <!-- Only forecast and schedule runs are retried, so the retry settings belong to those types. -->
+                <details class="mb-3 retried-type-only" id="automationRetries">
+                  <summary>Retries</summary>
+                  <div class="form-text mb-2">Leave a field empty to keep its default.</div>
+                  <div class="row g-2">
+                    <div class="col-sm-6">
+                      <label class="form-label" for="automationMaxJobRetries">Retries per failed job</label>
+                      <input type="number" class="form-control" id="automationMaxJobRetries" min="0" max="10" step="1" placeholder="0">
+                      <div class="form-text">A job that fails is queued again, up to this often, until the next run is due. Jobs that succeeded are not run again.</div>
+                    </div>
+                    <div class="col-sm-6">
+                      <label class="form-label" for="automationJobRetryDelay">Wait before a job retry</label>
+                      <input type="text" class="form-control" id="automationJobRetryDelay" placeholder="PT1M">
+                      <div class="form-text">An ISO 8601 duration of at most a day, such as PT10M for 10 minutes.</div>
+                    </div>
+                    <div class="col-sm-6">
+                      <label class="form-label" for="automationMaxDispatchAttempts">Tries to queue a run</label>
+                      <input type="number" class="form-control" id="automationMaxDispatchAttempts" min="1" max="20" step="1" placeholder="5">
+                      <div class="form-text">How often a runner tries to queue the jobs of a run, the first try included.</div>
+                    </div>
+                    <div class="col-sm-6">
+                      <label class="form-label" for="automationDispatchRetryDelay">Wait between tries</label>
+                      <input type="text" class="form-control" id="automationDispatchRetryDelay" placeholder="longer after each try">
+                      <div class="form-text">By default, the wait grows after each try, up to an hour.</div>
+                    </div>
+                  </div>
+                </details>
                 <div class="alert alert-danger d-none" id="newAutomationErr"></div>
               </div>
               <div class="modal-footer">
@@ -520,6 +547,33 @@ An active automation follows its cron recurrence in the timezone shown below. Th
                   <div class="form-text">Only admins can switch monitoring off or on.</div>
                   {% endif %}
                 </div>
+                <!-- Only forecast and schedule runs are retried, so the retry settings belong to those types. -->
+                <details class="mb-3 retried-type-only" id="editAutomationRetries">
+                  <summary>Retries</summary>
+                  <div class="form-text mb-2">Leave a field empty to keep its default.</div>
+                  <div class="row g-2">
+                    <div class="col-sm-6">
+                      <label class="form-label" for="editAutomationMaxJobRetries">Retries per failed job</label>
+                      <input type="number" class="form-control" id="editAutomationMaxJobRetries" min="0" max="10" step="1" placeholder="0">
+                      <div class="form-text">A job that fails is queued again, up to this often, until the next run is due. Jobs that succeeded are not run again.</div>
+                    </div>
+                    <div class="col-sm-6">
+                      <label class="form-label" for="editAutomationJobRetryDelay">Wait before a job retry</label>
+                      <input type="text" class="form-control" id="editAutomationJobRetryDelay" placeholder="PT1M">
+                      <div class="form-text">An ISO 8601 duration of at most a day, such as PT10M for 10 minutes.</div>
+                    </div>
+                    <div class="col-sm-6">
+                      <label class="form-label" for="editAutomationMaxDispatchAttempts">Tries to queue a run</label>
+                      <input type="number" class="form-control" id="editAutomationMaxDispatchAttempts" min="1" max="20" step="1" placeholder="5">
+                      <div class="form-text">How often a runner tries to queue the jobs of a run, the first try included.</div>
+                    </div>
+                    <div class="col-sm-6">
+                      <label class="form-label" for="editAutomationDispatchRetryDelay">Wait between tries</label>
+                      <input type="text" class="form-control" id="editAutomationDispatchRetryDelay" placeholder="longer after each try">
+                      <div class="form-text">By default, the wait grows after each try, up to an hour.</div>
+                    </div>
+                  </div>
+                </details>
                 <div class="alert alert-danger d-none" id="editAutomationErr"></div>
               </div>
               <div class="modal-footer">
@@ -873,6 +927,34 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     return typeChoosesGenerator() && BUILTIN_AUTOMATION_TYPES.includes($("#automationType").val());
   }
 
+  // The types whose runs are retried, which are the ones that take retry settings (see AUTOMATION_RUN_RETRIED_TYPES).
+  const RETRIED_AUTOMATION_TYPES = ["forecasting", "scheduling"];
+  const RETRY_SETTINGS = {
+    "max-job-retries": "MaxJobRetries",
+    "job-retry-delay": "JobRetryDelay",
+    "max-dispatch-attempts": "MaxDispatchAttempts",
+    "dispatch-retry-delay": "DispatchRetryDelay",
+  };
+
+  /* Read the retry settings of a form, where an empty field asks for the default, which the API takes as null. */
+  function retrySettingValues(prefix) {
+    const values = {};
+    for (const [key, suffix] of Object.entries(RETRY_SETTINGS)) {
+      const raw = String($(`#${prefix}${suffix}`).val() ?? "").trim();
+      values[key] = raw === "" ? null : key.startsWith("max-") ? Number(raw) : raw;
+    }
+    return values;
+  }
+
+  /* Fill in the retry settings of a form, leaving a setting at its default empty. */
+  function fillRetrySettings(prefix, values) {
+    for (const [key, suffix] of Object.entries(RETRY_SETTINGS)) {
+      const value = values?.[key];
+      // No retries is the default, so it shows as an empty field, like the other defaults.
+      $(`#${prefix}${suffix}`).val(value === null || value === undefined || (key === "max-job-retries" && value === 0) ? "" : value);
+    }
+  }
+
   // The prepared report templates, by name, once they are loaded.
   const reportTemplatesByName = new Map();
 
@@ -904,6 +986,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     $(".names-generator-class").toggle(typeNamesGeneratorClass() && template === null);
     $(".builtin-type-only").toggle(BUILTIN_AUTOMATION_TYPES.includes($("#automationType").val()));
     $("#automationParametersField").toggle(template === null);
+    $("#automationRetries").toggle(RETRIED_AUTOMATION_TYPES.includes($("#automationType").val()));
     // Each field shows the chosen type's own example.
     const examples = EXAMPLES_PER_TYPE[$("#automationType").val()] || {};
     $("#automationGenerator").attr("placeholder", examples.generator || "");
@@ -1554,6 +1637,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     $("#automationCritical").prop("checked", values.critical);
     // Someone who may not switch monitoring off gets a monitored automation, also when copying an unmonitored one.
     $("#automationMonitored").prop("checked", userCanChangeMonitoring ? values.monitored : true);
+    fillRetrySettings("automation", values.retries);
   }
 
   // The name column allows 80 characters, and so does the API, so a long name loses its tail rather than the suffix that marks the copy.
@@ -1584,6 +1668,8 @@ An active automation follows its cron recurrence in the timezone shown below. Th
       active: false,
       // Whether failures are worth hearing about is the original's call, and stays so for a variation on it.
       monitored: automation.monitored !== false,
+      // A variation on an automation fails for the same passing reasons, so it is retried alike.
+      retries: Object.fromEntries(Object.keys(RETRY_SETTINGS).map((key) => [key, automation[key]])),
       sourceId: (DATA_GENERATOR_PER_AUTOMATION_TYPE[automation.type] || SOURCE_TYPE_PER_AUTOMATION_TYPE[automation.type]) && sourceId ? sourceId : null,
       // A copy computes from the same input as its original, so it waits for the same automations.
       dependsOn: automation["depends-on"] || [],
@@ -1825,10 +1911,46 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     );
   }
 
+  /* The one thing the viewer can do about a status, by its reason and by whether they may edit the automation.
+     A single action rather than a list, so the hover text stays short; the info panel keeps the full message and details. */
+  function statusHint(status) {
+    switch (status.reason) {
+      case "run-user-inactive":
+        return userCanManage
+          ? "Edit it and tick Run as me."
+          : "Ask your organisation admin to reactivate the user or take the runs over.";
+      case "definition-invalid":
+        return "Edit it to pick another sensor.";
+      case "plugin-unavailable":
+        return "Ask your host to install the plugin.";
+      case "jobs-failed":
+        return "Open its panel for the error and its jobs.";
+      default:
+        return "";
+    }
+  }
+
+  // Say on its row when an automation's runs are refused, or failing, as it otherwise looks like any other automation.
+  function statusBadge(automation) {
+    const status = automation.status || {};
+    const withHint = (message) => [message, statusHint(status)].filter(Boolean).join("\n");
+    if (status.state === "runs-refused") {
+      const title = withHint(status.message || "Its runs are refused.");
+      return ` <span class="badge bg-warning text-dark automation-runs-refused" title="${esc(title)}">runs refused</span>`;
+    }
+    if (status.state === "runs-failing") {
+      const title = withHint(status.message || "Its latest run failed.");
+      return ` <span class="badge bg-danger automation-runs-failing" title="${esc(title)}">runs failing</span>`;
+    }
+    return "";
+  }
+
   function AutomationRow(automation) {
     return {
       id: automation.id,
-      name: esc(automation.name) + (automation.critical ? ' <span class="badge bg-danger" title="Critical: a failed run is handed to this server\'s critical-automation-failure hooks.">critical</span>' : ""),
+      name: esc(automation.name)
+        + (automation.critical ? ' <span class="badge bg-danger" title="Critical: a failed run is handed to this server\'s critical-automation-failure hooks.">critical</span>' : "")
+        + statusBadge(automation),
       "asset-name": `<a href="/assets/${encodeURIComponent(automation.asset)}/automations">${esc(automation["asset-name"] || "")}</a>`,
       "created-at": createdAt(automation),
       // Sorted by activity first, then with the unmonitored ones of each kind together.
@@ -2226,6 +2348,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
   function makeAutomationsTable(automationType, automations) {
     const scope = includeChildAssets && assetHasChildren ? "on this asset or below it" : "on this asset";
     const columns = [
+      { data: "id", title: "ID", orderable: true },  // as on the other listings, so an automation can be told by its ID at a glance
       { data: "name", title: "Name" },
       ...(assetHasChildren && includeChildAssets ? [{ data: "asset-name", title: "Asset" }] : []),
       { data: "created-at", title: "Created At", render: renderSortable },
@@ -2237,7 +2360,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
       { data: "info", title: "", className: "text-center align-middle", orderable: false },
       ...(userCanManage || userCanRunAutomations ? [{ data: "actions", title: "", className: "text-center align-middle", orderable: false }] : []),
     ];
-    // The Asset column shifts the ones after it along, so order by where Created At actually sits.
+    // The ID column, and the Asset column when shown, shift the ones after them along, so order by where Created At actually sits.
     const createdAtColumn = columns.findIndex(column => column.data === "created-at");
     const table = $(`#automationsTable-${automationType}`);
     // The set of columns depends on the scope, so a scope change rebuilds rather than redraws.
@@ -2433,11 +2556,17 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     });
   }
 
+  /* Whether the API refused something for the user the automation runs as, which taking the automation over solves. */
+  function refusedForRunUser(xhr) {
+    const reason = xhr.responseJSON?.reason;
+    return xhr.status === 403 && (reason === "run-user-inactive" || reason === "run-user-lacks-access");
+  }
+
   /* Why an edit was refused, as the edit form says it.
      A refusal for the user the automation runs as tells API clients to send run-as-me, while the form has a checkbox for that. */
   function editRefusalText(xhr) {
     const response = xhr.responseJSON;
-    if (xhr.status === 403 && response?.reason === "run-user-lacks-access") {
+    if (refusedForRunUser(xhr)) {
       return `${response.refusal} Tick Run as me and save again to take over.`;
     }
     return apiError(xhr, "Could not update the automation.");
@@ -2582,6 +2711,8 @@ An active automation follows its cron recurrence in the timezone shown below. Th
       showAllowFailure("#editAutomationAllowFailure", automation["depends-on"] || []);
       $("#editAutomationCritical").prop("checked", automation.critical);
       $("#editAutomationMonitored").prop("checked", automation.monitored);
+      fillRetrySettings("editAutomation", automation);
+      $("#editAutomationRetries").toggle(RETRIED_AUTOMATION_TYPES.includes(automation.type));
       $("#editAutomationErr").addClass("d-none").text("");
       editAutomationLoaded = null;
       resetEditAutomationDefinition();
@@ -2726,6 +2857,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         ),
         critical: $("#editAutomationCritical").is(":checked"),
         ...(userCanChangeMonitoring ? { monitored: $("#editAutomationMonitored").is(":checked") } : {}),
+        ...(RETRIED_AUTOMATION_TYPES.includes(automationsById.get(Number(automationId))?.type) ? retrySettingValues("editAutomation") : {}),
       };
       if (editAutomationLoaded !== null) {
         try {
@@ -3064,6 +3196,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         active: $("#automationActive").is(":checked"),
         critical: $("#automationCritical").is(":checked"),
         ...(userCanChangeMonitoring ? { monitored: $("#automationMonitored").is(":checked") } : {}),
+        ...(RETRIED_AUTOMATION_TYPES.includes($("#automationType").val()) ? retrySettingValues("automation") : {}),
         parameters: parameters,
         "depends-on": dependsOnValues("#automationDependsOn", "#automationAllowFailure"),
       };
@@ -3164,7 +3297,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         error: function (xhr) {
           // The API tells its clients to send run-as-me, while on this page that is the Run as me box in the edit form.
           const response = xhr.responseJSON;
-          const reason = xhr.status === 403 && response?.reason === "run-user-lacks-access"
+          const reason = refusedForRunUser(xhr)
             ? `${response.refusal.replace(/\.+$/, "")}. Open Edit, tick Run as me and save to take it over`
             : automationAjaxErrorMessage(xhr);
           showAutomationsError(`Could not run automation ${automationId}: ${reason}.`);

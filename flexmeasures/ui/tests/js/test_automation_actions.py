@@ -340,6 +340,30 @@ def test_the_asset_column_appears_only_when_the_listing_spans_several_assets(ass
         ), f"{label} should{'' if expected else ' not'} span several assets"
 
 
+def test_the_listing_shows_each_automations_id_first(assert_js):
+    """As the listings of assets, organisations and sensors do, the first column holds the ID, while the table still opens on the most recently created."""
+    scripts = {
+        "spanning": automation_script(
+            can_manage=True, can_run=True, has_children=True, include_children=True
+        ),
+        "childless": automation_script(can_manage=False, can_run=False),
+    }
+    for label, script in scripts.items():
+        assert_js(f"""
+            // Capture the options the page hands DataTables, instead of drawing the table.
+            let options = null;
+            window.$ = () => ({{ready: () => {{}}, DataTable: (given) => {{ options = given; }}}});
+            window.$.fn = {{dataTable: {{isDataTable: () => false}}}};
+            const page = new Function({json.dumps(script)} + "\\nreturn {{ makeAutomationsTable }};")();
+            page.makeAutomationsTable("forecasting", []);
+            eq("{label}: the first column is the ID", options.columns[0].data, "id");
+            eq("{label}: titled as on the other listings", options.columns[0].title, "ID");
+            check("{label}: and it can be sorted on", options.columns[0].orderable !== false, options.columns[0]);
+            eq("{label}: the table still opens on Created At, newest first",
+               [options.columns[options.order[0][0]].data, options.order[0][1]], ["created-at", "desc"]);
+            """)
+
+
 def automation_tabs_html(
     shown_at_first: tuple[str, ...] = ("forecasting", "scheduling"),
     counts_at_first: dict[str, int] | None = None,

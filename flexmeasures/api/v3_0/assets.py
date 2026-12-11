@@ -48,7 +48,11 @@ from flexmeasures.api.common.schemas.assets import (
 from flexmeasures.data.services.job_map import NoRedisConfigured
 from flexmeasures.auth.decorators import permission_required_for_context
 from flexmeasures.data import db
-from flexmeasures.data.models.annotations import Annotation, get_or_create_annotation
+from flexmeasures.data.models.annotations import (
+    Annotation,
+    AnnotationConflict,
+    get_or_create_annotation,
+)
 from flexmeasures.data.automations import RunsRefused
 from flexmeasures.data.models.automations import Automation
 from flexmeasures.data.models.user import Account
@@ -57,6 +61,10 @@ from flexmeasures.data.schemas.automations import (
     AutomationCreationSchema,
     AutomationSchema,
     AutomationUpdateSchema,
+)
+from flexmeasures.data.services.automation_status import (
+    automations_involving_assets,
+    commit_refreshed_automation_statuses,
 )
 from flexmeasures.data.services.automations import (
     AssignedRunUserLacksAccess,
@@ -120,6 +128,7 @@ from flexmeasures.api.common.utils.api_utils import (
 )
 from flexmeasures.api.v3_0.utils import use_legacy_job_responses
 from flexmeasures.api.common.responses import (
+    conflicting_annotation,
     invalid_sender,
     unprocessable_entity,
     request_accepted_for_processing,
@@ -165,8 +174,9 @@ def _runs_refused_response(refused: RunsRefused) -> tuple[dict, int]:
     return {
         "message": f"{refused.refusal} Send run-as-me in a PATCH of this automation to have it run as you instead.",
         "status": "INVALID_SENDER",
-        # As for a refused edit: the refusal without how to take over, and a code to recognise it by.
-        "reason": "run-user-lacks-access",
+        # As for a refused edit: the refusal without how to take over, and a code to recognise it by,
+        # the same code the automation's status gives (`run-user-inactive` or `run-user-lacks-access`).
+        "reason": refused.reason,
         "refusal": refused.refusal,
     }, 403
 
@@ -1294,8 +1304,14 @@ class AssetAPI(FlaskView):
             check_access(descendant, "edit-assets")
         if asset_contains_data(asset):
             check_access(asset, "delete-data")
+        # An automation elsewhere may read from a sensor of this asset or its offspring, whose runs are refused once it is gone.
+        involved_automations = automations_involving_assets([asset])
         delete_asset(asset)
         db.session.commit()
+        # This comes after the commit, as working out a status may roll back the session.
+        commit_refreshed_automation_statuses(
+            involved_automations, after=f"asset {id} was deleted"
+        )
         return {}, 204
 
     @route("/<id>/chart", strict_slashes=False)  # strict on next version? see #1014
@@ -2241,7 +2257,7 @@ class AssetAPI(FlaskView):
             New `parameters`, a new `data-generator` or `config`, or another `source` are validated as on creation, including the access checks on the sensors involved.
             Every run of the automation checks the access of the user it runs as (`runs-as`: its creator, at first), who stays the same,
             so the sensors involved are checked against the access of both the user making the change and that user.
-            When that user's access falls short, the 403 response carries `reason: run-user-lacks-access`.
+            When that user may not run the edited automation, the 403 response carries `reason: run-user-inactive` (they are missing or inactive) or `reason: run-user-lacks-access` (their access falls short).
             Set `run-as-me` to have the automation run as the user making the change from then on, instead;
             the sensors are then checked against that user's access only, and the switch is written to the asset's audit log.
             Use this to take over an automation whose runs are refused, for instance because that user's account was deactivated, or they no longer have access to one of its sensors.
@@ -2381,7 +2397,7 @@ class AssetAPI(FlaskView):
                 "message": e.api_message,
                 "status": "INVALID_SENDER",
                 # The refusal without how to take over, and a code to recognise it by, for clients with their own way to take over.
-                "reason": "run-user-lacks-access",
+                "reason": e.reason,
                 "refusal": e.refusal,
             }, 403
         except ValidationError as e:
@@ -2632,7 +2648,7 @@ class AssetAPI(FlaskView):
             403:
               description: |
                 INVALID_SENDER.
-                When the user the automation runs as (`runs-as`) may not run it, the response carries `reason: run-user-lacks-access`,
+                When the user the automation runs as (`runs-as`) may not run it, the response carries `reason: run-user-inactive` (they are missing or inactive) or `reason: run-user-lacks-access` (their access falls short),
                 and `refusal` says why, without how to take over (with `run-as-me`, see the PATCH endpoint).
             404:
               description: NOT_FOUND
@@ -3575,6 +3591,10 @@ class AssetAPI(FlaskView):
           description: |
             This endpoint creates a new :ref:`annotation <annotations>` on an asset.
 
+            Posting an annotation that already exists (same content, start, prior, type and source) returns it with status 200.
+            With a prior, a different end updates the end of the existing annotation,
+            unless it is also linked to other sensors, assets or organisations: then the request is refused with status 409.
+
           security:
             - ApiKeyAuth: []
           parameters:
@@ -3599,6 +3619,8 @@ class AssetAPI(FlaskView):
               description: UNAUTHORIZED
             403:
               description: INVALID_SENDER
+            409:
+              description: CONFLICT
             422:
               description: UNPROCESSABLE_ENTITY
           tags:
@@ -3607,7 +3629,10 @@ class AssetAPI(FlaskView):
         """
 
         # Use get_or_create to handle duplicates gracefully
-        annotation, is_new = get_or_create_annotation(annotation)
+        try:
+            annotation, is_new = get_or_create_annotation(annotation, annotated=asset)
+        except AnnotationConflict as exc:
+            return conflicting_annotation(str(exc))
 
         # Link annotation to asset
         if annotation not in asset.annotations:
