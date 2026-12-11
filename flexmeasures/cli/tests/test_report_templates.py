@@ -776,7 +776,7 @@ def test_add_and_run_report_automation_with_template(
 def test_report_template_placeholders_must_be_filled(
     app, fresh_db, setup_dummy_data_fresh_db
 ):
-    """Leaving template placeholders unfilled produces a clear validation error."""
+    """Leaving template placeholders unfilled gives the error that the API and the UI give, naming the part of the definition each one is in."""
     from flexmeasures.cli.data_add import add_automation, add_report
 
     runner = app.test_cli_runner()
@@ -793,14 +793,26 @@ def test_report_template_placeholders_must_be_filled(
         ],
     )  # fmt: skip
     assert result.exit_code != 0
-    assert "FILL_IN" in result.output
-    assert "parameters: input[0].sensor" in result.output
+    assert "Invalid report automation:" in result.output
+    assert (
+        "- parameters.input[0].sensor: Replace the 'FILL_IN' template placeholder with a sensor ID."
+        in result.output
+    )
+    # and nothing is stored
+    assert (
+        fresh_db.session.execute(
+            select(Automation).filter_by(name="Unfilled report")
+        ).one_or_none()
+        is None
+    )
 
     # add report: same
     result = runner.invoke(add_report, ["--template", "energy-costs"])
     assert result.exit_code != 0
-    assert "FILL_IN" in result.output
-    assert "config: consumption-price.sensor" in result.output
+    assert (
+        "- config.consumption-price.sensor: Replace the 'FILL_IN' template placeholder with a sensor ID."
+        in result.output
+    )
 
     # unknown templates are rejected, listing the available ones
     result = runner.invoke(
@@ -830,6 +842,61 @@ def test_report_template_placeholders_must_be_filled(
     )  # fmt: skip
     assert result.exit_code != 0
     assert "only supported for report automations" in result.output
+
+
+def test_edit_automation_refuses_a_placeholder_left_in(
+    app, fresh_db, setup_dummy_data_fresh_db, tmp_path
+):
+    """Editing a report automation with parameters that still hold a placeholder lists the message, as `add automation` does, and changes nothing."""
+    from flexmeasures.cli.data_add import add_automation
+    from flexmeasures.cli.data_edit import edit_automation
+
+    sensor1_id, sensor2_id, report_sensor_id, _ = setup_dummy_data_fresh_db
+    asset_id = fresh_db.session.get(Sensor, report_sensor_id).generic_asset_id
+    parameters = {
+        "input": [
+            dict(name="production", sensor=sensor1_id),
+            dict(name="consumption", sensor=sensor2_id),
+        ],
+        "output": [dict(name="self-consumption", sensor=report_sensor_id)],
+    }
+    parameters_file = tmp_path / "parameters.yml"
+    parameters_file.write_text(yaml.dump(parameters))
+    runner = app.test_cli_runner()
+    result = runner.invoke(
+        add_automation,
+        [
+            "--asset", str(asset_id),
+            "--name", "Self-consumption",
+            "--cron", "0 1 * * *",
+            "--type", "reporting",
+            "--template", "self-consumption",
+            "--parameters", str(parameters_file),
+        ],
+    )  # fmt: skip
+    assert "Successfully created" in result.output, result.output
+    automation = fresh_db.session.execute(select(Automation)).scalar_one()
+    automation_id = automation.id
+    stored_parameters = deepcopy(automation.parameters)
+
+    # the edit leaves the first input's sensor as the template has it
+    parameters["input"][0]["sensor"] = "FILL_IN"
+    parameters_file.write_text(yaml.dump(parameters))
+    result = runner.invoke(
+        edit_automation,
+        ["--id", str(automation_id), "--parameters", str(parameters_file)],
+    )
+
+    assert result.exit_code != 0, result.output
+    assert (
+        "Invalid automation:\n"
+        "- parameters.input[0].sensor: Replace the 'FILL_IN' template placeholder with a sensor ID."
+        in result.output
+    )
+    fresh_db.session.expire_all()
+    assert fresh_db.session.get(Automation, automation_id).parameters == (
+        stored_parameters
+    )
 
 
 def test_report_template_cannot_be_combined_with_source(

@@ -46,6 +46,7 @@ from flexmeasures.cli.utils import (
     DeprecatedOption,
     DeprecatedOptionsCommand,
     LoggedClickExceptionGroup,
+    abort_on_invalid_definition,
     warn_plan_quota_restrictions,
     add_cli_options_from_schema,
     assemble_automation_dependencies,
@@ -66,11 +67,10 @@ from flexmeasures.data.services.automations import (
     _source_refusal,
 )
 from flexmeasures.data.services.report_templates import (
-    PLACEHOLDER,
-    find_placeholders,
     get_report_template,
     list_report_templates,
     merge_template_parameters,
+    refuse_unfilled_placeholders,
     without_fields_given_in_another_spelling,
 )
 from flexmeasures.data.services.data_sources import (
@@ -1635,18 +1635,11 @@ def _reject_source_with_report_template(
 
 
 def _abort_on_unfilled_placeholders(config: dict, parameters: dict):
-    """Abort with a clear validation error if template placeholders were left unfilled."""
-    placeholders = [f"config: {path}" for path in find_placeholders(config)] + [
-        f"parameters: {path}" for path in find_placeholders(parameters)
-    ]
-    if placeholders:
-        click.secho(
-            f"Invalid report definition: replace the '{PLACEHOLDER}' template placeholders"
-            " with your own values (usually sensor IDs) in the following fields:\n- "
-            + "\n- ".join(placeholders),
-            **MsgStyle.ERROR,
-        )
-        raise click.Abort()
+    """Abort if template placeholders were left unfilled, with the message the API and the UI give for them."""
+    try:
+        refuse_unfilled_placeholders(config, parameters)
+    except ValidationError as e:
+        abort_on_invalid_definition("report definition", e)
 
 
 @fm_add_data.command("forecasts")
@@ -2183,8 +2176,6 @@ def add_automation(  # noqa: C901
         generator_class, config, parameters = _apply_report_template(
             template_name, generator_class, config, parameters
         )
-    if automation_type == "reporting":
-        _abort_on_unfilled_placeholders(config, parameters)
     if automation_type == "scheduling":
         # Only options actually given on the command line count: the forecaster and the
         # configuration options that were left out still show up here, with their defaults.
@@ -2227,11 +2218,7 @@ def add_automation(  # noqa: C901
         )
     except ValidationError as e:
         # The messages name the part of the request at fault, which is not always the parameters.
-        click.secho(
-            f"Invalid {handler.result_noun} automation: {e.messages}",
-            **MsgStyle.ERROR,
-        )
-        raise click.Abort()
+        abort_on_invalid_definition(f"{handler.result_noun} automation", e)
     except RecurringAutomationFixesAMoment as e:
         # A usage error: the automation cannot be defined this way, whatever the data says.
         raise click.UsageError(str(e))
