@@ -158,6 +158,9 @@ AUTOMATION_RUN_RETRIED_TYPES = ("forecasting", "scheduling")
 AUTOMATION_JOB_DEFAULT_RETRY_DELAY = timedelta(minutes=1)
 # The error type of a run skipped for being older than a runner's catch-up bound (see `skip_stale_automation_runs`).
 MISSED_RUN_TOO_OLD = "MissedRunTooOld"
+# The error types of the runs that do not count as a failed run of their automation: what waits for such a run goes ahead
+# (see `_upstream_run_state`), and it is not warned about as a failed run (see `_get_latest_ended_run`).
+ERROR_TYPES_NOT_COUNTING_AS_FAILED_RUN = (AUTOMATION_DEACTIVATED, MISSED_RUN_TOO_OLD)
 
 
 @dataclass(frozen=True)
@@ -618,7 +621,7 @@ def _upstream_run_state(run: AutomationRun) -> str:
     the operator chose not to catch up on it, which is no reason to stop what waits for it,
     so a run waiting for it goes ahead on the results the upstream automation already has.
     """
-    if run.last_error_type in (AUTOMATION_DEACTIVATED, MISSED_RUN_TOO_OLD):
+    if run.last_error_type in ERROR_TYPES_NOT_COUNTING_AS_FAILED_RUN:
         return "not-scheduled"
     if run.execution_completed_at is not None:
         return "succeeded" if run.execution_state == "succeeded" else "failed"
@@ -5116,7 +5119,11 @@ def get_last_succeeded_at(automation: Automation) -> datetime | None:
 
 
 def _get_latest_ended_run(automation: Automation) -> AutomationRun | None:
-    """Return the run of an automation that ended last, scheduled or on demand, leaving out runs canceled as it was deactivated, which say nothing about how it does."""
+    """Return the run of an automation that ended last, scheduled or on demand, leaving out the runs that say nothing about how it does.
+
+    These are the runs canceled as it was deactivated, and the runs skipped for being older than a runner's catch-up bound
+    (`ERROR_TYPES_NOT_COUNTING_AS_FAILED_RUN`), which do not stop what waits for them either (see `_upstream_run_state`).
+    """
     return db.session.scalars(
         select(AutomationRun)
         .where(
@@ -5124,7 +5131,9 @@ def _get_latest_ended_run(automation: Automation) -> AutomationRun | None:
             AutomationRun.execution_completed_at.is_not(None),
             or_(
                 AutomationRun.last_error_type.is_(None),
-                AutomationRun.last_error_type != AUTOMATION_DEACTIVATED,
+                AutomationRun.last_error_type.not_in(
+                    ERROR_TYPES_NOT_COUNTING_AS_FAILED_RUN
+                ),
             ),
         )
         .order_by(AutomationRun.execution_completed_at.desc())

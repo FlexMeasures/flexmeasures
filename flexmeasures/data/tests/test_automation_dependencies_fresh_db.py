@@ -1240,3 +1240,30 @@ def test_an_edit_warns_about_an_upstream_automation_whose_failure_it_no_longer_a
     ]
     # Allowing for it again calls for no warning.
     assert edit([{"upstream": snapper, "allow_failure": True}]) == []
+
+
+@pytest.mark.parametrize("prior_success", [False, True])
+def test_no_failed_run_warning_for_a_run_skipped_by_the_catch_up_bound(
+    fresh_db, app, make_automation, prior_success
+):
+    """A run skipped for being older than a runner's catch-up bound does not stop what waits for it, so it is not warned about as a failed run.
+
+    The runs waiting for it go ahead on the results the upstream automation already has
+    (see `test_a_run_skipped_by_the_catch_up_bound_does_not_stop_what_waits_for_it`).
+    """
+    prices = make_automation("Pull prices")
+    if prior_success:
+        _tick()
+        _work(app, _run_of(fresh_db, prices))
+        assert _run_of(fresh_db, prices).execution_state == "succeeded"
+    restart = datetime(2026, 8, 5, 8, 30, 30, tzinfo=timezone.utc)
+    skipped = skip_stale_automation_runs(timedelta(minutes=10), restart)
+    assert [run.automation_id for run in skipped] == [prices.id]
+    assert skipped[0].execution_state == "skipped"
+    battery = make_automation("Battery schedule", depends_on=[prices])
+
+    warnings = get_upstream_warnings(battery, [prices.id])
+
+    assert [w["problem"] for w in warnings] == (
+        [] if prior_success else ["never-succeeded"]
+    )
