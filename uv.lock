@@ -2,37 +2,37 @@ version = 1
 revision = 3
 requires-python = ">=3.11, <3.15"
 resolution-markers = [
-    "(python_full_version >= '3.14' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version >= '3.14' and os_name == 'win' and sys_platform == 'linux')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'linux')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'linux')",
-    "(python_full_version < '3.12' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version < '3.12' and os_name == 'win' and sys_platform == 'linux')",
+    "python_full_version >= '3.14' and os_name == 'win' and sys_platform == 'linux'",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "(python_full_version >= '3.14' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version >= '3.14' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.13.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.12.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version < '3.12' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version < '3.12' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version >= '3.14' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version >= '3.14' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.13.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.12.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version < '3.12' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version < '3.12' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
+    "python_full_version >= '3.14' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version >= '3.14' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
     "(python_full_version >= '3.14' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version >= '3.14' and os_name == 'win' and sys_platform == 'win32')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'win32')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'win32')",
-    "(python_full_version < '3.12' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version < '3.12' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
+    "python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.13.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.13.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "(python_full_version == '3.13.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
+    "python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.12.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.12.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "(python_full_version == '3.12.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
+    "python_full_version < '3.12' and os_name == 'win' and sys_platform == 'linux'",
+    "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
+    "python_full_version < '3.12' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version < '3.12' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "(python_full_version < '3.12' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version < '3.12' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
 ]
 supported-markers = [
@@ -631,18 +631,18 @@ name = "contourpy"
 version = "1.3.3"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(python_full_version < '3.12' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version < '3.12' and os_name == 'win' and sys_platform == 'linux')",
+    "python_full_version < '3.12' and os_name == 'win' and sys_platform == 'linux'",
     "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "(python_full_version < '3.12' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version < '3.12' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version < '3.12' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version < '3.12' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
+    "python_full_version < '3.12' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version < '3.12' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
     "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
     "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
     "(python_full_version < '3.12' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version < '3.12' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
 ]
 dependencies = [
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/58/01/1253e6698a07380cd31a736d248a3f2a50a7c88779a1813da27503cadc2a/contourpy-1.3.3.tar.gz", hash = "sha256:083e12155b210502d0bca491432bb04d56dc3432f95a979b429f2848c3dbe880", size = 13466174, upload-time = "2025-07-26T12:03:12.549Z" }
 wheels = [
@@ -724,35 +724,35 @@ name = "contourpy"
 version = "1.4.0"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(python_full_version >= '3.14' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version >= '3.14' and os_name == 'win' and sys_platform == 'linux')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'linux')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'linux')",
+    "python_full_version >= '3.14' and os_name == 'win' and sys_platform == 'linux'",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "(python_full_version >= '3.14' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version >= '3.14' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.13.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.12.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version >= '3.14' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version >= '3.14' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.13.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.12.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
+    "python_full_version >= '3.14' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version >= '3.14' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
     "(python_full_version >= '3.14' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version >= '3.14' and os_name == 'win' and sys_platform == 'win32')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'win32')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
+    "python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.13.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.13.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "(python_full_version == '3.13.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
+    "python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.12.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.12.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "(python_full_version == '3.12.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
 ]
 dependencies = [
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/83/5a/a55177dd22553a277388e8a1b3220e92de91bacb28356cdc73caa240121d/contourpy-1.4.0.tar.gz", hash = "sha256:20156f5a1ac4f8ce02656e39a61e82164a3d359796dc8026f75b062783d500e1", size = 13323726, upload-time = "2026-09-11T19:05:05.808Z" }
 wheels = [
@@ -1001,16 +1001,16 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "holidays" },
     { name = "joblib" },
-    { name = "llvmlite", version = "0.45.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "llvmlite", version = "0.49.0", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "llvmlite", version = "0.45.1", source = { registry = "https://pypi.org/simple" }, marker = "os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "llvmlite", version = "0.49.0", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "matplotlib" },
     { name = "narwhals" },
     { name = "nfoursid" },
-    { name = "numba", version = "0.62.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numba", version = "0.67.0", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32'" },
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "numba", version = "0.62.1", source = { registry = "https://pypi.org/simple" }, marker = "os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numba", version = "0.67.0", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "pandas" },
     { name = "pyod" },
     { name = "requests" },
@@ -1695,9 +1695,9 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "interface-meta" },
     { name = "narwhals" },
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "pandas" },
     { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
@@ -1723,9 +1723,9 @@ name = "highspy"
 version = "1.15.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/87/02/c6b658f79911fee921721da728b9ab8f5e19ff06121fff36f90f77127f4d/highspy-1.15.1.tar.gz", hash = "sha256:20ed2fbf1cb64bf3044ee6632364b7e2653d93e6901e2b19fd3d5df10702e8c5", size = 1703256, upload-time = "2026-07-02T12:03:25.009Z" }
 wheels = [
@@ -2133,9 +2133,9 @@ version = "4.7.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "narwhals" },
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
@@ -2172,13 +2172,13 @@ name = "llvmlite"
 version = "0.45.1"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(python_full_version >= '3.14' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version >= '3.14' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.13.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.12.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version < '3.12' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version < '3.12' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
+    "python_full_version >= '3.14' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.13.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
     "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.12.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
     "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version < '3.12' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
     "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/99/8d/5baf1cef7f9c084fb35a8afbde88074f0d6a727bc63ef764fe0e7543ba40/llvmlite-0.45.1.tar.gz", hash = "sha256:09430bb9d0bb58fc45a45a57c7eae912850bedc095cd0810a57de109c69e1c32", size = 185600, upload-time = "2025-10-01T17:59:52.046Z" }
@@ -2193,29 +2193,29 @@ name = "llvmlite"
 version = "0.49.0"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(python_full_version >= '3.14' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version >= '3.14' and os_name == 'win' and sys_platform == 'linux')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'linux')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'linux')",
-    "(python_full_version < '3.12' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version < '3.12' and os_name == 'win' and sys_platform == 'linux')",
+    "python_full_version >= '3.14' and os_name == 'win' and sys_platform == 'linux'",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "(python_full_version >= '3.14' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version >= '3.14' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.13.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.12.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version < '3.12' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version < '3.12' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
+    "python_full_version >= '3.14' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
     "(python_full_version >= '3.14' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version >= '3.14' and os_name == 'win' and sys_platform == 'win32')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'win32')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'win32')",
-    "(python_full_version < '3.12' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version < '3.12' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
+    "python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.13.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "(python_full_version == '3.13.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
+    "python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.12.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "(python_full_version == '3.12.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
+    "python_full_version < '3.12' and os_name == 'win' and sys_platform == 'linux'",
+    "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
+    "python_full_version < '3.12' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "(python_full_version < '3.12' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version < '3.12' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/43/27/72ae94ea5c8f7349ec1c229d4cd058feb799cbd0833ad6d1b47c919b37b7/llvmlite-0.49.0.tar.gz", hash = "sha256:00f16db782f4a13c78c5804aedc434e46794a77e89999a168f9401106270e50a", size = 194467, upload-time = "2026-08-11T16:26:00.489Z" }
@@ -2450,9 +2450,9 @@ dependencies = [
     { name = "cycler" },
     { name = "fonttools" },
     { name = "kiwisolver" },
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "packaging" },
     { name = "pillow" },
     { name = "pyparsing" },
@@ -2589,9 +2589,9 @@ version = "1.0.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "matplotlib" },
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "pandas" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/ab/36/1c0543d9c5ca3a692ea5244de68a74776e38e49b77b6ddb1ec3e8e28beca/nfoursid-1.0.2.tar.gz", hash = "sha256:d65ba1bb98715f6310d0136aecdc997313caa239c08cc95f7e48378f77d06a24", size = 15475, upload-time = "2025-07-24T13:01:40.167Z" }
@@ -2613,13 +2613,13 @@ name = "numba"
 version = "0.62.1"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(python_full_version >= '3.14' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version >= '3.14' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.13.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.12.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version < '3.12' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version < '3.12' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
+    "python_full_version >= '3.14' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.13.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
     "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.12.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
     "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version < '3.12' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
     "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
 ]
 dependencies = [
@@ -2639,29 +2639,29 @@ name = "numba"
 version = "0.67.0"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(python_full_version >= '3.14' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version >= '3.14' and os_name == 'win' and sys_platform == 'linux')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'linux')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'linux')",
-    "(python_full_version < '3.12' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version < '3.12' and os_name == 'win' and sys_platform == 'linux')",
+    "python_full_version >= '3.14' and os_name == 'win' and sys_platform == 'linux'",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "(python_full_version >= '3.14' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version >= '3.14' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.13.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.12.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version < '3.12' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version < '3.12' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
+    "python_full_version >= '3.14' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
     "(python_full_version >= '3.14' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version >= '3.14' and os_name == 'win' and sys_platform == 'win32')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'win32')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'win32')",
-    "(python_full_version < '3.12' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version < '3.12' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
+    "python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.13.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "(python_full_version == '3.13.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
+    "python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.12.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "(python_full_version == '3.12.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
+    "python_full_version < '3.12' and os_name == 'win' and sys_platform == 'linux'",
+    "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
+    "python_full_version < '3.12' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "(python_full_version < '3.12' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version < '3.12' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
 ]
 dependencies = [
@@ -2698,11 +2698,11 @@ name = "numpy"
 version = "2.2.6"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(python_full_version == '3.13.*' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.13.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.12.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version < '3.12' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version < '3.12' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
+    "python_full_version == '3.13.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
     "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.12.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
     "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version < '3.12' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
     "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/76/21/7d2a95e4bba9dc13d043ee156a356c0a8f0c6309dff6b21b4d71a073b8a8/numpy-2.2.6.tar.gz", hash = "sha256:e29554e2bef54a90aa5cc07da6ce955accb83f21ab5de01a62c8478897b264fd", size = 20276440, upload-time = "2025-05-17T22:38:04.611Z" }
@@ -2722,7 +2722,7 @@ name = "numpy"
 version = "2.3.5"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(python_full_version >= '3.14' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version >= '3.14' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
+    "python_full_version >= '3.14' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/76/65/21b3bc86aac7b8f2862db1e808f1ea22b028e30a225a34a5ede9bf8678f2/numpy-2.3.5.tar.gz", hash = "sha256:784db1dcdab56bf0517743e746dfb0f885fc68d948aba86eeec2cba234bdf1c0", size = 20584950, upload-time = "2025-11-16T22:52:42.067Z" }
@@ -2748,29 +2748,29 @@ name = "numpy"
 version = "2.4.6"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(python_full_version >= '3.14' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version >= '3.14' and os_name == 'win' and sys_platform == 'linux')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'linux')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'linux')",
-    "(python_full_version < '3.12' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version < '3.12' and os_name == 'win' and sys_platform == 'linux')",
+    "python_full_version >= '3.14' and os_name == 'win' and sys_platform == 'linux'",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "(python_full_version >= '3.14' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version >= '3.14' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.13.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.12.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version < '3.12' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version < '3.12' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
+    "python_full_version >= '3.14' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
     "(python_full_version >= '3.14' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version >= '3.14' and os_name == 'win' and sys_platform == 'win32')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'win32')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'win32')",
-    "(python_full_version < '3.12' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version < '3.12' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
+    "python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.13.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "(python_full_version == '3.13.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
+    "python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.12.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "(python_full_version == '3.12.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
+    "python_full_version < '3.12' and os_name == 'win' and sys_platform == 'linux'",
+    "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
+    "python_full_version < '3.12' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "(python_full_version < '3.12' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version < '3.12' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/d0/ad/fed0499ce6a338d2a03ebae59cd15093910c8875328855781952abf6c2fe/numpy-2.4.6.tar.gz", hash = "sha256:f3a3570c4a2a16746ac2c31a7c7c7b0c186b95ce902e33db6f28094ed7387dda", size = 20735807, upload-time = "2026-05-18T23:37:14.07Z" }
@@ -2910,9 +2910,9 @@ name = "pandas"
 version = "3.1.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "python-dateutil" },
     { name = "tzdata", marker = "sys_platform == 'win32'" },
 ]
@@ -2984,9 +2984,9 @@ name = "patsy"
 version = "1.0.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "packaging" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/08/e3/950e513affdfe1c1864397b4f40d6ed06ec1b54f608e462c27f151dd72df/patsy-1.0.3.tar.gz", hash = "sha256:79ebf4c93ff4d296e58a9d5be2b2ee31bd49d737cf11d70ffbd8a44b2de42e65", size = 399992, upload-time = "2026-08-29T21:35:32.258Z" }
@@ -3077,10 +3077,10 @@ name = "pint"
 version = "0.25.3"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(python_full_version < '3.12' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version < '3.12' and os_name == 'win' and sys_platform == 'linux')",
+    "python_full_version < '3.12' and os_name == 'win' and sys_platform == 'linux'",
     "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "(python_full_version < '3.12' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version < '3.12' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version < '3.12' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version < '3.12' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
+    "python_full_version < '3.12' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version < '3.12' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
     "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
     "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
     "(python_full_version < '3.12' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version < '3.12' and os_name == 'win' and sys_platform == 'win32')",
@@ -3102,29 +3102,29 @@ name = "pint"
 version = "0.26.1"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(python_full_version >= '3.14' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version >= '3.14' and os_name == 'win' and sys_platform == 'linux')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'linux')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'linux')",
+    "python_full_version >= '3.14' and os_name == 'win' and sys_platform == 'linux'",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "(python_full_version >= '3.14' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version >= '3.14' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.13.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.12.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version >= '3.14' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version >= '3.14' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.13.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.12.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
+    "python_full_version >= '3.14' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version >= '3.14' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
     "(python_full_version >= '3.14' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version >= '3.14' and os_name == 'win' and sys_platform == 'win32')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'win32')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
+    "python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.13.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.13.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "(python_full_version == '3.13.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
+    "python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.12.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.12.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "(python_full_version == '3.12.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
 ]
 dependencies = [
@@ -3595,11 +3595,11 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "joblib" },
     { name = "matplotlib" },
-    { name = "numba", version = "0.62.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numba", version = "0.67.0", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32'" },
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "numba", version = "0.62.1", source = { registry = "https://pypi.org/simple" }, marker = "os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numba", version = "0.67.0", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "scikit-learn" },
     { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
@@ -4099,9 +4099,9 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "joblib" },
     { name = "narwhals" },
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "threadpoolctl" },
@@ -4145,18 +4145,18 @@ name = "scipy"
 version = "1.17.1"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(python_full_version < '3.12' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version < '3.12' and os_name == 'win' and sys_platform == 'linux')",
+    "python_full_version < '3.12' and os_name == 'win' and sys_platform == 'linux'",
     "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "(python_full_version < '3.12' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version < '3.12' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version < '3.12' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version < '3.12' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
+    "python_full_version < '3.12' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version < '3.12' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
     "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
     "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
     "(python_full_version < '3.12' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version < '3.12' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
 ]
 dependencies = [
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/7a/97/5a3609c4f8d58b039179648e62dd220f89864f56f7357f5d4f45c29eb2cc/scipy-1.17.1.tar.gz", hash = "sha256:95d8e012d8cb8816c226aef832200b1d45109ed4464303e997c5b13122b297c0", size = 30573822, upload-time = "2026-02-23T00:26:24.851Z" }
 wheels = [
@@ -4227,35 +4227,35 @@ name = "scipy"
 version = "1.18.1"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(python_full_version >= '3.14' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version >= '3.14' and os_name == 'win' and sys_platform == 'linux')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'linux')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'linux')",
+    "python_full_version >= '3.14' and os_name == 'win' and sys_platform == 'linux'",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "(python_full_version >= '3.14' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version >= '3.14' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.13.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.12.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version >= '3.14' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version >= '3.14' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.13.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.12.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
+    "python_full_version >= '3.14' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version >= '3.14' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
     "(python_full_version >= '3.14' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version >= '3.14' and os_name == 'win' and sys_platform == 'win32')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'win32')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
+    "python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.13.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.13.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "(python_full_version == '3.13.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
+    "python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.12.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.12.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "(python_full_version == '3.12.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
 ]
 dependencies = [
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/7e/74/66de6258867beb2ef08f35f9f2ac017a52cacd5081714d239ff1a442d458/scipy-1.18.1.tar.gz", hash = "sha256:52c4b7422442aba924d03ad4019852b08a92e64ea187b933135687bfe2747307", size = 30781235, upload-time = "2026-08-21T23:28:50.599Z" }
 wheels = [
@@ -4352,10 +4352,10 @@ name = "shap"
 version = "0.51.0"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(python_full_version < '3.12' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version < '3.12' and os_name == 'win' and sys_platform == 'linux')",
+    "python_full_version < '3.12' and os_name == 'win' and sys_platform == 'linux'",
     "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "(python_full_version < '3.12' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version < '3.12' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version < '3.12' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version < '3.12' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
+    "python_full_version < '3.12' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version < '3.12' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
     "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
     "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
     "(python_full_version < '3.12' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version < '3.12' and os_name == 'win' and sys_platform == 'win32')",
@@ -4363,12 +4363,12 @@ resolution-markers = [
 ]
 dependencies = [
     { name = "cloudpickle" },
-    { name = "llvmlite", version = "0.45.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "llvmlite", version = "0.49.0", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32'" },
-    { name = "numba", version = "0.62.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numba", version = "0.67.0", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32'" },
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "llvmlite", version = "0.45.1", source = { registry = "https://pypi.org/simple" }, marker = "os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "llvmlite", version = "0.49.0", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "numba", version = "0.62.1", source = { registry = "https://pypi.org/simple" }, marker = "os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numba", version = "0.67.0", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "packaging" },
     { name = "pandas" },
     { name = "scikit-learn" },
@@ -4417,40 +4417,40 @@ name = "shap"
 version = "0.52.0"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(python_full_version >= '3.14' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version >= '3.14' and os_name == 'win' and sys_platform == 'linux')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'linux')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'linux')",
+    "python_full_version >= '3.14' and os_name == 'win' and sys_platform == 'linux'",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "(python_full_version >= '3.14' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version >= '3.14' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.13.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.12.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version >= '3.14' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version >= '3.14' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.13.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.12.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
+    "python_full_version >= '3.14' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version >= '3.14' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
     "(python_full_version >= '3.14' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version >= '3.14' and os_name == 'win' and sys_platform == 'win32')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'win32')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
+    "python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.13.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.13.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "(python_full_version == '3.13.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
+    "python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.12.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.12.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "(python_full_version == '3.12.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
 ]
 dependencies = [
     { name = "cloudpickle" },
-    { name = "llvmlite", version = "0.45.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "llvmlite", version = "0.49.0", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32'" },
-    { name = "numba", version = "0.62.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numba", version = "0.67.0", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32'" },
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "llvmlite", version = "0.45.1", source = { registry = "https://pypi.org/simple" }, marker = "os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "llvmlite", version = "0.49.0", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "numba", version = "0.62.1", source = { registry = "https://pypi.org/simple" }, marker = "os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numba", version = "0.67.0", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "packaging" },
     { name = "pandas" },
     { name = "scikit-learn" },
@@ -4523,10 +4523,10 @@ name = "sphinx"
 version = "9.0.4"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(python_full_version < '3.12' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version < '3.12' and os_name == 'win' and sys_platform == 'linux')",
+    "python_full_version < '3.12' and os_name == 'win' and sys_platform == 'linux'",
     "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "(python_full_version < '3.12' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version < '3.12' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version < '3.12' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version < '3.12' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
+    "python_full_version < '3.12' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version < '3.12' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
     "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
     "python_full_version < '3.12' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
     "(python_full_version < '3.12' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version < '3.12' and os_name == 'win' and sys_platform == 'win32')",
@@ -4561,29 +4561,29 @@ name = "sphinx"
 version = "9.1.0"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(python_full_version >= '3.14' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version >= '3.14' and os_name == 'win' and sys_platform == 'linux')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'linux')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and sys_platform == 'linux') or (python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'linux')",
+    "python_full_version >= '3.14' and os_name == 'win' and sys_platform == 'linux'",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
-    "(python_full_version >= '3.14' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version >= '3.14' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.13.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.12.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version >= '3.14' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version >= '3.14' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.13.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.12.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin')",
+    "python_full_version >= '3.14' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version >= '3.14' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
-    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
     "(python_full_version >= '3.14' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version >= '3.14' and os_name == 'win' and sys_platform == 'win32')",
-    "(python_full_version == '3.13.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'win32')",
-    "(python_full_version == '3.12.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version >= '3.14' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
+    "python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.13.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.13.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "(python_full_version == '3.13.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.13.*' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version == '3.13.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
+    "python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'linux'",
+    "python_full_version == '3.12.*' and os_name == 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.12.*' and os_name == 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "(python_full_version == '3.12.*' and os_name == 'nt' and sys_platform == 'win32') or (python_full_version == '3.12.*' and os_name == 'win' and sys_platform == 'win32')",
     "python_full_version == '3.12.*' and os_name != 'nt' and os_name != 'win' and sys_platform == 'win32'",
 ]
 dependencies = [
@@ -4876,9 +4876,9 @@ version = "0.15.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "formulaic" },
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "packaging" },
     { name = "pandas" },
     { name = "patsy" },
@@ -4957,9 +4957,9 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "importlib-metadata" },
     { name = "isodate" },
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "openturns" },
     { name = "packaging" },
     { name = "pandas" },
@@ -5072,7 +5072,7 @@ version = "0.34.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "attrs" },
-    { name = "cffi", marker = "implementation_name != 'pypy' and os_name == 'nt' and sys_platform == 'win32'" },
+    { name = "cffi", marker = "implementation_name != 'pypy' and os_name == 'nt'" },
     { name = "idna" },
     { name = "outcome" },
     { name = "sniffio" },
@@ -5292,9 +5292,9 @@ name = "uniplot"
 version = "0.25.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "readchar" },
     { name = "tzdata" },
 ]
@@ -5516,9 +5516,9 @@ name = "xarray"
 version = "2026.7.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "packaging" },
     { name = "pandas" },
 ]
