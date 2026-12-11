@@ -795,7 +795,7 @@ def test_report_template_placeholders_must_be_filled(
     assert result.exit_code != 0
     assert "Invalid report automation:" in result.output
     assert (
-        "- parameters: Replace the 'FILL_IN' template placeholder at input[0].sensor with a sensor ID."
+        "- parameters.input[0].sensor: Replace the 'FILL_IN' template placeholder with a sensor ID."
         in result.output
     )
 
@@ -803,7 +803,7 @@ def test_report_template_placeholders_must_be_filled(
     result = runner.invoke(add_report, ["--template", "energy-costs"])
     assert result.exit_code != 0
     assert (
-        "config: Replace the 'FILL_IN' template placeholder at consumption-price.sensor with a sensor ID."
+        "- config.consumption-price.sensor: Replace the 'FILL_IN' template placeholder with a sensor ID."
         in result.output
     )
 

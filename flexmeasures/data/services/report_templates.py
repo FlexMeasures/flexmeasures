@@ -256,16 +256,18 @@ def refuse_unfilled_placeholders(config: dict | None, parameters: dict | None) -
 
     A placeholder left in would fail every run, or be computed with as if it were a value, without saying which value was left out.
 
-    :raises marshmallow.ValidationError: naming each unfilled placeholder and what it takes, under the part of the definition it is in.
+    :raises marshmallow.ValidationError: saying what each unfilled placeholder takes, at its location in the definition, as marshmallow nests its own errors:
+                                         ``{"parameters": {"input": {0: {"sensor": [<message>]}}}}``.
     """
-    errors = {}
+    errors: dict = {}
     for section, content in (("config", config), ("parameters", parameters)):
-        locations = _placeholder_locations(content or {})
-        if locations:
-            errors[section] = [
-                f"Replace the '{PLACEHOLDER}' template placeholder at {_location_path(location)}"
+        for location in _placeholder_locations(content or {}):
+            at = errors
+            for step in (section, *location[:-1]):
+                at = at.setdefault(step, {})
+            at[location[-1]] = [
+                f"Replace the '{PLACEHOLDER}' template placeholder"
                 f" with {'a sensor ID' if _is_sensor_key(location[-1]) else 'your own value'}."
-                for location in locations
             ]
     if errors:
         raise ValidationError(errors)
