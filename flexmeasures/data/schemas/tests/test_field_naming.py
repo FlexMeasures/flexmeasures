@@ -35,19 +35,13 @@ KNOWN_SNAKE_CASE_WIRE_NAMES = frozenset(
         "auth_token",
         "user_id",
         "asset_type",
-        "belief_horizon",
-        "belief_time",
         "beliefs_after",
         "beliefs_before",
-        "check_output_resolution",
         "child_assets",
         "consultancy_account_id",
-        "consumption_price_sensor",
         "database_redis",
         "database_sql",
         "default_asset_view",
-        "df_input",
-        "df_output",
         "ended_at",
         "enqueued_at",
         "end_time",
@@ -79,26 +73,20 @@ KNOWN_SNAKE_CASE_WIRE_NAMES = frozenset(
         "last_login_at",
         "last_seen_at",
         "logo_url",
-        "loss_is_positive",
         "max_future_staleness",
         "max_staleness",
         "most_recent_beliefs_only",
         "most_recent_events_only",
-        "most_recent_only",
         "one_deterministic_belief_per_event",
         "one_deterministic_belief_per_event_per_source",
         "only_latest",
         "parent_asset_id",
         "plan_id",
         "primary_color",
-        "production_price_sensor",
-        "required_input",
-        "required_output",
         "scheduler_info",
         "secondary_color",
         "sensors_to_show",
         "sensors_to_show_as_kpis",
-        "skip_if_empty",
         "source_account_ids",
         "source_types",
         "staleness_search",
@@ -106,11 +94,16 @@ KNOWN_SNAKE_CASE_WIRE_NAMES = frozenset(
         "started_at",
         "sum_multiple",
         "use_as_default",
-        "use_latest_version_only",
-        "use_latest_version_per_event",
-        "user_source_ids",
     }
 )
+
+# requestAuthToken has always returned these keys.
+# Its old OpenAPI description incorrectly called the token authentication_token and omitted user_id.
+# Scope these exceptions to the token endpoints that use the legacy response fields.
+LEGACY_AUTH_RESPONSE_FIELDS = {
+    "auth_token": {"/api/requestAuthToken", "/api/refreshAuthToken"},
+    "user_id": {"/api/requestAuthToken", "/api/refreshAuthToken"},
+}
 
 
 def _flexmeasures_schemas() -> list[type[Schema]]:
@@ -374,9 +367,11 @@ def test_a_body_property_in_the_openapi_specs_is_kebab_case():
     This catches a response field documented on its endpoint, whose payload is built as a plain dict rather than dumped by a schema.
     """
     offenders = {
-        name: sorted(places)
+        name: sorted(places - LEGACY_AUTH_RESPONSE_FIELDS.get(name, set()))
         for name, places in _openapi_property_names(_openapi_specs()).items()
-        if "_" in name and name not in KNOWN_SNAKE_CASE_WIRE_NAMES
+        if "_" in name
+        and name not in KNOWN_SNAKE_CASE_WIRE_NAMES
+        and places - LEGACY_AUTH_RESPONSE_FIELDS.get(name, set())
     }
 
     assert not offenders, (

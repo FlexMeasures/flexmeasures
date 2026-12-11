@@ -3,15 +3,16 @@ applyTo: "**"
 ---
 # Changelog Entries
 
-Each PR generally requires a changelog entry.
+Each PR generally requires a changelog entry. One entry per PR: if the PR already has an entry,
+extend it; never add a second entry for the same PR.
 
 ## Changelogs
 
 | File | Audience |
 |------|----------|
 | `documentation/changelog.rst` | Main changelog — API/CLI/UI users and plugin developers |
-| `documentation/api/changelog.rst` | API-specific changes |
-| `documentation/cli/changelog.rst` | CLI-specific changes |
+| `documentation/api/change_log.rst` | API-specific changes |
+| `documentation/cli/change_log.rst` | CLI-specific changes |
 
 ## Entry format
 
@@ -29,6 +30,10 @@ Example for the main changelog:
 
 Replace `XXXX` with the PR number.
 For a PR that does not exist yet, fill in the most likely next number before pushing (see below), rather than leaving `XXXX`.
+
+Link the PR only, not the issues it closes or follows up on: the PR already links those, so readers reach them from there.
+An entry may still link an outside reference that explains a behaviour, such as an upstream issue in a dependency.
+The pre-commit hook `no-issue-links-in-changelogs` refuses a link to a FlexMeasures issue in any of the three changelogs.
 
 ## Guessing the number of a PR that does not exist yet
 

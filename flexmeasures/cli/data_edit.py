@@ -25,13 +25,18 @@ from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.models.automations import Automation
 from flexmeasures.data.models.audit_log import AssetAuditLog, AuditLog
 from flexmeasures.data.schemas.automations import (
+    MAX_DISPATCH_ATTEMPTS,
+    MAX_JOB_RETRIES,
     AutomationIdField,
     CronField,
+    RetryDelayField,
 )
 from flexmeasures.data.schemas.times import TimezoneField
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.schemas.sources import DataSourceIdField
 from flexmeasures.data.services.automations import (
+    UNCHANGED,
+    AssignedRunUserLacksAccess,
     AutomationSensorsUnknown,
     get_upstream_ids_to_warn_about,
     get_upstream_warnings,
@@ -39,6 +44,7 @@ from flexmeasures.data.services.automations import (
     update_automation,
 )
 from flexmeasures.data.services.generic_assets import cross_account_parent_warning
+from flexmeasures.data.services.plan_quotas import get_organisations_over_plan_quotas
 from flexmeasures.data.models.time_series import TimedBelief
 from flexmeasures.data.utils import save_to_db
 from flexmeasures.cli.utils import (
@@ -50,6 +56,7 @@ from flexmeasures.cli.utils import (
     assemble_automation_dependencies,
     echo_upstream_warnings,
     validate_rate_limit_cli,
+    warn_plan_quota_restrictions,
 )
 from flexmeasures.utils.flexmeasures_inflection import pluralize
 from flexmeasures.utils.secrets_utils import store_account_secret, store_asset_secret
@@ -69,6 +76,32 @@ def _resolve_secret_path(
         return secret_path_parts
     assert secret is not None
     return secret
+
+
+# What an option of `OrDefault` gives for the value 'default'.
+DEFAULT = object()
+
+
+def _retry_setting(value):
+    """Turn the value of an `OrDefault` option into what `update_automation` takes: UNCHANGED when it was left out, and None for 'default'."""
+    if value is None:
+        return UNCHANGED
+    if value is DEFAULT:
+        return None
+    return value
+
+
+class OrDefault(click.ParamType):
+    """A click type that takes the value 'default', besides the values of the type it wraps."""
+
+    def __init__(self, wrapped: click.ParamType):
+        self.wrapped = wrapped
+        self.name = f"{getattr(wrapped, 'name', 'value')} or 'default'"
+
+    def convert(self, value, param, ctx):
+        if value is DEFAULT or (isinstance(value, str) and value == "default"):
+            return DEFAULT
+        return self.wrapped.convert(value, param, ctx)
 
 
 @click.group("edit", cls=LoggedClickExceptionGroup)
@@ -185,6 +218,38 @@ def fm_edit_data():
     default=None,
     help="Whether `flexmeasures monitor automations` reports the automation's failed runs.",
 )
+@click.option(
+    "--max-dispatch-attempts",
+    "max_dispatch_attempts",
+    type=OrDefault(click.IntRange(1, MAX_DISPATCH_ATTEMPTS)),
+    default=None,
+    help="How often a runner may try to queue the jobs of one scheduled run, the first try included."
+    " Pass 'default' to go back to the default of 5.",
+)
+@click.option(
+    "--dispatch-retry-delay",
+    "dispatch_retry_delay",
+    type=OrDefault(RetryDelayField()),
+    default=None,
+    help="How long to wait before trying again to queue a run's jobs, as an ISO 8601 duration, such as PT10M."
+    " Pass 'default' to wait longer after each try again, up to an hour.",
+)
+@click.option(
+    "--max-job-retries",
+    "max_job_retries",
+    type=OrDefault(click.IntRange(0, MAX_JOB_RETRIES)),
+    default=None,
+    help="How often a failed job of a scheduled run is queued again, until the automation's next run is due."
+    " Pass 0 or 'default' to stop retrying failed jobs.",
+)
+@click.option(
+    "--job-retry-delay",
+    "job_retry_delay",
+    type=OrDefault(RetryDelayField()),
+    default=None,
+    help="How long a failed job waits before it is queued again, as an ISO 8601 duration, such as PT10M."
+    " Pass 'default' to wait 1 minute again.",
+)
 def edit_automation(
     automation: Automation,
     name: str | None = None,
@@ -201,6 +266,10 @@ def edit_automation(
     run_as: User | None = None,
     critical: bool | None = None,
     monitored: bool | None = None,
+    max_dispatch_attempts=None,
+    dispatch_retry_delay=None,
+    max_job_retries=None,
+    job_retry_delay=None,
 ):
     """Edit an automation.
 
@@ -211,6 +280,7 @@ def edit_automation(
       flexmeasures edit automation --id 4 --config forecaster-config.yml
       flexmeasures edit automation --id 4 --run-as 2
       flexmeasures edit automation --id 4 --depends-on 3
+      flexmeasures edit automation --id 4 --max-job-retries 2 --job-retry-delay PT10M
 
     New parameters, a new data generator or config, or another data source are validated as on creation.
     A new configuration moves the automation to the data source storing it,
@@ -242,6 +312,16 @@ def edit_automation(
         dependency.upstream_id: dependency.allow_failure
         for dependency in automation.dependencies
     }
+    # An option left out leaves the setting as it is, and 'default' restores its default.
+    retry_settings = {
+        name: _retry_setting(value)
+        for name, value in dict(
+            max_dispatch_attempts=max_dispatch_attempts,
+            dispatch_retry_delay=dispatch_retry_delay,
+            max_job_retries=max_job_retries,
+            job_retry_delay=job_retry_delay,
+        ).items()
+    }
     try:
         changes = update_automation(
             automation,
@@ -262,6 +342,12 @@ def edit_automation(
             origin="CLI",
             run_as_user_id=run_as.id if run_as is not None else None,
             dependencies=dependencies,
+            **retry_settings,
+        )
+    except AssignedRunUserLacksAccess as e:
+        db.session.rollback()
+        abort(
+            f"Automation {automation.id} was not changed, as the user named with --run-as could not run it: {e.refusal}"
         )
     except ValidationError as e:
         # The messages name the part of the definition at fault, which is not always the parameters.
@@ -275,16 +361,13 @@ def edit_automation(
         return
     problem = run_user_problem(automation)
     run_as_hint = f"Run it as someone who may with `flexmeasures edit automation --id {automation.id} --run-as <user id>`."
-    changes_what_runs = run_as is not None or any(
+    # A user named with --run-as who could not run it was refused already, while updating.
+    changes_what_runs = any(
         given is not None
         for given in (parameters_file, generator_class, config_file, source)
     )
     if problem is not None and changes_what_runs:
         db.session.rollback()
-        if run_as is not None:
-            abort(
-                f"Automation {automation.id} was not changed, as the user named with --run-as could not run it: {problem}"
-            )
         abort(
             f"Automation {automation.id} was not changed, as every run would be refused: {problem}"
             f" Pass --run-as <user id> in the same command to run it as someone who may."
@@ -340,15 +423,19 @@ CLEARABLE_PLAN_FIELDS = [
     " Pass 'unlimited' to exempt them.",
 )
 @click.option(
-    "--max-users", type=int, help="How many users an account on this plan may have."
+    "--max-users",
+    type=click.IntRange(min=0),
+    help="How many active users an account on this plan may have.",
 )
 @click.option(
-    "--max-assets", type=int, help="How many assets an account on this plan may have."
+    "--max-assets",
+    type=click.IntRange(min=0),
+    help="How many assets an account on this plan may have.",
 )
 @click.option(
     "--max-clients",
-    type=int,
-    help="How many client accounts a consultancy account on this plan may have.",
+    type=click.IntRange(min=0),
+    help="How many client organisations a consultancy organisation on this plan may have.",
 )
 @click.option(
     "--legacy/--no-legacy",
@@ -382,7 +469,10 @@ def edit_plan(
     so consider retiring a plan (--legacy) and creating a new one, rather than editing one
     on which there are already accounts.
     """
-    plan = db.session.get(Plan, plan_id)
+    # Serialise plan edits so the audit record reflects the values being replaced.
+    plan = db.session.get(
+        Plan, plan_id, populate_existing=True, with_for_update={"key_share": True}
+    )
     if plan is None:
         abort(f"Plan with ID {plan_id} does not exist.")
     if name is not None and name != plan.name:
@@ -409,6 +499,22 @@ def edit_plan(
         updates[field_attr] = None
     if not updates:
         abort("Nothing to edit. Pass at least one field to change.")
+    tightened_quotas = {
+        field: updates[field]
+        for field in ("max_users", "max_assets", "max_clients")
+        if field in updates
+        and updates[field] is not None
+        and (getattr(plan, field) is None or updates[field] < getattr(plan, field))
+    }
+    if tightened_quotas:
+        warn_plan_quota_restrictions(editing=True)
+        new_limits = {
+            field.removeprefix("max_"): limit
+            for field, limit in tightened_quotas.items()
+        }
+        for line in get_organisations_over_plan_quotas(db.session, plan, new_limits):
+            click.secho(f"Warning: {line}", **MsgStyle.WARN)
+    AuditLog.add_records_for_plan_update(plan, updates)
     for field, value in updates.items():
         setattr(plan, field, value)
     db.session.commit()
@@ -839,12 +945,11 @@ def transfer_ownership(asset: Asset, new_owner: Account):
     warning = cross_account_parent_warning(asset, asset.parent_asset, new_owner.id)
     if warning:
         click.secho(warning, **MsgStyle.WARN)
+    db.session.commit()
     click.secho(
         f"Success! Asset `{asset}` ownership was transferred to account `{new_owner}`.",
         **MsgStyle.SUCCESS,
     )
-
-    db.session.commit()
 
 
 @fm_edit_data.command("transfer-parenthood")

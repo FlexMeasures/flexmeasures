@@ -17,11 +17,7 @@ from timely_beliefs import BeliefsDataFrame, utils as tb_utils
 from flexmeasures.data import db
 from flexmeasures.data.models.legacy_migration_utils import upgrade_value
 from flexmeasures.data.models.annotations import Annotation, to_annotation_frame
-from flexmeasures.data.models.charts import chart_type_to_chart_specs
-from flexmeasures.data.models.charts.belief_charts import (
-    CHARGE_POINT_SESSIONS_TITLE,
-    charge_point_chart_sensors,
-)
+from flexmeasures.data.models.charts.chart_types import get_asset_chart_type
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.parsing_utils import parse_source_arg
 from flexmeasures.data.models.user import User
@@ -37,6 +33,7 @@ from flexmeasures.utils import geo_utils
 from flexmeasures.utils.time_utils import (
     determine_minimum_resampling_resolution,
     truncated_integer_epochs,
+    with_epoch_milliseconds,
 )
 from flexmeasures.utils.unit_utils import find_smallest_common_unit
 
@@ -252,8 +249,10 @@ class GenericAsset(db.Model, AuthModelMixin):
     longitude = db.Column(db.Float, nullable=True)
     attributes = db.Column(MutableDict.as_mutable(JSONB), nullable=False, default={})
     secrets = db.Column(MutableDict.as_mutable(JSONB), nullable=False, default={})
+    # NULL means no graphs were chosen, so graphs are suggested (see validate_sensors_to_show); [] means no graphs.
+    # none_as_null stores None as SQL NULL, rather than as the JSON value null, which an IS NULL query would miss.
     sensors_to_show = db.Column(
-        MutableList.as_mutable(JSONB), nullable=False, default=[]
+        MutableList.as_mutable(JSONB(none_as_null=True)), nullable=True, default=None
     )
     flex_context = db.Column(MutableDict.as_mutable(JSONB), nullable=False, default={})
     flex_model = db.Column(MutableDict.as_mutable(JSONB), nullable=False, default={})
@@ -355,7 +354,7 @@ class GenericAsset(db.Model, AuthModelMixin):
             f"account:{self.account_id}",
             (
                 (
-                    f"account:{self.owner.consultancy_account_id}",
+                    f"consultancy-of:{self.owner.id}",
                     f"role:{CONSULTANT_ROLE}",
                 )
                 if self.owner is not None
@@ -371,7 +370,7 @@ class GenericAsset(db.Model, AuthModelMixin):
             (f"account:{self.account_id}", f"role:{ACCOUNT_ADMIN_ROLE}"),
             (
                 (
-                    f"account:{self.owner.consultancy_account_id}",
+                    f"consultancy-of:{self.owner.id}",
                     f"role:{CONSULTANT_ROLE}",
                 )
                 if self.owner is not None
@@ -435,8 +434,9 @@ class GenericAsset(db.Model, AuthModelMixin):
             ]
 
         Parameters:
-        - suggest_default_sensors: If True, the function will suggest default sensors if 'sensors_to_show' is not set.
+        - suggest_default_sensors: If True, the function will suggest default sensors if 'sensors_to_show' is not set (None).
         - If False, the function will return an empty list if 'sensors_to_show' is not set.
+        An empty list (no graphs) is never replaced by suggestions.
 
         Returned structure:
         - The function returns a list of dictionaries, with each dictionary containing either a 'sensor' (for individual sensors) or 'sensors' (for groups of sensors), and an optional 'title'.
@@ -449,15 +449,18 @@ class GenericAsset(db.Model, AuthModelMixin):
                 {"title": None, "sensor": <Sensor object for sensor 46>}
             ]
 
-        If the 'sensors_to_show' attribute is missing, the function defaults to showing two of the asset's sensors, grouped together if they share the same unit, or separately if not.
+        If the 'sensors_to_show' attribute is not set (None), the function defaults to showing two of the asset's sensors, grouped together if they share the same unit, or separately if not (see suggested_sensors_to_show).
         If the suggest_default_sensors flag is set to False, the function will not suggest default sensors and will return an empty list if 'sensors_to_show' is not set.
+        If 'sensors_to_show' is an empty list, no graphs were chosen on purpose, so the function returns an empty list.
 
         Note:
         Unauthorized sensors are filtered out, and a warning is logged. Only sensors the user has permission to access are included in the final result.
         """
         # If not set, use defaults (show first 2 sensors)
-        if not self.sensors_to_show and suggest_default_sensors:
-            return self._suggest_default_sensors_to_show()
+        if self.sensors_to_show is None:
+            if suggest_default_sensors:
+                return self._suggest_default_sensors_to_show()
+            return []
 
         sensor_ids_to_show = self.sensors_to_show
         # Import the schema for validation
@@ -539,17 +542,32 @@ class GenericAsset(db.Model, AuthModelMixin):
 
         return sensors_to_show
 
-    def _suggest_default_sensors_to_show(self):
-        """Helper to return default sensors if none are configured."""
-        sensors_to_show = self.sensors[:2]
-        if (
-            len(sensors_to_show) == 2
-            and sensors_to_show[0].unit == sensors_to_show[1].unit
-        ):
-            # Sensors are shown together (e.g. they can share the same y-axis)
-            return [{"title": None, "sensors": sensors_to_show}]
-        # Otherwise, show separately
-        return [{"title": None, "sensors": [sensor]} for sensor in sensors_to_show]
+    def _suggested_sensor_groups(self) -> list[list["Sensor"]]:  # noqa: F821
+        """The sensors suggested for the graphs of an asset without sensors_to_show, one list per graph.
+
+        These are the asset's first two sensors: shown together if they share a unit (e.g. they can share the same y-axis), or separately if not.
+        """
+        sensors = self.sensors[:2]
+        if len(sensors) == 2 and sensors[0].unit == sensors[1].unit:
+            return [sensors]
+        return [[sensor] for sensor in sensors]
+
+    def suggested_sensors_to_show(self) -> list[dict]:
+        """The graphs suggested for an asset without sensors_to_show, in the form it is stored in (with sensor IDs).
+
+        The UI's graph editor starts from these, so that saving them keeps what was shown.
+        """
+        return [
+            {"title": None, "plots": [{"sensors": [sensor.id for sensor in group]}]}
+            for group in self._suggested_sensor_groups()
+        ]
+
+    def _suggest_default_sensors_to_show(self) -> list[dict]:
+        """The suggested graphs, in the form validate_sensors_to_show returns (with Sensor objects), so the chart draws them."""
+        return [
+            {"title": None, "plots": [{"sensors": group}]}
+            for group in self._suggested_sensor_groups()
+        ]
 
     def _get_accessible_sensor_map(self, sensor_id_allowlist: list[int]) -> dict:
         """Helper to fetch and map accessible sensors."""
@@ -1018,34 +1036,26 @@ class GenericAsset(db.Model, AuthModelMixin):
     ) -> list["Sensor"]:  # noqa F821
         """The sensors in this asset's sensors_to_show whose data the given chart type draws.
 
-        The default chart leaves the graph of charging-session timestamps to the Charge Points chart,
-        and the Charge Points chart draws only those timestamps and its two companion graphs;
-        loading the rest would be loading data that is thrown away.
-        Any other chart type, or none, gets all sensors.
+        These come from the chart type's layout in the registry of asset chart types (see flexmeasures.data.models.charts.chart_types),
+        so what chart data loads is what the chart draws.
+        For instance, the default chart leaves the graph of charging-session timestamps to the Charge Points chart,
+        and the Charge Points chart draws only those timestamps and its two companion graphs.
+        Without a chart type, all sensors are returned.
 
-        :param chart_type: "chart_for_multiple_sensors", "chart_for_chargepoint_sessions" or None.
-        :returns: a unique list of sensors, in the order of sensors_to_show (for the Charge Points chart, its session sensors first).
+        :param chart_type: name of the chart type (e.g. "default" or "charge-point-sessions"), or None.
+        :returns: a unique list of sensors, in the order of the chart type's layout (without a chart type, of sensors_to_show).
+        :raises UnknownAssetChartType: if no asset chart type goes by the given name.
         """
         from flexmeasures.data.schemas.generic_assets import SensorsToShowSchema
 
         sensors_to_show = self.validate_sensors_to_show()
-
-        if chart_type == "chart_for_multiple_sensors":
-            # A sensor that is also in another graph is still drawn, so it stays.
-            return SensorsToShowSchema.flatten(
-                [
-                    entry
-                    for entry in sensors_to_show
-                    if entry.get("title") != CHARGE_POINT_SESSIONS_TITLE
-                ]
-            )
-        if chart_type == "chart_for_chargepoint_sessions":
-            return charge_point_chart_sensors(sensors_to_show)
-        return SensorsToShowSchema.flatten(sensors_to_show)
+        if chart_type is None:
+            return SensorsToShowSchema.flatten(sensors_to_show)
+        return get_asset_chart_type(chart_type).sensors(sensors_to_show)
 
     def chart(
         self,
-        chart_type: str = "chart_for_multiple_sensors",
+        chart_type: str = "default",
         event_starts_after: datetime | None = None,
         event_ends_before: datetime | None = None,
         beliefs_after: datetime | None = None,
@@ -1065,7 +1075,8 @@ class GenericAsset(db.Model, AuthModelMixin):
     ) -> dict:
         """Create a vega-lite chart showing sensor data.
 
-        :param chart_type: currently only "chart_for_multiple_sensors" # todo: where can we properly list the available chart types?
+        :param chart_type: name of the chart type, as listed in the registry of asset chart types (ASSET_CHART_TYPES in flexmeasures.data.models.charts.chart_types);
+                           the legacy names "chart_for_multiple_sensors" and "chart_for_chargepoint_sessions" are still accepted.
         :param event_starts_after: only return beliefs about events that occur, at least in part, after this datetime: despite the name, the events that end after it (see https://github.com/FlexMeasures/flexmeasures/issues/484); ``events_occurring_after`` is a clearer name for it
         :param event_ends_before: only return beliefs about events that occur, at least in part, before this datetime: despite the name, the events that start before it; ``events_occurring_before`` is a clearer name for it
         :param events_occurring_after: only return beliefs about events that occur, at least in part, after this datetime; a clearer name for ``event_starts_after``, which has this same meaning (see https://github.com/FlexMeasures/flexmeasures/issues/484)
@@ -1080,6 +1091,7 @@ class GenericAsset(db.Model, AuthModelMixin):
         :param dataset_name: optionally name the dataset used in the chart (the default name is sensor_<id>)
         :param resolution: optionally set the resolution of data being displayed
         :returns: JSON string defining vega-lite chart specs
+        :raises UnknownAssetChartType: if no asset chart type goes by the given name
         """
         from flexmeasures.data.schemas.generic_assets import SensorsToShowSchema
         from flexmeasures.data.models.time_series import (
@@ -1105,8 +1117,8 @@ class GenericAsset(db.Model, AuthModelMixin):
             kwargs["event_starts_after"] = event_starts_after
         if event_ends_before:
             kwargs["event_ends_before"] = event_ends_before
-        chart_specs = chart_type_to_chart_specs(
-            chart_type,
+        registered_chart_type = get_asset_chart_type(chart_type)
+        chart_specs = registered_chart_type.chart_specs(
             sensors_to_show=processed_sensors_to_show,
             dataset_name=dataset_name,
             combine_legend=combine_legend,
@@ -1116,9 +1128,9 @@ class GenericAsset(db.Model, AuthModelMixin):
         )
 
         if include_data:
-            # Get data
+            # Get the data of the sensors the chart draws, as chart_data does for this chart type
             data = self.chart_data_json(
-                sensors=sensors,
+                sensors=registered_chart_type.sensors(processed_sensors_to_show),
                 event_starts_after=event_starts_after,
                 event_ends_before=event_ends_before,
                 beliefs_after=beliefs_after,
@@ -1403,7 +1415,7 @@ class GenericAsset(db.Model, AuthModelMixin):
                 {source: source.as_dict for source in df["source"].unique()}
             )
 
-            return df.to_json(orient="records")
+            return with_epoch_milliseconds(df).to_json(orient="records")
         elif as_json and compress_json:
             from flexmeasures.data.services.time_series import simplify_index
 
@@ -1478,9 +1490,10 @@ class GenericAsset(db.Model, AuthModelMixin):
                     ).reset_index()
 
                     # VECTORIZED PROCESSING instead of for loops for speed
-                    # Convert timestamps to milliseconds vectorized
+                    # Convert timestamps to milliseconds vectorized,
+                    # from nanoseconds, which pandas 3 no longer uses by default.
                     event_start_ms = (
-                        df["event_start"].astype("int64") // 1_000_000
+                        df["event_start"].dt.as_unit("ns").astype("int64") // 1_000_000
                     ).astype(int)
 
                     # Create base records using DataFrame operations
@@ -1508,7 +1521,8 @@ class GenericAsset(db.Model, AuthModelMixin):
                         bh_values = df["belief_horizon"]
                         bh_mask = bh_values.notna().to_numpy()
                         bh_ms = truncated_integer_epochs(
-                            bh_values.to_numpy().view("int64"), 1_000_000
+                            bh_values.to_numpy(dtype="timedelta64[ns]").view("int64"),
+                            1_000_000,
                         )
                         base_records["bh"] = [
                             int(value) if keep else None

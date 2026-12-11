@@ -91,8 +91,10 @@ That's because reporters belong to a bigger category of classes that also contai
      12  FlexMeasures             ProfitOrLossReporter             {
                                                                        "data_generator": {
                                                                            "config": {
-                                                                               "consumption_price_sensor": 7,
-                                                                               "loss_is_positive": true
+                                                                               "consumption-price": {
+                                                                                   "sensor": 7
+                                                                               },
+                                                                               "loss-is-positive": true
                                                                            }
                                                                        }
                                                                    }
@@ -122,7 +124,7 @@ In practice, we need to create the `config` and `parameters`:
     $ echo "
     $ {
     $     'input': [{'name': 'grid connection capacity', 'sensor': ${FM_TOY_GRID_CAPACITY_SENSOR_ID}},
-    $                {'name': 'PV', 'sensor': ${FM_TOY_SOLAR_SENSOR_ID}, 'source_types': ['forecaster']}],
+    $                {'name': 'PV', 'sensor': ${FM_TOY_SOLAR_SENSOR_ID}, 'source-types': ['forecaster']}],
     $     'output': [{'sensor': ${FM_TOY_HEADROOM_SENSOR_ID}}]
     $ }" > headroom-parameters.json
 

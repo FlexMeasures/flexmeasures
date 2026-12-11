@@ -17,6 +17,7 @@ from flexmeasures.data.models.annotations import (
     Annotation,
     AccountAnnotationRelationship,
 )
+from flexmeasures.data.models.audit_log import AuditLog
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
 from flexmeasures.data.models.user import Account, Plan
@@ -86,6 +87,10 @@ def test_add_plan(app, fresh_db):
 
     check_command_ran_without_error(result)
     assert "successfully created" in result.output
+    assert (
+        "Assigning this plan can put an organisation at or above its quotas"
+        in result.output
+    )
 
     plan = db.session.execute(select(Plan).filter_by(name="Pro")).scalar_one()
     assert plan.trigger_rate_limit == "60 per 5 minutes"
@@ -93,6 +98,10 @@ def test_add_plan(app, fresh_db):
     # Fields we did not set fall back on the server-wide config settings
     assert plan.default_rate_limit is None
     assert plan.legacy is False
+
+    unlimited = runner.invoke(new_plan, to_flags({"name": "Unlimited"}))
+    check_command_ran_without_error(unlimited)
+    assert "Warning:" not in unlimited.output
 
 
 def test_add_plan_with_invalid_rate_limit(app, fresh_db):
@@ -197,6 +206,78 @@ def test_edit_plan_clear_field(app, fresh_db):
         == 10
     )
 
+    result = runner.invoke(
+        edit_plan, ["--id", str(plan.id), "--max-users", "5", "--max-clients", "0"]
+    )
+    check_command_ran_without_error(result)
+    assert "organisations already on it immediately" in result.output
+    assert (
+        "FlexMeasures refuses additions or reactivations that would exceed a quota."
+        in result.output
+    )
+
+    result = runner.invoke(edit_plan, ["--id", str(plan.id), "--max-users", "10"])
+    check_command_ran_without_error(result)
+    assert "Warning:" not in result.output
+
+
+def test_edit_plan_names_organisations_over_a_tightened_quota(
+    app, fresh_db, setup_accounts_fresh_db, setup_roles_users_fresh_db
+):
+    """Tightening a shared plan names only the organisations it puts above the new limit."""
+    from flexmeasures.cli.data_edit import edit_plan
+
+    plan = Plan(name="Shared", max_users=10)
+    prosumer = setup_accounts_fresh_db["Prosumer"]  # 3 active users
+    supplier = setup_accounts_fresh_db["Supplier"]  # 1 active user
+    prosumer.plan = plan
+    supplier.plan = plan
+    fresh_db.session.commit()
+
+    runner = app.test_cli_runner()
+    result = runner.invoke(edit_plan, ["--id", str(plan.id), "--max-users", "2"])
+
+    check_command_ran_without_error(result)
+    assert "organisations already on it immediately" in result.output
+    assert (
+        f"Warning: Test Prosumer Account (ID: {prosumer.id}): the plan allows at most 2 active users."
+        " The organisation has 3." in result.output
+    )
+    assert "Test Supplier Account" not in result.output
+
+
+@pytest.mark.parametrize("organisation_count", [0, 2])
+def test_edit_plan_audits_changes(app, fresh_db, organisation_count):
+    from flexmeasures.cli.data_edit import edit_plan
+
+    plan = Plan(name="Pro", max_users=10, trigger_rate_limit="60 per 5 minutes")
+    organisations = [
+        Account(name=f"Customer {index}", plan=plan)
+        for index in range(organisation_count)
+    ]
+    unrelated = Account(name="Trial customer", plan=Plan(name="Trial"))
+    fresh_db.session.add_all([plan, *organisations, unrelated])
+    fresh_db.session.commit()
+    plan_args = ["--id", str(plan.id)]
+    change_args = ["--max-users", "5", "--clear", "trigger-rate-limit"]
+    runner = app.test_cli_runner()
+
+    check_command_ran_without_error(runner.invoke(edit_plan, plan_args + change_args))
+    check_command_ran_without_error(runner.invoke(edit_plan, plan_args + change_args))
+
+    entries = fresh_db.session.scalars(
+        select(AuditLog).order_by(AuditLog.affected_account_id)
+    ).all()
+    expected_account_ids = sorted(organisation.id for organisation in organisations)
+    assert [entry.affected_account_id for entry in entries] == (
+        expected_account_ids or [None]
+    )
+    for entry in entries:
+        assert f"Updated plan 'Pro' (ID: {plan.id})" in entry.event
+        assert "max-users from 10 to 5" in entry.event
+        assert "trigger-rate-limit from '60 per 5 minutes' to unset" in entry.event
+        assert entry.event_datetime is not None
+
 
 def test_add_holidays(app, fresh_db, setup_roles_users_fresh_db):
     from flexmeasures.cli.data_add import add_holidays
@@ -253,14 +334,14 @@ def test_add_report_as_job(
 
     input_1, input_2, output, _ = setup_dummy_data_fresh_db
     reporter_config = {
-        "required_input": [{"name": "one"}, {"name": "two"}],
-        "required_output": [{"name": "sum"}],
+        "required-input": [{"name": "one"}, {"name": "two"}],
+        "required-output": [{"name": "sum"}],
         "transformations": [
             {
-                "df_input": "one",
+                "df-input": "one",
                 "method": "add",
                 "args": ["@two"],
-                "df_output": "sum",
+                "df-output": "sum",
             }
         ],
     }
@@ -1183,19 +1264,19 @@ def test_add_multiple_output(app, fresh_db, setup_dummy_data_fresh_db, caplog):
 
 def _report_cli_input(tmp_path, sensor1_id, sensor2_id, report_sensor_id):
     """Config and parameters files for a single-output aggregation report."""
-    reporter_config = dict(
-        required_input=[{"name": "sensor_1"}, {"name": "sensor_2"}],
-        required_output=[{"name": "df_agg"}],
-        transformations=[
-            dict(
-                df_input="sensor_1",
-                method="add",
-                args=["@sensor_2"],
-                df_output="df_agg",
-            ),
-            dict(method="resample_events", args=["2h"]),
+    reporter_config = {
+        "required-input": [{"name": "sensor_1"}, {"name": "sensor_2"}],
+        "required-output": [{"name": "df_agg"}],
+        "transformations": [
+            {
+                "df-input": "sensor_1",
+                "method": "add",
+                "args": ["@sensor_2"],
+                "df-output": "df_agg",
+            },
+            {"method": "resample_events", "args": ["2h"]},
         ],
-    )
+    }
     parameters = dict(
         input=[
             dict(name="sensor_1", sensor=sensor1_id),
@@ -1346,6 +1427,33 @@ def test_add_report_dry_run_saves_no_beliefs(
     )
     check_command_ran_without_error(result)
     assert _count_beliefs(fresh_db, report_sensor_id) == beliefs_before + 5
+
+
+def test_add_report_refuses_a_source_that_stores_no_reporter(
+    app, fresh_db, setup_dummy_data_fresh_db, tmp_path
+):
+    """A source no reporter can be set up from is named in an error, rather than crashing the command, and nothing is saved."""
+    from flexmeasures.cli.data_add import add_report
+    from flexmeasures.data.models.data_sources import DataSource
+
+    _, _, report_sensor_id, _ = setup_dummy_data_fresh_db
+    script = DataSource("a script, not a reporter", type="demo script")
+    fresh_db.session.add(script)
+    fresh_db.session.commit()
+    cli_input = _report_cli_input(
+        tmp_path, *setup_dummy_data_fresh_db[:2], report_sensor_id
+    )
+    del cli_input["reporter"]
+    del cli_input["config"]
+    cli_input["source"] = script.id
+    beliefs_before = _count_beliefs(fresh_db, report_sensor_id)
+
+    result = app.test_cli_runner().invoke(add_report, to_flags(cli_input))
+
+    assert result.exit_code == 1
+    assert not isinstance(result.exception, AttributeError), result.exception
+    assert f"No reporter can be set up from data source {script.id}" in result.output
+    assert _count_beliefs(fresh_db, report_sensor_id) == beliefs_before
 
 
 def test_add_report_rejects_dry_run_as_job(app, setup_dummy_data_fresh_db):

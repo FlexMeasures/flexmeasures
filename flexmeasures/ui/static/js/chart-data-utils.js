@@ -91,11 +91,34 @@ export function checkDSTTransitions(startDate, endDate) {
 
 export function checkSourceMasking(data, chartType) {
   var uniqueSourceIds = getUniqueValues(data, "source.id");
-  if (chartType == "daily_heatmap" && uniqueSourceIds.length > 1) {
+  if (["daily-heatmap", "daily_heatmap"].includes(chartType) && uniqueSourceIds.length > 1) {
     showToast(
       "Please note that only data from the most prevalent source is shown."
     );
   }
+}
+
+let kpiMissingDaysWarningShown = false;
+
+/**
+ * Warn when one or more selected days have no usable daily KPI result.
+ *
+ * Repeated responses with missing days should not stack identical toasts. A
+ * complete response resets the warning so a later incomplete selection can be
+ * pointed out again.
+ */
+export function checkMissingKpiDays(hasMissingKpiDays) {
+  if (!hasMissingKpiDays) {
+    kpiMissingDaysWarningShown = false;
+    return;
+  }
+  if (kpiMissingDaysWarningShown) return;
+
+  kpiMissingDaysWarningShown = true;
+  showToast(
+    "Some selected days have no results. KPIs are calculated only from days where the project was run.",
+    "info",
+  );
 }
 
 /**

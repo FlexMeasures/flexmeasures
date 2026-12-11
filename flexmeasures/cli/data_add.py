@@ -46,6 +46,7 @@ from flexmeasures.cli.utils import (
     DeprecatedOption,
     DeprecatedOptionsCommand,
     LoggedClickExceptionGroup,
+    warn_plan_quota_restrictions,
     add_cli_options_from_schema,
     assemble_automation_dependencies,
     echo_upstream_warnings,
@@ -64,6 +65,7 @@ from flexmeasures.data.services.automations import (
     create_automation,
     get_upstream_warnings,
     RecurringAutomationFixesAMoment,
+    _source_refusal,
 )
 from flexmeasures.data.services.report_templates import (
     PLACEHOLDER,
@@ -71,6 +73,7 @@ from flexmeasures.data.services.report_templates import (
     get_report_template,
     list_report_templates,
     merge_template_parameters,
+    without_fields_given_in_another_spelling,
 )
 from flexmeasures.data.services.data_sources import (
     get_or_create_source,
@@ -100,7 +103,13 @@ from flexmeasures.data.models.time_series import (
 )
 from flexmeasures.data.models.data_sources import DataSource, DEFAULT_DATASOURCE_TYPES
 from flexmeasures.data.models.annotations import Annotation, get_or_create_annotation
-from flexmeasures.data.schemas.automations import AutomationIdField, CronField
+from flexmeasures.data.schemas.automations import (
+    MAX_DISPATCH_ATTEMPTS,
+    MAX_JOB_RETRIES,
+    AutomationIdField,
+    CronField,
+    RetryDelayField,
+)
 from flexmeasures.data.schemas import (
     AccountIdField,
     AwareDateTimeField,
@@ -264,18 +273,18 @@ def new_account_role(name: str, description: str):
 )
 @click.option(
     "--max-users",
-    type=int,
-    help="How many users an account on this plan may have (not enforced yet).",
+    type=click.IntRange(min=0),
+    help="How many active users an account on this plan may have.",
 )
 @click.option(
     "--max-assets",
-    type=int,
-    help="How many assets an account on this plan may have (not enforced yet).",
+    type=click.IntRange(min=0),
+    help="How many assets an account on this plan may have.",
 )
 @click.option(
     "--max-clients",
-    type=int,
-    help="How many client accounts a consultancy account on this plan may have (not enforced yet).",
+    type=click.IntRange(min=0),
+    help="How many client organisations a consultancy organisation on this plan may have.",
 )
 def new_plan(
     name: str,
@@ -289,7 +298,7 @@ def new_plan(
     Create a plan, which bundles the rate limits and quotas for the accounts assigned to it.
 
     Assign accounts to a plan from the account page in the UI (as an admin).
-    Any limit left unset falls back to the server-wide config setting.
+    An unset rate limit uses the server-wide setting; an unset quota is unlimited.
     """
     plan = db.session.execute(select(Plan).filter_by(name=name)).scalar_one_or_none()
     if plan is not None:
@@ -310,6 +319,8 @@ def new_plan(
         f"Plan '{name}' (ID: {plan.id}) successfully created.",
         **MsgStyle.SUCCESS,
     )
+    if any(limit is not None for limit in (max_users, max_assets, max_clients)):
+        warn_plan_quota_restrictions(editing=False)
 
 
 @fm_add_data.command("account")
@@ -1578,11 +1589,25 @@ def _apply_report_template(
         )
         raise click.Abort()
     reporter_class = reporter_class or template.get("reporter")
-    config = {**(template.get("config") or {}), **config}
+    # A field the user gives in its legacy spelling replaces the template's, which is spelled in kebab-case.
+    reporter = app.data_generators["reporter"].get(reporter_class)
+    config_aliases = getattr(
+        getattr(reporter, "_config_schema", None), "legacy_field_aliases", {}
+    )
+    parameters_aliases = getattr(
+        getattr(reporter, "_parameters_schema", None), "legacy_field_aliases", {}
+    )
+    config = {
+        **without_fields_given_in_another_spelling(
+            template.get("config") or {}, config, config_aliases
+        ),
+        **config,
+    }
     parameters = merge_template_parameters(
         template.get("parameters") or {},
         parameters,
         user_provided_timing=user_provided_timing,
+        legacy_field_aliases=parameters_aliases,
     )
     return reporter_class, config, parameters
 
@@ -1773,6 +1798,18 @@ def add_forecast(  # noqa: C901
         raise click.UsageError(
             f"Invalid forecasting configuration: {e.messages}"
         ) from e
+    if forecaster is None:
+        # A forecaster-type source may store a reporter (a sum of forecasts, see `AggregatorReporter.source_type`),
+        # so refuse it in the words a forecast automation refuses it with.
+        if source is not None:
+            click.secho(_source_refusal(source, "forecaster"), **MsgStyle.ERROR)
+        else:
+            click.secho(
+                f"Forecaster `{forecaster_class}` is not available."
+                " See `flexmeasures show forecasters` for the forecasters on this server.",
+                **MsgStyle.ERROR,
+            )
+        raise click.Abort()
 
     forecaster.set_job_trigger("CLI")
 
@@ -1923,6 +1960,38 @@ def add_forecast(  # noqa: C901
     help="Add this flag to keep the automation's failed runs out of `flexmeasures monitor automations`.",
 )
 @click.option(
+    "--max-dispatch-attempts",
+    "max_dispatch_attempts",
+    type=click.IntRange(1, MAX_DISPATCH_ATTEMPTS),
+    default=None,
+    help="How often a runner may try to queue the jobs of one scheduled run, the first try included. Defaults to 5."
+    " Forecast and schedule automations only.",
+)
+@click.option(
+    "--dispatch-retry-delay",
+    "dispatch_retry_delay",
+    type=RetryDelayField(),
+    default=None,
+    help="How long to wait before trying again to queue a run's jobs, as an ISO 8601 duration, such as PT10M."
+    " By default, the wait grows after each try, up to an hour.",
+)
+@click.option(
+    "--max-job-retries",
+    "max_job_retries",
+    type=click.IntRange(0, MAX_JOB_RETRIES),
+    default=0,
+    show_default=True,
+    help="How often a failed job of a scheduled run is queued again, until the automation's next run is due."
+    " Forecast and schedule automations only.",
+)
+@click.option(
+    "--job-retry-delay",
+    "job_retry_delay",
+    type=RetryDelayField(),
+    default=None,
+    help="How long a failed job waits before it is queued again, as an ISO 8601 duration, such as PT10M. Defaults to 1 minute.",
+)
+@click.option(
     "--data-generator",
     "--forecaster",
     "--scheduler",
@@ -2028,6 +2097,10 @@ def add_automation(  # noqa: C901
     inactive: bool = False,
     critical: bool = False,
     unmonitored: bool = False,
+    max_dispatch_attempts: int | None = None,
+    dispatch_retry_delay: timedelta | None = None,
+    max_job_retries: int = 0,
+    job_retry_delay: timedelta | None = None,
     generator_class: str | None = None,
     template_name: str | None = None,
     source: DataSource | None = None,
@@ -2143,6 +2216,10 @@ def add_automation(  # noqa: C901
             active=not inactive,
             critical=critical,
             monitored=not unmonitored,
+            max_dispatch_attempts=max_dispatch_attempts,
+            dispatch_retry_delay=dispatch_retry_delay,
+            max_job_retries=max_job_retries,
+            job_retry_delay=job_retry_delay,
             parameters=parameters,
             generator_class=generator_class,
             config=config,
@@ -2678,6 +2755,20 @@ def add_report(  # noqa: C901
         save_config=save_config,
         data_generator_type=Reporter,
     )
+    if reporter is None:
+        if source is not None:
+            click.secho(
+                f"No reporter can be set up from data source {source.id} ({source.description})."
+                " Pass the source of a report computed earlier, or name a reporter with --reporter instead.",
+                **MsgStyle.ERROR,
+            )
+        else:
+            click.secho(
+                f"Reporter `{reporter_class}` is not available."
+                " See `flexmeasures show reporters` for the reporters on this server.",
+                **MsgStyle.ERROR,
+            )
+        raise click.Abort()
 
     if ("start" not in parameters) and (start is not None):
         parameters["start"] = start.isoformat()
@@ -3017,6 +3108,7 @@ def add_toy_account(kind: str, name: str, client_version: str | None, shell_vars
                 flex_model={
                     "power-capacity": "500 kVA",
                     "roundtrip-efficiency": "90%",
+                    "soc-min": "0 kWh",
                     "soc-max": "450 kWh",
                 },
             )

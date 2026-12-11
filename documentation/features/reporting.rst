@@ -78,11 +78,21 @@ This parameterizes the computation (from which sensors does data come from, whic
 .. note::
     In addition to filtering by specific data source IDs (``source`` / ``sources``), reporter input data can be filtered using:
 
-    - ``source_types``: list of source type names to include (e.g. ``["forecaster", "scheduler"]``)
-    - ``exclude_source_types``: list of source type names to exclude
-    - ``account_id``: list of account IDs to include only data from sources belonging to those accounts (a data source belongs to the organisation it records for, whether a user or a forecaster, scheduler or reporter recorded the data: see :ref:`data_source_filters`)
+    - ``source-types``: list of source type names to include (e.g. ``["forecaster", "scheduler"]``)
+    - ``exclude-source-types``: list of source type names to exclude
+    - ``source-account``: list of organisation IDs, to include only data from sources belonging to those organisations (a data source belongs to the organisation it records for, whether a user or a forecaster, scheduler or reporter recorded the data: see :ref:`data_source_filters`)
 
     These correspond to the same filters available on ``Sensor.search_beliefs``.
+
+.. note::
+    The fields of an input entry are spelled in kebab-case, such as ``source-types`` and ``most-recent-beliefs-only``.
+    So are the other fields of a report's parameters, such as ``check-output-resolution`` and ``belief-horizon``,
+    and the fields of the configs of the ``PandasReporter`` (such as ``required-input`` and, in its transformations, ``df-input``) and of the ``ProfitOrLossReporter`` (such as ``loss-is-positive``).
+    Up to v1.1, they were spelled in snake_case (``source_types``), which is still accepted for the fields they had then, so existing reports and automations keep working.
+    The prices of the ``ProfitOrLossReporter`` were also renamed, to the names the flex-context uses: ``consumption_price_sensor`` is now ``consumption-price`` and ``production_price_sensor`` is now ``production-price``, each taking a sensor reference, such as ``{"sensor": 1}``. A bare sensor ID is still accepted.
+    Such a price reference can filter by source, with ``source-types``, ``exclude-source-types``, ``sources`` and ``source-account``, as an input entry can: for instance, ``{"sensor": 1, "exclude-source-types": ["forecaster"]}`` computes the costs without forecast prices.
+    Two input fields were also renamed, to the names report parameters and sensor references use for the same filter: ``belief_time`` is now ``prior``, and ``source_account_ids`` is now ``source-account``.
+    Parameters, a config or an input entry giving a field in both spellings are refused.
 
 .. note::
     An input entry can also clean the readings it asks for, before the report is computed, with the same ``lower``, ``upper`` and ``snap`` fields a forecaster's regressors and a flex-config sensor reference take (see :ref:`data_cleaning_on_input`).
@@ -144,13 +154,16 @@ And its parameters only the period, with a belief horizon of zero to ask for rea
     {
         "start" : "2026-06-01T00:00:00+02:00",
         "end" : "2026-06-02T00:00:00+02:00",
-        "belief_horizon" : "PT0H"
+        "belief-horizon" : "PT0H"
     }
 
 With the roof measuring 400 kW and the carport 0.15 MW, sensor 21 receives 0.55 MW for every quarter-hour:
 the roof's kilowatts are converted to megawatts, and the carport's hourly values are carried across each quarter of their hour.
 Adding a third installation means adding one flex-model entry with ``"group": {"asset": 2}``;
 the scheduler and this report both pick it up, with nothing to keep in sync.
+
+The ``AggregatorReporter`` reads each input over the report's own period and up to its own ``prior`` or ``belief-horizon``, taking one belief per event,
+so an input entry for it cannot set ``event-starts-after``, ``event-ends-before``, ``prior``, ``horizons-at-most`` or ``one-deterministic-belief-per-event``.
 
 **Groups of groups.** A group's entry may itself join another group, which makes the groups a tree.
 A report over an outer group reaches the devices behind it, not the inner groups' own aggregate sensors:
@@ -224,6 +237,68 @@ anywhere on the site stops the report, even on a device outside the group — a 
 The error says so, and names the asset whose entry does not validate.
 
 
+Example: the forecast of a community, summed from its houses' forecasts
+-------------------------------------------------------------------------
+
+The ``AggregatorReporter`` saves each event under a data source whose type follows the data that went into it, per event:
+
+- if any of its inputs came from a ``forecaster``-type source, the event is a forecast, saved under a ``forecaster``-type source;
+- otherwise, if any came from a ``scheduler``-type source, it is a schedule, saved under a ``scheduler``-type source;
+- otherwise it is a report, saved under a ``reporter``-type source. Any other type of source, such as a user's or a script's, counts as a measurement.
+
+A forecaster predicts and a scheduler prescribes, while a reporter only derives, so a sum takes over the claim its inputs make: a sum that includes a forecast is a forecast.
+No configuration is needed for this. With the reporter's configuration
+
+.. code-block:: json
+
+    {
+        "method" : "sum"
+    }
+
+and parameters that read only the forecasts of each house
+
+.. code-block:: json
+
+    {
+        "input": [
+            {"sensor": 11, "source-types": ["forecaster"]},
+            {"sensor": 12, "source-types": ["forecaster"]}
+        ],
+        "output": [
+            {"sensor": 10}
+        ],
+        "start" : "2026-11-01T00:00:00+01:00",
+        "end" : "2026-11-02T00:00:00+01:00"
+    }
+
+the community's forecast on sensor 10 is saved under a source of type ``forecaster``.
+It then counts as a forecast wherever data is filtered by source type:
+the UI labels it as a forecast, a sensor reference in a flex-config with ``"source-types": ["forecaster"]`` finds it,
+and a forecast of sensor 10 is not trained on it (see :ref:`forecasting`).
+
+Summing the houses' measurements instead saves the sum as a report, as before.
+Where a house's forecast is missing for some event, the sum of that event is made of the other inputs only, so it takes their type.
+If you would rather have a report with a gap than a forecast, leave forecasts out of the inputs.
+
+.. note::
+
+   A forecast of sensor 10 leaves out forecasters only when its config has no ``"auto"`` entry saying which sources of sensor 10 to train on.
+   Such an entry replaces that default, so add ``"exclude-source-types": ["forecaster"]`` to it, if its other filters would let the community's forecast in.
+
+.. note::
+
+   Sums of forecasts saved before FlexMeasures v1.2 are under a ``reporter``-type source, so a forecast of their sensor still trains on them.
+   Delete them, for instance with ``flexmeasures delete beliefs --source <id>``, and compute them again to have them saved as forecasts.
+
+A data source's type says what its data counts as, and its data generator says what computed it, which need not be of the same kind:
+the community's forecast above is saved under a ``forecaster``-type source by an ``AggregatorReporter``.
+To list the sources a data generator computed under, whatever their type, use the ``data-generator`` filter of ``GET /api/v3_0/sources``,
+which matches the class name case-insensitively and includes its subclasses.
+For instance, ``data-generator=AggregatorReporter`` lists only the sums, and ``data-generator=Reporter`` every report.
+Such a source stores a reporter, not a forecaster, so use it to set up a report, for instance with ``flexmeasures add report --source <id>``;
+the forecasting CLI, API and automations don't accept it.
+
+
 Example: Profits & losses
 ---------------------------
 
@@ -238,7 +313,7 @@ Our data source has ``ProfitOrLossReporter`` as model attribute and these config
     {
       "data_generator": {
         "config": {
-          "consumption_price_sensor": 1
+          "consumption-price": {"sensor": 1}
         }
       }
     }
@@ -336,3 +411,15 @@ For example, this sets up a daily self-consumption report in which only the sens
       " > parameters.yml
     $ flexmeasures add automation --asset 3 --name "Daily self-consumption report" \
         --cron "0 1 * * *" --type reporting --template self-consumption --parameters parameters.yml
+
+In the UI, the same report can be set up from the *New automation* form on the asset's *Automations* page.
+Choose the type ``reporting`` and a report template, and the form lays out one field per placeholder:
+a sensor search for each sensor, listing the sensors on that asset first, and a number input for any other value, such as a bound (a decimal comma counts as a point).
+Each sensor search only offers sensors in a unit that fits the field, as the template's ``form`` block says:
+a unit to convert to (``kW`` also offers sensors in ``MW`` or ``kWh``) or a dimension (such as ``energy price``, in any currency),
+and, for sensors that have to share a unit, such as the input and output of ``clipped-values``, the unit of the sensor picked first.
+The recommended rolling window is filled in, and can be changed, but not left out.
+For ``aggregate-sensors``, *Add input* adds another sensor to the sum, and each input has a weight next to it: 1 adds the sensor, and -1 subtracts it.
+The form refuses to create the automation while a field is still empty, and so does the API (``POST /api/v3_0/assets/<id>/automations``).
+To edit a template beyond its placeholders, *Edit as JSON instead* copies it, as filled in so far, into the fields that define a report by hand.
+The templates themselves can be listed with ``GET /api/v3_0/report-templates``, which also describes each placeholder.
