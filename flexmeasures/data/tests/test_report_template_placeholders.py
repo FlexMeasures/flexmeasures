@@ -131,11 +131,11 @@ def test_unfilled_placeholders_are_refused_by_section():
 
     assert exc_info.value.messages == {
         "config": [
-            "Replace the 'FILL_IN' template placeholder at transformations[0].kwargs.lower.",
-            "Replace the 'FILL_IN' template placeholder at transformations[0].kwargs.upper.",
+            "Replace the 'FILL_IN' template placeholder at transformations[0].kwargs.lower with your own value.",
+            "Replace the 'FILL_IN' template placeholder at transformations[0].kwargs.upper with your own value.",
         ],
         "parameters": [
-            "Replace the 'FILL_IN' template placeholder at output[0].sensor.",
+            "Replace the 'FILL_IN' template placeholder at output[0].sensor with a sensor ID.",
         ],
     }
 

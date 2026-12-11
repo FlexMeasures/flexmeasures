@@ -122,7 +122,7 @@ def test_post_report_automation_refuses_unfilled_template_placeholders(
     assert response.status_code == 422, response.json
     assert response.json["message"]["json"] == {
         "config": [
-            "Replace the 'FILL_IN' template placeholder at transformations[0].kwargs.lower.",
-            "Replace the 'FILL_IN' template placeholder at transformations[0].kwargs.upper.",
+            "Replace the 'FILL_IN' template placeholder at transformations[0].kwargs.lower with your own value.",
+            "Replace the 'FILL_IN' template placeholder at transformations[0].kwargs.upper with your own value.",
         ]
     }
