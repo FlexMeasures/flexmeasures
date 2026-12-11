@@ -927,7 +927,7 @@ def commitment_deviation_bounds(problem: SchedulingProblem) -> np.ndarray:
 
     Returns infinity where no bound could be derived:
     a flow or stock that the model leaves unbounded, or a commitment class that :data:`COMMITMENT_EXPRESSIONS` does not cover.
-    Should be within floating-point rounding of exact; :data:`MC_HEADROOM` takes care of that.
+    A bound holds up to floating-point rounding and the solver's feasibility tolerance, which :data:`MC_HEADROOM` covers.
     """
     enclosures = _ExpressionEnclosures(problem)
     deviation_bounds = np.zeros(len(problem.commitment_headers))
