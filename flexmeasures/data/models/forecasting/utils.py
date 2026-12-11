@@ -84,8 +84,7 @@ def data_to_bdf(
     :param refresh_source:  Resolve the source in the database for legacy callers. Disable for computation without writes.
     :returns:               A formatted BeliefsDataFrame ready for database insertion.
     """
-    df = data.copy()
-    df.reset_index(inplace=True)
+    df = data.reset_index()
 
     # Rename target to '0h'
     df = df.rename(columns={f"{target_sensor.name} (ID: {target_sensor.id})": "0h"})

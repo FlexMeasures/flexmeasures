@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import operator
 import re
+from collections.abc import Iterable
 from datetime import datetime, timedelta
 
 import pandas as pd
@@ -35,6 +36,7 @@ from flexmeasures.data.models.planning.utils import (
 )
 from flexmeasures.data.models.planning.exceptions import InfeasibleProblemException
 from flexmeasures.data.schemas.scheduling.storage import (
+    REACTION_DIRECTIONS,
     OperationModeSchema,
     StorageFlexModelSchema,
 )
@@ -56,11 +58,18 @@ from flexmeasures.data.schemas.scheduling.utils import (
 from flexmeasures.data.schemas.sensors import SensorReference, VariableQuantityField
 from flexmeasures.data.services.scheduling_result import SchedulingJobResult
 from flexmeasures.utils.calculations import (
+    apply_stock_changes_and_losses,
     integrate_time_series,
 )
 from flexmeasures.utils.time_utils import get_max_planning_horizon
 from flexmeasures.utils.time_utils import determine_minimum_resampling_resolution
-from flexmeasures.utils.unit_utils import ur, convert_units, units_are_convertible
+from flexmeasures.utils.time_utils import to_calendar_offset
+from flexmeasures.utils.unit_utils import (
+    ur,
+    convert_units,
+    is_currency_unit,
+    units_are_convertible,
+)
 
 storage_asset_types = ["one-way_evse", "two-way_evse", "battery", "heat-storage"]
 
@@ -71,6 +80,18 @@ ABSOLUTE_SOC_CONSTRAINT_FIELDS = (
     "soc_minima",
     "soc_maxima",
     "soc_targets",
+)
+
+
+#: The fields that constrain a stock, which a device pinned at zero power without a recent state of charge goes without.
+_SOC_CONSTRAINT_FIELDS = (
+    "soc-min",
+    "soc-max",
+    "soc-minima",
+    "soc-maxima",
+    "soc-targets",
+    "soc-gain",
+    "soc-usage",
 )
 
 
@@ -88,6 +109,37 @@ def _has_absolute_soc_constraints(flex_model: dict) -> bool:
 #: and in the multi-result list returned by ``StorageScheduler.compute()``.
 SCHEDULING_RESULT_KEY = "scheduling_result"
 
+#: The reaction directions that move a device's power up (consumption-up, production-down) or down (consumption-down, production-up).
+REACTION_DIRECTIONS_UP = {"consumption-up", "production-down"}
+REACTION_DIRECTIONS_DOWN = {"consumption-down", "production-up"}
+
+SOC_LOOKUP_STEPS = 4
+
+
+def soc_lookup_radius(
+    resolution: timedelta, slack_steps: int = SOC_LOOKUP_STEPS
+) -> timedelta:
+    """Return the time allowed on either side of the schedule start for an SoC reading."""
+    return slack_steps * resolution
+
+
+def nearest_soc_belief(
+    sensor: Sensor, start: datetime, lookup_radius: timedelta, **source_filters
+) -> pd.Series | None:
+    """Find the nearest deterministic SoC reading, favoring the later one on a tie."""
+    beliefs = sensor.search_beliefs(
+        event_starts_after=start - lookup_radius,
+        event_ends_before=start + lookup_radius,
+        one_deterministic_belief_per_event=True,
+        **source_filters,
+    )
+    if beliefs.empty:
+        return None
+    readings = beliefs.reset_index()
+    distances = (readings["event_start"] - pd.Timestamp(start)).abs()
+    nearest = readings[distances == distances.min()]
+    return nearest.loc[nearest["event_start"].idxmax()]
+
 
 class MetaStorageScheduler(Scheduler):
     """This class defines the constraints of a schedule for a storage device from the
@@ -97,6 +149,12 @@ class MetaStorageScheduler(Scheduler):
     __author__ = "Seita"
 
     default_resolution = timedelta(minutes=15)
+
+    #: Whether any flex-model device opted in to the reaction rules by setting ``react`` to true.
+    #: When True and ``return_multiple`` is True, ``compute()`` also returns one ``"reaction_rule"`` entry per flexible device that set ``react``,
+    #: containing per-slot values for the reaction rule ``setpoint = clip(p - react * (m_uncontrolled - reference), band)``,
+    #: where ``m_uncontrolled`` is the measured uncontrolled power at the connection, see :ref:`reaction_rules`.
+    include_reaction: bool = False
 
     COLUMNS = [
         "equals",
@@ -120,7 +178,9 @@ class MetaStorageScheduler(Scheduler):
 
         return self.compute()
 
-    def _get_commodity_contexts(self) -> dict[str, dict]:
+    def _get_commodity_contexts(
+        self, commodities: Iterable[str] = ()
+    ) -> dict[str, dict]:
         """Return commodity-specific flex-contexts.
 
         Supports the new format:
@@ -131,6 +191,9 @@ class MetaStorageScheduler(Scheduler):
             ]
 
         and keeps backwards compatibility with old top-level fields.
+
+        :param commodities: Commodities in use by devices, each of which gets a bare context if the flex-context lists none for it,
+                            as if the flex-context listed just {"commodity": ...} (see _bare_commodity_context).
         """
 
         commodity_contexts = {}
@@ -143,7 +206,27 @@ class MetaStorageScheduler(Scheduler):
         if "electricity" not in commodity_contexts:
             commodity_contexts["electricity"] = self.flex_context
 
+        for commodity in commodities:
+            if commodity not in commodity_contexts:
+                commodity_contexts[commodity] = self._bare_commodity_context(commodity)
+
         return commodity_contexts
+
+    def _bare_commodity_context(self, commodity: str) -> dict:
+        """Return the context of a commodity that the flex-context lists no context for.
+
+        Such a commodity has no grid connection or prices, which makes it an internal node whose devices balance each other,
+        e.g. the steam between a device turning electricity into steam and a device consuming that steam.
+        Its devices relax their constraints as a bare commodity context does by default,
+        rather than following the breach prices and relax flags at the top level of the flex-context, which concern electricity.
+        """
+        schema = CommodityFlexContextSchema()
+        context = schema.load({"commodity": commodity})
+        shared_currency_unit = self.flex_context.get("shared_currency_unit")
+        if shared_currency_unit and is_currency_unit(shared_currency_unit):
+            SharedSchema._rebase_default_context_currency(context, shared_currency_unit)
+        schema.set_default_breach_prices_where_relaxed(context)
+        return context
 
     def _prepare(self, skip_validation: bool = False) -> tuple:  # noqa: C901
         """This function prepares the required data to compute the schedule:
@@ -176,6 +259,9 @@ class MetaStorageScheduler(Scheduler):
             self.device_inventory = inventory
 
         device_models = inventory.device_flex_models
+
+        # A device opts in to the reaction rules with its flex-model field `react`.
+        self.include_reaction = any(fm.get("react") for fm in device_models)
         self._device_models = (
             device_models  # Store filtered model for later use in _build_soc_schedule
         )
@@ -321,13 +407,33 @@ class MetaStorageScheduler(Scheduler):
             # Without this, soc_at_start stays None and the scheduler applies no stock constraints,
             # so the device could discharge more energy than its store holds.
             if soc_at_start[d0] is None:
-                resolved_soc_at_start = self._resolve_stock_soc_at_start(
-                    stock_model, sensor=sensors[d0], stock_key=stock_id
-                )
+                try:
+                    resolved_soc_at_start = self._resolve_stock_soc_at_start(
+                        stock_model, sensor=sensors[d0], stock_key=stock_id
+                    )
+                except ValueError:
+                    # A stock whose devices are pinned at zero power throughout the schedule cannot change,
+                    # such as a charger without a car, so its starting stock does not matter:
+                    # it gets no stock constraints, as a device without a state of charge.
+                    if not all(
+                        self._is_pinned_idle(
+                            flex_model[d], (start, end), resolution, belief_time
+                        )
+                        for d in devices
+                    ):
+                        raise
+                    current_app.logger.info(
+                        f"No recent state of charge for stock {stock_id}, "
+                        "but its devices are pinned at zero power throughout the schedule: "
+                        "scheduling it without stock constraints."
+                    )
+                    continue
                 if resolved_soc_at_start is not None:
                     soc_at_start[d0] = resolved_soc_at_start
             soc_targets[d0] = stock_model.get("soc_targets")
             soc_min[d0] = stock_model.get("soc_min")
+            if soc_min[d0] is None and soc_at_start[d0] is not None:
+                soc_min[d0] = default_soc_min(stock_model)
             soc_max[d0] = stock_model.get("soc_max")
             soc_minima[d0] = stock_model.get("soc_minima")
             soc_maxima[d0] = stock_model.get("soc_maxima")
@@ -434,7 +540,7 @@ class MetaStorageScheduler(Scheduler):
         # `_compute_commodity_aggregate_schedules` relies on.
         commodity_to_devices = inventory.commodity_to_devices
 
-        commodity_contexts = self._get_commodity_contexts()
+        commodity_contexts = self._get_commodity_contexts(commodity_to_devices)
         price_frames_by_commodity = {}
 
         for commodity, devices in commodity_to_devices.items():
@@ -963,7 +1069,7 @@ class MetaStorageScheduler(Scheduler):
                     penalty = tiny_price_slope
                 else:
                     # Constant penalty
-                    penalty = tiny_price_slope.iloc[0][0]
+                    penalty = tiny_price_slope.iloc[0, 0]
                 commitment = StockCommitment(
                     name=f"prefer a full storage {d} sooner",
                     quantity=(soc_max[d] - soc_at_start[d])
@@ -999,6 +1105,10 @@ class MetaStorageScheduler(Scheduler):
         for d in range(num_flexible_devices):
             sensor_d = sensors[d]
             asset_d = assets[d]
+            # The context of the device's commodity, which holds the breach prices for its constraints
+            device_context = commodity_contexts.get(
+                inventory.by_index(d).commodity, self.flex_context
+            )
 
             # fetch SOC constraints from sensors
             if isinstance(soc_targets[d], (Sensor, SensorReference)):
@@ -1075,14 +1185,12 @@ class MetaStorageScheduler(Scheduler):
                 # relax-constraints injects production-breach-price. Non-zero
                 # production capacities may still be softened. See issue #2323.
                 if (
-                    self.flex_context.get("production_breach_price") is not None
+                    device_context.get("production_breach_price") is not None
                     and production_capacity[d] is not None
                     and production_capacity_d.max() > 0
                 ):
                     # production-capacity will become a soft constraint
-                    production_breach_price = self.flex_context[
-                        "production_breach_price"
-                    ]
+                    production_breach_price = device_context["production_breach_price"]
                     any_production_breach_price = (
                         get_continuous_series_sensor_or_quantity(
                             variable_quantity=production_breach_price,
@@ -1151,12 +1259,12 @@ class MetaStorageScheduler(Scheduler):
                 # even when relax-constraints injects consumption-breach-price.
                 # Non-zero consumption capacities may still be softened. See #2323.
                 if (
-                    self.flex_context.get("consumption_breach_price") is not None
+                    device_context.get("consumption_breach_price") is not None
                     and consumption_capacity[d] is not None
                     and consumption_capacity_d.max() > 0
                 ):
                     # consumption-capacity will become a soft constraint
-                    consumption_breach_price = self.flex_context[
+                    consumption_breach_price = device_context[
                         "consumption_breach_price"
                     ]
                     any_consumption_breach_price = (
@@ -1284,12 +1392,29 @@ class MetaStorageScheduler(Scheduler):
                     discharging_efficiency=discharging_efficiency[d],
                 )
 
+            # The limits as given, before relaxation turns any of them into priced commitments:
+            # a reaction must not breach a limit the plan may breach at a price, so the band narrowing sees these.
+            unrelaxed_soc_limits = (soc_targets[d], soc_maxima[d], soc_minima[d])
+
+            # The SoC breach prices of this device (those of its priority, if it names one, or else those of its commodity).
+            soc_minima_breach_price = self._soc_breach_price(
+                commodity_contexts,
+                inventory.by_index(d).commodity,
+                flex_model[d],
+                "soc_minima_breach_price",
+            )
+            soc_maxima_breach_price = self._soc_breach_price(
+                commodity_contexts,
+                inventory.by_index(d).commodity,
+                flex_model[d],
+                "soc_maxima_breach_price",
+            )
+
             if (
-                self.flex_context.get("soc_minima_breach_price") is not None
+                soc_minima_breach_price is not None
                 and soc_minima[d] is not None
                 and self._soc_relaxation_applies_to(device_stock_key.get(d), sensor_d)
             ):
-                soc_minima_breach_price = self.flex_context["soc_minima_breach_price"]
                 any_soc_minima_breach_price = get_continuous_series_sensor_or_quantity(
                     variable_quantity=soc_minima_breach_price,
                     unit=self.flex_context["shared_currency_unit"] + "/MWh",
@@ -1352,11 +1477,10 @@ class MetaStorageScheduler(Scheduler):
                 soc_minima[d] = None
 
             if (
-                self.flex_context.get("soc_maxima_breach_price") is not None
+                soc_maxima_breach_price is not None
                 and soc_maxima[d] is not None
                 and self._soc_relaxation_applies_to(device_stock_key.get(d), sensor_d)
             ):
-                soc_maxima_breach_price = self.flex_context["soc_maxima_breach_price"]
                 any_soc_maxima_breach_price = get_continuous_series_sensor_or_quantity(
                     variable_quantity=soc_maxima_breach_price,
                     unit=self.flex_context["shared_currency_unit"] + "/MWh",
@@ -1424,14 +1548,12 @@ class MetaStorageScheduler(Scheduler):
             # prices are available, which is the case whenever SoC relaxation is on, since
             # the two default prices are filled in as a pair.
             if (
-                self.flex_context.get("soc_minima_breach_price") is not None
-                and self.flex_context.get("soc_maxima_breach_price") is not None
+                soc_minima_breach_price is not None
+                and soc_maxima_breach_price is not None
                 and soc_targets[d] is not None
                 and soc_at_start[d] is not None
                 and self._soc_relaxation_applies_to(device_stock_key.get(d), sensor_d)
             ):
-                soc_minima_breach_price = self.flex_context["soc_minima_breach_price"]
-                soc_maxima_breach_price = self.flex_context["soc_maxima_breach_price"]
                 any_soc_target_shortage_price = (
                     get_continuous_series_sensor_or_quantity(
                         variable_quantity=soc_minima_breach_price,
@@ -1540,6 +1662,17 @@ class MetaStorageScheduler(Scheduler):
                 )
                 for column in ("equals", "min", "max"):
                     device_constraints[d][column] = storage_constraints[column]
+                device_constraints[d].attrs["reaction_stock_limits"] = (
+                    add_storage_constraints(
+                        start,
+                        end,
+                        resolution,
+                        soc_at_start[d],
+                        *unrelaxed_soc_limits,
+                        soc_max[d],
+                        soc_min[d],
+                    )[["equals", "min", "max"]]
+                )
             else:
                 # No need to validate non-existing storage constraints for this device.
                 # Only skip them for this device; other devices must still be validated.
@@ -1574,8 +1707,32 @@ class MetaStorageScheduler(Scheduler):
             if len(all_stock_delta) > 0:
                 all_stock_delta = pd.concat(all_stock_delta, axis=1)
 
-                device_constraints[d]["stock delta"] = all_stock_delta.sum(1)
+                device_constraints[d]["stock delta"] = all_stock_delta.sum(axis=1)
                 device_constraints[d]["stock delta"] *= timedelta(hours=1) / resolution
+
+            # Let the scheduler leave part of a forecast soc-usage or soc-gain unapplied, at a price,
+            # rather than fail when the forecast outruns what the device can deliver.
+            soc_delta_breach_price = self._soc_breach_price(
+                commodity_contexts,
+                inventory.by_index(d).commodity,
+                flex_model[d],
+                "soc_delta_breach_price",
+            )
+            if (
+                soc_delta_breach_price is not None
+                and (soc_gain[d] is not None or soc_usage[d] is not None)
+                and self._soc_relaxation_applies_to(device_stock_key.get(d), sensor_d)
+            ):
+                device_constraints[d]["stock delta breach price"] = (
+                    get_continuous_series_sensor_or_quantity(
+                        variable_quantity=soc_delta_breach_price,
+                        unit=self.flex_context["shared_currency_unit"] + "/MWh",
+                        query_window=(start, end),
+                        resolution=resolution,
+                        beliefs_before=belief_time,
+                        fill_sides=True,
+                    )
+                )
 
             device_constraints[d]["derivative down efficiency"] = (
                 discharging_efficiency[d]
@@ -1684,10 +1841,23 @@ class MetaStorageScheduler(Scheduler):
                 )
                 device_constraints[d0]["stock delta"] = combined_delta
 
+                # The combined stock delta can be left partly unapplied if any of its contributions could be, at the highest of their prices.
+                breach_prices = [
+                    device_constraints[d]["stock delta breach price"]
+                    for d in devices
+                    if "stock delta breach price" in device_constraints[d].columns
+                ]
+                if breach_prices:
+                    device_constraints[d0]["stock delta breach price"] = pd.concat(
+                        breach_prices, axis=1
+                    ).max(axis=1)
+
                 # Secondary devices: zero out stock_delta (it's now in primary) but keep power contribution
                 for d in devices[1:]:
                     # Zero out stock_delta since it's now in primary device's combined_delta
                     device_constraints[d]["stock delta"] = 0
+                    if "stock delta breach price" in device_constraints[d].columns:
+                        device_constraints[d]["stock delta breach price"] = np.nan
 
                     # disable stock bounds for secondary devices
                     device_constraints[d]["equals"] = np.nan
@@ -1953,6 +2123,7 @@ class MetaStorageScheduler(Scheduler):
         self.device_inventory = DeviceInventory.from_flex_config(
             self.flex_model, self.flex_context, sensor=self.sensor
         )
+        self._validate_priorities()
 
     def _deserialize_flex_context(self):
         if isinstance(self.flex_context, dict):
@@ -1999,6 +2170,15 @@ class MetaStorageScheduler(Scheduler):
                 shared_currency_unit = default_currency_contexts[0][
                     "shared_currency_unit"
                 ]
+
+            # Each commodity context gets the default breach prices of the constraints it asks to relax, like it does in FlexContextSchema.check_prices.
+            # (A scheduler normally reaches this branch only if it skips collect_flex_config, which turns a list into a dict.)
+            schema = CommodityFlexContextSchema()
+            for commodity_flex_context in self.flex_context:
+                if is_currency_unit(commodity_flex_context["shared_currency_unit"]):
+                    schema.set_default_breach_prices_where_relaxed(
+                        commodity_flex_context
+                    )
 
             # Nest the flex-contexts per commodity under the commodity_contexts field
             self.flex_context = dict(
@@ -2112,24 +2292,30 @@ class MetaStorageScheduler(Scheduler):
     def _soc_relaxation_user_enabled(self) -> bool:
         """Whether the user's own (serialized) flex-context already softens SoC constraints.
 
-        That is the case when any context defines a SoC breach price explicitly,
+        That is the case when any context defines a SoC breach price explicitly (also for one of its ``priorities``),
         sets ``relax-soc-constraints`` to ``True``, or leaves relaxation to the
         general ``relax-constraints`` flag (which defaults to ``True``).
+        The top level only counts as a context when it serves as the electricity context,
+        i.e. when no electricity context is listed (see `merge_flex_contexts`).
         """
         if isinstance(self.flex_context, dict):
-            contexts = [self.flex_context] + list(
-                self.flex_context.get("commodities", [])
-            )
+            contexts = list(self.flex_context.get("commodities") or [])
+            if not any(
+                context.get("commodity", "electricity") == "electricity"
+                for context in contexts
+            ):
+                contexts.insert(0, self.flex_context)
         elif isinstance(self.flex_context, list):
             contexts = self.flex_context
         else:
             return True
         for context in contexts:
-            if (
-                context.get("soc-minima-breach-price") is not None
-                or context.get("soc-maxima-breach-price") is not None
-            ):
-                return True
+            for priced in [context, *(context.get("priorities") or [])]:
+                if (
+                    priced.get("soc-minima-breach-price") is not None
+                    or priced.get("soc-maxima-breach-price") is not None
+                ):
+                    return True
             if context.get("relax-soc-constraints") is True:
                 return True
             if context.get("relax-soc-constraints") is None and context.get(
@@ -2137,6 +2323,65 @@ class MetaStorageScheduler(Scheduler):
             ):
                 return True
         return False
+
+    def _soc_breach_price(
+        self,
+        commodity_contexts: dict[str, dict],
+        commodity: str,
+        flex_model_d: dict,
+        field: str,
+    ):
+        """Look up a SoC breach price for a device, in the context of its commodity.
+
+        In order of precedence, the price comes from:
+
+        1. the device's priority, if its flex-model names one, and the ``priorities`` of the device's commodity context set the price for it,
+        2. the device's commodity context, which also holds the default breach prices, unless it keeps its SoC constraints hard.
+
+        :param commodity_contexts:  The commodity contexts, as returned by `_get_commodity_contexts`.
+        :param commodity:           The commodity of the device.
+        :param flex_model_d:        The flex-model of the device.
+        :param field:               One of "soc_minima_breach_price", "soc_maxima_breach_price" and "soc_delta_breach_price".
+        :returns:                   The breach price, or None if the SoC constraints stay hard.
+        """
+        commodity_context = commodity_contexts.get(commodity, self.flex_context)
+        priority = flex_model_d.get("priority")
+        if priority is not None:
+            for priority_context in commodity_context.get("priorities", []) or []:
+                if priority_context["priority"] != priority:
+                    continue
+                if priority_context.get(field) is not None:
+                    return priority_context[field]
+                break
+        return commodity_context.get(field)
+
+    def _validate_priorities(self):
+        """Check that each priority named in the flex-model is listed in the ``priorities`` of the device's commodity context.
+
+        A misspelled priority would otherwise silently fall back to the breach prices of the commodity context.
+        """
+        commodity_contexts = self._get_commodity_contexts()
+        for device in self.device_inventory.devices:
+            priority = (device.flex_model or {}).get("priority")
+            if priority is None:
+                continue
+            known_priorities = {
+                priority_context["priority"]
+                for priority_context in commodity_contexts.get(
+                    device.commodity, {}
+                ).get("priorities", [])
+                or []
+            }
+            if priority not in known_priorities:
+                listed = (
+                    f"Listed priorities: {sorted(known_priorities)}."
+                    if known_priorities
+                    else "It lists no `priorities`."
+                )
+                raise ValidationError(
+                    f"The flex-model names priority '{priority}', which is not listed in the `priorities` of the flex-context for {device.commodity}. {listed}",
+                    field_name="priority",
+                )
 
     def _soc_relaxation_applies_to(
         self, stock_key, sensor_d: Sensor | None = None
@@ -2223,7 +2468,7 @@ class MetaStorageScheduler(Scheduler):
         self.soc_at_start_datetimes[stock_key] = soc_datetime
 
     def _get_soc_lookup_radius(
-        self, sensor: Sensor | None = None, slack_steps: int = 4
+        self, sensor: Sensor | None = None, slack_steps: int = SOC_LOOKUP_STEPS
     ) -> timedelta:
         """Return the half-width of the SoC lookup interval.
 
@@ -2234,8 +2479,7 @@ class MetaStorageScheduler(Scheduler):
         resolution yields a 1-hour lookup radius.
 
         :param sensor:      Optional sensor whose resolution should be used.
-        :param slack_steps: Number of resolution steps accepted on either side of
-                            the schedule start.
+        :param slack_steps: Number of resolution steps accepted on either side of the schedule start.
         :returns:           Half-width of the SoC lookup interval.
         """
         resolution = self.resolution
@@ -2243,7 +2487,7 @@ class MetaStorageScheduler(Scheduler):
             resolution = sensor.event_resolution
         if resolution is None:
             resolution = self.default_resolution
-        return slack_steps * resolution
+        return soc_lookup_radius(resolution, slack_steps)
 
     def _get_soc_capacity_for_percent_conversion(
         self, flex_model: dict, sensor: Sensor | None = None
@@ -2324,37 +2568,28 @@ class MetaStorageScheduler(Scheduler):
             soc_sensor = state_of_charge_sensor
 
         lookup_radius = self._get_soc_lookup_radius(sensor)
-        beliefs = soc_sensor.search_beliefs(
-            event_starts_after=self.start - lookup_radius,
-            event_ends_before=self.start + lookup_radius,
-            one_deterministic_belief_per_event=True,
+        nearest_belief = nearest_soc_belief(
+            soc_sensor,
+            self.start,
+            lookup_radius,
             source_types=source_types,
             exclude_source_types=exclude_source_types,
             source=sources,
             source_account_ids=source_account_ids,
         )
-        if beliefs.empty:
+        if nearest_belief is None:
             raise ValueError(
                 f"No recent state-of-charge value found for sensor {soc_sensor.id} "
                 f"within {lookup_radius} of schedule start {self.start.isoformat()}."
             )
 
-        beliefs_df = beliefs.reset_index()
+        value = nearest_belief["event_value"]
         if isinstance(state_of_charge_sensor, SensorReference):
-            beliefs_df["event_value"] = state_of_charge_sensor.apply_bounds(
-                beliefs_df["event_value"].to_numpy()
-            )
-        beliefs_df["time_distance"] = (
-            beliefs_df["event_start"] - pd.Timestamp(self.start)
-        ).abs()
-        nearest_beliefs = beliefs_df[
-            beliefs_df["time_distance"] == beliefs_df["time_distance"].min()
-        ]
-        nearest_belief = nearest_beliefs.loc[nearest_beliefs["event_start"].idxmax()]
+            value = state_of_charge_sensor.apply_bounds(np.array([value]))[0]
         self._record_soc_at_start_datetime(soc_sensor.id, nearest_belief["event_start"])
 
         return self._convert_soc_value_to_mwh(
-            value=nearest_belief["event_value"],
+            value=value,
             from_unit=soc_sensor.unit,
             flex_model=flex_model,
             sensor=sensor,
@@ -2544,10 +2779,28 @@ class MetaStorageScheduler(Scheduler):
             sensor = self.sensor
 
         if not self.has_soc_at_start_in(flex_model) and "state-of-charge" in flex_model:
-            flex_model["soc-at-start"] = (
-                str(self._resolve_soc_at_start_from_state_of_charge(flex_model, sensor))
-                + "MWh"
-            )
+            try:
+                flex_model["soc-at-start"] = (
+                    str(
+                        self._resolve_soc_at_start_from_state_of_charge(
+                            flex_model, sensor
+                        )
+                    )
+                    + "MWh"
+                )
+            except ValueError:
+                # A device pinned at zero power throughout the schedule cannot change its stock, such as a charger without a car,
+                # so its starting stock does not matter: it gets no stock constraints, as a device without a state of charge.
+                if not self._is_pinned_idle_in_raw(flex_model, sensor):
+                    raise
+                current_app.logger.info(
+                    f"No recent state of charge for sensor {sensor.id if sensor else None}, "
+                    "but the device is pinned at zero power throughout the schedule: "
+                    "scheduling it without stock constraints."
+                )
+                for field in _SOC_CONSTRAINT_FIELDS:
+                    flex_model.pop(field, None)
+                return flex_model
 
         if not self.has_soc_at_start_in(flex_model) and _has_absolute_soc_constraints(
             flex_model
@@ -2641,6 +2894,68 @@ class MetaStorageScheduler(Scheduler):
                 f"Power capacity on asset {asset.id} is not defined in the flex-model."
             )
         return power_capacities
+
+    @staticmethod
+    def _is_pinned_idle(
+        flex_model_d: dict,
+        query_window: tuple[datetime, datetime],
+        resolution: timedelta,
+        belief_time: datetime | None = None,
+    ) -> bool:
+        """Return whether a device's power is pinned at zero throughout the schedule.
+
+        That is, its power capacity is given and zero over the whole window,
+        or its consumption capacity and its production capacity are both given, and zero over the whole window.
+        A capacity that is missing, unknown somewhere, or above zero anywhere leaves the device able to move power.
+
+        :param flex_model_d: The device's deserialized flex-model entry.
+        :param query_window: The schedule's start and end.
+        :param resolution:   The schedule's resolution.
+        :param belief_time:  The schedule's belief time, for capacities given as sensors.
+        """
+
+        def is_zero_throughout(capacity) -> bool:
+            if capacity is None:
+                return False
+            series = get_continuous_series_sensor_or_quantity(
+                variable_quantity=capacity,
+                unit="MW",
+                query_window=query_window,
+                resolution=resolution,
+                beliefs_before=belief_time,
+            )
+            return not (
+                series.empty or series.isna().any() or (series.abs() > 1e-9).any()
+            )
+
+        if is_zero_throughout(flex_model_d.get("power_capacity_in_mw")):
+            return True
+        return all(
+            is_zero_throughout(flex_model_d.get(field))
+            for field in ("consumption_capacity", "production_capacity")
+        )
+
+    def _is_pinned_idle_in_raw(
+        self, flex_model: dict, sensor: Sensor | None = None
+    ) -> bool:
+        """Return whether a device's power is pinned at zero throughout the schedule, for a flex-model not yet deserialized (see :meth:`_is_pinned_idle`)."""
+        if sensor is None:
+            sensor = self.sensor
+        schema = StorageFlexModelSchema(start=self.start, sensor=sensor)
+        deserialized = {}
+        for field, data_key in (
+            ("power_capacity_in_mw", "power-capacity"),
+            ("consumption_capacity", "consumption-capacity"),
+            ("production_capacity", "production-capacity"),
+        ):
+            if flex_model.get(data_key) is not None:
+                deserialized[field] = schema.fields[field].deserialize(
+                    flex_model[data_key], data_key, flex_model
+                )
+        resolution = self.resolution or (sensor.event_resolution if sensor else None)
+        return self._is_pinned_idle(
+            deserialized, (self.start, self.end), resolution, self.belief_time
+        )
 
     @staticmethod
     def _default_missing_directional_capacity_to_zero(flex_model_d: dict) -> None:
@@ -2740,8 +3055,58 @@ class MetaStorageScheduler(Scheduler):
 
 
 class StorageScheduler(MetaStorageScheduler):
-    __version__ = "9"
+    __version__ = "10"
     __author__ = "Seita"
+
+    @staticmethod
+    def _apply_stock_delta_slack(
+        device_constraints: list[pd.DataFrame],
+        model,
+        sensors: list,
+        resolution: timedelta,
+        currency_unit: str,
+    ) -> list[pd.DataFrame]:
+        """Take the part of each device's stock delta that the plan leaves unapplied out of its stock delta.
+
+        The state-of-charge schedule is then built from the stock delta the plan actually applies,
+        so it shows the stock the plan expects, rather than a stock that crosses ``soc-min`` or ``soc-max``.
+        The device constraints are copied where they change, so the originals are left as they were.
+        A warning states how much forecast usage and gain the plan left out, per device, and at what price.
+        It states what was left out, not why:
+        usually, the forecast outruns what the device can deliver,
+        but a ``soc-delta-breach-price`` set below the energy prices also makes leaving the forecast out the cheaper option.
+        """
+        slack_devices = list(getattr(model, "sd", []))
+        if not slack_devices:
+            return device_constraints
+        device_constraints = list(device_constraints)
+        for d in slack_devices:
+            slack = pd.Series(
+                [model.stock_delta_slack[d, j].value or 0 for j in model.j],
+                index=device_constraints[d].index,
+            )
+            # The slack is in MW per time step, like the stock delta, so its energy is the slack times the resolution.
+            energy = slack * (resolution / timedelta(hours=1))
+            usage_left_out = float(energy[energy > 0].sum())
+            # abs() rather than a minus sign, so that no gain left out reads as 0, not -0
+            gain_left_out = abs(float(energy[energy < 0].sum()))
+            if usage_left_out <= 0 and gain_left_out <= 0:
+                continue
+            # The price at which the plan left the most out (the price the solver sees is discounted slightly over time, as a tie-break).
+            price = device_constraints[d]["stock delta breach price"][
+                slack.abs().idxmax()
+            ]
+            device_constraints[d] = device_constraints[d].copy()
+            device_constraints[d]["stock delta"] = (
+                device_constraints[d]["stock delta"] + slack
+            )
+            device = sensors[d] if d < len(sensors) and sensors[d] is not None else d
+            current_app.logger.warning(
+                f"The schedule for device {device} leaves {usage_left_out:.6g} MWh of forecast soc-usage unserved and {gain_left_out:.6g} MWh of forecast soc-gain unabsorbed,"
+                f" at a soc-delta-breach-price of {price:.6g} {currency_unit}/MWh."
+                " The state-of-charge schedule reflects this."
+            )
+        return device_constraints
 
     @staticmethod
     def _build_soc_schedule(  # noqa: C901
@@ -2758,8 +3123,12 @@ class StorageScheduler(MetaStorageScheduler):
         - original logic: one device per stock group
         - local/shared-stock logic: multiple devices contribute to one shared stock
 
-        For shared stock groups, each device contribution is integrated separately with
-        its own efficiencies and stock delta, then summed on top of the shared initial stock.
+        For shared stock groups, each device contribution is integrated separately with its own conversion efficiencies and stock delta,
+        then summed.
+        The shared initial stock is integrated along with the first device's contribution,
+        so that the storage losses apply to it, too.
+        All contributions use the group's storage efficiency, taken from its first device,
+        just like the solver does (see ``group_stock_balance``).
 
         Also computes the MWh SoC for devices that have ``soc-minima`` or ``soc-maxima`` constraints
         (even without a state-of-charge sensor) so that unresolved targets can be checked later.
@@ -2807,11 +3176,19 @@ class StorageScheduler(MetaStorageScheduler):
             if len(devices) > 1:
                 soc_contributions = []
                 reference_index = None
+                # The storage losses apply to the shared stock as a whole, including its initial stock.
+                # Integration being linear in the initial stock and the stock changes,
+                # integrating the initial stock along with one contribution only,
+                # and using one storage efficiency for all contributions,
+                # gives the same stock as the solver's recursion over the group.
+                storage_efficiency = (
+                    device_constraints[d0]["efficiency"].astype(float).fillna(1)
+                )
 
                 for d in devices:
                     contribution = integrate_time_series(
                         series=ems_schedule[d],
-                        initial_stock=0,
+                        initial_stock=soc_at_start[d0] if d == d0 else 0,
                         stock_delta=device_constraints[d]["stock delta"]
                         * resolution
                         / timedelta(hours=1),
@@ -2819,20 +3196,16 @@ class StorageScheduler(MetaStorageScheduler):
                         down_efficiency=device_constraints[d][
                             "derivative down efficiency"
                         ],
-                        storage_efficiency=device_constraints[d]["efficiency"]
-                        .astype(float)
-                        .fillna(1),
+                        storage_efficiency=storage_efficiency,
                     )
                     soc_contributions.append(contribution)
 
                     if reference_index is None:
                         reference_index = contribution.index
 
-                initial_stock = soc_at_start[d0]
                 soc_mwh = pd.Series(
                     [
-                        initial_stock
-                        + sum(contrib.iloc[i] for contrib in soc_contributions)
+                        sum(contrib.iloc[i] for contrib in soc_contributions)
                         for i in range(len(soc_contributions[0]))
                     ],
                     index=reference_index,
@@ -3302,7 +3675,7 @@ class StorageScheduler(MetaStorageScheduler):
         commodity_to_devices = self._reconstruct_commodity_to_devices()
 
         # Get commodity contexts (handles backwards compatibility)
-        commodity_contexts = self._get_commodity_contexts()
+        commodity_contexts = self._get_commodity_contexts(commodity_to_devices)
 
         # Process each commodity
         for commodity, devices in commodity_to_devices.items():
@@ -3435,7 +3808,805 @@ class StorageScheduler(MetaStorageScheduler):
             )
         return group_output_schedules
 
-    def compute(self, skip_validation: bool = False) -> SchedulerOutputType:
+    @staticmethod
+    def _flow_to_stock_change(
+        power: np.ndarray, eta_up: np.ndarray, eta_down: np.ndarray
+    ) -> np.ndarray:
+        """Map device power (MW, consumption positive) to a per-slot stock change.
+
+        Applies the charging efficiency to consumed flows and the (inverse)
+        discharging efficiency to produced flows, mirroring the LP's stock accounting.
+        """
+        return np.clip(power, 0, None) * eta_up + np.clip(power, None, 0) / eta_down
+
+    def _stock_reachability_band(
+        self,
+        d: int,
+        ems_schedule: list[pd.Series],
+        device_constraints: list[pd.DataFrame],
+        initial_stock: list[float],
+        power_lo: np.ndarray,
+        power_hi: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Per-slot power bounds for device ``d`` such that its stock constraints stay reachable.
+
+        One-slot deviation analysis: for each slot t we assume the device deviates from its planned power only in slot t,
+        after which it may re-plan freely within its own per-slot power band (``power_lo``/``power_hi``).
+        The stock reached at the end of slot t must lie in the backward-propagated "safe set",
+        from which all remaining stock minima, maxima and targets (of the device's stock group) remain reachable.
+        Sustained (multi-slot) simultaneous deviations of several devices may still need tighter bounds;
+        deriving those is left for a later revision (e.g. via extra LP solves).
+
+        Stock bounds live on the first device of the device's stock group; deviations of any group member move the shared stock.
+        Other group members are held to their planned schedules.
+
+        Storage-efficiency decay is propagated consistently with ``apply_stock_changes_and_losses`` (``how="linear"``).
+
+        :returns: (lo, hi) arrays of power bounds in MW (may be ±inf where unconstrained).
+        """
+        n = len(ems_schedule[d])
+
+        # Find the stock group of this device (default: the device by itself).
+        group_devices = [d]
+        for devices in (self.stock_groups or {}).values():
+            if d in devices:
+                group_devices = list(devices)
+                break
+        d0 = group_devices[0]
+        dcg = device_constraints[d0]
+        # Soft limits narrow the band like hard ones (see `reaction_stock_limits` in `_prepare`).
+        limits = dcg.attrs.get("reaction_stock_limits", dcg)
+
+        # Effective per-slot stock bounds, replicating the LP's device_max_select /
+        # device_min_select logic (soc-targets clamp the min/max bounds).
+        smax = limits["max"].astype(float).to_numpy()
+        smin = limits["min"].astype(float).to_numpy()
+        seq = limits["equals"].astype(float).to_numpy()
+        seq_max = np.where(np.isnan(seq), np.nan, np.fmax(seq, smin))
+        seq_min = np.where(np.isnan(seq), np.nan, np.fmin(seq, smax))
+        eff_max = np.where(
+            np.isnan(smax) & np.isnan(seq), np.inf, np.fmin(smax, seq_max)
+        )
+        eff_min = np.where(
+            np.isnan(smin) & np.isnan(seq), -np.inf, np.fmax(smin, seq_min)
+        )
+
+        initial = initial_stock[d0]
+        # Absolute stock bounds (the LP bounds the stock change relative to the initial
+        # stock; stock units are such that x MW sustained for one slot changes the
+        # stock by x units).
+        b_min = initial + eff_min
+        b_max = initial + eff_max
+
+        effs = dcg["efficiency"].astype(float).fillna(1).to_numpy()
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ceff = np.where(effs == 1, 1.0, (effs - 1) / np.log(effs))
+
+        eta_up_d = (
+            device_constraints[d]["derivative up efficiency"]
+            .astype(float)
+            .fillna(1)
+            .to_numpy()
+        )
+        eta_down_d = (
+            device_constraints[d]["derivative down efficiency"]
+            .astype(float)
+            .fillna(1)
+            .to_numpy()
+        )
+
+        # Per-slot stock-change contributions of everything except device d's power:
+        # the planned flows of the other group members, plus all stock deltas.
+        other = np.zeros(n)
+        for k in group_devices:
+            other += (
+                device_constraints[k]["stock delta"].astype(float).fillna(0).to_numpy()
+            )
+            if k == d:
+                continue
+            other += self._flow_to_stock_change(
+                ems_schedule[k].to_numpy(dtype=float),
+                device_constraints[k]["derivative up efficiency"]
+                .astype(float)
+                .fillna(1)
+                .to_numpy(),
+                device_constraints[k]["derivative down efficiency"]
+                .astype(float)
+                .fillna(1)
+                .to_numpy(),
+            )
+
+        # Device d's stock-change range in a continuation slot, given its power band.
+        with np.errstate(invalid="ignore"):
+            change_min = (
+                self._flow_to_stock_change(power_lo, eta_up_d, eta_down_d) + other
+            )
+            change_max = (
+                self._flow_to_stock_change(power_hi, eta_up_d, eta_down_d) + other
+            )
+
+        # Planned absolute stock trajectory of the group.
+        planned_changes = other + self._flow_to_stock_change(
+            ems_schedule[d].to_numpy(dtype=float), eta_up_d, eta_down_d
+        )
+        stocks = apply_stock_changes_and_losses(
+            initial, list(planned_changes), list(effs)
+        )
+        planned_stock = np.array(stocks[1:])  # stock at the end of each slot
+
+        # Backward-propagate safe stock intervals A_k (stock at the end of slot k from
+        # which all remaining stock constraints can still be met):
+        #   A_{n-1} = [b_min, b_max]_{n-1}
+        #   A_k = [b_min, b_max]_k ∩ preimage of A_{k+1} under one continuation step,
+        # where a step maps stock T to T * eff + change * c(eff), change in
+        # [change_min, change_max].
+        a_min = np.empty(n)
+        a_max = np.empty(n)
+        a_min[n - 1] = b_min[n - 1]
+        a_max[n - 1] = b_max[n - 1]
+        for k in range(n - 2, -1, -1):
+            a_min[k] = max(
+                b_min[k], (a_min[k + 1] - change_max[k + 1] * ceff[k + 1]) / effs[k + 1]
+            )
+            a_max[k] = min(
+                b_max[k], (a_max[k + 1] - change_min[k + 1] * ceff[k + 1]) / effs[k + 1]
+            )
+
+        # For a deviation x in slot t, the stock at the end of slot t is
+        # T_{t-1} * eff_t + (f(x) + other_t) * c(eff_t), which must lie in A_t.
+        previous_stock = np.concatenate([[initial], planned_stock[:-1]])
+        with np.errstate(invalid="ignore"):
+            y_max = (a_max - previous_stock * effs) / ceff - other
+            y_min = (a_min - previous_stock * effs) / ceff - other
+
+        # Invert the piecewise-linear flow-to-stock map to obtain power bounds.
+        hi = np.where(y_max >= 0, y_max / eta_up_d, y_max * eta_down_d)
+        lo = np.where(y_min >= 0, y_min / eta_up_d, y_min * eta_down_d)
+        return lo, hi
+
+    @staticmethod
+    def _direction_bounds(
+        p: float, directions: set[str], tolerance: float
+    ) -> tuple[float, float]:
+        """The power bounds a device may move within, given its planned power ``p`` and the directions it can respond in.
+
+        ``consumption-up`` and ``production-down`` open the range above ``p``, each on its own half-axis,
+        and ``consumption-down`` and ``production-up`` open the range below ``p``.
+        """
+        lo_dir, hi_dir = p, p
+        if p > tolerance:
+            if "consumption-down" in directions:
+                lo_dir = -np.inf if "production-up" in directions else 0.0
+            if "consumption-up" in directions:
+                hi_dir = np.inf
+        elif p < -tolerance:
+            if "production-down" in directions:
+                hi_dir = np.inf if "consumption-up" in directions else 0.0
+            if "production-up" in directions:
+                lo_dir = -np.inf
+        else:
+            if "consumption-up" in directions:
+                hi_dir = np.inf
+            if "production-up" in directions:
+                lo_dir = -np.inf
+        return lo_dir, hi_dir
+
+    @staticmethod
+    def _cut_to_directions(
+        ranges: list[tuple[float, float]],
+        p: float,
+        directions: set[str],
+        tolerance: float,
+    ) -> list[tuple[float, float]]:
+        """Cut power ranges to the directions a device may move in from its planned power ``p`` (see :meth:`_direction_bounds`).
+
+        Ranges left empty by the cut are dropped; a range holding ``p`` keeps holding it.
+        """
+        lo_dir, hi_dir = StorageScheduler._direction_bounds(p, directions, tolerance)
+        cut_ranges = [
+            (max(range_lo, lo_dir), min(range_hi, hi_dir))
+            for range_lo, range_hi in ranges
+        ]
+        return [
+            (range_lo, range_hi)
+            for range_lo, range_hi in cut_ranges
+            if range_lo <= range_hi + tolerance
+        ]
+
+    @staticmethod
+    def _response_band(
+        p: float,
+        lo: float,
+        hi: float,
+        modes: list[tuple[float, float]] | None,
+        directions: set[str],
+        tolerance: float,
+    ) -> list[tuple[float, float]]:
+        """The power ranges a device may move within during one slot, given its planned power ``p``.
+
+        Starts from the device's own bounds ``[lo, hi]`` (MW, consumption positive),
+        cut to the directions the device can respond in (see :meth:`_direction_bounds`).
+        The result is then split by the device's operation modes, so that no range spans a hole between two modes.
+        The range holding ``p`` is widened to include ``p`` exactly, against numerical noise in the plan.
+
+        :returns: A sorted list of disjoint (min, max) ranges, one of which contains ``p``.
+        """
+        candidate_ranges = [(lo, hi)]
+        if modes:
+            candidate_ranges = [
+                (max(mode_lo, lo), min(mode_hi, hi)) for mode_lo, mode_hi in modes
+            ]
+        ranges = sorted(
+            StorageScheduler._cut_to_directions(
+                candidate_ranges, p, directions, tolerance
+            )
+        )
+        # Make sure one range holds the planned power, widening the nearest one if the plan sits just outside it.
+        if not any(
+            range_lo - tolerance <= p <= range_hi + tolerance
+            for range_lo, range_hi in ranges
+        ):
+            if not ranges:
+                ranges = [(p, p)]
+            else:
+                nearest = min(
+                    range(len(ranges)),
+                    key=lambda i: min(abs(p - ranges[i][0]), abs(p - ranges[i][1])),
+                )
+                ranges[nearest] = (
+                    min(ranges[nearest][0], p),
+                    max(ranges[nearest][1], p),
+                )
+        ranges = [
+            (
+                (min(range_lo, p), max(range_hi, p))
+                if range_lo - tolerance <= p <= range_hi + tolerance
+                else (range_lo, range_hi)
+            )
+            for range_lo, range_hi in ranges
+        ]
+        # Merge ranges that touch, such as an off mode and a mode starting at zero.
+        merged: list[tuple[float, float]] = []
+        for range_lo, range_hi in ranges:
+            if merged and range_lo <= merged[-1][1] + tolerance:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], range_hi))
+            else:
+                merged.append((range_lo, range_hi))
+        return merged
+
+    @staticmethod
+    def _mode_shaped_miss(
+        ranges: list[tuple[float, float]],
+        balancing_power: float,
+        plan: float,
+        tolerance: float,
+    ) -> bool:
+        """Whether a plan misses the balancing power only because the device's modes leave a gap there.
+
+        That is the case when the power that would balance the connection lies strictly inside a gap between two ranges,
+        and the plan sits at an edge of that gap (the planner's nearest feasible point).
+        """
+        for (_, previous_hi), (next_lo, _) in zip(ranges, ranges[1:]):
+            if previous_hi + tolerance < balancing_power < next_lo - tolerance and (
+                abs(plan - previous_hi) <= tolerance or abs(plan - next_lo) <= tolerance
+            ):
+                return True
+        return False
+
+    def _device_band_ranges(
+        self,
+        d: int,
+        ems_schedule: list[pd.Series],
+        device_constraints: list[pd.DataFrame],
+        initial_stock: list[float],
+        directions: set[str],
+        tolerance: float,
+    ) -> tuple[list[list[tuple[float, float]]], list[list[tuple[float, float]]]]:
+        """Per slot, all the ranges device ``d`` may move within, with and without the stock narrowing.
+
+        Both start from the device's own bounds, cut to its reaction directions and split by its operation modes (see :meth:`_response_band`);
+        the first list is also narrowed so that the stock constraints stay reachable (see :meth:`_stock_reachability_band`),
+        the second says how far the device could reach regardless of its stock.
+        """
+        p = ems_schedule[d].to_numpy(dtype=float)
+        dc = device_constraints[d]
+
+        # The device's own power bounds.
+        dmax = dc["derivative max"].astype(float).to_numpy()
+        dmin = dc["derivative min"].astype(float).to_numpy()
+        deq = dc["derivative equals"].astype(float).to_numpy()
+        hi = np.where(np.isnan(dmax), np.inf, dmax)
+        lo = np.where(np.isnan(dmin), -np.inf, dmin)
+        hi = np.where(np.isnan(deq), hi, np.fmin(hi, deq))
+        lo = np.where(np.isnan(deq), lo, np.fmax(lo, deq))
+        # Guarantee the planned power lies within the bounds, despite numerical noise.
+        hi_reach = np.fmax(hi, p)
+        lo_reach = np.fmin(lo, p)
+
+        # Stock reachability under a one-slot deviation, with the device's own bounds as its re-planning room.
+        lo_s, hi_s = self._stock_reachability_band(
+            d, ems_schedule, device_constraints, initial_stock, lo, hi
+        )
+        hi = np.fmax(np.fmin(hi, hi_s), p)
+        lo = np.fmin(np.fmax(lo, lo_s), p)
+
+        modes = dc.attrs.get("operation_modes")
+
+        def ranges(
+            lower: np.ndarray, upper: np.ndarray
+        ) -> list[list[tuple[float, float]]]:
+            return [
+                self._response_band(
+                    float(p[t]),
+                    float(lower[t]),
+                    float(upper[t]),
+                    modes,
+                    directions,
+                    tolerance,
+                )
+                for t in range(len(p))
+            ]
+
+        return ranges(lo, hi), ranges(lo_reach, hi_reach)
+
+    def _intended_connection_power(
+        self,
+        commodity_to_devices: dict[str, list[int]],
+        ems_schedule: list[pd.Series],
+        ems_constraints: list[pd.DataFrame],
+        commitments: list,
+        tolerance: float,
+        room: dict[str, tuple[np.ndarray, np.ndarray]] | None = None,
+    ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+        """Per commodity and slot, the connection powers at which the plan sits on a price kink, NaN where it does not.
+
+        Two kinks are returned: the price kink at zero, where the production price is below the consumption price or at or below zero,
+        and the capacity kink, where the plan sits at the site capacity (within the float tolerance).
+        A site capacity is a kink whether it is hard or breach-priced (soft), since the cost jumps by the breach price where the connection crosses it.
+        Where the plan breaches a soft capacity on purpose, it is not at that capacity kink:
+        the cost of the connection beyond it rises linearly (by the energy and breach prices), so the plan's own trade-off holds there.
+        Only the window's largest breach is priced once more (the "any breach" price, per group of slots with the same capacity and price),
+        so where two or more slots tie at that peak, and the plan traded it against its devices, the planned connection power is a capacity kink in each of them:
+        a rise in one of them would raise the peak, while a drop leaves it to the others (see :meth:`_at_traded_peak_breach`).
+        The plan traded the peak where, in the slots at it, a flexible device could still have moved the connection further beyond the capacity, and one back towards it (``room``, per commodity: up, down);
+        where the devices went no further, the peak only reflects how far they go, so the peak is not a kink.
+        Where both a hard and a soft capacity bind, the capacity kink is at the hard one.
+        A plan held just below the capacity by a device's operation modes is not at the capacity kink; it may still be at the price kink.
+        """
+        n = len(ems_schedule[0])
+
+        # Per-commodity energy prices, as embedded in the net-energy commitments.
+        consumption_prices = {}
+        production_prices = {}
+        # Per-commodity soft site capacities, as embedded in the breach commitments, NaN where breaching them costs nothing.
+        soft_consumption_capacities = {}
+        soft_production_capacities = {}
+        for c in commitments:
+            name = getattr(c, "name", None)
+            if isinstance(name, str) and name.endswith(" all consumption breaches"):
+                commodity = name[: -len(" all consumption breaches")]
+                quantity = np.asarray(c.quantity, dtype=float)[:n]
+                price = np.asarray(c.upwards_deviation_price, dtype=float)[:n]
+                soft_consumption_capacities[commodity] = np.where(
+                    price > 0, quantity, np.nan
+                )
+            elif isinstance(name, str) and name.endswith(" all production breaches"):
+                commodity = name[: -len(" all production breaches")]
+                quantity = np.asarray(c.quantity, dtype=float)[:n]
+                price = np.asarray(c.downwards_deviation_price, dtype=float)[:n]
+                soft_production_capacities[commodity] = np.where(
+                    price < 0, quantity, np.nan
+                )
+            elif isinstance(name, str) and name.endswith(" net energy"):
+                commodity = name[: -len(" net energy")]
+                consumption_prices[commodity] = np.asarray(
+                    c.upwards_deviation_price, dtype=float
+                )[:n]
+                production_prices[commodity] = np.asarray(
+                    c.downwards_deviation_price, dtype=float
+                )[:n]
+
+        peak_breaches = self._peak_breach_capacities(commitments, n)
+        ems_constraint_groups = self.ems_constraint_groups or []
+        price_kink_by_commodity = {}
+        capacity_kink_by_commodity = {}
+        for commodity, devices in commodity_to_devices.items():
+            device_set = {k for k in devices if k < len(ems_schedule)}
+            net = np.zeros(n)
+            for k in device_set:
+                net += ems_schedule[k].to_numpy(dtype=float)
+            price_kink = np.full(n, np.nan)
+            capacity_kink = np.full(n, np.nan)
+
+            up = consumption_prices.get(commodity)
+            down = production_prices.get(commodity)
+            if up is not None and down is not None:
+                production_cheaper = (down < up) & ~np.isclose(down, up)
+                price_kink[production_cheaper | (down <= 0)] = 0.0
+
+            # A soft capacity is a kink where the plan sits at it. Beyond it (a planned breach) the cost is linear, so no kink there.
+            soft_max = soft_consumption_capacities.get(commodity, np.full(n, np.nan))
+            soft_min = soft_production_capacities.get(commodity, np.full(n, np.nan))
+            with np.errstate(invalid="ignore"):
+                at_soft_max = ~np.isnan(soft_max) & (
+                    np.abs(net - soft_max) <= tolerance
+                )
+                at_soft_min = ~np.isnan(soft_min) & (
+                    np.abs(net - soft_min) <= tolerance
+                )
+            capacity_kink[at_soft_max] = soft_max[at_soft_max]
+            capacity_kink[at_soft_min] = soft_min[at_soft_min]
+
+            # The window's peak breach, where the plan traded it against its devices, is a kink at the planned connection power.
+            at_peak = self._at_traded_peak_breaches(
+                peak_breaches, commodity, net, room, tolerance
+            )
+            capacity_kink[at_peak] = net[at_peak]
+
+            for g, group_devices in enumerate(ems_constraint_groups):
+                if set(group_devices) != device_set:
+                    continue
+                emax = ems_constraints[g]["derivative max"].astype(float).to_numpy()
+                emin = ems_constraints[g]["derivative min"].astype(float).to_numpy()
+                with np.errstate(invalid="ignore"):
+                    binding_max = ~np.isnan(emax) & (net >= emax - tolerance)
+                    binding_min = ~np.isnan(emin) & (net <= emin + tolerance)
+                capacity_kink[binding_max] = emax[binding_max]
+                capacity_kink[binding_min] = emin[binding_min]
+                break
+            price_kink_by_commodity[commodity] = price_kink
+            capacity_kink_by_commodity[commodity] = capacity_kink
+        return price_kink_by_commodity, capacity_kink_by_commodity
+
+    @staticmethod
+    def _peak_breach_capacities(
+        commitments: list, n: int
+    ) -> dict[tuple[str, int], tuple[np.ndarray, np.ndarray]]:
+        """Per commodity and direction (1 for consumption, -1 for production), the soft capacity of its peak breach commitment and its groups of slots.
+
+        The peak breach commitments (named ``<commodity> any consumption breach`` and ``<commodity> any production breach``) price the largest breach of each group of slots once.
+        The capacity is NaN where that price is zero.
+        """
+        peak_breaches = {}
+        for c in commitments:
+            name = getattr(c, "name", None)
+            for suffix, sign, price_attr in (
+                (" any consumption breach", 1, "upwards_deviation_price"),
+                (" any production breach", -1, "downwards_deviation_price"),
+            ):
+                if not (isinstance(name, str) and name.endswith(suffix)):
+                    continue
+                quantity = np.asarray(c.quantity, dtype=float)[:n]
+                price = np.asarray(getattr(c, price_attr), dtype=float)[:n]
+                peak_breaches[(name[: -len(suffix)], sign)] = (
+                    np.where(sign * price > 0, quantity, np.nan),
+                    np.asarray(c.group)[:n],
+                )
+        return peak_breaches
+
+    @classmethod
+    def _at_traded_peak_breaches(
+        cls,
+        peak_breaches: dict[tuple[str, int], tuple[np.ndarray, np.ndarray]],
+        commodity: str,
+        net: np.ndarray,
+        room: dict[str, tuple[np.ndarray, np.ndarray]] | None,
+        tolerance: float,
+    ) -> np.ndarray:
+        """Per slot, whether the planned connection power ``net`` of the commodity sits at a tied and traded peak breach, in either direction (see :meth:`_at_traded_peak_breach`)."""
+        n = len(net)
+        room_up, room_down = (room or {}).get(
+            commodity, (np.zeros(n, dtype=bool), np.zeros(n, dtype=bool))
+        )
+        at_peak = np.zeros(n, dtype=bool)
+        for sign, room_beyond, room_back in (
+            (1, room_up, room_down),
+            (-1, room_down, room_up),
+        ):
+            if (commodity, sign) not in peak_breaches:
+                continue
+            capacity, groups = peak_breaches[(commodity, sign)]
+            at_peak |= cls._at_traded_peak_breach(
+                sign * (net - capacity), groups, room_beyond, room_back, tolerance
+            )
+        return at_peak
+
+    @staticmethod
+    def _at_traded_peak_breach(
+        breach: np.ndarray,
+        groups: np.ndarray,
+        room_beyond: np.ndarray,
+        room_back: np.ndarray,
+        tolerance: float,
+    ) -> np.ndarray:
+        """Per slot, whether the plan sits at the peak breach of its group of slots, tied with another slot, and traded that peak.
+
+        ``breach`` is how far the planned connection power is beyond the soft capacity (NaN where its peak breach costs nothing),
+        ``groups`` the groups of slots whose peak breach is priced once,
+        and ``room_beyond`` and ``room_back`` whether a flexible device could still have moved the connection further beyond the capacity, or back towards it.
+        Only where two or more slots tie at the peak (within the float tolerance) is the planned connection power a kink:
+        a rise in one of them raises the peak, while a drop in one of them leaves it to the others.
+        In a slot alone at the peak, a drop lowers the peak as much as a rise raises it, so the peak price adds to the cost on both sides alike.
+        The plan traded a tied peak where, in the slots at it, it left room both ways:
+        room beyond shows the plan stopped raising the peak because of its price, rather than because its devices went no further,
+        and room back shows it did not lower the peak either, where a drop costs no peak price.
+        """
+        at_peak = np.zeros(len(breach), dtype=bool)
+        with np.errstate(invalid="ignore"):
+            breached = ~np.isnan(breach) & (breach > tolerance)
+        for group in np.unique(groups):
+            in_group = breached & (groups == group)
+            if not in_group.any():
+                continue
+            peak = np.max(breach[in_group])
+            at_group_peak = in_group & (breach >= peak - tolerance)
+            if (
+                at_group_peak.sum() > 1
+                and (at_group_peak & room_beyond).any()
+                and (at_group_peak & room_back).any()
+            ):
+                at_peak |= at_group_peak
+        return at_peak
+
+    def _compute_reaction_rules(  # noqa: C901
+        self,
+        sensors: list,
+        ems_schedule: list[pd.Series],
+        device_constraints: list[pd.DataFrame],
+        ems_constraints: list[pd.DataFrame],
+        commitments: list,
+        initial_stock: list[float],
+        resolution: timedelta,
+    ) -> list[dict]:
+        """Compute the per-slot reaction rule of each flexible device that set ``react``, see :ref:`reaction_rules`.
+
+        The client applies ``setpoint = clip(p - react * (m_uncontrolled - reference), band)`` per slot,
+        where ``p`` is the planned power and ``m_uncontrolled`` the measured uncontrolled power at the connection.
+
+        Per flexible device and slot, this returns:
+
+        - ``p``: the planned power (MW, consumption positive), the schedule itself;
+        - ``react``: the share of the deviation from the balance point (``m_uncontrolled - reference``) the device absorbs, 1 where the price kink is within the device's reach, 0 otherwise.
+          The kink is within reach when the plan sits on a kink (see :meth:`_intended_connection_power`),
+          the device could reach the power that balances the connection at it (regardless of its stock),
+          and its band (see below) is more than a single point.
+          The plan is at the kink when its connection power equals the intended power (within the float tolerance),
+          when it misses the kink only because of the device's operation modes (see :meth:`_mode_shaped_miss`), or when a capacity binds (hard, or breach-priced and met, or breached at the window's traded peak breach, see :meth:`_intended_connection_power`);
+          otherwise it is off the kink.
+          A capacity kink out of the device's reach falls back to the price kink, where there is one.
+          Shares in between are reserved for a later version.
+          Reacting devices form a chain in flex-model order, each absorbing what the devices before it could not; the client walks that chain.
+          A device whose reaction time exceeds the scheduling resolution gets 0;
+        - ``reference``: the uncontrolled power the plan is balanced against.
+          Normally the uncontrolled forecast the plan assumed: the inflexible device forecasts of the commodity, without any flexible device's plan.
+          Only where the device's operation modes keep the plan from balancing the connection exactly (see :meth:`_mode_shaped_miss`),
+          it is the intended connection power minus the planned power of the reacting devices, i.e. the forecast shifted by the plan's miss:
+          where the plan holds the connection at zero, the negative of the planned device power, and where a capacity binds, the capacity minus it;
+        - ``band``: where the device reacts, every range the plan leaves feasible (see :meth:`_device_band_ranges`):
+          the device's operation modes cut to its own limits, each narrowed by state-of-charge reachability under hard and soft limits alike,
+          and dropped when reachability empties it.
+          Off the kink, the band only keeps the kink's side of the plan (the ranges at or above ``p`` where the connection power is above the intended power, at or below ``p`` where it is below),
+          so the device absorbs deviations that would push the connection across the kink, and follows the plan against deviations that push it further away;
+          where that leaves a single point, such as at the device's power limit, the device gets react 0.
+          Whether and when the device changes mode is the controller's policy;
+          a reacting device rounds a value that falls in a hole to the edge on the side of its current mode,
+          which at the start of a slot is the plan's range, so the house as forecast returns the plan.
+          A device with react 0 gets the single range (p, p).
+
+        All values are in MW (consumption positive).
+        Range sides are finite, since the scheduler requires a power capacity for every device.
+        Soft (breach-priced) capacities do not narrow the band; only hard bounds do.
+        Each entry also carries ``retrigger_on_band_exit``, whether the client should trigger a new schedule when a reaction leaves its band.
+        """
+        num_flexible = len(sensors)
+        if num_flexible == 0 or len(ems_schedule) == 0:
+            return []
+        index = ems_schedule[0].index
+        n = len(index)
+        tolerance = 1e-6  # MW, for numerical noise in the plan
+
+        commodity_to_devices = self._reconstruct_commodity_to_devices()
+        device_models = getattr(self, "_device_models", None) or []
+        device_commodity = {
+            d: (
+                device_models[d].get("commodity", "electricity")
+                if d < len(device_models)
+                else "electricity"
+            )
+            for d in range(num_flexible)
+        }
+
+        # The uncontrolled forecast per commodity: the inflexible devices' forecasts, without any flexible device's plan.
+        forecasts = {}
+        for commodity, devices in commodity_to_devices.items():
+            forecast = np.zeros(n)
+            for k in devices:
+                if num_flexible <= k < len(ems_schedule):
+                    forecast += ems_schedule[k].to_numpy(dtype=float)
+            forecasts[commodity] = forecast
+        flex_context = self.flex_context if isinstance(self.flex_context, dict) else {}
+        # Not yet exposed through the public schema: the flex-context key `retrigger_on_band_exit` (default True).
+        retrigger_on_band_exit = bool(flex_context.get("retrigger_on_band_exit", True))
+
+        # Each device's full band (narrowed by its stock, and its reach regardless of its stock), and whether it can react at all.
+        device_ranges: dict[int, list[list[tuple[float, float]]]] = {}
+        device_reach: dict[int, list[list[tuple[float, float]]]] = {}
+        can_react: dict[int, bool] = {}
+        device_directions: dict[int, set[str]] = {}
+        for d in range(num_flexible):
+            device_model = device_models[d] if d < len(device_models) else {}
+            # Not yet exposed through the public schema: the flex-model keys `reaction_directions`
+            # (a subset of REACTION_DIRECTIONS, defaulting to all of them) and `reaction_time` (a timedelta, defaulting to no bound).
+            directions = set(
+                device_model.get("reaction_directions") or REACTION_DIRECTIONS
+            )
+            device_directions[d] = directions
+            reaction_time = device_model.get("reaction_time") or timedelta(0)
+            can_react[d] = (
+                bool(device_model.get("react")) and reaction_time <= resolution
+            )
+            device_ranges[d], device_reach[d] = self._device_band_ranges(
+                d,
+                ems_schedule,
+                device_constraints,
+                initial_stock,
+                directions,
+                tolerance,
+            )
+
+        # Per commodity and slot, whether a flexible device (reacting or not) could still move the connection up or down within its band,
+        # in any direction, as the plan could (the reaction directions only limit the client).
+        room = {
+            c: (np.zeros(n, dtype=bool), np.zeros(n, dtype=bool))
+            for c in commodity_to_devices
+        }
+        for d in range(num_flexible):
+            commodity = device_commodity[d]
+            if commodity not in room:
+                continue
+            ranges = device_ranges[d]
+            if device_directions[d] != set(REACTION_DIRECTIONS):
+                ranges, _ = self._device_band_ranges(
+                    d,
+                    ems_schedule,
+                    device_constraints,
+                    initial_stock,
+                    set(REACTION_DIRECTIONS),
+                    tolerance,
+                )
+            p = ems_schedule[d].to_numpy(dtype=float)
+            room[commodity][0][:] |= np.array(
+                [ranges[t][-1][1] > p[t] + tolerance for t in range(n)], dtype=bool
+            )
+            room[commodity][1][:] |= np.array(
+                [ranges[t][0][0] < p[t] - tolerance for t in range(n)], dtype=bool
+            )
+
+        # Per commodity: the planned power of the reacting devices (what the client subtracts from the meter),
+        # whose complement in the planned net power is the uncontrolled power as planned.
+        reacting_plan = {c: np.zeros(n) for c in commodity_to_devices}
+        for d in range(num_flexible):
+            commodity = device_commodity[d]
+            if not can_react[d] or commodity not in reacting_plan:
+                continue
+            reacting_plan[commodity] += ems_schedule[d].to_numpy(dtype=float)
+        planned_net = {}
+        for commodity, devices in commodity_to_devices.items():
+            planned_net[commodity] = sum(
+                (
+                    ems_schedule[k].to_numpy(dtype=float)
+                    for k in devices
+                    if k < len(ems_schedule)
+                ),
+                np.zeros(n),
+            )
+        price_kink, capacity_kink = self._intended_connection_power(
+            commodity_to_devices,
+            ems_schedule,
+            ems_constraints,
+            commitments,
+            tolerance,
+            room=room,
+        )
+
+        entries = []
+        for d in range(num_flexible):
+            # Only a device that opted in gets reaction rules; the others get no entry, and so no `reaction` array.
+            if not (d < len(device_models) and device_models[d].get("react")):
+                continue
+            p = ems_schedule[d].to_numpy(dtype=float)
+            commodity = device_commodity[d]
+            kinks = (
+                capacity_kink.get(commodity, np.full(n, np.nan)),
+                price_kink.get(commodity, np.full(n, np.nan)),
+            )
+            uncontrolled_plan = planned_net.get(
+                commodity, np.zeros(n)
+            ) - reacting_plan.get(commodity, np.zeros(n))
+            reference = forecasts.get(commodity, np.zeros(n)).copy()
+            reacts = np.zeros(n)
+            bands = []
+            for t in range(n):
+                ranges = device_ranges[d][t]
+                room = len(ranges) > 1 or ranges[0][1] - ranges[0][0] > tolerance
+                # The kink to hold: the capacity where the plan sits on it, else the price kink,
+                # taking the first whose balancing power (what the reacting devices would need to balance the connection there)
+                # lies within what this device could reach regardless of its stock.
+                reach = device_reach[d][t]
+                intended_power = next(
+                    (
+                        kink[t]
+                        for kink in kinks
+                        if not np.isnan(kink[t])
+                        and reach[0][0] - tolerance
+                        <= kink[t] - uncontrolled_plan[t]
+                        <= reach[-1][1] + tolerance
+                    ),
+                    np.nan,
+                )
+                if not (can_react[d] and not np.isnan(intended_power) and room):
+                    bands.append([(float(p[t]), float(p[t]))])
+                    continue
+                balancing_power = intended_power - uncontrolled_plan[t]
+                mode_shaped_miss = self._mode_shaped_miss(
+                    ranges,
+                    balancing_power,
+                    float(reacting_plan[commodity][t]),
+                    tolerance,
+                )
+                connection_power = planned_net[commodity][t]
+                at_kink = (
+                    abs(connection_power - intended_power) <= tolerance
+                    or mode_shaped_miss
+                    or not np.isnan(kinks[0][t])
+                )
+                if not at_kink:
+                    # Off the kink, the band only keeps the kink's side of the plan:
+                    # the device absorbs deviations that would push the connection across the kink, and follows the plan against deviations that push it further away.
+                    kink_side = (
+                        REACTION_DIRECTIONS_UP
+                        if connection_power > intended_power
+                        else REACTION_DIRECTIONS_DOWN
+                    )
+                    ranges = self._cut_to_directions(
+                        ranges,
+                        float(p[t]),
+                        device_directions[d] & kink_side,
+                        tolerance,
+                    )
+                    if not (len(ranges) > 1 or ranges[0][1] - ranges[0][0] > tolerance):
+                        bands.append([(float(p[t]), float(p[t]))])
+                        continue
+                reacts[t] = 1.0
+                bands.append(ranges)
+                if mode_shaped_miss:
+                    reference[t] = intended_power - reacting_plan[commodity][t]
+
+            data = pd.DataFrame(
+                {
+                    "p": p,
+                    "react": reacts,
+                    "reference": reference,
+                    "band": pd.Series(bands, index=index, dtype=object),
+                },
+                index=index,
+            )
+            # The rule data is deliberately not rounded here:
+            # the API converts it to the unit of the served schedule values, so full precision keeps band and plan consistent.
+            entries.append(
+                {
+                    "name": "reaction_rule",
+                    "sensor": sensors[d],
+                    "data": data,
+                    "unit": "MW",
+                    "retrigger_on_band_exit": retrigger_on_band_exit,
+                }
+            )
+        return entries
+
+    def compute(  # noqa: C901
+        self, skip_validation: bool = False
+    ) -> SchedulerOutputType:
         """Schedule a battery or Charge Point based directly on the latest beliefs regarding market prices within the specified time window.
         For the resulting consumption schedule, consumption is defined as positive values.
 
@@ -3480,6 +4651,13 @@ class StorageScheduler(MetaStorageScheduler):
         )
         if "infeasible" in (tc := scheduler_results.solver.termination_condition):
             raise InfeasibleProblemException(tc)
+        device_constraints = self._apply_stock_delta_slack(
+            device_constraints,
+            model,
+            sensors,
+            resolution,
+            currency_unit=self.flex_context.get("shared_currency_unit", "EUR"),
+        )
 
         # Obtain the storage schedule from all device schedules within the EMS
         storage_schedule = dict()
@@ -3552,14 +4730,14 @@ class StorageScheduler(MetaStorageScheduler):
         if self.resolution is None:
             storage_schedule = {
                 sensor: storage_schedule[sensor]
-                .resample(sensor.event_resolution)
+                .resample(to_calendar_offset(sensor.event_resolution))
                 .mean()
                 for sensor in storage_schedule.keys()
                 if sensor is not None
             }
             consumption_production_schedule = {
                 sensor: consumption_production_schedule[sensor]
-                .resample(sensor.event_resolution)
+                .resample(to_calendar_offset(sensor.event_resolution))
                 .mean()
                 for sensor in consumption_production_schedule.keys()
             }
@@ -3627,6 +4805,21 @@ class StorageScheduler(MetaStorageScheduler):
                     "unit": self.flex_context["shared_currency_unit"],
                 },
             ]
+            commodity_costs = (
+                [
+                    {
+                        "name": "commodity_costs",
+                        "data": model.commodity_costs,
+                        "unit": self.flex_context["shared_currency_unit"],
+                    },
+                ]
+                if getattr(model, "commodity_costs", None)
+                and (
+                    len(model.commodity_costs) > 1
+                    or set(model.commodity_costs.keys()) != {"electricity"}
+                )
+                else []
+            )
             soc_schedules = [
                 {
                     "name": "state_of_charge",
@@ -3667,12 +4860,29 @@ class StorageScheduler(MetaStorageScheduler):
                     ),
                 }
             ]
-            return self._deduplicate_outputs(
-                storage_schedules
-                + commitment_costs
-                + soc_schedules
-                + consumption_production_schedules
-                + scheduling_result
+            reaction_rules = []
+            if self.include_reaction:
+                reaction_rules = self._compute_reaction_rules(
+                    sensors=sensors,
+                    ems_schedule=ems_schedule,
+                    device_constraints=device_constraints,
+                    ems_constraints=ems_constraints,
+                    commitments=commitments,
+                    initial_stock=initial_stock,
+                    resolution=resolution,
+                )
+            # Reaction rules name a device's sensor but are not saved to it (they go into the job meta),
+            # so they stay out of the per-sensor deduplication.
+            return (
+                self._deduplicate_outputs(
+                    storage_schedules
+                    + commitment_costs
+                    + commodity_costs
+                    + soc_schedules
+                    + consumption_production_schedules
+                    + scheduling_result
+                )
+                + reaction_rules
             )
         else:
             return storage_schedule[sensors[0]]
@@ -3836,6 +5046,21 @@ def build_device_soc_values(
     ) - soc_at_start * (timedelta(hours=1) / resolution)
 
     return device_values
+
+
+def default_soc_min(stock_model: dict) -> float | None:
+    """Return the lower SoC bound to assume for a stock whose flex-model sets no ``soc-min``.
+
+    An energy stock cannot hold less than nothing, so its default lower bound is 0.
+    That reasoning only holds for energy (and shares of a capacity):
+    once fill levels may come in other units (see issue #2847), such as degrees Celsius for a freezer,
+    0 is no longer a physical boundary, and this function should return ``None`` for those units.
+    For now, all stocks are converted to MWh, so the default is always 0.
+
+    :param stock_model: The deserialized flex-model entry that holds the stock's SoC parameters.
+    :returns:           The default lower bound in the stock's unit (currently MWh), or ``None`` for no lower bound.
+    """
+    return 0.0
 
 
 def add_storage_constraints(

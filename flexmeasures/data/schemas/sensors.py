@@ -65,7 +65,7 @@ from flexmeasures.utils.unit_utils import (
     is_currency_unit,
     is_energy_unit,
 )
-from flexmeasures.data.schemas.attributes import JSON
+from flexmeasures.data.schemas.attributes import JSON, validate_special_attributes
 from flexmeasures.data.schemas.times import (
     DurationField,
     AwareDateTimeField,
@@ -268,7 +268,14 @@ class SensorSchemaMixin(Schema):
                 "which controls whether off-clock datetimes are floored to a "
                 "non-instantaneous sensor's resolution, and `frequency`, which "
                 "rounds incoming instantaneous measurements to a configured "
-                "Pandas frequency."
+                "Pandas frequency. `cell-method` (`sum`, `mean`, `maximum`, "
+                "`minimum` or `point`, after the cell methods of the CF conventions) "
+                "says how each value relates to its interval, which decides how data "
+                "posted at another resolution is resampled: changes over the interval "
+                "(`sum`) are split and summed, levels, flows and prices (`mean`, the "
+                "default) are repeated and averaged, bounds (`maximum`, `minimum`) are "
+                "repeated and aggregated by maximum or minimum, and instants (`point`) "
+                "are repeated and the last value per interval is kept."
             ),
             example='{"consumption_is_positive": true, "floor_datetimes_to_resolution": true}',
         ),
@@ -278,6 +285,13 @@ class SensorSchemaMixin(Schema):
     def validate_unit(self, unit: str, **kwargs):
         if not is_valid_unit(unit):
             raise ValidationError(f"Unit '{unit}' cannot be handled.")
+
+    @validates("attributes")
+    def validate_attributes(self, attributes, **kwargs):
+        """Validate the attributes with a special meaning, such as `cell-method`."""
+        if isinstance(attributes, dict):
+            for key, value in attributes.items():
+                validate_special_attributes(key, value)
 
     @pre_load
     def set_default_timezone(self, data, **kwargs):
@@ -402,6 +416,38 @@ def sensor_reference_keys() -> frozenset[str]:
     return frozenset(
         field.data_key or name for name, field in SensorReferenceSchema().fields.items()
     )
+
+
+def is_unset_sensor_reference(value: Any) -> bool:
+    """Whether a value is a sensor reference whose sensor was unset, which deleting the sensor leaves behind.
+
+    Deleting a sensor keeps the rest of each flex-config reference to it, such as its default, bounds and source filters,
+    so that they are still in place when a new sensor is picked for the field.
+    Only sensor deletion writes such a reference: the API refuses one.
+    """
+    return (
+        isinstance(value, dict)
+        and "sensor" in value
+        and value["sensor"] is None
+        and set(value) <= sensor_reference_keys()
+    )
+
+
+def unset_sensor_reference_paths(value: Any, path: tuple[str, ...] = ()) -> list[str]:
+    """Where a flex-config holds references whose sensor was deleted, so that the UI can point the user at them.
+
+    Such a reference can sit at any depth, such as in a commodity's flex-context or inside a commitment,
+    so each one is named by its path, e.g. "commodities > 2 > consumption-price", counting list positions from 1.
+    """
+    if is_unset_sensor_reference(value):
+        return [" > ".join(path)]
+    if isinstance(value, dict):
+        children = [(str(k), v) for k, v in value.items()]
+    elif isinstance(value, list):
+        children = [(str(i), v) for i, v in enumerate(value, start=1)]
+    else:
+        return []
+    return [p for k, v in children for p in unset_sensor_reference_paths(v, (*path, k))]
 
 
 def refuse_unknown_sensor_reference_keys(
@@ -627,6 +673,11 @@ class VariableQuantityField(MarshmallowClickMixin, fields.Field):
         """
         if "sensor" not in value:
             raise FMValidationError("Dictionary provided but `sensor` key not found.")
+        if value["sensor"] is None:
+            raise FMValidationError(
+                'This sensor reference has no sensor (`"sensor": null`), which is how FlexMeasures marks a reference whose sensor was deleted.'
+                " Pick a sensor for it, or replace the reference with a fixed value."
+            )
         refuse_unknown_sensor_reference_keys(value)
         if self.additional_sensor_units:
             # With additional allowed units, bypass the built-in unit check and perform our own
@@ -1028,7 +1079,7 @@ class SensorDataFileSchema(SensorDataFileDescriptionSchema):
         belief_time_measured_instantly = fields.pop("belief_time_measured_instantly")
         belief_time = fields.pop("prior", None)
         if belief_time is None and not belief_time_measured_instantly:
-            belief_time = pd.Timestamp.utcnow()
+            belief_time = pd.Timestamp.now("UTC")
 
         errors = {}
         for i, file in enumerate(files):

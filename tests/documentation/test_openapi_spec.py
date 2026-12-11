@@ -19,6 +19,12 @@ PYTHON_TYPE_ALIASES = {
 }
 
 
+def test_openapi_documents_invalid_refresh_opt_in():
+    spec = json.loads(OPENAPI_SPEC_PATH.read_text())
+    responses = spec["paths"]["/api/requestAuthToken"]["post"]["responses"]
+    assert "422" in responses
+
+
 def _collect_type_values(node, path=""):
     """Yield (json_path, type_value) for every 'type' key found anywhere in *node*."""
     if isinstance(node, dict):
@@ -56,4 +62,17 @@ def test_openapi_spec_schema_types_are_not_python_aliases():
             f"  {path!r}: {wrong!r}  (use {correct!r} instead)"
             for path, wrong, correct in invalid
         )
+    )
+
+
+def test_openapi_specs_path_does_not_depend_on_working_directory(monkeypatch, tmp_path):
+    """The specs are generated into, and served from, the installed package, also when run from elsewhere."""
+    from flexmeasures.api.v3_0 import openapi_specs_path
+    from flexmeasures.ui import flexmeasures_ui
+
+    monkeypatch.chdir(tmp_path)
+    assert openapi_specs_path().exists()
+    assert (
+        openapi_specs_path()
+        == Path(flexmeasures_ui.root_path) / "static" / "openapi-specs.json"
     )

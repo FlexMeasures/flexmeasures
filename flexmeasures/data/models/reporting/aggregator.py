@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -9,19 +10,20 @@ import timely_beliefs as tb
 from flask import current_app
 from marshmallow import ValidationError
 
+from flexmeasures.data.models.data_sources import source_family
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.models.planning.devices import (
     resolve_group_reference,
     group_key_label,
 )
 from flexmeasures.data.models.reporting import Reporter, read_input_beliefs
-from flexmeasures.data.models.time_series import Sensor
+from flexmeasures.data.models.time_series import Sensor, TimedBelief
 from flexmeasures.data.schemas.reporting.aggregation import (
     AggregatorConfigSchema,
     AggregatorParametersSchema,
 )
 
-from flexmeasures.utils.time_utils import server_now
+from flexmeasures.utils.time_utils import server_now, to_calendar_offset
 from flexmeasures.utils.unit_utils import convert_units, is_energy_unit
 
 
@@ -88,6 +90,9 @@ class AggregatorReporter(Reporter):
 
     Values are converted to the unit of the output sensor at each sensor's own resolution, before being resampled to the output's resolution,
     because converting between a stock and a flow (kWh to MW, say) depends on the resolution of the data being converted.
+
+    Each event is saved under a source of the type its inputs give it (see `_event_source_types`):
+    a sum that includes a forecast is a forecast, so it must not be taken for what actually happened, for instance by a forecaster training on it.
     """
 
     __version__ = "2"
@@ -104,6 +109,13 @@ class AggregatorReporter(Reporter):
     #: The report's window, used only so the inventory is built the way a scheduler of this site would build it.
     _window_start: datetime | None = None
     _window_end: datetime | None = None
+    #: The source type the events being labelled are saved under, if not the reporter's own (see `_saving_as`).
+    _event_source_type: str | None = None
+
+    #: The source types an aggregate takes over from its inputs, ranked from the claim that weighs most to the one that weighs least.
+    #: A forecaster predicts and a scheduler prescribes, while a reporter only derives, so an aggregate makes the claim of its inputs.
+    #: Any other type, such as a user's or a script's, counts as a measurement, which the reporter's own type stands for.
+    INHERITED_SOURCE_TYPES = ("forecaster", "scheduler")
 
     # ------------------------------------------------------------------ groups
 
@@ -463,6 +475,141 @@ class AggregatorReporter(Reporter):
         # the membership is part of the source's identity, so the cached source no longer describes this run
         self._data_source = None
 
+    @property
+    def source_type(self) -> str | None:
+        """The type of source the events being labelled are saved under, which their inputs decide (see `_event_source_types`), and otherwise 'reporter'."""
+        return self._event_source_type or super().source_type
+
+    @contextmanager
+    def _saving_as(self, source_type: str):
+        """Let `data_source` be this report's source of the given type, and give back the source it was before afterwards.
+
+        A reporter set up again from a source of another type keeps that source as its own, so a cached source of another type is set aside, too.
+        """
+        previous = (self._event_source_type, self._data_source)
+        self._event_source_type = source_type
+        if self._data_source is not None and self._data_source.type != source_type:
+            self._data_source = None
+        try:
+            yield
+        finally:
+            self._event_source_type, self._data_source = previous
+
+    @classmethod
+    def _source_type_ranks(cls, df: tb.BeliefsDataFrame) -> pd.Series:
+        """Rank the source of each belief by the claim its type makes, the highest for the first of `INHERITED_SOURCE_TYPES`, and 0 for a measurement."""
+        ranks = {
+            source_type: len(cls.INHERITED_SOURCE_TYPES) - i
+            for i, source_type in enumerate(cls.INHERITED_SOURCE_TYPES)
+        }
+        return pd.Series(
+            [
+                ranks.get(source.type, 0)
+                for source in df.index.get_level_values("source")
+            ],
+            index=df.index.get_level_values("event_start"),
+            dtype=float,
+        )
+
+    @classmethod
+    def _resample_source_type_ranks(
+        cls, ranks: pd.Series, resolution: timedelta, sensor_resolution: timedelta
+    ) -> pd.Series:
+        """Resample the ranks of one sensor's sources as its values are, so that an event takes the highest rank of the beliefs that went into it."""
+        if not ranks.empty and resolution > sensor_resolution:
+            return ranks.resample(resolution).max()
+        # a finer resolution carries each event's rank across it, as it carries a power
+        return cls._resample(ranks, resolution, sensor_resolution, unit="")
+
+    def _event_source_types(self, ranks: pd.DataFrame) -> pd.Series:
+        """Tell the type of source each event is saved under, from the source types of the beliefs that went into it, one column per input.
+
+        Any belief from a forecaster makes the event a forecast, otherwise any belief from a scheduler makes it a schedule,
+        and otherwise it is a report, which is the reporter's own type.
+        A sensor that did not report an event has no say in it, as its missing value did not go into the aggregate.
+        """
+        highest = ranks.max(axis=1).fillna(0).astype(int)
+        source_types = {
+            len(self.INHERITED_SOURCE_TYPES) - i: source_type
+            for i, source_type in enumerate(self.INHERITED_SOURCE_TYPES)
+        }
+        return highest.map(
+            lambda rank: source_types.get(rank, self.__data_generator_base__)
+        )
+
+    def _label_incomplete_events(
+        self,
+        frame: pd.DataFrame,
+        incomplete: pd.Series,
+        column_sensor_ids: dict[str, int],
+        sources: pd.Series,
+        event_types: pd.Series,
+    ) -> pd.Series:
+        """Record each event that some members did not report under a source that names them, in its `missing-members`.
+
+        The complete aggregate keeps its own source, which says nothing about missing members,
+        so a consumer can tell a partial aggregate from a complete one, and an aggregate recorded once its data is complete supersedes the partial one.
+        Only members count: a gap in a sensor named in `input` besides the group is aggregated over, as reports over named sensors always have.
+        Which members are missing can differ per event, so one report may record under several sources.
+        A sensor that fails again later is recorded under the source it was recorded under before, as sources with the same attributes are shared.
+        A partial aggregate is saved under the type its event's inputs give it, as a complete one is (see `_event_source_types`).
+        """
+        # a sensor named in `input` besides the group is not one of its members, so a gap in it leaves the group's aggregate complete
+        members = set(self._config.get("resolved_members") or [])
+        columns = [
+            column for column in frame.columns if column_sensor_ids[column] in members
+        ]
+        sensor_ids = [column_sensor_ids[column] for column in columns]
+        missing = frame.loc[incomplete, columns].isna()
+        events_by_partial_source: dict[tuple[str, tuple[int, ...]], list] = {}
+        for event_start, *gone in missing.itertuples(name=None):
+            missing_ids = tuple(
+                sorted(
+                    {
+                        sensor_id
+                        for sensor_id, is_gone in zip(sensor_ids, gone)
+                        if is_gone
+                    }
+                )
+            )
+            if missing_ids:
+                events_by_partial_source.setdefault(
+                    (event_types.loc[event_start], missing_ids), []
+                ).append(event_start)
+
+        sources = sources.copy()
+        try:
+            for (
+                source_type,
+                missing_ids,
+            ), event_starts in events_by_partial_source.items():
+                self._config["missing_members"] = list(missing_ids)
+                with self._saving_as(source_type):
+                    self._data_source = None
+                    sources.loc[event_starts] = self.data_source
+        finally:
+            self._config.pop("missing_members", None)
+        return sources
+
+    def get_data_source_attributes(self) -> dict:
+        """Describe this report's data source, naming the members it resolved to and the ones it is missing, also when the config is not saved.
+
+        Which members an aggregate covers, and which it leaves out, says what its data is, rather than how to compute it again,
+        so it is part of the source even where the rest of the config is not saved, as with `flexmeasures add report --no-save-config`.
+        Without it, a changed membership and a partial aggregate would both be recorded under the complete report's source.
+        """
+        attributes = super().get_data_source_attributes()
+        if self._save_config:
+            return attributes
+        recorded = {}
+        if "resolved_members" in self._config:
+            recorded["resolved-members"] = list(self._config["resolved_members"])
+        if self._config.get("missing_members"):
+            recorded["missing-members"] = list(self._config["missing_members"])
+        if recorded:
+            attributes["data_generator"]["config"] = recorded
+        return attributes
+
     # ------------------------------------------------------------------ units
 
     def _to_output_unit(
@@ -518,7 +665,7 @@ class AggregatorReporter(Reporter):
         is_stock = is_energy_unit(unit)
 
         if resolution > sensor_resolution:
-            resampler = values.resample(resolution)
+            resampler = values.resample(to_calendar_offset(resolution))
             # min_count keeps an event with no data missing, rather than reporting it as zero energy
             return resampler.sum(min_count=1) if is_stock else resampler.mean()
 
@@ -536,7 +683,11 @@ class AggregatorReporter(Reporter):
         # The fill is limited to one of the sensor's own events, so a gap in the data stays a gap
         # instead of being filled with the last value before it.
         fill_limit = max(int(sensor_resolution / resolution) - 1, 0)
-        upsampled = extended.resample(resolution).ffill(limit=fill_limit).iloc[:-1]
+        upsampled = (
+            extended.resample(to_calendar_offset(resolution))
+            .ffill(limit=fill_limit)
+            .iloc[:-1]
+        )
         if is_stock:
             upsampled = upsampled * (resolution / sensor_resolution)
         return upsampled
@@ -566,6 +717,10 @@ class AggregatorReporter(Reporter):
         if resolution is None:
             resolution = output_sensor.event_resolution
 
+        # which members are missing is this run's finding per event, so a value given in the config describes no event of this run
+        if self._config.pop("missing_members", None) is not None:
+            self._data_source = None
+
         if self._config.get("group"):
             self._record_membership(self._group_members())
 
@@ -582,6 +737,8 @@ class AggregatorReporter(Reporter):
             belief_time = server_now()
 
         columns = []
+        rank_columns = []
+        column_sensor_ids: dict[str, int] = {}
 
         for index, input_description in enumerate(input_descriptions):
             sensor: Sensor = input_description.pop("sensor")
@@ -612,6 +769,11 @@ class AggregatorReporter(Reporter):
             values = self._resample(
                 values, resolution, sensor.event_resolution, output_sensor.unit
             )
+            ranks = self._resample_source_type_ranks(
+                self._source_type_ranks(df), resolution, sensor.event_resolution
+            )
+            # an event this sensor did not report has no say in the type of the aggregate
+            ranks = ranks.reindex(values.index).where(values.notna())
 
             values = values * sign
             if column_name in weights:
@@ -619,27 +781,18 @@ class AggregatorReporter(Reporter):
 
             # a unique name per column, so that two entries for the same sensor both survive the concat
             columns.append(values.rename(f"{column_name}_{index}"))
+            rank_columns.append(ranks.rename(f"{column_name}_{index}"))
+            column_sensor_ids[f"{column_name}_{index}"] = sensor.id
 
-        frame = pd.concat(columns, axis=1)
+        frame = pd.concat(columns, axis=1, sort=True)
         aggregated = frame.aggregate(method, axis=1)
+        event_types = self._event_source_types(
+            pd.concat(rank_columns, axis=1).reindex(frame.index)
+        )
 
-        skip_missing = self._config.get("skip_missing")
-        if skip_missing is None:
-            # Where the members were resolved for the caller, a silently low aggregate is the worse failure,
-            # so an event is reported only when every member reported it. Where the caller named the sensors itself,
-            # leaving out what did not report is what these reports have always done.
-            skip_missing = not bool(self._config.get("group"))
-
-        # An event no sensor reported is missing, whichever mode this is: Pandas sums an all-missing row to zero,
-        # which would report an hour nothing was measured in as an hour nothing flowed in.
-        nothing_reported = frame.isna().all(axis=1)
-        aggregated = aggregated.where(~nothing_reported)
-
-        if not skip_missing:
-            incomplete = frame.isna().any(axis=1) & ~nothing_reported
-            if incomplete.any():
-                self._warn_about_gaps(frame, incomplete)
-                aggregated = aggregated.where(~incomplete)
+        aggregated, sources = self._settle_gaps(
+            frame, aggregated, column_sensor_ids, event_types
+        )
 
         # Built explicitly, because resampling the inputs with pandas leaves plain Series behind,
         # and the report has to come back as a BeliefsDataFrame of the output sensor.
@@ -647,7 +800,7 @@ class AggregatorReporter(Reporter):
             {
                 "event_start": aggregated.index,
                 "event_value": aggregated.to_numpy(),
-                "source": self.data_source,
+                "source": sources.to_numpy(),
                 "cumulative_probability": 0.5,
             }
         )
@@ -659,14 +812,135 @@ class AggregatorReporter(Reporter):
         output_df = tb.BeliefsDataFrame(flat, sensor=output_sensor)
         output_df.event_resolution = output_sensor.event_resolution
 
-        return [
-            {
-                "name": "aggregate",
-                "column": "event_value",
-                "sensor": output_sensor,
-                "data": output_df,
-            }
+        result = {
+            "name": "aggregate",
+            "column": "event_value",
+            "sensor": output_sensor,
+            "data": output_df,
+        }
+        if self._config.get("group"):
+            superseding = self._complete_events_superseding_a_partial_one(
+                output_df, output_sensor, start, end, event_types
+            )
+            if len(superseding) > 0:
+                result["save_even_if_unchanged"] = superseding
+        return [result]
+
+    def _settle_gaps(
+        self,
+        frame: pd.DataFrame,
+        aggregated: pd.Series,
+        column_sensor_ids: dict[str, int],
+        event_types: pd.Series,
+    ) -> tuple[pd.Series, pd.Series]:
+        """Settle what to record for events that not every sensor reported, and under which source to record each event, of the type `event_types` gives it."""
+        # An event no sensor reported is missing, whichever mode this is: Pandas sums an all-missing row to zero,
+        # which would report an hour nothing was measured in as an hour nothing flowed in.
+        nothing_reported = frame.isna().all(axis=1)
+        aggregated = aggregated.where(~nothing_reported)
+        incomplete = frame.isna().any(axis=1) & ~nothing_reported
+
+        sources = pd.Series(None, index=aggregated.index, dtype=object)
+        for source_type in event_types.unique():
+            with self._saving_as(source_type):
+                sources.loc[event_types == source_type] = self.data_source
+        if self._config.get("skip_missing") is False:
+            if incomplete.any():
+                self._warn_about_gaps(frame, incomplete)
+                aggregated = aggregated.where(~incomplete)
+        elif self._config.get("group") and incomplete.any():
+            # Where the members were resolved for the caller, the caller cannot see which of them went in,
+            # so an event that some of them did not report is recorded under a source that names them.
+            # Where the caller named the sensors itself, aggregating what reported is what these reports have always done.
+            sources = self._label_incomplete_events(
+                frame, incomplete, column_sensor_ids, sources, event_types
+            )
+        return aggregated, sources
+
+    def _complete_events_superseding_a_partial_one(
+        self,
+        output_df: tb.BeliefsDataFrame,
+        output_sensor: Sensor,
+        start: datetime,
+        end: datetime,
+        event_types: pd.Series,
+    ) -> pd.DatetimeIndex:
+        """Return the starts of the complete events of this report that a partial aggregate recorded since the last complete one stands in for.
+
+        A belief that says the same as its source's belief before it is normally not saved again.
+        A complete aggregate computed again after a partial one was recorded may say just what the complete source said before,
+        but leaving it out would leave the partial aggregate as the most recent belief, which every consumer of one belief per event would read.
+        So such a complete aggregate is saved even if unchanged.
+        Only a partial aggregate that this report's belief would supersede counts, which is one of the same version recorded no later.
+        A report on a sensor that never had a partial aggregate of this version costs only the lookup of its sources.
+        The type of an event's source follows its inputs (see `_event_source_types`), so a partial aggregate of any type this report saves under counts,
+        such as a partial one saved as a report, for an event whose forecast member was missing, superseded by a complete one saved as a forecast.
+        """
+        complete_sources = []
+        for source_type in event_types.unique():
+            with self._saving_as(source_type):
+                complete_sources.append(self.data_source)
+        generator_types = list(current_app.data_generators)
+        family = [
+            source
+            for source in output_sensor.search_data_sources(
+                source_types=generator_types
+            )
+            # one family (whatever type each event was saved under), and the same version
+            if any(
+                (source_family(source), source.version)
+                == (source_family(complete), complete.version)
+                for complete in complete_sources
+            )
         ]
+        if not any(source.missing_members for source in family):
+            return pd.DatetimeIndex([])
+
+        is_complete = (
+            output_df.index.get_level_values("source").isin(complete_sources)
+        ) & output_df["event_value"].notna().to_numpy()
+        new = output_df[is_complete]
+        if new.empty:
+            return pd.DatetimeIndex([])
+
+        stored = TimedBelief.search(
+            sensors=output_sensor,
+            source=family,
+            event_starts_after=start,
+            event_ends_before=end,
+            one_deterministic_belief_per_event=True,
+        )
+        if stored.empty:
+            return pd.DatetimeIndex([])
+        picks = stored.index.to_frame(index=False).set_index("event_start")
+        picks = picks[[bool(source.missing_members) for source in picks["source"]]]
+
+        # Compared in UTC and by belief time: the report's events are in its inputs' timezone and the stored ones in the output sensor's,
+        # and a report computed with a belief horizon is indexed by horizon rather than by belief time.
+        picks.index = picks.index.tz_convert("UTC")
+        new_belief_times = pd.Series(
+            new.belief_times,
+            index=new.index.get_level_values("event_start").tz_convert("UTC"),
+        )
+        shared = new_belief_times.index.intersection(picks.index)
+        # a partial aggregate believed later than this report would not be superseded by it, so saving this one would change nothing
+        superseded = (
+            picks.loc[shared, "belief_time"].to_numpy()
+            <= new_belief_times.loc[shared].to_numpy()
+        )
+        return pd.DatetimeIndex(shared[superseded])
+
+    def _assign_sensors_and_source(
+        self, results: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Assign each result its sensor, and keep the sources the report chose per event.
+
+        A report over a group records an event that some members did not report under a source of its own,
+        which assigning the report's own source to every event would undo.
+        """
+        for result in results:
+            result["data"].sensor = result["sensor"]
+        return results
 
     @staticmethod
     def _warn_about_gaps(frame: pd.DataFrame, incomplete: pd.Series) -> None:
@@ -679,7 +953,7 @@ class AggregatorReporter(Reporter):
         current_app.logger.warning(
             f"{int(incomplete.sum())} event(s) are left out of the aggregate because not every sensor reported them."
             f" Sensors with gaps, and the number of events each is missing: {gaps}."
-            f" Set `skip-missing` to aggregate whatever reported instead."
+            f" Leave `skip-missing` unset to aggregate whatever reported instead."
         )
 
     def _resolve_output(self, output: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -701,15 +975,20 @@ class AggregatorReporter(Reporter):
     def _check_one_source_per_event(
         df, sensor: Sensor, source, input_description: dict
     ) -> None:
-        """Refuse data that holds several sources for one event, unless the caller narrowed the sources down.
+        """Refuse data that holds more than one belief about one event, or several sources across events unless the caller narrowed the sources down.
 
+        The search keeps one belief per event wherever several sources report it,
+        but an input that asks for more than the most recent belief of a single source still gets several beliefs about one event.
         Different versions of one source are not several sources, and neither is data a source filter has already narrowed,
         which is why a filtered search is accepted here even when more than one source remains.
         """
         if len(df.lineage.events) != len(df):
-            duplicate_events = df[df.index.get_level_values("event_start").duplicated()]
+            starts = df.index.get_level_values("event_start")
+            repeated = starts[starts.duplicated()].unique()
             raise ValueError(
-                f"{len(duplicate_events)} event(s) are duplicate. First duplicate: {duplicate_events[0]}. Consider using (more) source filters."
+                f"The data of sensor {sensor.id} ({sensor.name}) holds more than one belief about {len(repeated)} event(s), the first of which starts at {repeated[0]}."
+                " An aggregate takes one value per event, so read only the most recent belief about each event (leave out `most-recent-beliefs-only: false`),"
+                " or narrow the sources down."
             )
 
         narrowed = bool(source) or any(

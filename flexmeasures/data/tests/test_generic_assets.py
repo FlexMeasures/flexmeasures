@@ -1,11 +1,17 @@
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
+from marshmallow import ValidationError
+from sqlalchemy import event
 from sqlalchemy.exc import IntegrityError
 
-from flexmeasures.data.services.generic_assets import format_json_field_change
+from flexmeasures.data.services.generic_assets import (
+    asset_contains_data,
+    format_json_field_change,
+    patch_asset,
+)
 from flexmeasures.data.models.generic_assets import GenericAsset
-from flexmeasures.data.models.time_series import Sensor
+from flexmeasures.data.models.time_series import Sensor, TimedBelief
 from timely_beliefs.sensors.func_store.knowledge_horizons import x_days_ago_at_y_oclock
 
 
@@ -446,3 +452,96 @@ def test_asset_sensors_are_listed_in_creation_order(
         "power",
         "consumption-capacity",
     ]
+
+
+def _asset_tree_with_a_sensor_on_the_grandchild(db, asset_types, name):
+    root = GenericAsset(name=f"{name} root", generic_asset_type=asset_types["battery"])
+    child = GenericAsset(
+        name=f"{name} child",
+        generic_asset_type=asset_types["battery"],
+        parent_asset=root,
+    )
+    grandchild = GenericAsset(
+        name=f"{name} grandchild",
+        generic_asset_type=asset_types["battery"],
+        parent_asset=child,
+    )
+    sensor = Sensor(name="power", generic_asset=grandchild, unit="MW")
+    db.session.add_all([root, child, grandchild, sensor])
+    db.session.flush()
+    return root, sensor
+
+
+def test_asset_contains_data_finds_beliefs_on_a_grandchild_sensor(
+    fresh_db, setup_generic_asset_types_fresh_db, setup_sources_fresh_db
+):
+    """A sensor without beliefs holds no data, and a belief on a grandchild's sensor counts as data of the root."""
+    root, sensor = _asset_tree_with_a_sensor_on_the_grandchild(
+        fresh_db, setup_generic_asset_types_fresh_db, "contains-data"
+    )
+    assert not asset_contains_data(root, lock=False)
+
+    fresh_db.session.add(
+        TimedBelief(
+            sensor=sensor,
+            source=setup_sources_fresh_db["Seita"],
+            event_start=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            belief_horizon=timedelta(0),
+            event_value=1,
+        )
+    )
+    fresh_db.session.flush()
+    assert asset_contains_data(root, lock=False)
+    assert asset_contains_data(root)
+
+
+def test_asset_contains_data_names_the_sensors_it_probes(
+    fresh_db, setup_generic_asset_types_fresh_db
+):
+    """The probe on timed_belief lists the subtree's sensor IDs, so Postgres looks each one up in the index.
+
+    With a subquery in their place, Postgres may read the whole table's index instead,
+    which on a large database takes seconds whenever the subtree holds no beliefs.
+    """
+    root, sensor = _asset_tree_with_a_sensor_on_the_grandchild(
+        fresh_db, setup_generic_asset_types_fresh_db, "probe-shape"
+    )
+    statements = []
+
+    def record_statement(conn, cursor, statement, parameters, context, executemany):
+        statements.append((statement.lower(), parameters))
+
+    event.listen(fresh_db.engine, "before_cursor_execute", record_statement)
+    try:
+        asset_contains_data(root, lock=False)
+    finally:
+        event.remove(fresh_db.engine, "before_cursor_execute", record_statement)
+
+    [(probe, parameters)] = [s for s in statements if "from timed_belief" in s[0]]
+    assert probe.count("select") == 1
+    assert sensor.id in parameters.values()
+
+
+def test_patch_asset_refuses_a_parent_in_another_account(
+    fresh_db, setup_generic_asset_types_fresh_db, setup_accounts_fresh_db
+):
+    """patch_asset itself checks a new parent in another account, so no caller can move an asset under another account's asset without permission."""
+    db = fresh_db
+    asset_type = setup_generic_asset_types_fresh_db["battery"]
+    own_site, own_asset, foreign_site = (
+        GenericAsset(name=name, generic_asset_type=asset_type, owner=owner)
+        for name, owner in [
+            ("own site", setup_accounts_fresh_db["Prosumer"]),
+            ("own asset", setup_accounts_fresh_db["Prosumer"]),
+            ("foreign site", setup_accounts_fresh_db["Supplier"]),
+        ]
+    )
+    db.session.add_all([own_site, own_asset, foreign_site])
+    db.session.flush()
+
+    with pytest.raises(ValidationError, match="belongs to another organisation"):
+        patch_asset(own_asset, {"parent_asset_id": foreign_site.id})
+    assert own_asset.parent_asset_id is None
+
+    patch_asset(own_asset, {"parent_asset_id": own_site.id})
+    assert own_asset.parent_asset_id == own_site.id

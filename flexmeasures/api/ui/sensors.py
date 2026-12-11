@@ -1,6 +1,7 @@
 import json
 import warnings
 
+from flask import session
 from flask_classful import FlaskView, route
 from flask_security import current_user
 from marshmallow import fields
@@ -15,13 +16,19 @@ from flexmeasures.data.schemas import (
     ResolutionField,
     SensorIdField,
 )
+from flexmeasures.api.common.utils.api_utils import json_text_response
 from flexmeasures.api.common.schemas.generic_schemas import (
     EventWindowSchema,
     BeliefTimeFilterSchema,
 )
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.models.time_series import Sensor
+from flexmeasures.data.schemas.charts import (
+    SensorChartTypeField,
+    describe_sensor_chart_types,
+)
 from flexmeasures.data.services.annotations import prepare_annotations_for_chart
+from flexmeasures.utils.time_utils import with_epoch_milliseconds
 from flexmeasures.ui.utils.view_utils import set_session_variables
 
 
@@ -72,11 +79,13 @@ class SensorChartKwargsSchema(EventWindowSchema, BeliefTimeFilterSchema):
             description="Name to use for the embedded chart dataset.",
         ),
     )
-    chart_type = fields.Str(
+    chart_type = SensorChartTypeField(
         data_key="chart-type",
         required=False,
+        accept_legacy_names=True,
         metadata=dict(
-            description="Chart type, e.g. 'bar_chart' or 'daily_heatmap'.",
+            description=f"Which chart to draw: {describe_sensor_chart_types(include_legacy_names=True)}. "
+            "Plugins may register more chart types.",
         ),
     )
     height = fields.Str(
@@ -177,7 +186,7 @@ class SensorAPI(FlaskView):
         - "duration" (ISO 8601 duration format; provide together with "start" or "end" to derive the other bound)
         - "prior" (legacy alias: "beliefs_before"; see the `timely-beliefs documentation <https://github.com/SeitaBV/timely-beliefs/blob/main/timely_beliefs/docs/timing.md/#events-and-sensors>`_)
         - "include-data" (legacy alias: "include_data"; if true, chart specs include the data; if false, use the `GET /api/ui/sensor/(id)/chart_data <../api/ui.html#get--api-ui-sensor-(id)-chart_data>`_ endpoint to fetch data)
-        - "chart-type" (legacy alias: "chart_type"; currently 'bar_chart' and 'daily_heatmap' are supported types)
+        - "chart-type" (legacy alias: "chart_type"; one of the registered sensor chart types: 'bar-chart' (the default), 'histogram', 'daily-heatmap', 'weekly-heatmap' and any that plugins register; the legacy values 'bar_chart', 'daily_heatmap' and 'weekly_heatmap' are still accepted, and anything else gets a 422)
         - "width" (an integer number of pixels; without it, the chart will be scaled to the full width of the container (hint: use ``<div style="width: 100%;">`` to set a div width to 100%)
         - "height" (an integer number of pixels; without it, FlexMeasures sets a default, currently 300)
         """
@@ -185,14 +194,17 @@ class SensorAPI(FlaskView):
         set_session_variables(
             "event_starts_after",
             "event_ends_before",
-            "chart_type",
             aliases={
                 "event_starts_after": "start",
                 "event_ends_before": "end",
-                "chart_type": "chart-type",
             },
         )
-        return json.dumps(sensor.chart(**kwargs))
+        # Store the validated chart type, rather than a raw request value:
+        # a request may send both spellings of the field, and only the canonical one is validated.
+        # A legacy chart type name is stored as the public name it stands for.
+        if "chart_type" in kwargs:
+            session["chart_type"] = kwargs["chart_type"]
+        return json_text_response(json.dumps(sensor.chart(**kwargs)))
 
     @route("/<id>/chart_data", strict_slashes=False)
     @use_kwargs(
@@ -217,7 +229,7 @@ class SensorAPI(FlaskView):
         - "resolution" (see [docs about describing timing](https://flexmeasures.readthedocs.io/latest/concepts/time-series-and-beliefs.html#frequency-and-resolution))
         - "most-recent-beliefs-only" (legacy alias: "most_recent_beliefs_only"; if true, returns the most recent belief for each event; if false, returns each belief for each event; defaults to true)
         """
-        return sensor.search_beliefs(as_json=True, **kwargs)
+        return json_text_response(sensor.search_beliefs(as_json=True, **kwargs))
 
     @route("/<id>/chart_annotations", strict_slashes=False)
     @use_kwargs(
@@ -253,7 +265,7 @@ class SensorAPI(FlaskView):
         # Return JSON records
         df = df.reset_index()
         df["source"] = df["source"].astype(str)
-        return df.to_json(orient="records")
+        return json_text_response(with_epoch_milliseconds(df).to_json(orient="records"))
 
     @route("/<id>", strict_slashes=False)
     @use_kwargs(

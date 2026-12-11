@@ -19,6 +19,7 @@ from flexmeasures.utils import time_utils
 from flexmeasures.ui import flexmeasures_ui
 from flexmeasures.data.models.user import User, Account
 from flexmeasures.data.models.time_series import Sensor
+from flexmeasures.data.models.charts.chart_types import DEFAULT_SENSOR_CHART_TYPE
 from flexmeasures.ui.utils.chart_defaults import chart_options
 from flexmeasures.ui.utils.color_defaults import get_color_settings
 
@@ -42,7 +43,7 @@ def fall_back_to_flask_template(render_function):
 
 @fall_back_to_flask_template
 def render_flexmeasures_template(html_filename: str, **variables):
-    """Render template and add all expected template variables, plus the ones given as **variables."""
+    """Render template and add all expected template variables, plus the ones given as ``**variables``."""
     variables["FLEXMEASURES_ALLOW_DATA_OVERWRITE"] = current_app.config.get(
         "FLEXMEASURES_ALLOW_DATA_OVERWRITE"
     )
@@ -68,7 +69,10 @@ def render_flexmeasures_template(html_filename: str, **variables):
             value = value.replace(" ", "+")
         variables[key] = value
 
-    variables["chart_type"] = session.get("chart_type", "bar_chart")
+    # The sensor page passes the chart type to start with (see initial_chart_type), checked against the chart types it offers.
+    variables.setdefault(
+        "chart_type", session.get("chart_type", DEFAULT_SENSOR_CHART_TYPE)
+    )
 
     variables["page"] = html_filename.split("/")[-1].replace(".html", "")
 
@@ -133,6 +137,15 @@ def render_flexmeasures_template(html_filename: str, **variables):
         variables["breadcrumb_info"] = get_breadcrumb_info(
             asset, current_page=current_page
         )
+        if current_page is not None:
+            # Imported here, as the asset views' utils import this module.
+            from flexmeasures.ui.views.assets.utils import (
+                deleted_sensor_references_toast,
+            )
+
+            variables["deleted_sensor_references_toast"] = (
+                deleted_sensor_references_toast(variables["asset"])
+            )
     variables.update(get_color_settings(account))  # add color settings to variables
 
     return render_template(html_filename, **variables)

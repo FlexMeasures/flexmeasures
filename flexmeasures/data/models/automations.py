@@ -39,9 +39,12 @@ def get_default_automation_timezone(asset=None) -> str:
 
 def get_initial_cursor() -> datetime:
     """Return a cursor which keeps the automation's creation minute eligible."""
-    return server_now().astimezone(timezone.utc).replace(
-        second=0, microsecond=0
-    ) - timedelta(minutes=1)
+    return get_revision_start() - timedelta(minutes=1)
+
+
+def get_revision_start() -> datetime:
+    """Return the minute an automation's recurrence starts from, when it is created or reset, which is the current minute."""
+    return server_now().astimezone(timezone.utc).replace(second=0, microsecond=0)
 
 
 class Automation(db.Model, AuthModelMixin):
@@ -58,6 +61,15 @@ class Automation(db.Model, AuthModelMixin):
     """
 
     __tablename__ = "automation"
+    __table_args__ = (
+        db.CheckConstraint(
+            "max_dispatch_attempts IS NULL OR max_dispatch_attempts >= 1",
+            name="automation_max_dispatch_attempts_ck",
+        ),
+        db.CheckConstraint(
+            "max_job_retries >= 0", name="automation_max_job_retries_ck"
+        ),
+    )
 
     SUPPORTED_TYPES = ["forecasting", "scheduling", "reporting"]
 
@@ -93,8 +105,46 @@ class Automation(db.Model, AuthModelMixin):
         nullable=False,
         default=get_initial_cursor,
     )
-    schedule_revision = db.Column(db.Integer, nullable=False, default=1)
+    revision = db.Column(db.Integer, nullable=False, default=1)
+    # The first minute the current revision of the recurrence is due in, set on creation and on each reset (see `update_automation`).
+    # A time before it was not due by this recurrence, so a run waiting for this automation at that time goes ahead without it.
+    revision_started_at = db.Column(
+        db.DateTime(timezone=True),
+        nullable=False,
+        default=get_revision_start,
+    )
     active = db.Column(db.Boolean, nullable=False, default=True)
+    # Whether this automation is critical to the organisation running FlexMeasures.
+    # It changes nothing about how the automation runs or how its failures are retried;
+    # it only decides whether a failure is handed to the critical-failure hooks (see `flexmeasures.data.services.automation_failure_hooks`),
+    # where a host's own business logic can act on it, for instance by paging the engineer on duty.
+    critical = db.Column(db.Boolean, nullable=False, default=False)
+    # Whether `flexmeasures monitor automations` reports this automation's failed runs.
+    monitored = db.Column(
+        db.Boolean, nullable=False, default=True, server_default="true"
+    )
+    # When monitoring was last switched back on, which tells the digest which runs failed while it was off.
+    monitoring_resumed_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    # How a run of this automation is retried, which only applies to the types whose runs are retried at all (forecasts and schedules).
+    # A dispatch is retried when queueing the run's jobs fails; null keeps the defaults of `AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS` and of `_retry_delay`, which waits longer after each attempt.
+    max_dispatch_attempts = db.Column(db.Integer, nullable=True)
+    dispatch_retry_delay = db.Column(db.Interval, nullable=True)
+    # A job is retried when a worker ran it and it failed; by default it is not, and a set delay is waited before each retry.
+    max_job_retries = db.Column(
+        db.Integer, nullable=False, default=0, server_default="0"
+    )
+    job_retry_delay = db.Column(db.Interval, nullable=True)
+    # Whether the automation's runs can start and work: "ok", "runs-refused" or "runs-failing" (with a reason and a message),
+    # or "unknown" until first checked.
+    # It is stored rather than worked out on every read, so that listing automations stays cheap,
+    # and kept up to date after each run and whenever something it depends on changes (see `flexmeasures.data.services.automation_status`).
+    status = db.Column(
+        db.String(32), nullable=False, default="unknown", server_default="unknown"
+    )
+    status_reason = db.Column(db.String(64), nullable=True)
+    status_message = db.Column(db.Text, nullable=True)
+    # When the status last changed, which says since when an automation's runs have been refused.
+    status_changed_at = db.Column(db.DateTime(timezone=True), nullable=True)
     generator_id = db.Column(
         db.Integer, db.ForeignKey("data_source.id"), nullable=False
     )
@@ -122,6 +172,16 @@ class Automation(db.Model, AuthModelMixin):
         cascade="all, delete-orphan",
         passive_deletes=True,
         order_by="desc(AutomationRun.scheduled_at)",
+    )
+    # The automations whose latest run due at or before its own scheduled time each run of this one waits for (see `AutomationDependency`).
+    dependencies = db.relationship(
+        "AutomationDependency",
+        foreign_keys="AutomationDependency.automation_id",
+        back_populates="automation",
+        lazy=True,
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="AutomationDependency.upstream_id",
     )
 
     @validates("timezone")
@@ -183,6 +243,42 @@ class Automation(db.Model, AuthModelMixin):
         return get_automation_sensors(self)["output_sensors"]
 
 
+class AutomationDependency(db.Model):
+    """One automation that another automation's runs wait for.
+
+    A run of the dependent automation is dispatched only once the upstream automation's latest run due at or before its own scheduled time has ended,
+    and is skipped if that run failed, unless the dependency allows for failure.
+    """
+
+    __tablename__ = "automation_dependency"
+
+    automation_id = db.Column(
+        db.Integer,
+        db.ForeignKey("automation.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    upstream_id = db.Column(
+        db.Integer,
+        db.ForeignKey("automation.id", ondelete="CASCADE"),
+        primary_key=True,
+        index=True,
+    )
+    # Whether the dependent run goes ahead when the upstream run failed, rather than being skipped.
+    allow_failure = db.Column(db.Boolean, nullable=False, default=False)
+
+    automation = db.relationship(
+        "Automation", foreign_keys=[automation_id], back_populates="dependencies"
+    )
+    upstream = db.relationship("Automation", foreign_keys=[upstream_id])
+
+    def __repr__(self):
+        return "<AutomationDependency: automation %s waits for automation %s%s>" % (
+            self.automation_id,
+            self.upstream_id,
+            ", also when it fails" if self.allow_failure else "",
+        )
+
+
 # A job intent counts as dispatched from this status onwards: it is in Redis, whatever became of it since.
 AUTOMATION_RUN_JOB_QUEUED_OR_LATER = (
     "queued",
@@ -194,22 +290,29 @@ AUTOMATION_RUN_JOB_QUEUED_OR_LATER = (
 
 
 class AutomationRun(db.Model):
-    """Durable execution record for one scheduled automation occurrence."""
+    """Durable execution record for one run of an automation, scheduled or on demand."""
 
     __tablename__ = "automation_run"
     __table_args__ = (
-        db.UniqueConstraint(
+        # One run per scheduled occurrence, while on-demand runs can share a time with any other run.
+        db.Index(
+            "automation_run_occurrence_uq",
             "automation_id",
             "scheduled_at",
-            "schedule_revision",
-            name="automation_run_occurrence_uq",
+            "revision",
+            unique=True,
+            postgresql_where=db.text("trigger = 'schedule'"),
         ),
         db.CheckConstraint(
-            "dispatch_state IN ('pending', 'claimed', 'partially_queued', 'queued', 'failed')",
+            "trigger IN ('schedule', 'on-demand')",
+            name="automation_run_trigger_ck",
+        ),
+        db.CheckConstraint(
+            "dispatch_state IN ('pending', 'claimed', 'waiting', 'partially_queued', 'queued', 'failed')",
             name="automation_run_dispatch_state_ck",
         ),
         db.CheckConstraint(
-            "execution_state IN ('pending', 'running', 'succeeded', 'failed', 'canceled')",
+            "execution_state IN ('pending', 'running', 'succeeded', 'failed', 'canceled', 'skipped')",
             name="automation_run_execution_state_ck",
         ),
     )
@@ -230,10 +333,14 @@ class AutomationRun(db.Model):
         onupdate=server_now,
     )
     scheduled_at = db.Column(db.DateTime(timezone=True), nullable=False)
-    schedule_revision = db.Column(db.Integer, nullable=False)
+    revision = db.Column(db.Integer, nullable=False)
+    # Whether the run was due by the automation's schedule, or asked for on demand along with a chain of runs (see `run_automation_chain`).
+    trigger = db.Column(db.String(16), nullable=False, default="schedule")
     automation_type = db.Column(db.String(80), nullable=False)
     generator_id = db.Column(db.Integer, nullable=True)
+    # A run that is 'waiting' holds back its jobs until the upstream runs it depends on have ended (see `AutomationDependency`).
     dispatch_state = db.Column(db.String(32), nullable=False, default="pending")
+    # A run that is 'skipped' queued no jobs, because an upstream run it depends on did not succeed.
     execution_state = db.Column(db.String(32), nullable=False, default="pending")
     claim_owner = db.Column(db.String(128), nullable=True)
     claimed_at = db.Column(db.DateTime(timezone=True), nullable=True)
@@ -245,6 +352,11 @@ class AutomationRun(db.Model):
     execution_completed_at = db.Column(db.DateTime(timezone=True), nullable=True)
     last_error_type = db.Column(db.String(160), nullable=True)
     last_error_message = db.Column(db.Text, nullable=True)
+    # When the critical-failure hooks were told about this run, so that one run pages once,
+    # however many of its jobs fail and however often its dispatch is retried.
+    critical_failure_notified_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    # When `flexmeasures monitor automations` reported this run as failed or stuck, so that it is reported once.
+    alerted_at = db.Column(db.DateTime(timezone=True), nullable=True)
     parameters = db.Column(MutableDict.as_mutable(JSONB), nullable=False, default=dict)
     plan = db.Column(MutableDict.as_mutable(JSONB), nullable=False, default=dict)
 
@@ -274,6 +386,8 @@ class AutomationRun(db.Model):
         "dispatch_completed_at",
         "execution_started_at",
         "execution_completed_at",
+        "critical_failure_notified_at",
+        "alerted_at",
     )
     def validate_datetime_is_aware(
         self, key: str, value: datetime | None
@@ -374,10 +488,14 @@ class AutomationRunJob(db.Model):
     last_error_message = db.Column(db.Text, nullable=True)
     depends_on = db.Column(MutableList.as_mutable(JSONB), nullable=False, default=list)
     payload = db.Column(MutableDict.as_mutable(JSONB), nullable=False, default=dict)
+    # How often this job was queued again after it failed (see `retry_failed_automation_jobs`).
+    retry_count = db.Column(db.Integer, nullable=False, default=0, server_default="0")
+    # When a failed job is next queued again, which is only set while its run is still retried.
+    retry_due_at = db.Column(db.DateTime(timezone=True), nullable=True)
 
     run = db.relationship("AutomationRun", back_populates="job_intents")
 
-    @validates("enqueued_at", "started_at", "finished_at")
+    @validates("enqueued_at", "started_at", "finished_at", "retry_due_at")
     def validate_datetime_is_aware(
         self, key: str, value: datetime | None
     ) -> datetime | None:

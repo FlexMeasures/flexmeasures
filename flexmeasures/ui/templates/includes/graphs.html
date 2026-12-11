@@ -25,11 +25,14 @@
     import { convertToCSV } from "{{ url_for('flexmeasures_ui.static', filename='js/data-utils.js') }}?v={{ flexmeasures_version }}";
     import { apiBasePath, pollJobStatus, escapeHtml } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
     import { subtract, computeSimulationRanges, lastNMonths, encodeUrlQuery, getOffsetBetweenTimezonesForDate, toIsoStringWithOffset } from "{{ url_for('flexmeasures_ui.static', filename='js/daterange-utils.js') }}?v={{ flexmeasures_version }}";
-    import { partition, updateBeliefs, beliefTimedelta, setAbortableTimeout } from "{{ url_for('flexmeasures_ui.static', filename='js/replay-utils.js') }}?v={{ flexmeasures_version }}";
-    import { checkDSTTransitions, checkSourceMasking, checkStrictYAxisRanges, snapSelection, selectionStepMs } from "{{ url_for('flexmeasures_ui.static', filename='js/chart-data-utils.js') }}?v={{ flexmeasures_version }}";
+    import { BeliefTimeline, ReplayClock, BASE_REPLAY_RATE, DEFAULT_REPLAY_STEP_MS, REPLAY_PAUSE_GLIDE_MS, RedrawDurations, inferReplayStep, formatReplayStep, replayDataTime, stepBefore, stepFloor } from "{{ url_for('flexmeasures_ui.static', filename='js/replay-utils.js') }}?v={{ flexmeasures_version }}";
+    import { checkDSTTransitions, checkSourceMasking, checkStrictYAxisRanges, checkMissingKpiDays, snapSelection, selectionStepMs } from "{{ url_for('flexmeasures_ui.static', filename='js/chart-data-utils.js') }}?v={{ flexmeasures_version }}";
     import { fetchChartData, fetchChartAnnotations } from "{{ url_for('flexmeasures_ui.static', filename='js/chart-data-fetch.js') }}?v={{ flexmeasures_version }}";
+    import { restoreChartDateRange, rememberChartDateRange } from "{{ url_for('flexmeasures_ui.static', filename='js/chart-date-range.js') }}?v={{ flexmeasures_version }}";
     import { createChartDataCache } from "{{ url_for('flexmeasures_ui.static', filename='js/chart-data-cache.js') }}?v={{ flexmeasures_version }}";
-    import { renderFastChart, disposeFastChart, setFastChartReplayTime, setFastChartFullBeliefInfo, getFastChartVisibleTimeRange, refreshFastChartAnnotations, setFastChartSelection } from "{{ url_for('flexmeasures_ui.static', filename='js/fast-chart.js') }}?v={{ flexmeasures_version }}";
+    import { renderFastChart, fastChartDrawsChartType, disposeFastChart, setFastChartReplayTime, setFastChartFullBeliefInfo, getFastChartVisibleTimeRange, refreshFastChartAnnotations, setFastChartSelection, setFastChartSelectMode, setFastChartDrawMode, setFastChartDrawScale, getFastChartYAxisMax, getFastChartYAxisMin, refreshFastChartDraftValues, refreshFastChartPreview, isChargePointCompanionTitle } from "{{ url_for('flexmeasures_ui.static', filename='js/fast-chart.js') }}?v={{ flexmeasures_version }}";
+    import { wireDraftValuesPanel } from "{{ url_for('flexmeasures_ui.static', filename='js/draft-values.js') }}?v={{ flexmeasures_version }}";
+    import { wirePreviewStep, panelStepSwitcher, requestJson } from "{{ url_for('flexmeasures_ui.static', filename='js/draft-values-preview.js') }}?v={{ flexmeasures_version }}";
 
     // Only assets have a per-sub-chart "y-axis" config to check loaded data against.
     // Reassigned on save (see reloadChartData) since a save doesn't reload the page.
@@ -39,6 +42,8 @@
 
     // Global variables (Module scoped)
     let picker;
+    // What the preview step of the Draft values panel would save, drawn over the data ({points, superseded}, or null).
+    let draftPreview = null;
     let vegaView;
     let previousResult;
     // Holds the widest contiguous span fetched so far,
@@ -49,10 +54,20 @@
     // Selections are not serialised and their requests are not aborted,
     // so a slow earlier one can answer after a quick later one and draw the wrong range.
     let shownWindowGeneration = 0;
-    let previousPlaybackResult;
+    // All beliefs for the shown date range, as a timeline the replay walks through.
+    let replayTimeline = null;
+    // The step inferred from how often beliefs are formed, used when the step is set to Auto.
+    let replayAutoStepMs = null;
+    // The replay's belief time, tied to the wall clock (null while no replay runs).
+    let replayClock = null;
+    let replayFrameRequest = null;
+    // The belief time whose data the chart shows.
+    let replayShownTime = null;
+    // The clock motion the ruler was last handed.
+    let replayRulerMotion = null;
+    let replayRedrawDurations = new RedrawDurations();
     let storeStartDate;
     let storeEndDate;
-    let replaySpeed = 100;
     let chartType = '{{ chart_type }}';  // initial chart type from session variable
     let combineLegend = 'true';
     let dataPath;
@@ -67,11 +82,12 @@
     let sessionEnd = null;
     let minRes;
     let toggle;
-    let stepTriggered = false;
     let fastMode = localStorage.getItem('fm-fast-charts') !== '0';  // canvas-based fast chart is the default; users can opt out to Vega-Lite
     let fullBeliefInfo = localStorage.getItem('fm-full-belief-info') === '1';
     let syncFullBeliefInfoToggle = () => {};
     const fastChartElementId = 'fast-chart-container';
+    // The graph titles and sensor name the Charge Points chart goes by, as the registry of asset chart types names them.
+    const chargePointChartNames = {{ charge_point_chart_names | tojson }};
     let fastChartGroupSpec = null;  // subplot structure (titles + sensor groupings), mirroring the Vega-Lite chart
     // sensor id -> sensor type, seeded from the server-computed groupSpec, so we can
     // rebuild the groupSpec client-side (with y-axis titles) after an in-browser
@@ -83,7 +99,14 @@
     let fastChartWindow = null;
 
     if ('{{ active_page }}' == 'assets') {
-        chartType = 'chart_for_multiple_sensors';
+        chartType = 'default';
+    }
+
+    // On an asset, each chart type loads only the data it draws (see GenericAsset.chart_sensors),
+    // so the Default chart skips the charge point sessions that only the Charge Points chart shows.
+    // The sensor page's chart types all draw the one sensor, so its requests name none.
+    function chartDataChartType() {
+        return ('{{ active_page }}' === 'assets') ? chartType : undefined;
     }
 
     // Initialize Jinja variables
@@ -92,8 +115,7 @@
     chartAttributesPath = '/api/ui/asset/' + {{ asset.id }};
     datasetName = 'asset_' + {{ asset.id }};
     // Mirror the Vega-Lite chart's subplot structure (one entry per subplot, in order).
-    // Entries from validate_sensors_to_show() hold their sensors in a "plots" list,
-    // except the default-suggestion path, which uses top-level "sensor(s)" keys.
+    // Entries from validate_sensors_to_show() hold their sensors in a "plots" list (suggested graphs too).
     fastChartGroupSpec = [
         {% for item in asset.validate_sensors_to_show() %}
         {% set entry = namespace(sensors=[]) %}
@@ -131,7 +153,7 @@
         }{% if not loop.last %},{% endif %}
         {% endfor %}
     ];
-    {% set total_sensors = asset.sensors_to_show | map(attribute = 'sensors') | map('length') | sum %}
+    {% set total_sensors = (asset.sensors_to_show or []) | map(attribute = 'sensors') | map('length') | sum %}
     {% if total_sensors > 7 %}
     {% if session.get("keep_legends_below_graphs") %}
     combineLegend = 'true';
@@ -205,14 +227,14 @@
 
     // Chart types whose specs include annotation layers bound to the <datasetName>_annotations dataset
     function chartSupportsAnnotations() {
-        return chartType === 'bar_chart' || chartType === 'chart_for_multiple_sensors';
+        return chartType === 'bar-chart' || chartType === 'default';
     }
 
     {% if active_page == "sensors" and user_can_create_children_sensor %}
     function visibleRange() {
         if (!storeStartDate || !storeEndDate) return null;
         let range = null;
-        if (chartType === 'bar_chart') {
+        if (chartType === 'bar-chart') {
             if (fastRenderActive()) {
                 range = getFastChartVisibleTimeRange(fastChartElementId);
             } else if (vegaView) {
@@ -267,9 +289,13 @@
     // Round a range to what the annotation will cover: whole events on the grid of the first event shown,
     // or, for an instant or an instantaneous sensor, whole minutes (whole seconds when zoomed in to 10 minutes or less).
     function snapToSensorEvents(range) {
+        return snapSelection(range, sensorResolutionMs, sensorEventAnchorMs(), visibleSelectionStepMs());
+    }
+
+    // The grid of the sensor's events runs through the first event shown, or else through the start of the date picker interval.
+    function sensorEventAnchorMs() {
         const data = previousResult && previousResult.data;
-        const anchor = data && data.length > 0 ? new Date(data[0].event_start).getTime() : storeStartDate.getTime();
-        return snapSelection(range, sensorResolutionMs, anchor, visibleSelectionStepMs());
+        return data && data.length > 0 ? new Date(data[0].event_start).getTime() : storeStartDate.getTime();
     }
 
     function showAnnotationRange(range, info, isSelection) {
@@ -338,15 +364,127 @@
         event.preventDefault();
         clearAnnotationSelection();
     });
+
+    // The Draft values panel records values with the select or draw tool of the fast chart, and shows them over the data.
+    // Save and Preview hand them over in a "draftvaluesrecorded" event; nothing is saved from here.
+    const draftValuesPanel = wireDraftValuesPanel(document.getElementById('draftValuesPanel'), {
+        sensorId: {{ sensor.id }},
+        resolutionMs: sensorResolutionMs,
+        unit: {{ sensor.unit | tojson }},
+        timeZone: {{ sensor.timezone | tojson }},
+        getAnchorMs: sensorEventAnchorMs,
+        isTouch: window.matchMedia('(pointer: coarse)').matches,
+        chart: {
+            startSelecting: function () { return startDraftTool(setFastChartSelectMode); },
+            stopSelecting: function () { setFastChartSelectMode(fastChartElementId, false); },
+            startDrawing: function () { return startDraftTool(setFastChartDrawMode); },
+            stopDrawing: function () { setFastChartDrawMode(fastChartElementId, false); },
+            getYAxisMax: function () { return getFastChartYAxisMax(fastChartElementId); },
+            getYAxisMin: function () { return getFastChartYAxisMin(fastChartElementId); },
+            setDrawScale: function (yMax, yMin) { setFastChartDrawScale(fastChartElementId, yMax, yMin); },
+            showSelection: function (range) { setFastChartSelection(fastChartElementId, range); },
+            showDrafts: function (drafts) { refreshFastChartDraftValues(fastChartElementId, drafts); },
+        },
+    });
+
+    // Selecting and drawing need a tool that only the fast chart offers, and only with a time axis.
+    async function startDraftTool(setToolMode) {
+        if (!fastMode) await setFastMode(true);
+        if (chartType !== 'bar-chart') {
+            document.querySelector('#chart-type-picker .dropdown-item[data-chart-type="bar-chart"]').click();
+        }
+        // Switching to the fast chart renders it once its data is in, which may take a moment.
+        for (let attempt = 0; attempt < 50; attempt++) {
+            if (setToolMode(fastChartElementId, true)) return true;
+            await new Promise(function (resolve) { setTimeout(resolve, 100); });
+        }
+        showToast('The chart is still loading. Please try again in a moment.', 'info');
+        return false;
+    }
+
+    // Leaving the fast chart, or its time axis, ends recording and drawing, and keeps the draft values.
+    document.getElementById('fastChartToggle')?.addEventListener('change', function () {
+        if (!this.checked) {
+            draftValuesPanel.endRecording();
+            draftValuesPanel.stopDrawing();
+        }
+    });
+    document.querySelectorAll('#chart-type-picker .dropdown-item').forEach(function (item) {
+        item.addEventListener('click', function () {
+            if (item.dataset.chartType !== 'bar-chart') {
+                draftValuesPanel.endRecording();
+                draftValuesPanel.stopDrawing();
+            }
+        });
+    });
+
+    // Preview opens the panel's second step (Save saves them through it without showing it), which previews the draft values, possibly repeated, and saves them on Confirm.
+    // While it shows, the panel stays open, so the preview can be compared with the data on the chart.
+    const sensorDataPath = apiBasePath + '/api/v3_0/sensors/' + {{ sensor.id }} + '/data';
+    const jsonRequest = function (body) {
+        return { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
+    };
+    wirePreviewStep(document.querySelector('#draftValuesPanel [data-preview-step]'), {
+        sensorId: {{ sensor.id }},
+        resolutionMs: sensorResolutionMs,
+        unit: {{ sensor.unit | tojson }},
+        timeZone: {{ sensor.timezone | tojson }},
+        sourceId: {{ user_data_source_id | default(none) | tojson }},
+        api: {
+            // A dry run says what the same request would save, without saving it.
+            preview: function (body) { return requestJson(sensorDataPath, jsonRequest(Object.assign({}, body, { 'dry-run': true }))); },
+            // The chart data says whose each value is; the window shown is already held, so only data beyond it is fetched.
+            fetchBeliefs: function (range) {
+                return chartDataCache.load(dataPath, { start: range.start, end: range.end, chartType: chartDataChartType() }).then(
+                    function (beliefs) { return { ok: true, status: 200, body: beliefs.filter(function (b) { return b.sensor && b.sensor.id === {{ sensor.id }}; }) }; },
+                    function (e) { return { ok: false, status: 0, body: { message: e.message } }; },
+                );
+            },
+            save: function (payload) { return requestJson(sensorDataPath, jsonRequest(payload)); },
+            jobStatus: function (job) { return requestJson(apiBasePath + '/api/v3_0/jobs/' + encodeURIComponent(job)); },
+            // A user who never saved data before has no data source until their first save.
+            findOwnSource: function () {
+                return requestJson(apiBasePath + '/api/v3_0/sources?type=user').then(function (answer) {
+                    if (!answer.ok) return answer;
+                    const own = ((answer.body && answer.body.sources) || []).find(function (source) { return source.user_id === {{ current_user.id | tojson }}; });
+                    return { ok: true, status: answer.status, body: own ? own.id : null };
+                });
+            },
+        },
+        chart: {
+            showPreview: function (preview) {
+                draftPreview = preview;
+                refreshFastChartPreview(fastChartElementId, preview);
+            },
+            getWindow: function () { return { start: new Date(storeStartDate), end: new Date(storeEndDate) }; },
+            // The date picker selects whole local days, with an inclusive end date.
+            setWindow: function (range) {
+                const start = new Date(range.start);
+                start.setHours(0, 0, 0, 0);
+                const lastDay = new Date(range.end.getTime() - 1);
+                lastDay.setHours(0, 0, 0, 0);
+                picker.setDateRange(start, lastDay);
+                picker.gotoDate(lastDay);
+            },
+            reload: function () { document.dispatchEvent(new CustomEvent('newDataAvailable')); },
+        },
+        drafts: draftValuesPanel,
+        // Back to the draft values, the panel stays open while the user edits them on the chart, until the pointer has been over the panel and leaves it.
+        setVisible: panelStepSwitcher(document.getElementById('draftValuesPanel')),
+    });
     {% endif %}
 
-    {% if event_starts_after and event_ends_before %}
-    sessionStart = new Date('{{ event_starts_after }}');
-    sessionEnd = new Date('{{ event_ends_before }}');
-    sessionEnd.setSeconds(sessionEnd.getSeconds() - 1); // -1 second in case most recent event ends at midnight
-    sessionStart.setHours(0, 0, 0, 0); // get start of first day
-    sessionEnd.setHours(0, 0, 0, 0); // get start of last day
-    {% endif %}
+    const initialRange = restoreChartDateRange(
+        window.location.search, {{ event_starts_after | tojson }}, {{ event_ends_before | tojson }}
+    );
+    if (initialRange) {
+        sessionStart = new Date(initialRange.start);
+        sessionEnd = new Date(initialRange.end);
+        sessionEnd.setSeconds(sessionEnd.getSeconds() - 1); // -1 second in case most recent event ends at midnight
+        sessionStart.setHours(0, 0, 0, 0); // get start of first day
+        sessionEnd.setHours(0, 0, 0, 0); // get start of last day
+        rememberChartDateRange(initialRange.start, initialRange.end);
+    }
 
     {% if active_page == "sensors" and sensor.event_resolution.days > 0 %}
     minRes = "day";
@@ -365,16 +503,24 @@
         const fullBeliefInfoToggle = document.getElementById('fullBeliefInfoToggle');
         const fullBeliefInfoToggleContainer = document.getElementById('fullBeliefInfoToggleContainer');
         const beliefTooltipSupported = () => {
-            if ('{{ active_page }}' === 'sensors') { return chartType === 'bar_chart'; }
-            if (chartType !== 'chart_for_chargepoint_sessions') { return true; }
-            return (fastChartGroupSpec || []).some((group) =>
-                ['Power flow by type', 'Prices'].includes(group.title)
-            );
+            if ('{{ active_page }}' === 'sensors') { return chartType === 'bar-chart'; }
+            if (chartType !== 'charge-point-sessions') { return true; }
+            return (fastChartGroupSpec || []).some((group) => isChargePointCompanionTitle(group.title, chargePointChartNames));
         };
         syncFullBeliefInfoToggle = () => {
             if (!fullBeliefInfoToggleContainer) { return; }
             fullBeliefInfoToggleContainer.classList.toggle('d-none', !fastMode || !beliefTooltipSupported());
         };
+        // The fast chart draws the built-in chart types only;
+        // for another chart type (e.g. one registered by a plugin), the page shows the Vega-Lite chart, and disables the toggle to say so.
+        const fastChartToggleTitle = fastChartToggle ? fastChartToggle.parentElement.title : '';
+        const syncFastChartToggle = () => {
+            if (!fastChartToggle) { return; }
+            const drawable = chartTypeSupportedInFastMode();
+            fastChartToggle.disabled = !drawable;
+            fastChartToggle.parentElement.title = drawable ? fastChartToggleTitle : 'The fast chart cannot draw this chart type, so it is drawn with Vega-Lite.';
+        };
+        syncFastChartToggle();
         if (fullBeliefInfoToggle) {
             fullBeliefInfoToggle.checked = fullBeliefInfo;
             fullBeliefInfoToggle.addEventListener('change', function () {
@@ -388,14 +534,8 @@
             if (fastMode) {
                 applyFastMode();
             }
-            fastChartToggle.addEventListener('change', async function () {
-                fastMode = this.checked;
-                localStorage.setItem('fm-fast-charts', fastMode ? '1' : '0');
-                syncFullBeliefInfoToggle();
-                if (fastMode) {
-                    stopReplay();
-                }
-                await applyFastMode();
+            fastChartToggle.addEventListener('change', function () {
+                return setFastMode(this.checked);
             });
         } else {
             fastMode = false;  // no toggle on this page, so always use Vega-Lite
@@ -408,13 +548,19 @@
             e.preventDefault();
             toggleReplay();
         });
+        document.getElementById('replay-speed').addEventListener('change', function () {
+            if (replayClock) {
+                replayClock.setRate(replayRate(), performance.now());
+                requestReplayFrame();
+            }
+        });
 
-        {% if event_starts_after and event_ends_before %}
-        storeStartDate = new Date('{{ event_starts_after }}');
-        storeEndDate = new Date('{{ event_ends_before }}');
-        fastChartWindow = { start: storeStartDate.getTime(), end: storeEndDate.getTime() };
-        checkDSTTransitions(storeStartDate, storeEndDate);
-        {% endif %}
+        if (initialRange) {
+            storeStartDate = new Date(initialRange.start);
+            storeEndDate = new Date(initialRange.end);
+            fastChartWindow = { start: storeStartDate.getTime(), end: storeEndDate.getTime() };
+            checkDSTTransitions(storeStartDate, storeEndDate);
+        }
 
         // Initialize Picker
         const date = Date();
@@ -441,6 +587,7 @@
                 e.preventDefault();
                 chartType = this.getAttribute('data-chart-type');
                 syncFullBeliefInfoToggle();
+                syncFastChartToggle();
                 // Update the active state of the dropdown items
                 var dropdownItems = document.querySelectorAll('.dropdown-item');
                 dropdownItems.forEach(item => {
@@ -450,6 +597,15 @@
                         item.classList.remove('active');
                     }
                 });
+                {% if active_page == "assets" %}
+                // The data held was loaded for the previous chart type, which draws other sensors,
+                // so this one loads its own (reloadChartData renders it, in either renderer).
+                // A running replay is stopped first: it would keep drawing the previous chart type's data,
+                // and stopping it redraws the Vega-Lite chart, which must not land after the reload.
+                forgetReplayData();
+                stopReplay().catch(console.error).then(() => reloadChartData());
+                return;
+                {% endif %}
                 // Switch to the right renderer for the newly selected chart type: the
                 // fast chart if fast mode is on and this type supports it (updateFastChart),
                 // otherwise Vega-Lite (some chart types, like Charge Point sessions, are
@@ -666,6 +822,18 @@
             stopReplay();
         } else if (e.key === 'n') {
             stepReplay();
+        } else if (e.key === 'b') {
+            stepReplayBack();
+        } else if (e.key === 'r') {
+            rewindReplay();
+        } else if (e.key === '+' || e.key === '-') {
+            // Faster or slower replay
+            const speedPicker = document.getElementById('replay-speed');
+            const index = speedPicker.selectedIndex + (e.key === '+' ? 1 : -1);
+            if (index >= 0 && index < speedPicker.options.length) {
+                speedPicker.selectedIndex = index;
+                speedPicker.dispatchEvent(new Event('change'));
+            }
         }
     }, false);
 
@@ -709,7 +877,7 @@
         // and claims a count of its own, so that a selection made while it runs supersedes it in turn.
         const thisReload = ++shownWindowGeneration;
         const reloaded = await Promise.all([
-            chartDataCache.load(dataPath, { start: storeStartDate, end: storeEndDate, signal: signal }),
+            chartDataCache.load(dataPath, { start: storeStartDate, end: storeEndDate, chartType: chartDataChartType(), signal: signal }),
             fetchChartAnnotations(dataPath, { start: storeStartDate, end: storeEndDate, signal: signal }),
             embedAndLoad(chartSpecsPath + 'event_starts_after=' + storeStartDate.toISOString() + '&event_ends_before=' + storeEndDate.toISOString() + '&', elementId, datasetName, previousResult, storeStartDate, storeEndDate),
         ]).catch(console.error);
@@ -765,52 +933,49 @@
     });
     {% endif %}
 
-    {% if event_starts_after and event_ends_before %}
-    $("#spinner").show();
-    {% if active_subpage == "asset_graph" and has_kpis %}
-    // Copies, because getAssetKPIs advances the end date it is given, and these two are the
-    // chart's own window: the cache would then record a span a day wider than it holds.
-    // PR #2434 removes that advance, after which the copies are merely belt and braces.
-    getAssetKPIs(new Date(storeStartDate), new Date(storeEndDate));
-    {% endif %}
-    // The picker is already on the page, so a range can be selected while this first load is still running.
-    const thisInitialLoad = ++shownWindowGeneration;
-    // Through the cache, so that the very first date change already only fetches the days it adds.
-    const initialData = chartDataCache.load(dataPath, { start: storeStartDate, end: storeEndDate, signal: signal });
-    const initialResult = await Promise.all([
-        initialData,
-        fetchChartAnnotations(dataPath, { start: storeStartDate, end: storeEndDate, signal: signal }),
-        embedAndLoad(chartSpecsPath + 'event_starts_after=' + '{{ event_starts_after }}' + '&event_ends_before=' + '{{ event_ends_before }}' + '&', elementId, datasetName, previousResult, sessionStart, sessionEnd),
-    ]).catch(console.error);
-    $("#spinner").hide();
-    // A window has been selected while this was loading, so it is already on screen and this answer is stale.
-    if (initialResult && thisInitialLoad === shownWindowGeneration) {
-        const [fetchedInitialData, initialAnnotations] = initialResult;
-        if (!fastRenderActive() && vegaView) {
-            vegaView.change(datasetName, vega.changeset().remove(vega.truthy).insert(fetchedInitialData)).resize().run();
-        }
-        previousResult = {
-            start: new Date('{{ event_starts_after }}'),
-            end: new Date('{{ event_ends_before }}'),
-            data: fetchedInitialData,
-            annotations: initialAnnotations,
-        };
-        updateFastChart();
-        if (!fastRenderActive() && vegaView && chartSupportsAnnotations()) {
-            vegaView.change(datasetName + '_annotations', vega.changeset().remove(vega.truthy).insert(initialAnnotations)).resize().run();
-        }
-        {% if active_page == "sensors" and user_can_create_children_sensor %}
-        syncAnnotationRangeWithView();
+    if (initialRange) {
+        $("#spinner").show();
+        {% if active_subpage == "asset_graph" and has_kpis %}
+        // Copies, because getAssetKPIs advances the end date it is given, and these two are the
+        // chart's own window: the cache would then record a span a day wider than it holds.
+        // PR #2434 removes that advance, after which the copies are merely belt and braces.
+        getAssetKPIs(new Date(storeStartDate), new Date(storeEndDate));
         {% endif %}
-        checkSourceMasking(previousResult.data);
-        {% if active_page == "assets" %}
-        checkStrictYAxisRanges(previousResult.data, sensorsToShowForYAxisCheck);
-        {% endif %}
+        // The picker is already on the page, so a range can be selected while this first load is still running.
+        const thisInitialLoad = ++shownWindowGeneration;
+        // Through the cache, so that the very first date change already only fetches the days it adds.
+        const initialData = chartDataCache.load(dataPath, { start: storeStartDate, end: storeEndDate, chartType: chartDataChartType(), signal: signal });
+        const initialResult = await Promise.all([
+            initialData,
+            fetchChartAnnotations(dataPath, { start: storeStartDate, end: storeEndDate, signal: signal }),
+            embedAndLoad(chartSpecsPath + 'event_starts_after=' + initialRange.start.toISOString() + '&event_ends_before=' + initialRange.end.toISOString() + '&', elementId, datasetName, previousResult, initialRange.start, initialRange.end),
+        ]).catch(console.error);
+        $("#spinner").hide();
+        // A window has been selected while this was loading, so it is already on screen and this answer is stale.
+        if (initialResult && thisInitialLoad === shownWindowGeneration) {
+            const [fetchedInitialData, initialAnnotations] = initialResult;
+            if (!fastRenderActive() && vegaView) {
+                vegaView.change(datasetName, vega.changeset().remove(vega.truthy).insert(fetchedInitialData)).resize().run();
+            }
+            previousResult = {
+                start: new Date(initialRange.start),
+                end: new Date(initialRange.end),
+                data: fetchedInitialData,
+                annotations: initialAnnotations,
+            };
+            updateFastChart();
+            if (!fastRenderActive() && vegaView && chartSupportsAnnotations()) {
+                vegaView.change(datasetName + '_annotations', vega.changeset().remove(vega.truthy).insert(initialAnnotations)).resize().run();
+            }
+            {% if active_page == "sensors" and user_can_create_children_sensor %}
+            syncAnnotationRangeWithView();
+            {% endif %}
+            checkSourceMasking(previousResult.data);
+            {% if active_page == "assets" %}
+            checkStrictYAxisRanges(previousResult.data, sensorsToShowForYAxisCheck);
+            {% endif %}
+        }
     }
-    var timerangeNotSetYet = false;
-    {% else %}
-    var timerangeNotSetYet = true;
-    {% endif %}
     fetch(chartAttributesPath, {
         method: "GET",
         headers: { "Content-Type": "application/json" },
@@ -854,12 +1019,6 @@
                 var timerangeVar = 'timerange';
                 {% endif %}
 
-                // Detect if URL already specifies a range
-                const urlParams = new URLSearchParams(window.location.search);
-                const urlStartTimeRaw = urlParams.get('start_time');
-                const urlEndTimeRaw = urlParams.get('end_time');
-                const urlHasRange = urlStartTimeRaw && urlEndTimeRaw;
-
                 picker.setOptions({
                     dropdowns: {
                         minYear: start.getFullYear(),
@@ -867,40 +1026,27 @@
                     },
                 });
 
-                if (urlHasRange) {
-                    const urlStartTime = urlStartTimeRaw.replace(' ', '+');
-                    const urlEndTime = urlEndTimeRaw.replace(' ', '+');
-
-                    const urlStartDate = new Date(urlStartTime);
-                    const urlEndDateExclusive = new Date(urlEndTime);
-
-                    if (!isNaN(urlStartDate) && !isNaN(urlEndDateExclusive)) {
-                        // picker end date is inclusive → subtract 1 day
-                        urlEndDateExclusive.setDate(urlEndDateExclusive.getDate() - 1);
-
-                        // This fires the 'selected' event and load graphs
-                        picker.setDateRange(urlStartDate, urlEndDateExclusive);
-                        picker.gotoDate(urlEndDateExclusive);
-                    }
+                // Use the current selection: a user may have changed it while attributes loaded.
+                // This also keeps a restored browser range from being replaced by the older server session.
+                let newStartDate;
+                let newEndDate;
+                if (storeStartDate && storeEndDate) {
+                    newStartDate = new Date(storeStartDate);
+                    newEndDate = new Date(storeEndDate);
                 } else {
-                    // Original behaviour when there is no URL range
-
-                    if (timerangeNotSetYet) {
-                        // Initialize picker to the last 2 days of sensor data
-                        var nearEnd = new Date(end);
-                        nearEnd.setDate(nearEnd.getDate() - 2);
-                        var new_start_date = nearEnd;
-                        var new_end_date = end;
-                    } else {
-                        var new_start_date = new Date('{{ event_starts_after }}');
-                        var new_end_date = new Date('{{ event_ends_before }}');
-                    }
-
-                    // Persist the range on the datepicker UI so correct range is shown when the user opens the datepicker
-                    new_end_date.setDate(new_end_date.getDate() - 1); // inclusive picker end
-                    picker.setDateRange(new_start_date, new_end_date);
-                    picker.gotoDate(new_end_date);
+                    // Initialize picker to the last 2 days of sensor data.
+                    newStartDate = new Date(end);
+                    newStartDate.setDate(newStartDate.getDate() - 2);
+                    newEndDate = new Date(end);
                 }
+                // Persist the range on the datepicker UI so it is shown when the user opens it.
+                newEndDate.setDate(newEndDate.getDate() - 1); // inclusive picker end
+                // Unless it already shows it: setting a range counts as selecting it, which reloads the chart,
+                // and that would stop a replay started while these attributes loaded.
+                if (!pickerShowsRange(newStartDate, newEndDate)) {
+                    picker.setDateRange(newStartDate, newEndDate);
+                }
+                picker.gotoDate(newEndDate);
             }
         });
     });
@@ -909,6 +1055,15 @@
     // These helper function can only live in this file because they depend on some global variables as well as some HTML elements
     // In the future these could be refactored to accept more parameters and be moved to separate js files
     // Helper Functions ===========================================
+    // Whether the date picker has the given days selected (its end being inclusive).
+    function pickerShowsRange(startDate, endDate) {
+        const shownStart = picker.getStartDate();
+        const shownEnd = picker.getEndDate();
+        return !!shownStart && !!shownEnd
+            && shownStart.toJSDate().toDateString() === startDate.toDateString()
+            && shownEnd.toJSDate().toDateString() === endDate.toDateString();
+    }
+
     function createPicker(startDate, endDate, customRanges) {
         picker = new Litepicker({
             element: document.getElementById('datepicker'),
@@ -945,6 +1100,7 @@
             {% endif %}
 
             endDate.setDate(endDate.getDate() + 1);
+            rememberChartDateRange(startDate, endDate);
 
             // Update current url without reloading the page
             var base_url = window.location.href.split("?")[0];
@@ -1005,7 +1161,7 @@
         {% if active_page == "assets" %}
         checkStrictYAxisRanges(previousResult.data, sensorsToShowForYAxisCheck);
         {% endif %}
-        playBackDataLoadedForKnownDateRange = false;
+        forgetReplayData();
         if (!fastRenderActive() && vegaView && chartSupportsAnnotations()) {
             vegaView.change(datasetName + '_annotations', vega.changeset().remove(vega.truthy).insert(result[1])).resize().run();
         }
@@ -1014,16 +1170,29 @@
     return picker
     }
 
-    // Every chart type available on the asset/sensor pages (including the Charge
-    // Point sessions Gantt-style view) has a fast-chart.js renderer.
+    // Whether fast-chart.js draws the current chart type: it draws the built-in chart types (including the Charge Point sessions Gantt-style view),
+    // but not those registered by plugins, which are drawn with Vega-Lite.
     function chartTypeSupportedInFastMode() {
-        return true;
+        return fastChartDrawsChartType(chartType);
     }
 
     // True when the fast (canvas) chart should actually be shown & rendered right
     // now, i.e. the toggle is on AND the current chart type supports it.
     function fastRenderActive() {
         return fastMode && chartTypeSupportedInFastMode();
+    }
+
+    // Switch the fast chart on or off, as the toggle does, and remember the choice.
+    async function setFastMode(on) {
+        const fastChartToggle = document.getElementById('fastChartToggle');
+        if (fastChartToggle) { fastChartToggle.checked = on; }
+        fastMode = on;
+        localStorage.setItem('fm-fast-charts', fastMode ? '1' : '0');
+        syncFullBeliefInfoToggle();
+        if (fastMode) {
+            stopReplay();
+        }
+        await applyFastMode();
     }
 
     // Show either the fast (canvas-based) chart or the Vega-Lite chart, and render it
@@ -1052,11 +1221,12 @@
     function fastChartOptions() {
         return {
             groupSpec: fastChartGroupSpec,
+            chargePointChart: chargePointChartNames,
             // chart types (bar/histogram/heatmap) only apply on the sensor page; on
             // the asset page it's either the Charge Point sessions chart or the
             // default multi-sensor line chart.
             chartType: ('{{ active_page }}' === 'sensors') ? chartType
-                : (chartType === 'chart_for_chargepoint_sessions') ? chartType
+                : (chartType === 'charge-point-sessions') ? chartType
                 : 'line',
             legendsBelow: {{ 'true' if session.get("keep_legends_below_graphs") else 'false' }},
             // sensor page always shows legend below (single sensor, sources are the legend entries)
@@ -1069,6 +1239,10 @@
             timeWindow: fastChartWindow,
             // The sensor page lets users who can annotate select a time range on the chart.
             selectable: {{ 'true' if active_page == "sensors" and user_can_create_children_sensor else 'false' }},
+            {% if active_page == "sensors" and user_can_create_children_sensor %}
+            draftValues: draftValuesPanel.drafts,
+            previewValues: draftPreview,
+            {% endif %}
         };
     }
 
@@ -1134,13 +1308,41 @@
 
     function stepReplay() {
         if (toggle.classList.contains('stopped')) {
-            startReplay();
-            pauseReplay();
-            stepTriggered = true;
+            // Show the start of the replay, paused
+            startReplay({ paused: true });
         } else if (toggle.classList.contains('paused')) {
-            stepTriggered = true;
+            if (!replayClock) { return; }  // still loading
+            const now = performance.now();
+            const stepMs = replayStep();
+            replayClock.seek(stepFloor(replayClock.position(now), replayClock.start, stepMs) + stepMs, now);
+            requestReplayFrame();
         } else if (toggle.classList.contains('playing')) {
             pauseReplay();
+        }
+    }
+
+    // Step back to the previous step boundary: pausing first if playing, like stepping forward.
+    function stepReplayBack() {
+        if (toggle.classList.contains('playing')) {
+            pauseReplay();
+        } else if (toggle.classList.contains('paused') && replayClock) {
+            const now = performance.now();
+            replayClock.seek(stepBefore(replayClock.position(now), replayClock.start, replayStep()), now);
+            requestReplayFrame();
+        }
+    }
+
+    // Play the replay backward, from wherever it is (or from the end, if stopped); pause it if it is rewinding already.
+    function rewindReplay() {
+        if (toggle.classList.contains('stopped')) {
+            startReplay({ rewind: true });
+        } else if (replayClock && replayClock.rewinding) {
+            pauseReplay();
+        } else if (replayClock) {
+            toggle.classList.remove('paused');
+            toggle.classList.add('playing');
+            replayClock.play(performance.now(), -1);
+            requestReplayFrame();
         }
     }
 
@@ -1156,10 +1358,18 @@
     function pauseReplay() {
         toggle.classList.remove('playing');
         toggle.classList.add('paused');
+        if (replayClock) {
+            replayClock.pause(performance.now(), REPLAY_PAUSE_GLIDE_MS);
+            requestReplayFrame();
+        }
     }
     function resumeReplay() {
         toggle.classList.remove('paused');
         toggle.classList.add('playing');
+        if (replayClock) {
+            replayClock.play(performance.now());
+            requestReplayFrame();
+        }
     }
     async function stopReplay() {
         if (toggle.classList.contains('stopped')) {
@@ -1168,6 +1378,11 @@
         toggle.classList.remove('playing');
         toggle.classList.remove('paused');
         toggle.classList.add('stopped');
+        if (replayFrameRequest !== null) {
+            cancelAnimationFrame(replayFrameRequest);
+            replayFrameRequest = null;
+        }
+        replayClock = null;
 
         // Abort previous request and create abort controller for new request
         controller.abort();
@@ -1196,102 +1411,152 @@
         $("#spinner").hide();
     }
 
-    function startReplay() {
-        stepTriggered = false;
+    // Belief time passing per ms of wall time, at the chosen speed
+    function replayRate() {
+        return BASE_REPLAY_RATE * parseFloat(document.getElementById('replay-speed').value);
+    }
+
+    // The chosen step in ms, or the step inferred from the data when the step is set to Auto
+    function replayStep() {
+        const choice = document.getElementById('replay-step').value;
+        if (choice === 'auto') {
+            return replayAutoStepMs || DEFAULT_REPLAY_STEP_MS;
+        }
+        return parseInt(choice) * 60000;
+    }
+
+    // The data shown has changed, so the replay data has to be fetched again, and the Auto step inferred again
+    function forgetReplayData() {
+        playBackDataLoadedForKnownDateRange = false;
+        replayAutoStepMs = null;
+        showAutoReplayStep();
+    }
+
+    function showAutoReplayStep() {
+        const autoOption = document.querySelector('#replay-step option[value="auto"]');
+        autoOption.textContent = replayAutoStepMs ? 'Auto (' + formatReplayStep(replayAutoStepMs) + ')' : 'Auto';
+    }
+
+    function requestReplayFrame() {
+        if (replayFrameRequest === null) {
+            replayFrameRequest = requestAnimationFrame(replayFrame);
+        }
+    }
+
+    function startReplay({ paused = false, rewind = false } = {}) {
         toggle.classList.remove('stopped');
-        toggle.classList.add('playing');
-        var beliefTime = new Date(storeStartDate);
-        var numReplaySteps = Math.ceil((storeEndDate - storeStartDate) / beliefTimedelta);
+        toggle.classList.add(paused ? 'paused' : 'playing');
         const spinner = document.getElementById('spinner');
         if (!playBackDataLoadedForKnownDateRange) {
             spinner.hidden = false;
             spinner.style.display = 'block';
         }
-        Promise.all([
-            playBackDataLoadedForKnownDateRange ? Promise.resolve(previousPlaybackResult) :
+        const start = storeStartDate.getTime();
+        const end = storeEndDate.getTime();
+        (
+            playBackDataLoadedForKnownDateRange ? Promise.resolve() :
                 // Fetch time series data (all data, not only the most recent beliefs).
                 // Deliberately not through chartDataCache: that holds only the most recent belief per event,
                 // so mixing every belief into it would answer later chart requests with data the chart does not draw.
-                // Replay keeps its own copy in previousPlaybackResult instead.
-                fetchChartData(dataPath, { start: storeStartDate, end: storeEndDate, mostRecentBeliefsOnly: false, signal: signal }),
-        ]).then(function (result) {
-            previousPlaybackResult = result[0];
-            replayBeliefsData(result[0]);
-            playBackDataLoadedForKnownDateRange = true;
+                // Replay keeps its own copy in replayTimeline instead.
+                fetchChartData(dataPath, { start: storeStartDate, end: storeEndDate, mostRecentBeliefsOnly: false, chartType: chartDataChartType(), signal: signal })
+                    .then(function (beliefs) {
+                        replayTimeline = new BeliefTimeline(beliefs);
+                        replayAutoStepMs = inferReplayStep(beliefs);
+                        showAutoReplayStep();
+                        playBackDataLoadedForKnownDateRange = true;
+                    })
+        ).then(function () {
+            if (toggle.classList.contains('stopped')) { return; }
+            replayTimeline.reset();
+            replayShownTime = null;
+            replayRulerMotion = null;
+            replayRedrawDurations = new RedrawDurations();
+            replayClock = new ReplayClock(start, end, replayRate());
+            if (rewind) {
+                replayClock.seek(end, performance.now());
+            }
+            if (toggle.classList.contains('playing')) {
+                replayClock.play(performance.now(), rewind ? -1 : 1);
+            }
+            requestReplayFrame();
         }).catch(console.error)
             .finally(function () {
                 spinner.hidden = true;
                 spinner.style.display = 'none';
             });
+    }
 
-
-        const timer = ms => new Promise(res => setAbortableTimeout(res, Math.max(ms, 0), signal));
-
-        /**
-         * Replays beliefs data.
-         *
-         * As we go forward in time in steps, replayedData is updated with newData that was known at beliefTime,
-         * by splitting off newData from remainingData.
-         * Then, replayedData is loaded into the chart.
-         *
-         * @param {Array} remainingData Array containing beliefs.
-         */
-        async function replayBeliefsData(remainingData) {
-            var replayedData = [];
-            for (var beliefTime = new Date(storeStartDate); beliefTime <= storeEndDate; beliefTime = new Date(beliefTime.getTime() + beliefTimedelta)) {
-                while (document.getElementById('replay').classList.contains('paused')) {
-                    if (stepTriggered) {
-                        stepTriggered = false;
-                        break;
-                    }
-                    await timer(100);
+    /**
+     * Draws one animation frame of the replay.
+     *
+     * The ruler moves at the replay clock's constant speed by itself, so it is handed the clock's motion only when that changes.
+     * Then the data waits for the next frame, so the ruler hears about the change without waiting for the data to be redrawn.
+     *
+     * While playing, the data is redrawn whenever new beliefs became known by the clock's time;
+     * when drawing takes a while, the beliefs that became known in the meantime are drawn at once.
+     * The Vega chart is an exception: it redraws in full to move its ruler, so there the data and ruler move on per step.
+     * The data is drawn for where the clock will be when the redraw is expected to show, rather than where it was when the redraw started,
+     * so it keeps up with the ruler without getting ahead of it.
+     * While paused, the data catches up with the ruler exactly, once the ruler has glided to a stop.
+     *
+     * @param {number} now Wall time in ms, as passed by requestAnimationFrame.
+     */
+    function replayFrame(now) {
+        replayFrameRequest = null;
+        if (toggle.classList.contains('stopped') || !replayClock) {
+            return;
+        }
+        const position = replayClock.position(now);
+        const motion = replayClock.motion;
+        const motionKey = JSON.stringify(motion);
+        if (fastRenderActive() && motionKey !== replayRulerMotion) {
+            replayRulerMotion = motionKey;
+            setFastChartReplayTime(fastChartElementId, motion.position, { rate: motion.rate, end: motion.end, now: motion.wallTime ?? now });
+            requestReplayFrame();
+            return;
+        }
+        if (replayClock.gliding(now)) {
+            requestReplayFrame();
+            return;
+        }
+        const playing = replayClock.playing;
+        const stepMs = fastRenderActive() ? null : replayStep();
+        const dataTime = replayDataTime(playing ? replayClock.position(now + replayRedrawDurations.shortest) : position, playing, replayClock.start, stepMs, replayShownTime);
+        if (dataTime !== replayShownTime) {
+            const firstFrame = replayShownTime === null;
+            replayShownTime = dataTime;
+            const changed = replayTimeline.advanceTo(dataTime);
+            if (fastRenderActive()) {
+                if (changed || firstFrame) {
+                    renderFastChart(fastChartElementId, replayTimeline.data, fastChartOptions());
                 }
-                if (document.getElementById('replay').classList.contains('stopped')) {
-                    break;
+            } else if (vegaView) {
+                // Telling vega to remove all previous data and insert a completely new dataset turned out faster than removing only the obsolete beliefs and inserting only the new ones.
+                if (changed || firstFrame) {
+                    vegaView.change(datasetName, vega.changeset().remove(vega.truthy).insert(replayTimeline.data));
                 }
-                var s = performance.now();
-
-                // Split off one replay step of new data from the remaining data
-                var newData;
-                [newData, remainingData] = partition(
-                    remainingData,
-                    (item) => item.belief_time <= beliefTime.getTime(),
-                );
-
-                // Update beliefs in the replayed data given the new data
-                replayedData = updateBeliefs(replayedData, newData);
-
-                if (fastRenderActive()) {
-                    setFastChartReplayTime(fastChartElementId, beliefTime.getTime());
-                    renderFastChart(fastChartElementId, replayedData, fastChartOptions());
-                } else {
-                    if (!vegaView) {
-                        break;
-                    }
-
-                    /** When selecting a longer time period (more than a week), the replay slows down a bit. This
-                     * seems to be mainly from reloading the data into the graph. Slicing the data takes 10-30 ms, and
-                     * loading that data into the graph takes 30-200 ms, depending on how much data is shown in the
-                     * graph. After trying different approaches, we fell back to the original approach of telling vega
-                     * to remove all previous data and to insert a completely new dataset at each iteration. Updating
-                     * the view with removing only a few data points (representing obsolete beliefs) and inserting only
-                     * a few data points (representing the most recent new beliefs) actually made it slower.
-                     */
-                    vegaView.change(datasetName, vega.changeset().remove(vega.truthy).insert(replayedData));
-                    vegaView.change('replay', vega.changeset().remove(vega.truthy).insert({ 'belief_time': beliefTime }));
-                    vegaView.run().finalize();
-                }
-
-                document.getElementById('replay-time').innerHTML = beliefTime;
-
-                // Approximate constant speed
-                var e = performance.now();
-                var throttle = e - s;
-                await timer(replaySpeed - throttle);
+                vegaView.change('replay', vega.changeset().remove(vega.truthy).insert({ 'belief_time': new Date(dataTime) }));
+                vegaView.run().finalize();
             }
-
+            if (playing && (changed || firstFrame)) {
+                replayRedrawDurations.add(performance.now() - now);
+            }
+            document.getElementById('replay-time').innerHTML = new Date(dataTime);
+        }
+        if (replayClock.rewinding) {
+            if (position <= replayClock.start) {
+                // Rewound all the way: wait at the start
+                pauseReplay();
+                return;
+            }
+        } else if (position >= replayClock.end) {
             // Stop replay when finished
-            stopReplay()
+            stopReplay();
+            return;
+        }
+        if (replayClock.playing) {
+            requestReplayFrame();
         }
     }
 
@@ -1305,7 +1570,7 @@
             getAssetKPIs(new Date(startDate), new Date(endDate));
             {% endif %}
             // Only the days not already held are fetched (issue #101).
-            return chartDataCache.load(dataPath, { start: startDate, end: endDate, signal: signal });
+            return chartDataCache.load(dataPath, { start: startDate, end: endDate, chartType: chartDataChartType(), signal: signal });
         }
     }
 
@@ -1328,6 +1593,7 @@
 
                 // Create card for each KPI object
                 const data = response.data;
+                checkMissingKpiDays(response.has_missing_kpi_days);
                 // Set kpiCards to empty
                 kpiCards.innerHTML = '';
                 data.forEach(kpi => {

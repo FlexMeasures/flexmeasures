@@ -114,6 +114,22 @@ def test_pandas_reporter_config_schema(config, is_valid, db, app, setup_dummy_se
                     {
                         "name": "sensor_1_df",
                         "sensor": 1,
+                        "event-starts-after": "2023-06-07T00:00:00+02:00",
+                        "event-ends-before": "2023-06-07T00:00:00+02:00",
+                    }
+                ],
+                "output": [
+                    {"name": "df2", "sensor": 2}
+                ],  # sensor to save the output to
+            },
+            True,
+        ),
+        (  # the snake_case spelling, accepted up to v1.1, still works
+            {
+                "input": [
+                    {
+                        "name": "sensor_1_df",
+                        "sensor": 1,
                         "event_starts_after": "2023-06-07T00:00:00+02:00",
                         "event_ends_before": "2023-06-07T00:00:00+02:00",
                     }
@@ -387,3 +403,287 @@ def test_report_parameters_prefer_prior_over_a_leftover_belief_time(
         }
     )
     assert loaded["belief_time"].isoformat() == "2023-04-12T06:00:00+00:00"
+
+
+def _single_transformation_config(transformation: dict) -> dict:
+    return {
+        "required_input": [{"name": "sensor_1"}],
+        "required_output": [{"name": "final_output"}],
+        "transformations": [
+            {"df_input": "sensor_1", "df_output": "final_output", **transformation}
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    "transformation",
+    [
+        # File writes
+        {"method": "to_csv", "args": ["/tmp/x.py"], "kwargs": {"index": False}},
+        {"method": "to_pickle", "args": ["/tmp/x.pkl"]},
+        {"method": "to_json", "args": ["/tmp/x.json"]},
+        # Expression evaluation
+        {"method": "eval", "args": ["event_value > 3"]},
+        {"method": "query", "args": ["event_value > 3"]},
+        # Methods that call another method or function named by a string
+        {"method": "apply", "args": ["to_csv"]},
+        {"method": "agg", "args": ["to_csv"]},
+        {"method": "aggregate", "args": ["to_csv"]},
+        {"method": "transform", "args": ["to_csv"]},
+        {"method": "pipe", "args": ["to_csv"]},
+        {"method": "pipe", "args": ["sum"]},
+        # ... also when the name is hidden in a list, a dict or a keyword argument
+        {"method": "agg", "args": [["min", "to_csv"]]},
+        {"method": "agg", "args": [{"event_value": "to_pickle"}]},
+        {"method": "agg", "args": [{"event_value": ["max", "eval"]}]},
+        {"method": "transform", "kwargs": {"func": "to_json"}},
+        {"method": "apply", "args": ["query"]},
+        # ... or names one of these methods, a pseudo-method or no name at all
+        {"method": "apply", "args": ["apply"]},
+        {"method": "agg", "args": ["get_attribute"]},
+        {"method": "agg", "args": [[1]]},
+        {"method": "agg", "args": [None]},
+        {"method": "agg"},
+        {"method": "agg", "args": ["sum"], "kwargs": {"func": "max"}},
+        # Attributes that are not data
+        {"property": "to_csv"},
+        {"property": "__class__"},
+        {"property": "_data"},
+        # Attributes that lead from the sensor or asset to other objects
+        {"property": "owner"},
+        {"property": "secrets"},
+        {"property": "account"},
+        {"property": "consultancy_account"},
+        {"property": "users"},
+        {"property": "attributes"},
+    ],
+)
+def test_pandas_reporter_config_refuses_io_and_evaluation(
+    transformation, db, app, setup_dummy_sensors
+):
+    """A reporter config is user input (report triggers and automations), so it may only name pure transformations, not file writes or expression evaluation."""
+    with pytest.raises(ValidationError):
+        PandasReporterConfigSchema().load(_single_transformation_config(transformation))
+
+
+@pytest.mark.parametrize(
+    "transformation",
+    [
+        {"method": "sum", "kwargs": {"axis": 1}},
+        {"method": "where", "args": [True]},
+        {"method": "shift", "kwargs": {"periods": -1}},
+        # aligning one input to another, as in a count forward-filled onto a total's index
+        {
+            "method": "reindex_like",
+            "args": ["@sensor_1"],
+            "kwargs": {"method": "ffill"},
+        },
+        # a resampler method, as in resample("1h") followed by nearest()
+        {"method": "nearest"},
+        {"method": "get_attribute", "args": ["capacity_in_mw"]},
+        # methods called by name, if those are allowed too
+        {"method": "agg", "args": ["sum"]},
+        {"method": "aggregate", "args": [["min", "max"]]},
+        {"method": "agg", "args": [{"event_value": ["min", "max"]}]},
+        {"method": "agg", "kwargs": {"func": {"event_value": "mean"}}},
+        {"method": "apply", "args": ["abs"]},
+        {"method": "transform", "args": ["cumsum"]},
+        {"property": "index"},
+        {"property": "sensor"},
+        {"property": "generic_asset"},
+    ],
+)
+def test_pandas_reporter_config_allows_pure_transformations(
+    transformation, db, app, setup_dummy_sensors
+):
+    PandasReporterConfigSchema().load(_single_transformation_config(transformation))
+
+
+INPUT_FIELDS_IN_BOTH_SPELLINGS = [
+    ("event-starts-after", "event_starts_after", "2023-04-10T00:00:00+00:00"),
+    ("event-ends-before", "event_ends_before", "2023-04-11T00:00:00+00:00"),
+    ("prior", "belief_time", "2023-04-10T12:00:00+00:00"),
+    ("beliefs-after", "beliefs_after", "2023-04-09T00:00:00+00:00"),
+    ("horizons-at-least", "horizons_at_least", "PT1H"),
+    ("horizons-at-most", "horizons_at_most", "PT2H"),
+    ("source-types", "source_types", ["forecaster"]),
+    ("exclude-source-types", "exclude_source_types", ["reporter"]),
+    ("most-recent-beliefs-only", "most_recent_beliefs_only", False),
+    ("most-recent-events-only", "most_recent_events_only", True),
+    ("use-latest-version-per-event", "use_latest_version_per_event", False),
+    (
+        "one-deterministic-belief-per-event",
+        "one_deterministic_belief_per_event",
+        True,
+    ),
+    (
+        "one-deterministic-belief-per-event-per-source",
+        "one_deterministic_belief_per_event_per_source",
+        True,
+    ),
+    ("most-recent-only", "most_recent_only", True),
+    ("sum-multiple", "sum_multiple", False),
+]
+
+
+def test_input_accepts_the_snake_case_spelling_of_each_multiword_field_it_had_in_v1_1():
+    """Each multiword field of a reporter's input up to v1.1 keeps its snake_case spelling, and is listed above, so that neither spelling can go missing."""
+    from flexmeasures.data.schemas.io import Input
+
+    multiword_fields_in_v1_1 = {
+        "event_starts_after",
+        "event_ends_before",
+        "belief_time",
+        "beliefs_after",
+        "horizons_at_least",
+        "horizons_at_most",
+        "user_source_ids",
+        "source_account_ids",
+        "source_types",
+        "exclude_source_types",
+        "most_recent_beliefs_only",
+        "most_recent_events_only",
+        "use_latest_version_per_event",
+        "one_deterministic_belief_per_event",
+        "one_deterministic_belief_per_event_per_source",
+        "most_recent_only",
+        "sum_multiple",
+    }
+    assert set(Input.legacy_field_aliases) == multiword_fields_in_v1_1
+    listed = {(kebab, snake) for kebab, snake, _ in INPUT_FIELDS_IN_BOTH_SPELLINGS} | {
+        ("user-source-ids", "user_source_ids"),
+        ("source-account", "source_account_ids"),
+    }
+    assert {
+        (kebab, snake) for snake, kebab in Input.legacy_field_aliases.items()
+    } == listed
+    data_keys = {
+        field.data_key or name for name, field in Input._declared_fields.items()
+    }
+    assert set(Input.legacy_field_aliases.values()) <= data_keys
+
+
+def test_input_names_the_filters_as_report_parameters_and_sensor_references_do(
+    db, app, setup_dummy_sensors, setup_accounts
+):
+    """The cut-off is called `prior` and the organisation filter `source-account`, as elsewhere."""
+    from flexmeasures.data.schemas.io import Input
+
+    loaded = Input().load(
+        {
+            "sensor": 1,
+            "prior": "2023-04-10T12:00:00+00:00",
+            "source-account": [setup_accounts["Prosumer"].id],
+        }
+    )
+    assert "belief_time" in loaded and "source_account_ids" in loaded
+
+
+@pytest.mark.parametrize(
+    "kebab, snake, value",
+    INPUT_FIELDS_IN_BOTH_SPELLINGS,
+    ids=[kebab for kebab, _, _ in INPUT_FIELDS_IN_BOTH_SPELLINGS],
+)
+def test_input_loads_both_spellings_alike(
+    kebab, snake, value, db, app, setup_dummy_sensors
+):
+    from flexmeasures.data.schemas.io import Input
+
+    from_kebab = Input().load({"sensor": 1, kebab: value})
+    from_snake = Input().load({"sensor": 1, snake: value})
+
+    assert from_kebab == from_snake
+    assert snake in from_kebab
+
+
+def test_input_loads_source_references_in_both_spellings(
+    db, app, setup_dummy_sensors, setup_sources, setup_accounts
+):
+    from flexmeasures.data.schemas.io import Input
+
+    source_id = setup_sources["Seita"].id
+    account_id = setup_accounts["Prosumer"].id
+    from_kebab = Input().load(
+        {
+            "sensor": 1,
+            "user-source-ids": [source_id],
+            "source-account": [account_id],
+        }
+    )
+    from_snake = Input().load(
+        {
+            "sensor": 1,
+            "user_source_ids": [source_id],
+            "source_account_ids": [account_id],
+        }
+    )
+
+    assert from_kebab == from_snake
+    assert from_kebab["user_source_ids"][0].id == source_id
+    assert [account.id for account in from_kebab["source_account_ids"]] == [account_id]
+
+
+@pytest.mark.parametrize(
+    "schema_class, reporter_input",
+    [
+        (PandasReporterParametersSchema, {"name": "sensor_1_df", "sensor": 1}),
+        (AggregatorParametersSchema, {"sensor": 1}),
+    ],
+    ids=["PandasReporter", "AggregatorReporter"],
+)
+def test_reporter_input_refuses_a_field_given_in_both_spellings(
+    schema_class, reporter_input, db, app, setup_dummy_sensors
+):
+    parameters = {
+        "input": [
+            {"sensor": 2},
+            {
+                **reporter_input,
+                "source-types": ["forecaster"],
+                "source_types": ["scheduler"],
+            },
+        ],
+        "output": [{"name": "df2", "sensor": 2}],
+        "start": "2023-04-10T00:00:00+00:00",
+        "end": "2023-04-11T00:00:00+00:00",
+    }
+
+    with pytest.raises(ValidationError) as e:
+        schema_class().load(parameters)
+
+    assert e.value.messages["input"] == {
+        1: {
+            "source-types": [
+                "Given as both 'source-types' and 'source_types'. Use only 'source-types'."
+            ]
+        }
+    }
+
+
+def test_reporter_input_dumps_kebab_case_and_loads_it_back(
+    db, app, setup_dummy_sensors
+):
+    """A reporter dumps its deserialized parameters and loads them again on each run, so the dump must be spelled the way the load reads it."""
+    schema = PandasReporterParametersSchema()
+    loaded = schema.load(
+        {
+            "input": [
+                {
+                    "name": "sensor_1_df",
+                    "sensor": 1,
+                    "source_types": ["forecaster"],
+                    "most_recent_beliefs_only": False,
+                }
+            ],
+            "output": [{"name": "df2", "sensor": 2}],
+            "start": "2023-04-10T00:00:00+00:00",
+            "end": "2023-04-11T00:00:00+00:00",
+        }
+    )
+
+    dumped = schema.dump(loaded)
+
+    assert dumped["input"][0]["source-types"] == ["forecaster"]
+    assert dumped["input"][0]["most-recent-beliefs-only"] is False
+    assert "source_types" not in dumped["input"][0]
+    assert schema.load(dumped) == loaded

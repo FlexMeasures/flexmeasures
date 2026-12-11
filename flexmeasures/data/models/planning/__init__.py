@@ -11,6 +11,7 @@ from typing import Any, Type
 import numpy as np
 import pandas as pd
 from flask import current_app
+from marshmallow import ValidationError
 
 from flexmeasures.data import db
 from flexmeasures.data.models.data_sources import DataGenerator, DataSource
@@ -20,7 +21,8 @@ from flexmeasures.data.schemas.scheduling.config import (
     SchedulerConfigSchema,
     strip_momentary_flex_fields,
 )
-from flexmeasures.utils.coding_utils import deprecated, merge_or_append
+from flexmeasures.data.schemas.sensors import is_unset_sensor_reference
+from flexmeasures.utils.coding_utils import deprecated
 from .devices import INFLEXIBLE_DEVICE_KEYS
 from .exceptions import WrongEntityException
 
@@ -47,33 +49,204 @@ def _json_safe(value: Any) -> Any:
     return json.loads(json.dumps(value, default=encode))
 
 
-def _shadow_inflexible_device_keys(
-    db_flex_context: dict, passed_flex_context: dict | list | None
-) -> None:
-    """Drop the db context's inflexible-device keys when the passed flex-context defines any.
+# The fields of a serialized flex-context that stay at its top level, rather than counting for its electricity context.
+# The top-level commitments stay there, too, as each of them names its own commodity.
+# The deprecated price sensors do not stay there: like the other fields describing electricity, they are folded into a listed electricity context,
+# which rejects them (see CommodityFlexContextSchema.forbid_deprecated_price_sensors), rather than leaving them unused at the top level.
+TOP_LEVEL_FLEX_CONTEXT_KEYS = frozenset(("aggregate-power", "commitments"))
 
-    The inflexible-device keys form one field family: if the passed flex-context
-    defines any of them, the whole family from the db is shadowed, so the
-    deprecated and newer keys never mix across sources (mixing is rejected by
-    FlexContextSchema.check_inflexible_devices).
+
+def _commodity_of(context: dict) -> str:
+    return context.get("commodity", "electricity")
+
+
+def _lists_electricity(flex_context: dict | list) -> bool:
+    """Whether a serialized flex-context lists a commodity context for electricity."""
+    if isinstance(flex_context, dict):
+        flex_context = flex_context.get("commodities") or []
+    return any(_commodity_of(context) == "electricity" for context in flex_context)
+
+
+def _merge_contexts(context: dict, overriding_context: dict) -> dict:
+    """Merge two serialized contexts for the same commodity, with the fields of the overriding context taking precedence.
+
+    The inflexible-device keys form one field family:
+    if the overriding context defines any of them, the whole family from the other context is shadowed,
+    so the deprecated and newer keys never mix across sources (mixing is rejected by FlexContextSchema.check_inflexible_devices).
     """
-    if isinstance(passed_flex_context, dict):
-        passed_contexts = [passed_flex_context]
-    elif isinstance(passed_flex_context, list):
-        # Currently, only the electricity context is merged with the db context
-        # (see Scheduler.collect_flex_config)
-        passed_contexts = [
-            context
-            for context in passed_flex_context
-            if context.get("commodity", "electricity") == "electricity"
-        ]
+    if any(key in overriding_context for key in INFLEXIBLE_DEVICE_KEYS):
+        context = {k: v for k, v in context.items() if k not in INFLEXIBLE_DEVICE_KEYS}
+    return {**context, **overriding_context}
+
+
+def _split_flex_context(
+    flex_context: dict | list, fold_electricity: bool
+) -> tuple[dict, list[dict]]:
+    """Split a serialized flex-context into its top-level fields and its commodity contexts.
+
+    The fields at the top level of a flex-context passed as a dict describe electricity.
+    When folding these into the electricity context,
+    only the fields that stay at the top level (see TOP_LEVEL_FLEX_CONTEXT_KEYS) are returned as top-level fields,
+    and the others make up the electricity context, together with any listed electricity context, whose own fields take precedence.
+
+    :param flex_context:        The serialized flex-context.
+    :param fold_electricity:    Whether to fold the top-level fields describing electricity into the electricity context.
+    :returns:                   The top-level fields, and the commodity contexts.
+    """
+    if isinstance(flex_context, list):
+        return {}, [dict(context) for context in flex_context]
+    contexts = [dict(context) for context in flex_context.get("commodities") or []]
+    top_level = {k: v for k, v in flex_context.items() if k != "commodities"}
+    if not fold_electricity:
+        return top_level, contexts
+    electricity_fields = {
+        k: v
+        for k, v in top_level.items()
+        if k not in TOP_LEVEL_FLEX_CONTEXT_KEYS and k != "commodity"
+    }
+    top_level = {k: v for k, v in top_level.items() if k in TOP_LEVEL_FLEX_CONTEXT_KEYS}
+    for i, context in enumerate(contexts):
+        if _commodity_of(context) == "electricity":
+            contexts[i] = _merge_contexts(electricity_fields, context)
+            break
     else:
-        passed_contexts = []
-    if any(
-        key in context for context in passed_contexts for key in INFLEXIBLE_DEVICE_KEYS
+        contexts.insert(0, {"commodity": "electricity", **electricity_fields})
+    return top_level, contexts
+
+
+def merge_flex_contexts(
+    db_flex_context: dict, passed_flex_context: dict | list
+) -> dict:
+    """Merge a passed flex-context with the one stored on the asset (and its ancestors), with the passed fields taking precedence.
+
+    A flex-context describing only electricity (a dict without commodity contexts) is merged field by field.
+    Otherwise, the two flex-contexts are merged per commodity.
+    The top-level fields of each describe electricity.
+    If either flex-context lists an electricity context, or the passed one is a list, which has no top level,
+    those fields are folded into the electricity context (except those in TOP_LEVEL_FLEX_CONTEXT_KEYS),
+    so that it holds all fields for electricity, whichever form each flex-context came in.
+    Otherwise, they stay at the top level, which then serves as the electricity context, as before.
+
+    When folded, a top-level consumption price without a top-level production price also serves as the production price of the electricity context,
+    unless that context sets its own production price.
+    That way, the electricity context keeps the meaning that the top-level fields had,
+    as a production price falls back to the consumption price at the top level,
+    whereas a commodity context without a production price defaults to having no grid connection for production (see CommodityFlexContextSchema.fill_grid_connection_defaults).
+
+    Commitments passed for electricity replace the stored top-level commitments, like they do in a flex-context describing only electricity.
+    """
+    if (
+        isinstance(passed_flex_context, dict)
+        and not passed_flex_context.get("commodities")
+        and not db_flex_context.get("commodities")
     ):
-        for key in INFLEXIBLE_DEVICE_KEYS:
-            db_flex_context.pop(key, None)
+        return _merge_contexts(db_flex_context, passed_flex_context)
+    fold_electricity = (
+        isinstance(passed_flex_context, list)
+        or _lists_electricity(passed_flex_context)
+        or _lists_electricity(db_flex_context)
+    )
+    db_top_level, db_contexts = _split_flex_context(db_flex_context, fold_electricity)
+    passed_top_level, passed_contexts = _split_flex_context(
+        passed_flex_context, fold_electricity
+    )
+    if any(
+        "commitments" in context
+        for context in passed_contexts
+        if _commodity_of(context) == "electricity"
+    ):
+        db_top_level.pop("commitments", None)
+    contexts = []
+    for passed_context in passed_contexts:
+        commodity = _commodity_of(passed_context)
+        i = next(
+            (i for i, c in enumerate(db_contexts) if _commodity_of(c) == commodity),
+            None,
+        )
+        if i is None:
+            contexts.append(passed_context)
+        else:
+            contexts.append(_merge_contexts(db_contexts.pop(i), passed_context))
+    contexts.extend(db_contexts)
+    if fold_electricity and any(
+        _has_consumption_price_without_production_price(flex_context)
+        for flex_context in (db_flex_context, passed_flex_context)
+    ):
+        for context in contexts:
+            if _commodity_of(context) == "electricity":
+                context.setdefault("production-price", context["consumption-price"])
+                break
+    return {**_merge_contexts(db_top_level, passed_top_level), "commodities": contexts}
+
+
+def _has_consumption_price_without_production_price(flex_context: dict | list) -> bool:
+    """Whether the top level of a serialized flex-context sets a consumption price, but no production price."""
+    return (
+        isinstance(flex_context, dict)
+        and "consumption-price" in flex_context
+        and "production-price" not in flex_context
+    )
+
+
+_DROP = object()
+
+
+def _refuse_unset_sensor_references(value: Any, config_name: str) -> None:
+    """Refuse a sensor reference without a sensor in a passed flex-config.
+
+    Only sensor deletion leaves such a reference behind, in a stored flex-config, for its owner to pick a new sensor for.
+
+    :raises ValidationError: naming the flex-config the reference was passed in.
+    """
+    if is_unset_sensor_reference(value):
+        raise ValidationError(
+            f'A sensor reference in the {config_name} has no sensor (`"sensor": null`), which is how FlexMeasures marks a reference whose sensor was deleted.'
+            " Pick a sensor for it, or replace the reference with a fixed value."
+        )
+    if isinstance(value, dict):
+        for v in value.values():
+            _refuse_unset_sensor_references(v, config_name)
+    elif isinstance(value, list):
+        for v in value:
+            _refuse_unset_sensor_references(v, config_name)
+
+
+def _resolve_unset_sensor_references(value: Any, path: str) -> Any:
+    """Stand in for each sensor reference whose sensor was deleted, until its owner picks a new sensor for it.
+
+    A reference with a default is replaced by its default, as a fixed value.
+    A reference without one is dropped, so the field is treated as unset.
+    Either way, a warning names the field, as the schedule no longer follows the sensor its owner picked.
+
+    :param value:   A serialized flex-config, or a part of it.
+    :param path:    Where in the flex-config the value is, for the warning.
+    :returns:       The value with each such reference resolved, or `_DROP` for a reference to drop.
+    """
+    if is_unset_sensor_reference(value):
+        if "default" in value:
+            current_app.logger.warning(
+                f"The sensor referenced at `{path}` was deleted, so its default ({value['default']}) is used as a fixed value until a new sensor is picked."
+            )
+            return value["default"]
+        current_app.logger.warning(
+            f"The sensor referenced at `{path}` was deleted, and the reference has no default, so it is ignored until a new sensor is picked."
+        )
+        return _DROP
+    if isinstance(value, dict):
+        resolved_dict = {}
+        for k, v in value.items():
+            resolved = _resolve_unset_sensor_references(v, f"{path} > {k}")
+            if resolved is not _DROP:
+                resolved_dict[k] = resolved
+        return resolved_dict
+    if isinstance(value, list):
+        resolved_list = []
+        for i, v in enumerate(value):
+            resolved = _resolve_unset_sensor_references(v, f"{path} > {i}")
+            if resolved is not _DROP:
+                resolved_list.append(resolved)
+        return resolved_list
+    return value
 
 
 class Scheduler(DataGenerator):
@@ -186,12 +359,12 @@ class Scheduler(DataGenerator):
         Initialize a new Scheduler.
 
         TODO: We might adapt the class design, so that a Scheduler object is initialized with configuration parameters,
-              and can then be used multiple times (via compute()) to compute schedules of different kinds, e.g.
-                If we started later (put in a later start), what would the schedule be?
-                If we could change set points less often (put in a coarser resolution), what would the schedule be?
-                If we knew what was going to happen (put in a later belief_time), what would the schedule have been?
-              For now, we don't see the best separation between config and state parameters (esp. within flex models)
-              E.g. start and flex_model[soc_at_start] are intertwined.
+        and can then be used multiple times (via compute()) to compute schedules of different kinds, e.g.
+        - If we started later (put in a later start), what would the schedule be?
+        - If we could change set points less often (put in a coarser resolution), what would the schedule be?
+        - If we knew what was going to happen (put in a later belief_time), what would the schedule have been?
+        For now, we don't see the best separation between config and state parameters (esp. within flex models).
+        E.g. start and flex_model[soc_at_start] are intertwined.
         """
 
         if sensor is not None:
@@ -375,10 +548,15 @@ class Scheduler(DataGenerator):
 
         Note that self.flex_context overrides db_flex_context (from the asset and its ancestors).
         Merging twice would be wrong rather than merely wasteful, so this returns early when it already ran.
+
+        A stored sensor reference whose sensor was deleted is resolved here (see `_resolve_unset_sensor_references`),
+        while a passed one is refused.
         """
         # Tolerate a subclass which does not call this class's __init__, as plugins may not.
         if getattr(self, "_flex_config_collected", False):
             return
+        _refuse_unset_sensor_references(self.flex_context, "flex-context")
+        _refuse_unset_sensor_references(self.flex_model, "flex-model")
         self._flex_config_collected = True
         if self.asset is not None:
             asset = self.asset
@@ -386,17 +564,9 @@ class Scheduler(DataGenerator):
             asset = self.sensor.generic_asset
 
         # Merge the passed flex_context with the db_flex_context by matching commodities
-        db_flex_context = asset.get_flex_context()
-        _shadow_inflexible_device_keys(db_flex_context, self.flex_context)
-        if isinstance(self.flex_context, dict):
-            self.flex_context = {**db_flex_context, **self.flex_context}
-        elif isinstance(self.flex_context, list):
-            # Currently, db_flex_context is always a dict describing only electricity
-            merge_or_append(
-                db_flex_context,
-                self.flex_context,
-                match_key="commodity",
-                match_value="electricity",
+        if isinstance(self.flex_context, (dict, list)):
+            self.flex_context = merge_flex_contexts(
+                asset.get_flex_context(), self.flex_context
             )
 
         # Merge the passed flex_model with the db_flex_model by matching asset IDs
@@ -447,6 +617,13 @@ class Scheduler(DataGenerator):
             # Multi-asset case
             self.flex_model = combined_flex_model
 
+        self.flex_context = _resolve_unset_sensor_references(
+            self.flex_context, "flex-context"
+        )
+        self.flex_model = _resolve_unset_sensor_references(
+            self.flex_model, "flex-model"
+        )
+
     def deserialize_config(self):
         """
         Check all configurations we have, throwing either ValidationErrors or ValueErrors.
@@ -487,21 +664,21 @@ class Commitment:
     """Contractual commitment specifying prices for deviating from a given position.
 
     Attributes:
-        name:       Name of the commitment.
-        device:     Device to which the commitment pertains. If None, the commitment pertains to the EMS.
-        index:      Pandas DatetimeIndex defining the time slots to which the commitment applies.
-                    The index is shared by the group, quantity, upwards_deviation_price and downwards_deviation_price Pandas Series.
-        _type:      'any' or 'each'. Any deviation is penalized via 1 group, whereas each deviation is penalized via n groups.
-        group:      Each time slot is assigned to a group. Deviations are determined for each group.
-                    The deviation of a group is determined by the time slot with the maximum deviation within that group.
-        quantity:   The deviation for each group is determined with respect to this quantity.
-                    Can be initialized with a constant value, but always returns a Pandas Series (see also the `index` parameter).
-        upwards_deviation_price:
-                    The deviation in the upwards direction is priced against this price. Use a positive price to set a penalty.
-                    Can be initialized with a constant value, but always returns a Pandas Series (see also the `index` parameter).
-        downwards_deviation_price:
-                    The deviation in the downwards direction is priced against this price. Use a negative price to set a penalty.
-                    Can be initialized with a constant value, but always returns a Pandas Series (see also the `index` parameter).
+    :name:      Name of the commitment.
+    :device:    Device to which the commitment pertains. If None, the commitment pertains to the EMS.
+    :index:     Pandas DatetimeIndex defining the time slots to which the commitment applies.
+                The index is shared by the group, quantity, upwards_deviation_price and downwards_deviation_price Pandas Series.
+    :_type:     'any' or 'each'. Any deviation is penalized via 1 group, whereas each deviation is penalized via n groups.
+    :group:     Each time slot is assigned to a group. Deviations are determined for each group.
+                The deviation of a group is determined by the time slot with the maximum deviation within that group.
+    :quantity:  The deviation for each group is determined with respect to this quantity.
+                Can be initialized with a constant value, but always returns a Pandas Series (see also the `index` parameter).
+    :upwards_deviation_price:
+                The deviation in the upwards direction is priced against this price. Use a positive price to set a penalty.
+                Can be initialized with a constant value, but always returns a Pandas Series (see also the `index` parameter).
+    :downwards_deviation_price:
+                The deviation in the downwards direction is priced against this price. Use a negative price to set a penalty.
+                Can be initialized with a constant value, but always returns a Pandas Series (see also the `index` parameter).
     """
 
     name: str

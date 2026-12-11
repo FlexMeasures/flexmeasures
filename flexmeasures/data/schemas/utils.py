@@ -170,6 +170,11 @@ class SupportsLegacyFieldAliases:
 
     legacy_field_aliases: dict[str, str] = {}
 
+    # Where a field is given in both spellings, the canonical one wins by default.
+    # Set this to True to refuse such a message instead, naming both spellings,
+    # for a schema whose messages are written by hand (such as a report's parameters) rather than merged from several request locations.
+    refuse_both_spellings: bool = False
+
     @ma.pre_load
     def _apply_legacy_field_aliases(self, data, **kwargs):
         if not hasattr(data, "items") or not self.legacy_field_aliases:
@@ -178,6 +183,16 @@ class SupportsLegacyFieldAliases:
         # this hook's keys never pay for a copy.
         if not any(legacy_key in data for legacy_key in self.legacy_field_aliases):
             return data
+        if self.refuse_both_spellings:
+            errors = {
+                canonical_key: [
+                    f"Given as both '{canonical_key}' and '{legacy_key}'. Use only '{canonical_key}'."
+                ]
+                for legacy_key, canonical_key in self.legacy_field_aliases.items()
+                if legacy_key in data and canonical_key in data
+            }
+            if errors:
+                raise ma.ValidationError(errors)
         # Some incoming `data` objects are a MultiDict (e.g. when webargs
         # represents a JSON list as repeated keys), and other `@pre_load`
         # hooks may rely on MultiDict methods like `getlist` for keys we

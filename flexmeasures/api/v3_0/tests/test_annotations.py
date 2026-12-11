@@ -761,7 +761,7 @@ def test_post_annotation_response_schema(client, setup_api_test_data):
 def test_delete_sensor_annotations(client, setup_api_test_data, requesting_user, db):
     """Deleting a sensor's annotations respects the source and time filters, and spares what is registered elsewhere.
 
-    Only annotations lying entirely between start and until are deleted.
+    Only annotations lying entirely between start and end are deleted.
     An annotation that is also registered on the sensor's asset is only removed from the sensor.
     """
     sensor = setup_api_test_data["some gas sensor"]
@@ -801,7 +801,7 @@ def test_delete_sensor_annotations(client, setup_api_test_data, requesting_user,
         json={
             "source": source.id,
             "start": "2031-01-01T00:00:00+00:00",
-            "until": "2031-01-01T04:00:00+00:00",
+            "end": "2031-01-01T04:00:00+00:00",
         },
     )
     assert response.status_code == 200, response.json
@@ -831,7 +831,7 @@ def test_delete_sensor_annotations_of_another_organisation(
 
 
 @pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
-def test_delete_sensor_annotations_until_before_start(
+def test_delete_sensor_annotations_end_before_start(
     client, setup_api_test_data, requesting_user
 ):
     sensor = setup_api_test_data["some gas sensor"]
@@ -839,7 +839,66 @@ def test_delete_sensor_annotations_until_before_start(
         url_for("SensorAPI:delete_annotations", id=sensor.id),
         json={
             "start": "2031-01-02T00:00:00+00:00",
-            "until": "2031-01-01T00:00:00+00:00",
+            "end": "2031-01-01T00:00:00+00:00",
         },
     )
     assert response.status_code == 422
+
+
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_delete_sensor_annotations_refuses_until(
+    client, setup_api_test_data, requesting_user
+):
+    """Unlike DELETE /sensors/<id>/data, this endpoint never shipped with ``until``, so it takes no such alias."""
+    sensor = setup_api_test_data["some gas sensor"]
+    response = client.delete(
+        url_for("SensorAPI:delete_annotations", id=sensor.id),
+        json={"until": "2031-01-01T00:00:00+00:00"},
+    )
+    assert response.status_code == 422
+    assert "until" in response.json["message"]["json"]
+
+
+def test_post_annotation_with_prior_updates_end_unless_shared(
+    client, setup_api_test_data
+):
+    """Re-posting with a later end updates the annotation, unless another sensor shows it too."""
+    from flexmeasures.api.tests.utils import get_auth_token
+
+    auth_token = get_auth_token(client, "test_admin_user@seita.nl", "testtest")
+    db = client.application.db
+    sensor, other_sensor = db.session.scalars(select(Sensor).limit(2)).all()
+    annotation_data = {
+        "content": "EV target with prior",
+        "start": "2024-12-03T07:45:00+01:00",
+        "prior": "2024-12-02T12:00:00+01:00",
+    }
+
+    def post(sensor_id, end):
+        return client.post(
+            url_for("SensorAPI:post_annotation", id=sensor_id),
+            json=dict(annotation_data, end=end),
+            headers={"Authorization": auth_token},
+        )
+
+    # Extending the end of an annotation on one sensor updates it.
+    first = post(sensor.id, "2024-12-03T08:00:00+01:00")
+    assert first.status_code == 201, first.json
+    extended = post(sensor.id, "2024-12-03T08:15:00+01:00")
+    assert extended.status_code == 200, extended.json
+    assert extended.json["id"] == first.json["id"]
+    assert pd.Timestamp(extended.json["end"]) == pd.Timestamp(
+        "2024-12-03T08:15:00+01:00"
+    )
+
+    # Reusing it on another sensor with the same end links it there, too.
+    shared = post(other_sensor.id, "2024-12-03T08:15:00+01:00")
+    assert shared.status_code == 200, shared.json
+    assert shared.json["id"] == first.json["id"]
+
+    # Changing its end from the other sensor would move it on the first sensor, so it is refused.
+    conflict = post(other_sensor.id, "2024-12-03T09:00:00+01:00")
+    assert conflict.status_code == 409, conflict.json
+    db.session.expire_all()
+    annotation = db.session.get(Annotation, first.json["id"])
+    assert annotation.end == pd.Timestamp("2024-12-03T08:15:00+01:00")

@@ -84,7 +84,9 @@ def test_account_page_lets_admin_change_the_plan(
 ):
     """Admins get a dropdown of the plans they can put the account on."""
     prosumer_account = setup_accounts["Prosumer"]
-    db.session.add(Plan(name="Enterprise"))
+    db.session.add(Plan(name="Enterprise", max_users=1, max_assets=12, max_clients=0))
+    # The UI fixture adds a site admin to the three prosumer users.
+    db.session.add(Plan(name="At user quota", max_users=4))
     db.session.add(Plan(name="Retired plan", legacy=True))
     db.session.commit()
 
@@ -95,6 +97,19 @@ def test_account_page_lets_admin_change_the_plan(
     assert account_page.status_code == 200
     assert b'name="plan_id"' in account_page.data
     assert b"Enterprise" in account_page.data
+    assert (
+        b'data-quota-warning="The selected plan allows at most 1 active user. The organisation has 4.'
+        in account_page.data
+    )
+    # The prosumer serves no clients, so a plan without clients takes nothing away
+    assert b"The selected plan allows no client organisations." not in account_page.data
+    assert b"The selected plan allows at most 4 active users." in account_page.data
+    assert b"The selected plan allows at most 12 assets." not in account_page.data
+    assert (
+        b"FlexMeasures refuses additions or reactivations that would exceed a quota."
+        in account_page.data
+    )
+    assert b'id="plan-quota-warning"' in account_page.data
     # A plan we no longer hand out is not on offer
     assert b"Retired plan" not in account_page.data
 
@@ -405,6 +420,37 @@ def test_account_audit_log_shows_system_for_unattributed_event(db, client, as_ad
     assert b"None (Id: None)" not in audit_log_page.data
 
 
+@pytest.mark.parametrize(
+    "login_fixture, may_read",
+    [
+        ("as_prosumer_account_admin", True),
+        # A member without a role may read the account, but not its audit log.
+        ("as_prosumer_user1", False),
+    ],
+)
+def test_account_audit_log_is_for_whoever_may_read_it(
+    db, client, request, login_fixture, may_read
+):
+    """The account audit log page follows the same rule as the API, which is stricter than reading the account."""
+    account = find_user_by_email("test_prosumer_user@seita.nl").account
+    db.session.add(
+        AuditLog(
+            event_datetime=server_now(),
+            event=f"Event only some may read ({login_fixture})",
+            affected_account_id=account.id,
+        )
+    )
+    db.session.commit()
+    request.getfixturevalue(login_fixture)
+
+    response = client.get(url_for("AccountCrudUI:auditlog", account_id=account.id))
+
+    assert response.status_code == (200 if may_read else 403)
+    assert (
+        f"Event only some may read ({login_fixture})".encode() in response.data
+    ) == may_read
+
+
 def test_account_page_forbidden_for_different_account_user(
     db, client, setup_accounts, as_dummy_user3
 ):
@@ -420,3 +466,25 @@ def test_account_page_forbidden_for_different_account_user(
         follow_redirects=True,
     )
     assert account_page.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "login_fixture, expect_edit_panel",
+    [
+        ("as_prosumer_user1", False),
+        ("as_prosumer_account_admin", True),
+        ("as_admin", True),
+    ],
+)
+def test_account_page_offers_editing_to_account_admins(
+    db, client, request, login_fixture, expect_edit_panel
+):
+    """Only those who may edit the organisation get the edit panel and the attributes editor."""
+    request.getfixturevalue(login_fixture)
+    account = find_user_by_email("test_prosumer_user@seita.nl").account
+    account_page = client.get(
+        url_for("AccountCrudUI:get", account_id=account.id), follow_redirects=True
+    )
+    assert account_page.status_code == 200
+    assert (b"Edit account" in account_page.data) == expect_edit_panel
+    assert (b'id="editaccount"' in account_page.data) == expect_edit_panel

@@ -41,7 +41,7 @@ You need:
 - the hostname and login details of a user allowed to record data;
 - the ID of an existing sensor;
 - the sensor's unit, event resolution and timezone; and
-- Python 3.10 or newer.
+- Python 3.10 or newer (for running client commands).
 
 A sensor is the contract for a time series: it tells FlexMeasures what the values mean,
 which unit they use, how long each event lasts and which timezone applies.
@@ -92,6 +92,8 @@ If timestamps have no UTC offset, FlexMeasures interprets them in the sensor's t
 Explicit offsets avoid ambiguity around daylight-saving-time transitions.
 Aligning timestamps and frequency with the sensor's event resolution also makes the pipeline easier to reason about,
 although FlexMeasures can resample compatible resolutions.
+How it resamples depends on what the values are: a meter's consumption per interval in kWh or m³ needs the sensor attribute ``cell-method: sum``
+to be split and summed when posted at another resolution, while values without it are repeated and averaged (see :ref:`cell-method <cell_method>`).
 
 Optionally validate the file in the UI
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -284,7 +286,7 @@ For example, upload a file with an access token:
 
 Or post values as JSON:
 
-.. code-block:: console
+.. code-block:: bash
 
     $ curl --fail-with-body \
         -H "Authorization: ${FLEXMEASURES_ACCESS_TOKEN}" \

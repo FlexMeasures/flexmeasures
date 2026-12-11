@@ -8,9 +8,11 @@ FlexMeasures is designed as a multi-tenant platform. This means that one FlexMea
 Tenants are represented by accounts. Users belong to exactly one account, and FlexMeasures applies authorization checks throughout the UI and API so that regular tenant users cannot see or change another tenant's data.
 
 Consultancy and B2B2B
---------------------
+---------------------
 
 Consultancy extends this model to multi-level multi-tenancy, sometimes called B2B2B. A consultancy account can have client accounts. Users in the consultancy account with the ``consultant`` user role can access consultancy-related data in those client accounts and can create new client accounts themselves.
+
+Consultant access follows the whole consultancy chain downwards, at any depth: a consultant in an account can read and edit the accounts, assets, sensors, users and audit logs of all its client accounts, and of their clients, and so on. In the recommended structure below, that means a consultant in the host account reaches every tenant and every tenant's customers. Consultants never reach sideways (a sibling client account) or upwards (their own consultancy).
 
 This is useful when the host serves several first-level tenants, and some of those tenants manage their own customers on the same FlexMeasures platform.
 
@@ -39,7 +41,7 @@ We recommend keeping the host account at the top. This account should contain th
 
 .. note::
 
-   FlexMeasures does not technically limit the consultancy tree to two levels. A second-level tenant can also add its own clients if that account has the ``Consultancy`` account role and its user has the ``consultant`` role. Hosts can prevent deeper structures by not giving those accounts the ``Consultancy`` account role. Only admin users can grant or remove account roles.
+   The consultancy tree is not limited to two levels. A second-level tenant can also add its own clients if that account has the ``Consultancy`` account role and its user has the ``consultant`` role, and because consultant access cascades downwards, a consultant in the host account then reaches those deeper clients, too. Hosts can prevent deeper structures by not giving accounts below the first level the ``Consultancy`` account role, which stops those accounts from gaining clients of their own. Only admin users can grant or remove account roles.
 
 How to manage consultancy tenants
 ---------------------------------
@@ -71,9 +73,11 @@ When creating a user from the CLI, the role can be assigned immediately:
 Add a new client account
 ^^^^^^^^^^^^^^^^^^^^^^^^
 
-Admin users can create accounts and choose their consultancy account. Consultant users in a ``Consultancy`` account can create client accounts from their own account page with *Add client account*. In that case, FlexMeasures automatically links the new account as a client account of the consultant's own account.
+Admin users can create accounts and choose their consultancy account. Consultant users in a ``Consultancy`` account can create client accounts from their own account page with *Add client account*. In that case, FlexMeasures automatically links the new account as a client account of the consultant's own account. Consultants can also choose one of their client accounts that itself has the ``Consultancy`` account role, so a top-level consultancy can add clients to its clients as well.
 
-The same behavior is available through ``POST /api/v3_0/accounts``. For consultant users, the created account is automatically linked to their own account as consultancy account.
+The same behavior is available through ``POST /api/v3_0/accounts``: for consultant users, the created account is automatically linked to their own account as consultancy account, unless ``consultancy-account-id`` names one of their client consultancy accounts.
+
+An account's consultancy can be changed later with ``PATCH /api/v3_0/accounts/{id}`` (``consultancy-account-id``), by admin users and by consultants anywhere above that account in the chain. A change that would create a loop in the chain is refused with ``422``. Each change is recorded in the audit log of the account, and in those of its old and its new consultancy account, so a consultancy that loses a client account can see who moved it, and when.
 
 First account on a new instance
 -------------------------------

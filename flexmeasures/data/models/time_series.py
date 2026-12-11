@@ -17,13 +17,14 @@ from sqlalchemy.schema import UniqueConstraint
 from sqlalchemy import inspect
 from sqlalchemy.dialects.postgresql import JSONB
 import timely_beliefs as tb
+from timely_beliefs.beliefs.materialized_views import get_most_recent_beliefs_mview
 from timely_beliefs.beliefs.probabilistic_utils import get_median_belief
 import timely_beliefs.utils as tb_utils
 
 from flexmeasures.auth.policy import AuthModelMixin, ACCOUNT_ADMIN_ROLE, CONSULTANT_ROLE
 from flexmeasures.data import db
 from flexmeasures.data.models.legacy_migration_utils import upgrade_value
-from flexmeasures.data.models.data_sources import keep_latest_version
+from flexmeasures.data.models.data_sources import keep_latest_version, source_family
 from flexmeasures.data.models.parsing_utils import (
     parse_source_arg,
     parse_source_arg_per_entry,
@@ -36,7 +37,10 @@ from flexmeasures.utils.entity_address_utils import (
     EntityAddressException,
     build_entity_address,
 )
-from flexmeasures.utils.time_utils import truncated_integer_epochs
+from flexmeasures.utils.time_utils import (
+    truncated_integer_epochs,
+    with_epoch_milliseconds,
+)
 from flexmeasures.utils.unit_utils import (
     is_energy_unit,
     is_power_unit,
@@ -55,6 +59,37 @@ from flexmeasures.data.queries.annotations import filter_by_belief_time
 from flexmeasures.data.queries.sensors import query_sensors_by_proximity
 from flexmeasures.utils.coding_utils import OrderByIdMixin
 from flexmeasures.utils.geo_utils import parse_lat_lng
+
+
+def _resolve_event_window_aliases(
+    event_starts_after: datetime_type | None,
+    event_ends_before: datetime_type | None,
+    events_occurring_after: datetime_type | None,
+    events_occurring_before: datetime_type | None,
+) -> tuple[datetime_type | None, datetime_type | None]:
+    """Take ``events_occurring_after`` and ``events_occurring_before`` as clearer names for ``event_starts_after`` and ``event_ends_before``.
+
+    Despite their names, the old parameters select events that *end* after and *start* before the given times
+    (a workaround for https://github.com/FlexMeasures/flexmeasures/issues/484), so that, for instance, an hourly event
+    that started at 09:00 still counts at 09:10 when asking for events after 09:00 minus an hour.
+    The new names say what they do: events that occur, at least in part, after (or before) the given time.
+    They have exactly the same meaning as the old ones, which keep working.
+
+    :raises ValueError: if both names are given for the same bound
+    """
+    if events_occurring_after is not None:
+        if event_starts_after is not None:
+            raise ValueError(
+                "Pass either events_occurring_after or event_starts_after, not both."
+            )
+        event_starts_after = events_occurring_after
+    if events_occurring_before is not None:
+        if event_ends_before is not None:
+            raise ValueError(
+                "Pass either events_occurring_before or event_ends_before, not both."
+            )
+        event_ends_before = events_occurring_before
+    return event_starts_after, event_ends_before
 
 
 class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
@@ -167,7 +202,7 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
             f"account:{self.generic_asset.account_id}",
             (
                 (
-                    f"account:{self.generic_asset.owner.consultancy_account_id}",
+                    f"consultancy-of:{self.generic_asset.owner.id}",
                     f"role:{CONSULTANT_ROLE}",
                 )
                 if self.generic_asset.owner is not None
@@ -181,7 +216,7 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
             ),
             (
                 (
-                    f"account:{self.generic_asset.owner.consultancy_account_id}",
+                    f"consultancy-of:{self.generic_asset.owner.id}",
                     f"role:{CONSULTANT_ROLE}",
                 )
                 if self.generic_asset.owner is not None
@@ -432,13 +467,17 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
         as_json: bool = False,
         compress_json: bool = False,
         resolution: str | timedelta | None = None,
+        events_occurring_after: datetime_type | None = None,
+        events_occurring_before: datetime_type | None = None,
     ) -> tb.BeliefsDataFrame | str:
         """Search all beliefs about events for this sensor.
 
         If you don't set any filters, you get the most recent beliefs about all events.
 
-        :param event_starts_after: only return beliefs about events that start after this datetime (inclusive)
-        :param event_ends_before: only return beliefs about events that end before this datetime (inclusive)
+        :param event_starts_after: only return beliefs about events that occur, at least in part, after this datetime: despite the name, the events that end after it (see https://github.com/FlexMeasures/flexmeasures/issues/484); ``events_occurring_after`` is a clearer name for it
+        :param event_ends_before: only return beliefs about events that occur, at least in part, before this datetime: despite the name, the events that start before it; ``events_occurring_before`` is a clearer name for it
+        :param events_occurring_after: only return beliefs about events that occur, at least in part, after this datetime; a clearer name for ``event_starts_after``, which has this same meaning (see https://github.com/FlexMeasures/flexmeasures/issues/484)
+        :param events_occurring_before: only return beliefs about events that occur, at least in part, before this datetime; a clearer name for ``event_ends_before``, which has this same meaning
         :param beliefs_after: only return beliefs formed after this datetime (inclusive)
         :param beliefs_before: only return beliefs formed before this datetime (inclusive)
         :param horizons_at_least: only return beliefs with a belief horizon equal or greater than this timedelta (for example, use timedelta(0) to get ante knowledge time beliefs)
@@ -452,13 +491,19 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
         :param most_recent_beliefs_only: only return the most recent beliefs for each event from each source (minimum belief horizon). Defaults to True.
         :param most_recent_events_only: only return (post knowledge time) beliefs for the most recent event (maximum event start). Defaults to False.
         :param most_recent_only: only return a single belief, the most recent from the most recent event. Fastest method if you only need one. Defaults to False. Setting this to True will turn off usage of most_recent_beliefs_only and most_recent_events_only. Use with care when data uses cumulative probability (more than one belief per event_start and horizon).
-        :param one_deterministic_belief_per_event: only return a single value per event (no probabilistic distribution and only 1 source). Where several sources report an event, the one to keep is chosen by version within a family of sources sharing a name, type and model, and between families by the order the sources were passed in, then by the most recent belief, then by the highest source id.
+        :param one_deterministic_belief_per_event: only return a single value per event (no probabilistic distribution and only 1 source). Where several sources report an event, the one to keep is chosen by version within a family of sources (sharing a name, type and model, see `source_family`), and between families by the order the sources were passed in, then by the most recent belief, then by the highest source id.
         :param one_deterministic_belief_per_event_per_source: only return a single value per event per source (no probabilistic distribution)
         :param as_json: return beliefs in JSON format (e.g. for use in charts) rather than as BeliefsDataFrame
         :param compress_json: return beliefs, sensors and sources as separate datasets to be used for lookups
         :param resolution: optionally set the resolution of data being displayed
         :returns: BeliefsDataFrame or JSON string (if as_json is True)
         """
+        event_starts_after, event_ends_before = _resolve_event_window_aliases(
+            event_starts_after,
+            event_ends_before,
+            events_occurring_after,
+            events_occurring_before,
+        )
         bdf = TimedBelief.search(
             sensors=self,
             event_starts_after=event_starts_after,
@@ -485,7 +530,7 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
             df["sensor"] = self
             df["sensor"] = df["sensor"].apply(lambda x: x.as_dict)
             df["source"] = df["source"].apply(lambda x: x.as_dict)
-            return df.to_json(orient="records")
+            return with_epoch_milliseconds(df).to_json(orient="records")
         elif as_json and compress_json:
             df = bdf.reset_index()
 
@@ -520,7 +565,7 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
 
     def chart(
         self,
-        chart_type: str = "bar_chart",
+        chart_type: str = "bar-chart",
         event_starts_after: datetime_type | None = None,
         event_ends_before: datetime_type | None = None,
         beliefs_after: datetime_type | None = None,
@@ -535,13 +580,17 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
         include_account_annotations: bool = False,
         dataset_name: str | None = None,
         resolution: str | timedelta | None = None,
+        events_occurring_after: datetime_type | None = None,
+        events_occurring_before: datetime_type | None = None,
         **kwargs,
     ) -> dict:
         """Create a vega-lite chart showing sensor data.
 
-        :param chart_type: currently only "bar_chart" # todo: where can we properly list the available chart types?
-        :param event_starts_after: only return beliefs about events that start after this datetime (inclusive)
-        :param event_ends_before: only return beliefs about events that end before this datetime (inclusive)
+        :param chart_type: name of a sensor chart type, as listed in the registry of sensor chart types (SENSOR_CHART_TYPES in flexmeasures.data.models.charts.chart_types), such as "bar-chart"; legacy names such as "bar_chart" are still accepted
+        :param event_starts_after: only return beliefs about events that occur, at least in part, after this datetime: despite the name, the events that end after it (see https://github.com/FlexMeasures/flexmeasures/issues/484); ``events_occurring_after`` is a clearer name for it
+        :param event_ends_before: only return beliefs about events that occur, at least in part, before this datetime: despite the name, the events that start before it; ``events_occurring_before`` is a clearer name for it
+        :param events_occurring_after: only return beliefs about events that occur, at least in part, after this datetime; a clearer name for ``event_starts_after``, which has this same meaning (see https://github.com/FlexMeasures/flexmeasures/issues/484)
+        :param events_occurring_before: only return beliefs about events that occur, at least in part, before this datetime; a clearer name for ``event_ends_before``, which has this same meaning
         :param beliefs_after: only return beliefs formed after this datetime (inclusive)
         :param beliefs_before: only return beliefs formed before this datetime (inclusive)
         :param source: search only beliefs by this source (pass the DataSource, or its name or id) or list of sources
@@ -554,6 +603,13 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
         :param resolution: optionally set the resolution of data being displayed
         :returns: JSON string defining vega-lite chart specs
         """
+
+        event_starts_after, event_ends_before = _resolve_event_window_aliases(
+            event_starts_after,
+            event_ends_before,
+            events_occurring_after,
+            events_occurring_before,
+        )
 
         # Set up chart specification
         if dataset_name is None:
@@ -617,7 +673,9 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
             # Annotations to JSON records
             annotations_df = annotations_df.reset_index()
             annotations_df["source"] = annotations_df["source"].astype(str)
-            annotations_data = annotations_df.to_json(orient="records")
+            annotations_data = with_epoch_milliseconds(annotations_df).to_json(
+                orient="records"
+            )
 
             # Combine chart specs, data and annotations
             chart_specs["datasets"] = {
@@ -631,11 +689,12 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
     def timerange(self) -> dict[str, datetime_type]:
         """Time range for which sensor data exists.
 
-        :returns: dictionary with start and end, for example:
-                  {
-                      'start': datetime.datetime(2020, 12, 3, 14, 0, tzinfo=pytz.utc),
-                      'end': datetime.datetime(2020, 12, 3, 14, 30, tzinfo=pytz.utc)
-                  }
+        :returns: dictionary with start and end,
+            for example:
+                {
+                    'start': datetime.datetime(2020, 12, 3, 14, 0, tzinfo=pytz.utc),
+                    'end': datetime.datetime(2020, 12, 3, 14, 30, tzinfo=pytz.utc)
+                }
         """
         start, end = get_timerange([self.id])
         return dict(start=start, end=end)
@@ -652,9 +711,7 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
         # never attempt a DB look-up for a row that does not exist.
         if hasattr(self, "_as_dict_override") and self._as_dict_override:
             return self._as_dict_override
-        parent_asset = db.session.execute(
-            select(GenericAsset).filter_by(id=self.generic_asset.parent_asset_id)
-        ).scalar_one_or_none()
+        parent_asset = self.generic_asset.parent_asset
         return dict(
             asset_id=self.generic_asset.id,
             id=self.id,
@@ -806,7 +863,8 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
 
         if check_exists:
             return db.session.execute(select(exists(q))).scalar()
-        return db.session.scalars(q).unique().all()
+        # in id order, so that a caller passing them on (as preferred sources, say) does not depend on the order the database happens to return
+        return db.session.scalars(q.order_by(DataSource.id)).unique().all()
 
     @property
     def data_sources(self) -> list[DataSource]:
@@ -869,7 +927,7 @@ def compress_belief_records(df: pd.DataFrame, sensor_id: int) -> tuple[list, dic
 
     ts_per_row = to_epoch_list("event_start", "datetime64[ns]", 10**6)  # ms
     bt_per_row = to_epoch_list("belief_time", "datetime64[ns]", 10**6)  # ms
-    bh_per_row = to_epoch_list("belief_horizon", None, 10**9)  # s
+    bh_per_row = to_epoch_list("belief_horizon", "timedelta64[ns]", 10**9)  # s
     cp_per_row = (
         [
             None if value != value else value
@@ -933,10 +991,15 @@ def _select_latest_version_and_belief_per_event(
 
     The choice is made in two steps, because a version number orders the releases of one source,
     and says nothing about a different source.
-    Sources are therefore grouped into families sharing a name, type and model,
+    Sources are therefore grouped into families (see `source_family`): sharing a name, type and model,
+    except that a data generator's sources form one family across the data generator types,
     and versions are only ever compared inside a family.
 
-    Within a family, the latest version wins, then the most recent belief, then the highest source id.
+    Within a family, the latest version wins, then the most recent belief,
+    then a source that left nothing out over one that names the members it was missing (see `DataSource.missing_members`),
+    then the highest source id.
+    Two sources of one family differ that way when an `AggregatorReporter` recorded a partial aggregate before the complete one,
+    and a complete aggregate recorded with the same belief time as the partial one should replace it.
 
     Between families, the order the caller named its sources in wins, for a caller that named any,
     then the most recent belief, then the highest source id.
@@ -958,7 +1021,7 @@ def _select_latest_version_and_belief_per_event(
     families: dict = {}
     family_per_source = np.array(
         [
-            families.setdefault((source.name, source.type, source.model), len(families))
+            families.setdefault(source_family(source), len(families))
             for source in unique_sources
         ]
     )
@@ -969,6 +1032,9 @@ def _select_latest_version_and_belief_per_event(
     version_per_source = np.array([version_order[version] for version in versions])
     id_per_source = np.array(
         [source.id if source.id is not None else -1 for source in unique_sources]
+    )
+    incomplete_per_source = np.array(
+        [bool(getattr(source, "missing_members", None)) for source in unique_sources]
     )
     # Sources the caller did not name rank behind the ones it did, in the order it gave them.
     # An entry that named nothing this database knows still holds its place,
@@ -991,11 +1057,12 @@ def _select_latest_version_and_belief_per_event(
     family = family_per_source[source_codes]
     version = version_per_source[source_codes]
     source_id = id_per_source[source_codes]
+    incomplete = incomplete_per_source[source_codes]
     position = position_per_source[source_codes]
 
     # np.lexsort takes its keys least significant first.
     within_family = _first_of_each_group(
-        np.lexsort((-source_id, -recency, -version, family, events)),
+        np.lexsort((-source_id, incomplete, -recency, -version, family, events)),
         (events, family),
     )
     between_families = _first_of_each_group(
@@ -1099,7 +1166,7 @@ class TimedBelief(db.Model, tb.TimedBeliefDBMixin):
         db.Model.__init__(self, **kwargs)
 
     @classmethod
-    def search(
+    def search(  # noqa: C901
         cls,
         sensors: Sensor | int | str | list[Sensor | int | str],
         sensor: Sensor = None,  # deprecated
@@ -1124,14 +1191,18 @@ class TimedBelief(db.Model, tb.TimedBeliefDBMixin):
         one_deterministic_belief_per_event_per_source: bool = False,
         resolution: str | timedelta = None,
         sum_multiple: bool = True,
+        events_occurring_after: datetime_type | None = None,
+        events_occurring_before: datetime_type | None = None,
     ) -> tb.BeliefsDataFrame | dict[str, tb.BeliefsDataFrame]:
         """Search all beliefs about events for the given sensors.
 
         If you don't set any filters, you get the most recent beliefs about all events.
 
         :param sensors: search only these sensors, identified by their instance or id (both unique) or name (non-unique)
-        :param event_starts_after: only return beliefs about events that start after this datetime (inclusive)
-        :param event_ends_before: only return beliefs about events that end before this datetime (inclusive)
+        :param event_starts_after: only return beliefs about events that occur, at least in part, after this datetime: despite the name, the events that end after it (see https://github.com/FlexMeasures/flexmeasures/issues/484); ``events_occurring_after`` is a clearer name for it
+        :param event_ends_before: only return beliefs about events that occur, at least in part, before this datetime: despite the name, the events that start before it; ``events_occurring_before`` is a clearer name for it
+        :param events_occurring_after: only return beliefs about events that occur, at least in part, after this datetime; a clearer name for ``event_starts_after``, which has this same meaning (see https://github.com/FlexMeasures/flexmeasures/issues/484)
+        :param events_occurring_before: only return beliefs about events that occur, at least in part, before this datetime; a clearer name for ``event_ends_before``, which has this same meaning
         :param beliefs_after: only return beliefs formed after this datetime (inclusive)
         :param beliefs_before: only return beliefs formed before this datetime (inclusive)
         :param horizons_at_least: only return beliefs with a belief horizon equal or greater than this timedelta (for example, use timedelta(0) to get ante knowledge time beliefs)
@@ -1139,24 +1210,31 @@ class TimedBelief(db.Model, tb.TimedBeliefDBMixin):
         :param source: search only beliefs by this source (pass the DataSource, or its name or id) or list of sources. Where a list is given, its order says which source to prefer for an event that several of them report.
         :param user_source_ids: Optional list of user source ids to query only specific user sources
         :param source_account_ids: Optional account ID (or list thereof) to query only sources linked to specific accounts
-        :param source_types: Optional list of source type names to query only specific source types *
-        :param exclude_source_types: Optional list of source type names to exclude specific source types *
+        :param source_types: Optional list of source type names to query only specific source types (*)
+        :param exclude_source_types: Optional list of source type names to exclude specific source types (*)
         :param use_latest_version_per_event: only return the belief from the latest version of a source, for each event
         :param most_recent_beliefs_only: only return the most recent beliefs for each event from each source (minimum belief horizon). Defaults to True.
         :param most_recent_events_only: only return (post knowledge time) beliefs for the most recent event (maximum event start)
         :param most_recent_only: only return a single belief, the most recent from the most recent event. Fastest method if you only need one.
-        :param one_deterministic_belief_per_event: only return a single value per event (no probabilistic distribution and only 1 source). Where several sources report an event, the one to keep is chosen by version within a family of sources sharing a name, type and model, and between families by the order the sources were passed in, then by the most recent belief, then by the highest source id.
+        :param one_deterministic_belief_per_event: only return a single value per event (no probabilistic distribution and only 1 source). Where several sources report an event, the one to keep is chosen by version within a family of sources (sharing a name, type and model, see `source_family`), and between families by the order the sources were passed in, then by the most recent belief, then by the highest source id.
         :param one_deterministic_belief_per_event_per_source: only return a single value per event per source (no probabilistic distribution)
-        :param resolution: Optional timedelta or pandas freqstr used to resample the results **
+        :param resolution: Optional timedelta or pandas freqstr used to resample the results (**)
         :param sum_multiple: if True, sum over multiple sensors; otherwise, return a dictionary with sensors as key, each holding a BeliefsDataFrame as its value
 
-        *  If user_source_ids is specified, the "user" source type is automatically included (and not excluded).
-           Somewhat redundant, though still allowed, is to set both source_types and exclude_source_types.
-        ** Note that:
-           - timely-beliefs converts string resolutions to datetime.timedelta objects (see https://github.com/SeitaBV/timely-beliefs/issues/13).
-           - for sensors recording non-instantaneous data: updates both the event frequency and the event resolution
-           - for sensors recording instantaneous data: updates only the event frequency (and event resolution remains 0)
+        (*) If user_source_ids is specified, the "user" source type is automatically included (and not excluded).
+        Somewhat redundant, though still allowed, is to set both source_types and exclude_source_types.
+
+        (**) Note that:
+        - timely-beliefs converts string resolutions to datetime.timedelta objects (see https://github.com/SeitaBV/timely-beliefs/issues/13).
+        - for sensors recording non-instantaneous data: updates both the event frequency and the event resolution
+        - for sensors recording instantaneous data: updates only the event frequency (and event resolution remains 0)
         """
+        event_starts_after, event_ends_before = _resolve_event_window_aliases(
+            event_starts_after,
+            event_ends_before,
+            events_occurring_after,
+            events_occurring_before,
+        )
         # todo: deprecate the 'sensor' argument in favor of 'sensors' (announced v0.8.0)
         sensors = tb_utils.replace_deprecated_argument(
             "sensor",
@@ -1205,23 +1283,47 @@ class TimedBelief(db.Model, tb.TimedBeliefDBMixin):
                 most_recent_events_only=most_recent_events_only,
             )
 
-        bdf_dict = {}
-        for sensor in sensors:
-            bdf = cls.search_session(
-                session=db.session,
-                sensor=sensor,
-                # Workaround (1st half) for https://github.com/FlexMeasures/flexmeasures/issues/484
-                event_ends_after=event_starts_after,
-                event_starts_before=event_ends_before,
-                beliefs_after=beliefs_after,
-                beliefs_before=beliefs_before,
-                horizons_at_least=horizons_at_least,
-                horizons_at_most=horizons_at_most,
-                source=parsed_sources,
-                **most_recent_filters,
-                custom_filter_criteria=source_criteria,
-                custom_join_targets=custom_join_targets,
+        # timely-beliefs would otherwise look up its materialized view of most recent beliefs once per sensor.
+        # It uses the view only without belief timing filters, so only look it up then.
+        most_recent_beliefs_mview = (
+            get_most_recent_beliefs_mview(db.session)
+            if most_recent_beliefs_only
+            and not most_recent_only
+            and all(
+                pd.isnull(f)
+                for f in (
+                    beliefs_after,
+                    beliefs_before,
+                    horizons_at_least,
+                    horizons_at_most,
+                )
             )
+            else None
+        )
+
+        bdf_dict = {}
+        # Read every sensor's beliefs in as few queries as the filters allow: one per group of sensors that share timing, rather than one per sensor.
+        # Only the database reads are batched; the per-sensor post-processing below is unchanged.
+        # search_session_multi returns one frame per given sensor, in the order given, each the same as what search_session returns for that sensor alone.
+        raw_bdfs = cls.search_session_multi(
+            session=db.session,
+            sensors=sensors,
+            # Workaround (1st half) for https://github.com/FlexMeasures/flexmeasures/issues/484
+            event_ends_after=event_starts_after,
+            event_starts_before=event_ends_before,
+            beliefs_after=beliefs_after,
+            beliefs_before=beliefs_before,
+            horizons_at_least=horizons_at_least,
+            horizons_at_most=horizons_at_most,
+            source=parsed_sources,
+            **most_recent_filters,
+            custom_filter_criteria=source_criteria,
+            custom_join_targets=custom_join_targets,
+            # Look the view up once for all sensors, not once per sensor.
+            use_materialized_view=most_recent_beliefs_mview is not None,
+            most_recent_beliefs_mview=most_recent_beliefs_mview,
+        )
+        for bdf in raw_bdfs:
             if use_latest_version_per_event and not one_deterministic_belief_per_event:
                 # Asking for one belief per event settles the versions itself, family by family,
                 # so it does not need this pass first.
@@ -1252,9 +1354,20 @@ class TimedBelief(db.Model, tb.TimedBeliefDBMixin):
                 bdf = bdf.resample_events(
                     resolution, keep_only_most_recent_belief=most_recent_beliefs_only
                 )
-                # Workaround (2nd half) for https://github.com/FlexMeasures/flexmeasures/issues/484
-                bdf = bdf[bdf.event_starts >= event_starts_after]
-                bdf = bdf[bdf.event_ends <= event_ends_before]
+                # Workaround (2nd half) for https://github.com/FlexMeasures/flexmeasures/issues/484:
+                # keep the resampled slots by the same rules the query above keeps events by, skipping a bound that was not given:
+                # a slot with a duration if it overlaps the window (it ends after its start and starts before its end),
+                # an instant (instantaneous data stays instantaneous when resampled) if it is within the window, bounds included.
+                if bdf.event_resolution == timedelta(0):
+                    if event_starts_after is not None:
+                        bdf = bdf[bdf.event_starts >= event_starts_after]
+                    if event_ends_before is not None:
+                        bdf = bdf[bdf.event_starts <= event_ends_before]
+                else:
+                    if event_starts_after is not None:
+                        bdf = bdf[bdf.event_ends > event_starts_after]
+                    if event_ends_before is not None:
+                        bdf = bdf[bdf.event_starts < event_ends_before]
             bdf_dict[bdf.sensor] = bdf
 
         if sum_multiple:
