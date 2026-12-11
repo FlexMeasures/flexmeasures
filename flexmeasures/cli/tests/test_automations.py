@@ -3842,6 +3842,6 @@ def test_add_automation_allow_failure_of_needs_depends_on(
 )
 def test_list_validation_messages(messages, lines):
     """Each message of a validation error gets a line of its own, after the part of the definition it is about."""
-    from flexmeasures.cli.data_add import _list_validation_messages
+    from flexmeasures.cli.utils import list_validation_messages
 
-    assert _list_validation_messages(messages) == lines
+    assert list_validation_messages(messages) == lines

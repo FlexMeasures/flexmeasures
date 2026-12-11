@@ -51,6 +51,7 @@ from flexmeasures.cli.utils import (
     DeprecatedOption,
     DeprecatedOptionsCommand,
     abort,
+    abort_on_invalid_definition,
     assemble_automation_dependencies,
     validate_rate_limit_cli,
     warn_plan_quota_restrictions,
@@ -344,7 +345,7 @@ def edit_automation(
     except ValidationError as e:
         # The messages name the part of the definition at fault, which is not always the parameters.
         db.session.rollback()
-        abort(f"Invalid automation: {e.messages}")
+        abort_on_invalid_definition("automation", e)
     except (AutomationSensorsUnknown, ValueError) as e:
         db.session.rollback()
         abort(str(e))

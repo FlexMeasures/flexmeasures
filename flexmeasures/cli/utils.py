@@ -15,7 +15,7 @@ import click
 from tabulate import tabulate
 import pytz
 from click_default_group import DefaultGroup
-from marshmallow import fields
+from marshmallow import fields, ValidationError
 
 from flexmeasures.data.schemas.utils import MarshmallowClickMixin
 from flexmeasures.data.services.plan_quotas import (
@@ -328,6 +328,47 @@ def assemble_automation_dependencies(
 
 def abort(message: str):
     click.secho(message, **MsgStyle.ERROR)
+    raise click.Abort()
+
+
+def list_validation_messages(messages: dict | list | str, at: str = "") -> list[str]:
+    """Spell out marshmallow's (possibly nested) error messages one per line, each after the part of the definition it is about.
+
+    For example, ``{"parameters": {"input": {0: {"sensor": ["Unknown field."]}}}}`` gives ``["parameters.input[0].sensor: Unknown field."]``.
+    """
+    if isinstance(messages, dict):
+        return [
+            line
+            for key, value in messages.items()
+            for line in list_validation_messages(
+                value,
+                # marshmallow files errors about a whole schema under "_schema"
+                (
+                    at
+                    if key == "_schema"
+                    else (
+                        f"{at}[{key}]"
+                        if isinstance(key, int)
+                        else f"{at}.{key}" if at else str(key)
+                    )
+                ),
+            )
+        ]
+    if isinstance(messages, list):
+        return [
+            line
+            for message in messages
+            for line in list_validation_messages(message, at)
+        ]
+    return [f"{at}: {messages}" if at else str(messages)]
+
+
+def abort_on_invalid_definition(what: str, error: ValidationError):
+    """Abort with each of the error's messages on a line of its own, after the part of the definition it is about."""
+    click.secho(
+        f"Invalid {what}:\n- " + "\n- ".join(list_validation_messages(error.messages)),
+        **MsgStyle.ERROR,
+    )
     raise click.Abort()
 
 

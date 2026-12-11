@@ -46,6 +46,7 @@ from flexmeasures.cli.utils import (
     DeprecatedOption,
     DeprecatedOptionsCommand,
     LoggedClickExceptionGroup,
+    abort_on_invalid_definition,
     warn_plan_quota_restrictions,
     add_cli_options_from_schema,
     assemble_automation_dependencies,
@@ -1633,53 +1634,12 @@ def _reject_source_with_report_template(
         )
 
 
-def _list_validation_messages(messages: dict | list | str, at: str = "") -> list[str]:
-    """Spell out marshmallow's (possibly nested) error messages one per line, each after the part of the definition it is about.
-
-    For example, ``{"parameters": {"input": {0: {"sensor": ["Unknown field."]}}}}`` gives ``["parameters.input[0].sensor: Unknown field."]``.
-    """
-    if isinstance(messages, dict):
-        return [
-            line
-            for key, value in messages.items()
-            for line in _list_validation_messages(
-                value,
-                # marshmallow files errors about a whole schema under "_schema"
-                (
-                    at
-                    if key == "_schema"
-                    else (
-                        f"{at}[{key}]"
-                        if isinstance(key, int)
-                        else f"{at}.{key}" if at else str(key)
-                    )
-                ),
-            )
-        ]
-    if isinstance(messages, list):
-        return [
-            line
-            for message in messages
-            for line in _list_validation_messages(message, at)
-        ]
-    return [f"{at}: {messages}" if at else str(messages)]
-
-
-def _abort_on_invalid_definition(what: str, error: ValidationError):
-    """Abort with each of the error's messages on a line of its own, after the part of the definition it is about."""
-    click.secho(
-        f"Invalid {what}:\n- " + "\n- ".join(_list_validation_messages(error.messages)),
-        **MsgStyle.ERROR,
-    )
-    raise click.Abort()
-
-
 def _abort_on_unfilled_placeholders(config: dict, parameters: dict):
     """Abort if template placeholders were left unfilled, with the message the API and the UI give for them."""
     try:
         refuse_unfilled_placeholders(config, parameters)
     except ValidationError as e:
-        _abort_on_invalid_definition("report definition", e)
+        abort_on_invalid_definition("report definition", e)
 
 
 @fm_add_data.command("forecasts")
@@ -2258,7 +2218,7 @@ def add_automation(  # noqa: C901
         )
     except ValidationError as e:
         # The messages name the part of the request at fault, which is not always the parameters.
-        _abort_on_invalid_definition(f"{handler.result_noun} automation", e)
+        abort_on_invalid_definition(f"{handler.result_noun} automation", e)
     except RecurringAutomationFixesAMoment as e:
         # A usage error: the automation cannot be defined this way, whatever the data says.
         raise click.UsageError(str(e))

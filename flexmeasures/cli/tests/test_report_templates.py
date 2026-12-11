@@ -844,6 +844,61 @@ def test_report_template_placeholders_must_be_filled(
     assert "only supported for report automations" in result.output
 
 
+def test_edit_automation_refuses_a_placeholder_left_in(
+    app, fresh_db, setup_dummy_data_fresh_db, tmp_path
+):
+    """Editing a report automation with parameters that still hold a placeholder lists the message, as `add automation` does, and changes nothing."""
+    from flexmeasures.cli.data_add import add_automation
+    from flexmeasures.cli.data_edit import edit_automation
+
+    sensor1_id, sensor2_id, report_sensor_id, _ = setup_dummy_data_fresh_db
+    asset_id = fresh_db.session.get(Sensor, report_sensor_id).generic_asset_id
+    parameters = {
+        "input": [
+            dict(name="production", sensor=sensor1_id),
+            dict(name="consumption", sensor=sensor2_id),
+        ],
+        "output": [dict(name="self-consumption", sensor=report_sensor_id)],
+    }
+    parameters_file = tmp_path / "parameters.yml"
+    parameters_file.write_text(yaml.dump(parameters))
+    runner = app.test_cli_runner()
+    result = runner.invoke(
+        add_automation,
+        [
+            "--asset", str(asset_id),
+            "--name", "Self-consumption",
+            "--cron", "0 1 * * *",
+            "--type", "reporting",
+            "--template", "self-consumption",
+            "--parameters", str(parameters_file),
+        ],
+    )  # fmt: skip
+    assert "Successfully created" in result.output, result.output
+    automation = fresh_db.session.execute(select(Automation)).scalar_one()
+    automation_id = automation.id
+    stored_parameters = deepcopy(automation.parameters)
+
+    # the edit leaves the first input's sensor as the template has it
+    parameters["input"][0]["sensor"] = "FILL_IN"
+    parameters_file.write_text(yaml.dump(parameters))
+    result = runner.invoke(
+        edit_automation,
+        ["--id", str(automation_id), "--parameters", str(parameters_file)],
+    )
+
+    assert result.exit_code != 0, result.output
+    assert (
+        "Invalid automation:\n"
+        "- parameters.input[0].sensor: Replace the 'FILL_IN' template placeholder with a sensor ID."
+        in result.output
+    )
+    fresh_db.session.expire_all()
+    assert fresh_db.session.get(Automation, automation_id).parameters == (
+        stored_parameters
+    )
+
+
 def test_report_template_cannot_be_combined_with_source(
     app, fresh_db, setup_dummy_data_fresh_db
 ):
