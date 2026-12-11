@@ -23,6 +23,7 @@ from flexmeasures.data.services.automations import (
     dispatch_automation_run,
     get_dispatchable_automation_runs,
 )
+from flexmeasures.data.services.users import create_user
 from flexmeasures.data.tests.plugins.mock_ingestion import (
     MockIngestionGenerator,
     __automation_types__,
@@ -36,6 +37,7 @@ UPSTREAM_ERROR = "The external system was unreachable."
 PROSUMER_ADMIN = "test_prosumer_user_2@seita.nl"
 CLIENT_ADMIN = "test_consultant_client@seita.nl"
 CONSULTANT = "test_consultant@seita.nl"
+TOP_CONSULTANT = "test_top_consultant@seita.nl"
 
 
 @pytest.fixture
@@ -304,6 +306,63 @@ def test_a_skip_for_another_organisations_automation_reaches_the_skipped_runs_or
         f" of organisation 'Test Prosumer Account': ValueError: {UPSTREAM_ERROR}"
         in skip_section(host_digest.body)
     )
+
+
+@pytest.mark.parametrize(
+    "upstream_site, may_read_upstream", [("public", True), ("prosumer", False)]
+)
+def test_a_skip_reaches_a_consultant_two_levels_up(
+    app, fresh_db, make_automation, upstream_site, may_read_upstream
+):
+    """A client's run skipped for another organisation's failed run is also reported to a consultant of the consultancy's own consultancy,
+    with the error of the failed run only if that consultant may read its automation:
+    a public one, but not one of an organisation outside the consultancy chain.
+    """
+    consultancy = fresh_db.session.scalars(
+        select(Account).filter_by(name="Test Consultancy Account")
+    ).one()
+    top_consultancy = Account(name="Test Top Consultancy Account")
+    fresh_db.session.add(top_consultancy)
+    fresh_db.session.flush()
+    consultancy.consultancy_account_id = top_consultancy.id
+    create_user(
+        username="Test Top Consultant User",
+        email=TOP_CONSULTANT,
+        account_name=top_consultancy.name,
+        password="testtest",
+        user_roles="consultant",
+        check_email_deliverability=False,
+    )
+    fresh_db.session.commit()
+    readings = make_automation("Snap meter readings", upstream_site, value=-1)
+    flows = make_automation("Compute flows", "client", depends_on=[readings])
+    run_chain(app, fresh_db, readings)
+    assert run_of(fresh_db, flows).execution_state == "skipped"
+
+    result, host_digest, user_digests = monitor(app)
+
+    assert set(user_digests) == {CLIENT_ADMIN, CONSULTANT, TOP_CONSULTANT} | (
+        set() if may_read_upstream else {PROSUMER_ADMIN}
+    )
+    body = user_digests[TOP_CONSULTANT]
+    assert body.startswith(
+        "These automations on assets you look after have runs that were skipped"
+    )
+    section = skip_section(body)
+    assert (
+        f"Automation {flows.id} 'Compute flows' (mock-ingestion) on asset {flows.asset_id} 'client site'"
+        f" of organisation 'Test ConsultancyClient Account':" in section
+    )
+    assert (
+        f"because: Snap meter readings (automation {readings.id}, run {run_of(fresh_db, readings).id}) failed."
+        in section
+    )
+    assert (
+        f"error of automation {readings.id} 'Snap meter readings'" in section
+    ) is may_read_upstream
+    assert (UPSTREAM_ERROR in body) is may_read_upstream
+    # The consultant in between reads the same.
+    assert user_digests[CONSULTANT] == body
 
 
 def test_a_chain_crossing_back_into_another_organisation_is_reported_to_each(
