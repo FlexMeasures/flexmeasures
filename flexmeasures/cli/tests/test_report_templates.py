@@ -798,6 +798,13 @@ def test_report_template_placeholders_must_be_filled(
         "- parameters.input[0].sensor: Replace the 'FILL_IN' template placeholder with a sensor ID."
         in result.output
     )
+    # and nothing is stored
+    assert (
+        fresh_db.session.execute(
+            select(Automation).filter_by(name="Unfilled report")
+        ).one_or_none()
+        is None
+    )
 
     # add report: same
     result = runner.invoke(add_report, ["--template", "energy-costs"])
