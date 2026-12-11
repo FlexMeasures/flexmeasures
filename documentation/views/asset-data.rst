@@ -123,6 +123,8 @@ The "Edit Graphs" dialogue then starts from these suggested graphs, and only sav
 An empty list (`[]`), which you get by removing every graph and saving, shows no graphs.
 To go back to suggested graphs, click "Use suggested graphs" under the graphs in the "Edit Graphs" dialogue, or set `sensors_to_show` to `null` through the API.
 
+Optionally, each graph entry may include a ``description`` string. When using the ECharts renderer, this description is shown as a small-font line directly below the subplot title. The Vega-Lite renderer ignores this field, so charts produced with Vega-Lite remain unchanged.
+
 
 Showing daily KPIs
 ^^^^^^^^^^^^^^^^^^^^^^
