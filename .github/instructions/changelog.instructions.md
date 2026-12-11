@@ -31,6 +31,9 @@ Example for the main changelog:
 Replace `XXXX` with the PR number.
 For a PR that does not exist yet, fill in the most likely next number before pushing (see below), rather than leaving `XXXX`.
 
+Link the PR only, not the issues it closes or follows up on: the PR already links those, so readers reach them from there.
+An entry may still link an outside reference that explains a behaviour, such as an upstream issue in a dependency.
+
 ## Guessing the number of a PR that does not exist yet
 
 Issues, PRs and discussions share one number sequence, and a new PR usually takes the next free number.
