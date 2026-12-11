@@ -12,7 +12,7 @@ from pytz import all_timezones
 
 from flexmeasures.data import db
 from flexmeasures.data.automations import get_automation_types
-from flexmeasures.data.services.automations import user_may_change_monitoring
+from flexmeasures.data.services.automations import user_administers_automations
 from flexmeasures.auth.policy import check_access
 from flexmeasures.auth.error_handling import unauthorized_handler
 from flexmeasures.data.schemas import StartEndTimeSchema
@@ -61,6 +61,7 @@ from flexmeasures.data.services.sensors import (
     get_asset_sensors_metadata,
 )
 from flexmeasures.ui.utils.view_utils import available_units
+from flexmeasures.data.models.charts.chart_types import ASSET_CHART_TYPES
 
 """
 Asset crud view.
@@ -367,7 +368,10 @@ class AssetCrudUI(FlaskView):
             # Managing an automation is gated like running one, so both follow create-children.
             user_can_manage_automations=user_can_create_children(asset),
             user_can_create_children=user_can_create_children(asset),
-            user_can_change_monitoring=user_may_change_monitoring(current_user, asset),
+            user_can_change_monitoring=user_administers_automations(
+                current_user, asset
+            ),
+            user_can_assign_run_user=user_administers_automations(current_user, asset),
             current_page="Automations",
         )
 
@@ -495,6 +499,11 @@ class AssetCrudUI(FlaskView):
             has_kpis=has_kpis,
             asset_kpis=asset_kpis,
             available_units=available_units(),
+            chart_types=[
+                chart_type
+                for chart_type in ASSET_CHART_TYPES.values()
+                if chart_type.applies_to(asset)
+            ],
             current_page="Graphs",
         )
 

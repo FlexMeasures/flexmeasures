@@ -525,6 +525,12 @@ so the site keeps to the plan's intent between two schedule triggers.
 Where it pays to react hinges on the price kink.
 The price kink is the bend in the cost of the connection as a function of its net power:
 at 0 kW where importing costs the consumption price and exporting earns only the lower production price, or at a capacity that binds.
+A site capacity binds where the plan sits at it, whether it is a hard limit or a breach-priced one (as ``site-consumption-capacity`` and ``site-production-capacity`` are by default),
+since crossing a breach-priced limit costs the breach price.
+Where the plan breaches such a limit on purpose, it is off that kink: beyond the limit, each kW costs the breach price on top of the energy price, which the plan found worth paying, so a deviation there is left to the plan's own trade-off.
+Only the window's largest breach is priced once more (the peak part of the breach price), so where two or more slots tie at that peak, a rise in one of them raises the peak, while a drop leaves it to the others: the planned connection power is a kink in each of them.
+Where the plan traded that peak (a device could have gone further beyond the limit, and one back towards it, but the plan kept them there), the device holds the planned connection power in those slots, so a deviation does not raise the peak.
+A slot alone at the peak is no kink: a drop there lowers the peak as much as a rise raises it.
 The plan sits on such a kink, so a deviation there is best absorbed by the device.
 
 Each schedule value of such a device then comes with an entry of the ``reaction`` array, served by ``GET /api/v3_0/sensors/<id>/schedules/<uuid>``, holding:
@@ -542,7 +548,7 @@ Where the reference is the forecast, the deviation is zero when the connection b
 In a slot where the operation modes shape the plan, the deviation is expected to be non-zero even for a house exactly as forecast:
 the setpoint then falls in a hole of the band, and the client's rounding brings it back to the plan.
 Devices react in series, in the order of the flex-model, each absorbing what the devices before it could not.
-The react share is ``1`` in the slots where the price kink is within the device's reach: the production price is below the consumption price or at or below zero, or the site capacity binds,
+The react share is ``1`` in the slots where the price kink is within the device's reach: the production price is below the consumption price or at or below zero, or a site capacity binds (hard or breach-priced),
 and the device could reach the power that balances the connection at that kink; it is ``0`` elsewhere, and wherever the band is a single point, with a band of just the scheduled value.
 The band only reflects the device's own limits (its power capacity, operation modes and the state of charge it must still reach).
 A reacting slot is off the kink when the plan's connection power is not at the kink, the plan's miss is not shaped by operation modes, and no capacity binds.

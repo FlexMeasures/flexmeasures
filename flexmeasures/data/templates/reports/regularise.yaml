@@ -21,40 +21,40 @@ form:
 config:
   # Each reading is used as one value per moment, without its belief time and source.
   droplevels: true
-  required_input:
+  required-input:
     - name: irregular
-  required_output:
+  required-output:
     - name: regular
   transformations:
     # The grid points (edit "15min" here and below to match the event resolution of the output sensor) ...
-    - df_input: irregular
-      df_output: grid
+    - df-input: irregular
+      df-output: grid
       method: resample
       args: ["15min"]
-      skip_if_empty: true
+      skip-if-empty: true
     - method: asfreq
-      skip_if_empty: true
+      skip-if-empty: true
     # ... joined with the readings, in order of time; a reading that falls on a grid point is kept as it is.
-    - df_input: irregular
-      df_output: regular
+    - df-input: irregular
+      df-output: regular
       method: combine_first
       args: ["@grid"]
-      skip_if_empty: true
+      skip-if-empty: true
     - method: sort_index
-      skip_if_empty: true
+      skip-if-empty: true
     # Each grid point gets the value interpolated between the readings around it,
     # and grid points before the first reading get the first reading.
     - method: interpolate
       args: ["time"]
-      skip_if_empty: true
+      skip-if-empty: true
     - method: bfill
-      skip_if_empty: true
+      skip-if-empty: true
     # Only the grid points remain.
     - method: resample
       args: ["15min"]
-      skip_if_empty: true
+      skip-if-empty: true
     - method: nearest
-      skip_if_empty: true
+      skip-if-empty: true
 parameters:
   input:
     # The sensor recording the irregular readings.
@@ -62,14 +62,14 @@ parameters:
     # so that the regular values can be stored on the same sensor without being regularised again.
     - name: irregular
       sensor: FILL_IN
-      exclude_source_types: [reporter]
+      exclude-source-types: [reporter]
   output:
     # The sensor to store the regular values, in the unit of the readings, such as the same sensor.
     - name: regular
       sensor: FILL_IN
   # The values are moments on the grid, rather than events lasting a grid interval,
   # so they can be stored on a sensor recording instantaneous readings, like the input sensor.
-  check_output_resolution: false
+  check-output-resolution: false
   # Rolling reporting window, which a report automation needs, as it refuses a fixed period:
   # each run covers the four hours either side of the hour it runs in, so run it every hour, such as at minute 5.
   # A grid point near the end of the window is interpolated again by later runs, once the readings after it are in.

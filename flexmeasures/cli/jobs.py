@@ -8,6 +8,7 @@ import os
 import random
 import string
 import sys
+import time
 from datetime import datetime, timedelta
 from traceback import StackSummary
 from types import TracebackType
@@ -47,12 +48,17 @@ from flexmeasures.data.automations import RunsRefused
 from flexmeasures.data.services.automations import (
     AutomationSensorsUnknown,
     AutomationRunClaimLost,
+    DIRECT_RUN_OF,
+    direct_run_of_automation_job,
     dispatch_automation_run,
     floor_to_minute,
     format_automation_time,
     get_dispatchable_automation_runs,
     run_automation_chain,
     skip_stale_automation_runs,
+)
+from flexmeasures.data.services.automation_status import (
+    refresh_unknown_automation_statuses,
 )
 from flexmeasures.data.services.automation_pruning import (
     prune_automation_runs_if_due,
@@ -148,12 +154,19 @@ def run_automations(max_catchup: int | None):
     for event in report:
         run = event["run"]
         failed = run.execution_state in ("failed", "skipped", "canceled")
+        state = (
+            run.execution_state
+            if failed or event["event"] == "retried"
+            else run.dispatch_state
+        )
         click.secho(
-            f"Automation {run.automation_id} ('{run.automation.name}') run {run.id}, scheduled for {format_automation_time(run.automation, run.scheduled_at)}, is {run.execution_state if failed else run.dispatch_state}"
+            f"Automation {run.automation_id} ('{run.automation.name}') run {run.id}, scheduled for {format_automation_time(run.automation, run.scheduled_at)}, is {state}"
             + {
                 "reconciled": ", as its job ended without saying so",
                 "abandoned": ", as its dispatch was abandoned",
                 "released": ", as the runs it waits for ended",
+                "retried": ", as its failed jobs are retried",
+                "retries-ended": ", as its failed jobs are not retried any more",
             }[event["event"]]
             + "."
             + (f" {event['message']}" if event["message"] else ""),
@@ -162,6 +175,13 @@ def run_automations(max_catchup: int | None):
     if not claimed_runs and not report:
         click.secho(f"No automations due at {now}.", **MsgStyle.SUCCESS)
     n_run, n_failed = _dispatch_claimed_runs(claimed_runs)
+    # Once-off, after upgrading past the migration that added automation statuses: to be removed, see issue #2984.
+    n_unknown = refresh_unknown_automation_statuses()
+    if n_unknown:
+        click.secho(
+            f"Worked out the status of {pluralize('automation', n_unknown, include_count=True)} that had none yet.",
+            **MsgStyle.SUCCESS,
+        )
     _prune_automation_runs(now)
     if n_failed:
         click.secho(f"{n_run} automation(s) ran, {n_failed} failed.", **MsgStyle.ERROR)
@@ -633,19 +653,48 @@ def _estimate_service_time(
     required=True,
     help="Job UUID of the job you want to run.",
 )
-def run_job(job_id: str):
+@click.option(
+    "--direct-run",
+    "direct_run",
+    is_flag=True,
+    default=False,
+    help="Perform the job in this process, rather than having a worker perform it, for debugging."
+    " The job's function can look up its own job, so the access checks of an automation's job apply."
+    " The job's status, result and registries are left as they were (so a failed job stays failed, and can be inspected again),"
+    " and so are the jobs that depend on it."
+    " An exception is raised here, with its traceback, rather than handed to the queue's exception handler, and the job's timeout does not apply."
+    " Whatever the function itself does, such as saving a schedule, still happens."
+    " For a job of an automation's run, a new run of that automation, on demand, records the direct run's start and outcome,"
+    " marked as a direct run of the original run and job, while the original run is left as it was, and the runs waiting for it keep waiting."
+    " That new run is not dispatched by a runner, and when it fails, it pages nobody and is left out of `flexmeasures monitor automations`.",
+)
+def run_job(job_id: str, direct_run: bool = False):
     """
     Run a single job, on the queue it was enqueued to.
 
     We use the app context to find out which redis queues to use.
     The job is performed once, by a worker on the job's own queue,
     so that the queue's exception handler applies and the job's registries are updated on that same queue.
+    With --direct-run, the job is performed in this process instead, without a worker, for debugging: see the option's help.
     """
     try:
         job = Job.fetch(job_id, connection=app.redis_connection)
     except NoSuchJobError:
         click.secho(f"Job {job_id} not found.", **MsgStyle.ERROR)
         raise click.Abort()
+
+    if direct_run:
+        with direct_run_of_automation_job(job) as automation_run:
+            if automation_run is not None:
+                click.echo(
+                    f"Recording this direct run on run {automation_run.id} of automation {automation_run.automation_id},"
+                    f" leaving run {automation_run.plan[DIRECT_RUN_OF]['run']} as it was."
+                )
+            result = _perform_directly(job)
+        click.echo(
+            f"Job {job_id} finished (direct run; its status and registries are left as they were) with: {result}"
+        )
+        return
 
     try:
         queue = parse_queue_list(job.origin)[0]
@@ -659,6 +708,24 @@ def run_job(job_id: str):
     # The worker performs the job, records its outcome and hands failures to the queue's exception handler.
     work_on_rq(queue, exc_handler=get_exception_handler(job.origin), job=job)
     click.echo(f"Job {job_id} finished with: {job.return_value(refresh=True)}")
+
+
+def _perform_directly(job: Job):
+    """Perform a job in this process, without a worker, and return its result.
+
+    RQ's own `Job.perform` has the job's function find its job (see `rq.get_current_job`),
+    while it leaves the job's status, result and registries alone, as only a worker records those.
+    It also drops the job's expiry, which is put back afterwards, so that the job leaves Redis when it would have.
+    """
+    ttl = job.connection.ttl(job.key)
+    started = time.monotonic()
+    try:
+        return job.perform()
+    finally:
+        if ttl > 0:
+            # The job kept its key while it ran, so it expires right away if its time ran out meanwhile.
+            remaining = ttl - int(time.monotonic() - started)
+            job.connection.expire(job.key, max(remaining, 1))
 
 
 @fm_jobs.command("inspect-job")
