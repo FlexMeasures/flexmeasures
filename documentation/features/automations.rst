@@ -591,6 +591,7 @@ Existing subscriptions are set up by the database migration: each account admin 
 Inactive users and users without an email address are skipped.
 Automations on public assets belong to no organisation, so they only appear in your digest, which keeps listing every failed run.
 A run counts as reported once your digest is sent, so a user digest that cannot be delivered is logged, and not sent again.
+To keep the per-user digests out of one run, add ``--no-notify-users``: nobody's subscription changes, and the runs still count as reported, as your own digest was sent.
 
 Running one automation on demand
 --------------------------------

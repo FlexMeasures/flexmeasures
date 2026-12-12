@@ -649,9 +649,17 @@ def send_automation_digests_to_users(
     multiple=True,
     help="User ID or email address to send the digest to. Use multiple times if needed. If not used, the default monitoring mail recipients are informed.",
 )
+@click.option(
+    "--notify-users/--no-notify-users",
+    default=True,
+    help="Email each subscribed user of a failed automation's organisation a digest of "
+    "the automations they may read. Use --no-notify-users to send only the host digest "
+    "for this run; nobody's subscription changes.",
+)
 def monitor_automations(
     stuck_after_minutes: int | None = None,
     recipient: tuple[str, ...] = (),
+    notify_users: bool = True,
 ):
     """
     Email a digest of the automation runs that failed since the last check.
@@ -663,6 +671,7 @@ def monitor_automations(
 
     Besides the host's digest, each user subscribed to an asset's organisation (see `AutomationMonitoring`)
     also receives a digest, listing only the automations they may read.
+    The per-user digests can be switched off for one run with --no-notify-users.
     A run counts as reported once the host's digest is sent.
 
     Meant to be run regularly, for instance hourly from cron.
@@ -703,7 +712,8 @@ def monitor_automations(
         f"Reported {len(failed_runs)} failed run(s) of {len(failures)} automation(s) to {', '.join(email_recipients)}.",
         **MsgStyle.WARN,
     )
-    send_automation_digests_to_users(failures, stuck_after)
+    if notify_users:
+        send_automation_digests_to_users(failures, stuck_after)
 
 
 app.cli.add_command(fm_monitor)

@@ -516,6 +516,23 @@ def test_users_without_a_subscription_hear_nothing(
     )
 
 
+def test_no_notify_users_sends_only_the_host_digest(
+    app, fresh_db, automations_per_organisation
+):
+    """With --no-notify-users, only the host is told on that run, and the runs still count as reported."""
+    result, outbox = monitor(app, "--no-notify-users")
+
+    assert result.exit_code == 0, result.output
+    assert len(outbox) == 1
+    assert outbox[0].bcc == [RECIPIENT]
+    assert emails_by_user(outbox) == {}
+    assert "Sent a digest of failed automation runs to" not in result.output
+    assert all(
+        run.alerted_at is not None
+        for run in fresh_db.session.scalars(select(AutomationRun))
+    )
+
+
 def test_a_user_digest_that_cannot_be_sent_is_not_sent_again(
     app, fresh_db, automations_per_organisation, monkeypatch
 ):
