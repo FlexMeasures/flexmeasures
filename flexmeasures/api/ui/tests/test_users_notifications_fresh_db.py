@@ -38,7 +38,7 @@ def test_saving_your_own_subscriptions(
 
     response = client.patch(
         url_for("UserNotificationsAPI:notifications", id=requesting_user.id),
-        json={"account_ids": [account_id]},
+        json={"account-ids": [account_id]},
     )
 
     assert response.status_code == 200
@@ -61,7 +61,7 @@ def test_saving_an_empty_set_unsubscribes(
 
     response = client.patch(
         url_for("UserNotificationsAPI:notifications", id=requesting_user.id),
-        json={"account_ids": []},
+        json={"account-ids": []},
     )
 
     assert response.status_code == 200
@@ -89,7 +89,7 @@ def test_an_account_admin_saves_the_subscriptions_of_their_users(
 
     response = client.patch(
         url_for("UserNotificationsAPI:notifications", id=user_id),
-        json={"account_ids": [account_id]},
+        json={"account-ids": [account_id]},
     )
 
     assert response.status_code == 200
@@ -109,7 +109,7 @@ def test_saving_the_subscriptions_of_a_user_of_another_account_is_forbidden(
 
     response = client.patch(
         url_for("UserNotificationsAPI:notifications", id=other_user_id),
-        json={"account_ids": []},
+        json={"account-ids": []},
     )
 
     assert response.status_code == 403
@@ -130,7 +130,7 @@ def test_a_plain_member_may_not_save_another_users_subscriptions(
 
     response = client.patch(
         url_for("UserNotificationsAPI:notifications", id=same_account_user_id),
-        json={"account_ids": []},
+        json={"account-ids": []},
     )
 
     assert response.status_code == 403
@@ -151,7 +151,7 @@ def test_an_account_the_user_may_not_monitor_is_refused(
     """Subscribing to an account outside the user's own (and, as a consultant, its clients) is refused with the service's own message."""
     response = client.patch(
         url_for("UserNotificationsAPI:notifications", id=requesting_user.id),
-        json={"account_ids": [account_id_of("test_dummy_user_3@seita.nl")]},
+        json={"account-ids": [account_id_of("test_dummy_user_3@seita.nl")]},
     )
 
     assert response.status_code == 422
@@ -170,7 +170,7 @@ def test_listing_an_account_twice_is_refused(
     """The saved set holds each account once, so a request listing one twice is refused rather than silently deduplicated."""
     response = client.patch(
         url_for("UserNotificationsAPI:notifications", id=requesting_user.id),
-        json={"account_ids": [requesting_user.account_id, requesting_user.account_id]},
+        json={"account-ids": [requesting_user.account_id, requesting_user.account_id]},
     )
 
     assert response.status_code == 422
@@ -188,7 +188,7 @@ def test_an_unknown_user_is_not_found(
     """The endpoint answers 404 for a user ID that does not exist."""
     response = client.patch(
         url_for("UserNotificationsAPI:notifications", id=987654),
-        json={"account_ids": []},
+        json={"account-ids": []},
     )
 
     assert response.status_code == 404

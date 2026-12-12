@@ -498,7 +498,7 @@ export function initNotificationSubscriptions() {
           "Content-Type": "application/json",
           "X-CSRFToken": "{{ csrf_token }}",
         },
-        body: JSON.stringify({ account_ids: accountIds }),
+        body: JSON.stringify({ "account-ids": accountIds }),
       })
         .then(rejectIfNotOk)
         .then(() => {

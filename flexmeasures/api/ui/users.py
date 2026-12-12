@@ -35,6 +35,7 @@ class NotificationSubscriptionsSchema(Schema):
 
     account_ids = fields.List(
         fields.Int(),
+        data_key="account-ids",
         required=True,
         validate=is_a_set_of_unique_account_ids,
         metadata=dict(
