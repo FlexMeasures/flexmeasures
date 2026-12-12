@@ -574,6 +574,13 @@ the deviation handed to the next device is the deviation minus what the devices 
 So a client needs to know every device that set ``react``, and their order: the flex-model it sent with the trigger says so.
 Where ``react`` is set in a flex-model stored on the asset instead, the client finds those devices among the sensors the finished job lists in its result's ``outputs`` (``GET /api/v3_0/jobs/<uuid>``):
 they are the ones whose schedule comes with a ``reaction`` array; their order is that of the stored flex-model.
+The order is that of the flex-model the scheduler ends up with, merging the trigger's flex-model with the ones stored on assets:
+with every flex-model stored on assets, it follows the asset tree (the site first, then each child asset by asset ID, followed by its own children);
+where the trigger passes flex-models too, the devices with a flex-model only on their asset come first, and the trigger's devices follow in the trigger's order
+(see ``collect_flex_config`` in ``flexmeasures/data/models/planning/__init__.py``).
+To set the order, list every device in the trigger: an entry with just its ``asset`` is enough, as the rest of its flex-model then comes from the asset.
+With the default joint chain, the total the devices move should not depend on the order, but which device takes a deviation does:
+of two equal batteries, swapping their order swaps which of them takes it.
 A client that cannot measure one of them, or knows no plan for it, cannot compute the deviation, and should follow the plan.
 
 .. _reaction_curve:
@@ -631,6 +638,12 @@ so with a charger and a battery behind a feeder, and a PV panel outside it, extr
 A device held from moving (by its own mode policy, say) leaves the group's room to the devices after it.
 
 The curves and the range deal with different surprises.
+
+- A deviation of the uncontrolled power (base load, sun): each member's own curve answers it.
+- Where breaching a group's breach-priced limit pays for such a deviation: the group's curve says how far.
+- A surprise of a flexible device (a car plugged in early, a battery found full, curtailable PV that is not curtailed): no curve covers it; the group's range is the fence it has to stay within.
+- A hard limit gets no curve: it is never to be crossed.
+
 A device's curve is a function of the deviation of the uncontrolled power (the base load and generation that FlexMeasures does not schedule), wherever on the site it occurs,
 and says how the device answers that deviation.
 The flexible devices can surprise too: a car plugged in early, a battery that turns out to be full, or a curtailable PV panel that is not curtailed and produces more than its plan, whose extra power the client steers into a charger.
@@ -639,9 +652,43 @@ The range is what bounds it: it tells the client how far the group's flow may go
 For example, take a feeder with a 6 kW limit, a battery behind it planned to charge 1.5 kW, and a charger behind it planned to idle, while the uncontrolled power is as forecast.
 When a car arrives early and needs 3 kW, the range lets the charger take it while the battery keeps charging: a feeder flow of 4.5 kW.
 Without the range, the client would only know the group's planned flow of 1.5 kW, and would have to make the car wait, or discharge the battery to make room, for a limit never at risk.
-A breach-priced limit counts in the range as if it were hard, so the client holds the group at it, even where breaching it would pay;
-for example, a feeder with a physical ``power-capacity`` of 100 kW and a breach-priced ``consumption-capacity`` of 6 kW gets the range ``[-104.5, 1.5]`` for the same plan:
-its low side is the 100 kW physical capacity, as the feeder has no breach-priced production capacity, and its high side the 6 kW breach-priced one.
+Where a breach-priced limit narrows the range, the group also gets a ``curve`` of how far the group's flow pays to deviate per deviation of the uncontrolled power,
+as ``[deviation, group deviation]`` pairs (read like a device's curve).
+A group with only a hard limit gets no curve: its range is all the client needs.
+The client keeps the group within its range, widened as far as the curve goes at the deviation it sees:
+the group gives way where breaching its limit costs less than what the connection would cost otherwise (an export the site cannot take, say), and holds elsewhere.
+The curve never goes past the group's hard ``power-capacity``, so it holds all a client needs of it.
+The curve counts each device's value of energy and the breach price, and walks the chain as the client does; it is exact, with a point wherever the chain has a kink, and a repeated deviation where it jumps.
+Each member moves freely within the room the members before it leave, and past it where breaching pays to it, so the curve reaches what all members can take together, whatever their order.
+For example, take a charger (idle, or charging between 1.4 and 7.4 kW) and a 10 kW battery, both empty, behind a feeder with a physical ``power-capacity`` of 100 kW and a breach-priced ``consumption-capacity`` of 6 kW,
+at a site with a hard export limit of 10 kW and 2 kW of surplus sun, which the plan stores in the battery while the charger idles (the charger comes first in the flex-model).
+The feeder then gets
+
+.. code-block:: json
+
+    {
+        "group": {"asset": 12},
+        "members": [{"sensor": 3}, {"sensor": 4}],
+        "reference": 2.0,
+        "range": [-102.0, 4.0],
+        "curve": [[-60.8, 15.4], [-25.4, 15.4], [-14.0, 4.0], [-4.0, 4.0], [2.0, -2.0], [60.8, -2.0]]
+    }
+
+The range's low side is the 100 kW physical capacity, as the feeder has no breach-priced production capacity, and its high side the 6 kW breach-priced one, 4 kW above the plan.
+The battery takes the first 4 kW of extra sun within that room, as storing it is worth more than exporting it.
+The feeder then holds at 6 kW until the deviation passes −14 kW, beyond which the export limit would be breached otherwise,
+and then gives way kW for kW, up to what its members can take together: 15.4 kW over its plan (the battery's remaining 8 kW and the charger's 7.4 kW), from −25.4 kW on.
+Towards positive deviations, the curve only follows the battery charging less, within the range, so it changes nothing there.
+The group curve widens the range only for a deviation of the uncontrolled power, as only that lies on its axis:
+a surprise of a flexible device has to fit within the range as served, so for that, the client holds the group at a breach-priced limit, even where breaching it would pay.
+Mostly, that only costs money (a car that arrives early waits, where breaching would pay).
+But a curtailable PV panel that is not curtailed, inside or outside the group, is such a surprise too:
+the client holds the group at its breach-priced limit rather than let its batteries take the extra sun, so the site can go past its hard export limit, by up to the surprise.
+A client that counts a deviation it cannot control (a curtailable PV panel that is not curtailed, a battery found full) as uncontrolled power when it reads the curves would avoid this;
+FlexMeasures may serve something for that later.
+The group's ``range`` and ``curve`` come with the reaction object of each of its members, rather than with a schedule of the group itself:
+a group referenced by its ``asset`` has no power sensor, so no schedule of its own, and the client caps each member by the group as it walks the chain,
+so it finds what it needs with the device it is setting, in the one response it already reads for it.
 Against the cost of these commitments stands what the energy is worth to the device itself, its marginal value:
 a device without a stock, such as a PV panel, values its power at nothing, as the plan does;
 a device with a stock values a kWh more (or less) by the best trade the plan leaves it with another slot, such as charging less later, or discharging more later,

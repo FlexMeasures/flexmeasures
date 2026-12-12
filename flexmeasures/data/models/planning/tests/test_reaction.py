@@ -2110,3 +2110,97 @@ def test_hard_site_capacity_is_a_constraint_not_a_price(
         setpoint = evaluate_curve(curve, rise_kw / 1000)
         assert setpoint == 0
         assert row["reference"] + rise_kw / 1000 + setpoint <= capacity_kw / 1000
+
+
+@pytest.mark.parametrize(
+    "trigger, order",
+    [
+        ([], ["A", "B"]),
+        (["B"], ["A", "B"]),
+        (["B", "A"], ["B", "A"]),
+    ],
+    ids=["stored-only", "stored-first", "trigger-order"],
+)
+def test_devices_react_in_flex_model_order_which_a_trigger_can_set(
+    app, db, trigger, order
+):
+    """Two equal batteries on child assets A and B, each with its flex-model stored on the asset, react in the order of the merged flex-model (as documented).
+
+    Without flex-models in the trigger, that is the asset tree (A before B, by asset ID).
+    A device with a flex-model only on its asset comes before the trigger's devices.
+    Listing every device in the trigger, by just its ``asset``, sets the order, and the rest of each flex-model comes from the asset.
+    The order decides which battery takes a deviation, but not how much the two take together.
+    """
+    site, _, load_sensor, price_fields, end = _build_site(
+        db,
+        site_name="Reaction order (two batteries on child assets)",
+        consumption_prices=[60, 50],
+        production_prices=[5, 5],
+        load_kw=[1, 1],
+        n_hours=2,
+    )
+    batteries = {}
+    for name in ("A", "B"):
+        asset = (
+            db.session.query(GenericAsset)
+            .filter_by(name=f"battery {name}", parent_asset_id=site.id)
+            .one_or_none()
+        )
+        if asset is None:
+            asset = GenericAsset(
+                name=f"battery {name}",
+                generic_asset_type=site.generic_asset_type,
+                parent_asset_id=site.id,
+            )
+            db.session.add(asset)
+            db.session.flush()
+            sensor = Sensor(
+                name="power",
+                generic_asset=asset,
+                unit="MW",
+                event_resolution=RESOLUTION,
+            )
+            db.session.add(sensor)
+            db.session.flush()
+            asset.flex_model = _battery_flex_model(sensor)
+            db.session.commit()
+        batteries[name] = asset
+    assert batteries["A"].id < batteries["B"].id
+    scheduler = StorageScheduler(
+        asset_or_sensor=site,
+        start=START,
+        end=end,
+        resolution=RESOLUTION,
+        belief_time=START,
+        flex_model=[{"asset": batteries[name].id} for name in trigger],
+        flex_context={
+            **price_fields,
+            "inflexible-consumption": [{"sensor": load_sensor.id}],
+        },
+        return_multiple=True,
+    )
+    scheduler.deserialize_config()
+    assert [device["asset"] for device in scheduler.flex_model] == [
+        batteries[name] for name in order
+    ]
+    rules = [r for r in scheduler.compute() if r["name"] == "reaction_rule"]
+    assert [rule["sensor"].generic_asset.name for rule in rules] == [
+        f"battery {name}" for name in order
+    ]
+    for deviation in (-0.002, 0.002):
+        # The client walks the chain: each battery gets what the ones before it left.
+        residual = deviation
+        moves = []
+        for rule in rules:
+            row = rule["data"].iloc[0]
+            setpoint = evaluate_curve(
+                [list(point) for point in zip(*row["curve"])], residual
+            )
+            moves.append(setpoint - row["p"])
+            residual += setpoint - row["p"]
+        # Together the batteries absorb the whole deviation; here, the second in the chain takes it all.
+        assert sum(moves) == pytest.approx(-deviation, abs=1e-9)
+        assert moves == [
+            pytest.approx(0, abs=1e-9),
+            pytest.approx(-deviation, abs=1e-9),
+        ]

@@ -1246,6 +1246,18 @@
                                   "minItems": 2,
                                   "maxItems": 2,
                                   "description": "The lowest and highest deviation of the group's flow from its reference, <code>null</code> on a side without a limit. Hard and breach-priced capacities alike; a breach-priced one the plan already crosses is left out."
+                                },
+                                "curve": {
+                                  "type": "array",
+                                  "description": "Only present where a breach-priced capacity narrows the range: how far the group's flow pays to deviate, per deviation of the uncontrolled power,\nas [deviation, group deviation] pairs, read like the device's curve. The client widens the range towards the curve's value at the deviation it sees.\nThe curve never goes past the group's hard power capacity.\n",
+                                  "items": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "number"
+                                    },
+                                    "minItems": 2,
+                                    "maxItems": 2
+                                  }
                                 }
                               }
                             }

@@ -216,6 +216,35 @@ def test_groups_are_served_with_their_reference_and_range_in_kw(sign):
         assert group["range"][1] is None
 
 
+@pytest.mark.parametrize("sign", [1, -1])
+def test_a_breach_priced_group_is_served_with_its_curve_in_kw(sign):
+    """A group with a breach-priced limit gets its curve next to its range, in the served unit and sign, with ascending deviations; its hard range is not served, as the curve keeps within it."""
+    meta = _meta([BATTERY_CURVE])
+    meta["groups"] = [
+        [
+            {
+                "group": {"asset": 7},
+                "members": [{"sensor": 1}, {"sensor": 2}],
+                "reference": 0.002,
+                "range": [-0.1, 0.001],
+                "hard-range": [-0.1, 0.098],
+                "curve": [[-0.005, 0.004], [-0.001, 0.0], [0.002, -0.002]],
+            }
+        ]
+    ]
+    (served,) = _serve(meta, [0.0], sign=sign)
+    (group,) = served["groups"]
+    assert "hard-range" not in group
+    if sign > 0:
+        assert group["curve"] == [
+            pytest.approx(p) for p in [[-5.0, 4.0], [-1.0, 0.0], [2.0, -2.0]]
+        ]
+    else:
+        assert group["curve"] == [
+            pytest.approx(p) for p in [[-2.0, 2.0], [1.0, 0.0], [5.0, -4.0]]
+        ]
+
+
 def test_a_device_in_no_group_gets_no_groups():
     (served,) = _serve(_meta([BATTERY_CURVE]), [0.0])
     assert "groups" not in served

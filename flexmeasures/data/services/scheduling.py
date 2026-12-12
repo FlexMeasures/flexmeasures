@@ -1382,6 +1382,7 @@ def make_schedule(  # noqa: C901
                 ),
                 # The groups of devices the device belongs to, per slot: each referenced as in the flex-model's `group` field, with its members as sensor references,
                 # its reference (its planned flow), and the range its flow may deviate within, a side without a limit being None (JSON null).
+                # A group with a breach-priced limit also gets a curve of how far its flow pays to deviate past that range, never past its hard power capacity.
                 "groups": (
                     [
                         [
@@ -1397,6 +1398,16 @@ def make_schedule(  # noqa: C901
                                     float(side) if math.isfinite(side) else None
                                     for side in group["range"]
                                 ],
+                                **(
+                                    {
+                                        "curve": [
+                                            [float(x), float(y)]
+                                            for x, y in group["curve"]
+                                        ],
+                                    }
+                                    if group.get("curve")
+                                    else {}
+                                ),
                             }
                             for group in (groups or [])
                         ]

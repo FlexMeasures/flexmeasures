@@ -235,6 +235,14 @@ def _build_reaction_response(  # noqa: C901
                 "reference": reference,
                 "range": sides,
             }
+            if group.get("curve"):
+                # A breach-priced limit: how far the group pays to go past the range per deviation of the uncontrolled power, never past its hard power capacity.
+                deviations = convert([point[0] for point in group["curve"]], slot)
+                moves = convert([point[1] for point in group["curve"]], slot)
+                curve = [list(point) for point in zip(deviations, moves)]
+                if sign < 0:
+                    curve = curve[::-1]
+                served["curve"] = curve
             result.append(served)
         return result
 
@@ -1852,6 +1860,18 @@ class SensorAPI(FlaskView):
                                     minItems: 2
                                     maxItems: 2
                                     description: The lowest and highest deviation of the group's flow from its reference, ``null`` on a side without a limit. Hard and breach-priced capacities alike; a breach-priced one the plan already crosses is left out.
+                                  curve:
+                                    type: array
+                                    description: |
+                                      Only present where a breach-priced capacity narrows the range: how far the group's flow pays to deviate, per deviation of the uncontrolled power,
+                                      as [deviation, group deviation] pairs, read like the device's curve. The client widens the range towards the curve's value at the deviation it sees.
+                                      The curve never goes past the group's hard power capacity.
+                                    items:
+                                      type: array
+                                      items:
+                                        type: number
+                                      minItems: 2
+                                      maxItems: 2
 
                       status:
                         type: string

@@ -873,9 +873,436 @@ def test_a_jump_repeats_its_deviation_exactly(ranges, p, planned, kinks):
         assert any(lo - 1e-12 <= low and high <= hi + 1e-12 for lo, hi in ranges)
 
 
-def _group_room(group: dict, deviation: float) -> tuple[float, float]:
-    """The range a client keeps a group within at a deviation of the uncontrolled power."""
-    return tuple(group["range"])
+def _group_room(
+    group: dict, deviation: float, with_curve: bool = True
+) -> tuple[float, float]:
+    """The range a client keeps a group within at a deviation of the uncontrolled power: its breach-priced range, widened as far as its curve pays to go (the curve keeps within the hard range)."""
+    from flexmeasures.data.models.planning.utils import evaluate_curve
+
+    low, high = group["range"]
+    if with_curve and "curve" in group:
+        move = evaluate_curve(group["curve"], deviation)
+        high = max(high, move)
+        low = min(low, move)
+    return low, high
+
+
+@pytest.mark.parametrize(
+    "site_power_capacity, load_kw, gives_way, feeder_kw",
+    [
+        ("100 kW", [-2, 6], False, 100),
+        ("1 kW", [-2, 0.5], True, 100),
+        ("1 kW", [-2, 0.5], True, 4),
+    ],
+    ids=["breach-dearer", "breach-cheaper", "breach-cheaper-up-to-hard-capacity"],
+)
+def test_a_breach_priced_group_gets_a_curve_and_gives_way_only_where_that_pays(
+    app, db, site_power_capacity, load_kw, gives_way, feeder_kw
+):
+    """A battery behind a feeder with a breach-priced 3 kW consumption limit stores the 2 kW surplus sun; 5 kW more sun comes.
+
+    The feeder is served with its breach-priced range (1 kW up), its hard range, and a curve of how far it pays to go past the range per deviation.
+    With room to export (a 100 kW connection), breaching the feeder costs more than exporting, so the curve stays within the range and the feeder holds.
+    Behind a 1 kW connection, exporting more is not possible, so the curve takes the feeder past its limit, and a client following it gives way:
+    capping the battery at the breach-priced range instead would push the site past its hard capacity.
+    Behind a feeder with a physical capacity of 4 kW, the curve gives way only up to that capacity, though the battery could take more.
+    """
+    from flexmeasures.data.models.planning.tests.test_reaction import (
+        _battery_flex_model,
+        _build_site,
+        _compute_reaction,
+    )
+
+    site, battery_power, load_sensor, price_fields, end = _build_site(
+        db,
+        site_name=f"Response curve (breach-priced feeder of {feeder_kw} kW, {site_power_capacity})",
+        consumption_prices=[60, 50],
+        production_prices=[5, 5],
+        load_kw=load_kw,
+        n_hours=2,
+    )
+    feeder = _feeder(db, site)
+    data = _compute_reaction(
+        site,
+        battery_power,
+        load_sensor,
+        price_fields,
+        end,
+        site_power_capacity=site_power_capacity,
+        flex_model=[
+            _battery_flex_model(
+                battery_power, group={"sensor": feeder.id}, **{"soc-at-start": "0 MWh"}
+            ),
+            {
+                "sensor": feeder.id,
+                "power-capacity": f"{feeder_kw} kW",
+                "consumption-capacity": "3 kW",
+            },
+        ],
+    )[battery_power.id]["data"]
+    rule = data.iloc[0]
+    (group,) = rule["groups"]
+    assert group["range"][1] == pytest.approx(0.003 - group["reference"], abs=1e-9)
+    assert group["hard-range"][1] == pytest.approx(
+        feeder_kw / 1000 - group["reference"], abs=1e-9
+    )
+    assert "curve" in group
+    # The curve keeps within the hard range, so a client needs no more of it.
+    hard_low, hard_high = group["hard-range"]
+    assert all(
+        hard_low - 1e-12 <= move <= hard_high + 1e-12 for _, move in group["curve"]
+    )
+    deviation = -0.005
+    setpoint = evaluate(rule["curve"], deviation)
+    _, high = _group_room(group, deviation)
+    capped = min(setpoint, rule["p"] + high)
+    if gives_way:
+        # The feeder gives way: the battery takes the sun the connection cannot export.
+        assert capped > 0.003 + 1e-6
+        _, soft_high = _group_room(group, deviation, with_curve=False)
+        assert min(setpoint, rule["p"] + soft_high) == pytest.approx(0.003, abs=1e-9)
+        if feeder_kw < 100:
+            # Up to the feeder's physical capacity, which the curve keeps within.
+            assert capped == pytest.approx(feeder_kw / 1000, abs=1e-9)
+    else:
+        assert capped == pytest.approx(0.003, abs=1e-9)
+
+
+def test_a_group_curve_has_its_kinks_exactly_where_the_chain_has_them(app, db):
+    """The group curve is exact, not sampled: its kinks lie exactly where the chain's do.
+
+    A 10 kW battery behind a feeder with a breach-priced 3 kW consumption limit stores the 2 kW surplus sun, behind a 1 kW connection (the breach-cheaper case above).
+    The feeder gives way to all sun the connection cannot export, until the battery is full at a deviation of -9 kW.
+    A client following the curve then keeps the site within its 1 kW export limit at every deviation the battery still has room for, also just before it is full,
+    where a curve sampled on a grid cut the corner and let the site go past its hard limit.
+    """
+    from flexmeasures.data.models.planning.tests.test_reaction import (
+        _battery_flex_model,
+        _build_site,
+        _compute_reaction,
+    )
+    from flexmeasures.data.models.planning.utils import evaluate_curve
+
+    site, battery_power, load_sensor, price_fields, end = _build_site(
+        db,
+        site_name="Response curve (exact group curve)",
+        consumption_prices=[60, 50],
+        production_prices=[5, 5],
+        load_kw=[-2, 0.5],
+        n_hours=2,
+    )
+    feeder = _feeder(db, site)
+    rule = _compute_reaction(
+        site,
+        battery_power,
+        load_sensor,
+        price_fields,
+        end,
+        site_power_capacity="1 kW",
+        flex_model=[
+            _battery_flex_model(
+                battery_power,
+                group={"sensor": feeder.id},
+                **{"soc-at-start": "0 MWh", "power-capacity": "10 kW"},
+            ),
+            {
+                "sensor": feeder.id,
+                "power-capacity": "100 kW",
+                "consumption-capacity": "3 kW",
+            },
+        ],
+    )[battery_power.id]["data"].iloc[0]
+    (group,) = rule["groups"]
+    # The kinks of the chain: the battery is full at -9 kW, and the feeder starts to give way at -0.5 kW.
+    deviations = [point[0] for point in group["curve"]]
+    for kink in (-0.009, -0.0005):
+        assert any(abs(deviation - kink) <= 1e-12 for deviation in deviations), (
+            kink,
+            group["curve"],
+        )
+    reference = float(rule["reference"])
+    for deviation in np.linspace(-0.012, 0, 241):
+        setpoint = evaluate(rule["curve"], deviation)
+        _, high = _group_room(group, deviation)
+        capped = min(setpoint, rule["p"] + high)
+        site_flow = reference + deviation + capped
+        if capped < 0.010 - 1e-9:
+            # The battery has room left, so the site keeps within its 1 kW export limit.
+            assert site_flow >= -0.001 - 1e-9, (deviation, site_flow, capped)
+        # And the curve says exactly how far the feeder gives way: all the sun the connection cannot export, up to a full battery.
+        expected = min(max(-deviation - 0.0005, 0.0), 0.010 - rule["p"])
+        assert evaluate_curve(group["curve"], deviation) == pytest.approx(
+            expected, abs=1e-9
+        ), deviation
+
+
+def _member_power(db, site, name: str):
+    """A power sensor for one more device on the site, created once per site and name."""
+    from flexmeasures.data.models.time_series import Sensor
+
+    sensor = next((s for s in site.sensors if s.name == name), None)
+    if sensor is None:
+        sensor = Sensor(
+            name=name,
+            generic_asset=site,
+            unit="MW",
+            event_resolution=pd.Timedelta(hours=1),
+        )
+        db.session.add(sensor)
+        db.session.commit()
+    return sensor
+
+
+def _in_series_with_group_curves(rules: list, deviation: float) -> list[float]:
+    """The setpoints of devices reacting in series, as :func:`_in_series_within_groups`, with each group's range widened as far as its curve goes at the deviation."""
+    plans = [float(rule["p"]) for rule in rules]
+    sensors = [rule["sensor"] for rule in rules]
+    running = list(plans)
+    residual = deviation
+    for i, rule in enumerate(rules):
+        setpoint = evaluate(rule["curve"], residual)
+        for group in rule["groups"]:
+            others = sum(
+                running[k] - plans[k]
+                for k, sensor in enumerate(sensors)
+                if k != i and sensor in group["members"]
+            )
+            low, high = _group_room(group, deviation)
+            setpoint = min(
+                max(setpoint, plans[i] + low - others), plans[i] + high - others
+            )
+        running[i] = setpoint
+        residual += setpoint - plans[i]
+    return running
+
+
+def _members_behind_a_feeder(
+    db, members: list[tuple[str, float]], site_power_capacity: str, load_kw: list
+):
+    """Schedule devices behind a feeder with a breach-priced 3 kW consumption limit (and a physical 100 kW), at a site with surplus sun, and return their rules in chain order.
+
+    Each member is a battery of the given power (kW), or a charger (``"charger"``, 1.4 to 7.4 kW or idle), starting empty.
+    """
+    from flexmeasures.data.models.planning.tests.test_reaction import (
+        _battery_flex_model,
+        _build_site,
+        _charger,
+        _compute_reaction,
+    )
+
+    names = "+".join(f"{kind[0]}{power_kw:g}" for kind, power_kw in members)
+    site, battery_power, load_sensor, price_fields, end = _build_site(
+        db,
+        site_name=f"Feeder members {names} ({site_power_capacity}, load {load_kw})",
+        consumption_prices=[60, 50],
+        production_prices=[5, 5],
+        load_kw=load_kw,
+        n_hours=2,
+    )
+    feeder = _feeder(db, site)
+    sensors, flex_model = [], []
+    for i, (kind, power_kw) in enumerate(members):
+        sensor = (
+            battery_power if i == 0 else _member_power(db, site, f"{kind} {i} power")
+        )
+        sensors.append(sensor)
+        if kind == "charger":
+            flex_model.append(_charger(sensor, group={"sensor": feeder.id}))
+        else:
+            flex_model.append(
+                _battery_flex_model(
+                    sensor,
+                    group={"sensor": feeder.id},
+                    **{
+                        "soc-at-start": "0 MWh",
+                        "power-capacity": f"{power_kw} kW",
+                        "soc-max": f"{2 * power_kw / 1000} MWh",
+                    },
+                )
+            )
+    flex_model.append(
+        {
+            "sensor": feeder.id,
+            "power-capacity": "100 kW",
+            "consumption-capacity": "3 kW",
+        }
+    )
+    computed = _compute_reaction(
+        site,
+        battery_power,
+        load_sensor,
+        price_fields,
+        end,
+        site_power_capacity=site_power_capacity,
+        flex_model=flex_model,
+    )
+    rules = []
+    for sensor in sensors:
+        rule = computed[sensor.id]["data"].iloc[0].to_dict()
+        rule["sensor"] = sensor
+        rules.append(rule)
+    return rules
+
+
+MEMBERS = {
+    "two 10 kW batteries": [("battery", 10), ("battery", 10)],
+    "batteries of 5, 10 and 20 kW": [("battery", 5), ("battery", 10), ("battery", 20)],
+    "batteries of 20, 5 and 10 kW": [("battery", 20), ("battery", 5), ("battery", 10)],
+    "a battery and a charger": [("battery", 10), ("charger", 7.4)],
+    "a charger and a battery": [("charger", 7.4), ("battery", 10)],
+}
+
+
+@pytest.mark.parametrize("members", MEMBERS.values(), ids=MEMBERS.keys())
+def test_a_group_curve_counts_every_member_where_breaching_pays(app, db, members):
+    """Several devices behind a feeder with a breach-priced 3 kW consumption limit store surplus sun behind a 1 kW connection (the breach-cheaper case above, with more members).
+
+    Breaching the feeder costs less than going past the hard export limit, so the feeder gives way to all the sun the connection cannot export,
+    up to what all its members can take together, whatever their order, sizes and modes.
+    A client following the curves then keeps the site within its export limit at every deviation the members still have room for,
+    and towards more load the group curve changes nothing, as the feeder's range is not in the way there.
+    Before the group curve counted the room the members before each member leave, it came up short by the feeder's range from the second member on.
+    """
+    from flexmeasures.data.models.planning.utils import evaluate_curve
+
+    rules = _members_behind_a_feeder(db, members, "1 kW", [-2, 0.5])
+    group = rules[0]["groups"][0]
+    assert "curve" in group
+    assert all(rule["groups"][0]["curve"] == group["curve"] for rule in rules)
+    plans = [float(rule["p"]) for rule in rules]
+    tops = [power_kw / 1000 for _, power_kw in members]
+    room = sum(tops) - sum(plans)
+    # The curve reaches what all members can take together.
+    assert max(move for _, move in group["curve"]) == pytest.approx(room, abs=1e-9)
+    reference = float(rules[0]["reference"])
+    for deviation in np.linspace(-(room + 0.005), 0.005, 801):
+        setpoints = _in_series_with_group_curves(rules, float(deviation))
+        site_flow = reference + deviation + sum(setpoints)
+        if sum(setpoints) < sum(tops) - 1e-9:
+            # Some member has room left, so the site keeps within its 1 kW export limit.
+            assert site_flow >= -0.001 - 1e-9, (deviation, site_flow, setpoints)
+        if deviation >= 0:
+            # Towards more load, the curve stays within the range, and the client follows the devices' curves as without it.
+            assert (
+                evaluate_curve(group["curve"], float(deviation))
+                <= group["range"][1] + 1e-9
+            )
+            assert setpoints == pytest.approx(
+                _in_series_within_groups(rules, float(deviation)), abs=1e-9
+            )
+
+
+@pytest.mark.parametrize(
+    "members",
+    [
+        MEMBERS["two 10 kW batteries"],
+        MEMBERS["batteries of 5, 10 and 20 kW"],
+        MEMBERS["a battery and a charger"],
+    ],
+    ids=[
+        "two 10 kW batteries",
+        "batteries of 5, 10 and 20 kW",
+        "a battery and a charger",
+    ],
+)
+def test_a_group_curve_holds_the_group_where_breaching_does_not_pay(app, db, members):
+    """The same members behind the same feeder, at a site with room to export (100 kW): exporting costs less than breaching the feeder, so the feeder holds.
+
+    The group curve then never goes past the feeder's breach-priced range, in either direction, so counting the room each member is left does not widen it where breaching does not pay.
+    """
+    from flexmeasures.data.models.planning.utils import evaluate_curve
+
+    rules = _members_behind_a_feeder(db, members, "100 kW", [-2, 6])
+    (group,) = rules[0]["groups"]
+    low, high = group["range"]
+    for deviation in np.linspace(-0.060, 0.060, 481):
+        move = (
+            evaluate_curve(group["curve"], float(deviation)) if "curve" in group else 0
+        )
+        assert low - 1e-9 <= move <= high + 1e-9, (deviation, move, group)
+        setpoints = _in_series_with_group_curves(rules, float(deviation))
+        assert sum(setpoints) - sum(float(rule["p"]) for rule in rules) <= high + 1e-9
+
+
+@pytest.mark.parametrize(
+    "load_kw, expected_curve_kw",
+    [
+        (
+            [-2, 2],
+            [[-60.8, 15.4], [-25.4, 15.4], [-14, 4], [-4, 4], [2, -2], [60.8, -2]],
+        ),
+        (
+            [-9, 2],
+            [[-54.8, 11.4], [-18.4, 11.4], [-7, 0], [3, 0], [9, -6], [54.8, -6]],
+        ),
+    ],
+    ids=["below the limit (the docs example)", "at the limit"],
+)
+def test_a_charger_and_a_battery_behind_a_feeder_give_way_together(
+    app, db, load_kw, expected_curve_kw
+):
+    """The group curve of the docs: a charger (idle, or 1.4 to 7.4 kW) and a 10 kW battery, both empty, behind a feeder with a breach-priced 6 kW consumption limit (100 kW physical),
+    at a site with a hard 10 kW export limit and surplus sun.
+
+    With 2 kW of surplus sun, the battery stores it and the charger idles, so the feeder has 4 kW of room:
+    the battery takes the first 4 kW of extra sun, the feeder then holds until the export limit binds at -14 kW,
+    and then gives way kW for kW, up to what both can take together (the battery's remaining 8 kW and the charger's 7.4 kW).
+    With 9 kW, the battery stores 6 kW, at the feeder's limit, which the feeder holds until the export limit binds at -7 kW.
+    Either way, a client following the curves keeps the site within its export limit until both are full.
+    """
+    from flexmeasures.data.models.planning.tests.test_reaction import (
+        _battery_flex_model,
+        _build_site,
+        _charger,
+        _compute_reaction,
+    )
+
+    site, battery_power, load_sensor, price_fields, end = _build_site(
+        db,
+        site_name=f"Charger and battery behind a feeder (load {load_kw})",
+        consumption_prices=[60, 50],
+        production_prices=[5, 5],
+        load_kw=load_kw,
+        n_hours=2,
+    )
+    feeder = _feeder(db, site)
+    charger = _member_power(db, site, "charger power")
+    computed = _compute_reaction(
+        site,
+        battery_power,
+        load_sensor,
+        price_fields,
+        end,
+        site_power_capacity="10 kW",
+        flex_model=[
+            _charger(charger, group={"sensor": feeder.id}),
+            _battery_flex_model(
+                battery_power,
+                group={"sensor": feeder.id},
+                **{"soc-at-start": "0 MWh", "power-capacity": "10 kW"},
+            ),
+            {
+                "sensor": feeder.id,
+                "power-capacity": "100 kW",
+                "consumption-capacity": "6 kW",
+            },
+        ],
+    )
+    rules = []
+    for sensor in (charger, battery_power):
+        rule = computed[sensor.id]["data"].iloc[0].to_dict()
+        rule["sensor"] = sensor
+        rules.append(rule)
+    (group,) = rules[0]["groups"]
+    np.testing.assert_allclose(
+        np.array(group["curve"]) * 1000, expected_curve_kw, atol=1e-6
+    )
+    reference = float(rules[0]["reference"])
+    for deviation in np.linspace(-0.030, 0.010, 801):
+        setpoints = _in_series_with_group_curves(rules, float(deviation))
+        site_flow = reference + deviation + sum(setpoints)
+        if sum(setpoints) < 0.0174 - 1e-9:
+            assert site_flow >= -0.010 - 1e-9, (deviation, site_flow, setpoints)
 
 
 def test_an_inflexible_load_behind_a_feeder_is_served_as_its_member(app, db):
