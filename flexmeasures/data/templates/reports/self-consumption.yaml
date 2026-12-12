@@ -13,7 +13,7 @@ form:
   # Help text under each field, moved from the comments on the parameters below, which the loaded template no longer carries.
   help:
     parameters.input[*].sensor: "The sensor recording the produced or consumed power/energy (positive values); both inputs take the same unit."
-    parameters.output[0].sensor: "The sensor to store the report: a dimensionless fraction between 0 and 1."
+    parameters.output[0].sensor: "A daily sensor to store the report as a dimensionless fraction between 0 and 1."
   # What each sensor search offers (see the units and dimensions in the energy-costs template):
   # power or energy sensors for production and consumption, both in the same unit, and a dimensionless sensor for the share.
   units:
@@ -23,6 +23,8 @@ form:
     - parameters.input[0].sensor
     - parameters.input[1].sensor
 config:
+  # Pick one belief per event in each input and pair the meter readings by event start.
+  droplevels: true
   required-input:
     # The production and consumption sensors should record positive values in the same unit.
     - name: production
@@ -30,27 +32,37 @@ config:
   required-output:
     - name: self-consumption
   transformations:
-    # Production consumed on-site: the elementwise minimum of production and consumption.
+    # Keep the production meter's calendar even if the consumption meter uses another timezone.
+    - df-input: consumption
+      df-output: paired-consumption
+      method: reindex_like
+      args: ["@production"]
+    # Omit production intervals that have no corresponding consumption reading.
+    - df-output: has-consumption
+      method: notna
     - df-input: production
+      df-output: paired-production
+      method: where
+      args: ["@has-consumption"]
+    # Production consumed on-site: the elementwise minimum of production and consumption.
+    - df-input: paired-production
       df-output: self-consumption
       method: clip
       kwargs:
-        upper: "@consumption"
-    # Average both over the reporting periods
-    # (edit "1D" to match the event resolution of your output sensor).
-    # Meter data has a belief time per value (each is known at the end of its interval),
-    # so only the most recent belief about each period is kept, which covers the whole period.
-    - method: resample_events
+        upper: "@paired-consumption"
+    # Sum both over local calendar days. The output sensor must have daily resolution.
+    - method: resample
       args: ["1D"]
+    - method: sum
       kwargs:
-        keep_only_most_recent_belief: true
-      df-output: self-consumption
-    - df-input: production
+        min_count: 1
+    - df-input: paired-production
       df-output: total-production
-      method: resample_events
+      method: resample
       args: ["1D"]
+    - method: sum
       kwargs:
-        keep_only_most_recent_belief: true
+        min_count: 1
     # The share of production consumed on-site: a fraction between 0 and 1.
     - df-input: self-consumption
       df-output: self-consumption
@@ -66,9 +78,11 @@ parameters:
     - name: consumption
       sensor: FILL_IN
   output:
-    # The sensor to store the report (a dimensionless fraction between 0 and 1).
+    # The daily sensor to store the report (a dimensionless fraction between 0 and 1).
     - name: self-consumption
       sensor: FILL_IN
+  # Calendar-day resampling leaves the input interval in the frame metadata.
+  check-output-resolution: false
   # Rolling reporting window, which a report automation needs, as it refuses a fixed period:
   # each run reports on the previous day.
   # For a one-off report, fixed "start" and "end" datetimes can replace it.

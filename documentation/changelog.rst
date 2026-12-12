@@ -86,6 +86,7 @@ Bugfixes
 * Posting an annotation again with a prior and a different end no longer fails with a server error, but updates the end, or is refused (409) when the annotation is also shown on other sensors, assets or organisations [see `PR #2877 <https://www.github.com/FlexMeasures/flexmeasures/pull/2877>`_]
 * ``flexmeasures add forecasts --source`` refuses a source that stores no forecaster, such as the source of a sum of forecasts, saying what it stores instead, rather than crashing [see `PR #2948 <https://www.github.com/FlexMeasures/flexmeasures/pull/2948>`_]
 * An ``AggregatorReporter`` input that sets a search criterion the reporter sets itself, such as ``event-starts-after``, ``prior`` or ``horizons-at-most``, is refused with a message saying what to set instead, rather than crashing [see `PR #2985 <https://www.github.com/FlexMeasures/flexmeasures/pull/2985>`_]
+* The dynamic tariff and self-consumption report templates can combine sensor readings from different sources or belief times, and the daily self-consumption share only counts intervals with both a production and a consumption reading [see `PR #2983 <https://www.github.com/FlexMeasures/flexmeasures/pull/2983>`_]
 
 
 v1.1.4 | December xx, 2026
