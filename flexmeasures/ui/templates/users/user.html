@@ -216,7 +216,7 @@
             <input type="checkbox" class="form-check-input" id="account_{{ account.id }}" name="account_id"
                    value="{{ account.id }}" {% if subscribed %}checked{% endif %}>
             <label class="form-check-label" for="account_{{ account.id }}">
-              {% if account.id == user.account_id %}My account{% else %}{{ account.name }}{% endif %}
+              {{ account.name }}{% if account.id == user.account_id %} ({% if user.id == current_user.id %}my account{% else %}{{ user.username }}'s account{% endif %}){% endif %}
             </label>
           </div>
           {% endfor %}

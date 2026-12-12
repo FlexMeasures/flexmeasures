@@ -117,12 +117,12 @@ def test_notifications_button_sits_in_the_right_action_column(client, as_admin):
 
 
 def test_user_page_shows_notifications_dialogue(client, as_admin, setup_roles_users):
-    """The user page offers a notifications dialogue with a checkbox per subscribable account."""
+    """The user page offers a notifications dialogue with a checkbox per subscribable account, labelled with the account's name and whose account it is."""
     user2 = find_user_by_email("test_prosumer_user_2@seita.nl")
     page = client.get(url_for("UserCrudUI:get", id=user2.id))
     assert page.status_code == 200
     assert b'id="notificationsModal"' in page.data
-    assert b"My account" in page.data
+    assert f"{user2.account.name} ({user2.username}'s account)".encode() in page.data
     assert f'id="account_{user2.account_id}"'.encode() in page.data
 
 
@@ -139,8 +139,9 @@ def test_consultant_notifications_dialogue_lists_client_accounts(
 def test_logged_in_user_page_shows_the_notifications_dialogue(
     client, as_prosumer_user1, setup_roles_users
 ):
-    """The logged-in user's own page has the same dialogue, which saves through the API."""
+    """The logged-in user's own page has the same dialogue, which saves through the API, and names their own account as such."""
     page = client.get(url_for("flexmeasures_ui.logged_in_user_view"))
     assert page.status_code == 200
     assert b'id="notificationsModal"' in page.data
     assert b"js-notifications-form" in page.data
+    assert b"Test Prosumer Account (my account)" in page.data
