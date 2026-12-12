@@ -78,11 +78,21 @@ This parameterizes the computation (from which sensors does data come from, whic
 .. note::
     In addition to filtering by specific data source IDs (``source`` / ``sources``), reporter input data can be filtered using:
 
-    - ``source_types``: list of source type names to include (e.g. ``["forecaster", "scheduler"]``)
-    - ``exclude_source_types``: list of source type names to exclude
-    - ``account_id``: list of account IDs to include only data from sources belonging to those accounts (a data source belongs to the organisation it records for, whether a user or a forecaster, scheduler or reporter recorded the data: see :ref:`data_source_filters`)
+    - ``source-types``: list of source type names to include (e.g. ``["forecaster", "scheduler"]``)
+    - ``exclude-source-types``: list of source type names to exclude
+    - ``source-account``: list of organisation IDs, to include only data from sources belonging to those organisations (a data source belongs to the organisation it records for, whether a user or a forecaster, scheduler or reporter recorded the data: see :ref:`data_source_filters`)
 
     These correspond to the same filters available on ``Sensor.search_beliefs``.
+
+.. note::
+    The fields of an input entry are spelled in kebab-case, such as ``source-types`` and ``most-recent-beliefs-only``.
+    So are the other fields of a report's parameters, such as ``check-output-resolution`` and ``belief-horizon``,
+    and the fields of the configs of the ``PandasReporter`` (such as ``required-input`` and, in its transformations, ``df-input``) and of the ``ProfitOrLossReporter`` (such as ``loss-is-positive``).
+    Up to v1.1, they were spelled in snake_case (``source_types``), which is still accepted for the fields they had then, so existing reports and automations keep working.
+    The prices of the ``ProfitOrLossReporter`` were also renamed, to the names the flex-context uses: ``consumption_price_sensor`` is now ``consumption-price`` and ``production_price_sensor`` is now ``production-price``, each taking a sensor reference, such as ``{"sensor": 1}``. A bare sensor ID is still accepted.
+    Such a price reference can filter by source, with ``source-types``, ``exclude-source-types``, ``sources`` and ``source-account``, as an input entry can: for instance, ``{"sensor": 1, "exclude-source-types": ["forecaster"]}`` computes the costs without forecast prices.
+    Two input fields were also renamed, to the names report parameters and sensor references use for the same filter: ``belief_time`` is now ``prior``, and ``source_account_ids`` is now ``source-account``.
+    Parameters, a config or an input entry giving a field in both spellings are refused.
 
 .. note::
     An input entry can also clean the readings it asks for, before the report is computed, with the same ``lower``, ``upper`` and ``snap`` fields a forecaster's regressors and a flex-config sensor reference take (see :ref:`data_cleaning_on_input`).
@@ -144,13 +154,16 @@ And its parameters only the period, with a belief horizon of zero to ask for rea
     {
         "start" : "2026-06-01T00:00:00+02:00",
         "end" : "2026-06-02T00:00:00+02:00",
-        "belief_horizon" : "PT0H"
+        "belief-horizon" : "PT0H"
     }
 
 With the roof measuring 400 kW and the carport 0.15 MW, sensor 21 receives 0.55 MW for every quarter-hour:
 the roof's kilowatts are converted to megawatts, and the carport's hourly values are carried across each quarter of their hour.
 Adding a third installation means adding one flex-model entry with ``"group": {"asset": 2}``;
 the scheduler and this report both pick it up, with nothing to keep in sync.
+
+The ``AggregatorReporter`` reads each input over the report's own period and up to its own ``prior`` or ``belief-horizon``, taking one belief per event,
+so an input entry for it cannot set ``event-starts-after``, ``event-ends-before``, ``prior``, ``horizons-at-most`` or ``one-deterministic-belief-per-event``.
 
 **Groups of groups.** A group's entry may itself join another group, which makes the groups a tree.
 A report over an outer group reaches the devices behind it, not the inner groups' own aggregate sensors:
@@ -248,8 +261,8 @@ and parameters that read only the forecasts of each house
 
     {
         "input": [
-            {"sensor": 11, "source_types": ["forecaster"]},
-            {"sensor": 12, "source_types": ["forecaster"]}
+            {"sensor": 11, "source-types": ["forecaster"]},
+            {"sensor": 12, "source-types": ["forecaster"]}
         ],
         "output": [
             {"sensor": 10}
@@ -300,7 +313,7 @@ Our data source has ``ProfitOrLossReporter`` as model attribute and these config
     {
       "data_generator": {
         "config": {
-          "consumption_price_sensor": 1
+          "consumption-price": {"sensor": 1}
         }
       }
     }

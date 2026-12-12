@@ -24,6 +24,7 @@ from webargs.flaskparser import use_args, use_kwargs
 from sqlalchemy import delete, exists, select, or_
 
 from flexmeasures.api.common.responses import (
+    conflicting_annotation,
     request_accepted_for_processing,
     request_processed,
     unrecognized_event,
@@ -65,6 +66,7 @@ from flexmeasures.data import db
 from flexmeasures.data.models.annotations import (
     AccountAnnotationRelationship,
     Annotation,
+    AnnotationConflict,
     GenericAssetAnnotationRelationship,
     SensorAnnotationRelationship,
     get_or_create_annotation,
@@ -96,6 +98,10 @@ from flexmeasures.data.schemas.scheduling import (
 )
 from flexmeasures.data.schemas.units import UnitField
 from flexmeasures.data.services.sensors import get_sensor_stats
+from flexmeasures.data.services.automation_status import (
+    commit_refreshed_automation_statuses,
+)
+from flexmeasures.data.services.automations import get_automations_involving_sensor
 from flexmeasures.data.services.sensors import delete_sensor as delete_sensor_and_data
 from flexmeasures.data.services.sensors import sensor_contains_data
 from flexmeasures.data.services.scheduling import (
@@ -305,16 +311,14 @@ def _build_legacy_reaction_response(
 
     The rules are stored at the scheduling resolution, while the values are served at the sensor's resolution.
     Per served slot, the rules whose slots overlap it are gathered.
-    Where they all agree (the same react share, the same reference, identical bands and identical headrooms) and the served value lies within that band,
+    Where they all agree (the same react share, the same reference and identical bands) and the served value lies within that band,
     that rule is served, with any band side within the rounding tolerance of the served value set to that value,
-    so the served value lies in its band exactly (a react-0 band becomes ``[v, v]``, a one-sided band starts at ``v``); otherwise the slot gets react 0, the mean of the gathered references, the served value as its band, and a headroom of ``[0, 0]``,
+    so the served value lies in its band exactly (a react-0 band becomes ``[v, v]``, a one-sided band starts at ``v``); otherwise the slot gets react 0, the mean of the gathered references and the served value as its band,
     since a mean of sub-slot plans has no single band to move within.
     A sensor finer than the scheduling resolution gathers one rule per served slot, so only the band check applies.
     Power values are converted from the stored unit to the unit of the served values, with their sign convention;
-    a production-positive convention swaps the sides of each band range and of the headroom.
+    a production-positive convention swaps the sides of each band range.
     Every value is a finite number: the scheduler requires a power capacity for each device, so each band side is bounded.
-    The only exception is a headroom side where the device never reacts, which is ``None`` (JSON null).
-    Rules stored without a headroom get ``[0, 0]``, under which the device absorbs every deviation, as before the headroom existed.
 
     :param reaction_meta:  Reaction rules of one device, as stored in the job meta.
     :param values:         The served schedule values, indexed by slot start.
@@ -336,12 +340,6 @@ def _build_legacy_reaction_response(
             "react": reaction_meta["react"],
             "reference": reaction_meta["reference"],
             "band": pd.Series(reaction_meta["band"], index=rule_index, dtype=object),
-            "headroom": pd.Series(
-                reaction_meta.get("headroom")
-                or [[0.0, 0.0]] * len(reaction_meta["react"]),
-                index=rule_index,
-                dtype=object,
-            ),
         },
         index=rule_index,
     )
@@ -362,17 +360,6 @@ def _build_legacy_reaction_response(
                 )
         return [sign * float(value) for value in converted]
 
-    def convert_headroom(
-        headroom: list[float | None], slot: pd.Timestamp
-    ) -> list[float | None]:
-        """Convert a headroom ``[low, high]`` to the served unit and sign, keeping a side without a limit as ``None``."""
-        low, high = (
-            None if side is None else convert([side], slot)[0] + 0.0
-            for side in headroom
-        )
-        # A production-positive sign convention swaps the sides.
-        return [low, high] if sign > 0 else [high, low]
-
     response_objects = []
     for slot, value in values.items():
         # The scheduler rounds the stored plan (to 6 decimals in the sensor's unit), while the rules keep full precision,
@@ -392,7 +379,6 @@ def _build_legacy_reaction_response(
             bool((window["react"] == first["react"]).all())
             and bool(np.allclose(window["reference"], first["reference"]))
             and all(band == first["band"] for band in window["band"])
-            and all(headroom == first["headroom"] for headroom in window["headroom"])
         )
         if agree:
             # A production-positive sign convention swaps the sides.
@@ -413,7 +399,6 @@ def _build_legacy_reaction_response(
                         "reference": convert([first["reference"]], slot)[0],
                         "react": float(first["react"]),
                         "band": band,
-                        "headroom": convert_headroom(first["headroom"], slot),
                     }
                 )
                 continue
@@ -422,7 +407,6 @@ def _build_legacy_reaction_response(
                 "reference": convert([float(window["reference"].mean())], slot)[0],
                 "react": 0.0,
                 "band": [[float(value), float(value)]],
-                "headroom": [0.0, 0.0],
             }
         )
     return response_objects
@@ -952,12 +936,9 @@ class SensorAPI(FlaskView):
 
             if include_consultancy_clients:
                 if current_user.has_role("consultant"):
-                    consultancy_accounts = (
-                        db.session.query(Account)
-                        .filter(Account.consultancy_account_id == account.id)
-                        .all()
+                    account_ids.extend(
+                        client.id for client in account.get_all_client_accounts()
                     )
-                    account_ids.extend([acc.id for acc in consultancy_accounts])
 
             filter_statement = GenericAsset.account_id.in_(account_ids)
         else:
@@ -2402,8 +2383,15 @@ class SensorAPI(FlaskView):
         sensor_name = sensor.name
         if sensor_contains_data(sensor):
             check_access(sensor, "delete-data")
+        # An automation refers to its sensors by ID, which no foreign key protects, so its runs are refused once one is gone.
+        # Finding them works out the sensors of every automation, which is acceptable for something as rare as deleting a sensor.
+        involved_automations = get_automations_involving_sensor(sensor)
         delete_sensor_and_data(sensor)
         db.session.commit()
+        # This comes after the commit, as working out a status may roll back the session.
+        commit_refreshed_automation_statuses(
+            involved_automations, after=f"sensor {id} was deleted"
+        )
         current_app.logger.info("Deleted sensor '%s'." % sensor_name)
         return {}, 204
 
@@ -3181,6 +3169,10 @@ class SensorAPI(FlaskView):
           description: |
             This endpoint creates a new :ref:`annotation <annotations>` on a sensor.
 
+            Posting an annotation that already exists (same content, start, prior, type and source) returns it with status 200.
+            With a prior, a different end updates the end of the existing annotation,
+            unless it is also linked to other sensors, assets or organisations: then the request is refused with status 409.
+
           security:
             - ApiKeyAuth: []
           parameters:
@@ -3205,6 +3197,8 @@ class SensorAPI(FlaskView):
               description: UNAUTHORIZED
             403:
               description: INVALID_SENDER
+            409:
+              description: CONFLICT
             422:
               description: UNPROCESSABLE_ENTITY
           tags:
@@ -3213,7 +3207,10 @@ class SensorAPI(FlaskView):
         """
 
         # Use get_or_create to handle duplicates gracefully
-        annotation, is_new = get_or_create_annotation(annotation)
+        try:
+            annotation, is_new = get_or_create_annotation(annotation, annotated=sensor)
+        except AnnotationConflict as exc:
+            return conflicting_annotation(str(exc))
 
         # Link annotation to sensor
         if annotation not in sensor.annotations:

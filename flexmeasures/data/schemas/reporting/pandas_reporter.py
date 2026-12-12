@@ -8,6 +8,7 @@ from flexmeasures.data.schemas.reporting import (
 )
 
 from flexmeasures.data.schemas.io import RequiredInput, RequiredOutput
+from flexmeasures.data.schemas.utils import SupportsLegacyFieldAliases
 from timely_beliefs import BeliefsDataFrame, BeliefsSeries
 
 
@@ -178,16 +179,28 @@ def pseudo_methods() -> set[str]:
     return skip_sig
 
 
-class Transformation(Schema):
+class Transformation(SupportsLegacyFieldAliases, Schema):
+    """One step of a PandasReporter's transformations.
 
-    df_input = fields.Str()
-    df_output = fields.Str()
+    Multiword fields are spelled in kebab-case, such as `df-input`.
+    Their snake_case spelling, which was the only one up to v1.1, is still accepted, but a field given in both spellings is refused.
+    """
+
+    refuse_both_spellings = True
+    legacy_field_aliases = {
+        "df_input": "df-input",
+        "df_output": "df-output",
+        "skip_if_empty": "skip-if-empty",
+    }
+
+    df_input = fields.Str(data_key="df-input")
+    df_output = fields.Str(data_key="df-output")
 
     method = fields.Str(required=False)
     _property = fields.Str(required=False, data_key="property")
     args = fields.List(fields.Raw())
     kwargs = fields.Dict()
-    skip_if_empty = fields.Bool()
+    skip_if_empty = fields.Bool(data_key="skip-if-empty")
 
     def _update_signature_methods(self):
         return pseudo_methods()
@@ -315,28 +328,31 @@ class Transformation(Schema):
             raise ValidationError(f"Bad arguments for method '{method}'.")
 
 
-class PandasReporterConfigSchema(ReporterConfigSchema):
+class PandasReporterConfigSchema(SupportsLegacyFieldAliases, ReporterConfigSchema):
     """
     This schema lists fields that can be used to describe sensors in the optimised portfolio
+
+    Multiword fields are spelled in kebab-case, such as `required-input`.
+    Their snake_case spelling, which was the only one up to v1.1, is still accepted, but a field given in both spellings is refused.
 
     Example:
 
         {
-            "required_input" : [
+            "required-input" : [
                 {"name" : "df1", "unit" : "MWh"}
             ],
-            "required_output" : [
+            "required-output" : [
                 {"name" : "df2", "unit" : "kWh"}
             ],
             "transformations" : [
                 {
-                    "df_input" : "df1",
-                    "df_output" : "df2",
+                    "df-input" : "df1",
+                    "df-output" : "df2",
                     "method" : "copy"
                 },
                 {
-                    "df_input" : "df2",
-                    "df_output" : "df2",
+                    "df-input" : "df2",
+                    "df-output" : "df2",
                     "method" : "sum"
                 },
                 {
@@ -347,11 +363,21 @@ class PandasReporterConfigSchema(ReporterConfigSchema):
         }
     """
 
+    refuse_both_spellings = True
+    legacy_field_aliases = {
+        "required_input": "required-input",
+        "required_output": "required-output",
+    }
+
     required_input = fields.List(
-        fields.Nested(RequiredInput()), validate=validate.Length(min=1)
+        fields.Nested(RequiredInput()),
+        validate=validate.Length(min=1),
+        data_key="required-input",
     )
     required_output = fields.List(
-        fields.Nested(RequiredOutput()), validate=validate.Length(min=1)
+        fields.Nested(RequiredOutput()),
+        validate=validate.Length(min=1),
+        data_key="required-output",
     )
     transformations = fields.List(fields.Nested(Transformation()), required=True)
 
@@ -408,7 +434,14 @@ class PandasReporterParametersSchema(ReporterParametersSchema):
     # for the single sensors in `input_variables`
     start = AwareDateTimeField(required=False)
     end = AwareDateTimeField(required=False)
-    use_latest_version_only = fields.Bool(required=False)
+    use_latest_version_only = fields.Bool(
+        required=False, data_key="use-latest-version-only"
+    )
+
+    legacy_field_aliases = {
+        **ReporterParametersSchema.legacy_field_aliases,
+        "use_latest_version_only": "use-latest-version-only",
+    }
 
     @validates_schema
     def validate_time_parameters(self, data, **kwargs):

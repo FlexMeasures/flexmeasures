@@ -592,6 +592,9 @@ The curve is linear between two points and flat beyond its first and last point.
 A repeated deviation is a jump between two of the device's operation modes; right at a jump, the setpoint on the side of zero deviation applies, so the device moves only once it must.
 A jump at exactly zero deviation has no such side: there, the device keeps its scheduled value (one of the jump's two setpoints).
 No segment between two different deviations runs through a hole between the device's modes.
+Where the curve jumps between two operation modes, a device (a charger with a minimum power, say) can switch on and off as the deviation changes a little; near a group limit this shows too.
+The curve does not damp this.
+A client that holds a switch no longer follows the curve, and the limits the curve keeps are then not guaranteed: follow at once any switch away from the planned mode.
 Clients must evaluate any curve this way, whatever its number of points, rather than assume a shape: later versions of FlexMeasures may serve curves with more points for the same device.
 
 Where the curve slopes, the device absorbs the deviation; where it is flat, the device lets the deviation pass to the connection, as absorbing it would cost more than letting it through.
@@ -707,7 +710,7 @@ The curve says which mode the cost prefers at each deviation; whether and when t
 such as a minimum time between two mode changes, or a minimum time in a mode, against flapping around a jump.
 The curve itself holds no state.
 
-The flat stretch of the curve that contains zero deviation is what earlier versions served as the headroom: the deviations the device lets pass, as they cross no kink.
+The flat stretch of the curve that contains zero deviation is what an earlier design called the headroom: the deviations the device lets pass, as they cross no kink.
 Other flat stretches are not: a device holding a mode at its edge, for example, lets a deviation pass for a while before it jumps, which is not the same as having nothing to gain from absorbing it.
 To tell whether the device absorbs a deviation, a client looks at the slope of the curve at that deviation.
 A deviation beyond the curve's first or last point leaves the device at that point's setpoint, and the rest of the deviation to the devices after it, or to nobody:

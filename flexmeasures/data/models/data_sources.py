@@ -26,6 +26,10 @@ if TYPE_CHECKING:
     from flexmeasures.data.models.user import Account, User
 
 
+class DataGeneratorUnavailable(NotImplementedError):
+    """Raised when a data source names a data generator that is not registered here, because the plugin defining it is not installed or not enabled."""
+
+
 class DataGenerator:
     __data_generator_base__: str | None = None
     _data_source: DataSource | None = None
@@ -212,9 +216,17 @@ class DataGenerator:
             self._parameters = {}
 
         if parameters is None:
-            self._parameters.update(self._parameters_schema.dump(kwargs))
-        else:
-            self._parameters.update(parameters)
+            parameters = self._parameters_schema.dump(kwargs)
+
+        # A field this run sets replaces the one from the previous run in either spelling,
+        # so that a parameter stored in its legacy spelling does not meet this run's in the other, which the schema may refuse.
+        for legacy_key, canonical_key in getattr(
+            self._parameters_schema, "legacy_field_aliases", {}
+        ).items():
+            if legacy_key in parameters or canonical_key in parameters:
+                self._parameters.pop(legacy_key, None)
+                self._parameters.pop(canonical_key, None)
+        self._parameters.update(parameters)
 
         self._parameters = self._parameters_schema.load(self._parameters)
 
@@ -369,7 +381,11 @@ class DataGenerator:
         for field in fields_to_remove:
             _parameters.pop(field, None)
 
+        # A reporter's input dumps these in kebab-case; a plugin's own input schema may still dump them in snake_case.
         fields_to_remove_input = [
+            "event-starts-after",
+            "event-ends-before",
+            "prior",
             "event_starts_after",
             "event_ends_before",
             "belief_time",
@@ -559,6 +575,13 @@ class DataSource(db.Model, tb.BeliefSourceDBMixin):
         tb.BeliefSourceDBMixin.__init__(self, name=name)
         db.Model.__init__(self, **kwargs)
 
+    def forget_data_generator(self) -> None:
+        """Drop the data generator set up for this data source, so that the next use sets it up again from what is stored.
+
+        Setting it up deserializes its config, so a sensor the config names that was deleted since only shows once it is set up again.
+        """
+        self._data_generator = None
+
     @property
     def data_generator(self) -> DataGenerator:
         if self._data_generator:
@@ -594,7 +617,7 @@ class DataSource(db.Model, tb.BeliefSourceDBMixin):
                     self.model
                 ]
         if generator_class is None:
-            raise NotImplementedError(
+            raise DataGeneratorUnavailable(
                 f"Data generator '{self.type}/{self.model}' is unavailable. Install or enable its plugin on the server and worker."
             )
 
