@@ -585,6 +585,9 @@ The curve is linear between two points and flat beyond its first and last point.
 A repeated deviation is a jump between two of the device's operation modes; right at a jump, the setpoint on the side of zero deviation applies, so the device moves only once it must.
 A jump at exactly zero deviation has no such side: there, the device keeps its scheduled value (one of the jump's two setpoints).
 No segment between two different deviations runs through a hole between the device's modes.
+Where the curve jumps between two operation modes, a device (a charger with a minimum power, say) can switch on and off as the deviation changes a little; near a group limit this shows too.
+The curve does not damp this.
+A client that holds a switch no longer follows the curve, and the limits the curve keeps are then not guaranteed: follow at once any switch away from the planned mode.
 Clients must evaluate any curve this way, whatever its number of points, rather than assume a shape: later versions of FlexMeasures may serve curves with more points for the same device.
 
 Where the curve slopes, the device absorbs the deviation; where it is flat, the device lets the deviation pass to the connection, as absorbing it would cost more than letting it through.
