@@ -4,6 +4,20 @@ FlexMeasures Changelog
 **********************
 
 
+v1.3.0 | January xx, 2027
+============================
+
+New features
+-------------
+
+Infrastructure / Support
+-------------------------
+
+Bugfixes
+-----------
+* The big-M bounding commitment deviations is now derived per commitment from the bounds the scheduling problem carries (flow, stock and site limits, storage losses, stock deltas and the committed quantity), so a committed quantity far beyond the devices' flow limits, or a stock commitment on a storage with losses, no longer renders the problem infeasible when a non-convex cost curve activates the commitment-sign constraints; the bound is also tighter, which improves MIP numerics, and should it ever turn out too tight, the scheduler solves again under a loose bound and logs an error [see `PR #2411 <https://www.github.com/FlexMeasures/flexmeasures/pull/2411>`_]
+
+
 v1.2.0 | December xx, 2026
 ============================
 

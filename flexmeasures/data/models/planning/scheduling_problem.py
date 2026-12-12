@@ -28,7 +28,11 @@ import pandas as pd
 from flask import current_app
 from pandas.tseries.frequencies import to_offset
 
-from flexmeasures.data.models.planning import Commitment, FlowCommitment
+from flexmeasures.data.models.planning import (
+    Commitment,
+    FlowCommitment,
+    StockCommitment,
+)
 from flexmeasures.data.models.planning.utils import initialize_df, initialize_series
 
 infinity = float("inf")
@@ -600,6 +604,116 @@ def loss_coefficients(efficiency: float) -> tuple[float, float]:
     return efficiency, (efficiency - 1) / math.log(efficiency)
 
 
+def _column(df: pd.DataFrame, name: str) -> np.ndarray:
+    """Return a DataFrame column as a float array (NaN featuring as np.nan)."""
+    return df[name].astype(float).to_numpy()
+
+
+def _column_or_default(df: pd.DataFrame, name: str, default: float) -> np.ndarray:
+    """Return a DataFrame column as a float array, with missing column or NaN values replaced by a default.
+
+    Mirrors e.g. ``device_efficiency`` in the Pyomo implementation
+    ("assume perfect efficiency if no efficiency information is available").
+    """
+    if name not in df.columns:
+        return np.full(len(df), float(default))
+    values = df[name].astype(float).to_numpy()
+    return np.where(np.isnan(values), float(default), values)
+
+
+def loss_coefficient_arrays(efficiency: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized version of :func:`loss_coefficients`.
+
+    stock[j] = a[j] * stock[j-1] + b[j] * change[j]
+    """
+    if np.any((efficiency != 1) & (efficiency <= 0)):
+        # Mirror math.log raising on non-positive efficiencies
+        raise ValueError("math domain error")
+    a = efficiency.astype(float)
+    b = np.ones_like(a)
+    mask = a != 1
+    b[mask] = (a[mask] - 1) / np.log(a[mask])
+    return a, b
+
+
+@dataclass
+class DeviceBounds:
+    """The devices' bounds and coefficients, as arrays of shape (devices, time steps).
+
+    These are the vectorized versions of the Pyomo implementation's Param rules (``device_max_select`` and so on),
+    with a missing bound featuring as plus or minus infinity.
+    The direct HiGHS backend builds its model from them,
+    and the big-M of each commitment is derived from them (see :func:`commitment_deviation_bounds`),
+    so the two cannot disagree on what a device is allowed to do.
+    """
+
+    stock_min: np.ndarray
+    stock_max: np.ndarray
+    derivative_min: np.ndarray
+    derivative_max: np.ndarray
+    efficiency: np.ndarray
+    derivative_down_efficiency: np.ndarray
+    derivative_up_efficiency: np.ndarray
+    stock_delta: np.ndarray
+
+
+def device_bounds(device_constraints: list[pd.DataFrame]) -> DeviceBounds:
+    """Gather the :class:`DeviceBounds` from the device constraints, which must have their "stock delta" column filled in."""
+    D = len(device_constraints)
+    T = len(device_constraints[0].index)
+
+    stock_min = np.empty((D, T))  # device_min_select
+    stock_max = np.empty((D, T))  # device_max_select
+    deriv_min = np.empty((D, T))  # device_derivative_min_select
+    deriv_max = np.empty((D, T))  # device_derivative_max_select
+    eff = np.empty((D, T))  # device_efficiency
+    down_eff = np.empty((D, T))  # device_derivative_down_efficiency
+    up_eff = np.empty((D, T))  # device_derivative_up_efficiency
+    delta = np.empty((D, T))  # stock delta
+
+    with np.errstate(invalid="ignore"):
+        for d in range(D):
+            dc = device_constraints[d]
+            minv = _column(dc, "min")
+            maxv = _column(dc, "max")
+            eqv = _column(dc, "equals")
+            # make min <= equals <= max where equals is given (see Pyomo reference)
+            eq_hi = np.where(np.isnan(eqv), np.nan, np.fmax(eqv, minv))
+            eq_lo = np.where(np.isnan(eqv), np.nan, np.fmin(eqv, maxv))
+            stock_max[d] = np.where(
+                np.isnan(maxv) & np.isnan(eqv), infinity, np.fmin(maxv, eq_hi)
+            )
+            stock_min[d] = np.where(
+                np.isnan(minv) & np.isnan(eqv), -infinity, np.fmax(minv, eq_lo)
+            )
+
+            dminv = _column(dc, "derivative min")
+            dmaxv = _column(dc, "derivative max")
+            deqv = _column(dc, "derivative equals")
+            deriv_max[d] = np.where(
+                np.isnan(dmaxv) & np.isnan(deqv), infinity, np.fmin(dmaxv, deqv)
+            )
+            deriv_min[d] = np.where(
+                np.isnan(dminv) & np.isnan(deqv), -infinity, np.fmax(dminv, deqv)
+            )
+
+            eff[d] = _column_or_default(dc, "efficiency", 1)
+            down_eff[d] = _column_or_default(dc, "derivative down efficiency", 1)
+            up_eff[d] = _column_or_default(dc, "derivative up efficiency", 1)
+            delta[d] = _column(dc, "stock delta")
+
+    return DeviceBounds(
+        stock_min=stock_min,
+        stock_max=stock_max,
+        derivative_min=deriv_min,
+        derivative_max=deriv_max,
+        efficiency=eff,
+        derivative_down_efficiency=down_eff,
+        derivative_up_efficiency=up_eff,
+        stock_delta=delta,
+    )
+
+
 @dataclass
 class StockDeltaSlackSpec:
     """The stock delta slack of one device: how much of its stock delta it may leave out, and at what cost.
@@ -658,6 +772,428 @@ def stock_delta_slack_specs(
     return specs
 
 
+#: Relative headroom of a commitment's Mc over the bound derived for its deviations.
+#: A deviation at its derived bound then stays clear of Mc,
+#: so a deviation that does sit at Mc tells that the bound was under-estimated (see :func:`commitment_big_m_failure`).
+MC_HEADROOM = 0.01
+
+#: A deviation within this relative distance of its Mc is taken to sit at it.
+MC_HIT_TOLERANCE = 1e-6
+
+#: The loose Mc is multiplied by this where the model leaves some flow unbounded,
+#: for want of anything that bounds it.
+LOOSE_MC_UNBOUNDED_FACTOR = 1e3
+
+#: The expression each commitment class constrains, which is what :func:`commitment_deviation_bounds` knows how to bound.
+#: The model builders compare a commitment's class to these exactly, so a subclass is not covered by its parent's entry:
+#: a class missing here gets the loose Mc, and fails ``test_every_commitment_class_is_covered_by_the_big_m_derivation``.
+COMMITMENT_EXPRESSIONS: dict[type, str] = {
+    FlowCommitment: "flow",
+    StockCommitment: "stock",
+}
+
+
+def _device_flow_intervals(problem: SchedulingProblem) -> tuple[np.ndarray, np.ndarray]:
+    """An interval enclosing each device's flow (``ems_power``) at each time step, from the bounds the model puts on it.
+
+    A missing bound features as plus or minus infinity.
+    Every step below only uses constraints that both model builders impose,
+    so leaving one out (a coupling or balance group, say) loosens the enclosure, and never invalidates it.
+    """
+    bounds = problem.device_bounds
+    lower = bounds.derivative_min.copy()
+    upper = bounds.derivative_max.copy()
+
+    # Where a device may flow in both directions, the device sign constraints cap each direction at Md.
+    if np.isfinite(problem.Md):
+        two_way = (lower < 0) & (upper > 0)
+        lower = np.where(two_way, np.maximum(lower, -problem.Md), lower)
+        upper = np.where(two_way, np.minimum(upper, problem.Md), upper)
+
+    # A banded device runs within one of its bands.
+    for d, bands in problem.band_lookup.items():
+        lower[d] = np.maximum(lower[d], min(band[0] for band in bands))
+        upper[d] = np.minimum(upper[d], max(band[1] for band in bands))
+
+    # An EMS constraint bounds the summed flow of its devices,
+    # so each device is bounded by what the constraint leaves after the least (or most) the others can take.
+    # Each constraint is applied to the intervals as they were before it, which keeps the result independent of the order of its devices.
+    for (ems_min, ems_max), devices in zip(
+        problem.ems_bounds, problem.ems_constraint_device_groups
+    ):
+        devices = [int(d) for d in devices]
+        if not devices or len(set(devices)) != len(devices):
+            continue
+        group_lower = lower[devices]
+        group_upper = upper[devices]
+        lower[devices] = np.maximum(
+            group_lower, ems_min - _sum_of_the_others(group_upper, infinity)
+        )
+        upper[devices] = np.minimum(
+            group_upper, ems_max - _sum_of_the_others(group_lower, -infinity)
+        )
+    return lower, upper
+
+
+def _sum_of_the_others(values: np.ndarray, unbounded: float) -> np.ndarray:
+    """Per row of ``values``, the sum over all other rows, which is ``unbounded`` as soon as one of them is not finite."""
+    finite = np.isfinite(values)
+    finite_values = np.where(finite, values, 0.0)
+    not_finite = (~finite).astype(int)
+    others_all_finite = not_finite.sum(axis=0) - not_finite == 0
+    return np.where(
+        others_all_finite, finite_values.sum(axis=0) - finite_values, unbounded
+    )
+
+
+def _stock_intervals(
+    problem: SchedulingProblem, flow_lower: np.ndarray, flow_upper: np.ndarray
+) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """An interval enclosing each stock group's stock (``group_stock``) at each time step.
+
+    Follows the stock recursion of the model, ``stock[j] = a[j] * stock[j-1] + b[j] * change[j]``, from the initial stock onwards,
+    with ``change[j]`` enclosed by the devices' flow intervals, conversion efficiencies, stock deltas and stock delta slacks,
+    and intersects each step with the stock bounds of the group's devices.
+    Storage losses are part of the recursion, so they are covered without a term of their own.
+    """
+    bounds = problem.device_bounds
+    T = flow_lower.shape[1]
+    up_efficiency = bounds.derivative_up_efficiency
+    down_efficiency = bounds.derivative_down_efficiency
+
+    # The device sign constraints keep a device from flowing in both directions at once,
+    # so its flow interval splits into one for the upwards and one for the downwards power.
+    with np.errstate(invalid="ignore", divide="ignore"):
+        change_lower = (
+            np.minimum(flow_lower, 0) / down_efficiency
+            + np.maximum(flow_lower, 0) * up_efficiency
+            + bounds.stock_delta
+        )
+        change_upper = (
+            np.minimum(flow_upper, 0) / down_efficiency
+            + np.maximum(flow_upper, 0) * up_efficiency
+            + bounds.stock_delta
+        )
+    # A conversion efficiency that is not positive makes no sense of the direction of a stock change,
+    # so nothing is claimed about it (a NaN from 0 * inf or inf - inf is no claim either).
+    senseless = ~(up_efficiency > 0) | ~(down_efficiency > 0)
+    change_lower = np.where(senseless | np.isnan(change_lower), -infinity, change_lower)
+    change_upper = np.where(senseless | np.isnan(change_upper), infinity, change_upper)
+    for d, spec in problem.stock_delta_slack_specs.items():
+        change_lower[d] += spec.lower
+        change_upper[d] += spec.upper
+
+    # device_bounds: each device bounds the stock of its primary stock group, relative to its own initial stock.
+    bound_lower = {g: np.full(T, -infinity) for g in problem.group_to_devices}
+    bound_upper = {g: np.full(T, infinity) for g in problem.group_to_devices}
+    for d, g in problem.device_to_group.items():
+        initial_stock = problem.initial_stock_of(d)
+        bound_lower[g] = np.maximum(bound_lower[g], bounds.stock_min[d] + initial_stock)
+        bound_upper[g] = np.minimum(bound_upper[g], bounds.stock_max[d] + initial_stock)
+
+    intervals = {}
+    for g, devices in problem.group_to_devices.items():
+        d0 = devices[0]
+        a, b = loss_coefficient_arrays(bounds.efficiency[d0])
+        a, b = a.tolist(), b.tolist()
+        group_change_lower = change_lower[devices].sum(axis=0).tolist()
+        group_change_upper = change_upper[devices].sum(axis=0).tolist()
+        lowest, highest = bound_lower[g].tolist(), bound_upper[g].tolist()
+        lower = upper = float(problem.initial_stock_of(d0))
+        stock_lower, stock_upper = [], []
+        for j in range(T):
+            # Both coefficients are positive, so the recursion maps a lower bound onto a lower bound.
+            lower = max(a[j] * lower + b[j] * group_change_lower[j], lowest[j])
+            upper = min(a[j] * upper + b[j] * group_change_upper[j], highest[j])
+            stock_lower.append(lower)
+            stock_upper.append(upper)
+        intervals[g] = (np.array(stock_lower), np.array(stock_upper))
+    return intervals
+
+
+def commitment_deviation_bounds(problem: SchedulingProblem) -> np.ndarray:
+    """A bound on the absolute deviation of each sub-commitment, derived from the bounds the model already carries.
+
+    A commitment row ties ``quantity + deviations`` to an expression of the model's variables:
+    the summed flow of some devices (a flow commitment), or their summed stock change since the start (a stock commitment).
+    With the commitment-sign constraints letting only one of the two deviations be non-zero,
+    a deviation is at most the distance between the quantity and either end of an interval enclosing that expression.
+    (A row that binds on one side only leaves its deviation free on the other, where the same bound covers every deviation worth choosing.)
+
+    The interval comes from interval arithmetic over the expression, using the model's own bounds:
+    device flow limits, EMS limits, power bands, stock bounds, and the stock recursion with its losses, stock deltas and slacks.
+    So a commitment's bound follows its own expression and its own quantities,
+    rather than one hand-assembled number having to cover every commitment (PR #2411).
+
+    Returns infinity where no bound could be derived:
+    a flow or stock that the model leaves unbounded, or a commitment class that :data:`COMMITMENT_EXPRESSIONS` does not cover.
+    A bound holds up to floating-point rounding and the solver's feasibility tolerance, which :data:`MC_HEADROOM` covers.
+    """
+    enclosures = _ExpressionEnclosures(problem)
+    deviation_bounds = np.zeros(len(problem.commitment_headers))
+    for c, header in enumerate(problem.commitment_headers):
+        expression = COMMITMENT_EXPRESSIONS.get(header["class"])
+        if expression is None:
+            deviation_bounds[c] = infinity
+            continue
+        quantities, time_steps, _, _ = header["active rows"]
+        binding = np.isfinite(quantities)
+        quantities, time_steps = quantities[binding], time_steps[binding]
+        if len(quantities) == 0:
+            continue
+        for devices in _bound_device_sets(problem, c, expression):
+            lower, upper = enclosures.of(expression, devices)
+            with np.errstate(invalid="ignore"):
+                distance = np.maximum(
+                    np.abs(upper[time_steps] - quantities),
+                    np.abs(lower[time_steps] - quantities),
+                )
+            distance = np.where(np.isnan(distance), infinity, distance)
+            deviation_bounds[c] = max(deviation_bounds[c], float(distance.max()))
+    return deviation_bounds
+
+
+def _bound_device_sets(problem: SchedulingProblem, c: int, expression: str) -> list:
+    """The device sets whose expression the rows of sub-commitment ``c`` bind, one set per row family."""
+    groups = problem.device_group_lookup.get(c)
+    if groups:
+        # grouped_commitment_equalities: one row per device group and time step.
+        return [devices for devices in groups.values() if devices]
+    if expression != "flow":
+        # Bound by no constraint family (which prepare_scheduling_problem refuses).
+        return []
+    # ems_flow_commitment_equalities: all devices, or those of the commitment's commodity.
+    commodity = problem.commitment_headers[c]["commodity"]
+    if commodity is None:
+        return [range(len(problem.device_constraints))]
+    devices = problem.commodity_devices.get(commodity, set())
+    return [devices] if devices else []
+
+
+class _ExpressionEnclosures:
+    """Intervals enclosing the expressions that commitment rows bind, per time step, computed once per expression and device set."""
+
+    def __init__(self, problem: SchedulingProblem):
+        self.problem = problem
+        self.flow_lower, self.flow_upper = _device_flow_intervals(problem)
+        self.ems_groups = [
+            (frozenset(int(d) for d in devices), ems_min, ems_max)
+            for (ems_min, ems_max), devices in zip(
+                problem.ems_bounds, problem.ems_constraint_device_groups
+            )
+            if devices and len(set(devices)) == len(devices)
+        ]
+        self._enclosures: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
+
+    @cached_property
+    def stock_intervals(self) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+        return _stock_intervals(self.problem, self.flow_lower, self.flow_upper)
+
+    def of(self, expression: str, devices) -> tuple[np.ndarray, np.ndarray]:
+        """The (lower, upper) ends of the interval enclosing ``expression`` for ``devices``."""
+        devices = frozenset(int(d) for d in devices)
+        key = (expression, devices)
+        if key not in self._enclosures:
+            self._enclosures[key] = getattr(self, f"_{expression}")(devices)
+        return self._enclosures[key]
+
+    def _flow(self, devices: frozenset) -> tuple[np.ndarray, np.ndarray]:
+        """``ems_power`` summed over the devices, which an EMS constraint over some of them bounds further."""
+        members = sorted(devices)
+        lower = self.flow_lower[members].sum(axis=0)
+        upper = self.flow_upper[members].sum(axis=0)
+        for ems_devices, ems_min, ems_max in self.ems_groups:
+            if ems_devices <= devices:
+                others = sorted(devices - ems_devices)
+                lower = np.maximum(lower, ems_min + self.flow_lower[others].sum(axis=0))
+                upper = np.minimum(upper, ems_max + self.flow_upper[others].sum(axis=0))
+        return lower, upper
+
+    def _stock(self, devices: frozenset) -> tuple[np.ndarray, np.ndarray]:
+        """The stock change since the start, summed over the devices: each contributes the stock of its primary stock group, less its own initial stock."""
+        T = self.flow_lower.shape[1]
+        lower, upper = np.zeros(T), np.zeros(T)
+        for d in sorted(devices):
+            group_lower, group_upper = self.stock_intervals[
+                self.problem.device_to_group[d]
+            ]
+            initial_stock = self.problem.initial_stock_of(d)
+            lower = lower + group_lower - initial_stock
+            upper = upper + group_upper - initial_stock
+        return lower, upper
+
+
+def loose_commitment_big_m(problem: SchedulingProblem) -> float:
+    """One Mc that is safe for every commitment, by being crude: every magnitude in the problem, added up over devices and time steps.
+
+    This is the value to fall back on:
+    for a commitment whose deviation :func:`commitment_deviation_bounds` could not bound,
+    and for solving again when a solve with the derived bounds cannot be trusted (see :func:`commitment_big_m_failure`).
+    It is assembled independently of the derived bounds, so that an under-estimate there is not repeated here,
+    and it leaves the LP relaxation as weak as a big-M makes it.
+
+    Where the model leaves a flow unbounded, there is nothing to add up for it,
+    so the sum of everything else is multiplied by :data:`LOOSE_MC_UNBOUNDED_FACTOR` instead.
+    """
+    bounds = problem.device_bounds
+    lower = bounds.derivative_min
+    upper = bounds.derivative_max
+    if np.isfinite(problem.Md):
+        two_way = (lower < 0) & (upper > 0)
+        lower = np.where(two_way, np.maximum(lower, -problem.Md), lower)
+        upper = np.where(two_way, np.minimum(upper, problem.Md), upper)
+    up_efficiency = bounds.derivative_up_efficiency
+    down_efficiency = bounds.derivative_down_efficiency
+    sensible = (up_efficiency > 0) & (down_efficiency > 0)
+    unbounded = not (np.isfinite(lower).all() and np.isfinite(upper).all())
+    unbounded = unbounded or not sensible.all()
+
+    # A flow moves a stock by at most its conversion gain.
+    with np.errstate(invalid="ignore", divide="ignore"):
+        gain = np.where(
+            sensible, np.maximum(1, np.maximum(up_efficiency, 1 / down_efficiency)), 1
+        )
+    flows = np.maximum(np.abs(lower), np.abs(upper))
+    total = float(np.sum(np.where(np.isfinite(flows), flows, 0) * gain))
+    total += float(np.sum(np.abs(bounds.stock_delta)))
+    # The initial stock counts twice: as where the stock starts, and as what a stock change is measured against.
+    total += 2 * sum(
+        abs(float(problem.initial_stock_of(d)))
+        for d in range(len(problem.device_constraints))
+    )
+
+    # A storage efficiency above 1 makes a stock grow by itself.
+    growth = 1.0
+    for devices in problem.group_to_devices.values():
+        a, b = loss_coefficient_arrays(bounds.efficiency[devices[0]])
+        growth = max(growth, float(np.prod(np.maximum(a, 1)) * max(1.0, b.max())))
+    total *= growth
+
+    # A stock commitment naming several devices of one stock group counts that stock once per device.
+    multiplicity = 1
+    for c, header in enumerate(problem.commitment_headers):
+        if header["class"] == FlowCommitment:
+            continue
+        for devices in problem.device_group_lookup.get(c, {}).values():
+            counts: dict[str, int] = {}
+            for d in devices:
+                g = problem.device_to_group[int(d)]
+                counts[g] = counts.get(g, 0) + 1
+            multiplicity = max(multiplicity, *counts.values(), 1)
+    total *= multiplicity
+
+    quantities = [
+        np.abs(header["active rows"][0]) for header in problem.commitment_headers
+    ]
+    quantities = np.concatenate(quantities) if quantities else np.zeros(0)
+    quantities = quantities[np.isfinite(quantities)]
+    if len(quantities):
+        total += float(quantities.max())
+
+    if unbounded:
+        total *= LOOSE_MC_UNBOUNDED_FACTOR
+    return max(total, 1.0)
+
+
+def commitment_big_ms(problem: SchedulingProblem) -> np.ndarray:
+    """The Mc of each sub-commitment: the bound derived for its deviations, with headroom, or the loose Mc where there is none.
+
+    Each is 1 MW at least, like Md.
+    """
+    deviation_bounds = commitment_deviation_bounds(problem)
+    return np.where(
+        np.isfinite(deviation_bounds),
+        np.maximum(deviation_bounds * (1 + MC_HEADROOM), 1.0),
+        problem.loose_Mc,
+    )
+
+
+def commitment_big_m_failure(
+    problem: SchedulingProblem,
+    Mc: np.ndarray,
+    termination_condition,
+    upwards_deviations: Sequence[float],
+    downwards_deviations: Sequence[float],
+) -> str | None:
+    """Why the outcome of a solve under these commitment big-Ms cannot be trusted, or None when it can.
+
+    An Mc that under-estimates a deviation cuts off part of the feasible region,
+    which shows as a problem that turns out infeasible, or as a deviation that sits at its Mc,
+    which :data:`MC_HEADROOM` puts out of reach of any deviation within its derived bound.
+    A deviation that its rows leave free in the direction it took is not counted (see :func:`_deviation_is_determined`).
+    The model builders then solve again under the loose Mc (see :func:`loose_commitment_big_m`),
+    so that an under-estimate costs solve time and a line in the log, rather than a schedule.
+    """
+    if "infeasible" in str(termination_condition).lower():
+        return "the problem is infeasible"
+    upwards = np.abs(np.asarray(upwards_deviations, dtype=float))
+    downwards = np.abs(np.asarray(downwards_deviations, dtype=float))
+    at_Mc = np.asarray(Mc) * (1 - MC_HIT_TOLERANCE)
+    hits = [
+        int(c)
+        for c in np.flatnonzero((upwards >= at_Mc) | (downwards >= at_Mc))
+        if any(
+            _deviation_is_determined(problem.commitment_headers[c], column)
+            for column, deviations in zip(PRICE_COLUMNS, (upwards, downwards))
+            if deviations[c] >= at_Mc[c]
+        )
+    ]
+    if hits:
+        c = hits[0]
+        identity = _identify_commitment(
+            problem.commitment_headers[c], problem.commitment_mapping[c]
+        )
+        return f"the deviation of {identity} sits at its Mc of {float(Mc[c]):g}" + (
+            f" (as do {len(hits) - 1} more)" if len(hits) > 1 else ""
+        )
+    return None
+
+
+def solve_under_commitment_big_ms(problem: SchedulingProblem, solve):
+    """Solve under the derived commitment big-Ms, and again under the loose Mc when the outcome cannot be trusted.
+
+    This is the safety net under :func:`commitment_deviation_bounds`, shared by both model builders:
+    should a bound ever under-estimate a deviation, that costs a second solve and an error in the log,
+    rather than a missing or a wrong schedule.
+
+    :param solve:   Called with the Mc of each sub-commitment (or None under a convex cost curve, which needs none),
+                    to solve the model under it and return ``(termination condition, upwards deviations, downwards deviations)``,
+                    followed by anything else the model builder wants back.
+    :returns:       What ``solve`` returned for the solve that stands.
+    """
+    if problem.convex_cost_curve:
+        return solve(None)
+    Mc = problem.Mc
+    outcome = solve(Mc)
+    failure = commitment_big_m_failure(problem, Mc, *outcome[:3])
+    if failure is None or not (Mc < problem.loose_Mc).any():
+        return outcome
+    loose_outcome = solve(np.maximum(Mc, problem.loose_Mc))
+    still_infeasible = "infeasible" in str(loose_outcome[0]).lower()
+    if "infeasible" in str(outcome[0]).lower() and still_infeasible:
+        # Infeasible either way, so Mc had nothing to do with it.
+        return loose_outcome
+    current_app.logger.error(
+        "The big-M bounding the commitment deviations (Mc) may have been derived too tight for this scheduling problem:"
+        f" {failure}. Solved again under the loose Mc of {problem.loose_Mc:g}, with outcome '{loose_outcome[0]}'."
+        " The schedule stands, but please report this, as it points at a bound that commitment_deviation_bounds misses."
+    )
+    return loose_outcome
+
+
+def _deviation_is_determined(header: SubCommitmentHeader, price_column: str) -> bool:
+    """Whether the model's rows determine a sub-commitment's deviation in the direction that ``price_column`` prices.
+
+    A sub-commitment that carries one price column only (a half of a group of several time steps) has rows that bind on one side,
+    which leaves its deviation in that column's direction free to grow.
+    Nothing but Mc and the price then decides where the solver leaves it:
+    at an arbitrary value when it is free of charge, and at Mc itself when it is rewarded,
+    in which case the problem is unbounded but for Mc, whatever its value.
+    Either way, finding such a deviation at Mc says nothing about Mc.
+    """
+    return header["price columns"] != (price_column,)
+
+
 @dataclass
 class SchedulingProblem:
     """Everything both scheduler backends need before building their model.
@@ -702,9 +1238,9 @@ class SchedulingProblem:
     #: A merged sub-commitment is judged on the summed prices it carries, which is the point of merging it.
     convex_cost_curve: bool
 
-    #: Big-Ms bounding the search space for device power (Md) and commitment deviations (Mc)
+    #: Big-M bounding the search space for device power.
+    #: Its counterparts for commitment deviations are :attr:`Mc` and :attr:`loose_Mc`.
     Md: float
-    Mc: float
 
     #: device index -> its signed power bands (S2 operation modes)
     band_lookup: dict[int, list[tuple[float, float]]]
@@ -737,6 +1273,39 @@ class SchedulingProblem:
             d = int(d)
             return self.initial_stock[d] if d < len(self.initial_stock) else 0
         return self.initial_stock
+
+    @cached_property
+    def Mc(self) -> np.ndarray:
+        """Big-M bounding the search space for the deviations of each sub-commitment (see :func:`commitment_big_ms`).
+
+        Derived on first use: only the commitment-sign constraints of a non-convex cost curve need it.
+        """
+        return commitment_big_ms(self)
+
+    @cached_property
+    def loose_Mc(self) -> float:
+        """One big-M that is safe for the deviations of every sub-commitment, to fall back on (see :func:`loose_commitment_big_m`)."""
+        return loose_commitment_big_m(self)
+
+    @cached_property
+    def device_bounds(self) -> DeviceBounds:
+        """The devices' bounds and coefficients as (device, time step) arrays, gathered on first use."""
+        return device_bounds(self.device_constraints)
+
+    @cached_property
+    def ems_bounds(self) -> list[tuple[np.ndarray, np.ndarray]]:
+        """Per EMS constraint, the (minimum, maximum) summed flow of its devices per time step, a missing limit featuring as infinity."""
+        bounds = []
+        for ems_constraints in self.ems_constraints_list:
+            v_min = _column(ems_constraints, "derivative min")
+            v_max = _column(ems_constraints, "derivative max")
+            bounds.append(
+                (
+                    np.where(np.isnan(v_min), -infinity, v_min),
+                    np.where(np.isnan(v_max), infinity, v_max),
+                )
+            )
+        return bounds
 
     @cached_property
     def commodity_devices(self) -> dict:
@@ -1036,15 +1605,12 @@ def prepare_scheduling_problem(  # noqa C901
     convex_cost_curve = all(_is_convex(header) for header in commitment_headers)
 
     bigM_columns = ["derivative max", "derivative min", "derivative equals"]
-    # Compute a good value for our Big-Ms
-    # Md is used to constrain the search space for device power
-    # Mc is used to constrain the search space for commitment deviations
+    # Md is used to constrain the search space for device power.
+    # Its counterpart for commitment deviations, Mc, is derived per commitment, when a non-convex cost curve asks for it (see SchedulingProblem.Mc).
     Md = np.nanmax([np.nanmax(d[bigM_columns].abs()) for d in device_constraints])
-    Mc = np.nansum([np.nansum(d[bigM_columns].abs()) for d in device_constraints])
 
-    # Both Md and Mc have to be 1 MW, at least
+    # Md has to be 1 MW, at least.
     Md = max(Md, 1)
-    Mc = max(Mc, 1)
 
     for d in range(len(device_constraints)):
         if "stock delta" not in device_constraints[d].columns:
@@ -1091,7 +1657,6 @@ def prepare_scheduling_problem(  # noqa C901
         merged_constituents=merged_constituents,
         convex_cost_curve=convex_cost_curve,
         Md=Md,
-        Mc=Mc,
         band_lookup=band_lookup,
         coupling_device_specs=coupling_device_specs,
         balance_group_specs=balance_group_specs,

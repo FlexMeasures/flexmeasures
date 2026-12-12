@@ -83,7 +83,7 @@ Symbol                                      Variable in the Code               D
 :math:`\gamma(k,d)`                         coupling_device_specs              Fixed proportion of device :math:`d` within coupling group :math:`k`. Positive for inputs (consuming), negative for outputs (producing).
 :math:`B_{min}(d,b)`, :math:`B_{max}(d,b)`  band_lookup                        Lower and upper flow bound of power band :math:`b` of device :math:`d`.
 :math:`M_d`                                 Md                                 Big-M bounding device power: the largest absolute device flow limit (at least 1 MW).
-:math:`M_c`                                 Mc                                 Big-M bounding commitment deviations: the absolute device flow limits, summed over devices and time steps (at least 1 MW).
+:math:`M_c(c)`                              commitment_big_m                   Big-M bounding the deviations of sub-commitment :math:`c`, derived from the bounds on the flows or stocks it binds (at least 1 MW).
 ==========================================  =================================  ========================================================================================================================================
 
 
@@ -229,15 +229,20 @@ The same trick prevents a sub-commitment from deviating in both directions at on
 .. math::
   :name: commitment_up_derivative_sign
 
-    \Delta_{up}(c) \leq M_c \cdot \sigma_c(c)
+    \Delta_{up}(c) \leq M_c(c) \cdot \sigma_c(c)
 
 .. math::
   :name: commitment_down_derivative_sign
 
-    -\Delta_{down}(c) \leq M_c \cdot (1-\sigma_c(c))
+    -\Delta_{down}(c) \leq M_c(c) \cdot (1-\sigma_c(c))
 
 These two constraints are only added when the summed deviation prices do not describe a convex cost curve.
 For a convex cost curve, deviating in both directions is never optimal anyway, so dropping them leaves the problem a pure LP.
+
+Each :math:`M_c(c)` is derived from the bounds that the model already puts on the flows or stocks which sub-commitment :math:`c` binds,
+with a little headroom (see ``commitment_deviation_bounds`` in the code).
+Should a solve under these bounds turn out infeasible, or leave a deviation at its :math:`M_c(c)`,
+then the problem is solved again under one loose bound for all sub-commitments, and an error is logged.
 The direct HiGHS backend then omits :math:`\sigma_c(c)` as well, while the Pyomo backend still declares the variable, leaving it unreferenced.
 
 Grid constraints
