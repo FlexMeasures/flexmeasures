@@ -638,6 +638,12 @@ so with a charger and a battery behind a feeder, and a PV panel outside it, extr
 A device held from moving (by its own mode policy, say) leaves the group's room to the devices after it.
 
 The curves and the range deal with different surprises.
+
+- A deviation of the uncontrolled power (base load, sun): each member's own curve answers it.
+- Where breaching a group's breach-priced limit pays for such a deviation: the group's curve says how far.
+- A surprise of a flexible device (a car plugged in early, a battery found full, curtailable PV that is not curtailed): no curve covers it; the group's range is the fence it has to stay within.
+- A hard limit gets no curve: it is never to be crossed.
+
 A device's curve is a function of the deviation of the uncontrolled power (the base load and generation that FlexMeasures does not schedule), wherever on the site it occurs,
 and says how the device answers that deviation.
 The flexible devices can surprise too: a car plugged in early, a battery that turns out to be full, or a curtailable PV panel that is not curtailed and produces more than its plan, whose extra power the client steers into a charger.
@@ -648,6 +654,7 @@ When a car arrives early and needs 3 kW, the range lets the charger take it whil
 Without the range, the client would only know the group's planned flow of 1.5 kW, and would have to make the car wait, or discharge the battery to make room, for a limit never at risk.
 Where a breach-priced limit narrows the range, the group also gets a ``curve`` of how far the group's flow pays to deviate per deviation of the uncontrolled power,
 as ``[deviation, group deviation]`` pairs (read like a device's curve).
+A group with only a hard limit gets no curve: its range is all the client needs.
 The client keeps the group within its range, widened as far as the curve goes at the deviation it sees:
 the group gives way where breaching its limit costs less than what the connection would cost otherwise (an export the site cannot take, say), and holds elsewhere.
 The curve never goes past the group's hard ``power-capacity``, so it holds all a client needs of it.
@@ -675,9 +682,9 @@ Towards positive deviations, the curve only follows the battery charging less, w
 The group curve widens the range only for a deviation of the uncontrolled power, as only that lies on its axis:
 a surprise of a flexible device has to fit within the range as served, so for that, the client holds the group at a breach-priced limit, even where breaching it would pay.
 Mostly, that only costs money (a car that arrives early waits, where breaching would pay).
-But a curtailable PV panel that fails to curtail, inside or outside the group, is such a surprise too:
+But a curtailable PV panel that is not curtailed, inside or outside the group, is such a surprise too:
 the client holds the group at its breach-priced limit rather than let its batteries take the extra sun, so the site can go past its hard export limit, by up to the surprise.
-A client that counts a deviation it cannot control (a PV panel not curtailing, a battery found full) as uncontrolled power when it reads the curves would avoid this;
+A client that counts a deviation it cannot control (a curtailable PV panel that is not curtailed, a battery found full) as uncontrolled power when it reads the curves would avoid this;
 FlexMeasures may serve something for that later.
 The group's ``range`` and ``curve`` come with the reaction object of each of its members, rather than with a schedule of the group itself:
 a group referenced by its ``asset`` has no power sensor, so no schedule of its own, and the client caps each member by the group as it walks the chain,
