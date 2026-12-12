@@ -1122,7 +1122,12 @@ def commitment_big_m_failure(
     which :data:`MC_HEADROOM` puts out of reach of any deviation within its derived bound.
     A deviation that its rows leave free in the direction it took is not counted (see :func:`_deviation_is_determined`).
     The model builders then solve again under the loose Mc (see :func:`loose_commitment_big_m`),
-    so that an under-estimate costs solve time and a line in the log, rather than a schedule.
+    so that such an under-estimate costs solve time and a line in the log, rather than a schedule.
+
+    These two symptoms are what one solve can tell, and they do not catch every under-estimate.
+    The cost curve not being convex, the solver may also settle on the other side of a commitment, away from Mc,
+    when that beats what Mc leaves of the side that was cut off: a worse schedule, with nothing to notice it by.
+    That is what the tests are for, which hold the derived bounds against the loose Mc (``test_big_m_differential.py``).
     """
     if "infeasible" in str(termination_condition).lower():
         return "the problem is infeasible"
@@ -1153,8 +1158,8 @@ def solve_under_commitment_big_ms(problem: SchedulingProblem, solve):
     """Solve under the derived commitment big-Ms, and again under the loose Mc when the outcome cannot be trusted.
 
     This is the safety net under :func:`commitment_deviation_bounds`, shared by both model builders:
-    should a bound ever under-estimate a deviation, that costs a second solve and an error in the log,
-    rather than a missing or a wrong schedule.
+    should a bound ever under-estimate a deviation in a way that shows (see :func:`commitment_big_m_failure`, also for what does not show),
+    that costs a second solve and an error in the log, rather than a missing or a wrong schedule.
 
     :param solve:   Called with the Mc of each sub-commitment (or None under a convex cost curve, which needs none),
                     to solve the model under it and return ``(termination condition, upwards deviations, downwards deviations)``,

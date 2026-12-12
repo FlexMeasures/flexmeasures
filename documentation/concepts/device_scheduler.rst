@@ -243,6 +243,8 @@ Each :math:`M_c(c)` is derived from the bounds that the model already puts on th
 with a little headroom (see ``commitment_deviation_bounds`` in the code).
 Should a solve under these bounds turn out infeasible, or leave a deviation at its :math:`M_c(c)`,
 then the problem is solved again under one loose bound for all sub-commitments, and an error is logged.
+This safety net catches a bound that is too small where it shows in the solution, which is not everywhere:
+a solver that settles for a deviation in the other direction, away from :math:`M_c(c)`, gives nothing to notice it by.
 The direct HiGHS backend then omits :math:`\sigma_c(c)` as well, while the Pyomo backend still declares the variable, leaving it unreferenced.
 
 Grid constraints

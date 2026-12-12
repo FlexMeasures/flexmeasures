@@ -436,6 +436,113 @@ def test_device_without_a_flow_limit_at_some_step_is_not_cut_off(
     assert costs == pytest.approx(-schedule[0].sum())
 
 
+def test_banded_device_is_bounded_by_all_of_its_bands(no_safety_net):
+    """A banded device runs within any one of its bands, so Mc must cover them all, and not just the first.
+
+    The device is off, or runs between 2 and 3, and each unit of flow is rewarded.
+    """
+    index = make_index()
+    device_constraints = make_device_constraints(3)
+    device_constraints["derivative min"] = 0
+    commitment = FlowCommitment(
+        name="energy",
+        quantity=0,
+        upwards_deviation_price=-2,
+        downwards_deviation_price=1,
+        device=pd.Series(0, index=index),
+        index=index,
+    )
+    arguments = dict(
+        device_constraints=[device_constraints],
+        ems_constraints=initialize_df(COLUMNS, START, END, RESOLUTION),
+        commitments=[commitment],
+        device_power_bands=[[(0, 0), (2, 3)]],
+    )
+    problem = prepare_scheduling_problem(**arguments)
+    np.testing.assert_allclose(commitment_deviation_bounds(problem), 3)
+
+    schedule, costs, results, model = device_scheduler(**arguments)
+    assert results.solver.termination_condition == "optimal"
+    np.testing.assert_allclose(schedule[0].values, 3, atol=1e-6)
+    assert costs == pytest.approx(-2 * 3 * 4)
+
+
+def test_site_limit_bounds_the_summed_flow_rather_than_each_device(no_safety_net):
+    """A site limit holds the summed flow of its devices, so one device may exceed it by what the others take off.
+
+    A consumer of up to 5 and a producer of up to 5 share a site limit of 1 in either direction.
+    Each unit the consumer takes is rewarded, so it runs at 5, with the producer making up for 4 at least.
+    """
+    index = make_index()
+    consumer = make_device_constraints(5)
+    consumer["derivative min"] = 0
+    producer = make_device_constraints(5)
+    producer["derivative max"] = 0
+    ems_constraints = initialize_df(COLUMNS, START, END, RESOLUTION)
+    ems_constraints["derivative max"] = 1
+    ems_constraints["derivative min"] = -1
+    commitment = FlowCommitment(
+        name="consumption",
+        quantity=0,
+        upwards_deviation_price=-2,
+        downwards_deviation_price=1,
+        device=pd.Series(0, index=index),
+        index=index,
+    )
+    arguments = dict(
+        device_constraints=[consumer, producer],
+        ems_constraints=ems_constraints,
+        commitments=[commitment],
+    )
+    problem = prepare_scheduling_problem(**arguments)
+    np.testing.assert_allclose(commitment_deviation_bounds(problem), 5)
+
+    schedule, costs, results, model = device_scheduler(**arguments)
+    assert results.solver.termination_condition == "optimal"
+    np.testing.assert_allclose(schedule[0].values, 5, atol=1e-6)
+    assert (schedule[1].values <= -4 + 1e-6).all()
+    assert costs == pytest.approx(-2 * 5 * 4)
+
+
+def test_stock_commitment_covers_the_stock_delta_slack_under_a_non_convex_cost_curve(
+    no_safety_net,
+):
+    """A soc-usage that may be left unserved leaves the stock higher than any flow could, so Mc must cover that slack too.
+
+    The usage of 2 per step dwarfs the 0.1 that the device can move, and leaving it unserved is cheap,
+    while each unit of stock above the commitment (10 below the initial stock) is rewarded.
+    So the usage is left unserved in full and the device charges: the stock is 10.1, 10.2, 10.3 and 10.4 above the commitment.
+    With the usage served, it would have been 8.1 above it at most.
+    """
+    index = make_index()
+    commitment = StockCommitment(
+        name="stay above",
+        quantity=-10,
+        upwards_deviation_price=-1,
+        downwards_deviation_price=1,
+        device=pd.Series(0, index=index),
+        index=index,
+    )
+    device_constraints = make_device_constraints(0.1)
+    device_constraints["stock delta"] = -2
+    device_constraints["stock delta breach price"] = 0.01
+    arguments = dict(
+        device_constraints=[device_constraints],
+        ems_constraints=initialize_df(COLUMNS, START, END, RESOLUTION),
+        commitments=[commitment],
+    )
+    problem = prepare_scheduling_problem(**arguments)
+    np.testing.assert_allclose(
+        commitment_deviation_bounds(problem), 10 + 0.1 * np.arange(1, 5)
+    )
+
+    schedule, costs, results, model = device_scheduler(**arguments)
+    assert results.solver.termination_condition == "optimal"
+    np.testing.assert_allclose(schedule[0].values, 0.1, atol=1e-6)
+    # Rewarded for 10.1 + 10.2 + 10.3 + 10.4, less the 8 units of usage left unserved at 0.01 each (discounted slightly, as a tie-break).
+    assert costs == pytest.approx(-41 + 0.08, abs=1e-3)
+
+
 def all_subclasses(cls: type) -> set[type]:
     return set(cls.__subclasses__()).union(
         *(all_subclasses(subclass) for subclass in cls.__subclasses__())
