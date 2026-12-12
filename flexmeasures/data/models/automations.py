@@ -274,13 +274,19 @@ class AutomationMonitoring(db.Model):
     user = db.relationship(
         "User",
         backref=db.backref(
-            "automation_monitorings", lazy="dynamic", cascade="all, delete-orphan"
+            "automation_monitorings",
+            lazy="dynamic",
+            cascade="all, delete-orphan",
+            order_by="AutomationMonitoring.id",
         ),
     )
     account = db.relationship(
         "Account",
         backref=db.backref(
-            "automation_monitorings", lazy="dynamic", cascade="all, delete-orphan"
+            "automation_monitorings",
+            lazy="dynamic",
+            cascade="all, delete-orphan",
+            order_by="AutomationMonitoring.id",
         ),
     )
 
