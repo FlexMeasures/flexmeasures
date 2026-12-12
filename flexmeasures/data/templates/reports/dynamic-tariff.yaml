@@ -26,7 +26,7 @@ form:
     - parameters.input[2].sensor
     - parameters.output[0].sensor
 config:
-  required_input:
+  required-input:
     # The day-ahead price, the energy tax and the surcharge should be recorded in the same unit, such as EUR/MWh.
     # They may each have their own resolution: all inputs are read at the finest one, usually that of the day-ahead price.
     - name: day-ahead
@@ -34,19 +34,19 @@ config:
     - name: surcharge
     # The VAT rate in %, such as 21.
     - name: vat
-  required_output:
+  required-output:
     - name: tariff
   transformations:
     # The VAT rate as a factor: 21% becomes 1.21.
-    - df_input: vat
-      df_output: vat-factor
+    - df-input: vat
+      df-output: vat-factor
       method: divide
       args: [100]
     - method: add
       args: [1]
     # The price before VAT.
-    - df_input: day-ahead
-      df_output: tariff
+    - df-input: day-ahead
+      df-output: tariff
       method: add
       args: ["@energy-tax"]
     - method: add

@@ -277,7 +277,8 @@ def test_get_asset_kpis_omits_stored_cross_account_sensor(
         response.status_code == 200
     ), "Reading the KPIs of one's own asset should be allowed."
     assert response.json == {
-        "data": []
+        "data": [],
+        "has_missing_kpi_days": False,
     }, "A stored KPI on a sensor of another organisation should be left out, rather than reveal that sensor's value."
 
 

@@ -84,6 +84,18 @@ ABSOLUTE_SOC_CONSTRAINT_FIELDS = (
 )
 
 
+#: The fields that constrain a stock, which a device pinned at zero power without a recent state of charge goes without.
+_SOC_CONSTRAINT_FIELDS = (
+    "soc-min",
+    "soc-max",
+    "soc-minima",
+    "soc-maxima",
+    "soc-targets",
+    "soc-gain",
+    "soc-usage",
+)
+
+
 def _has_absolute_soc_constraints(flex_model: dict) -> bool:
     """Return whether a serialized or deserialized model constrains absolute SoC.
 
@@ -392,9 +404,27 @@ class MetaStorageScheduler(Scheduler):
             # Without this, soc_at_start stays None and the scheduler applies no stock constraints,
             # so the device could discharge more energy than its store holds.
             if soc_at_start[d0] is None:
-                resolved_soc_at_start = self._resolve_stock_soc_at_start(
-                    stock_model, sensor=sensors[d0], stock_key=stock_id
-                )
+                try:
+                    resolved_soc_at_start = self._resolve_stock_soc_at_start(
+                        stock_model, sensor=sensors[d0], stock_key=stock_id
+                    )
+                except ValueError:
+                    # A stock whose devices are pinned at zero power throughout the schedule cannot change,
+                    # such as a charger without a car, so its starting stock does not matter:
+                    # it gets no stock constraints, as a device without a state of charge.
+                    if not all(
+                        self._is_pinned_idle(
+                            flex_model[d], (start, end), resolution, belief_time
+                        )
+                        for d in devices
+                    ):
+                        raise
+                    current_app.logger.info(
+                        f"No recent state of charge for stock {stock_id}, "
+                        "but its devices are pinned at zero power throughout the schedule: "
+                        "scheduling it without stock constraints."
+                    )
+                    continue
                 if resolved_soc_at_start is not None:
                     soc_at_start[d0] = resolved_soc_at_start
             soc_targets[d0] = stock_model.get("soc_targets")
@@ -2751,10 +2781,28 @@ class MetaStorageScheduler(Scheduler):
             sensor = self.sensor
 
         if not self.has_soc_at_start_in(flex_model) and "state-of-charge" in flex_model:
-            flex_model["soc-at-start"] = (
-                str(self._resolve_soc_at_start_from_state_of_charge(flex_model, sensor))
-                + "MWh"
-            )
+            try:
+                flex_model["soc-at-start"] = (
+                    str(
+                        self._resolve_soc_at_start_from_state_of_charge(
+                            flex_model, sensor
+                        )
+                    )
+                    + "MWh"
+                )
+            except ValueError:
+                # A device pinned at zero power throughout the schedule cannot change its stock, such as a charger without a car,
+                # so its starting stock does not matter: it gets no stock constraints, as a device without a state of charge.
+                if not self._is_pinned_idle_in_raw(flex_model, sensor):
+                    raise
+                current_app.logger.info(
+                    f"No recent state of charge for sensor {sensor.id if sensor else None}, "
+                    "but the device is pinned at zero power throughout the schedule: "
+                    "scheduling it without stock constraints."
+                )
+                for field in _SOC_CONSTRAINT_FIELDS:
+                    flex_model.pop(field, None)
+                return flex_model
 
         if not self.has_soc_at_start_in(flex_model) and _has_absolute_soc_constraints(
             flex_model
@@ -2848,6 +2896,68 @@ class MetaStorageScheduler(Scheduler):
                 f"Power capacity on asset {asset.id} is not defined in the flex-model."
             )
         return power_capacities
+
+    @staticmethod
+    def _is_pinned_idle(
+        flex_model_d: dict,
+        query_window: tuple[datetime, datetime],
+        resolution: timedelta,
+        belief_time: datetime | None = None,
+    ) -> bool:
+        """Return whether a device's power is pinned at zero throughout the schedule.
+
+        That is, its power capacity is given and zero over the whole window,
+        or its consumption capacity and its production capacity are both given, and zero over the whole window.
+        A capacity that is missing, unknown somewhere, or above zero anywhere leaves the device able to move power.
+
+        :param flex_model_d: The device's deserialized flex-model entry.
+        :param query_window: The schedule's start and end.
+        :param resolution:   The schedule's resolution.
+        :param belief_time:  The schedule's belief time, for capacities given as sensors.
+        """
+
+        def is_zero_throughout(capacity) -> bool:
+            if capacity is None:
+                return False
+            series = get_continuous_series_sensor_or_quantity(
+                variable_quantity=capacity,
+                unit="MW",
+                query_window=query_window,
+                resolution=resolution,
+                beliefs_before=belief_time,
+            )
+            return not (
+                series.empty or series.isna().any() or (series.abs() > 1e-9).any()
+            )
+
+        if is_zero_throughout(flex_model_d.get("power_capacity_in_mw")):
+            return True
+        return all(
+            is_zero_throughout(flex_model_d.get(field))
+            for field in ("consumption_capacity", "production_capacity")
+        )
+
+    def _is_pinned_idle_in_raw(
+        self, flex_model: dict, sensor: Sensor | None = None
+    ) -> bool:
+        """Return whether a device's power is pinned at zero throughout the schedule, for a flex-model not yet deserialized (see :meth:`_is_pinned_idle`)."""
+        if sensor is None:
+            sensor = self.sensor
+        schema = StorageFlexModelSchema(start=self.start, sensor=sensor)
+        deserialized = {}
+        for field, data_key in (
+            ("power_capacity_in_mw", "power-capacity"),
+            ("consumption_capacity", "consumption-capacity"),
+            ("production_capacity", "production-capacity"),
+        ):
+            if flex_model.get(data_key) is not None:
+                deserialized[field] = schema.fields[field].deserialize(
+                    flex_model[data_key], data_key, flex_model
+                )
+        resolution = self.resolution or (sensor.event_resolution if sensor else None)
+        return self._is_pinned_idle(
+            deserialized, (self.start, self.end), resolution, self.belief_time
+        )
 
     @staticmethod
     def _default_missing_directional_capacity_to_zero(flex_model_d: dict) -> None:

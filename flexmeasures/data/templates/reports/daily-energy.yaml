@@ -21,12 +21,12 @@ form:
   dimensions:
     parameters.output[0].sensor: energy
 config:
-  required_input:
+  required-input:
     # The input is read as kWh, so a power sensor (e.g. in kW) can be totalled just as well
     # as an energy sensor: power is converted to energy using the sensor's event resolution.
     - name: energy
       unit: kWh
-  required_output:
+  required-output:
     # The report is computed in kWh and converted to the unit of the output sensor.
     - name: daily-energy
       unit: kWh
@@ -34,8 +34,8 @@ config:
     # Total the energy per day (edit "1D" to match the event resolution of your output sensor).
     # Meter data has a belief time per value (each is known at the end of its interval),
     # so only the most recent belief about each day is kept, which is the total over the whole day.
-    - df_input: energy
-      df_output: daily-energy
+    - df-input: energy
+      df-output: daily-energy
       method: resample_events
       args: ["1D"]
       kwargs:

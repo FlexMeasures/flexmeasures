@@ -498,6 +498,23 @@ def test_search_looks_up_the_materialized_view_once(setup_beliefs, db):
     assert not [s for s in recorder.statements if MVIEW_NAME in s]
 
 
+def test_search_reads_beliefs_once_per_group_of_sensors(setup_beliefs, db):
+    """Without event or belief time filters, the sensors' resolutions and knowledge horizons do not matter, so they form one group:
+    a search over several sensors should then read the beliefs table once, not once per sensor,
+    and find the same beliefs for each sensor as a search for that sensor alone."""
+    sensors = db.session.scalars(select(Sensor).order_by(Sensor.id)).all()
+    assert len(sensors) > 1
+    with StatementRecorder(db.engine) as recorder:
+        bdfs = TimedBelief.search(sensors, sum_multiple=False)
+    assert len([s for s in recorder.statements if "FROM timed_belief" in s]) == 1
+    assert sum(len(bdf) for bdf in bdfs.values()) > 0
+    for sensor in sensors:
+        pd.testing.assert_frame_equal(
+            bdfs[sensor].sort_index(),
+            TimedBelief.search([sensor], sum_multiple=False)[sensor].sort_index(),
+        )
+
+
 def test_search_uses_the_materialized_view_where_it_exists(
     setup_beliefs, db, most_recent_beliefs_mview
 ):
@@ -508,7 +525,8 @@ def test_search_uses_the_materialized_view_where_it_exists(
             sensors, most_recent_beliefs_only=True, sum_multiple=False
         )
     assert len([s for s in recorder.statements if "pg_matviews" in s]) == 1
-    assert len([s for s in recorder.statements if MVIEW_NAME in s]) == len(sensors)
+    # The sensors share their timing properties, so their beliefs are read from the view in one query.
+    assert len([s for s in recorder.statements if MVIEW_NAME in s]) == 1
 
     db.session.execute(text(drop_mview_ddl()))
     bdfs_without_mview = TimedBelief.search(

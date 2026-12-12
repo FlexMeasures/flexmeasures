@@ -111,7 +111,7 @@ class AssetForm(FlaskForm):
         if "account_id" in self:
             selectable_accounts = [current_user.account]
             if current_user.has_role("consultant"):
-                selectable_accounts += current_user.account.consultancy_client_accounts
+                selectable_accounts += current_user.account.get_all_client_accounts()
             if user_has_admin_access(current_user, "create_children"):
                 selectable_accounts = db.session.scalars(select(Account)).all()
             self.account_id.choices = [(-1, "--Select account--")] + [
