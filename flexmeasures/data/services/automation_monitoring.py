@@ -253,13 +253,51 @@ def get_effective_monitored_account_ids(user: User) -> set[int]:
     return get_monitored_account_ids(user) & subscribable_ids
 
 
-def get_notification_subscriptions(user: User) -> list[tuple[Account, bool]]:
-    """Return each account the user may subscribe to, with whether they are subscribed, for the notifications dialogue."""
+@dataclass(frozen=True)
+class NotificationSubscription:
+    """One row of the notifications dialogue.
+
+    That is an account the user may subscribe to, or a subscription they can no longer use, which is shown so that they can see it and know why no mail arrives.
+    """
+
+    account: Account
+    subscribed: bool
+    effective: bool
+
+
+def get_notification_subscriptions(user: User) -> list[NotificationSubscription]:
+    """Return the rows of the notifications dialogue, ordered by the account's name.
+
+    That is each account the user may subscribe to, and each subscription that no longer takes effect (see `get_effective_monitored_account_ids`),
+    which the dialogue shows ticked and disabled, with a warning: the user cannot add such an account until they may monitor it again.
+    """
+    subscribable_accounts = get_subscribable_accounts(user)
     monitored_account_ids = get_monitored_account_ids(user)
-    return [
-        (account, account.id in monitored_account_ids)
-        for account in get_subscribable_accounts(user)
+    rows = [
+        NotificationSubscription(
+            account=account,
+            subscribed=account.id in monitored_account_ids,
+            effective=True,
+        )
+        for account in subscribable_accounts
     ]
+    rows.extend(
+        NotificationSubscription(account=account, subscribed=True, effective=False)
+        for account in get_stale_subscription_accounts(user)
+    )
+    return sorted(rows, key=lambda row: row.account.name)
+
+
+def get_stale_subscription_accounts(user: User) -> list[Account]:
+    """Return the accounts the user subscribed to and may no longer monitor, ordered by name."""
+    subscribable_ids = {account.id for account in get_subscribable_accounts(user)}
+    stale_ids = get_monitored_account_ids(user) - subscribable_ids
+    if not stale_ids:
+        return []
+    return sorted(
+        db.session.scalars(select(Account).where(Account.id.in_(stale_ids))),
+        key=lambda account: account.name,
+    )
 
 
 def set_monitored_accounts(user: User, account_ids: list[int]) -> None:

@@ -53,7 +53,9 @@ def test_set_monitored_accounts_roundtrip(fresh_db, setup_roles_users_fresh_db):
     assert get_monitored_account_ids(user) == {account_id}
 
     subscriptions = get_notification_subscriptions(user)
-    assert subscriptions == [(user.account, True)]
+    assert [(row.account, row.subscribed, row.effective) for row in subscriptions] == [
+        (user.account, True, True)
+    ]
 
     set_monitored_accounts(user, [])
     assert get_monitored_account_ids(user) == set()

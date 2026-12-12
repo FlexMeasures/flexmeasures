@@ -84,6 +84,10 @@ class UserNotificationsAPI(FlaskView):
         )
         db.session.commit()
         return [
-            {"account_id": account.id, "subscribed": subscribed}
-            for account, subscribed in get_notification_subscriptions(user)
+            {
+                "account_id": subscription.account.id,
+                "subscribed": subscription.subscribed,
+                "effective": subscription.effective,
+            }
+            for subscription in get_notification_subscriptions(user)
         ]

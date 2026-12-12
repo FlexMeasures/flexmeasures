@@ -591,7 +591,7 @@ So an account admin who wants to keep hearing about their own organisation, whic
 The dialogue offers a checkbox per account: the user's own account, and — for users with the ``consultant`` role — each client account.
 Existing subscriptions are set up by the database migration: each account admin is subscribed to their own account, and each consultant to all client accounts of their account.
 Inactive users and users without an email address are skipped.
-A subscription counts only while the user may still monitor that organisation: a consultant who loses the ``consultant`` role, or a user who moves to another organisation, is not mailed about it until that right is back, and their subscription is kept for that day.
+A subscription counts only while the user may still monitor that organisation: a consultant who loses the ``consultant`` role, or a user who moves to another organisation, is not mailed about it until that right is back, and their subscription is kept for that day, shown ticked and disabled in the dialogue, with a warning that it has no effect for now.
 Automations on public assets belong to no organisation, so they only appear in your digest, which keeps listing every failed run.
 A run counts as reported once your digest is sent, so a user digest that cannot be delivered is logged, and not sent again.
 To keep the per-user digests out of one run, add ``--no-notify-users``: nobody's subscription changes, and the runs still count as reported, as your own digest was sent.

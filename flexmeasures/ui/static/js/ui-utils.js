@@ -487,8 +487,10 @@ export function initNotificationSubscriptions() {
   document.querySelectorAll(".js-notifications-form").forEach((form) => {
     form.addEventListener("submit", function (event) {
       event.preventDefault();
+      // A ticked box of a subscription that no longer takes effect is disabled, and so is not submitted:
+      // saving drops that row, which is what removes a subscription the user may no longer use.
       const accountIds = Array.from(
-        form.querySelectorAll('input[name="account_id"]:checked'),
+        form.querySelectorAll('input[name="account_id"]:checked:not(:disabled)'),
       ).map((checkbox) => Number(checkbox.value));
       fetch(apiBasePath + "/api/ui/users/" + form.dataset.userId + "/notifications", {
         method: "PATCH",

@@ -124,12 +124,16 @@
       <form class="js-notifications-form" data-user-id="{{ logged_in_user.id }}">
         <div class="modal-body">
           <p>Choose the accounts whose automation failures you want to hear about in a digest email.</p>
-          {% for account, subscribed in notification_subscriptions %}
+          {% if notification_subscriptions | selectattr("effective", "equalto", false) | list %}
+          <p class="alert alert-warning">The ticked client organisations have no effect until you have the consultant role again; you cannot add more until then.</p>
+          {% endif %}
+          {% for subscription in notification_subscriptions %}
           <div class="mb-3 form-check">
-            <input type="checkbox" class="form-check-input" id="account_{{ account.id }}" name="account_id"
-                   value="{{ account.id }}" {% if subscribed %}checked{% endif %}>
-            <label class="form-check-label" for="account_{{ account.id }}">
-              {{ account.name }}{% if account.id == logged_in_user.account_id %} (my account){% endif %}
+            <input type="checkbox" class="form-check-input" id="account_{{ subscription.account.id }}" name="account_id"
+                   value="{{ subscription.account.id }}" {% if subscription.subscribed %}checked{% endif %}
+                   {% if not subscription.effective %}disabled{% endif %}>
+            <label class="form-check-label" for="account_{{ subscription.account.id }}">
+              {{ subscription.account.name }}{% if subscription.account.id == logged_in_user.account_id %} (my account){% endif %}
             </label>
           </div>
           {% endfor %}
