@@ -241,6 +241,18 @@ def get_monitored_account_ids(user: User) -> set[int]:
     )
 
 
+def get_effective_monitored_account_ids(user: User) -> set[int]:
+    """Return the IDs of the accounts whose automations the user subscribes to and may still monitor.
+
+    A subscription outlives the right it rests on: a consultant who loses the consultant role keeps their client subscriptions,
+    which count again once the role is back, and a user who is moved to another account keeps the subscriptions of the account they left.
+    Until then they take no effect, so the monitor checks them against the user's current authorisation at send time,
+    rather than relying on every write path that can change a role or an account to prune the table.
+    """
+    subscribable_ids = {account.id for account in get_subscribable_accounts(user)}
+    return get_monitored_account_ids(user) & subscribable_ids
+
+
 def get_notification_subscriptions(user: User) -> list[tuple[Account, bool]]:
     """Return each account the user may subscribe to, with whether they are subscribed, for the notifications dialogue."""
     monitored_account_ids = get_monitored_account_ids(user)
@@ -276,7 +288,7 @@ def get_users_to_notify(
     """Return who should hear about which failed automations, in a digest of their own.
 
     Those are the users subscribed to each asset's organisation (see `AutomationMonitoring`),
-    as long as they are active, have an email address and may read the automation.
+    as long as they are active, have an email address and may still monitor that organisation (see `get_effective_monitored_account_ids`).
     A digest holds the failures of the organisations the user subscribed to, which the ACL then narrows down to the automations they may read,
     so a consultant who subscribes to one client organisation does not hear about the failures of another, nor about those of their own organisation.
     Automations on public assets have no organisation, so only the host hears about them.
@@ -306,8 +318,9 @@ def get_users_to_notify(
     ).all()
     users_to_notify = []
     for user in users:
-        # The subscription decides which organisations the user hears about, and the ACL narrows that down to the automations they may read.
-        monitored_account_ids = get_monitored_account_ids(user)
+        # The subscriptions decide which organisations the user hears about, as far as the user's current roles and account allow,
+        # and the ACL narrows that down to the automations they may read.
+        monitored_account_ids = get_effective_monitored_account_ids(user)
         readable_failures = [
             failure
             for failure in failures

@@ -638,6 +638,57 @@ def test_no_notify_users_sends_only_the_host_digest(
     )
 
 
+def test_a_consultant_who_lost_the_role_hears_nothing(
+    app, fresh_db, automations_per_organisation
+):
+    """A subscription that rests on a role takes no effect once the role is gone, and stays, so it comes back with the role."""
+    from flexmeasures.auth.policy import CONSULTANT_ROLE
+    from flexmeasures.data.models.user import User
+    from flexmeasures.data.services.automation_monitoring import (
+        get_monitored_account_ids,
+    )
+
+    consultant = fresh_db.session.scalars(
+        select(User).filter_by(email="test_consultant@seita.nl")
+    ).one()
+    client_account_id = automations_per_organisation["client"].asset.account_id
+    consultant.flexmeasures_roles = [
+        role for role in consultant.flexmeasures_roles if role.name != CONSULTANT_ROLE
+    ]
+    fresh_db.session.commit()
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    assert "test_consultant@seita.nl" not in emails_by_user(outbox)
+    assert "Sent a digest of failed automation runs to 2 user(s)." in result.output
+    assert get_monitored_account_ids(consultant) == {client_account_id}
+
+
+def test_a_deactivated_subscriber_hears_nothing(
+    app, fresh_db, automations_per_organisation
+):
+    """Deactivating a user takes them off the digest, though their subscription stays in the table."""
+    from flexmeasures.data.models.user import User
+    from flexmeasures.data.services.automation_monitoring import (
+        get_monitored_account_ids,
+    )
+
+    prosumer_admin = fresh_db.session.scalars(
+        select(User).filter_by(email="test_prosumer_user_2@seita.nl")
+    ).one()
+    prosumer_admin.active = False
+    fresh_db.session.commit()
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    assert "test_prosumer_user_2@seita.nl" not in emails_by_user(outbox)
+    assert get_monitored_account_ids(prosumer_admin) == {
+        automations_per_organisation["prosumer"].asset.account_id
+    }
+
+
 def test_a_user_digest_that_cannot_be_sent_is_not_sent_again(
     app, fresh_db, automations_per_organisation, monkeypatch
 ):

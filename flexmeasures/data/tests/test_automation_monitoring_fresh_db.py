@@ -6,8 +6,10 @@ import pytest
 from sqlalchemy import select
 
 from flexmeasures.data.models.automations import AutomationMonitoring
-from flexmeasures.data.models.user import User
+from flexmeasures.data.models.user import Account, Role, User
+from flexmeasures.auth.policy import CONSULTANT_ROLE
 from flexmeasures.data.services.automation_monitoring import (
+    get_effective_monitored_account_ids,
     get_monitored_account_ids,
     get_notification_subscriptions,
     get_subscribable_accounts,
@@ -87,3 +89,53 @@ def test_consultant_can_subscribe_to_client_account_but_not_to_unrelated_account
     ).scalar_one()
     with pytest.raises(ValueError, match="may not monitor"):
         set_monitored_accounts(consultant, [prosumer_account_id])
+
+
+def _client_account_id(fresh_db) -> int:
+    return fresh_db.session.scalars(
+        select(User.account_id).where(User.email == "test_consultant_client@seita.nl")
+    ).one()
+
+
+def test_a_subscription_counts_only_while_the_user_may_monitor_the_account(
+    fresh_db, setup_roles_users_fresh_db
+):
+    """Losing the consultant role keeps the client subscription, but it takes no effect until the role is back."""
+    consultant = _user("test_consultant@seita.nl")
+    client_account_id = _client_account_id(fresh_db)
+    set_monitored_accounts(consultant, [client_account_id])
+    assert get_effective_monitored_account_ids(consultant) == {client_account_id}
+
+    consultant.flexmeasures_roles = [
+        role for role in consultant.flexmeasures_roles if role.name != CONSULTANT_ROLE
+    ]
+    fresh_db.session.commit()
+
+    # The subscription is still there, so it comes back with the role.
+    assert get_monitored_account_ids(consultant) == {client_account_id}
+    assert get_effective_monitored_account_ids(consultant) == set()
+
+    consultant.roles.append(
+        fresh_db.session.scalars(select(Role).filter_by(name=CONSULTANT_ROLE)).one()
+    )
+    fresh_db.session.commit()
+
+    assert get_effective_monitored_account_ids(consultant) == {client_account_id}
+
+
+def test_a_subscription_to_the_account_the_user_left_takes_no_effect(
+    fresh_db, setup_roles_users_fresh_db
+):
+    """A user moved to another account keeps the subscription of the account they left, which no longer counts."""
+    user = _user("test_prosumer_user@seita.nl")
+    own_account_id = user.account_id
+    set_monitored_accounts(user, [own_account_id])
+    assert get_effective_monitored_account_ids(user) == {own_account_id}
+
+    user.account = fresh_db.session.scalars(
+        select(Account).filter_by(name="Test Dummy Account")
+    ).one()
+    fresh_db.session.commit()
+
+    assert get_monitored_account_ids(user) == {own_account_id}
+    assert get_effective_monitored_account_ids(user) == set()
