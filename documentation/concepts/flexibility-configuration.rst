@@ -667,7 +667,7 @@ The curve says which mode the cost prefers at each deviation; whether and when t
 such as a minimum time between two mode changes, or a minimum time in a mode, against flapping around a jump.
 The curve itself holds no state.
 
-The flat stretch of the curve that contains zero deviation is what earlier versions served as the headroom: the deviations the device lets pass, as they cross no kink.
+The flat stretch of the curve that contains zero deviation is what an earlier design called the headroom: the deviations the device lets pass, as they cross no kink.
 Other flat stretches are not: a device holding a mode at its edge, for example, lets a deviation pass for a while before it jumps, which is not the same as having nothing to gain from absorbing it.
 To tell whether the device absorbs a deviation, a client looks at the slope of the curve at that deviation.
 A deviation beyond the curve's first or last point leaves the device at that point's setpoint, and the rest of the deviation to the devices after it, or to nobody:
