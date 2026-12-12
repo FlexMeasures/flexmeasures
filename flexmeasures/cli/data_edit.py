@@ -25,13 +25,17 @@ from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.models.automations import Automation
 from flexmeasures.data.models.audit_log import AssetAuditLog, AuditLog
 from flexmeasures.data.schemas.automations import (
+    MAX_DISPATCH_ATTEMPTS,
+    MAX_JOB_RETRIES,
     AutomationIdField,
     CronField,
+    RetryDelayField,
 )
 from flexmeasures.data.schemas.times import TimezoneField
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.schemas.sources import DataSourceIdField
 from flexmeasures.data.services.automations import (
+    UNCHANGED,
     AssignedRunUserLacksAccess,
     AutomationSensorsUnknown,
     run_user_problem,
@@ -47,6 +51,7 @@ from flexmeasures.cli.utils import (
     DeprecatedOption,
     DeprecatedOptionsCommand,
     abort,
+    abort_on_invalid_definition,
     assemble_automation_dependencies,
     validate_rate_limit_cli,
     warn_plan_quota_restrictions,
@@ -69,6 +74,32 @@ def _resolve_secret_path(
         return secret_path_parts
     assert secret is not None
     return secret
+
+
+# What an option of `OrDefault` gives for the value 'default'.
+DEFAULT = object()
+
+
+def _retry_setting(value):
+    """Turn the value of an `OrDefault` option into what `update_automation` takes: UNCHANGED when it was left out, and None for 'default'."""
+    if value is None:
+        return UNCHANGED
+    if value is DEFAULT:
+        return None
+    return value
+
+
+class OrDefault(click.ParamType):
+    """A click type that takes the value 'default', besides the values of the type it wraps."""
+
+    def __init__(self, wrapped: click.ParamType):
+        self.wrapped = wrapped
+        self.name = f"{getattr(wrapped, 'name', 'value')} or 'default'"
+
+    def convert(self, value, param, ctx):
+        if value is DEFAULT or (isinstance(value, str) and value == "default"):
+            return DEFAULT
+        return self.wrapped.convert(value, param, ctx)
 
 
 @click.group("edit", cls=LoggedClickExceptionGroup)
@@ -185,6 +216,38 @@ def fm_edit_data():
     default=None,
     help="Whether `flexmeasures monitor automations` reports the automation's failed runs.",
 )
+@click.option(
+    "--max-dispatch-attempts",
+    "max_dispatch_attempts",
+    type=OrDefault(click.IntRange(1, MAX_DISPATCH_ATTEMPTS)),
+    default=None,
+    help="How often a runner may try to queue the jobs of one scheduled run, the first try included."
+    " Pass 'default' to go back to the default of 5.",
+)
+@click.option(
+    "--dispatch-retry-delay",
+    "dispatch_retry_delay",
+    type=OrDefault(RetryDelayField()),
+    default=None,
+    help="How long to wait before trying again to queue a run's jobs, as an ISO 8601 duration, such as PT10M."
+    " Pass 'default' to wait longer after each try again, up to an hour.",
+)
+@click.option(
+    "--max-job-retries",
+    "max_job_retries",
+    type=OrDefault(click.IntRange(0, MAX_JOB_RETRIES)),
+    default=None,
+    help="How often a failed job of a scheduled run is queued again, until the automation's next run is due."
+    " Pass 0 or 'default' to stop retrying failed jobs.",
+)
+@click.option(
+    "--job-retry-delay",
+    "job_retry_delay",
+    type=OrDefault(RetryDelayField()),
+    default=None,
+    help="How long a failed job waits before it is queued again, as an ISO 8601 duration, such as PT10M."
+    " Pass 'default' to wait 1 minute again.",
+)
 def edit_automation(
     automation: Automation,
     name: str | None = None,
@@ -201,6 +264,10 @@ def edit_automation(
     run_as: User | None = None,
     critical: bool | None = None,
     monitored: bool | None = None,
+    max_dispatch_attempts=None,
+    dispatch_retry_delay=None,
+    max_job_retries=None,
+    job_retry_delay=None,
 ):
     """Edit an automation.
 
@@ -211,6 +278,7 @@ def edit_automation(
       flexmeasures edit automation --id 4 --config forecaster-config.yml
       flexmeasures edit automation --id 4 --run-as 2
       flexmeasures edit automation --id 4 --depends-on 3
+      flexmeasures edit automation --id 4 --max-job-retries 2 --job-retry-delay PT10M
 
     New parameters, a new data generator or config, or another data source are validated as on creation.
     A new configuration moves the automation to the data source storing it,
@@ -237,6 +305,16 @@ def edit_automation(
         dependencies = assemble_automation_dependencies(depends_on, allow_failure_of)
     else:
         dependencies = None
+    # An option left out leaves the setting as it is, and 'default' restores its default.
+    retry_settings = {
+        name: _retry_setting(value)
+        for name, value in dict(
+            max_dispatch_attempts=max_dispatch_attempts,
+            dispatch_retry_delay=dispatch_retry_delay,
+            max_job_retries=max_job_retries,
+            job_retry_delay=job_retry_delay,
+        ).items()
+    }
     try:
         changes = update_automation(
             automation,
@@ -257,6 +335,7 @@ def edit_automation(
             origin="CLI",
             run_as_user_id=run_as.id if run_as is not None else None,
             dependencies=dependencies,
+            **retry_settings,
         )
     except AssignedRunUserLacksAccess as e:
         db.session.rollback()
@@ -266,7 +345,7 @@ def edit_automation(
     except ValidationError as e:
         # The messages name the part of the definition at fault, which is not always the parameters.
         db.session.rollback()
-        abort(f"Invalid automation: {e.messages}")
+        abort_on_invalid_definition("automation", e)
     except (AutomationSensorsUnknown, ValueError) as e:
         db.session.rollback()
         abort(str(e))

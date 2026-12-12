@@ -25,28 +25,28 @@ form:
 config:
   # Pick one belief per event in each input and pair the meter readings by event start.
   droplevels: true
-  required_input:
+  required-input:
     # The production and consumption sensors should record positive values in the same unit.
     - name: production
     - name: consumption
-  required_output:
+  required-output:
     - name: self-consumption
   transformations:
     # Keep the production meter's calendar even if the consumption meter uses another timezone.
-    - df_input: consumption
-      df_output: paired-consumption
+    - df-input: consumption
+      df-output: paired-consumption
       method: reindex_like
       args: ["@production"]
     # Omit production intervals that have no corresponding consumption reading.
-    - df_output: has-consumption
+    - df-output: has-consumption
       method: notna
-    - df_input: production
-      df_output: paired-production
+    - df-input: production
+      df-output: paired-production
       method: where
       args: ["@has-consumption"]
     # Production consumed on-site: the elementwise minimum of production and consumption.
-    - df_input: paired-production
-      df_output: self-consumption
+    - df-input: paired-production
+      df-output: self-consumption
       method: clip
       kwargs:
         upper: "@paired-consumption"
@@ -56,16 +56,16 @@ config:
     - method: sum
       kwargs:
         min_count: 1
-    - df_input: paired-production
-      df_output: total-production
+    - df-input: paired-production
+      df-output: total-production
       method: resample
       args: ["1D"]
     - method: sum
       kwargs:
         min_count: 1
     # The share of production consumed on-site: a fraction between 0 and 1.
-    - df_input: self-consumption
-      df_output: self-consumption
+    - df-input: self-consumption
+      df-output: self-consumption
       method: div
       args: ["@total-production"]
       # If total production is zero, the ratio is undefined and remains missing.
@@ -82,7 +82,7 @@ parameters:
     - name: self-consumption
       sensor: FILL_IN
   # Calendar-day resampling leaves the input interval in the frame metadata.
-  check_output_resolution: false
+  check-output-resolution: false
   # Rolling reporting window, which a report automation needs, as it refuses a fixed period:
   # each run reports on the previous day.
   # For a one-off report, fixed "start" and "end" datetimes can replace it.

@@ -48,7 +48,11 @@ from flexmeasures.api.common.schemas.assets import (
 from flexmeasures.data.services.job_map import NoRedisConfigured
 from flexmeasures.auth.decorators import permission_required_for_context
 from flexmeasures.data import db
-from flexmeasures.data.models.annotations import Annotation, get_or_create_annotation
+from flexmeasures.data.models.annotations import (
+    Annotation,
+    AnnotationConflict,
+    get_or_create_annotation,
+)
 from flexmeasures.data.automations import RunsRefused
 from flexmeasures.data.models.automations import Automation
 from flexmeasures.data.models.user import Account
@@ -124,6 +128,7 @@ from flexmeasures.api.common.utils.api_utils import (
 )
 from flexmeasures.api.v3_0.utils import use_legacy_job_responses
 from flexmeasures.api.common.responses import (
+    conflicting_annotation,
     invalid_sender,
     unprocessable_entity,
     request_accepted_for_processing,
@@ -3467,7 +3472,9 @@ class AssetAPI(FlaskView):
             The sensors are expected to have a daily resolution, suitable for KPIs.
             Each sensor has a preferred function to downsample the daily values to the KPI value.
 
-            This endpoint returns a list of KPIs for the asset.
+            This endpoint returns a list of KPIs for the asset. The `has_missing_kpi_days`
+            field indicates whether a daily KPI has no usable result for one or more calendar
+            days in the requested range.
           security:
             - ApiKeyAuth: []
           parameters:
@@ -3499,6 +3506,7 @@ class AssetAPI(FlaskView):
                     kpi_response:
                       summary: KPI response
                       value:
+                        has_missing_kpi_days: false
                         data:
                           - sensor: 145046
                             title: My KPI
@@ -3524,6 +3532,8 @@ class AssetAPI(FlaskView):
         check_access(asset, "read")
         asset_kpis = asset.sensors_to_show_as_kpis
         kpis = []
+        expected_kpi_days = max(0, (end.date() - start.date()).days)
+        has_missing_kpi_days = False
         for kpi in asset_kpis if isinstance(asset_kpis, list) else []:
             # The JSONB configuration stores sensor IDs; skip malformed saved entries.
             if (
@@ -3559,7 +3569,12 @@ class AssetAPI(FlaskView):
             # but a total that included them would count one event under two adjacent selections.
             event_starts = beliefs.index.get_level_values("event_start")
             beliefs = beliefs[(event_starts >= start) & (event_starts < end)]
-            values = beliefs["event_value"].dropna()
+            values = beliefs["event_value"]
+            if (
+                sensor.event_resolution == timedelta(days=1)
+                and len(values) < expected_kpi_days
+            ):
+                has_missing_kpi_days = True
 
             downsample_function, downsample_value = get_downsample_function_and_value(
                 kpi, sensor, values
@@ -3572,7 +3587,7 @@ class AssetAPI(FlaskView):
                 "downsample_function": downsample_function,
             }
             kpis.append(kpi_dict)
-        return dict(data=kpis), 200
+        return dict(data=kpis, has_missing_kpi_days=has_missing_kpi_days), 200
 
     @route("/<id>/annotations", methods=["POST"])
     @use_kwargs({"asset": AssetIdField(data_key="id")}, location="path")
@@ -3585,6 +3600,10 @@ class AssetAPI(FlaskView):
           summary: Creates a new asset annotation.
           description: |
             This endpoint creates a new :ref:`annotation <annotations>` on an asset.
+
+            Posting an annotation that already exists (same content, start, prior, type and source) returns it with status 200.
+            With a prior, a different end updates the end of the existing annotation,
+            unless it is also linked to other sensors, assets or organisations: then the request is refused with status 409.
 
           security:
             - ApiKeyAuth: []
@@ -3610,6 +3629,8 @@ class AssetAPI(FlaskView):
               description: UNAUTHORIZED
             403:
               description: INVALID_SENDER
+            409:
+              description: CONFLICT
             422:
               description: UNPROCESSABLE_ENTITY
           tags:
@@ -3618,7 +3639,10 @@ class AssetAPI(FlaskView):
         """
 
         # Use get_or_create to handle duplicates gracefully
-        annotation, is_new = get_or_create_annotation(annotation)
+        try:
+            annotation, is_new = get_or_create_annotation(annotation, annotated=asset)
+        except AnnotationConflict as exc:
+            return conflicting_annotation(str(exc))
 
         # Link annotation to asset
         if annotation not in asset.annotations:

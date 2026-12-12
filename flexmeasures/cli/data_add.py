@@ -46,6 +46,7 @@ from flexmeasures.cli.utils import (
     DeprecatedOption,
     DeprecatedOptionsCommand,
     LoggedClickExceptionGroup,
+    abort_on_invalid_definition,
     warn_plan_quota_restrictions,
     add_cli_options_from_schema,
     assemble_automation_dependencies,
@@ -66,11 +67,11 @@ from flexmeasures.data.services.automations import (
     _source_refusal,
 )
 from flexmeasures.data.services.report_templates import (
-    PLACEHOLDER,
-    find_placeholders,
     get_report_template,
     list_report_templates,
     merge_template_parameters,
+    refuse_unfilled_placeholders,
+    without_fields_given_in_another_spelling,
 )
 from flexmeasures.data.services.data_sources import (
     get_or_create_source,
@@ -100,7 +101,13 @@ from flexmeasures.data.models.time_series import (
 )
 from flexmeasures.data.models.data_sources import DataSource, DEFAULT_DATASOURCE_TYPES
 from flexmeasures.data.models.annotations import Annotation, get_or_create_annotation
-from flexmeasures.data.schemas.automations import AutomationIdField, CronField
+from flexmeasures.data.schemas.automations import (
+    MAX_DISPATCH_ATTEMPTS,
+    MAX_JOB_RETRIES,
+    AutomationIdField,
+    CronField,
+    RetryDelayField,
+)
 from flexmeasures.data.schemas import (
     AccountIdField,
     AwareDateTimeField,
@@ -1580,11 +1587,25 @@ def _apply_report_template(
         )
         raise click.Abort()
     reporter_class = reporter_class or template.get("reporter")
-    config = {**(template.get("config") or {}), **config}
+    # A field the user gives in its legacy spelling replaces the template's, which is spelled in kebab-case.
+    reporter = app.data_generators["reporter"].get(reporter_class)
+    config_aliases = getattr(
+        getattr(reporter, "_config_schema", None), "legacy_field_aliases", {}
+    )
+    parameters_aliases = getattr(
+        getattr(reporter, "_parameters_schema", None), "legacy_field_aliases", {}
+    )
+    config = {
+        **without_fields_given_in_another_spelling(
+            template.get("config") or {}, config, config_aliases
+        ),
+        **config,
+    }
     parameters = merge_template_parameters(
         template.get("parameters") or {},
         parameters,
         user_provided_timing=user_provided_timing,
+        legacy_field_aliases=parameters_aliases,
     )
     return reporter_class, config, parameters
 
@@ -1614,18 +1635,11 @@ def _reject_source_with_report_template(
 
 
 def _abort_on_unfilled_placeholders(config: dict, parameters: dict):
-    """Abort with a clear validation error if template placeholders were left unfilled."""
-    placeholders = [f"config: {path}" for path in find_placeholders(config)] + [
-        f"parameters: {path}" for path in find_placeholders(parameters)
-    ]
-    if placeholders:
-        click.secho(
-            f"Invalid report definition: replace the '{PLACEHOLDER}' template placeholders"
-            " with your own values (usually sensor IDs) in the following fields:\n- "
-            + "\n- ".join(placeholders),
-            **MsgStyle.ERROR,
-        )
-        raise click.Abort()
+    """Abort if template placeholders were left unfilled, with the message the API and the UI give for them."""
+    try:
+        refuse_unfilled_placeholders(config, parameters)
+    except ValidationError as e:
+        abort_on_invalid_definition("report definition", e)
 
 
 @fm_add_data.command("forecasts")
@@ -1937,6 +1951,38 @@ def add_forecast(  # noqa: C901
     help="Add this flag to keep the automation's failed runs out of `flexmeasures monitor automations`.",
 )
 @click.option(
+    "--max-dispatch-attempts",
+    "max_dispatch_attempts",
+    type=click.IntRange(1, MAX_DISPATCH_ATTEMPTS),
+    default=None,
+    help="How often a runner may try to queue the jobs of one scheduled run, the first try included. Defaults to 5."
+    " Forecast and schedule automations only.",
+)
+@click.option(
+    "--dispatch-retry-delay",
+    "dispatch_retry_delay",
+    type=RetryDelayField(),
+    default=None,
+    help="How long to wait before trying again to queue a run's jobs, as an ISO 8601 duration, such as PT10M."
+    " By default, the wait grows after each try, up to an hour.",
+)
+@click.option(
+    "--max-job-retries",
+    "max_job_retries",
+    type=click.IntRange(0, MAX_JOB_RETRIES),
+    default=0,
+    show_default=True,
+    help="How often a failed job of a scheduled run is queued again, until the automation's next run is due."
+    " Forecast and schedule automations only.",
+)
+@click.option(
+    "--job-retry-delay",
+    "job_retry_delay",
+    type=RetryDelayField(),
+    default=None,
+    help="How long a failed job waits before it is queued again, as an ISO 8601 duration, such as PT10M. Defaults to 1 minute.",
+)
+@click.option(
     "--data-generator",
     "--forecaster",
     "--scheduler",
@@ -2042,6 +2088,10 @@ def add_automation(  # noqa: C901
     inactive: bool = False,
     critical: bool = False,
     unmonitored: bool = False,
+    max_dispatch_attempts: int | None = None,
+    dispatch_retry_delay: timedelta | None = None,
+    max_job_retries: int = 0,
+    job_retry_delay: timedelta | None = None,
     generator_class: str | None = None,
     template_name: str | None = None,
     source: DataSource | None = None,
@@ -2126,8 +2176,6 @@ def add_automation(  # noqa: C901
         generator_class, config, parameters = _apply_report_template(
             template_name, generator_class, config, parameters
         )
-    if automation_type == "reporting":
-        _abort_on_unfilled_placeholders(config, parameters)
     if automation_type == "scheduling":
         # Only options actually given on the command line count: the forecaster and the
         # configuration options that were left out still show up here, with their defaults.
@@ -2157,6 +2205,10 @@ def add_automation(  # noqa: C901
             active=not inactive,
             critical=critical,
             monitored=not unmonitored,
+            max_dispatch_attempts=max_dispatch_attempts,
+            dispatch_retry_delay=dispatch_retry_delay,
+            max_job_retries=max_job_retries,
+            job_retry_delay=job_retry_delay,
             parameters=parameters,
             generator_class=generator_class,
             config=config,
@@ -2166,11 +2218,7 @@ def add_automation(  # noqa: C901
         )
     except ValidationError as e:
         # The messages name the part of the request at fault, which is not always the parameters.
-        click.secho(
-            f"Invalid {handler.result_noun} automation: {e.messages}",
-            **MsgStyle.ERROR,
-        )
-        raise click.Abort()
+        abort_on_invalid_definition(f"{handler.result_noun} automation", e)
     except RecurringAutomationFixesAMoment as e:
         # A usage error: the automation cannot be defined this way, whatever the data says.
         raise click.UsageError(str(e))

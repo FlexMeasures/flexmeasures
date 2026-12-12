@@ -94,11 +94,11 @@ def test_sensor_placeholders_say_which_sensors_fit():
 
 
 def test_a_sensor_in_the_config_is_a_sensor_placeholder():
-    """The price sensor of the energy-costs template sits in the reporter config, under a key of its own."""
+    """The price sensor of the energy-costs template sits in the reporter config, in a sensor reference, and is labelled by the key of that reference."""
     placeholders = describe_placeholders(get_report_template("energy-costs"))
 
     assert {(p["section"], p["path"], p["kind"], p["label"]) for p in placeholders} == {
-        ("config", "consumption_price_sensor", "sensor", "Consumption price sensor"),
+        ("config", "consumption-price.sensor", "sensor", "Consumption price sensor"),
         ("parameters", "input[0].sensor", "sensor", "Input sensor"),
         ("parameters", "output[0].sensor", "sensor", "Output sensor"),
     }
@@ -119,8 +119,8 @@ def test_every_placeholder_is_described_once(template):
     assert len(described) == len(describe_placeholders(template))
 
 
-def test_unfilled_placeholders_are_refused_by_section():
-    """Each unfilled placeholder is named under the part of the report definition it is in."""
+def test_unfilled_placeholders_are_refused_at_their_location():
+    """Each unfilled placeholder gets a message at its own location in the report definition, as marshmallow nests its errors, saying what it takes."""
     template = get_report_template("clipped-values")
     parameters = dict(
         template["parameters"], input=[{"name": "measurements", "sensor": 1}]
@@ -129,14 +129,22 @@ def test_unfilled_placeholders_are_refused_by_section():
     with pytest.raises(ValidationError) as exc_info:
         refuse_unfilled_placeholders(template["config"], parameters)
 
+    value_hint = "Replace the 'FILL_IN' template placeholder with your own value."
     assert exc_info.value.messages == {
-        "config": [
-            "Replace the 'FILL_IN' template placeholder at transformations[0].kwargs.lower.",
-            "Replace the 'FILL_IN' template placeholder at transformations[0].kwargs.upper.",
-        ],
-        "parameters": [
-            "Replace the 'FILL_IN' template placeholder at output[0].sensor.",
-        ],
+        "config": {
+            "transformations": {
+                0: {"kwargs": {"lower": [value_hint], "upper": [value_hint]}}
+            }
+        },
+        "parameters": {
+            "output": {
+                0: {
+                    "sensor": [
+                        "Replace the 'FILL_IN' template placeholder with a sensor ID."
+                    ]
+                }
+            }
+        },
     }
 
 

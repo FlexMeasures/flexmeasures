@@ -154,12 +154,19 @@ def run_automations(max_catchup: int | None):
     for event in report:
         run = event["run"]
         failed = run.execution_state in ("failed", "skipped", "canceled")
+        state = (
+            run.execution_state
+            if failed or event["event"] == "retried"
+            else run.dispatch_state
+        )
         click.secho(
-            f"Automation {run.automation_id} ('{run.automation.name}') run {run.id}, scheduled for {format_automation_time(run.automation, run.scheduled_at)}, is {run.execution_state if failed else run.dispatch_state}"
+            f"Automation {run.automation_id} ('{run.automation.name}') run {run.id}, scheduled for {format_automation_time(run.automation, run.scheduled_at)}, is {state}"
             + {
                 "reconciled": ", as its job ended without saying so",
                 "abandoned": ", as its dispatch was abandoned",
                 "released": ", as the runs it waits for ended",
+                "retried": ", as its failed jobs are retried",
+                "retries-ended": ", as its failed jobs are not retried any more",
             }[event["event"]]
             + "."
             + (f" {event['message']}" if event["message"] else ""),
