@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import functools
+import itertools
 import operator
 import re
 from collections.abc import Iterable
@@ -33,6 +35,7 @@ from flexmeasures.data.models.planning.utils import (
     initialize_df,
     get_power_values,
     get_continuous_series_sensor_or_quantity,
+    evaluate_curve,
 )
 from flexmeasures.data.models.planning.exceptions import InfeasibleProblemException
 from flexmeasures.data.schemas.scheduling.storage import (
@@ -109,10 +112,6 @@ def _has_absolute_soc_constraints(flex_model: dict) -> bool:
 #: and in the multi-result list returned by ``StorageScheduler.compute()``.
 SCHEDULING_RESULT_KEY = "scheduling_result"
 
-#: The reaction directions that move a device's power up (consumption-up, production-down) or down (consumption-down, production-up).
-REACTION_DIRECTIONS_UP = {"consumption-up", "production-down"}
-REACTION_DIRECTIONS_DOWN = {"consumption-down", "production-up"}
-
 SOC_LOOKUP_STEPS = 4
 
 
@@ -152,7 +151,7 @@ class MetaStorageScheduler(Scheduler):
 
     #: Whether any flex-model device opted in to the reaction rules by setting ``react`` to true.
     #: When True and ``return_multiple`` is True, ``compute()`` also returns one ``"reaction_rule"`` entry per flexible device that set ``react``,
-    #: containing per-slot values for the reaction rule ``setpoint = clip(p - react * (m_uncontrolled - reference), band)``,
+    #: containing per-slot values for the reaction rule: the device's setpoint as a function of the deviation ``m_uncontrolled - reference``, as a response curve,
     #: where ``m_uncontrolled`` is the measured uncontrolled power at the connection, see :ref:`reaction_rules`.
     include_reaction: bool = False
 
@@ -527,6 +526,8 @@ class MetaStorageScheduler(Scheduler):
         # FlowCommitments on top of these hard constraints.
         ems_constraints: list[pd.DataFrame] = []
         ems_constraint_groups: list[list[int]] = []
+        # A label per entry of ems_constraint_groups: the commodity for a whole connection, the group's reference (``asset:<id>`` or ``sensor:<id>``) for a group.
+        ems_constraint_group_labels: list[str] = []
 
         def device_list_series(
             devices: list[int], index: pd.DatetimeIndex
@@ -887,6 +888,7 @@ class MetaStorageScheduler(Scheduler):
                 commodity_ems_constraints["derivative min"] = ems_production_capacity
             ems_constraints.append(commodity_ems_constraints)
             ems_constraint_groups.append(list(devices))
+            ems_constraint_group_labels.append(commodity)
 
         # Intermediate power constraints on groups of devices (sub-EMS's), declared via
         # the `group` field on flex-model entries. See MetaStorageScheduler._prepare
@@ -938,6 +940,7 @@ class MetaStorageScheduler(Scheduler):
             group_ems_constraints["derivative min"] = -group_power_capacity
             ems_constraints.append(group_ems_constraints)
             ems_constraint_groups.append(list(leaf_members))
+            ems_constraint_group_labels.append(group_label)
 
             currency_unit = self.flex_context["shared_currency_unit"]
 
@@ -1868,6 +1871,7 @@ class MetaStorageScheduler(Scheduler):
         self.original_stock_deltas = original_stock_deltas
         # Device indices each EMS constraint DataFrame applies to (one group per commodity).
         self.ems_constraint_groups = ems_constraint_groups
+        self.ems_constraint_group_labels = ems_constraint_group_labels
         return (
             sensors,
             start,
@@ -4093,6 +4097,1513 @@ class StorageScheduler(MetaStorageScheduler):
                 return True
         return False
 
+    #: The slope (per MW) a hard site capacity adds to the connection's cost in a response curve: high enough that no finite price outweighs it.
+    HARD_KINK_PRICE = 1e9
+
+    #: Whether a response curve weighs the connection's cost against the device's own marginal value of energy (see :meth:`_device_energy_values`),
+    #: rather than taking the plan's marginal price for it, with a capacity at the plan counted one way for a device without a stock.
+    #: ``True`` values a stock by the best one-device exchange the plan leaves it.
+    CURVE_DEVICE_VALUES = True
+
+    #: How the response curves of a chain of reacting devices relate (only with :attr:`CURVE_DEVICE_VALUES`):
+    #: ``"series"`` builds each device's curve with the other devices at their plans, and the client walks the chain in flex-model order;
+    #: ``"joint"`` builds each device's curve with the devices after it in the chain taken into account (see :meth:`_downstream_costs`),
+    #: so that walking the chain in flex-model order gives the chain's joint optimum.
+    CURVE_CHAIN = "joint"
+
+    #: Whether a device's value of energy is piecewise in how much it moves (only with :attr:`CURVE_DEVICE_VALUES` set to ``True``):
+    #: each exchange the plan leaves it is open only up to what its other slot can move and what its stock can hold in between,
+    #: so beyond that, the next best exchange sets the value (see :meth:`_device_energy_value_kinks`).
+    #: Without it, the best exchange's value holds however much the device moves.
+    CURVE_VALUE_STEPS = True
+
+    @staticmethod
+    def _connection_cost(
+        connection_power: float,
+        planned_connection_power: float,
+        kinks: list[tuple[float, ...]],
+        tolerance: float,
+    ) -> float:
+        """The cost of a connection power relative to the plan's own marginal price, which is zero between the kinks around the planned connection power.
+
+        Each kink adds its slope beyond it, away from the planned connection power.
+        A kink at the planned connection power adds it both ways, unless it is given as ``(position, slope, side)``:
+        then it adds its slope only beyond it (``side`` 1 above, -1 below).
+        That is for a device without a stock, such as a PV panel, at a capacity: moving back within it stores nothing for later, so it gains nothing,
+        whereas a device with a stock that the plan holds at a capacity values the energy beyond the price it pays there (see :meth:`_kink_slopes`).
+        Off the kinks, the plan traded the connection against its devices at one marginal price, so moving between the kinks around it costs nothing more.
+        """
+        cost = 0.0
+        for position, slope, *side in kinks:
+            if position > planned_connection_power + tolerance:
+                cost += slope * max(connection_power - position, 0.0)
+            elif position < planned_connection_power - tolerance:
+                cost += slope * max(position - connection_power, 0.0)
+            elif side and side[0]:
+                cost += slope * max(side[0] * (connection_power - position), 0.0)
+            else:
+                cost += slope * abs(connection_power - position)
+        return cost
+
+    @staticmethod
+    def _response_curve(  # noqa: C901
+        ranges: list[tuple[float, float]],
+        p: float,
+        planned_connection_power: float,
+        kinks: list[tuple[float, float]],
+        tolerance: float,
+        device_kinks: list[tuple[float, float]] = (),
+        energy_value: tuple[float, float, float, float] | None = None,
+        downstream: list[dict] = (),
+    ) -> tuple[list[float], list[float]]:
+        """A device's setpoint as a function of the deviation ``dev = m_uncontrolled - reference`` it sees, as breakpoints ``(deviations, powers)``.
+
+        For each deviation, the setpoint is the power within the device's ranges (its modes, with the holes between them) that minimises the cost of every commitment it moves (see :meth:`_connection_cost`),
+        with every kink at once: the price kink, hard site capacities, breach-priced ones and custom commitments at the connection, each as ``(position, slope)`` in connection power,
+        and the kinks of commitments on a group of devices the device belongs to (a soft intermediate constraint, or a custom commitment scoped to some devices), as ``device_kinks`` in the device's own power.
+        A deviation of the uncontrolled power moves the connection, but not a group of devices: the group's flow only moves with the device itself (the other devices are taken to keep their plans).
+        Among powers of equal cost, the one nearest the plan wins, so a deviation between the kinks around the plan passes.
+        A hard site capacity (a kink at :attr:`HARD_KINK_PRICE`) is a constraint, not a price: no setpoint takes the connection (after the later devices in the chain) past it where another setpoint keeps it within,
+        however much the device values its energy; where none can, the setpoint that crosses it least wins.
+        So, at a hard capacity, a device jumps to its next mode exactly where its current mode's top (or bottom) stops keeping the connection within it;
+        at a breach-priced one, where the breach costs as much as over-absorbing past another kink; on the price kink, halfway across the hole.
+
+        The curve is linear between breakpoints and flat beyond its ends; a repeated deviation is a jump, and right at it the power on the side of zero deviation applies.
+        No segment between two distinct deviations runs through a hole: each stays within one range.
+
+        :param ranges:                    The device's band: sorted, disjoint ``(min, max)`` ranges (MW).
+        :param p:                         The device's planned power (MW), within one of the ranges.
+        :param planned_connection_power:  The connection power the reference implies (MW).
+        :param kinks:                     The connection's kinks, as ``(position, slope)`` (MW, price per MW).
+        :param tolerance:                 Float tolerance (MW).
+        :param device_kinks:              The kinks of the commitments on groups the device belongs to, as ``(position, slope)``, the position in the device's power (MW, price per MW).
+        :param energy_value:              The device's marginal value of energy, as ``(slope_below, slope_above, value_up, value_down)`` (price per MW), see :meth:`_device_energy_values`:
+                                          ``slope_below`` and ``slope_above`` are the connection's marginal prices just below and just above the planned connection power,
+                                          ``value_up`` is what the device gains per MW it takes beyond its plan, and ``value_down`` what it loses per MW it takes less.
+                                          With it, the cost is the connection's cost less the device's value, rather than the connection's cost relative to the plan's marginal price:
+                                          measured from a reference price ``r`` between the two slopes, the kinks at the planned connection power cost ``slope_above - r`` per MW above it and ``r - slope_below`` per MW below it,
+                                          and the device's own value tilts the cost by ``r - value_up`` per MW above its plan and ``r - value_down`` per MW below it.
+                                          So a device at one of its own bounds, whose value the plan does not pin to the connection's price, moves only where that pays.
+                                          Without it, the plan's marginal price stands for the device's value (see :meth:`_connection_cost`).
+        :param downstream:                The devices after this one in the chain, each as a dict with its ``ranges``, plan ``p``, values ``value_up`` and ``value_down`` (see ``energy_value``) and ``device_kinks``.
+                                          With them (and ``energy_value``), the connection's cost is replaced by the least cost the later devices can make of it (see :func:`chain_costs`),
+                                          so the device absorbs only what they cannot absorb for less, and its curve is its share of the chain's joint optimum.
+                                          Without them, the other devices are taken to keep their plans.
+        :returns:                         The breakpoints, as a list of deviations (ascending) and a list of powers (MW).
+        """
+        # The hard site capacities, as the highest and lowest connection power they allow, before the kinks at the plan are replaced below.
+        hard_max = min(
+            (
+                kink[0]
+                for kink in kinks
+                if kink[1] >= StorageScheduler.HARD_KINK_PRICE
+                and len(kink) > 2
+                and kink[2] > 0
+                and np.isfinite(kink[0])
+            ),
+            default=np.inf,
+        )
+        hard_min = max(
+            (
+                kink[0]
+                for kink in kinks
+                if kink[1] >= StorageScheduler.HARD_KINK_PRICE
+                and len(kink) > 2
+                and kink[2] < 0
+                and np.isfinite(kink[0])
+            ),
+            default=-np.inf,
+        )
+        if energy_value is not None:
+            slope_below, slope_above, value_up, value_down = energy_value
+            # A reference price between the connection's slopes at the plan, as near the device's values as that allows, keeps the numbers small.
+            reference_price = min(
+                max(min(max(0.0, value_up), value_down), slope_below), slope_above
+            )
+            kinks = [
+                kink[:2]
+                for kink in kinks
+                if abs(kink[0] - planned_connection_power) > tolerance
+            ] + [
+                (planned_connection_power, slope_above - reference_price, 1),
+                (planned_connection_power, reference_price - slope_below, -1),
+            ]
+            tilt_up = reference_price - value_up
+            tilt_down = reference_price - value_down
+        kinks = [kink for kink in kinks if np.isfinite(kink[0]) and kink[1] > 0]
+        device_kinks = [
+            kink for kink in device_kinks if np.isfinite(kink[0]) and kink[1] > 0
+        ]
+        offset = planned_connection_power - p
+
+        # With later devices in the chain, the connection's cost becomes the least cost they can make of it, per combination of their ranges.
+        chain = None
+        if downstream and energy_value is not None:
+            chain = StorageScheduler._downstream_costs(
+                downstream,
+                planned_connection_power,
+                kinks,
+                reference_price,
+                tolerance,
+            )
+        # Per combination of the later devices' ranges (in the order of :func:`chain_costs`), how far they can move the connection down and up from their plans.
+        room_down = [0.0]
+        room_up = [0.0]
+        if chain is not None:
+            combinations = list(
+                itertools.product(*[device["ranges"] for device in downstream])
+            )
+            room_down = [
+                sum(
+                    lo - device["p"] for (lo, _), device in zip(combination, downstream)
+                )
+                for combination in combinations
+            ] or [0.0]
+            room_up = [
+                sum(
+                    hi - device["p"] for (_, hi), device in zip(combination, downstream)
+                )
+                for combination in combinations
+            ] or [0.0]
+
+        def hard_breach(z: np.ndarray, c: int) -> np.ndarray:
+            """How far the connection power (after the later devices of combination ``c`` move as far as they can) crosses a hard site capacity."""
+            return np.maximum(z + room_down[c] - hard_max, 0.0) + np.maximum(
+                hard_min - (z + room_up[c]), 0.0
+            )
+
+        # The options per range (and, with later devices, per combination of their ranges), and the range each belongs to.
+        keys = [
+            (i, c)
+            for i in range(len(ranges))
+            for c in range(len(chain) if chain is not None else 1)
+        ]
+        key_range = [i for i, _ in keys]
+
+        def connection_costs(z: np.ndarray, planned: float, kink_list) -> np.ndarray:
+            """:meth:`_connection_cost` for an array of connection powers."""
+            cost = np.zeros_like(z)
+            for position, slope, *side in kink_list:
+                if position > planned + tolerance:
+                    cost += slope * np.maximum(z - position, 0.0)
+                elif position < planned - tolerance:
+                    cost += slope * np.maximum(position - z, 0.0)
+                elif side and side[0]:
+                    cost += slope * np.maximum(side[0] * (z - position), 0.0)
+                else:
+                    cost += slope * np.abs(z - position)
+            return cost
+
+        def pwl_costs(f, z: np.ndarray) -> np.ndarray:
+            """A convex piecewise-linear cost (see :class:`~flexmeasures.data.models.planning.curve_chain.ConvexPWL`) for an array of arguments."""
+            xs = np.asarray(f.xs, dtype=float)
+            ys = np.asarray(f.ys, dtype=float)
+            cost = np.interp(z, xs, ys)
+            below, above = z < xs[0], z > xs[-1]
+            cost = np.where(
+                below,
+                (
+                    ys[0] + f.left_slope * (z - xs[0])
+                    if f.left_slope is not None
+                    else np.inf
+                ),
+                cost,
+            )
+            cost = np.where(
+                above,
+                (
+                    ys[-1] + f.right_slope * (z - xs[-1])
+                    if f.right_slope is not None
+                    else np.inf
+                ),
+                cost,
+            )
+            return cost
+
+        # Per key, the candidate powers that do not depend on the deviation, and the connection powers whose candidates do (shifted by it).
+        static_candidates = []
+        moving_candidates = []
+        for i, c in keys:
+            lo, hi = ranges[i]
+            static_candidates.append(
+                np.array([lo, hi, p] + [kink[0] for kink in device_kinks], dtype=float)
+            )
+            moving_candidates.append(
+                np.array(
+                    [planned_connection_power]
+                    + (
+                        [kink[0] for kink in kinks]
+                        if chain is None
+                        else list(chain[c].xs)
+                    )
+                    + [
+                        limit
+                        for limit in (hard_max - room_down[c], hard_min - room_up[c])
+                        if np.isfinite(limit)
+                    ],
+                    dtype=float,
+                )
+            )
+
+        def options_many(
+            deviations: np.ndarray,
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            """Per deviation and per range (and combination of the later devices' ranges), its best power, that power's cost, its tie-break and its breach of a hard site capacity, as arrays ``(cost, tie, power, breach)`` of shape (deviations, keys).
+
+            The best power crosses a hard site capacity least; among those, the cost is convex and piecewise linear in the device's power,
+            so its minimum within a range lies at a range end, at a kink, at a hard capacity, or (where it is flat) nearest the plan.
+            Costs within 1e-9 of each other count as equal, and so do breaches within the tolerance.
+            """
+            x = np.asarray(deviations, dtype=float)[:, None] + offset
+            costs = np.empty((x.shape[0], len(keys)))
+            ties = np.empty_like(costs)
+            powers = np.empty_like(costs)
+            breaches = np.empty_like(costs)
+            rows = np.arange(x.shape[0])
+            for key, (i, c) in enumerate(keys):
+                lo, hi = ranges[i]
+                power = np.clip(
+                    np.concatenate(
+                        [
+                            np.broadcast_to(
+                                static_candidates[key],
+                                (x.shape[0], len(static_candidates[key])),
+                            ),
+                            moving_candidates[key][None, :] - x,
+                        ],
+                        axis=1,
+                    ),
+                    lo,
+                    hi,
+                )
+                if chain is None:
+                    cost = connection_costs(x + power, planned_connection_power, kinks)
+                else:
+                    cost = pwl_costs(chain[c], x + power)
+                cost = cost + connection_costs(power, p, device_kinks)
+                if energy_value is not None:
+                    cost = (
+                        cost
+                        + tilt_up * np.maximum(power - p, 0.0)
+                        + tilt_down * np.minimum(power - p, 0.0)
+                    )
+                tie = np.abs(power - p)
+                breach = hard_breach(x + power, c)
+                least = np.min(breach, axis=1, keepdims=True)
+                cost = np.where(breach <= least + tolerance, cost, np.inf)
+                lowest = np.min(cost, axis=1, keepdims=True)
+                j = np.argmin(np.where(cost <= lowest + 1e-9, tie, np.inf), axis=1)
+                costs[:, key] = cost[rows, j]
+                ties[:, key] = tie[rows, j]
+                powers[:, key] = power[rows, j]
+                breaches[:, key] = breach[rows, j]
+            return costs, ties, powers, breaches
+
+        def best_keys(
+            costs: np.ndarray, ties: np.ndarray, breaches: np.ndarray
+        ) -> np.ndarray:
+            """Per deviation, among the keys that cross a hard site capacity least, the one with the lowest cost, and among costs within 1e-9 of it the lowest tie-break (the first on a tie)."""
+            least = np.min(breaches, axis=1, keepdims=True)
+            costs = np.where(breaches <= least + tolerance, costs, np.inf)
+            lowest = np.min(costs, axis=1, keepdims=True)
+            return np.argmin(np.where(costs <= lowest + 1e-9, ties, np.inf), axis=1)
+
+        # Deviations where a range's best power or cost changes slope: where one of its edges, or the plan, puts the connection on a kink.
+        if chain is None:
+            positions = [kink[0] for kink in kinks] + [planned_connection_power]
+        else:
+            positions = sorted(
+                {b for cost in chain for b in cost.xs} | {planned_connection_power}
+            )
+        # Where a range's best power starts to cross a hard site capacity (after the later devices move as far as they can).
+        positions += [
+            limit
+            for c in range(len(room_down))
+            for limit in (hard_max - room_down[c], hard_min - room_up[c])
+            if np.isfinite(limit)
+        ]
+        candidates = {0.0}
+        for position in positions:
+            for value in (
+                [p]
+                + [edge for lo, hi in ranges for edge in (lo, hi)]
+                + [kink[0] for kink in device_kinks]
+            ):
+                candidates.add(position - offset - value)
+        candidates = sorted(candidates)
+        # Between candidates every range's power and cost are linear in the deviation, so where two ranges' costs cross, the choice flips.
+        span = max(1.0, candidates[-1] - candidates[0])
+        grid = [candidates[0] - span] + candidates + [candidates[-1] + span]
+        points = set(grid)
+        intervals = [(d0, d1) for d0, d1 in zip(grid, grid[1:]) if d1 - d0 > tolerance]
+        if intervals and len(keys) > 1:
+            starts = np.array([d0 for d0, _ in intervals])
+            ends = np.array([d1 for _, d1 in intervals])
+            c0, _, _, b0 = options_many(starts + 1e-9 * span)
+            c1, _, _, b1 = options_many(ends - 1e-9 * span)
+            # Where two ranges' costs cross, and where two ranges that both cross a hard site capacity cross it equally far.
+            for v0, v1 in ((c0, c1), (b0, b1)):
+                for a in range(len(keys)):
+                    for b in range(a + 1, len(keys)):
+                        with np.errstate(invalid="ignore"):
+                            f0 = v0[:, a] - v0[:, b]
+                            f1 = v1[:, a] - v1[:, b]
+                            crossing = np.isfinite(f0) & np.isfinite(f1) & (f0 * f1 < 0)
+                        if crossing.any():
+                            points.update(
+                                (
+                                    starts[crossing]
+                                    + (ends[crossing] - starts[crossing])
+                                    * f0[crossing]
+                                    / (f0[crossing] - f1[crossing])
+                                ).tolist()
+                            )
+        points = sorted(points)
+
+        deviations: list[float] = []
+        powers: list[float] = []
+        segments = [
+            (d0, d1) for d0, d1 in zip(points, points[1:]) if d1 - d0 > tolerance
+        ]
+        lefts = np.array([d0 for d0, _ in segments])
+        rights = np.array([d1 for _, d1 in segments])
+        mid_costs, mid_ties, _, mid_breaches = options_many(0.5 * (lefts + rights))
+        chosen = best_keys(mid_costs, mid_ties, mid_breaches)
+        _, _, powers_a, _ = options_many(lefts + 0.25 * (rights - lefts))
+        _, _, powers_b, _ = options_many(lefts + 0.75 * (rights - lefts))
+        for k, (d0, d1) in enumerate(segments):
+            i = int(chosen[k])
+            # The chosen range's power is linear within the segment; extend it to both ends from two inner points, as right at an end its best power may tie with another.
+            da, db = d0 + 0.25 * (d1 - d0), d0 + 0.75 * (d1 - d0)
+            pa = float(powers_a[k, i])
+            pb = float(powers_b[k, i])
+            slope = (pb - pa) / (db - da)
+            lo_i, hi_i = ranges[key_range[i]]
+            p0 = min(max(pa - slope * (da - d0), lo_i), hi_i)
+            p1 = min(max(pb + slope * (d1 - db), lo_i), hi_i)
+            if deviations and abs(deviations[-1] - d0) <= tolerance:
+                # The same point, up to float noise: a jump must repeat its deviation exactly, or a client sees a segment through the hole.
+                d0 = deviations[-1]
+                if abs(powers[-1] - p0) <= tolerance:
+                    deviations.pop()
+                    powers.pop()
+            deviations += [d0, d1]
+            powers += [p0, p1]
+        # Drop interior points on a straight line, and the flat stretches beyond the ends.
+        simplified = list(zip(deviations, powers))
+        changed = True
+        while changed:
+            changed = False
+            for j in range(1, len(simplified) - 1):
+                (da, pa), (db, pb), (dc, pc) = simplified[j - 1 : j + 2]
+                if db - da <= tolerance or dc - db <= tolerance:
+                    continue
+                if abs(pa + (pc - pa) * (db - da) / (dc - da) - pb) <= tolerance:
+                    del simplified[j]
+                    changed = True
+                    break
+        while (
+            len(simplified) > 1
+            and abs(simplified[0][1] - simplified[1][1]) <= tolerance
+            and simplified[1][0] - simplified[0][0] > tolerance
+        ):
+            simplified.pop(0)
+        while (
+            len(simplified) > 1
+            and abs(simplified[-1][1] - simplified[-2][1]) <= tolerance
+            and simplified[-1][0] - simplified[-2][0] > tolerance
+        ):
+            simplified.pop()
+        deviations = [float(d) for d, _ in simplified]
+        powers = [float(pw) for _, pw in simplified]
+        # No segment may run through a hole.
+        for (da, pa), (db, pb) in zip(simplified, simplified[1:]):
+            if db - da <= tolerance:
+                continue
+            assert any(
+                lo - tolerance <= min(pa, pb) and max(pa, pb) <= hi + tolerance
+                for lo, hi in ranges
+            ), f"A response segment runs through a hole: {pa} to {pb} in {ranges}."
+        return deviations, powers
+
+    @staticmethod
+    def _downstream_costs(
+        downstream: list[dict],
+        planned_connection_power: float,
+        kinks: list[tuple[float, ...]],
+        reference_price: float,
+        tolerance: float,
+    ) -> list:
+        """The least cost the devices later in the chain can make of each connection power, per combination of their ranges (see :func:`chain_costs`).
+
+        The connection's cost is measured from ``reference_price``, as in :meth:`_response_curve`, and so is each later device's own cost:
+        moving ``u`` from its plan costs ``(reference_price - value_up) * u`` upwards and ``(reference_price - value_down) * u`` downwards,
+        plus the commitments on groups it belongs to.
+        """
+        from flexmeasures.data.models.planning.curve_chain import chain_costs, sample
+
+        connection = sample(
+            lambda z: StorageScheduler._connection_cost(
+                z, planned_connection_power, kinks, tolerance
+            ),
+            [kink[0] for kink in kinks] + [planned_connection_power],
+        )
+        devices = []
+        for device in downstream:
+            p_j = device["p"]
+            tilt_up = reference_price - device["value_up"]
+            tilt_down = reference_price - device["value_down"]
+            device_kinks = [
+                kink
+                for kink in device.get("device_kinks", ())
+                if np.isfinite(kink[0]) and kink[1] > 0
+            ]
+
+            def own_cost(u, p_j=p_j, up=tilt_up, down=tilt_down, dk=device_kinks):
+                return (
+                    up * max(u, 0.0)
+                    + down * min(u, 0.0)
+                    + StorageScheduler._connection_cost(p_j + u, p_j, dk, tolerance)
+                )
+
+            devices.append(
+                [
+                    sample(
+                        own_cost,
+                        [0.0] + [kink[0] - p_j for kink in device_kinks],
+                        lower=lo - p_j,
+                        upper=hi - p_j,
+                    )
+                    for lo, hi in device["ranges"]
+                ]
+            )
+        return chain_costs(connection, devices)
+
+    def _kink_slopes(  # noqa: C901
+        self,
+        commodity_to_devices: dict[str, list[int]],
+        site_capacities: dict[str, dict[str, np.ndarray]],
+        price_kink: dict[str, np.ndarray],
+        commitments: list,
+        n: int,
+        planned_net: dict[str, np.ndarray] | None = None,
+    ) -> dict[str, list[list[tuple[float, float]]]]:
+        """Per commodity and slot, the connection's kinks as ``(position, slope)``, for the response curves (see :meth:`_response_curve`).
+
+        Capacities, and commitments priced one way only, carry the side beyond which they cost (see :meth:`_connection_cost`);
+        a device with a stock drops it, so a capacity at its plan costs both ways for it (see :meth:`_device_kinks_for`).
+        The price kink adds the consumption price less the production price; a hard site capacity adds :attr:`HARD_KINK_PRICE`;
+        a breach-priced one adds its breach price;
+        a custom commitment on the commodity's whole connection (the flex-context's ``commitments``, not scoped to some devices) adds its up price less its down price at its baseline.
+        Commitments on groups of devices are kinks in a device's own power (see :meth:`_group_kinks`).
+        Given the planned connection power per commodity (``planned_net``), the window's peak breach ("any breach") adds a kink too (see :meth:`_peak_breach_kinks`).
+        """
+        consumption_prices: dict[str, np.ndarray] = {}
+        production_prices: dict[str, np.ndarray] = {}
+        consumption_breach: dict[str, np.ndarray] = {}
+        production_breach: dict[str, np.ndarray] = {}
+        for c in commitments:
+            name = getattr(c, "name", None)
+            if not isinstance(name, str):
+                continue
+            if name.endswith(" net energy"):
+                commodity = name[: -len(" net energy")]
+                consumption_prices[commodity] = np.asarray(
+                    c.upwards_deviation_price, dtype=float
+                )[:n]
+                production_prices[commodity] = np.asarray(
+                    c.downwards_deviation_price, dtype=float
+                )[:n]
+            elif name.endswith(" all consumption breaches"):
+                consumption_breach[name[: -len(" all consumption breaches")]] = (
+                    np.asarray(c.upwards_deviation_price, dtype=float)[:n]
+                )
+            elif name.endswith(" all production breaches"):
+                production_breach[name[: -len(" all production breaches")]] = (
+                    -np.asarray(c.downwards_deviation_price, dtype=float)[:n]
+                )
+        slopes = {}
+        for commodity in commodity_to_devices:
+            caps = site_capacities.get(commodity, {})
+            per_slot = []
+            for t in range(n):
+                kinks = []
+                position = price_kink.get(commodity, np.full(n, np.nan))[t]
+                if np.isfinite(position) and commodity in consumption_prices:
+                    kinks.append(
+                        (
+                            float(position),
+                            float(
+                                max(
+                                    consumption_prices[commodity][t]
+                                    - production_prices[commodity][t],
+                                    0.0,
+                                )
+                            ),
+                        )
+                    )
+                # A capacity costs only beyond it (see :meth:`_connection_cost`): above a maximum, below a minimum.
+                for key, side in (("hard max", 1), ("hard min", -1)):
+                    if key in caps and np.isfinite(caps[key][t]):
+                        kinks.append((float(caps[key][t]), self.HARD_KINK_PRICE, side))
+                if (
+                    "soft max" in caps
+                    and np.isfinite(caps["soft max"][t])
+                    and commodity in consumption_breach
+                ):
+                    kinks.append(
+                        (
+                            float(caps["soft max"][t]),
+                            float(consumption_breach[commodity][t]),
+                            1,
+                        )
+                    )
+                if (
+                    "soft min" in caps
+                    and np.isfinite(caps["soft min"][t])
+                    and commodity in production_breach
+                ):
+                    kinks.append(
+                        (
+                            float(caps["soft min"][t]),
+                            float(production_breach[commodity][t]),
+                            -1,
+                        )
+                    )
+                kinks += self._custom_connection_kinks(commitments, commodity, t)
+                per_slot.append(kinks)
+            if planned_net is not None and commodity in planned_net:
+                for t, kinks in enumerate(
+                    self._peak_breach_kinks(
+                        commitments, commodity, planned_net[commodity], n
+                    )
+                ):
+                    per_slot[t] += kinks
+            slopes[commodity] = per_slot
+        return slopes
+
+    @staticmethod
+    def _peak_breach_kinks(
+        commitments: list, commodity: str, net: np.ndarray, n: int
+    ) -> list[list[tuple[float, float, int]]]:
+        """Per slot, the kinks of the commodity's peak breach commitments ("any breach"), as ``(position, slope, side)`` in connection power.
+
+        A peak breach commitment prices the largest breach of a soft capacity within each group of slots once (named ``<commodity> any consumption breach`` or ``<commodity> any production breach``).
+        Seen from one slot, with the other slots keeping their plans, its cost is its price times how far the slot's breach goes beyond the largest breach planned in the group's other slots (or beyond the capacity, if they breach nothing):
+        a kink at the capacity moved out by that breach, costing only beyond it, with the peak breach price as slope.
+        Where the slot itself sets the group's peak, alone, the kink lies between the plan and the capacity, so moving back towards it saves the peak price, until the other slots' peak.
+        Breaches before the window, such as an earlier peak in a billing month, are not known here.
+        """
+        kinks: list[list[tuple[float, float, int]]] = [[] for _ in range(n)]
+        for c in commitments:
+            name = getattr(c, "name", None)
+            for suffix, sign, price_attr in (
+                (" any consumption breach", 1, "upwards_deviation_price"),
+                (" any production breach", -1, "downwards_deviation_price"),
+            ):
+                if not (isinstance(name, str) and name == commodity + suffix):
+                    continue
+                capacity = np.asarray(c.quantity, dtype=float)[:n]
+                slope = sign * np.asarray(getattr(c, price_attr), dtype=float)[:n]
+                groups = (
+                    np.asarray(c.group)[:n]
+                    if getattr(c, "group", None) is not None
+                    else np.zeros(n)
+                )
+                with np.errstate(invalid="ignore"):
+                    breach = np.where(
+                        np.isfinite(capacity),
+                        np.maximum(sign * (net[:n] - capacity), 0.0),
+                        0.0,
+                    )
+                for t in range(n):
+                    if not (
+                        np.isfinite(capacity[t])
+                        and np.isfinite(slope[t])
+                        and slope[t] > 0
+                    ):
+                        continue
+                    others = (groups == groups[t]) & (np.arange(n) != t)
+                    peak = float(np.max(breach[others])) if others.any() else 0.0
+                    kinks[t].append(
+                        (float(capacity[t] + sign * peak), float(slope[t]), sign)
+                    )
+        return kinks
+
+    @staticmethod
+    def _custom_connection_kinks(
+        commitments: list, commodity: str, t: int
+    ) -> list[tuple[float, float]]:
+        """In slot ``t``, the kinks of the custom commitments on the commodity's whole connection: each at its baseline, with its up price less its down price as slope."""
+        kinks = []
+        for c in commitments:
+            if not StorageScheduler._is_connection_commitment(c, commodity):
+                continue
+            if getattr(c, "provenance", None) != "custom":
+                continue
+            up = float(c.upwards_deviation_price.iloc[t])
+            down = float(c.downwards_deviation_price.iloc[t])
+            position = float(c.quantity.iloc[t])
+            if up - down > 0 and np.isfinite(position):
+                # A commitment priced one way only is a soft capacity: it costs only beyond its baseline.
+                side = 1 if down == 0 else (-1 if up == 0 else 0)
+                kinks.append((position, up - down, side))
+        return kinks
+
+    def _device_kinks_for(
+        self, d: int, kinks: list[list[tuple[float, ...]]]
+    ) -> list[list[tuple[float, ...]]]:
+        """The connection's kinks as device ``d`` sees them: as given for a device without a stock, without their sides for one with a stock.
+
+        Only used without :attr:`CURVE_DEVICE_VALUES`; with it, the device's own value of energy decides the sides (see :meth:`_device_energy_values`).
+
+        The plan holds a device with a stock at a capacity because it values the energy beyond the price there, so moving back within the capacity costs it that value:
+        for it, a capacity at the plan costs both ways, as the price kink does.
+        A device without a stock, such as a PV panel, stores nothing for later, so curtailing it back within an import capacity gains nothing.
+        """
+        from flexmeasures.data.models.planning.devices import SOC_PARAM_FIELDS
+
+        inventory = getattr(self, "device_inventory", None)
+        has_stock = True
+        if inventory is not None:
+            try:
+                model = inventory.by_index(d).flex_model or {}
+            except IndexError:
+                model = None
+            if model is not None:
+                # Every device gets a stock key, so whether it has a stock is whether its flex-model says anything about one.
+                has_stock = model.get("state_of_charge") is not None or any(
+                    field in model for field in SOC_PARAM_FIELDS
+                )
+        if not has_stock:
+            return kinks
+        return [[kink[:2] for kink in slot] for slot in kinks]
+
+    def _has_stock(self, d: int) -> bool:
+        """Whether device ``d`` has a stock: whether its flex-model says anything about one (every device gets a stock key)."""
+        from flexmeasures.data.models.planning.devices import SOC_PARAM_FIELDS
+
+        inventory = getattr(self, "device_inventory", None)
+        if inventory is None:
+            return True
+        try:
+            model = inventory.by_index(d).flex_model or {}
+        except IndexError:
+            return True
+        return model.get("state_of_charge") is not None or any(
+            field in model for field in SOC_PARAM_FIELDS
+        )
+
+    def _connection_slopes(
+        self,
+        commitments: list,
+        commodity: str,
+        caps: dict[str, np.ndarray],
+        connection_power: np.ndarray,
+        tolerance: float,
+        peak_kinks: list[list[tuple[float, float, int]]] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Per slot, the connection's marginal price just below and just above the given connection power (price per MW).
+
+        It sums, over the commitments on the commodity's whole connection (each slot on its own: the energy prices, breach-priced capacities and custom commitments),
+        the up price of those whose baseline lies below the power, and the down price of the others;
+        a hard capacity right at the power adds :attr:`HARD_KINK_PRICE` beyond it.
+        The window's peak breach is priced across slots, so it is given per slot as ``peak_kinks`` (see :meth:`_peak_breach_kinks`), with the other slots at their plans:
+        each adds its slope beyond its position, so a slot at the window's peak breach pays the peak price for going further.
+        """
+        n = len(connection_power)
+        below = np.zeros(n)
+        above = np.zeros(n)
+        for c in commitments:
+            if not self._is_connection_commitment(c, commodity):
+                continue
+            quantity = np.asarray(c.quantity, dtype=float)[:n]
+            up = np.nan_to_num(np.asarray(c.upwards_deviation_price, dtype=float)[:n])
+            down = np.nan_to_num(
+                np.asarray(c.downwards_deviation_price, dtype=float)[:n]
+            )
+            finite = np.isfinite(quantity)
+            below += np.where(
+                finite, np.where(connection_power > quantity + tolerance, up, down), 0
+            )
+            above += np.where(
+                finite, np.where(connection_power >= quantity - tolerance, up, down), 0
+            )
+        with np.errstate(invalid="ignore"):
+            if "hard max" in caps:
+                above += np.where(
+                    connection_power >= caps["hard max"][:n] - tolerance,
+                    self.HARD_KINK_PRICE,
+                    0,
+                )
+            if "hard min" in caps:
+                below -= np.where(
+                    connection_power <= caps["hard min"][:n] + tolerance,
+                    self.HARD_KINK_PRICE,
+                    0,
+                )
+        for t, kinks in enumerate((peak_kinks or [])[:n]):
+            for position, slope, side in kinks:
+                if side > 0:
+                    # A consumption peak costs above its position: just above it, and just below too once the power is beyond it.
+                    above[t] += (
+                        slope if connection_power[t] >= position - tolerance else 0
+                    )
+                    below[t] += (
+                        slope if connection_power[t] > position + tolerance else 0
+                    )
+                else:
+                    # A production peak costs below its position: just below it, and just above too once the power is beyond it.
+                    below[t] -= (
+                        slope if connection_power[t] <= position + tolerance else 0
+                    )
+                    above[t] -= (
+                        slope if connection_power[t] < position - tolerance else 0
+                    )
+        return below, above
+
+    def _device_energy_values(  # noqa: C901
+        self,
+        d: int,
+        ems_schedule: list[pd.Series],
+        device_constraints: list[pd.DataFrame],
+        initial_stock: list[float],
+        slope_below: np.ndarray,
+        slope_above: np.ndarray,
+        tolerance: float,
+        commitments: list = (),
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Per slot, device ``d``'s marginal value of energy: what it gains per MW it takes beyond its plan, and what it loses per MW it takes less (price per MW).
+
+        A device without a stock (such as a PV panel) stores nothing for later, so its power is worth nothing to it either way, as in the plan's own costs.
+        A device with a stock values energy by the best exchange the plan leaves it:
+        a MW more in slot ``t`` is worth what taking less in another slot ``t'`` saves there (the connection's marginal price just below the plan in ``t'``),
+        and a MW less costs what taking more in another slot costs there (the marginal price just above it),
+        each scaled by the device's efficiencies, and only where the device has room to move that way in ``t'``
+        and its stock (with its group's other devices at their plans) stays within its limits between ``t`` and ``t'``, soft limits counted as hard ones.
+        Keeping the energy to the end of the horizon (or doing without it) is worth nothing, as the plan values no stock beyond its horizon.
+        Where no exchange is open, the device cannot use (or miss) the energy at any price, which counts as :attr:`HARD_KINK_PRICE`.
+        Finally, each value is capped by the connection's own marginal price in slot ``t``, so that the plan stays the device's best choice where nothing deviates.
+
+        These are the device's marginal values with the other devices at their plans (a one-device exchange):
+        where the plan holds a device strictly within its bounds, the value equals the connection's marginal price, as the plan traded them against each other;
+        where it holds it at one of its own bounds, the value may lie anywhere beyond, and only an exchange tells.
+        Not yet counted: soft stock limits as breach-priced exchanges, the storage's losses over time, device-level commitments, and exchanges through other devices.
+        """
+        n = len(ems_schedule[d])
+        p = ems_schedule[d].to_numpy(dtype=float)
+        hard = self.HARD_KINK_PRICE
+        if not self._has_stock(d):
+            zero = np.zeros(n)
+            return np.minimum(zero, slope_above), np.maximum(zero, slope_below)
+
+        dc = device_constraints[d]
+        # The device's own power ranges, without the stock's reachability (an exchange keeps the stock at the end).
+        dmax = dc["derivative max"].astype(float).to_numpy()
+        dmin = dc["derivative min"].astype(float).to_numpy()
+        deq = dc["derivative equals"].astype(float).to_numpy()
+        hi = np.where(np.isnan(dmax), np.inf, dmax)
+        lo = np.where(np.isnan(dmin), -np.inf, dmin)
+        hi = np.where(np.isnan(deq), hi, np.fmin(hi, deq))
+        lo = np.where(np.isnan(deq), lo, np.fmax(lo, deq))
+        modes = dc.attrs.get("operation_modes")
+        can_up = np.zeros(n, dtype=bool)
+        can_down = np.zeros(n, dtype=bool)
+        own_lo = p.copy()
+        own_hi = p.copy()
+        for t in range(n):
+            ranges = self._response_band(
+                float(p[t]),
+                float(lo[t]),
+                float(hi[t]),
+                modes,
+                set(REACTION_DIRECTIONS),
+                tolerance,
+            )
+            own = next(
+                (r for r in ranges if r[0] - tolerance <= p[t] <= r[1] + tolerance),
+                (p[t], p[t]),
+            )
+            can_up[t] = own[1] > p[t] + tolerance
+            can_down[t] = own[0] < p[t] - tolerance
+            own_lo[t], own_hi[t] = own
+
+        # Stock per MW of extra (or less) power: the charging efficiency where it charges, the inverse discharging efficiency where it discharges.
+        eta_up = dc["derivative up efficiency"].astype(float).fillna(1).to_numpy()
+        eta_down = dc["derivative down efficiency"].astype(float).fillna(1).to_numpy()
+        rate_up = np.where(p < -tolerance, 1 / eta_down, eta_up)
+        rate_down = np.where(p > tolerance, eta_up, 1 / eta_down)
+
+        # The planned stock of the device's stock group, its hard limits, and its soft ones (breach-priced stock commitments).
+        group_devices = [d]
+        for devices in (self.stock_groups or {}).values():
+            if d in devices:
+                group_devices = list(devices)
+                break
+        d0 = group_devices[0]
+        dcg = device_constraints[d0]
+        smax = dcg["max"].astype(float).to_numpy()
+        smin = dcg["min"].astype(float).to_numpy()
+        seq = dcg["equals"].astype(float).to_numpy()
+        b_max = np.where(np.isnan(seq), np.where(np.isnan(smax), np.inf, smax), seq)
+        b_min = np.where(np.isnan(seq), np.where(np.isnan(smin), -np.inf, smin), seq)
+        changes = np.zeros(n)
+        for k in group_devices:
+            changes += (
+                device_constraints[k]["stock delta"].astype(float).fillna(0).to_numpy()
+            )
+            changes += self._flow_to_stock_change(
+                ems_schedule[k].to_numpy(dtype=float),
+                device_constraints[k]["derivative up efficiency"]
+                .astype(float)
+                .fillna(1)
+                .to_numpy(),
+                device_constraints[k]["derivative down efficiency"]
+                .astype(float)
+                .fillna(1)
+                .to_numpy(),
+            )
+        stock = np.cumsum(
+            changes
+        )  # at the end of each slot, relative to the initial stock, as the limits are
+        stock_tolerance = max(tolerance, 1e-9)
+        room_above = stock < b_max - stock_tolerance
+        room_below = stock > b_min + stock_tolerance
+        # Per slot, what a unit more stock saves, and a unit less costs, on the soft limits (stock commitments priced per slot):
+        # below a soft minimum, more stock saves its breach price; at or above a soft maximum, more costs its breach price.
+        gain_higher = np.zeros(n)
+        cost_lower = np.zeros(n)
+        soft_limits = (
+            []
+        )  # (quantity, up price, down price) per soft stock commitment, for the piecewise values
+        for c in commitments:
+            if (
+                not isinstance(c, StockCommitment)
+                or getattr(c, "_type", "each") != "each"
+            ):
+                continue
+            devices = c.device if isinstance(c.device, pd.Series) else [c.device]
+            if not any(dev in group_devices for dev in np.atleast_1d(devices)):
+                continue
+            quantity = np.asarray(c.quantity, dtype=float)[:n]
+            up = np.nan_to_num(np.asarray(c.upwards_deviation_price, dtype=float)[:n])
+            down = np.nan_to_num(
+                np.asarray(c.downwards_deviation_price, dtype=float)[:n]
+            )
+            finite = np.isfinite(quantity)
+            # The commitment's cost slope just above and just below the planned stock.
+            right = np.where(stock >= quantity - stock_tolerance, up, down)
+            left = np.where(stock > quantity + stock_tolerance, up, down)
+            gain_higher -= np.where(finite, right, 0)
+            cost_lower -= np.where(finite, left, 0)
+            soft_limits.append((np.where(finite, quantity, np.nan), up, down))
+
+        # Kept for the device's piecewise values (see :meth:`_device_energy_value_kinks`).
+        self._exchange_inputs = getattr(self, "_exchange_inputs", {})
+        self._exchange_inputs[d] = dict(
+            p=p,
+            own_lo=own_lo,
+            own_hi=own_hi,
+            reach_lo=lo,
+            reach_hi=hi,
+            rate_up=rate_up,
+            rate_down=rate_down,
+            room_above=np.where(np.isfinite(b_max), b_max - stock, np.inf),
+            room_below=np.where(np.isfinite(b_min), stock - b_min, np.inf),
+            gain_higher=gain_higher,
+            cost_lower=cost_lower,
+            stock=stock,
+            soft_limits=soft_limits,
+            stock_tolerance=stock_tolerance,
+            slope_below=np.asarray(slope_below, dtype=float),
+            slope_above=np.asarray(slope_above, dtype=float),
+        )
+        value_up = np.full(n, -hard)
+        value_down = np.full(n, hard)
+        for t in range(n):
+            # Later slots: more now keeps the stock higher from t until t' (exclusive), less now keeps it lower.
+            higher_ok = lower_ok = True
+            higher_gain = lower_cost = 0.0
+            for t2 in range(t + 1, n):
+                higher_ok = higher_ok and room_above[t2 - 1]
+                lower_ok = lower_ok and room_below[t2 - 1]
+                higher_gain += gain_higher[t2 - 1]
+                lower_cost += cost_lower[t2 - 1]
+                if not (higher_ok or lower_ok):
+                    break
+                if higher_ok and can_down[t2]:
+                    value_up[t] = max(
+                        value_up[t],
+                        (slope_below[t2] / rate_down[t2] + higher_gain) * rate_up[t],
+                    )
+                if lower_ok and can_up[t2]:
+                    value_down[t] = min(
+                        value_down[t],
+                        (slope_above[t2] / rate_up[t2] + lower_cost) * rate_down[t],
+                    )
+            else:
+                # Keeping the energy to the end of the horizon, or doing without it, is worth only what it does on the soft limits on the way.
+                if higher_ok and room_above[n - 1]:
+                    value_up[t] = max(
+                        value_up[t], (higher_gain + gain_higher[n - 1]) * rate_up[t]
+                    )
+                if lower_ok and room_below[n - 1]:
+                    value_down[t] = min(
+                        value_down[t], (lower_cost + cost_lower[n - 1]) * rate_down[t]
+                    )
+            # Earlier slots: less in t' and more now keeps the stock lower from t' until t (exclusive), and the other way round.
+            higher_ok = lower_ok = True
+            higher_cost = lower_gain = 0.0
+            for t2 in range(t - 1, -1, -1):
+                lower_ok = lower_ok and room_below[t2]
+                higher_ok = higher_ok and room_above[t2]
+                # Less stock between t' and t costs on the soft limits, more saves.
+                higher_cost += cost_lower[t2]
+                lower_gain += gain_higher[t2]
+                if not (higher_ok or lower_ok):
+                    break
+                if lower_ok and can_down[t2]:
+                    value_up[t] = max(
+                        value_up[t],
+                        (slope_below[t2] / rate_down[t2] - higher_cost) * rate_up[t],
+                    )
+                if higher_ok and can_up[t2]:
+                    value_down[t] = min(
+                        value_down[t],
+                        (slope_above[t2] / rate_up[t2] - lower_gain) * rate_down[t],
+                    )
+        # The plan is the device's best choice where nothing deviates: no more is worth more than it costs, no less saves more than it is worth.
+        value_up = np.minimum(value_up, slope_above)
+        value_down = np.maximum(value_down, slope_below)
+        return value_up, value_down
+
+    def _device_energy_value_kinks(  # noqa: C901
+        self, d: int, tolerance: float
+    ) -> list[list[tuple[float, float]]]:
+        """Per slot, where device ``d``'s value of energy drops as it moves further from its plan, as kinks in its own power ``(position, slope)``.
+
+        The value of the first MW is the best exchange the plan leaves it (see :meth:`_device_energy_values`).
+        But each exchange is open only so far: up to what the device can still move the other way in its other slot ``t'``,
+        and up to what its stock can hold (or give) between ``t`` and ``t'`` (hard limits; soft limits are priced, not bounded).
+        Exchanges are filled best first; the exchanges with later slots all keep the stock off its plan from ``t`` onwards, and those with earlier slots up to ``t``,
+        so each family shares the stock's room on nested intervals, and filling best first is optimal.
+        Where the exchanges in use run out, the value drops to the next one, which is a kink of the device's own cost at that power,
+        with the drop in value as its slope (the same form as the kinks of the commitments on its groups, see :meth:`_group_kinks`).
+        Beyond the last exchange, the device cannot use (or miss) the energy at any price, which counts as :attr:`HARD_KINK_PRICE`.
+        A device without a stock values its power at nothing however much it moves, so it gets no kinks.
+
+        Not yet counted: where a soft stock limit is crossed partway, its breach price applies from there; here it applies to the whole exchange or not at all.
+        """
+        inputs = getattr(self, "_exchange_inputs", {}).get(d)
+        if inputs is None:
+            return None
+        p = inputs["p"]
+        n = len(p)
+        rate_up, rate_down = inputs["rate_up"], inputs["rate_down"]
+        gain_higher, cost_lower = inputs["gain_higher"], inputs["cost_lower"]
+        slope_below, slope_above = inputs["slope_below"], inputs["slope_above"]
+        room_up_t2 = (
+            inputs["own_hi"] - p
+        )  # what the device can still take more in a slot
+        room_down_t2 = p - inputs["own_lo"]  # what it can still take less
+        # Per direction, the prices and rooms of the other slots, and the running sums of the soft limits' gains, so each slot's exchanges are a few array operations.
+        slots = np.arange(n)
+        other_price = {
+            1: slope_below
+            / rate_down,  # taking less in t' saves its marginal price below, per unit of stock
+            -1: slope_above
+            / rate_up,  # taking more in t' costs its marginal price above
+        }
+        other_room = {1: room_down_t2 * rate_down, -1: room_up_t2 * rate_up}
+        later_gains = {
+            1: np.concatenate([[0.0], np.cumsum(gain_higher)]),
+            -1: np.concatenate([[0.0], np.cumsum(cost_lower)]),
+        }
+        earlier_gains = {
+            1: np.concatenate([[0.0], np.cumsum(cost_lower)]),
+            -1: np.concatenate([[0.0], np.cumsum(gain_higher)]),
+        }
+
+        def exchanges_for(direction: int):
+            def build(t: int) -> list:
+                """The exchanges open to moving ``direction`` in ``t``, best first: (value, what the other slot allows in MW at t, the stock interval, which stock room it uses).
+
+                Moving up in t (more now) raises the stock from t until a later t', or lowers it from an earlier t' until t; moving down the other way round.
+                """
+                rate_t = rate_up[t] if direction == 1 else rate_down[t]
+                later = slots[t + 1 :]
+                later_gain = later_gains[direction][later] - later_gains[direction][t]
+                earlier = slots[:t]
+                earlier_gain = (
+                    earlier_gains[direction][t] - earlier_gains[direction][earlier]
+                )
+                values = np.concatenate(
+                    [
+                        (other_price[direction][later] + later_gain) * rate_t,
+                        (other_price[direction][earlier] - earlier_gain) * rate_t,
+                        # Keeping the energy to the end of the horizon (or doing without it).
+                        [
+                            (later_gains[direction][n] - later_gains[direction][t])
+                            * rate_t
+                        ],
+                    ]
+                )
+                caps = np.concatenate(
+                    [
+                        other_room[direction][later] / rate_t,
+                        other_room[direction][earlier] / rate_t,
+                        [np.inf],
+                    ]
+                )
+                later_room = "above" if direction == 1 else "below"
+                earlier_room = "below" if direction == 1 else "above"
+                intervals = (
+                    [(t, int(t2)) for t2 in later]
+                    + [(int(t2), t) for t2 in earlier]
+                    + [(t, n)]
+                )
+                rooms = (
+                    [later_room] * len(later)
+                    + [earlier_room] * len(earlier)
+                    + [later_room]
+                )
+                # Best first: the highest value for taking more, the lowest loss for taking less.
+                order = np.argsort(-values * direction, kind="stable")
+                return [
+                    (float(values[k]), float(caps[k]), intervals[k], rooms[k])
+                    for k in order
+                    if caps[k] > tolerance
+                ]
+
+            return build
+
+        exchange_table = {1: exchanges_for(1), -1: exchanges_for(-1)}
+
+        kinks_per_slot = []
+        for t in range(n):
+            kinks = []
+            for direction in (1, -1):
+                # The exchanges open to moving ``direction`` in t: (value, what the other slot allows in MW at t, the stock interval, which stock room it uses).
+                # Moving up in t (more now) raises the stock from t until a later t', or lowers it from an earlier t' until t; moving down the other way round.
+                rate_t = rate_up[t] if direction == 1 else rate_down[t]
+                if inputs.get("soft_limits"):
+                    steps = self._fill_exchanges_with_soft_limits(
+                        inputs, t, direction, rate_t, tolerance
+                    )
+                else:
+                    steps = self._fill_exchanges(
+                        inputs,
+                        t,
+                        direction,
+                        rate_t,
+                        exchange_table[direction](t),
+                        tolerance,
+                    )
+                # The plan is the device's best choice where nothing deviates (see :meth:`_device_energy_values`).
+                # Only kinks within the device's reach matter: beyond its power limits it cannot move anyway.
+                reach = (
+                    inputs["reach_hi"][t] if direction == 1 else inputs["reach_lo"][t]
+                )
+                cap_value = slope_above[t] if direction == 1 else slope_below[t]
+                position = p[t]
+                previous = None
+                for width, value in steps:
+                    value = (
+                        min(value, cap_value)
+                        if direction == 1
+                        else max(value, cap_value)
+                    )
+                    if previous is not None and abs(value - previous) > 1e-12:
+                        kinks.append((position, abs(previous - value)))
+                    previous = value
+                    position = position + direction * width
+                    if (
+                        not np.isfinite(position)
+                        or direction * (position - reach) >= -tolerance
+                    ):
+                        break
+            kinks_per_slot.append(kinks)
+        return kinks_per_slot
+
+    def _fill_exchanges(
+        self,
+        inputs: dict,
+        t: int,
+        direction: int,
+        rate_t: float,
+        exchanges: list,
+        tolerance: float,
+    ) -> list[tuple[float, float]]:
+        """Fill the exchanges open to a device in slot ``t`` best first, as steps ``(width in MW at t, value)`` (see :meth:`_device_energy_value_kinks`).
+
+        Each exchange keeps one value however far it goes, as no soft stock limit bends it.
+        """
+        p = inputs["p"]
+        rooms = {
+            "above": inputs["room_above"].astype(float).copy(),
+            "below": inputs["room_below"].astype(float).copy(),
+        }
+        span = (
+            inputs["reach_hi"][t] - p[t]
+            if direction == 1
+            else p[t] - inputs["reach_lo"][t]
+        )
+        steps: list[tuple[float, float]] = []
+        filled = 0.0
+        # The exchanges with later slots all move the stock in slot t, and those with earlier slots all in slot t - 1:
+        # once the stock has no room left there, none of that family fits any more.
+        blocked = set()
+        for value, cap, (start, stop), room in exchanges:
+            if filled >= span - tolerance:
+                return steps
+            family = (room, start == t)
+            if family in blocked:
+                continue
+            common = t if start == t else t - 1
+            if rooms[room][common] <= tolerance * rate_t:
+                blocked.add(family)
+                continue
+            stock_room = rooms[room][start:stop]
+            fits = float(np.min(stock_room)) / rate_t if len(stock_room) else np.inf
+            width = min(cap, max(fits, 0.0))
+            if width <= tolerance:
+                continue
+            if np.isfinite(width):
+                rooms[room][start:stop] -= width * rate_t
+            steps.append((width, value))
+            filled += width
+            if not np.isfinite(width):
+                return steps
+        steps.append((np.inf, -self.HARD_KINK_PRICE * direction))
+        return steps
+
+    def _fill_exchanges_with_soft_limits(  # noqa: C901
+        self,
+        inputs: dict,
+        t: int,
+        direction: int,
+        rate_t: float,
+        tolerance: float,
+    ) -> list[tuple[float, float]]:
+        """Fill the exchanges open to a device in slot ``t`` best first, as steps ``(width in MW at t, value)``, where soft stock limits bend their values.
+
+        An exchange moves the stock off its plan on an interval of slots, and a soft stock limit on one of those slots
+        prices the stock from where it is crossed on (its breach price), not for the whole exchange or not at all.
+        So an exchange's value depends on how far the stock has moved already, on each slot of its interval:
+        the exchanges are filled in small steps, each up to the next point where some value changes
+        (an exchange's own room, the stock's room, or a soft limit crossed on some slot), always taking the best at that point.
+        The soft limits' costs are convex in the stock, so values only worsen as the stock moves further, and best first stays optimal.
+        """
+        p = inputs["p"]
+        n = len(p)
+        hard = self.HARD_KINK_PRICE
+        rate_up, rate_down = inputs["rate_up"], inputs["rate_down"]
+        slope_below, slope_above = inputs["slope_below"], inputs["slope_above"]
+        stock = inputs["stock"]
+        stock_tolerance = inputs["stock_tolerance"]
+        soft_limits = inputs["soft_limits"]
+        room_up_t2 = inputs["own_hi"] - p
+        room_down_t2 = p - inputs["own_lo"]
+        # How far the stock has moved off its plan, per slot, upwards ("above") and downwards ("below").
+        shift = {"above": np.zeros(n), "below": np.zeros(n)}
+        rooms = {
+            "above": inputs["room_above"].astype(float),
+            "below": inputs["room_below"].astype(float),
+        }
+
+        def soft_slopes(room: str) -> tuple[np.ndarray, np.ndarray]:
+            """Per slot, what moving the stock one unit further (up for "above", down for "below") gains, and how far it can move before that changes."""
+            gain = np.zeros(n)
+            reach = np.full(n, np.inf)
+            for quantity, up, down in soft_limits:
+                finite = np.isfinite(quantity)
+                if room == "above":
+                    level = stock + shift["above"]
+                    beyond = level >= quantity - stock_tolerance
+                    gain -= np.where(finite, np.where(beyond, up, down), 0)
+                    distance = np.where(finite & ~beyond, quantity - level, np.inf)
+                else:
+                    level = stock - shift["below"]
+                    beyond = level > quantity + stock_tolerance
+                    # Moving the stock down costs the left slope, which counts as a negative gain for the "below" values (see :meth:`_device_energy_values`).
+                    gain -= np.where(finite, np.where(beyond, up, down), 0)
+                    distance = np.where(finite & beyond, level - quantity, np.inf)
+                reach = np.minimum(
+                    reach, np.where(distance > stock_tolerance, distance, np.inf)
+                )
+            return gain, reach
+
+        # The exchanges, as arrays: with a later slot t' (the stock moves on t..t'-1), or an earlier one (on t'..t-1), and keeping it to the end (on t..n-1).
+        later = np.arange(t + 1, n)
+        earlier = np.arange(0, t)
+        later_room = "above" if direction == 1 else "below"
+        earlier_room = "below" if direction == 1 else "above"
+        if direction == 1:
+            other_price = slope_below / rate_down
+            other_room = room_down_t2 * rate_down
+        else:
+            other_price = slope_above / rate_up
+            other_room = room_up_t2 * rate_up
+        base = (
+            np.concatenate([other_price[later], other_price[earlier], [0.0]]) * rate_t
+        )
+        cap = np.concatenate(
+            [other_room[later] / rate_t, other_room[earlier] / rate_t, [np.inf]]
+        )
+        is_later = np.concatenate(
+            [np.ones(len(later), bool), np.zeros(len(earlier), bool), [True]]
+        )
+        # Each later interval starts at t and ends before ``end``; each earlier one starts at ``begin`` and ends at t - 1.
+        end = np.concatenate([later, np.full(len(earlier), t), [n]])
+        begin = np.concatenate([np.full(len(later), t), earlier, [t]])
+        sign = np.where(is_later, 1.0, -1.0)
+
+        def interval_sums(values: np.ndarray) -> np.ndarray:
+            """Per exchange, the sum of ``values`` over its interval."""
+            running = np.concatenate([[0.0], np.cumsum(values)])
+            return running[end] - running[begin]
+
+        def interval_minima(values: np.ndarray) -> np.ndarray:
+            """Per exchange, the minimum of ``values`` over its interval (inf for an empty one): running minima from t onwards, and from t - 1 backwards."""
+            forward = np.minimum.accumulate(values[t:]) if t < n else np.array([])
+            backward = (
+                np.minimum.accumulate(values[:t][::-1])[::-1] if t > 0 else np.array([])
+            )
+            result = np.full(len(base), np.inf)
+            has_later = is_later & (end > t)
+            result[has_later] = forward[end[has_later] - t - 1]
+            result[~is_later] = backward[begin[~is_later]]
+            return result
+
+        span = (
+            inputs["reach_hi"][t] - p[t]
+            if direction == 1
+            else p[t] - inputs["reach_lo"][t]
+        )
+        steps: list[tuple[float, float]] = []
+        filled = 0.0
+        # Each round exhausts an exchange, fills the stock somewhere, or crosses a soft limit somewhere, so this bounds the rounds.
+        for _ in range(len(base) + 2 * n * (len(soft_limits) + 1) + 2):
+            if filled >= span - tolerance:
+                break
+            values = np.empty(len(base))
+            room_left = np.empty(len(base))
+            soft_reach = np.empty(len(base))
+            for room, family in ((later_room, is_later), (earlier_room, ~is_later)):
+                gain, reach = soft_slopes(room)
+                values[family] = (
+                    base[family] + sign[family] * interval_sums(gain)[family] * rate_t
+                )
+                room_left[family] = interval_minima(rooms[room] - shift[room])[family]
+                soft_reach[family] = interval_minima(reach)[family]
+            open_ = (cap > tolerance) & (room_left > stock_tolerance)
+            if not open_.any():
+                steps.append((np.inf, -hard * direction))
+                return steps
+            candidates = np.flatnonzero(open_)
+            e = candidates[np.argmax(direction * values[candidates])]
+            value = float(values[e])
+            width = min(cap[e], room_left[e] / rate_t, soft_reach[e] / rate_t)
+            width = min(width, span - filled + tolerance)
+            if not np.isfinite(width):
+                steps.append((np.inf, value))
+                return steps
+            room = later_room if is_later[e] else earlier_room
+            shift[room][begin[e] : end[e]] += width * rate_t
+            cap[e] -= width
+            if steps and abs(steps[-1][1] - value) <= 1e-12:
+                steps[-1] = (steps[-1][0] + width, value)
+            else:
+                steps.append((width, value))
+            filled += width
+        return steps
+
+    @staticmethod
+    def _is_connection_commitment(c, commodity: str) -> bool:
+        """Whether a flow commitment binds the commodity's whole connection, each slot on its own (not the window's peak)."""
+        return (
+            isinstance(c, FlowCommitment)
+            and getattr(c, "_type", "each") == "each"
+            and StorageScheduler._device_group_labels(c) == {commodity}
+        )
+
+    @staticmethod
+    def _is_group_commitment(c) -> bool:
+        """Whether a commitment is scoped to a group by the flex-model's ``group`` field, rather than binding a commodity's whole connection.
+
+        A group may hold every device of its commodity (a feeder with all the site's devices behind it), so membership alone does not tell a group from the connection.
+        """
+        return any(
+            str(label).startswith("group:")
+            for label in StorageScheduler._device_group_labels(c)
+        )
+
+    def _member_sensor(self, k: int, sensors: list):
+        """The power sensor of a group's member ``k``: a scheduled device's own, or the sensor an inflexible member's flex-model entry references."""
+        if k < len(sensors):
+            return sensors[k]
+        device = self.device_inventory.by_index(k)
+        if device.power_sensor is not None:
+            return device.power_sensor
+        reference = device.sensor_reference
+        return reference.get("sensor") if isinstance(reference, dict) else reference
+
+    def _is_group_constraint(self, g: int) -> bool:
+        """Whether EMS constraint ``g`` is a group's power capacity, rather than a commodity's whole connection: groups are labelled ``asset:<id>`` or ``sensor:<id>``."""
+        labels = getattr(self, "ems_constraint_group_labels", None) or []
+        return g < len(labels) and str(labels[g]).startswith(("asset:", "sensor:"))
+
+    @staticmethod
+    def _device_group_labels(c) -> set:
+        """The labels of a commitment's device groups: the commodity for a commitment on a whole connection, ``group:...`` for a group, ``scoped-commitment-...`` for a scoped one."""
+        if isinstance(c.device_group, pd.Series):
+            return set(c.device_group.dropna().values)
+        return {c.device_group}
+
+    def _group_kinks(
+        self,
+        d: int,
+        ems_schedule: list[pd.Series],
+        ems_constraints: list[pd.DataFrame],
+        commitments: list,
+        full_sets: list[set[int]],
+        n: int,
+        commodity_to_devices_keys=(),
+    ) -> tuple[list[list[tuple[float, float]]], np.ndarray, np.ndarray]:
+        """Per slot, the kinks of the commitments on groups of devices that device ``d`` belongs to, in its own power, and the room the groups' hard capacities leave it.
+
+        A group's flow moves only with the device itself (the other devices are taken to keep their plans), so a kink of the group's flow at ``q``
+        lies at ``q - (planned group flow - p)`` in the device's power, with the commitment's up price less its down price as its slope:
+        a soft intermediate constraint (a group's consumption or production capacity, at its breach price),
+        or a custom commitment scoped to some devices (``sensors`` or ``group``).
+        A group's hard power capacity bounds the device's power to what keeps the group's flow within it.
+
+        :returns: The kinks per slot, and the lowest and highest power the hard group capacities leave the device per slot (MW, -inf and inf where none applies).
+        """
+        p = ems_schedule[d].to_numpy(dtype=float)
+
+        def planned(devices) -> np.ndarray:
+            return sum(
+                (
+                    ems_schedule[k].to_numpy(dtype=float)
+                    for k in devices
+                    if k < len(ems_schedule)
+                ),
+                np.zeros(n),
+            )
+
+        kinks: list[list[tuple[float, float]]] = [[] for _ in range(n)]
+        for c in commitments:
+            if (
+                not isinstance(c, FlowCommitment)
+                or getattr(c, "_type", "each") != "each"
+            ):
+                continue
+            if self._device_group_labels(c) <= set(commodity_to_devices_keys):
+                continue  # a commitment on a whole connection (see :meth:`_kink_slopes`)
+            for t in range(n):
+                devices = c.device.iloc[t]
+                devices = (
+                    set(devices)
+                    if isinstance(devices, (list, tuple, set))
+                    else {devices}
+                )
+                if d not in devices or (
+                    not self._is_group_commitment(c)
+                    and any(devices >= full for full in full_sets)
+                ):
+                    continue
+                slope = float(c.upwards_deviation_price.iloc[t]) - float(
+                    c.downwards_deviation_price.iloc[t]
+                )
+                position = float(c.quantity.iloc[t])
+                if slope > 0 and np.isfinite(position):
+                    others = float(planned(devices)[t]) - p[t]
+                    label = next(iter(self._device_group_labels(c)), None)
+                    kinks[t].append((position - others, slope, label))
+
+        low = np.full(n, -np.inf)
+        high = np.full(n, np.inf)
+        for g, group_devices in enumerate(self.ems_constraint_groups or []):
+            group_devices = set(group_devices)
+            if d not in group_devices or not self._is_group_constraint(g):
+                continue
+            others = planned(group_devices) - p
+            cap_max = ems_constraints[g]["derivative max"].astype(float).to_numpy()
+            cap_min = ems_constraints[g]["derivative min"].astype(float).to_numpy()
+            high = np.fmin(high, np.where(np.isnan(cap_max), np.inf, cap_max - others))
+            low = np.fmax(low, np.where(np.isnan(cap_min), -np.inf, cap_min - others))
+        return kinks, low, high
+
+    def _group_limits(
+        self,
+        d: int,
+        sensors: list,
+        ems_schedule: list[pd.Series],
+        ems_constraints: list[pd.DataFrame],
+        commitments: list,
+        n: int,
+    ) -> list[list[dict]]:
+        """Per slot, the groups of devices that device ``d`` belongs to, each with its own reference and the range its flow may deviate within.
+
+        Served next to the device's curve, so a client keeps each group within its limits as the devices react, whatever the group's other devices do:
+        the reference is the group's planned flow, and the range runs from its lower to its upper limit, each less the reference (MW; infinite where there is none).
+        The limits are the group's hard ``power-capacity`` and its breach-priced ``consumption-capacity`` and ``production-capacity``;
+        a breach-priced limit the plan already crosses is no limit to react to, so it is left out on that side.
+        The members are the sensors of the group's devices, so the client can tell which devices' moves count towards the group.
+        """
+        p_all = [s_.to_numpy(dtype=float) for s_ in ems_schedule]
+        labels = getattr(self, "ems_constraint_group_labels", None) or []
+        result: list[list[dict]] = [[] for _ in range(n)]
+        for g, group_devices in enumerate(self.ems_constraint_groups or []):
+            group_devices = set(group_devices)
+            if d not in group_devices or not self._is_group_constraint(g):
+                continue
+            label = labels[g] if g < len(labels) else str(g)
+            members = [k for k in sorted(group_devices) if k < len(p_all)]
+            planned = sum((p_all[k] for k in members), np.zeros(n))
+            cap_max = ems_constraints[g]["derivative max"].astype(float).to_numpy()
+            cap_min = ems_constraints[g]["derivative min"].astype(float).to_numpy()
+            high = np.where(np.isnan(cap_max), np.inf, cap_max)
+            low = np.where(np.isnan(cap_min), -np.inf, cap_min)
+            hard_high, hard_low = high.copy(), low.copy()
+            for c in commitments:
+                if (
+                    not isinstance(c, FlowCommitment)
+                    or getattr(c, "_type", "each") != "each"
+                    or self._device_group_labels(c) != {f"group:{label}"}
+                ):
+                    continue
+                position = c.quantity.to_numpy(dtype=float)
+                up = c.upwards_deviation_price.to_numpy(dtype=float)
+                down = c.downwards_deviation_price.to_numpy(dtype=float)
+                for t in range(n):
+                    if not np.isfinite(position[t]):
+                        continue
+                    if down[t] == 0 and up[t] > 0 and planned[t] <= position[t]:
+                        high[t] = min(high[t], position[t])
+                    elif up[t] == 0 and down[t] < 0 and planned[t] >= position[t]:
+                        low[t] = max(low[t], position[t])
+            for t in range(n):
+                group = {
+                    "group": label,
+                    "members": [self._member_sensor(k, sensors) for k in members],
+                    "reference": float(planned[t]),
+                    "range": (
+                        float(min(low[t] - planned[t], 0.0)),
+                        float(max(high[t] - planned[t], 0.0)),
+                    ),
+                }
+                if high[t] < hard_high[t] or low[t] > hard_low[t]:
+                    # A breach-priced limit narrows the range: the hard range is served next to it,
+                    # and a curve of how far the group pays to go past its breach-priced limit is added once all devices' curves are known (see :meth:`_group_curves`).
+                    group["hard-range"] = (
+                        float(min(hard_low[t] - planned[t], 0.0)),
+                        float(max(hard_high[t] - planned[t], 0.0)),
+                    )
+                result[t].append(group)
+        return result
+
     def _device_band_ranges(
         self,
         d: int,
@@ -4101,12 +5612,11 @@ class StorageScheduler(MetaStorageScheduler):
         initial_stock: list[float],
         directions: set[str],
         tolerance: float,
-    ) -> tuple[list[list[tuple[float, float]]], list[list[tuple[float, float]]]]:
-        """Per slot, all the ranges device ``d`` may move within, with and without the stock narrowing.
+    ) -> list[list[tuple[float, float]]]:
+        """Per slot, all the ranges device ``d`` may move within.
 
-        Both start from the device's own bounds, cut to its reaction directions and split by its operation modes (see :meth:`_response_band`);
-        the first list is also narrowed so that the stock constraints stay reachable (see :meth:`_stock_reachability_band`),
-        the second says how far the device could reach regardless of its stock.
+        They start from the device's own bounds, cut to its reaction directions and split by its operation modes (see :meth:`_response_band`),
+        and are narrowed so that the stock constraints stay reachable (see :meth:`_stock_reachability_band`).
         """
         p = ems_schedule[d].to_numpy(dtype=float)
         dc = device_constraints[d]
@@ -4119,10 +5629,6 @@ class StorageScheduler(MetaStorageScheduler):
         lo = np.where(np.isnan(dmin), -np.inf, dmin)
         hi = np.where(np.isnan(deq), hi, np.fmin(hi, deq))
         lo = np.where(np.isnan(deq), lo, np.fmax(lo, deq))
-        # Guarantee the planned power lies within the bounds, despite numerical noise.
-        hi_reach = np.fmax(hi, p)
-        lo_reach = np.fmin(lo, p)
-
         # Stock reachability under a one-slot deviation, with the device's own bounds as its re-planning room.
         lo_s, hi_s = self._stock_reachability_band(
             d, ems_schedule, device_constraints, initial_stock, lo, hi
@@ -4132,22 +5638,75 @@ class StorageScheduler(MetaStorageScheduler):
 
         modes = dc.attrs.get("operation_modes")
 
-        def ranges(
-            lower: np.ndarray, upper: np.ndarray
-        ) -> list[list[tuple[float, float]]]:
-            return [
-                self._response_band(
-                    float(p[t]),
-                    float(lower[t]),
-                    float(upper[t]),
-                    modes,
-                    directions,
-                    tolerance,
-                )
-                for t in range(len(p))
-            ]
+        return [
+            self._response_band(
+                float(p[t]),
+                float(lo[t]),
+                float(hi[t]),
+                modes,
+                directions,
+                tolerance,
+            )
+            for t in range(len(p))
+        ]
 
-        return ranges(lo, hi), ranges(lo_reach, hi_reach)
+    def _site_capacities(
+        self,
+        commodity_to_devices: dict[str, list[int]],
+        ems_constraints: list[pd.DataFrame],
+        commitments: list,
+        num_devices: int,
+        n: int,
+    ) -> dict[str, dict[str, np.ndarray]]:
+        """Per commodity and slot, the site capacities: hard ones from the EMS constraints, and soft (breach-priced) ones from the breach commitments.
+
+        Each commodity maps to the arrays ``"hard max"``, ``"hard min"``, ``"soft max"`` and ``"soft min"`` (MW, consumption positive),
+        NaN where there is no such capacity, or where breaching a soft one costs nothing.
+        """
+        # Per-commodity soft site capacities, as embedded in the breach commitments, NaN where breaching them costs nothing.
+        soft_consumption_capacities = {}
+        soft_production_capacities = {}
+        for c in commitments:
+            name = getattr(c, "name", None)
+            if isinstance(name, str) and name.endswith(" all consumption breaches"):
+                commodity = name[: -len(" all consumption breaches")]
+                quantity = np.asarray(c.quantity, dtype=float)[:n]
+                price = np.asarray(c.upwards_deviation_price, dtype=float)[:n]
+                soft_consumption_capacities[commodity] = np.where(
+                    price > 0, quantity, np.nan
+                )
+            elif isinstance(name, str) and name.endswith(" all production breaches"):
+                commodity = name[: -len(" all production breaches")]
+                quantity = np.asarray(c.quantity, dtype=float)[:n]
+                price = np.asarray(c.downwards_deviation_price, dtype=float)[:n]
+                soft_production_capacities[commodity] = np.where(
+                    price < 0, quantity, np.nan
+                )
+
+        ems_constraint_groups = self.ems_constraint_groups or []
+        capacities = {}
+        for commodity, devices in commodity_to_devices.items():
+            device_set = {k for k in devices if k < num_devices}
+            hard_max = np.full(n, np.nan)
+            hard_min = np.full(n, np.nan)
+            for g, group_devices in enumerate(ems_constraint_groups):
+                # The site capacity of a commodity constrains the group of all its devices.
+                if set(group_devices) != device_set:
+                    continue
+                hard_max = ems_constraints[g]["derivative max"].astype(float).to_numpy()
+                hard_min = ems_constraints[g]["derivative min"].astype(float).to_numpy()
+                break
+            capacities[commodity] = {
+                "hard max": hard_max,
+                "hard min": hard_min,
+                "soft max": soft_consumption_capacities.get(
+                    commodity, np.full(n, np.nan)
+                ),
+                "soft min": soft_production_capacities.get(
+                    commodity, np.full(n, np.nan)
+                ),
+            }
+        return capacities
 
     def _intended_connection_power(
         self,
@@ -4178,26 +5737,9 @@ class StorageScheduler(MetaStorageScheduler):
         # Per-commodity energy prices, as embedded in the net-energy commitments.
         consumption_prices = {}
         production_prices = {}
-        # Per-commodity soft site capacities, as embedded in the breach commitments, NaN where breaching them costs nothing.
-        soft_consumption_capacities = {}
-        soft_production_capacities = {}
         for c in commitments:
             name = getattr(c, "name", None)
-            if isinstance(name, str) and name.endswith(" all consumption breaches"):
-                commodity = name[: -len(" all consumption breaches")]
-                quantity = np.asarray(c.quantity, dtype=float)[:n]
-                price = np.asarray(c.upwards_deviation_price, dtype=float)[:n]
-                soft_consumption_capacities[commodity] = np.where(
-                    price > 0, quantity, np.nan
-                )
-            elif isinstance(name, str) and name.endswith(" all production breaches"):
-                commodity = name[: -len(" all production breaches")]
-                quantity = np.asarray(c.quantity, dtype=float)[:n]
-                price = np.asarray(c.downwards_deviation_price, dtype=float)[:n]
-                soft_production_capacities[commodity] = np.where(
-                    price < 0, quantity, np.nan
-                )
-            elif isinstance(name, str) and name.endswith(" net energy"):
+            if isinstance(name, str) and name.endswith(" net energy"):
                 commodity = name[: -len(" net energy")]
                 consumption_prices[commodity] = np.asarray(
                     c.upwards_deviation_price, dtype=float
@@ -4206,8 +5748,10 @@ class StorageScheduler(MetaStorageScheduler):
                     c.downwards_deviation_price, dtype=float
                 )[:n]
 
+        site_capacities = self._site_capacities(
+            commodity_to_devices, ems_constraints, commitments, len(ems_schedule), n
+        )
         peak_breaches = self._peak_breach_capacities(commitments, n)
-        ems_constraint_groups = self.ems_constraint_groups or []
         price_kink_by_commodity = {}
         capacity_kink_by_commodity = {}
         for commodity, devices in commodity_to_devices.items():
@@ -4225,8 +5769,9 @@ class StorageScheduler(MetaStorageScheduler):
                 price_kink[production_cheaper | (down <= 0)] = 0.0
 
             # A soft capacity is a kink where the plan sits at it. Beyond it (a planned breach) the cost is linear, so no kink there.
-            soft_max = soft_consumption_capacities.get(commodity, np.full(n, np.nan))
-            soft_min = soft_production_capacities.get(commodity, np.full(n, np.nan))
+            capacities = site_capacities[commodity]
+            soft_max = capacities["soft max"]
+            soft_min = capacities["soft min"]
             with np.errstate(invalid="ignore"):
                 at_soft_max = ~np.isnan(soft_max) & (
                     np.abs(net - soft_max) <= tolerance
@@ -4243,17 +5788,13 @@ class StorageScheduler(MetaStorageScheduler):
             )
             capacity_kink[at_peak] = net[at_peak]
 
-            for g, group_devices in enumerate(ems_constraint_groups):
-                if set(group_devices) != device_set:
-                    continue
-                emax = ems_constraints[g]["derivative max"].astype(float).to_numpy()
-                emin = ems_constraints[g]["derivative min"].astype(float).to_numpy()
-                with np.errstate(invalid="ignore"):
-                    binding_max = ~np.isnan(emax) & (net >= emax - tolerance)
-                    binding_min = ~np.isnan(emin) & (net <= emin + tolerance)
-                capacity_kink[binding_max] = emax[binding_max]
-                capacity_kink[binding_min] = emin[binding_min]
-                break
+            emax = capacities["hard max"]
+            emin = capacities["hard min"]
+            with np.errstate(invalid="ignore"):
+                binding_max = ~np.isnan(emax) & (net >= emax - tolerance)
+                binding_min = ~np.isnan(emin) & (net <= emin + tolerance)
+            capacity_kink[binding_max] = emax[binding_max]
+            capacity_kink[binding_min] = emin[binding_min]
             price_kink_by_commodity[commodity] = price_kink
             capacity_kink_by_commodity[commodity] = capacity_kink
         return price_kink_by_commodity, capacity_kink_by_commodity
@@ -4360,38 +5901,39 @@ class StorageScheduler(MetaStorageScheduler):
     ) -> list[dict]:
         """Compute the per-slot reaction rule of each flexible device that set ``react``, see :ref:`reaction_rules`.
 
-        The client applies ``setpoint = clip(p - react * (m_uncontrolled - reference), band)`` per slot,
-        where ``p`` is the planned power and ``m_uncontrolled`` the measured uncontrolled power at the connection.
+        Per slot, the client takes the setpoint the device's response curve gives for the deviation ``dev = m_uncontrolled - reference``,
+        where ``m_uncontrolled`` is the measured uncontrolled power at the connection.
 
         Per flexible device and slot, this returns:
 
         - ``p``: the planned power (MW, consumption positive), the schedule itself;
-        - ``react``: the share of the deviation from the balance point (``m_uncontrolled - reference``) the device absorbs, 1 where the price kink is within the device's reach, 0 otherwise.
-          The kink is within reach when the plan sits on a kink (see :meth:`_intended_connection_power`),
-          the device could reach the power that balances the connection at it (regardless of its stock),
-          and its band (see below) is more than a single point.
+        - ``react``: 1 where the device reacts, 0 otherwise (deprecated, as is ``band``; the API derives both from the curve).
+          On the kink, the device reacts wherever it has room to move; off the kink, where its curve is not flat.
+          The intended power is the capacity where a capacity binds (hard, or breach-priced and met), the planned connection power at the window's traded peak breach, else the price kink (see :meth:`_intended_connection_power`),
+          the same for every reacting device, whatever it could reach itself.
           The plan is at the kink when its connection power equals the intended power (within the float tolerance),
           when it misses the kink only because of the device's operation modes (see :meth:`_mode_shaped_miss`), or when a capacity binds (hard, or breach-priced and met, or breached at the window's traded peak breach, see :meth:`_intended_connection_power`);
           otherwise it is off the kink.
-          A capacity kink out of the device's reach falls back to the price kink, where there is one.
           Shares in between are reserved for a later version.
           Reacting devices form a chain in flex-model order, each absorbing what the devices before it could not; the client walks that chain.
           A device whose reaction time exceeds the scheduling resolution gets 0;
-        - ``reference``: the uncontrolled power the plan is balanced against.
-          Normally the uncontrolled forecast the plan assumed: the inflexible device forecasts of the commodity, without any flexible device's plan.
+        - ``reference``: the uncontrolled power the plan is balanced against, uncontrolled as the client sees it:
+          everything at the connection but the devices that get reaction rules, whose power the client subtracts from the meter.
+          Normally the power the plan assumed for it: the inflexible device forecasts of the commodity, plus the plans of the flexible devices that did not set ``react``,
+          so that such a device deviating from its plan counts as a deviation, while following its plan does not.
           Only where the device's operation modes keep the plan from balancing the connection exactly (see :meth:`_mode_shaped_miss`),
-          it is the intended connection power minus the planned power of the reacting devices, i.e. the forecast shifted by the plan's miss:
+          it is the intended connection power minus the planned power of the devices that set ``react``, i.e. that reference shifted by the plan's miss:
           where the plan holds the connection at zero, the negative of the planned device power, and where a capacity binds, the capacity minus it;
         - ``band``: where the device reacts, every range the plan leaves feasible (see :meth:`_device_band_ranges`):
           the device's operation modes cut to its own limits, each narrowed by state-of-charge reachability under hard and soft limits alike,
           and dropped when reachability empties it.
-          Off the kink, the band only keeps the kink's side of the plan (the ranges at or above ``p`` where the connection power is above the intended power, at or below ``p`` where it is below),
-          so the device absorbs deviations that would push the connection across the kink, and follows the plan against deviations that push it further away;
-          where that leaves a single point, such as at the device's power limit, the device gets react 0.
-          Whether and when the device changes mode is the controller's policy;
-          a reacting device rounds a value that falls in a hole to the edge on the side of its current mode,
-          which at the start of a slot is the plan's range, so the house as forecast returns the plan.
-          A device with react 0 gets the single range (p, p).
+          The band is the device's feasibility only; where the device moves is up to its curve.
+          A device with react 0 gets the single range (p, p);
+        - ``curve``: the device's response curve, as breakpoints ``(deviations, setpoints)`` (see :meth:`_response_curve`),
+          or None where the device has no room to move; a flat curve is kept, and served flat.
+          The curve alone says whether and how far the device moves off the kink:
+          it knows every kink of the connection's cost (the price kink, site capacities, custom commitments), so it is not gated on any of them;
+        - ``groups``: the groups the device belongs to, served next to its curve (see :meth:`_group_limits`).
 
         All values are in MW (consumption positive).
         Range sides are finite, since the scheduler requires a power capacity for every device.
@@ -4416,23 +5958,13 @@ class StorageScheduler(MetaStorageScheduler):
             for d in range(num_flexible)
         }
 
-        # The uncontrolled forecast per commodity: the inflexible devices' forecasts, without any flexible device's plan.
-        forecasts = {}
-        for commodity, devices in commodity_to_devices.items():
-            forecast = np.zeros(n)
-            for k in devices:
-                if num_flexible <= k < len(ems_schedule):
-                    forecast += ems_schedule[k].to_numpy(dtype=float)
-            forecasts[commodity] = forecast
         flex_context = self.flex_context if isinstance(self.flex_context, dict) else {}
         # Not yet exposed through the public schema: the flex-context key `retrigger_on_band_exit` (default True).
         retrigger_on_band_exit = bool(flex_context.get("retrigger_on_band_exit", True))
 
-        # Each device's full band (narrowed by its stock, and its reach regardless of its stock), and whether it can react at all.
+        # Each device's full band (narrowed by its stock), and whether it can react at all.
         device_ranges: dict[int, list[list[tuple[float, float]]]] = {}
-        device_reach: dict[int, list[list[tuple[float, float]]]] = {}
         can_react: dict[int, bool] = {}
-        device_directions: dict[int, set[str]] = {}
         for d in range(num_flexible):
             device_model = device_models[d] if d < len(device_models) else {}
             # Not yet exposed through the public schema: the flex-model keys `reaction_directions`
@@ -4440,12 +5972,11 @@ class StorageScheduler(MetaStorageScheduler):
             directions = set(
                 device_model.get("reaction_directions") or REACTION_DIRECTIONS
             )
-            device_directions[d] = directions
             reaction_time = device_model.get("reaction_time") or timedelta(0)
             can_react[d] = (
                 bool(device_model.get("react")) and reaction_time <= resolution
             )
-            device_ranges[d], device_reach[d] = self._device_band_ranges(
+            device_ranges[d] = self._device_band_ranges(
                 d,
                 ems_schedule,
                 device_constraints,
@@ -4465,8 +5996,11 @@ class StorageScheduler(MetaStorageScheduler):
             if commodity not in room:
                 continue
             ranges = device_ranges[d]
-            if device_directions[d] != set(REACTION_DIRECTIONS):
-                ranges, _ = self._device_band_ranges(
+            device_model = device_models[d] if d < len(device_models) else {}
+            if set(
+                device_model.get("reaction_directions") or REACTION_DIRECTIONS
+            ) != set(REACTION_DIRECTIONS):
+                ranges = self._device_band_ranges(
                     d,
                     ems_schedule,
                     device_constraints,
@@ -4482,12 +6016,13 @@ class StorageScheduler(MetaStorageScheduler):
                 [ranges[t][0][0] < p[t] - tolerance for t in range(n)], dtype=bool
             )
 
-        # Per commodity: the planned power of the reacting devices (what the client subtracts from the meter),
-        # whose complement in the planned net power is the uncontrolled power as planned.
+        # Per commodity: the planned power of the devices that set `react` and so get reaction rules (whose power the client subtracts from the meter),
+        # whose complement in the planned net power is the uncontrolled power as planned, the plans of the flexible devices without `react` included.
         reacting_plan = {c: np.zeros(n) for c in commodity_to_devices}
         for d in range(num_flexible):
             commodity = device_commodity[d]
-            if not can_react[d] or commodity not in reacting_plan:
+            opted_in = d < len(device_models) and device_models[d].get("react")
+            if not opted_in or commodity not in reacting_plan:
                 continue
             reacting_plan[commodity] += ems_schedule[d].to_numpy(dtype=float)
         planned_net = {}
@@ -4508,11 +6043,168 @@ class StorageScheduler(MetaStorageScheduler):
             tolerance,
             room=room,
         )
+        # Per commodity, the nearest site capacity above and below the connection power, hard or breach-priced.
+        site_capacities = self._site_capacities(
+            commodity_to_devices, ems_constraints, commitments, len(ems_schedule), n
+        )
+
+        # Per commodity and slot, the kink to hold: the capacity where the plan sits on it, else the price kink; NaN where there is none.
+        # It is the same for every reacting device: a device's band limits what it can do, and the chain passes the rest on.
+        intended = {
+            c: np.where(
+                np.isnan(capacity_kink.get(c, np.full(n, np.nan))),
+                price_kink.get(c, np.full(n, np.nan)),
+                capacity_kink.get(c, np.full(n, np.nan)),
+            )
+            for c in commodity_to_devices
+        }
+
+        # Per commodity and slot, the connection's kinks with the slope each adds to its cost, for the response curves (see :meth:`_response_curve`):
+        # the price kink (the consumption price less the production price), hard site capacities, and breach-priced ones (their breach price).
+        kink_slopes = self._kink_slopes(
+            commodity_to_devices,
+            site_capacities,
+            price_kink,
+            commitments,
+            n,
+            planned_net=planned_net,
+        )
+
+        # Per reacting device: the commitments on its groups and the room their hard capacities leave it, and its own value of energy.
+        # Computed up front, as a device's curve may take the devices after it in the chain into account (see :attr:`CURVE_CHAIN`).
+        reacting = [
+            d
+            for d in range(num_flexible)
+            if d < len(device_models) and device_models[d].get("react")
+        ]
+        plan_slopes = {}
+        peak_kinks: dict[str, list] = {}
+        if self.CURVE_DEVICE_VALUES:
+            for commodity in {device_commodity[d] for d in reacting}:
+                # The window's peak breach, seen from each slot with the other slots at their plans (see :meth:`_peak_breach_kinks`).
+                peak_kinks[commodity] = self._peak_breach_kinks(
+                    commitments, commodity, planned_net[commodity], n
+                )
+                plan_slopes[commodity] = self._connection_slopes(
+                    commitments,
+                    commodity,
+                    site_capacities.get(commodity, {}),
+                    planned_net[commodity],
+                    tolerance,
+                    peak_kinks=peak_kinks[commodity],
+                )
+        device_info: dict[int, dict] = {}
+        for d in reacting:
+            group_kinks, group_low, group_high = self._group_kinks(
+                d,
+                ems_schedule,
+                ems_constraints,
+                commitments,
+                [set(devices) for devices in commodity_to_devices.values()],
+                n,
+                commodity_to_devices_keys=list(commodity_to_devices),
+            )
+            info = dict(
+                group_kinks=group_kinks,
+                group_low=group_low,
+                group_high=group_high,
+                values_up=None,
+                values_down=None,
+            )
+            if self.CURVE_DEVICE_VALUES:
+                plan_below, plan_above = plan_slopes[device_commodity[d]]
+                info["values_up"], info["values_down"] = self._device_energy_values(
+                    d,
+                    ems_schedule,
+                    device_constraints,
+                    initial_stock,
+                    plan_below,
+                    plan_above,
+                    tolerance,
+                    commitments=commitments,
+                )
+                if self.CURVE_VALUE_STEPS and self.CURVE_DEVICE_VALUES is True:
+                    # Where the device's value of energy drops as it moves further, as kinks in its own power, next to its groups' ones.
+                    value_kinks = self._device_energy_value_kinks(d, tolerance)
+                    if value_kinks is not None:
+                        info["group_kinks"] = [
+                            list(group) + value
+                            for group, value in zip(group_kinks, value_kinks)
+                        ]
+            # The groups the device belongs to, each with its own reference and range, served next to the curve:
+            # the client keeps each group within its range from what the group's devices actually do, so the curve leaves the groups' limits out,
+            # for the device itself and for the devices after it that its curve takes into account (see :attr:`CURVE_CHAIN`).
+            info["groups"] = self._group_limits(
+                d,
+                sensors,
+                ems_schedule,
+                ems_constraints,
+                commitments,
+                n,
+            )
+            served_groups = {
+                f"group:{g['group']}" for slot in info["groups"] for g in slot
+            }
+            # Every kink, the groups' ones included, for the curves of the groups with a breach-priced limit (see :meth:`_group_curves`).
+            info["group_kinks_all"] = [
+                [kink[:2] for kink in slot] for slot in info["group_kinks"]
+            ]
+            # The same, with each kink's group label, so that the group curves can move a group's kinks to the room the other members leave.
+            info["group_kinks_labeled"] = [
+                [tuple(kink) for kink in slot] for slot in info["group_kinks"]
+            ]
+            # Kinks of the device's own value of energy carry no group label, and stay.
+            info["group_kinks"] = [
+                [
+                    kink[:2]
+                    for kink in slot
+                    if len(kink) < 3 or kink[2] not in served_groups
+                ]
+                for slot in info["group_kinks"]
+            ]
+            device_info[d] = info
+
+        def cut_ranges(d: int, t: int) -> list[tuple[float, float]]:
+            """Device ``d``'s ranges in slot ``t``: every group's limits are served next to the curves for the client to keep (see :meth:`_group_limits`), so no group cuts them here."""
+            return device_ranges[d][t]
+
+        def has_room(d: int, t: int) -> bool:
+            ranges = device_ranges[d][t]
+            return can_react[d] and (
+                len(ranges) > 1 or ranges[0][1] - ranges[0][0] > tolerance
+            )
+
+        def downstream_of(d: int, t: int, all_kinks: bool = False) -> list[dict]:
+            """The devices after ``d`` in the chain that can move in slot ``t``, for its response curve, if :attr:`CURVE_CHAIN` is ``"joint"``.
+
+            With ``all_kinks``, their kinks include their groups' breach-priced ones (for the group curves, see :meth:`_group_curves`).
+            """
+            if self.CURVE_CHAIN != "joint" or not self.CURVE_DEVICE_VALUES:
+                return []
+            later = []
+            for d2 in reacting:
+                if d2 <= d or device_commodity[d2] != device_commodity[d]:
+                    continue
+                if not has_room(d2, t) or not cut_ranges(d2, t):
+                    continue
+                info = device_info[d2]
+                later.append(
+                    dict(
+                        ranges=cut_ranges(d2, t),
+                        p=float(ems_schedule[d2].iloc[t]),
+                        value_up=float(info["values_up"][t]),
+                        value_down=float(info["values_down"][t]),
+                        device_kinks=info[
+                            "group_kinks_all" if all_kinks else "group_kinks"
+                        ][t],
+                    )
+                )
+            return later
 
         entries = []
         for d in range(num_flexible):
             # Only a device that opted in gets reaction rules; the others get no entry, and so no `reaction` array.
-            if not (d < len(device_models) and device_models[d].get("react")):
+            if d not in device_info:
                 continue
             p = ems_schedule[d].to_numpy(dtype=float)
             commodity = device_commodity[d]
@@ -4523,64 +6215,155 @@ class StorageScheduler(MetaStorageScheduler):
             uncontrolled_plan = planned_net.get(
                 commodity, np.zeros(n)
             ) - reacting_plan.get(commodity, np.zeros(n))
-            reference = forecasts.get(commodity, np.zeros(n)).copy()
+            reference = uncontrolled_plan.copy()
             reacts = np.zeros(n)
             bands = []
+            responses: list = []
+            # The groups the device belongs to (served next to its curve), and the kinks its curve still counts (see the pre-pass above).
+            groups = device_info[d]["groups"]
+            group_kinks = device_info[d]["group_kinks"]
+            in_soft_group = any(
+                "hard-range" in group for slot in groups for group in slot
+            )
+            soft_responses: list = []
+            soft_curve_at: list = [None] * n
+
+            def curve_ranges(t: int) -> list[tuple[float, float]]:
+                """The device's ranges in slot ``t``; the room its groups leave it is the client's to keep (see :meth:`_group_limits`)."""
+                return device_ranges[d][t]
+
+            device_kink_slopes = self._device_kinks_for(
+                d, kink_slopes.get(commodity, [[]] * n)
+            )
+            values_up = device_info[d]["values_up"]
+            values_down = device_info[d]["values_down"]
+            if self.CURVE_DEVICE_VALUES:
+                # With the device's own value of energy, every kink at the plan counts one way, measured from the slope below (see :meth:`_response_curve`).
+                device_kink_slopes = kink_slopes.get(commodity, [[]] * n)
+                plan_below, plan_above = plan_slopes[commodity]
+
+            def device_value(t: int, curve_connection_power: float):
+                """The device's value of energy in slot ``t``, with the connection's marginal prices just below and above the planned connection power the curve sees."""
+                if values_up is None:
+                    return None
+                if abs(curve_connection_power - planned_net[commodity][t]) <= tolerance:
+                    # The planned connection power, whose slopes are known already.
+                    return (
+                        float(plan_below[t]),
+                        float(plan_above[t]),
+                        float(values_up[t]),
+                        float(values_down[t]),
+                    )
+                below, above = self._connection_slopes(
+                    commitments,
+                    commodity,
+                    site_capacities.get(commodity, {}),
+                    np.full(n, curve_connection_power),
+                    tolerance,
+                    peak_kinks=peak_kinks.get(commodity),
+                )
+                return (
+                    float(below[t]),
+                    float(above[t]),
+                    float(values_up[t]),
+                    float(values_down[t]),
+                )
+
+            def soft_response(t: int, curve_connection_power: float):
+                """The device's curve with its groups' breach-priced kinks counted, for the group curves (see :meth:`_group_curves`).
+
+                Also keeps, in ``soft_curve_at``, how to build it again with one group's kinks moved,
+                for a group curve to count the room the other members leave the device.
+                """
+                soft_curve_at[t] = None
+                if not in_soft_group:
+                    return None
+                build = functools.partial(
+                    self._response_curve,
+                    curve_ranges(t),
+                    float(p[t]),
+                    curve_connection_power,
+                    device_kink_slopes[t],
+                    tolerance,
+                    energy_value=device_value(t, curve_connection_power),
+                    downstream=downstream_of(d, t, all_kinks=True),
+                )
+                soft_curve_at[t] = (build, device_info[d]["group_kinks_labeled"][t])
+                return build(device_kinks=device_info[d]["group_kinks_all"][t])
+
             for t in range(n):
+                soft_responses.append(None)
                 ranges = device_ranges[d][t]
                 room = len(ranges) > 1 or ranges[0][1] - ranges[0][0] > tolerance
-                # The kink to hold: the capacity where the plan sits on it, else the price kink,
-                # taking the first whose balancing power (what the reacting devices would need to balance the connection there)
-                # lies within what this device could reach regardless of its stock.
-                reach = device_reach[d][t]
-                intended_power = next(
-                    (
-                        kink[t]
-                        for kink in kinks
-                        if not np.isnan(kink[t])
-                        and reach[0][0] - tolerance
-                        <= kink[t] - uncontrolled_plan[t]
-                        <= reach[-1][1] + tolerance
-                    ),
-                    np.nan,
-                )
-                if not (can_react[d] and not np.isnan(intended_power) and room):
+                if not (can_react[d] and room):
                     bands.append([(float(p[t]), float(p[t]))])
+                    responses.append(None)
                     continue
-                balancing_power = intended_power - uncontrolled_plan[t]
-                mode_shaped_miss = self._mode_shaped_miss(
-                    ranges,
-                    balancing_power,
-                    float(reacting_plan[commodity][t]),
-                    tolerance,
+                # The device's response curve: its setpoint for each deviation, across its holes and every kink at once.
+                curve_connection_power = float(
+                    planned_net[commodity][t] + reference[t] - uncontrolled_plan[t]
                 )
-                connection_power = planned_net[commodity][t]
-                at_kink = (
-                    abs(connection_power - intended_power) <= tolerance
-                    or mode_shaped_miss
-                    or not np.isnan(kinks[0][t])
-                )
-                if not at_kink:
-                    # Off the kink, the band only keeps the kink's side of the plan:
-                    # the device absorbs deviations that would push the connection across the kink, and follows the plan against deviations that push it further away.
-                    kink_side = (
-                        REACTION_DIRECTIONS_UP
-                        if connection_power > intended_power
-                        else REACTION_DIRECTIONS_DOWN
-                    )
-                    ranges = self._cut_to_directions(
-                        ranges,
+                responses.append(
+                    self._response_curve(
+                        curve_ranges(t),
                         float(p[t]),
-                        device_directions[d] & kink_side,
+                        curve_connection_power,
+                        device_kink_slopes[t],
+                        tolerance,
+                        device_kinks=group_kinks[t],
+                        energy_value=device_value(t, curve_connection_power),
+                        downstream=downstream_of(d, t),
+                    )
+                )
+                soft_responses[t] = soft_response(t, curve_connection_power)
+                intended_power = intended[commodity][t]
+                connection_power = planned_net[commodity][t]
+                mode_shaped_miss = False
+                at_kink = False
+                if not np.isnan(intended_power):
+                    mode_shaped_miss = self._mode_shaped_miss(
+                        ranges,
+                        intended_power - uncontrolled_plan[t],
+                        float(reacting_plan[commodity][t]),
                         tolerance,
                     )
-                    if not (len(ranges) > 1 or ranges[0][1] - ranges[0][0] > tolerance):
-                        bands.append([(float(p[t]), float(p[t]))])
-                        continue
-                reacts[t] = 1.0
-                bands.append(ranges)
+                    at_kink = (
+                        abs(connection_power - intended_power) <= tolerance
+                        or mode_shaped_miss
+                        or not np.isnan(kinks[0][t])
+                    )
                 if mode_shaped_miss:
                     reference[t] = intended_power - reacting_plan[commodity][t]
+                    curve_connection_power = float(
+                        connection_power + reference[t] - uncontrolled_plan[t]
+                    )
+                    responses[-1] = self._response_curve(
+                        curve_ranges(t),
+                        float(p[t]),
+                        curve_connection_power,
+                        device_kink_slopes[t],
+                        tolerance,
+                        device_kinks=group_kinks[t],
+                        energy_value=device_value(t, curve_connection_power),
+                        downstream=downstream_of(d, t),
+                    )
+                    soft_responses[t] = soft_response(t, curve_connection_power)
+                if at_kink:
+                    # On the kink, the device absorbs every deviation, within its band.
+                    reacts[t] = 1.0
+                    bands.append(ranges)
+                    continue
+                # Off the kink, the curve alone says whether and how far the device moves:
+                # it knows the kinks of the connection's cost (the price kink, site capacities, custom commitments), so a flat curve is served flat.
+                setpoints = responses[-1][1]
+                if max(setpoints) - min(setpoints) <= tolerance:
+                    bands.append([(float(p[t]), float(p[t]))])
+                    # The device keeps to its plan, so it gives its groups no room to breach either (see :meth:`_group_curves`).
+                    soft_responses[t] = None
+                    soft_curve_at[t] = None
+                    continue
+                reacts[t] = 1.0
+                bands.append(ranges)
 
             data = pd.DataFrame(
                 {
@@ -4588,6 +6371,8 @@ class StorageScheduler(MetaStorageScheduler):
                     "react": reacts,
                     "reference": reference,
                     "band": pd.Series(bands, index=index, dtype=object),
+                    "curve": pd.Series(responses, index=index, dtype=object),
+                    "groups": pd.Series(groups, index=index, dtype=object),
                 },
                 index=index,
             )
@@ -4600,9 +6385,245 @@ class StorageScheduler(MetaStorageScheduler):
                     "data": data,
                     "unit": "MW",
                     "retrigger_on_band_exit": retrigger_on_band_exit,
+                    "_device": d,
+                    "_soft_curves": soft_responses,
+                    "_soft_curve_at": soft_curve_at,
                 }
             )
+        self._group_curves(entries, reacting, device_commodity, ems_schedule, n)
+        for entry in entries:
+            entry.pop("_device")
+            entry.pop("_soft_curves")
+            entry.pop("_soft_curve_at")
         return entries
+
+    @staticmethod
+    def _group_curves(  # noqa: C901
+        entries: list[dict],
+        reacting: list[int],
+        device_commodity: dict,
+        ems_schedule: list[pd.Series],
+        n: int,
+        tolerance: float = 1e-9,
+    ) -> None:
+        """Add to each group with a breach-priced limit a curve of how far its flow pays to deviate, per deviation of the uncontrolled power, as ``[deviation, group deviation]`` pairs (MW).
+
+        The client keeps such a group within its breach-priced range, unless the curve takes it further at the deviation it sees (up to the hard range):
+        then breaching the group's limit costs less than what the connection would cost otherwise, so the group gives way.
+        The curve walks the chain with each device's curve counting its groups' breach-priced kinks, and sums the moves of the group's members.
+        The curve is exact: every device's curve is piecewise linear in the residual deviation it sees, so the walk is piecewise linear in the deviation,
+        and its breakpoints are found device by device, in chain order:
+        where the residual a device sees crosses a point of its curves, where a member's cap starts or stops binding, and where the group meets its hard range.
+        Between two breakpoints the walk is linear, so it is evaluated inside each piece and extended to the piece's ends;
+        where the two sides of a breakpoint differ, the curve jumps there (a repeated deviation, as in a device's curve).
+        """
+        by_device = {entry["_device"]: entry for entry in entries}
+        for entry in entries:
+            for t in range(n):
+                for group in entry["data"]["groups"].iloc[t] or []:
+                    if "hard-range" not in group or "curve" in group:
+                        continue
+                    d0 = entry["_device"]
+                    chain = [
+                        d
+                        for d in reacting
+                        if d in by_device
+                        and device_commodity[d] == device_commodity[d0]
+                    ]
+
+                    def curve_of(d: int, soft: bool = False):
+                        if soft and by_device[d]["_soft_curves"][t] is not None:
+                            return by_device[d]["_soft_curves"][t]
+                        return by_device[d]["data"]["curve"].iloc[t]
+
+                    span = 0.0
+                    for d in chain:
+                        curve = curve_of(d, soft=True)
+                        if curve is not None:
+                            span += (
+                                max(curve[1])
+                                - min(curve[1])
+                                + max(abs(x) for x in curve[0])
+                            )
+                    span = max(span, 1e-6)
+                    member_sensors = set(group["members"])
+                    soft_low, soft_high = group["range"]
+                    hard_low, hard_high = group["hard-range"]
+                    label = f"group:{group['group']}"
+                    penalty_cache: dict = {}
+
+                    def penalty_curve(d: int, side: int):
+                        """Member ``d``'s curve with this group's breach price on its whole move up (``side`` 1) or down (``side`` -1), or None.
+
+                        Its soft curve has the group's kink where the other members' plans put it, at ``p + soft_high`` (or ``p + soft_low``) in its own power;
+                        moved to its plan, the breach costs from the first kW on.
+                        With the room the members before it leave at ``room``, the member's move with the group's kink there is its move without the kink where that stays within the room,
+                        and otherwise the room, or further where even the breach price from the first kW on pays (its move on this curve, if it moves that way):
+                        for costs that grow ever steeper, the cheapest move past a kink is either at the kink or where it would be with the kink's price paid throughout.
+                        """
+                        key = (d, side)
+                        if key in penalty_cache:
+                            return penalty_cache[key]
+                        stored = by_device[d]["_soft_curve_at"][t]
+                        curve = None
+                        if stored is not None:
+                            build, kinks = stored
+                            p = float(ems_schedule[d].iloc[t])
+                            limit = p + (soft_high if side > 0 else soft_low)
+                            moved_kinks = []
+                            matched = False
+                            for kink in kinks:
+                                if (
+                                    len(kink) > 2
+                                    and kink[2] == label
+                                    and abs(kink[0] - limit) <= tolerance
+                                ):
+                                    moved_kinks.append((p, kink[1]))
+                                    matched = True
+                                else:
+                                    moved_kinks.append(kink[:2])
+                            if matched:
+                                # Only a side with a breach-priced limit of this group has a breach to pay.
+                                curve = build(device_kinks=moved_kinks)
+                        penalty_cache[key] = curve
+                        return curve
+
+                    def walk(x: float, stage: int | None = None) -> list[float]:
+                        """Walk the chain at deviation ``x``.
+
+                        With a ``stage``, stop at that device of the chain and return what decides its move:
+                        first the residual it sees, then (for a member) the quantities whose sign change makes its cap start or stop binding.
+                        Without one, return the members' summed move.
+                        """
+                        residual = float(x)
+                        moved = 0.0
+                        for k, d in enumerate(chain):
+                            curve = curve_of(d)
+                            if curve is None:
+                                if k == stage:
+                                    return [residual]
+                                continue
+                            p = float(ems_schedule[d].iloc[t])
+                            move = evaluate_curve(list(zip(*curve)), residual) - p
+                            if by_device[d]["sensor"] in member_sensors:
+                                # The member moves freely within the room the members before it leave,
+                                # and past it as far as breaching pays to it (see ``penalty_curve``).
+                                room_high = soft_high - moved
+                                room_low = soft_low - moved
+                                quantities = [residual, room_high, room_low]
+                                up, down = max(room_high, 0.0), min(room_low, 0.0)
+                                for side in (1, -1):
+                                    curve_pen = penalty_curve(d, side)
+                                    if curve_pen is None:
+                                        continue
+                                    move_pen = (
+                                        evaluate_curve(list(zip(*curve_pen)), residual)
+                                        - p
+                                    )
+                                    if side > 0:
+                                        quantities.append(move_pen - up)
+                                        up = max(up, move_pen)
+                                    else:
+                                        quantities.append(move_pen - down)
+                                        down = min(down, move_pen)
+                                quantities += [move - up, move - down]
+                                if k == stage:
+                                    return quantities
+                                move = min(max(move, down), up)
+                                moved += move
+                            elif k == stage:
+                                return [residual]
+                            residual += move
+                        return [moved]
+
+                    def ends(a: float, b: float, stage: int | None = None):
+                        """The walk's quantities at both ends of a piece ``(a, b)`` on which it is linear, as the limits from inside the piece."""
+                        v1 = walk(a + (b - a) / 3, stage)
+                        v2 = walk(a + 2 * (b - a) / 3, stage)
+                        return (
+                            [2 * u1 - u2 for u1, u2 in zip(v1, v2)],
+                            [2 * u2 - u1 for u1, u2 in zip(v1, v2)],
+                        )
+
+                    def split(
+                        xs: list[float], stage: int | None, levels_of
+                    ) -> list[float]:
+                        """Add to the breakpoints ``xs`` where a quantity of the walk crosses one of its levels inside a piece."""
+                        found = []
+                        for a, b in zip(xs, xs[1:]):
+                            at_a, at_b = ends(a, b, stage)
+                            for i, (va, vb) in enumerate(zip(at_a, at_b)):
+                                if vb == va:
+                                    continue
+                                for level in levels_of(i):
+                                    if min(va, vb) < level < max(va, vb):
+                                        found.append(
+                                            a + (level - va) / (vb - va) * (b - a)
+                                        )
+                        # Float noise must not split a breakpoint in two.
+                        merged = []
+                        for x in sorted(xs + found):
+                            if not merged or x - merged[-1] > 1e-12:
+                                merged.append(x)
+                        merged[-1] = xs[-1]
+                        return merged
+
+                    xs = [-span, span]
+                    for k, d in enumerate(chain):
+                        curve = curve_of(d)
+                        if curve is None:
+                            continue
+                        curve_points = set(curve[0])
+                        soft_curve = curve_of(d, soft=True)
+                        if soft_curve is not None:
+                            curve_points |= set(soft_curve[0])
+                        if by_device[d]["sensor"] in member_sensors:
+                            for side in (1, -1):
+                                curve_pen = penalty_curve(d, side)
+                                if curve_pen is not None:
+                                    curve_points |= set(curve_pen[0])
+                        # Where the device's residual crosses a point of its curves,
+                        xs = split(
+                            xs, k, lambda i: sorted(curve_points) if i == 0 else []
+                        )
+                        # and where a member's cap starts or stops binding.
+                        if by_device[d]["sensor"] in member_sensors:
+                            xs = split(xs, k, lambda i: [0.0] if i > 0 else [])
+                    # Never past the group's hard range, so that the curve's span is all a client needs of it (the hard range itself is not served).
+                    xs = split(xs, None, lambda i: [hard_low, hard_high])
+                    # Each breakpoint gets the walk's limits from either side: one point, or two at a jump.
+                    pieces = [ends(a, b) for a, b in zip(xs, xs[1:])]
+                    points = [[xs[0], pieces[0][0][0]]]
+                    for i in range(1, len(xs) - 1):
+                        left, right = pieces[i - 1][1][0], pieces[i][0][0]
+                        if abs(left - right) > tolerance:
+                            points += [[xs[i], left], [xs[i], right]]
+                        else:
+                            points.append([xs[i], right])
+                    points.append([xs[-1], pieces[-1][1][0]])
+                    points = [
+                        [float(x), float(min(max(move, hard_low), hard_high)) + 0.0]
+                        for x, move in points
+                    ]
+                    # Thin to the points where the slope changes, keeping both points of a jump.
+                    curve = [points[0]]
+                    for i in range(1, len(points) - 1):
+                        (x0, y0), (x1, y1), (x2, y2) = (
+                            curve[-1],
+                            points[i],
+                            points[i + 1],
+                        )
+                        if x1 == x0 or x2 == x1:
+                            curve.append(points[i])
+                            continue
+                        if abs((y1 - y0) / (x1 - x0) - (y2 - y1) / (x2 - x1)) > 1e-6:
+                            curve.append(points[i])
+                    curve.append(points[-1])
+                    # The same group of every member in this slot gets the same curve.
+                    for other in entries:
+                        for g in other["data"]["groups"].iloc[t] or []:
+                            if g.get("group") == group["group"]:
+                                g["curve"] = curve
 
     def compute(  # noqa: C901
         self, skip_validation: bool = False

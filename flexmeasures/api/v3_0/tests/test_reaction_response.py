@@ -12,7 +12,7 @@ START = pd.Timestamp("2026-01-01T00:00:00+01:00")
 
 def _meta(react, reference, band):
     """Rules at a 5-minute resolution, from per-slot lists."""
-    return {
+    meta = {
         "start": START.isoformat(),
         "resolution": "PT5M",
         "unit": "MW",
@@ -20,6 +20,7 @@ def _meta(react, reference, band):
         "reference": reference,
         "band": band,
     }
+    return meta
 
 
 def test_coarser_sensor_gets_the_rule_only_where_the_sub_slots_agree():
@@ -54,7 +55,11 @@ def test_coarser_sensor_gets_the_rule_only_where_the_sub_slots_agree():
     }
     assert reaction[1]["react"] == 0 and reaction[1]["band"] == [[0.0044, 0.0044]]
     assert reaction[1]["reference"] == pytest.approx((-0.0044 * 2 - 0.0038) / 3)
-    assert reaction[2] == {"reference": -0.0044, "react": 0.0, "band": [[0.001, 0.001]]}
+    assert reaction[2] == {
+        "reference": -0.0044,
+        "react": 0.0,
+        "band": [[0.001, 0.001]],
+    }
 
 
 def test_finer_sensor_gets_each_rule_as_is():
@@ -77,8 +82,16 @@ def test_finer_sensor_gets_each_rule_as_is():
         device="charger",
     )
     assert [r["react"] for r in reaction] == [1.0] * 5 + [0.0] * 5
-    assert reaction[0] == {"reference": -1.0, "react": 1.0, "band": [[0.0, 2.0]]}
-    assert reaction[-1] == {"reference": -2.0, "react": 0.0, "band": [[1.0, 1.0]]}
+    assert reaction[0] == {
+        "reference": -1.0,
+        "react": 1.0,
+        "band": [[0.0, 2.0]],
+    }
+    assert reaction[-1] == {
+        "reference": -2.0,
+        "react": 0.0,
+        "band": [[1.0, 1.0]],
+    }
 
 
 def test_band_sides_at_the_plan_are_snapped_to_the_rounded_value():
@@ -111,3 +124,44 @@ def test_band_sides_at_the_plan_are_snapped_to_the_rounded_value():
     assert reaction[-1]["band"] == [[4.386671, 4.386671]]
     for r, v in zip(reaction, values):
         assert any(lo <= v <= hi for lo, hi in r["band"])
+
+
+# Reaction rules of an idle charger (0, or 1.4 to 7.4 kW) with a 1.2 kW surplus that must hold 20 kWh after four hours,
+# exactly as v1.2.0rc3 stored them in the job meta (computed at that tag, by its scheduler and its job-meta serialization).
+RC3_RULES = {
+    "start": "2025-12-31T23:00:00+00:00",
+    "resolution": "PT1H",
+    "unit": "MW",
+    "retrigger-on-band-exit": True,
+    "react": [0.0, 0.0, 1.0, 1.0],
+    "reference": [-0.0012, -0.0012, -0.0012, -0.0012],
+    "band": [
+        [[0.0074, 0.0074]],
+        [[0.007399999999999962, 0.007399999999999962]],
+        [[0.003800000000000036, 0.0074]],
+        [[0.0014000000000000017, 0.0074]],
+    ],
+}
+
+
+def test_rules_stored_by_rc3_are_served_as_rc3_served_them():
+    """Rules as v1.2.0rc3 stored them get exactly the response v1.2.0rc3 served for them: ``reference``, ``react`` and ``band`` per slot, nothing else."""
+    values = pd.Series(  # the stored plan, in kW, the served unit
+        [7.4, 7.4, 3.8, 1.4],
+        index=pd.date_range(RC3_RULES["start"], periods=4, freq="1h"),
+    )
+    reaction = _build_reaction_response(
+        RC3_RULES,
+        values=values,
+        resolution=timedelta(hours=1),
+        to_unit="kW",
+        sign=1,
+        device="charger",
+    )
+    # As served by v1.2.0rc3 for these rules and values.
+    assert reaction == [
+        {"reference": -1.2, "react": 0.0, "band": [[7.4, 7.4]]},
+        {"reference": -1.2, "react": 0.0, "band": [[7.4, 7.4]]},
+        {"reference": -1.2, "react": 1.0, "band": [[3.8, 7.4]]},
+        {"reference": -1.2, "react": 1.0, "band": [[1.4, 7.4]]},
+    ]
