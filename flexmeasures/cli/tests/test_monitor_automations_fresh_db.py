@@ -490,6 +490,22 @@ def test_users_hear_only_about_the_automations_they_may_read(
     assert "Sent a digest of failed automation runs to 3 user(s)." in result.output
 
 
+def test_the_digest_line_names_the_organisations_id(
+    app, fresh_db, automations_per_organisation
+):
+    """The line naming where an automation runs carries the organisation's id, so two organisations of the same name stay apart, in the host's digest as well as the user digests."""
+    client = automations_per_organisation["client"]
+    account = client.asset.owner
+    where = f"of organisation {account.id} '{account.name}'"
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    host_digest = next(message for message in outbox if message.bcc)
+    assert where in host_digest.body
+    assert where in emails_by_user(outbox)["test_consultant_client@seita.nl"]
+
+
 def test_users_without_a_subscription_hear_nothing(
     app, fresh_db, automations_per_organisation
 ):

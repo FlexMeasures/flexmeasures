@@ -538,7 +538,7 @@ def describe_automation_failures(failures: AutomationFailures) -> str:
     if asset.owner is None:
         where = f"public asset {asset.id} '{asset.name}'"
     else:
-        where = f"asset {asset.id} '{asset.name}' of organisation '{asset.owner.name}'"
+        where = f"asset {asset.id} '{asset.name}' of organisation {asset.owner.id} '{asset.owner.name}'"
     reasons = ", ".join(
         f"{reason}: {count}" for reason, count in failures.reason_counts.items()
     )
