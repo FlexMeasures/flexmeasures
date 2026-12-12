@@ -14,13 +14,6 @@
             <button type="submit" class="btn btn-sm btn-responsive btn-info nav-button">Log out</button>
           </form>
         </div>
-        <div>
-          <button type="button"
-             class="btn btn-sm btn-info nav-button"
-             data-bs-toggle="modal"
-             data-bs-target="#notificationsModal"
-             title="Choose which accounts' automation failures you want to be notified about.">Notifications</button>
-        </div>
         {% if can_reset_own_password %}
         <div>
           <button type="button"
@@ -107,6 +100,13 @@
              title="View history of user actions.">User audit log</a>
         </div>
         {% endif %}
+        <div>
+          <button type="button"
+             class="btn btn-sm btn-responsive btn-info nav-button"
+             data-bs-toggle="modal"
+             data-bs-target="#notificationsModal"
+             title="Choose which accounts' automation failures you want to be notified about.">Notifications</button>
+        </div>
       </div>
     </div>
     

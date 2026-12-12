@@ -99,6 +99,23 @@ def test_user_audit_log_is_for_whoever_may_read_it(client, as_prosumer_user1):
     assert other.username.encode() not in response.data
 
 
+def test_notifications_button_sits_in_the_right_action_column(client, as_admin):
+    """The Notifications button belongs below the audit logs, not crowded between Log out and Reset password."""
+    page = client.get(url_for("flexmeasures_ui.logged_in_user_view"))
+    assert page.status_code == 200
+    html = page.get_data(as_text=True)
+    left_column, right_column = html.split("col-action-right")
+
+    assert 'data-bs-target="#notificationsModal"' not in left_column
+    # It comes after both audit log buttons, not between them.
+    assert right_column.index("Account audit log") < right_column.index(
+        'data-bs-target="#notificationsModal"'
+    )
+    assert right_column.index("User audit log") < right_column.index(
+        'data-bs-target="#notificationsModal"'
+    )
+
+
 def test_user_page_shows_notifications_dialogue(client, as_admin, setup_roles_users):
     """The user page offers a notifications dialogue with a checkbox per subscribable account."""
     user2 = find_user_by_email("test_prosumer_user_2@seita.nl")
