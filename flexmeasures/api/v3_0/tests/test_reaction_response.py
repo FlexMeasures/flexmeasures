@@ -190,3 +190,44 @@ def test_coarser_sensor_needs_the_sub_slots_to_agree_on_the_headroom():
     )
     assert reaction["react"] == 0
     assert reaction["headroom"] == [0.0, 0.0]
+
+
+# Reaction rules of an idle charger (0, or 1.4 to 7.4 kW) with a 1.2 kW surplus that must hold 20 kWh after four hours,
+# exactly as v1.2.0rc3 stored them in the job meta (computed at that tag, by its scheduler and its job-meta serialization).
+RC3_RULES = {
+    "start": "2025-12-31T23:00:00+00:00",
+    "resolution": "PT1H",
+    "unit": "MW",
+    "retrigger-on-band-exit": True,
+    "react": [0.0, 0.0, 1.0, 1.0],
+    "reference": [-0.0012, -0.0012, -0.0012, -0.0012],
+    "band": [
+        [[0.0074, 0.0074]],
+        [[0.007399999999999962, 0.007399999999999962]],
+        [[0.003800000000000036, 0.0074]],
+        [[0.0014000000000000017, 0.0074]],
+    ],
+}
+
+
+def test_rules_stored_by_rc3_are_served_as_rc3_served_them():
+    """Rules as v1.2.0rc3 stored them get exactly the response v1.2.0rc3 served for them: ``reference``, ``react`` and ``band`` per slot, nothing else."""
+    values = pd.Series(  # the stored plan, in kW, the served unit
+        [7.4, 7.4, 3.8, 1.4],
+        index=pd.date_range(RC3_RULES["start"], periods=4, freq="1h"),
+    )
+    reaction = _build_reaction_response(
+        RC3_RULES,
+        values=values,
+        resolution=timedelta(hours=1),
+        to_unit="kW",
+        sign=1,
+        device="charger",
+    )
+    # As served by v1.2.0rc3 for these rules and values.
+    assert reaction == [
+        {"reference": -1.2, "react": 0.0, "band": [[7.4, 7.4]]},
+        {"reference": -1.2, "react": 0.0, "band": [[7.4, 7.4]]},
+        {"reference": -1.2, "react": 1.0, "band": [[3.8, 7.4]]},
+        {"reference": -1.2, "react": 1.0, "band": [[1.4, 7.4]]},
+    ]
