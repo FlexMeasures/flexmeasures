@@ -585,8 +585,10 @@ The digest goes to :ref:`default_monitoring_mail_recipients`, or to whoever you 
 The command stays out of ``flexmeasures jobs run-automations``, so that a problem with monitoring, such as an unreachable mail server, never holds up the automations themselves.
 
 Users can subscribe to the automations of an account, in the *Notifications* dialogue on their own user page (``/logged-in-user``), or on any user page of their account (``/users/<id>``).
-Each subscribed user then receives one email per monitoring run, listing only the automations of that account they can see.
-The dialogue offers a checkbox per account: the user's own account (*My account*), and — for users with the ``consultant`` role — each client account.
+Each subscribed user then receives one email per monitoring run, listing only the automations of the accounts they subscribed to that they can see:
+a user hears about the organisations they ticked, not about every failure they may read, which is stricter than the former ``--notify-users`` flag that went by the ACL alone.
+So an account admin who wants to keep hearing about their own organisation, which the migration subscribed them to, leaves that box ticked.
+The dialogue offers a checkbox per account: the user's own account, and — for users with the ``consultant`` role — each client account.
 Existing subscriptions are set up by the database migration: each account admin is subscribed to their own account, and each consultant to all client accounts of their account.
 Inactive users and users without an email address are skipped.
 Automations on public assets belong to no organisation, so they only appear in your digest, which keeps listing every failed run.

@@ -444,6 +444,42 @@ def automations_per_organisation(fresh_db, setup_roles_users_fresh_db):
     return automations
 
 
+@pytest.fixture()
+def automations_of_a_consultancy_and_its_client(fresh_db, automations_per_organisation):
+    """Add a failing automation on an asset of the consultancy's own organisation, next to those of the fixture.
+
+    The consultant may read it, as it is their own organisation, so the subscription is what decides whether it reaches their digest.
+    """
+    from flexmeasures.data.models.automations import Automation
+    from flexmeasures.data.models.data_sources import DataSource
+    from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
+    from flexmeasures.data.models.user import Account
+
+    accounts = {
+        account.name: account for account in fresh_db.session.scalars(select(Account))
+    }
+    asset_type = fresh_db.session.scalars(
+        select(GenericAssetType).filter_by(name="site")
+    ).one()
+    generator = fresh_db.session.scalars(
+        select(DataSource).filter_by(name="Monitored forecaster")
+    ).one()
+    automation = Automation(
+        asset=GenericAsset(
+            name="consultancy site",
+            generic_asset_type=asset_type,
+            owner=accounts["Test Consultancy Account"],
+        ),
+        name="consultancy forecasts",
+        cronstr="0 1 * * *",
+        generator=generator,
+    )
+    fresh_db.session.add(automation)
+    fresh_db.session.commit()
+    add_run(fresh_db, automation, DUE_AT, execution_state="failed")
+    return automation
+
+
 def emails_by_user(outbox) -> dict[str, str]:
     """Map each user who got their own digest to its body, leaving out the host's digest."""
     return {
@@ -504,6 +540,59 @@ def test_the_digest_line_names_the_organisations_id(
     host_digest = next(message for message in outbox if message.bcc)
     assert where in host_digest.body
     assert where in emails_by_user(outbox)["test_consultant_client@seita.nl"]
+
+
+def test_a_consultant_hears_nothing_about_their_own_organisation_unless_subscribed(
+    app,
+    fresh_db,
+    automations_per_organisation,
+    automations_of_a_consultancy_and_its_client,
+):
+    """The consultant is subscribed to the client organisation only, so their own organisation's failure stays out of their digest, though they may read it."""
+    client = automations_per_organisation["client"]
+    own = automations_of_a_consultancy_and_its_client
+    assert own.asset.owner.name == "Test Consultancy Account"
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    digests = emails_by_user(outbox)
+    assert f"Automation {client.id} " in digests["test_consultant@seita.nl"]
+    assert f"Automation {own.id} " not in digests["test_consultant@seita.nl"]
+    # The host still hears about the new failure.
+    assert f"Automation {own.id} " in next(
+        message.body for message in outbox if message.bcc
+    )
+
+
+def test_a_consultant_subscribed_to_their_own_organisation_hears_about_it(
+    app,
+    fresh_db,
+    automations_per_organisation,
+    automations_of_a_consultancy_and_its_client,
+):
+    """Subscribing to their own organisation is how a consultant keeps hearing about it, and then the client's failures stay out instead."""
+    from flexmeasures.data.models.user import Account, User
+    from flexmeasures.data.services.automation_monitoring import (
+        set_monitored_accounts,
+    )
+
+    client = automations_per_organisation["client"]
+    own = automations_of_a_consultancy_and_its_client
+    consultant = fresh_db.session.scalars(
+        select(User).filter_by(email="test_consultant@seita.nl")
+    ).one()
+    own_account_id = fresh_db.session.scalars(
+        select(Account.id).filter_by(name="Test Consultancy Account")
+    ).one()
+    set_monitored_accounts(consultant, [own_account_id])
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    digest = emails_by_user(outbox)["test_consultant@seita.nl"]
+    assert f"Automation {own.id} " in digest
+    assert f"Automation {client.id} " not in digest
 
 
 def test_users_without_a_subscription_hear_nothing(

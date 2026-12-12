@@ -277,10 +277,12 @@ def get_users_to_notify(
 
     Those are the users subscribed to each asset's organisation (see `AutomationMonitoring`),
     as long as they are active, have an email address and may read the automation.
+    A digest holds the failures of the organisations the user subscribed to, which the ACL then narrows down to the automations they may read,
+    so a consultant who subscribes to one client organisation does not hear about the failures of another, nor about those of their own organisation.
     Automations on public assets have no organisation, so only the host hears about them.
 
     :param failures:    The failed runs, collapsed per automation.
-    :returns:           Each user to notify, ordered by ID, with the failures that user may read, in the given order.
+    :returns:           Each user to notify, ordered by ID, with the failures that user subscribed to and may read, in the given order.
     """
     owners = {
         failure.automation.asset.owner
@@ -304,11 +306,13 @@ def get_users_to_notify(
     ).all()
     users_to_notify = []
     for user in users:
-        # The subscription brings these users to the right organisations, and the ACL decides which automations they see there.
+        # The subscription decides which organisations the user hears about, and the ACL narrows that down to the automations they may read.
+        monitored_account_ids = get_monitored_account_ids(user)
         readable_failures = [
             failure
             for failure in failures
             if failure.automation.asset.owner is not None
+            and failure.automation.asset.account_id in monitored_account_ids
             and user_has_scoped_permission(
                 user, "read", failure.automation.__acl__()["read"]
             )
