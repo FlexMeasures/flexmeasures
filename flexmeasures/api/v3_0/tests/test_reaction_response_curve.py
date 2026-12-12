@@ -104,6 +104,18 @@ def test_deprecated_fields_are_derived_from_the_curve():
     assert "headroom" not in reaction
 
 
+@pytest.mark.parametrize("sign", [1, -1])
+def test_deprecated_fields_of_a_flat_stored_curve(sign):
+    """A curve stored flat (one setpoint for every deviation, as where nothing makes moving pay) is served with react 0 and a one-point band at that setpoint.
+
+    Clients of the release candidates, which follow react and band, then keep the device at its plan.
+    """
+    flat = [[-0.005, 0.003], [0.005, 0.003]]
+    reaction = _serve(_meta([flat]), [sign * 3.0], sign=sign)[0]
+    assert reaction["react"] == 0
+    assert reaction["band"] == [pytest.approx([sign * 3.0, sign * 3.0])]
+
+
 def test_deprecated_fields_are_served_but_not_documented():
     """``react`` and ``band`` are still served for clients of the release candidates, but the published specs document only the curve (they go before v1.2.0)."""
     import json
