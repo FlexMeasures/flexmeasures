@@ -38,7 +38,6 @@ def _meta(curves, references=None, resolution="PT15M"):
         "react": [1] * len(curves),
         "reference": references or [-0.0075] * len(curves),
         "band": [[[0.0, 0.0]]] * len(curves),
-        "headroom": [[0.0, 0.0]] * len(curves),
         "curve": curves,
     }
 
@@ -170,11 +169,11 @@ def test_rounded_plan_is_snapped_onto_the_curve():
 
 
 def test_legacy_rules_without_a_curve_are_served_as_before():
-    """Rules stored before the curve existed keep their react, band and headroom."""
+    """Rules stored before the curve existed keep their react and band, as the release candidates served them."""
     meta = _meta([CHARGER_CURVE])
     del meta["curve"]
     reaction = _serve(meta, [0.0])[0]
-    assert set(reaction) == {"reference", "react", "band", "headroom"}
+    assert set(reaction) == {"reference", "react", "band"}
 
 
 @pytest.mark.parametrize("sign", [1, -1])
