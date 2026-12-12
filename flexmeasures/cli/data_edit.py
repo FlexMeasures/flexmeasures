@@ -38,6 +38,8 @@ from flexmeasures.data.services.automations import (
     UNCHANGED,
     AssignedRunUserLacksAccess,
     AutomationSensorsUnknown,
+    get_upstream_ids_to_warn_about,
+    get_upstream_warnings,
     run_user_problem,
     update_automation,
 )
@@ -53,6 +55,7 @@ from flexmeasures.cli.utils import (
     abort,
     abort_on_invalid_definition,
     assemble_automation_dependencies,
+    echo_upstream_warnings,
     validate_rate_limit_cli,
     warn_plan_quota_restrictions,
 )
@@ -305,6 +308,11 @@ def edit_automation(
         dependencies = assemble_automation_dependencies(depends_on, allow_failure_of)
     else:
         dependencies = None
+    # Only the automations it newly waits for, or no longer allows to fail, are warned about, so that editing a chained automation does not repeat the warning.
+    waited_for = {
+        dependency.upstream_id: dependency.allow_failure
+        for dependency in automation.dependencies
+    }
     # An option left out leaves the setting as it is, and 'default' restores its default.
     retry_settings = {
         name: _retry_setting(value)
@@ -375,6 +383,12 @@ def edit_automation(
             f"Warning: the runs of this automation will be refused: {problem} {run_as_hint}",
             **MsgStyle.WARN,
         )
+    echo_upstream_warnings(
+        automation.id,
+        get_upstream_warnings(
+            automation, get_upstream_ids_to_warn_about(automation, waited_for)
+        ),
+    )
 
 
 # Plan fields which may be cleared back to NULL (meaning: server-wide behaviour applies)
