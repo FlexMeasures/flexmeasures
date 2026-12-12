@@ -475,6 +475,47 @@ export function convertHtmlToElement(htmlString) {
 }
 
 /**
+ * Save the automation notification subscriptions of the notifications dialogue.
+ *
+ * The dialogue's Save button must not submit its form: the subscriptions are saved as one
+ * resource, through the API, and the outcome is reported in a toast. The dialogue closes only
+ * once the server confirmed the save, so a refusal leaves the user's ticks in place to fix.
+ *
+ * @returns {void}
+ */
+export function initNotificationSubscriptions() {
+  document.querySelectorAll(".js-notifications-form").forEach((form) => {
+    form.addEventListener("submit", function (event) {
+      event.preventDefault();
+      const accountIds = Array.from(
+        form.querySelectorAll('input[name="account_id"]:checked'),
+      ).map((checkbox) => Number(checkbox.value));
+      fetch(apiBasePath + "/api/ui/users/" + form.dataset.userId + "/notifications", {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRFToken": "{{ csrf_token }}",
+        },
+        body: JSON.stringify({ account_ids: accountIds }),
+      })
+        .then(rejectIfNotOk)
+        .then(() => {
+          showToast("Subscriptions saved.", "success");
+          bootstrap.Modal.getOrCreateInstance(
+            form.closest(".modal"),
+          ).hide();
+        })
+        .catch((error) => {
+          showToast(
+            "Could not save your subscriptions: " + error.message,
+            "error",
+          );
+        });
+    });
+  });
+}
+
+/**
  * Remember this asset view as the one to open per default, or stop doing so.
  *
  * The click has already moved the checkbox, so a refusal puts it back:

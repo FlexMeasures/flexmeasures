@@ -121,7 +121,7 @@
         <h5 class="modal-title pe-2" id="notificationsModalLabel">Automation error notifications</h5>
         <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
       </div>
-      <form method="post" action="{{ url_for('flexmeasures_ui.logged_in_user_notifications_view') }}">
+      <form class="js-notifications-form" data-user-id="{{ logged_in_user.id }}">
         <div class="modal-body">
           <p>Choose the accounts whose automation failures you want to hear about in a digest email.</p>
           {% for account, subscribed in notification_subscriptions %}
@@ -142,5 +142,10 @@
     </div>
   </div>
 </div>
+
+<script type="module">
+  import { initNotificationSubscriptions } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
+  document.addEventListener("DOMContentLoaded", initNotificationSubscriptions);
+</script>
 
 {% endblock %}
