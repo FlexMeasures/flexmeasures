@@ -584,12 +584,17 @@ Switching it off only keeps the automation out of these digests; the automation 
 The digest goes to :ref:`default_monitoring_mail_recipients`, or to whoever you name with ``--recipient`` (a user ID or an email address, as often as needed).
 The command stays out of ``flexmeasures jobs run-automations``, so that a problem with monitoring, such as an unreachable mail server, never holds up the automations themselves.
 
-The people responsible for the assets can receive a digest of their own, once you add ``--notify-users`` to the command.
-Each user with the ``account-admin`` role in an asset's organisation, and each user with the ``consultant`` role in its consultancy organisation, then receives one email per monitoring run,
-listing only the automations they can see.
+Users can subscribe to the automations of an account, in the *Notifications* dialogue on their own user page (``/logged-in-user``), or on any user page of their account (``/users/<id>``).
+Each subscribed user then receives one email per monitoring run, listing only the automations of the accounts they subscribed to that they can see:
+a user hears about the organisations they ticked, not about every failure they may read, which is stricter than the former ``--notify-users`` flag that went by the ACL alone.
+So an account admin who wants to keep hearing about their own organisation, which the migration subscribed them to, leaves that box ticked.
+The dialogue offers a checkbox per account: the user's own account, and — for users with the ``consultant`` role — each client account.
+Existing subscriptions are set up by the database migration: each account admin is subscribed to their own account, and each consultant to all client accounts of their account.
 Inactive users and users without an email address are skipped.
+A subscription counts only while the user may still monitor that organisation: a consultant who loses the ``consultant`` role, or a user who moves to another organisation, is not mailed about it until that right is back, and their subscription is kept for that day, shown ticked and disabled in the dialogue, with a warning that it has no effect for now.
 Automations on public assets belong to no organisation, so they only appear in your digest, which keeps listing every failed run.
 A run counts as reported once your digest is sent, so a user digest that cannot be delivered is logged, and not sent again.
+To keep the per-user digests out of one run, add ``--no-notify-users``: nobody's subscription changes, and the runs still count as reported, as your own digest was sent.
 
 Running one automation on demand
 --------------------------------

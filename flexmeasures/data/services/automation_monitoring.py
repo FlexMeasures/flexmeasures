@@ -6,22 +6,22 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import and_, not_, or_, select
+from sqlalchemy import and_, delete, not_, or_, select
 from sqlalchemy.orm import selectinload
 
 from flexmeasures.auth.policy import (
-    ACCOUNT_ADMIN_ROLE,
     CONSULTANT_ROLE,
     user_has_scoped_permission,
 )
 from flexmeasures.data import db
 from flexmeasures.data.models.automations import (
     Automation,
+    AutomationMonitoring,
     AutomationRun,
     AutomationRunJob,
 )
 from flexmeasures.data.models.generic_assets import GenericAsset
-from flexmeasures.data.models.user import Role, User
+from flexmeasures.data.models.user import Account, User
 from flexmeasures.data.services.automations import (
     AUTOMATION_RUN_RETRIED_TYPES,
     DIRECT_RUN_OF,
@@ -219,59 +219,151 @@ def group_failed_runs_by_automation(
     return list(failures.values())
 
 
+def get_subscribable_accounts(user: User) -> list[Account]:
+    """Return the accounts whose automations the user may subscribe to, ordered by name.
+
+    That is always the user's own account, and, for a user with the consultant role, every client account of it.
+    """
+    accounts = [user.account]
+    if user.has_role(CONSULTANT_ROLE):
+        accounts.extend(user.account.get_all_client_accounts())
+    return sorted(accounts, key=lambda account: account.name)
+
+
+def get_monitored_account_ids(user: User) -> set[int]:
+    """Return the IDs of the accounts whose automations the user subscribes to."""
+    return set(
+        db.session.scalars(
+            select(AutomationMonitoring.account_id).where(
+                AutomationMonitoring.user_id == user.id
+            )
+        )
+    )
+
+
+def get_effective_monitored_account_ids(user: User) -> set[int]:
+    """Return the IDs of the accounts whose automations the user subscribes to and may still monitor.
+
+    A subscription outlives the right it rests on: a consultant who loses the consultant role keeps their client subscriptions,
+    which count again once the role is back, and a user who is moved to another account keeps the subscriptions of the account they left.
+    Until then they take no effect, so the monitor checks them against the user's current authorisation at send time,
+    rather than relying on every write path that can change a role or an account to prune the table.
+    """
+    subscribable_ids = {account.id for account in get_subscribable_accounts(user)}
+    return get_monitored_account_ids(user) & subscribable_ids
+
+
+@dataclass(frozen=True)
+class NotificationSubscription:
+    """One row of the notifications dialogue.
+
+    That is an account the user may subscribe to, or a subscription they can no longer use, which is shown so that they can see it and know why no mail arrives.
+    """
+
+    account: Account
+    subscribed: bool
+    effective: bool
+
+
+def get_notification_subscriptions(user: User) -> list[NotificationSubscription]:
+    """Return the rows of the notifications dialogue, ordered by the account's name.
+
+    That is each account the user may subscribe to, and each subscription that no longer takes effect (see `get_effective_monitored_account_ids`),
+    which the dialogue shows ticked and disabled, with a warning: the user cannot add such an account until they may monitor it again.
+    """
+    subscribable_accounts = get_subscribable_accounts(user)
+    monitored_account_ids = get_monitored_account_ids(user)
+    rows = [
+        NotificationSubscription(
+            account=account,
+            subscribed=account.id in monitored_account_ids,
+            effective=True,
+        )
+        for account in subscribable_accounts
+    ]
+    rows.extend(
+        NotificationSubscription(account=account, subscribed=True, effective=False)
+        for account in get_stale_subscription_accounts(user)
+    )
+    return sorted(rows, key=lambda row: row.account.name)
+
+
+def get_stale_subscription_accounts(user: User) -> list[Account]:
+    """Return the accounts the user subscribed to and may no longer monitor, ordered by name."""
+    subscribable_ids = {account.id for account in get_subscribable_accounts(user)}
+    stale_ids = get_monitored_account_ids(user) - subscribable_ids
+    if not stale_ids:
+        return []
+    return sorted(
+        db.session.scalars(select(Account).where(Account.id.in_(stale_ids))),
+        key=lambda account: account.name,
+    )
+
+
+def set_monitored_accounts(user: User, account_ids: list[int]) -> None:
+    """Subscribe the user to the automations of exactly the given accounts.
+
+    Only subscribable accounts (see `get_subscribable_accounts`) may be monitored.
+    """
+    subscribable_ids = {account.id for account in get_subscribable_accounts(user)}
+    invalid_ids = sorted(set(account_ids) - subscribable_ids)
+    if invalid_ids:
+        raise ValueError(
+            f"User {user.id} may not monitor account(s) {invalid_ids}: "
+            "only their own account and, as a consultant, its client accounts."
+        )
+    db.session.execute(
+        delete(AutomationMonitoring).where(AutomationMonitoring.user_id == user.id)
+    )
+    for account_id in sorted(set(account_ids)):
+        db.session.add(AutomationMonitoring(user_id=user.id, account_id=account_id))
+    db.session.commit()
+
+
 def get_users_to_notify(
     failures: list[AutomationFailures],
 ) -> list[tuple[User, list[AutomationFailures]]]:
     """Return who should hear about which failed automations, in a digest of their own.
 
-    Those are the account admins of each asset's organisation and the consultants of its consultancy organisation,
-    as long as they are active, have an email address and may read the automation.
+    Those are the users subscribed to each asset's organisation (see `AutomationMonitoring`),
+    as long as they are active, have an email address and may still monitor that organisation (see `get_effective_monitored_account_ids`).
+    A digest holds the failures of the organisations the user subscribed to, which the ACL then narrows down to the automations they may read,
+    so a consultant who subscribes to one client organisation does not hear about the failures of another, nor about those of their own organisation.
     Automations on public assets have no organisation, so only the host hears about them.
 
     :param failures:    The failed runs, collapsed per automation.
-    :returns:           Each user to notify, ordered by ID, with the failures that user may read, in the given order.
+    :returns:           Each user to notify, ordered by ID, with the failures that user subscribed to and may read, in the given order.
     """
     owners = {
         failure.automation.asset.owner
         for failure in failures
         if failure.automation.asset.owner is not None
     }
-    admin_account_ids = {owner.id for owner in owners}
-    consultancy_account_ids = {
-        ancestor.id
-        for owner in owners
-        for ancestor in owner.get_consultancy_ancestors()
-    }
-    if not admin_account_ids:
+    account_ids = {owner.id for owner in owners}
+    if not account_ids:
         return []
     users = db.session.scalars(
         select(User)
-        .join(User.roles)
+        .join(AutomationMonitoring, AutomationMonitoring.user_id == User.id)
         .where(
             User.active.is_(True),
             # In SQL, this also leaves out users whose email is NULL.
             User.email != "",
-            or_(
-                and_(
-                    User.account_id.in_(admin_account_ids),
-                    Role.name == ACCOUNT_ADMIN_ROLE,
-                ),
-                and_(
-                    User.account_id.in_(consultancy_account_ids),
-                    Role.name == CONSULTANT_ROLE,
-                ),
-            ),
+            AutomationMonitoring.account_id.in_(account_ids),
         )
         .distinct()
         .order_by(User.id)
     ).all()
     users_to_notify = []
     for user in users:
-        # The roles above bring these users to the right organisations, and the ACL decides which automations they see there.
+        # The subscriptions decide which organisations the user hears about, as far as the user's current roles and account allow,
+        # and the ACL narrows that down to the automations they may read.
+        monitored_account_ids = get_effective_monitored_account_ids(user)
         readable_failures = [
             failure
             for failure in failures
             if failure.automation.asset.owner is not None
+            and failure.automation.asset.account_id in monitored_account_ids
             and user_has_scoped_permission(
                 user, "read", failure.automation.__acl__()["read"]
             )

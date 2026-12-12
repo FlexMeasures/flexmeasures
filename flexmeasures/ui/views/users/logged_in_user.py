@@ -8,6 +8,9 @@ from flexmeasures.auth.policy import check_access, user_can_reset_own_password
 from flexmeasures.data import db
 from flexmeasures.data.models.audit_log import AuditLog
 from flexmeasures.data.models.user import Account
+from flexmeasures.data.services.automation_monitoring import (
+    get_notification_subscriptions,
+)
 from flexmeasures.ui.views import flexmeasures_ui
 from flexmeasures.data.services.accounts import (
     get_number_of_assets_in_account,
@@ -51,5 +54,6 @@ def logged_in_user_view():
         account_role_names=account_role_names,
         can_view_account_auditlog=user_can_view_account_auditlog,
         can_view_user_auditlog=user_view_user_auditlog,
+        notification_subscriptions=get_notification_subscriptions(current_user),
         breadcrumb_info=get_breadcrumb_info(current_user),
     )

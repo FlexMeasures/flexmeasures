@@ -10,6 +10,9 @@ from flexmeasures.auth.policy import check_access, ADMIN_ROLE, ROLE_DISPLAY_ORDE
 from flexmeasures.data import db
 from flexmeasures.data.models.audit_log import AuditLog
 from flexmeasures.data.models.user import User, Role, Account
+from flexmeasures.data.services.automation_monitoring import (
+    get_notification_subscriptions,
+)
 from flexmeasures.data.services.users import (
     get_user_by_id_or_raise_notfound,
 )
@@ -82,6 +85,9 @@ def render_user(user: User | None, msg: str | None = None):
         role_display_order=ROLE_DISPLAY_ORDER,
         asset_count=user.account.number_of_assets,
         msg=msg,
+        notification_subscriptions=(
+            get_notification_subscriptions(user) if user is not None else []
+        ),
         breadcrumb_info=get_breadcrumb_info(user),
     )
 
