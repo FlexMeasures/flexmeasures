@@ -604,7 +604,7 @@ def compose_automation_digest(
 def send_automation_digests_to_users(
     failures: list[AutomationFailures], stuck_after: timedelta
 ):
-    """Email each account admin and consultant a digest of the failed automations they may read.
+    """Email each user subscribed to a failed automation's organisation a digest of the failed automations they may read.
 
     The runs are already marked as reported, so a digest that cannot be sent is logged rather than tried again.
     """
@@ -649,16 +649,9 @@ def send_automation_digests_to_users(
     multiple=True,
     help="User ID or email address to send the digest to. Use multiple times if needed. If not used, the default monitoring mail recipients are informed.",
 )
-@click.option(
-    "--notify-users",
-    is_flag=True,
-    default=False,
-    help="Also email the account admins and consultants of each asset's organisation a digest of the failed automations they may read.",
-)
 def monitor_automations(
     stuck_after_minutes: int | None = None,
     recipient: tuple[str, ...] = (),
-    notify_users: bool = False,
 ):
     """
     Email a digest of the automation runs that failed since the last check.
@@ -668,8 +661,8 @@ def monitor_automations(
     Each run is reported once, so a monitoring run that was missed is made up for by the next one.
     Repeated failures are collapsed per automation, and no email is sent when nothing failed.
 
-    With --notify-users, the admins of each asset's organisation and its consultants also receive a digest,
-    listing only the automations they may read.
+    Besides the host's digest, each user subscribed to an asset's organisation (see `AutomationMonitoring`)
+    also receives a digest, listing only the automations they may read.
     A run counts as reported once the host's digest is sent.
 
     Meant to be run regularly, for instance hourly from cron.
@@ -710,8 +703,7 @@ def monitor_automations(
         f"Reported {len(failed_runs)} failed run(s) of {len(failures)} automation(s) to {', '.join(email_recipients)}.",
         **MsgStyle.WARN,
     )
-    if notify_users:
-        send_automation_digests_to_users(failures, stuck_after)
+    send_automation_digests_to_users(failures, stuck_after)
 
 
 app.cli.add_command(fm_monitor)

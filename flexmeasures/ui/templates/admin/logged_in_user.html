@@ -14,6 +14,13 @@
             <button type="submit" class="btn btn-sm btn-responsive btn-info nav-button">Log out</button>
           </form>
         </div>
+        <div>
+          <button type="button"
+             class="btn btn-sm btn-info nav-button"
+             data-bs-toggle="modal"
+             data-bs-target="#notificationsModal"
+             title="Choose which accounts' automation failures you want to be notified about.">Notifications</button>
+        </div>
         {% if can_reset_own_password %}
         <div>
           <button type="button"
@@ -103,6 +110,36 @@
       </div>
     </div>
     
+  </div>
+</div>
+
+<!-- Notifications Modal -->
+<div class="modal fade" id="notificationsModal" tabindex="-1" aria-labelledby="notificationsModalLabel" aria-hidden="true">
+  <div class="modal-dialog">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title pe-2" id="notificationsModalLabel">Automation error notifications</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <form method="post" action="{{ url_for('flexmeasures_ui.logged_in_user_notifications_view') }}">
+        <div class="modal-body">
+          <p>Choose the accounts whose automation failures you want to hear about in a digest email.</p>
+          {% for account, subscribed in notification_subscriptions %}
+          <div class="mb-3 form-check">
+            <input type="checkbox" class="form-check-input" id="account_{{ account.id }}" name="account_id"
+                   value="{{ account.id }}" {% if subscribed %}checked{% endif %}>
+            <label class="form-check-label" for="account_{{ account.id }}">
+              {% if account.id == logged_in_user.account_id %}My account{% else %}{{ account.name }}{% endif %}
+            </label>
+          </div>
+          {% endfor %}
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+          <button type="submit" class="btn btn-primary create-button">Save</button>
+        </div>
+      </form>
+    </div>
   </div>
 </div>
 

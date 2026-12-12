@@ -6,22 +6,22 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import and_, not_, or_, select
+from sqlalchemy import and_, delete, not_, or_, select
 from sqlalchemy.orm import selectinload
 
 from flexmeasures.auth.policy import (
-    ACCOUNT_ADMIN_ROLE,
     CONSULTANT_ROLE,
     user_has_scoped_permission,
 )
 from flexmeasures.data import db
 from flexmeasures.data.models.automations import (
     Automation,
+    AutomationMonitoring,
     AutomationRun,
     AutomationRunJob,
 )
 from flexmeasures.data.models.generic_assets import GenericAsset
-from flexmeasures.data.models.user import Role, User
+from flexmeasures.data.models.user import Account, User
 from flexmeasures.data.services.automations import (
     AUTOMATION_RUN_RETRIED_TYPES,
     DIRECT_RUN_OF,
@@ -219,12 +219,63 @@ def group_failed_runs_by_automation(
     return list(failures.values())
 
 
+def get_subscribable_accounts(user: User) -> list[Account]:
+    """Return the accounts whose automations the user may subscribe to, ordered by name.
+
+    That is always the user's own account, and, for a user with the consultant role, every client account of it.
+    """
+    accounts = [user.account]
+    if user.has_role(CONSULTANT_ROLE):
+        accounts.extend(user.account.get_all_client_accounts())
+    return sorted(accounts, key=lambda account: account.name)
+
+
+def get_monitored_account_ids(user: User) -> set[int]:
+    """Return the IDs of the accounts whose automations the user subscribes to."""
+    return set(
+        db.session.scalars(
+            select(AutomationMonitoring.account_id).where(
+                AutomationMonitoring.user_id == user.id
+            )
+        )
+    )
+
+
+def get_notification_subscriptions(user: User) -> list[tuple[Account, bool]]:
+    """Return each account the user may subscribe to, with whether they are subscribed, for the notifications dialogue."""
+    monitored_account_ids = get_monitored_account_ids(user)
+    return [
+        (account, account.id in monitored_account_ids)
+        for account in get_subscribable_accounts(user)
+    ]
+
+
+def set_monitored_accounts(user: User, account_ids: list[int]) -> None:
+    """Subscribe the user to the automations of exactly the given accounts.
+
+    Only subscribable accounts (see `get_subscribable_accounts`) may be monitored.
+    """
+    subscribable_ids = {account.id for account in get_subscribable_accounts(user)}
+    invalid_ids = sorted(set(account_ids) - subscribable_ids)
+    if invalid_ids:
+        raise ValueError(
+            f"User {user.id} may not monitor account(s) {invalid_ids}: "
+            "only their own account and, as a consultant, its client accounts."
+        )
+    db.session.execute(
+        delete(AutomationMonitoring).where(AutomationMonitoring.user_id == user.id)
+    )
+    for account_id in sorted(set(account_ids)):
+        db.session.add(AutomationMonitoring(user_id=user.id, account_id=account_id))
+    db.session.commit()
+
+
 def get_users_to_notify(
     failures: list[AutomationFailures],
 ) -> list[tuple[User, list[AutomationFailures]]]:
     """Return who should hear about which failed automations, in a digest of their own.
 
-    Those are the account admins of each asset's organisation and the consultants of its consultancy organisation,
+    Those are the users subscribed to each asset's organisation (see `AutomationMonitoring`),
     as long as they are active, have an email address and may read the automation.
     Automations on public assets have no organisation, so only the host hears about them.
 
@@ -236,38 +287,24 @@ def get_users_to_notify(
         for failure in failures
         if failure.automation.asset.owner is not None
     }
-    admin_account_ids = {owner.id for owner in owners}
-    consultancy_account_ids = {
-        ancestor.id
-        for owner in owners
-        for ancestor in owner.get_consultancy_ancestors()
-    }
-    if not admin_account_ids:
+    account_ids = {owner.id for owner in owners}
+    if not account_ids:
         return []
     users = db.session.scalars(
         select(User)
-        .join(User.roles)
+        .join(AutomationMonitoring, AutomationMonitoring.user_id == User.id)
         .where(
             User.active.is_(True),
             # In SQL, this also leaves out users whose email is NULL.
             User.email != "",
-            or_(
-                and_(
-                    User.account_id.in_(admin_account_ids),
-                    Role.name == ACCOUNT_ADMIN_ROLE,
-                ),
-                and_(
-                    User.account_id.in_(consultancy_account_ids),
-                    Role.name == CONSULTANT_ROLE,
-                ),
-            ),
+            AutomationMonitoring.account_id.in_(account_ids),
         )
         .distinct()
         .order_by(User.id)
     ).all()
     users_to_notify = []
     for user in users:
-        # The roles above bring these users to the right organisations, and the ACL decides which automations they see there.
+        # The subscription brings these users to the right organisations, and the ACL decides which automations they see there.
         readable_failures = [
             failure
             for failure in failures

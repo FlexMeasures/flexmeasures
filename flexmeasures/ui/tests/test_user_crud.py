@@ -97,3 +97,85 @@ def test_user_audit_log_is_for_whoever_may_read_it(client, as_prosumer_user1):
     response = client.get(url_for("UserCrudUI:auditlog", id=other.id))
     assert response.status_code == 403
     assert other.username.encode() not in response.data
+
+
+def test_user_page_shows_notifications_dialogue(client, as_admin, setup_roles_users):
+    """The user page offers a notifications dialogue with a checkbox per subscribable account."""
+    user2 = find_user_by_email("test_prosumer_user_2@seita.nl")
+    page = client.get(url_for("UserCrudUI:get", id=user2.id))
+    assert page.status_code == 200
+    assert b'id="notificationsModal"' in page.data
+    assert b"My account" in page.data
+    assert f'id="account_{user2.account_id}"'.encode() in page.data
+
+
+def test_consultant_notifications_dialogue_lists_client_accounts(
+    client, as_consultant, setup_roles_users
+):
+    """A consultant's dialogue also offers each client account of their own account."""
+    user = find_user_by_email("test_consultant@seita.nl")
+    page = client.get(url_for("UserCrudUI:get", id=user.id))
+    assert page.status_code == 200
+    assert b"Test ConsultancyClient Account" in page.data
+
+
+def test_notifications_post_updates_subscriptions(
+    client, as_prosumer_account_admin, setup_roles_users
+):
+    """An account-admin may set the subscriptions of a user in their account."""
+    from flexmeasures.data.services.automation_monitoring import (
+        get_monitored_account_ids,
+    )
+
+    user2 = find_user_by_email("test_prosumer_user_2@seita.nl")
+    response = client.post(
+        f"/users/{user2.id}/notifications",
+        data={"account_id": [str(user2.account_id)]},
+        follow_redirects=True,
+    )
+    assert response.status_code == 200
+    assert get_monitored_account_ids(user2) == {user2.account_id}
+
+
+def test_notifications_post_as_user_from_other_account_is_forbidden(
+    client, as_prosumer_user1, setup_roles_users
+):
+    """A user may not set the subscriptions of a user in another account."""
+    dummy_user = find_user_by_email("test_dummy_user_3@seita.nl")
+    response = client.post(
+        f"/users/{dummy_user.id}/notifications", data={"account_id": []}
+    )
+    assert response.status_code == 403
+
+
+def test_logged_in_user_page_shows_notifications_and_saves_them(
+    client, as_prosumer_user1, setup_roles_users
+):
+    """The logged-in user's own page has the same dialogue, saving to their own subscriptions."""
+    from flexmeasures.data.services.automation_monitoring import (
+        get_monitored_account_ids,
+    )
+
+    page = client.get(url_for("flexmeasures_ui.logged_in_user_view"))
+    assert page.status_code == 200
+    assert b'id="notificationsModal"' in page.data
+    user = find_user_by_email("test_prosumer_user@seita.nl")
+    response = client.post(
+        url_for("flexmeasures_ui.logged_in_user_notifications_view"),
+        data={"account_id": [str(user.account_id)]},
+        follow_redirects=True,
+    )
+    assert response.status_code == 200
+    assert get_monitored_account_ids(user) == {user.account_id}
+
+
+def test_notifications_post_refuses_unsubscribable_accounts(
+    client, as_prosumer_user1, setup_roles_users
+):
+    """Subscribing to an account outside the user's own (and, as a consultant, its clients) is refused."""
+    dummy_account_id = find_user_by_email("test_dummy_user_3@seita.nl").account_id
+    response = client.post(
+        url_for("flexmeasures_ui.logged_in_user_notifications_view"),
+        data={"account_id": [str(dummy_account_id)]},
+    )
+    assert response.status_code == 400
