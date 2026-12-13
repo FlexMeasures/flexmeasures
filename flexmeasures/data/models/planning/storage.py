@@ -5120,12 +5120,15 @@ def validate_constraints(
     :param round_to_decimals:   Number of decimals to round off to before validating constraints.
     :returns:                   List of constraint violations, specifying their time, constraint and violation.
     """
-    float_df = constraints_df.astype(float)
-    is_missing = {
-        column: float_df[column].isna().to_numpy() for column in float_df.columns
+    # One numpy array per column, rather than going through pandas for each column (and each violation) separately.
+    float_columns = {
+        column: constraints_df[column].to_numpy(dtype=float, na_value=np.nan)
+        for column in constraints_df.columns
     }
+    is_missing = {column: np.isnan(array) for column, array in float_columns.items()}
     values = {
-        column: float_df[column].fillna(0).to_numpy() for column in float_df.columns
+        column: np.where(is_missing[column], 0.0, array)
+        for column, array in float_columns.items()
     }
 
     constraint_violations = []
@@ -5148,12 +5151,20 @@ def validate_constraints(
         for column in columns_involved:
             any_missing |= is_missing[column]
 
-        for dt in constraints_df.index[~condition_holds & ~any_missing]:
+        violated = ~condition_holds & ~any_missing
+        if not violated.any():
+            continue
+        # Read the values for the message by position (the index is unique), as a scalar lookup by label is slow.
+        original_values = {
+            column: constraints_df[column].to_numpy() for column in columns_involved
+        }
+        for position in np.flatnonzero(violated):
+            dt = constraints_df.index[position]
             value_replaced = constraint_expression
             for column in columns_involved:
                 value_replaced = re.sub(
                     get_pattern_match_word(column),
-                    f"{column} [{constraints_df.loc[dt, column]}] ",
+                    f"{column} [{original_values[column][position]}] ",
                     value_replaced,
                 )
             constraint_violations.append(
@@ -5173,10 +5184,13 @@ def prepend_series(series: pd.Series, value) -> pd.Series:
     :param series: series containing the timed values
     :param value: value to place in the first position
     """
-    # extend max
-    series = series.copy()
-    # insert `value` at time `series.index[0] - resolution` which creates a new entry at the end of the series
-    series[series.index[0] - series.index.freq] = value
-    # sort index to keep the time ordering
-    series = series.sort_index()
-    return series.shift(1)
+    # The new first index entry lies one step before the first one,
+    # and the whole thing is shifted by one step, so the last value falls off.
+    # The frequency is dropped, as it was when the new entry was set and the index sorted.
+    new_index = pd.DatetimeIndex(
+        series.index.insert(0, series.index[0] - series.index.freq), freq=None
+    )
+    shifted = np.concatenate(
+        [[np.nan], [value], series.to_numpy(dtype=float, na_value=np.nan)[:-1]]
+    )
+    return pd.Series(shifted, index=new_index, name=series.name)

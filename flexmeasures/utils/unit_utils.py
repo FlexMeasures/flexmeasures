@@ -110,14 +110,23 @@ def to_preferred(x: pint.Quantity) -> pint.Quantity:
     return x
 
 
+#: Unit identifiers that pint accepted, as parsing a unit with pint is slow and the same few identifiers are checked over and over.
+#: Only valid ones are remembered, as a unit that is invalid now could be defined later (e.g. by a plugin).
+_VALID_UNITS: set[str] = set()
+
+
 def is_valid_unit(unit: str) -> bool:
     """Return True if the pint library can work with this unit identifier."""
+    if isinstance(unit, str) and unit in _VALID_UNITS:
+        return True
     try:
         ur.Quantity(unit)
     except Exception:  # noqa B902
         # in practice, we encountered pint.errors.UndefinedUnitError, ValueError and AttributeError,
         # but since there may be more, here we simply catch them all
         return False
+    if isinstance(unit, str):
+        _VALID_UNITS.add(unit)
     return True
 
 
@@ -233,6 +242,10 @@ def determine_stock_unit(flow_unit: str, time_unit: str = "h"):
     return "{:~P}".format(stock.units)
 
 
+#: Results of units_are_convertible for valid units, keyed by (from_unit, to_unit, duration_known).
+_CONVERTIBLE: dict[tuple[str, str, bool], bool] = {}
+
+
 def units_are_convertible(
     from_unit: str, to_unit: str, duration_known: bool = True
 ) -> bool:
@@ -248,15 +261,27 @@ def units_are_convertible(
     """
     if not is_valid_unit(from_unit) or not is_valid_unit(to_unit):
         return False
+    # For two valid units the answer never changes, so it is remembered (working it out with pint is slow).
+    key = (from_unit, to_unit, duration_known)
+    if isinstance(from_unit, str) and isinstance(to_unit, str):
+        cached = _CONVERTIBLE.get(key)
+        if cached is not None:
+            return cached
     scalar = (
         ur.Quantity(from_unit).to_base_units() / ur.Quantity(to_unit).to_base_units()
     )
     if duration_known:
-        return scalar.dimensionality in (
+        convertible = scalar.dimensionality in (
             ur.Quantity("h").dimensionality,
             ur.Quantity("dimensionless").dimensionality,
         )
-    return scalar.dimensionality == ur.Quantity("dimensionless").dimensionality
+    else:
+        convertible = (
+            scalar.dimensionality == ur.Quantity("dimensionless").dimensionality
+        )
+    if isinstance(from_unit, str) and isinstance(to_unit, str):
+        _CONVERTIBLE[key] = convertible
+    return convertible
 
 
 def converts_flow_to_stock(from_unit: str, to_unit: str) -> bool:

@@ -523,7 +523,21 @@ def nanmin_of_series_and_value(s: pd.Series, value: float | pd.Series) -> pd.Ser
         # [left]:  datetime64[ns, +0000]
         # [right]: datetime64[ns, UTC]
         value = value.tz_convert("UTC")
-    return s.astype(float).fillna(value).clip(upper=value)
+        if not value.index.equals(s.index):
+            # Pandas aligns on the index here, so leave that to pandas.
+            return s.astype(float).fillna(value).clip(upper=value)
+        limit = value.to_numpy(dtype=float, na_value=np.nan)
+    elif isinstance(value, (int, float, np.number)):
+        limit = float(value)
+    else:
+        return s.astype(float).fillna(value).clip(upper=value)
+
+    # Same as fillna(limit).clip(upper=limit), on numpy arrays (a NaN limit does not clip).
+    # This is much faster than going through pandas for each of these steps.
+    values = s.to_numpy(dtype=float, na_value=np.nan)
+    filled = np.where(np.isnan(values), limit, values)
+    clipped = np.where(np.isnan(limit), filled, np.minimum(filled, limit))
+    return pd.Series(clipped, index=s.index, name=s.name)
 
 
 def initialize_energy_commitment(
