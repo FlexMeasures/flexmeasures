@@ -36,6 +36,7 @@ EXEMPT = {
     "test_utils.py": "no scheduling",
     "test_utils_fresh_db.py": "no scheduling",
     "test_validate_constraints.py": "checks constraint validation, not scheduling",
+    "test_curve_chain.py": "builds response curves from given costs, no scheduling",
 }
 
 TESTS_DIR = pathlib.Path(__file__).parent
