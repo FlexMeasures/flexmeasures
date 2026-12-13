@@ -532,7 +532,7 @@ def test_the_digest_line_names_the_organisations_id(
     """The line naming where an automation runs carries the organisation's id, so two organisations of the same name stay apart, in the host's digest as well as the user digests."""
     client = automations_per_organisation["client"]
     account = client.asset.owner
-    where = f"of organisation {account.id} '{account.name}'"
+    where = f"of organisation '{account.name}' (id {account.id})"
 
     result, outbox = monitor(app)
 
@@ -832,3 +832,101 @@ def test_the_digest_links_to_the_automation_once_the_base_url_is_set(
 
     assert result.exit_code == 0, result.output
     assert f"  runs and jobs: https://ems.example.test{link}" in outbox[0].body
+
+
+def test_digests_do_not_depend_on_the_order_users_are_processed_in(
+    app, fresh_db, setup_accounts_fresh_db, setup_roles_users_fresh_db
+):
+    """A plain user and a consultant of one organisation each get the digest their subscription says, whichever of them has the lower user id.
+
+    Regression test: the subscribable accounts were cached per account only, so the first candidate of an
+    organisation decided the set for all users of it, and a consultant processed after a plain user of the
+    same organisation heard about no client at all.
+    """
+    from flexmeasures.data.models.automations import AutomationMonitoring
+    from flexmeasures.data.models.data_sources import DataSource
+    from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
+    from flexmeasures.data.models.user import Account, AccountRole, Role, User
+
+    consultant_role = fresh_db.session.scalars(
+        select(Role).filter_by(name="consultant")
+    ).one()
+    member_role = fresh_db.session.scalars(
+        select(Role).filter_by(name="account-member")
+    ).one()
+    consultancy = Account(
+        name="Order Test Consultancy",
+        account_roles=[
+            fresh_db.session.scalars(
+                select(AccountRole).filter_by(name="Consultancy")
+            ).one()
+        ],
+    )
+    fresh_db.session.add(consultancy)
+    fresh_db.session.flush()
+    client = Account(
+        name="Order Test Client",
+        account_roles=[
+            fresh_db.session.scalars(
+                select(AccountRole).filter_by(name="ConsultancyClient")
+            ).one()
+        ],
+        consultancy_account_id=consultancy.id,
+    )
+    fresh_db.session.add(client)
+    fresh_db.session.flush()
+    # The plain user is created first, so it gets the lower id and is processed first.
+    plain = User(
+        username="Order test plain user",
+        email="order_test_plain@seita.nl",
+        account=consultancy,
+        flexmeasures_roles=[member_role],
+        active=True,
+        fs_uniquifier=uuid.uuid4().hex,
+    )
+    consultant = User(
+        username="Order test consultant",
+        email="order_test_consultant@seita.nl",
+        account=consultancy,
+        flexmeasures_roles=[member_role, consultant_role],
+        active=True,
+        fs_uniquifier=uuid.uuid4().hex,
+    )
+    fresh_db.session.add_all([plain, consultant])
+    fresh_db.session.flush()
+    fresh_db.session.add_all(
+        [
+            AutomationMonitoring(user_id=plain.id, account_id=consultancy.id),
+            AutomationMonitoring(user_id=consultant.id, account_id=client.id),
+        ]
+    )
+    asset_type = GenericAssetType(name="order test site")
+    generator = DataSource(name="Order test forecaster", type="forecaster")
+    automations = {}
+    for key, owner in (("consultancy", consultancy), ("client", client)):
+        automation = Automation(
+            asset=GenericAsset(
+                name=f"order test {key} site",
+                generic_asset_type=asset_type,
+                owner=owner,
+            ),
+            name=f"order test {key} forecasts",
+            cronstr="0 1 * * *",
+            generator=generator,
+        )
+        automations[key] = automation
+        fresh_db.session.add(automation)
+    fresh_db.session.commit()
+    for automation in automations.values():
+        add_run(fresh_db, automation, DUE_AT, execution_state="failed")
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    digests = emails_by_user(outbox)
+    consultant_digest = digests["order_test_consultant@seita.nl"]
+    assert f"Automation {automations['client'].id} " in consultant_digest
+    assert f"Automation {automations['consultancy'].id} " not in consultant_digest
+    plain_digest = digests["order_test_plain@seita.nl"]
+    assert f"Automation {automations['consultancy'].id} " in plain_digest
+    assert f"Automation {automations['client'].id} " not in plain_digest

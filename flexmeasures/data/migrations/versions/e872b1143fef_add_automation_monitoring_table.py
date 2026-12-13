@@ -10,6 +10,11 @@ instead of the former `--notify-users` flag, which notified every account admin 
 The table starts out with those same subscriptions, so the behaviour carries over 1:1:
 each account admin is subscribed to their own account, and each consultant to all client accounts
 of their account (at any depth in the consultancy chain).
+
+Note that under a consultancy cycle the backfill's `path` guard lets the walk return to the root,
+so a consultant also gets subscribed to their own organisation, while `Account.get_all_client_accounts()`
+stops before the root. The own organisation is subscribable anyway, so the difference is harmless;
+it is documented here so nobody "fixes" one side to match the other later.
 """
 
 from alembic import op

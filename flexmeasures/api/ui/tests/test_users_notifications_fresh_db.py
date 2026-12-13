@@ -6,6 +6,7 @@ import pytest
 from flask import url_for
 from sqlalchemy import select
 
+from flexmeasures.data.models.audit_log import AuditLog
 from flexmeasures.data.models.user import User
 from flexmeasures.data.services.automation_monitoring import (
     get_monitored_account_ids,
@@ -177,6 +178,29 @@ def test_listing_an_account_twice_is_refused(
     assert (
         get_monitored_account_ids(reload_user(fresh_db, requesting_user.email)) == set()
     )
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_saving_subscriptions_is_visible_in_the_organisations_audit_log(
+    client, fresh_db, setup_roles_users_fresh_db, requesting_user
+):
+    """The subscription change is audit-logged with the affected account set, so the organisation's audit log shows it."""
+    response = client.patch(
+        url_for("UserNotificationsAPI:notifications", id=requesting_user.id),
+        json={"account-ids": [requesting_user.account_id]},
+    )
+
+    assert response.status_code == 200
+    record = fresh_db.session.scalars(
+        select(AuditLog).where(
+            AuditLog.affected_user_id == requesting_user.id,
+            AuditLog.event.ilike("%automation monitoring subscriptions%"),
+        )
+    ).one()
+    assert record.affected_account_id == requesting_user.account_id
+    assert "automation monitoring subscriptions" in record.event
 
 
 @pytest.mark.parametrize(

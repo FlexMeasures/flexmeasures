@@ -584,7 +584,7 @@ Switching it off only keeps the automation out of these digests; the automation 
 The digest goes to :ref:`default_monitoring_mail_recipients`, or to whoever you name with ``--recipient`` (a user ID or an email address, as often as needed).
 The command stays out of ``flexmeasures jobs run-automations``, so that a problem with monitoring, such as an unreachable mail server, never holds up the automations themselves.
 
-Users can subscribe to the automations of an account, in the *Notifications* dialogue on their own user page (``/logged-in-user``), or, for account admins, on the page of a user in their account (``/users/<id>``).
+Users can subscribe to the automations of an organisation, in the *Notifications* dialogue on their own user page (``/logged-in-user``), or, for account admins, on the page of a user in their account (``/users/<id>``).
 Each subscribed user then receives one email per monitoring run, listing only the automations of the organisations they subscribed to that they can see:
 a user hears about the organisations they ticked, not about every failure they may read, which is stricter than the former ``--notify-users`` flag that went by the ACL alone.
 So an account admin who wants to keep hearing about their own organisation, which the migration subscribed them to, leaves that box ticked.

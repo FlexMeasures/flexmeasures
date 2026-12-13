@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import and_, delete, not_, or_, select
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, selectinload
 
 from flexmeasures.auth.policy import (
     CONSULTANT_ROLE,
@@ -241,16 +241,28 @@ def get_monitored_account_ids(user: User) -> set[int]:
     )
 
 
-def get_effective_monitored_account_ids(user: User) -> set[int]:
+def get_effective_monitored_account_ids(
+    user: User,
+    monitored_account_ids: set[int] | None = None,
+    subscribable_account_ids: set[int] | None = None,
+) -> set[int]:
     """Return the IDs of the accounts whose automations the user subscribes to and may still monitor.
 
     A subscription outlives the right it rests on: a consultant who loses the consultant role keeps their client subscriptions,
     which count again once the role is back, and a user who is moved to another account keeps the subscriptions of the account they left.
     Until then they take no effect, so the monitor checks them against the user's current authorisation at send time,
     rather than relying on every write path that can change a role or an account to prune the table.
+
+    :param monitored_account_ids:   The user's subscriptions, if already fetched (see `get_monitored_account_ids`).
+    :param subscribable_account_ids: The accounts the user may monitor, if already resolved (see `get_subscribable_accounts`).
     """
-    subscribable_ids = {account.id for account in get_subscribable_accounts(user)}
-    return get_monitored_account_ids(user) & subscribable_ids
+    if monitored_account_ids is None:
+        monitored_account_ids = get_monitored_account_ids(user)
+    if subscribable_account_ids is None:
+        subscribable_account_ids = {
+            account.id for account in get_subscribable_accounts(user)
+        }
+    return monitored_account_ids & subscribable_account_ids
 
 
 @dataclass(frozen=True)
@@ -358,12 +370,14 @@ def get_users_to_notify(
             User.email != "",
             AutomationMonitoring.account_id.in_(account_ids),
         )
+        .options(joinedload(User.account), selectinload(User.flexmeasures_roles))
         .distinct()
         .order_by(User.id)
     ).all()
     if not users:
         return []
-    # All subscriptions of the candidate users in one query, and the subscribable accounts resolved once per account,
+    # All subscriptions of the candidate users in one query, and the subscribable accounts resolved once per
+    # (account, consultant role) pair — the role is part of what the answer depends on, so part of the key —
     # so that this function does not run a query per user.
     monitored_by_user: dict[int, set[int]] = defaultdict(set)
     for user_id, monitored_account_id in db.session.execute(
@@ -372,17 +386,19 @@ def get_users_to_notify(
         )
     ):
         monitored_by_user[user_id].add(monitored_account_id)
-    subscribable_ids_by_account: dict[int, set[int]] = {}
+    subscribable_ids_by_key: dict[tuple[int, bool], set[int]] = {}
 
     def get_effective_ids(user: User) -> set[int]:
-        if user.account_id not in subscribable_ids_by_account:
+        is_consultant = user.has_role(CONSULTANT_ROLE)
+        key = (user.account_id, is_consultant)
+        if key not in subscribable_ids_by_key:
             accounts = [user.account]
-            if user.has_role(CONSULTANT_ROLE):
+            if is_consultant:
                 accounts.extend(user.account.get_all_client_accounts())
-            subscribable_ids_by_account[user.account_id] = {
-                account.id for account in accounts
-            }
-        return monitored_by_user[user.id] & subscribable_ids_by_account[user.account_id]
+            subscribable_ids_by_key[key] = {account.id for account in accounts}
+        return get_effective_monitored_account_ids(
+            user, monitored_by_user[user.id], subscribable_ids_by_key[key]
+        )
 
     users_to_notify = []
     for user in users:

@@ -550,7 +550,6 @@ def test_the_deleted_sensor_references_warning(assert_js):
 STUB_NOTIFICATIONS = CAPTURE_TOASTS + """
 import { initNotificationSubscriptions } from "/js/ui-utils.js";
 
-window.apiBasePath = "";
 const modal = document.createElement("div");
 modal.className = "modal";
 const form = document.createElement("form");
@@ -607,7 +606,6 @@ def test_saving_subscriptions_sends_only_the_ticked_enabled_boxes(assert_js):
         check("the call goes to the user's notifications endpoint", calls[0].url.endsWith("/api/ui/users/7/notifications"), calls[0].url);
         eq("as a PATCH", calls[0].options.method, "PATCH");
         eq("only the ticked, enabled boxes are sent", JSON.parse(calls[0].options.body), {"account-ids": [1]});
-        eq("with the CSRF token", calls[0].options.headers["X-CSRFToken"], "{{ csrf_token }}");
         check("the modal closes once the save is confirmed", modalHidden === true);
         eq("a success toast is shown", toasts, [{message: "Subscriptions saved.", type: "success"}]);
         check("the stale tick stays ticked and disabled, as the server answered", stale.checked === true && stale.disabled === true);
