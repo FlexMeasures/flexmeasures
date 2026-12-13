@@ -15,17 +15,18 @@ from werkzeug.exceptions import UnprocessableEntity
 
 from flexmeasures.auth.policy import check_access
 from flexmeasures.data import db
-from flexmeasures.data.models.audit_log import AuditLog
 from flexmeasures.data.services.automation_monitoring import (
     get_notification_subscriptions,
     set_monitored_accounts,
 )
-from flexmeasures.data.services.users import get_user_by_id_or_raise_notfound
-from flexmeasures.utils.time_utils import server_now
+from flexmeasures.data.services.users import (
+    create_user_audit_log,
+    get_user_by_id_or_raise_notfound,
+)
 
 
 def is_a_set_of_unique_account_ids(account_ids: list[int]) -> None:
-    """Validate that no account is listed twice, since the request replaces the whole subscription set."""
+    """Validate that no account is listed twice, since the request sets the user's subscriptions."""
     if len(set(account_ids)) != len(account_ids):
         raise ValidationError("Each account may be listed only once.")
 
@@ -75,12 +76,8 @@ class UserNotificationsAPI(FlaskView):
         except ValueError as exc:
             raise UnprocessableEntity(str(exc))
         db.session.add(
-            AuditLog(
-                event_datetime=server_now(),
-                event=f"Updated automation monitoring subscriptions for user {user.username}",
-                active_user_id=current_user.id,
-                active_user_name=current_user.username,
-                affected_user_id=user.id,
+            create_user_audit_log(
+                "updated their automation monitoring subscriptions", user
             )
         )
         db.session.commit()

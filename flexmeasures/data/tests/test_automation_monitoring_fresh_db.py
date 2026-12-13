@@ -141,3 +141,23 @@ def test_a_subscription_to_the_account_the_user_left_takes_no_effect(
 
     assert get_monitored_account_ids(user) == {own_account_id}
     assert get_effective_monitored_account_ids(user) == set()
+
+
+def test_saving_subscriptions_keeps_a_subscription_that_takes_no_effect(
+    fresh_db, setup_roles_users_fresh_db
+):
+    """Saving replaces only the subscribable subscriptions, so a stale one survives an unrelated save and comes back with the role."""
+    consultant = _user("test_consultant@seita.nl")
+    client_account_id = _client_account_id(fresh_db)
+    set_monitored_accounts(consultant, [client_account_id])
+    consultant.flexmeasures_roles = [
+        role for role in consultant.flexmeasures_roles if role.name != CONSULTANT_ROLE
+    ]
+    fresh_db.session.commit()
+
+    set_monitored_accounts(consultant, [consultant.account_id])
+
+    assert get_monitored_account_ids(consultant) == {
+        consultant.account_id,
+        client_account_id,
+    }

@@ -488,7 +488,7 @@ export function initNotificationSubscriptions() {
     form.addEventListener("submit", function (event) {
       event.preventDefault();
       // A ticked box of a subscription that no longer takes effect is disabled, and so is not submitted:
-      // saving drops that row, which is what removes a subscription the user may no longer use.
+      // the server keeps that subscription, which takes effect again once the user may monitor the organisation again.
       const accountIds = Array.from(
         form.querySelectorAll('input[name="account_id"]:checked:not(:disabled)'),
       ).map((checkbox) => Number(checkbox.value));
@@ -501,7 +501,18 @@ export function initNotificationSubscriptions() {
         body: JSON.stringify({ "account-ids": accountIds }),
       })
         .then(rejectIfNotOk)
-        .then(() => {
+        .then((response) => response.json())
+        .then((subscriptions) => {
+          // Show the saved state, including subscriptions that take no effect, as the server sees it.
+          subscriptions.forEach((subscription) => {
+            const checkbox = form.querySelector(
+              `input[name="account_id"][value="${subscription.account_id}"]`,
+            );
+            if (checkbox) {
+              checkbox.checked = subscription.subscribed;
+              checkbox.disabled = !subscription.effective;
+            }
+          });
           showToast("Subscriptions saved.", "success");
           bootstrap.Modal.getOrCreateInstance(
             form.closest(".modal"),

@@ -122,8 +122,20 @@ def test_user_page_shows_notifications_dialogue(client, as_admin, setup_roles_us
     page = client.get(url_for("UserCrudUI:get", id=user2.id))
     assert page.status_code == 200
     assert b'id="notificationsModal"' in page.data
-    assert f"{user2.account.name} ({user2.username}'s account)".encode() in page.data
+    assert (
+        f"{user2.account.name} ({user2.username}'s organisation)".encode() in page.data
+    )
     assert f'id="account_{user2.account_id}"'.encode() in page.data
+
+
+def test_user_page_hides_notifications_dialogue_from_whoever_may_not_edit(
+    client, as_prosumer_user1
+):
+    """A colleague who may read the page but not edit it gets no notifications dialogue, so the subscriptions do not leak."""
+    colleague = find_user_by_email("test_prosumer_user_3@seita.nl")
+    page = client.get(url_for("UserCrudUI:get", id=colleague.id))
+    assert page.status_code == 200
+    assert b'id="notificationsModal"' not in page.data
 
 
 def test_consultant_notifications_dialogue_lists_client_accounts(
@@ -144,4 +156,4 @@ def test_logged_in_user_page_shows_the_notifications_dialogue(
     assert page.status_code == 200
     assert b'id="notificationsModal"' in page.data
     assert b"js-notifications-form" in page.data
-    assert b"Test Prosumer Account (my account)" in page.data
+    assert b"Test Prosumer Account (my organisation)" in page.data

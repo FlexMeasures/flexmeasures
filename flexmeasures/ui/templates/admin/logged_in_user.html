@@ -105,7 +105,7 @@
              class="btn btn-sm btn-responsive btn-info nav-button"
              data-bs-toggle="modal"
              data-bs-target="#notificationsModal"
-             title="Choose which accounts' automation failures you want to be notified about.">Notifications</button>
+             title="Choose which organisations' automation failures you want to be notified about.">Notifications</button>
         </div>
       </div>
     </div>
@@ -123,7 +123,7 @@
       </div>
       <form class="js-notifications-form" data-user-id="{{ logged_in_user.id }}">
         <div class="modal-body">
-          <p>Choose the accounts whose automation failures you want to hear about in a digest email.</p>
+          <p>Choose the organisations whose automation failures you want to hear about in a digest email.</p>
           {% if notification_subscriptions | selectattr("effective", "equalto", false) | list %}
           <p class="alert alert-warning">The ticked client organisations have no effect until you have the consultant role again; you cannot add more until then.</p>
           {% endif %}
@@ -133,7 +133,7 @@
                    value="{{ subscription.account.id }}" {% if subscription.subscribed %}checked{% endif %}
                    {% if not subscription.effective %}disabled{% endif %}>
             <label class="form-check-label" for="account_{{ subscription.account.id }}">
-              {{ subscription.account.name }}{% if subscription.account.id == logged_in_user.account_id %} (my account){% endif %}
+              {{ subscription.account.name }}{% if subscription.account.id == logged_in_user.account_id %} (my organisation){% endif %}
             </label>
           </div>
           {% endfor %}

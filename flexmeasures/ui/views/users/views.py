@@ -86,7 +86,9 @@ def render_user(user: User | None, msg: str | None = None):
         asset_count=user.account.number_of_assets,
         msg=msg,
         notification_subscriptions=(
-            get_notification_subscriptions(user) if user is not None else []
+            get_notification_subscriptions(user)
+            if user is not None and can_edit_user_details
+            else []
         ),
         breadcrumb_info=get_breadcrumb_info(user),
     )

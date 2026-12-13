@@ -27,7 +27,7 @@
              class="btn btn-sm btn-responsive btn-info nav-button"
              data-bs-toggle="modal"
              data-bs-target="#notificationsModal"
-             title="Choose which accounts' automation failures this user wants to be notified about.">Notifications</button>
+             title="Choose which organisations' automation failures this user wants to be notified about.">Notifications</button>
         </div>
         {% endif %}
 
@@ -199,6 +199,7 @@
   </div>
 </div>
 
+{% if can_edit_user_details %}
 <!-- Notifications Modal -->
 <div class="modal fade" id="notificationsModal" tabindex="-1" aria-labelledby="notificationsModalLabel"
   aria-hidden="true">
@@ -210,7 +211,7 @@
       </div>
       <form class="js-notifications-form" data-user-id="{{ user.id }}">
         <div class="modal-body">
-          <p>Choose the accounts whose automation failures this user wants to hear about in a digest email.</p>
+          <p>Choose the organisations whose automation failures this user wants to hear about in a digest email.</p>
           {% if notification_subscriptions | selectattr("effective", "equalto", false) | list %}
           <p class="alert alert-warning">The ticked client organisations have no effect until this user has the consultant role again; no more can be added until then.</p>
           {% endif %}
@@ -220,7 +221,7 @@
                    value="{{ subscription.account.id }}" {% if subscription.subscribed %}checked{% endif %}
                    {% if not subscription.effective %}disabled{% endif %}>
             <label class="form-check-label" for="account_{{ subscription.account.id }}">
-              {{ subscription.account.name }}{% if subscription.account.id == user.account_id %} ({% if user.id == current_user.id %}my account{% else %}{{ user.username }}'s account{% endif %}){% endif %}
+              {{ subscription.account.name }}{% if subscription.account.id == user.account_id %} ({% if user.id == current_user.id %}my organisation{% else %}{{ user.username }}'s organisation{% endif %}){% endif %}
             </label>
           </div>
           {% endfor %}
@@ -233,6 +234,7 @@
     </div>
   </div>
 </div>
+{% endif %}
 {% endif %}
 
 <script type="module">

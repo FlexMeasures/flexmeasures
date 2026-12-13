@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
@@ -304,6 +304,9 @@ def set_monitored_accounts(user: User, account_ids: list[int]) -> None:
     """Subscribe the user to the automations of exactly the given accounts.
 
     Only subscribable accounts (see `get_subscribable_accounts`) may be monitored.
+    Subscriptions to accounts the user may no longer monitor are left alone:
+    they take no effect until the right is back (see `get_effective_monitored_account_ids`),
+    and are removed once the user may monitor the account again and unticks it.
     """
     subscribable_ids = {account.id for account in get_subscribable_accounts(user)}
     invalid_ids = sorted(set(account_ids) - subscribable_ids)
@@ -313,7 +316,10 @@ def set_monitored_accounts(user: User, account_ids: list[int]) -> None:
             "only their own account and, as a consultant, its client accounts."
         )
     db.session.execute(
-        delete(AutomationMonitoring).where(AutomationMonitoring.user_id == user.id)
+        delete(AutomationMonitoring).where(
+            AutomationMonitoring.user_id == user.id,
+            AutomationMonitoring.account_id.in_(subscribable_ids),
+        )
     )
     for account_id in sorted(set(account_ids)):
         db.session.add(AutomationMonitoring(user_id=user.id, account_id=account_id))
@@ -354,11 +360,34 @@ def get_users_to_notify(
         .distinct()
         .order_by(User.id)
     ).all()
+    if not users:
+        return []
+    # All subscriptions of the candidate users in one query, and the subscribable accounts resolved once per account,
+    # so that this function does not run a query per user.
+    monitored_by_user: dict[int, set[int]] = defaultdict(set)
+    for user_id, monitored_account_id in db.session.execute(
+        select(AutomationMonitoring.user_id, AutomationMonitoring.account_id).where(
+            AutomationMonitoring.user_id.in_([user.id for user in users])
+        )
+    ):
+        monitored_by_user[user_id].add(monitored_account_id)
+    subscribable_ids_by_account: dict[int, set[int]] = {}
+
+    def get_effective_ids(user: User) -> set[int]:
+        if user.account_id not in subscribable_ids_by_account:
+            accounts = [user.account]
+            if user.has_role(CONSULTANT_ROLE):
+                accounts.extend(user.account.get_all_client_accounts())
+            subscribable_ids_by_account[user.account_id] = {
+                account.id for account in accounts
+            }
+        return monitored_by_user[user.id] & subscribable_ids_by_account[user.account_id]
+
     users_to_notify = []
     for user in users:
         # The subscriptions decide which organisations the user hears about, as far as the user's current roles and account allow,
         # and the ACL narrows that down to the automations they may read.
-        monitored_account_ids = get_effective_monitored_account_ids(user)
+        monitored_account_ids = get_effective_ids(user)
         readable_failures = [
             failure
             for failure in failures
