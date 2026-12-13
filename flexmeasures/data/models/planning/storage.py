@@ -4280,24 +4280,41 @@ class StorageScheduler(MetaStorageScheduler):
         ]
         key_range = [i for i, _ in keys]
 
-        def connection_costs(z: np.ndarray, planned: float, kink_list) -> np.ndarray:
-            """:meth:`_connection_cost` for an array of connection powers."""
+        def connection_costs(
+            z: np.ndarray, planned: float, kink_list
+        ) -> tuple[np.ndarray, np.ndarray]:
+            """:meth:`_connection_cost` for an array of connection powers, and the sum of the slopes of the kinks that add to each cost (for its rounding error)."""
             cost = np.zeros_like(z)
+            slopes = np.zeros_like(z)
             for position, slope, *side in kink_list:
                 if position > planned + tolerance:
-                    cost += slope * np.maximum(z - position, 0.0)
+                    distance = np.maximum(z - position, 0.0)
                 elif position < planned - tolerance:
-                    cost += slope * np.maximum(position - z, 0.0)
+                    distance = np.maximum(position - z, 0.0)
                 elif side and side[0]:
-                    cost += slope * np.maximum(side[0] * (z - position), 0.0)
+                    distance = np.maximum(side[0] * (z - position), 0.0)
                 else:
-                    cost += slope * np.abs(z - position)
-            return cost
+                    distance = np.abs(z - position)
+                cost += slope * distance
+                slopes += np.where(distance > 0, slope, 0.0)
+            return cost, slopes
 
-        def pwl_costs(f, z: np.ndarray) -> np.ndarray:
-            """A convex piecewise-linear cost (see :class:`~flexmeasures.data.models.planning.curve_chain.ConvexPWL`) for an array of arguments."""
+        def pwl_costs(f, z: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            """A convex piecewise-linear cost (see :class:`~flexmeasures.data.models.planning.curve_chain.ConvexPWL`) for an array of arguments, and its slope at each (for its rounding error)."""
             xs = np.asarray(f.xs, dtype=float)
             ys = np.asarray(f.ys, dtype=float)
+            # The slope of each piece, with the slopes beyond the ends (0 where the domain ends, as the cost is infinite there anyway).
+            widths = np.diff(xs)
+            pieces = np.divide(
+                np.diff(ys), widths, out=np.zeros_like(widths), where=widths > 0
+            )
+            pieces = np.abs(
+                np.concatenate([[f.left_slope or 0.0], pieces, [f.right_slope or 0.0]])
+            )
+            # Right on a breakpoint, the cost is its value exactly, which no slope multiplies.
+            right_of = np.searchsorted(xs, z, side="right")
+            on_breakpoint = right_of != np.searchsorted(xs, z, side="left")
+            slopes = np.where(on_breakpoint, 0.0, pieces[right_of])
             cost = np.interp(z, xs, ys)
             below, above = z < xs[0], z > xs[-1]
             cost = np.where(
@@ -4318,7 +4335,7 @@ class StorageScheduler(MetaStorageScheduler):
                 ),
                 cost,
             )
-            return cost
+            return cost, slopes
 
         # Per key, the candidate powers that do not depend on the deviation, and the connection powers whose candidates do (shifted by it).
         static_candidates = []
@@ -4345,68 +4362,131 @@ class StorageScheduler(MetaStorageScheduler):
                 )
             )
 
+        # Twice the largest power a cost is computed from (besides the deviation), which sets the size of its rounding errors.
+        power_scale = 2 * max(
+            [abs(p), abs(planned_connection_power)]
+            + [abs(edge) for lo, hi in ranges for edge in (lo, hi)]
+            + [abs(kink[0]) for kink in list(kinks) + list(device_kinks)]
+            + [
+                abs(position)
+                for chain_cost in chain or []
+                for position in chain_cost.xs
+            ]
+        )
+
         def options_many(
             deviations: np.ndarray,
-        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-            """Per deviation and per range (and combination of the later devices' ranges), its best power, that power's cost, its tie-break and its breach of a hard site capacity, as arrays ``(cost, tie, power, breach)`` of shape (deviations, keys).
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            """Per deviation and per range (and combination of the later devices' ranges), its best power, that power's cost, its tie-break, its breach of a hard site capacity and its cost's rounding error, as arrays ``(cost, tie, power, breach, error)`` of shape (deviations, keys).
 
             The best power crosses a hard site capacity least; among those, the cost is convex and piecewise linear in the device's power,
             so its minimum within a range lies at a range end, at a kink, at a hard capacity, or (where it is flat) nearest the plan.
-            Costs within 1e-9 of each other count as equal, and so do breaches within the tolerance.
+            Costs within their rounding errors of each other count as equal (see `ties_within_error`), and so do breaches within the tolerance.
             """
             x = np.asarray(deviations, dtype=float)[:, None] + offset
             costs = np.empty((x.shape[0], len(keys)))
             ties = np.empty_like(costs)
             powers = np.empty_like(costs)
             breaches = np.empty_like(costs)
+            errors = np.empty_like(costs)
             rows = np.arange(x.shape[0])
             for key, (i, c) in enumerate(keys):
                 lo, hi = ranges[i]
-                power = np.clip(
-                    np.concatenate(
-                        [
-                            np.broadcast_to(
-                                static_candidates[key],
-                                (x.shape[0], len(static_candidates[key])),
-                            ),
-                            moving_candidates[key][None, :] - x,
-                        ],
-                        axis=1,
-                    ),
-                    lo,
-                    hi,
+                unclipped = np.concatenate(
+                    [
+                        np.broadcast_to(
+                            static_candidates[key],
+                            (x.shape[0], len(static_candidates[key])),
+                        ),
+                        moving_candidates[key][None, :] - x,
+                    ],
+                    axis=1,
                 )
+                power = np.clip(unclipped, lo, hi)
+                # A moving candidate within its range puts the connection exactly on its position, which `x + power` may miss by a rounding error,
+                # and the price of a hard site capacity there would make that error count.
+                # So either the connection power is exact (for such a candidate) or the device's power is (for the others, which are fixed or clipped to a range end).
+                moving = np.zeros(unclipped.shape, dtype=bool)
+                moving[:, len(static_candidates[key]) :] = True
+                exact = moving & (unclipped == power)
+                connection = np.where(
+                    exact,
+                    np.broadcast_to(
+                        np.concatenate(
+                            [
+                                np.zeros(len(static_candidates[key])),
+                                moving_candidates[key],
+                            ]
+                        ),
+                        unclipped.shape,
+                    ),
+                    x + power,
+                )
+                rounding = np.spacing(np.abs(x) + power_scale)
                 if chain is None:
-                    cost = connection_costs(x + power, planned_connection_power, kinks)
+                    cost, connection_slopes = connection_costs(
+                        connection, planned_connection_power, kinks
+                    )
                 else:
-                    cost = pwl_costs(chain[c], x + power)
-                cost = cost + connection_costs(power, p, device_kinks)
+                    cost, connection_slopes = pwl_costs(chain[c], connection)
+                device_cost, device_slopes = connection_costs(power, p, device_kinks)
+                cost = cost + device_cost
                 if energy_value is not None:
                     cost = (
                         cost
                         + tilt_up * np.maximum(power - p, 0.0)
                         + tilt_down * np.minimum(power - p, 0.0)
                     )
+                    device_slopes = device_slopes + np.where(
+                        power > p,
+                        abs(tilt_up),
+                        np.where(power < p, abs(tilt_down), 0.0),
+                    )
+                # Each slope that adds to a cost multiplies the rounding error of its power, and summing the terms rounds the cost itself.
+                finite = np.isfinite(cost)
+                error = np.where(
+                    finite,
+                    np.where(exact, device_slopes, connection_slopes) * rounding
+                    + np.spacing(np.abs(np.where(finite, cost, 0.0))),
+                    0.0,
+                )
                 tie = np.abs(power - p)
-                breach = hard_breach(x + power, c)
+                breach = hard_breach(connection, c)
                 least = np.min(breach, axis=1, keepdims=True)
                 cost = np.where(breach <= least + tolerance, cost, np.inf)
-                lowest = np.min(cost, axis=1, keepdims=True)
-                j = np.argmin(np.where(cost <= lowest + 1e-9, tie, np.inf), axis=1)
+                j = ties_within_error(cost, error, tie)
                 costs[:, key] = cost[rows, j]
                 ties[:, key] = tie[rows, j]
                 powers[:, key] = power[rows, j]
                 breaches[:, key] = breach[rows, j]
-            return costs, ties, powers, breaches
+                errors[:, key] = error[rows, j]
+            return costs, ties, powers, breaches, errors
+
+        def ties_within_error(
+            costs: np.ndarray, errors: np.ndarray, ties: np.ndarray
+        ) -> np.ndarray:
+            """Per row, the column with the lowest cost, and among the costs that differ from it by no more than their rounding errors, the one with the lowest tie-break (the first on a tie).
+
+            Only a rounding error makes a tie: costs that really differ, however little, are no tie.
+            A fixed tolerance would tie a device that values its energy a hair below the connection's price (as the preference for a full storage sooner leaves it),
+            so that it would keep its plan for small deviations only, and its curve would jump there, the further the smaller the prices.
+            """
+            rows = np.arange(costs.shape[0])
+            lowest = np.argmin(costs, axis=1)
+            margin = 16 * (errors + errors[rows, lowest][:, None])
+            within = costs <= costs[rows, lowest][:, None] + margin
+            return np.argmin(np.where(within, ties, np.inf), axis=1)
 
         def best_keys(
-            costs: np.ndarray, ties: np.ndarray, breaches: np.ndarray
+            costs: np.ndarray,
+            ties: np.ndarray,
+            breaches: np.ndarray,
+            errors: np.ndarray,
         ) -> np.ndarray:
-            """Per deviation, among the keys that cross a hard site capacity least, the one with the lowest cost, and among costs within 1e-9 of it the lowest tie-break (the first on a tie)."""
+            """Per deviation, among the keys that cross a hard site capacity least, the one with the lowest cost, and among costs within their rounding errors of it the lowest tie-break (the first on a tie)."""
             least = np.min(breaches, axis=1, keepdims=True)
             costs = np.where(breaches <= least + tolerance, costs, np.inf)
-            lowest = np.min(costs, axis=1, keepdims=True)
-            return np.argmin(np.where(costs <= lowest + 1e-9, ties, np.inf), axis=1)
+            return ties_within_error(costs, errors, ties)
 
         # Deviations where a range's best power or cost changes slope: where one of its edges, or the plan, puts the connection on a kink.
         if chain is None:
@@ -4439,8 +4519,8 @@ class StorageScheduler(MetaStorageScheduler):
         if intervals and len(keys) > 1:
             starts = np.array([d0 for d0, _ in intervals])
             ends = np.array([d1 for _, d1 in intervals])
-            c0, _, _, b0 = options_many(starts + 1e-9 * span)
-            c1, _, _, b1 = options_many(ends - 1e-9 * span)
+            c0, _, _, b0, _ = options_many(starts + 1e-9 * span)
+            c1, _, _, b1, _ = options_many(ends - 1e-9 * span)
             # Where two ranges' costs cross, and where two ranges that both cross a hard site capacity cross it equally far.
             for v0, v1 in ((c0, c1), (b0, b1)):
                 for a in range(len(keys)):
@@ -4467,10 +4547,12 @@ class StorageScheduler(MetaStorageScheduler):
         ]
         lefts = np.array([d0 for d0, _ in segments])
         rights = np.array([d1 for _, d1 in segments])
-        mid_costs, mid_ties, _, mid_breaches = options_many(0.5 * (lefts + rights))
-        chosen = best_keys(mid_costs, mid_ties, mid_breaches)
-        _, _, powers_a, _ = options_many(lefts + 0.25 * (rights - lefts))
-        _, _, powers_b, _ = options_many(lefts + 0.75 * (rights - lefts))
+        mid_costs, mid_ties, _, mid_breaches, mid_errors = options_many(
+            0.5 * (lefts + rights)
+        )
+        chosen = best_keys(mid_costs, mid_ties, mid_breaches, mid_errors)
+        _, _, powers_a, _, _ = options_many(lefts + 0.25 * (rights - lefts))
+        _, _, powers_b, _, _ = options_many(lefts + 0.75 * (rights - lefts))
         for k, (d0, d1) in enumerate(segments):
             i = int(chosen[k])
             # The chosen range's power is linear within the segment; extend it to both ends from two inner points, as right at an end its best power may tie with another.

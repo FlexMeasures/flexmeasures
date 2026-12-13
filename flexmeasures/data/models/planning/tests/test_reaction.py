@@ -40,6 +40,7 @@ def _build_site(
     production_prices: list[float] | str,
     load_kw: float | list[float] | None,
     n_hours: int = 4,
+    resolution: timedelta = RESOLUTION,
 ):
     """Build a site with a battery power sensor and (optionally) an uncontrolled load.
 
@@ -47,8 +48,9 @@ def _build_site(
     The load sensor is listed under ``inflexible-consumption``, so it stores consumption as positive values,
     i.e. ``load_kw`` > 0 means the site consumes ``load_kw`` kW (and < 0 means it produces), per slot when given as a list.
     A site built before (by the same test under another solver backend) is returned as is.
+    With another ``resolution`` than an hour, ``n_hours`` counts its slots, and so do ``load_kw`` and the prices when given as lists.
     """
-    end = START + n_hours * RESOLUTION
+    end = START + n_hours * resolution
     site = db.session.query(GenericAsset).filter_by(name=site_name).one_or_none()
     if site is not None:
         sensors = {sensor.name: sensor for sensor in site.sensors}
@@ -70,13 +72,13 @@ def _build_site(
     db.session.add(site)
     db.session.flush()
 
-    index = initialize_index(START, end, RESOLUTION)
+    index = initialize_index(START, end, resolution)
     source = get_or_create_model(
         DataSource, name="reaction test source", type="forecaster"
     )
 
     battery_power = Sensor(
-        name="battery power", generic_asset=site, unit="MW", event_resolution=RESOLUTION
+        name="battery power", generic_asset=site, unit="MW", event_resolution=resolution
     )
     db.session.add(battery_power)
 
@@ -84,7 +86,7 @@ def _build_site(
     if load_kw is not None:
         loads = load_kw if isinstance(load_kw, list) else [load_kw] * n_hours
         load_sensor = Sensor(
-            name="load", generic_asset=site, unit="MW", event_resolution=RESOLUTION
+            name="load", generic_asset=site, unit="MW", event_resolution=resolution
         )
         db.session.add(load_sensor)
         db.session.flush()
@@ -111,7 +113,7 @@ def _build_site(
             name=f"{field} {site_name}",
             generic_asset=site,
             unit="EUR/MWh",
-            event_resolution=RESOLUTION,
+            event_resolution=resolution,
         )
         db.session.add(price_sensor)
         db.session.flush()
@@ -155,6 +157,7 @@ def _compute_reaction(
     internal_device_keys: dict[int, dict] | None = None,
     internal_context_keys: dict | None = None,
     start: pd.Timestamp = START,
+    resolution: timedelta = RESOLUTION,
 ) -> dict[int, pd.DataFrame]:
     """Schedule the site and return each device's reaction rule data by sensor ID.
 
@@ -182,7 +185,7 @@ def _compute_reaction(
         asset_or_sensor=site,
         start=start,
         end=end,
-        resolution=RESOLUTION,
+        resolution=resolution,
         belief_time=start,
         flex_model=flex_model,
         flex_context=flex_context,
@@ -2204,3 +2207,65 @@ def test_devices_react_in_flex_model_order_which_a_trigger_can_set(
             pytest.approx(0, abs=1e-9),
             pytest.approx(-deviation, abs=1e-9),
         ]
+
+
+#: Spot prices per hour of a winter day (EUR/MWh): cheap at night, a dip at midday, dear in the evening.
+WINTER_SPOT = [80, 70, 70, 60, 60, 70, 100, 160, 180, 140, 80, 30,
+               0, -10, 10, 50, 120, 220, 260, 240, 180, 140, 110, 90]  # fmt: skip
+
+
+@pytest.mark.parametrize("price_scale", [1, 0.01])
+def test_curves_never_rise_where_a_battery_values_its_energy_a_hair_below_the_price(
+    app, db, price_scale
+):
+    """A battery without operation modes, behind a load with an evening hump, over a day of quarter-hours with varying prices and export 100 EUR/MWh below import (both scaled alike).
+
+    In some slots the plan holds the site at the price kink, where the preference for a full storage sooner leaves the battery's value of energy a hair off the connection's price.
+    Its curves must still be continuous and never rise, each piece absorbing nothing or one-to-one, at any price scale.
+    """
+    quarter = timedelta(minutes=15)
+    hours = [h for h in range(24) for _ in range(4)]
+    load_kw = [
+        round(1.5 + 2.0 * max(0.0, np.sin(np.pi * (q / 4 - 16) / 6)), 3)
+        for q in range(96)
+    ]
+    site, battery_power, load_sensor, price_fields, end = _build_site(
+        db,
+        site_name=f"Reaction site (winter day, prices x{price_scale})",
+        consumption_prices=[price_scale * WINTER_SPOT[h] for h in hours],
+        production_prices=[price_scale * (WINTER_SPOT[h] - 100) for h in hours],
+        load_kw=load_kw,
+        n_hours=96,
+        resolution=quarter,
+    )
+    flex_model = [
+        _battery_flex_model(
+            battery_power,
+            **{
+                "power-capacity": "5 kW",
+                "soc-at-start": "5 kWh",
+                "soc-min": "1 kWh",
+                "soc-max": "10 kWh",
+            },
+        )
+    ]
+    data = _compute_reaction(
+        site,
+        battery_power,
+        load_sensor,
+        price_fields,
+        end,
+        site_power_capacity=None,
+        flex_model=flex_model,
+        resolution=quarter,
+    )[battery_power.id]["data"]
+    curves = [curve for curve in data["curve"] if curve is not None]
+    assert curves, "the battery reacts somewhere"
+    for deviations, powers in curves:
+        curve = list(zip(deviations, powers))
+        assert len(set(deviations)) == len(deviations), f"a jump: {curve}"
+        for (d0, p0), (d1, p1) in zip(curve, curve[1:]):
+            slope = (p1 - p0) / (d1 - d0)
+            assert slope == pytest.approx(0, abs=1e-3) or slope == pytest.approx(
+                -1, abs=1e-3
+            ), f"a piece of slope {slope}: {curve}"

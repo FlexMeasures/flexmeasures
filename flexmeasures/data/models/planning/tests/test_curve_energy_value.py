@@ -825,6 +825,37 @@ def test_on_a_tie_a_battery_keeps_its_plan():
     assert evaluate(hold, -5.0) == pytest.approx(3.0)
 
 
+@pytest.mark.parametrize("price_scale", [1, 1e-3, 1e3])
+def test_a_value_of_energy_just_below_the_import_price_absorbs_without_a_jump(
+    price_scale,
+):
+    """A battery discharging 2 kW to hold a site at the price kink values its energy a hair below the import price, as the tie-break that prefers a full storage sooner leaves it.
+
+    Absorbing a rise in load then pays, if only just, so the battery discharges one-to-one until it reaches its 3 kW limit:
+    the curve runs straight from the plan to that limit, without a jump at zero deviation, and never rises.
+    Costs that differ this little must not count as a tie, however the prices are scaled.
+    """
+    kinks = [(0.0, 100.0 * price_scale)]
+    value = 200.0 * price_scale - 2e-6 * price_scale
+    curve = StorageScheduler._response_curve(
+        [(-0.003, 0.005)],
+        -0.002,
+        0.0,
+        kinks,
+        1e-6,
+        energy_value=(100.0 * price_scale, 200.0 * price_scale, value, value),
+    )
+    deviations, powers = curve
+    assert all(
+        later <= earlier + 1e-9 for earlier, later in zip(powers, powers[1:])
+    ), f"the setpoint rises somewhere: {curve}"
+    assert len(set(deviations)) == len(deviations), f"the curve jumps: {curve}"
+    for deviation in (0.0, 0.0001, 0.0004, 0.0005, 0.0006, 0.0009, 0.001, 0.002):
+        assert evaluate(curve, deviation) == pytest.approx(
+            max(-0.002 - deviation, -0.003), abs=1e-9
+        ), deviation
+
+
 #: Spot prices per hour of the day on the demo rig (EUR/kWh); import costs 0.12 EUR/kWh more.
 RIG_SPOT = [
     0.08,
