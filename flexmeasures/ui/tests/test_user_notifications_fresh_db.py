@@ -34,7 +34,7 @@ def test_a_subscription_without_the_consultant_role_is_shown_with_a_warning(
     assert page.status_code == 200
     html = page.get_data(as_text=True)
     assert (
-        "The ticked client organisations have no effect until you have the consultant role again"
+        "The ticked organisations have no effect until you may monitor them again"
         in html
     )
     # The client organisation is still listed, ticked, and refused for editing.

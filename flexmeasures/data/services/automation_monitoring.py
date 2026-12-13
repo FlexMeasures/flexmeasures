@@ -307,6 +307,7 @@ def set_monitored_accounts(user: User, account_ids: list[int]) -> None:
     Subscriptions to accounts the user may no longer monitor are left alone:
     they take no effect until the right is back (see `get_effective_monitored_account_ids`),
     and are removed once the user may monitor the account again and unticks it.
+    The changes are flushed, not committed: the caller commits, so that one user action is one transaction.
     """
     subscribable_ids = {account.id for account in get_subscribable_accounts(user)}
     invalid_ids = sorted(set(account_ids) - subscribable_ids)
@@ -323,7 +324,7 @@ def set_monitored_accounts(user: User, account_ids: list[int]) -> None:
     )
     for account_id in sorted(set(account_ids)):
         db.session.add(AutomationMonitoring(user_id=user.id, account_id=account_id))
-    db.session.commit()
+    db.session.flush()
 
 
 def get_users_to_notify(
