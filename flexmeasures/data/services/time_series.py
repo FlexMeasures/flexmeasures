@@ -111,6 +111,9 @@ def _is_back_on_top_of_its_family(
     Such a belief is unchanged within its own source, but skipping it would leave the other source's belief on top,
     so it is to be saved after all.
     While a sensor keeps getting data from one source, this never happens, so unchanged beliefs are skipped as before.
+    Only the family's sources that ever recorded on this sensor count (see `SensorDataSource`),
+    so the stored beliefs are only looked up for a sensor that has had data from another source of the family,
+    not whenever the family has a source somewhere else on the server.
 
     Only stored beliefs are compared with, and belief horizons stand in for belief times,
     which order the beliefs about one event of one sensor in the same way.
@@ -120,7 +123,7 @@ def _is_back_on_top_of_its_family(
     :returns:               which rows of the frame are to be saved after all
     """
     from flexmeasures.data import db
-    from flexmeasures.data.models.data_sources import DataSource
+    from flexmeasures.data.models.data_sources import DataSource, SensorDataSource
     from flexmeasures.data.models.time_series import TimedBelief
 
     is_back_on_top = np.zeros(len(bdf), dtype=bool)
@@ -133,7 +136,10 @@ def _is_back_on_top_of_its_family(
         if source.id is None:
             continue
         family = db.session.scalars(
-            select(DataSource.id).where(
+            select(DataSource.id)
+            .join(SensorDataSource, SensorDataSource.source_id == DataSource.id)
+            .where(
+                SensorDataSource.sensor_id == bdf.sensor.id,
                 DataSource.name == source.name,
                 DataSource.type == source.type,
                 DataSource.model.is_not_distinct_from(source.model),
