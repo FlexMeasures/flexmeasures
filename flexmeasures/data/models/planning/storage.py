@@ -4521,8 +4521,11 @@ class StorageScheduler(MetaStorageScheduler):
         if intervals and len(keys) > 1:
             starts = np.array([d0 for d0, _ in intervals])
             ends = np.array([d1 for _, d1 in intervals])
-            c0, _, _, b0, _ = options_many(starts + 1e-9 * span)
-            c1, _, _, b1, _ = options_many(ends - 1e-9 * span)
+            # Probed just inside each interval, where no other range ties at an end; a crossing lies on the line through the probes.
+            starts = starts + 1e-9 * span
+            ends = ends - 1e-9 * span
+            c0, _, _, b0, _ = options_many(starts)
+            c1, _, _, b1, _ = options_many(ends)
             # Where two ranges' costs cross, and where two ranges that both cross a hard site capacity cross it equally far.
             for v0, v1 in ((c0, c1), (b0, b1)):
                 for a in range(len(keys)):
