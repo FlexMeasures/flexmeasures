@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 from isodate import duration_isoformat as original_duration_isoformat
 import pandas as pd
+from pandas.tseries.frequencies import to_offset
 import pytz
 import pytest
 
@@ -15,6 +16,7 @@ from flexmeasures.utils.time_utils import (
     naturalized_datetime_str,
     get_most_recent_clocktime_window,
     apply_offset_chain,
+    parse_offset,
     to_calendar_offset,
     to_utc_timestamp,
 )
@@ -325,6 +327,25 @@ def test_apply_offset_chain(
     output_date: pd.Timestamp | datetime,
 ):
     assert apply_offset_chain(input_date, offset_chain) == output_date
+
+
+@pytest.mark.parametrize(
+    "old_spelling, new_spelling",
+    [
+        ("1H30T", "1h30min"),
+        ("-1.5H", "-1.5h"),
+        ("-1Q-jan", "-1QE-JAN"),
+        ("W-mon", "W-MON"),
+        ("CBM", "CBME"),
+        # The "N" here is an option of the offset, not the nanosecond alias.
+        ("RE-N-DEC-MON", "RE-N-DEC-MON"),
+    ],
+)
+def test_parse_offset_reads_other_spellings_from_before_pandas_3(
+    old_spelling: str, new_spelling: str
+):
+    """Pandas 2 also read the renamed aliases in compounds and fractions, anchors in lowercase, and "CBM"."""
+    assert parse_offset(old_spelling) == to_offset(new_spelling)
 
 
 @pytest.mark.parametrize("offset_chain", ["HB,-3X", "-PT3H", "1D,day"])

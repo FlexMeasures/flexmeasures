@@ -434,27 +434,31 @@ PANDAS_2_OFFSET_ALIASES = {
     "BY": "BYE",
     "AS": "YS",
     "BAS": "BYS",
+    "CBM": "CBME",
 }
-_PANDAS_2_OFFSET = re.compile(
-    r"^([+-]?\d*)("
+# A renamed alias wherever it stands on its own: after a number or a sign, in a compound such as "1H30T", or before an anchor such as "-JAN";
+# not inside another alias, nor where it is part of an offset's options, such as the "N" in "RE-N-DEC-MON".
+_PANDAS_2_OFFSET_ALIAS = re.compile(
+    r"(?<![A-Za-z])(?<![A-Za-z]-)("
     + "|".join(sorted(PANDAS_2_OFFSET_ALIASES, key=len, reverse=True))
-    + r")(-[A-Z]{3})?$"
+    + r")(?![A-Za-z])"
 )
+# Pandas 2 also read anchors in lowercase, such as "Q-jan"; pandas 3 refuses them.
+_LOWERCASE_ANCHOR = re.compile(r"(?<=[A-Za-z])-([a-z]{3})$")
 
 
 def parse_offset(offset: str) -> pd.DateOffset:
     """Read a single Pandas offset string, such as "-1h", also where it is spelled as before pandas 3, such as "-1H".
 
-    Pandas 3 refuses the aliases it renamed, so "-1H" reads as "-1h", and "1M" as "1ME".
+    Pandas 3 refuses the aliases it renamed, so "-1H" reads as "-1h", "1M" as "1ME", "1H30T" as "1h30min" and "Q-jan" as "QE-JAN".
 
     :raises ValueError: if the string is no Pandas offset in either spelling.
     """
     given = offset.strip()
-    offset = given
-    match = _PANDAS_2_OFFSET.match(given)
-    if match is not None:
-        number, alias, anchor = match.groups()
-        offset = f"{number}{PANDAS_2_OFFSET_ALIASES[alias]}{anchor or ''}"
+    offset = _PANDAS_2_OFFSET_ALIAS.sub(
+        lambda match: PANDAS_2_OFFSET_ALIASES[match.group(1)], given
+    )
+    offset = _LOWERCASE_ANCHOR.sub(lambda match: "-" + match.group(1).upper(), offset)
     try:
         return to_offset(offset)
     except ValueError:
