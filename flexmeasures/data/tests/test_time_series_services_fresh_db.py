@@ -269,16 +269,24 @@ def test_an_exact_duplicate_within_one_save_is_saved_once(
 
 @by_time_and_by_horizon
 @pytest.mark.parametrize(
-    "in_between_name, rerun_is_saved",
+    "in_between_name, in_between_type, rerun_is_saved",
     [
         # Another config of the same generator recorded in between, so the rerun has to be on top again.
-        ("forecaster", True),
+        ("forecaster", "forecaster", True),
+        # The same generator recorded under another of its source types in between, as an AggregatorReporter may;
+        # the per-event selection counts that source as one of the family (see `source_family`).
+        ("forecaster", "reporter", True),
         # A different generator recorded in between, which the rerun does not compete with.
-        ("other forecaster", False),
+        ("other forecaster", "forecaster", False),
     ],
 )
 def test_an_unchanged_belief_is_saved_to_be_on_top_of_its_family_again(
-    fresh_db, sensor_and_source, by_horizon, in_between_name, rerun_is_saved
+    fresh_db,
+    sensor_and_source,
+    by_horizon,
+    in_between_name,
+    in_between_type,
+    rerun_is_saved,
 ):
     """An unchanged belief is saved after all when another source of its family recorded the belief right before it (#3017).
 
@@ -289,7 +297,7 @@ def test_an_unchanged_belief_is_saved_to_be_on_top_of_its_family_again(
     config_a.attributes = {"data_generator": {"config": {"config": "A"}}}
     in_between = DataSource(
         name=in_between_name,
-        type="forecaster",
+        type=in_between_type,
         attributes={"data_generator": {"config": {"config": "B"}}},
     )
     fresh_db.session.add(in_between)

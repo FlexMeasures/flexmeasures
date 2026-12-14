@@ -105,7 +105,8 @@ def _is_back_on_top_of_its_family(
     """Which unchanged beliefs follow a belief from another source of their family, about the same event.
 
     A data generator that keeps its config on its data source records under a new source whenever its config changes,
-    and those sources form one family (same name, type and model), between which the most recent belief about an event wins (FlexMeasures issue #3017).
+    and those sources form one family (same name, type and model, where a data generator's source types count as one, see `source_family`),
+    between which the most recent belief about an event wins (FlexMeasures issue #3017).
     When a config is used again, its new beliefs may equal the ones its source recorded before,
     while another source of the family recorded something else in between.
     Such a belief is unchanged within its own source, but skipping it would leave the other source's belief on top,
@@ -123,7 +124,11 @@ def _is_back_on_top_of_its_family(
     :returns:               which rows of the frame are to be saved after all
     """
     from flexmeasures.data import db
-    from flexmeasures.data.models.data_sources import DataSource, SensorDataSource
+    from flexmeasures.data.models.data_sources import (
+        DATA_GENERATOR_SOURCE_TYPES,
+        DataSource,
+        SensorDataSource,
+    )
     from flexmeasures.data.models.time_series import TimedBelief
 
     is_back_on_top = np.zeros(len(bdf), dtype=bool)
@@ -135,13 +140,18 @@ def _is_back_on_top_of_its_family(
     for source in set(sources[is_unchanged]):
         if source.id is None:
             continue
+        # The same grouping as `source_family`, with which the per-event selection chooses between sources.
+        if source.type in DATA_GENERATOR_SOURCE_TYPES:
+            same_type = DataSource.type.in_(DATA_GENERATOR_SOURCE_TYPES)
+        else:
+            same_type = DataSource.type == source.type
         family = db.session.scalars(
             select(DataSource.id)
             .join(SensorDataSource, SensorDataSource.source_id == DataSource.id)
             .where(
                 SensorDataSource.sensor_id == bdf.sensor.id,
                 DataSource.name == source.name,
-                DataSource.type == source.type,
+                same_type,
                 DataSource.model.is_not_distinct_from(source.model),
             )
         ).all()
