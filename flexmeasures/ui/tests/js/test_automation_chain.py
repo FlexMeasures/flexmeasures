@@ -380,3 +380,23 @@ def test_a_mixed_allow_failure_box_says_what_it_stands_for(assert_js):
         page.showAllowFailure("#box", [{{automation: 7, "allow-failure": true}}]);
         check("where they do not, it goes", document.querySelector("#boxMixed").classList.contains("d-none"));
     """)
+
+
+def test_saving_a_dependency_warns_and_offers_to_run_up_to_here(assert_js):
+    script = automation_script(can_manage=True, can_run=True)
+    assert_js(f"""
+        // Keep the page's ready callback from trying to fetch data; exercise its helpers directly.
+        window.$ = () => ({{ready: () => {{}}}});
+        const page = new Function({json.dumps(script)} + "\\nreturn {{ upstreamWarningsHtml }};")();
+        const doc = (html) => new DOMParser().parseFromString(html, "text/html");
+        const neverRan = {{automation: 4, problem: "never-succeeded", message: "Pull <prices> (automation 4) has not run yet."}};
+        const inactive = {{automation: 5, problem: "inactive", message: "Pull meter data (automation 5) is inactive."}};
+        const warned = doc(page.upstreamWarningsHtml(9, [neverRan, inactive]));
+        eq("each upstream automation gets its message, as text",
+           [...warned.querySelectorAll("p")].map((p) => p.textContent), [neverRan.message, inactive.message]);
+        const button = warned.querySelector("button.run-automation");
+        eq("it offers to run the chain up to the saved automation, through the run plan",
+           [button.textContent, button.dataset.automationId, button.dataset.include], ["Run up to here", "9", "upstream"]);
+        eq("an inactive upstream automation alone would not run along, so nothing is offered",
+           doc(page.upstreamWarningsHtml(9, [inactive])).querySelector("button"), null);
+    """)
