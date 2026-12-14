@@ -6,6 +6,7 @@ from datetime import timedelta
 from flask import current_app
 import numpy as np
 import pandas as pd
+from sqlalchemy import select
 import timely_beliefs as tb
 
 from flexmeasures.data.queries.utils import simplify_index
@@ -60,6 +61,39 @@ CANONICAL_INDEX_ORDER = [
 
 
 def drop_unchanged_beliefs(bdf: tb.BeliefsDataFrame) -> tb.BeliefsDataFrame:
+    """Drop beliefs that say the same as the belief right before them, from the same source.
+
+    An unchanged belief is kept after all if, about its event, a source of the same family recorded the belief right before it,
+    so that it is on top again (see `_is_back_on_top_of_its_family`).
+    The comparison within each source is `_drop_unchanged_beliefs_per_source`.
+    """
+    if bdf.empty:
+        return bdf
+    # The comparison within each source returns its rows indexed by belief time, in the canonical level order, so the rows are matched in that form.
+    bdf = bdf.convert_index_from_belief_horizon_to_time().reorder_levels(
+        CANONICAL_INDEX_ORDER
+    )
+    kept = _drop_unchanged_beliefs_per_source(bdf)
+    if len(kept) == len(bdf):
+        return kept
+    # Which rows were kept, counted per index entry, as a save may hold the same belief more than once.
+    occurrence = (
+        bdf.index.to_frame(index=False)
+        .groupby(list(bdf.index.names), dropna=False, sort=False)
+        .cumcount()
+        .to_numpy()
+    )
+    times_kept = kept.index.value_counts().reindex(bdf.index, fill_value=0).to_numpy()
+    is_kept = occurrence < times_kept
+    is_back_on_top = _is_back_on_top_of_its_family(bdf, ~is_kept)
+    # A belief is saved once, also when the save holds it more than once.
+    is_back_on_top &= ~bdf.index.isin(kept.index) & ~bdf.index.duplicated(keep="first")
+    return bdf[is_kept | is_back_on_top]
+
+
+def _drop_unchanged_beliefs_per_source(
+    bdf: tb.BeliefsDataFrame,
+) -> tb.BeliefsDataFrame:
     """Drop beliefs that say the same as the belief right before them.
 
     A belief is unchanged if the belief right before it, about the same event and from the same source,
@@ -78,8 +112,8 @@ def drop_unchanged_beliefs(bdf: tb.BeliefsDataFrame) -> tb.BeliefsDataFrame:
     ex_post_bdf = bdf[bdf.belief_horizons <= timedelta(0)]
     if not ex_ante_bdf.empty and not ex_post_bdf.empty:
         # We treat each part separately to avoid that ex-post knowledge would be lost
-        ex_ante_bdf = drop_unchanged_beliefs(ex_ante_bdf)
-        ex_post_bdf = drop_unchanged_beliefs(ex_post_bdf)
+        ex_ante_bdf = _drop_unchanged_beliefs_per_source(ex_ante_bdf)
+        ex_post_bdf = _drop_unchanged_beliefs_per_source(ex_post_bdf)
         return pd.concat([ex_ante_bdf, ex_post_bdf])
 
     # Look up the stored beliefs of the same kind and from the same sources, so that each new belief can be compared with the one right before it.
@@ -238,3 +272,95 @@ def _beliefs_as_distributions(rows: pd.DataFrame) -> pd.DataFrame:
         .rename("distribution")
         .reset_index()
     )
+
+
+def _is_back_on_top_of_its_family(
+    bdf: tb.BeliefsDataFrame, is_unchanged: np.ndarray
+) -> np.ndarray:
+    """Which unchanged beliefs follow a belief from another source of their family, about the same event.
+
+    A data generator that keeps its config on its data source records under a new source whenever its config changes,
+    and those sources form one family (same name, type and model), between which the most recent belief about an event wins (FlexMeasures issue #3017).
+    When a config is used again, its new beliefs may equal the ones its source recorded before,
+    while another source of the family recorded something else in between.
+    Such a belief is unchanged within its own source, but skipping it would leave the other source's belief on top,
+    so it is to be saved after all.
+    While a sensor keeps getting data from one source, this never happens, so unchanged beliefs are skipped as before.
+    Only the family's sources that ever recorded on this sensor count (see `SensorDataSource`),
+    so the stored beliefs are only looked up for a sensor that has had data from another source of the family,
+    not whenever the family has a source somewhere else on the server.
+
+    Only stored beliefs are compared with, and belief horizons stand in for belief times,
+    which order the beliefs about one event of one sensor in the same way.
+
+    :param bdf:             the beliefs to be saved, all about one sensor
+    :param is_unchanged:    which rows of the frame are unchanged within their own source
+    :returns:               which rows of the frame are to be saved after all
+    """
+    from flexmeasures.data import db
+    from flexmeasures.data.models.data_sources import DataSource, SensorDataSource
+    from flexmeasures.data.models.time_series import TimedBelief
+
+    is_back_on_top = np.zeros(len(bdf), dtype=bool)
+    sources = bdf.index.get_level_values("source")
+    event_starts = pd.DatetimeIndex(
+        bdf.index.get_level_values("event_start")
+    ).tz_convert("UTC")
+    horizons = pd.TimedeltaIndex(bdf.belief_horizons)
+    for source in set(sources[is_unchanged]):
+        if source.id is None:
+            continue
+        family = db.session.scalars(
+            select(DataSource.id)
+            .join(SensorDataSource, SensorDataSource.source_id == DataSource.id)
+            .where(
+                SensorDataSource.sensor_id == bdf.sensor.id,
+                DataSource.name == source.name,
+                DataSource.type == source.type,
+                DataSource.model.is_not_distinct_from(source.model),
+            )
+        ).all()
+        if len(family) < 2:
+            continue
+        rows = np.flatnonzero(is_unchanged & (sources == source))
+        new = pd.DataFrame(
+            {"row": rows, "event_start": event_starts[rows], "horizon": horizons[rows]}
+        )
+        stored = pd.DataFrame(
+            db.session.execute(
+                select(
+                    TimedBelief.event_start,
+                    TimedBelief.belief_horizon,
+                    TimedBelief.source_id,
+                )
+                .where(
+                    TimedBelief.sensor_id == bdf.sensor.id,
+                    TimedBelief.source_id.in_(family),
+                    TimedBelief.event_start >= new["event_start"].min().to_pydatetime(),
+                    TimedBelief.event_start <= new["event_start"].max().to_pydatetime(),
+                )
+                .distinct()
+            ).all(),
+            columns=["event_start", "belief_horizon", "source_id"],
+        )
+        if stored.empty:
+            continue
+        stored["event_start"] = pd.DatetimeIndex(stored["event_start"]).tz_convert(
+            "UTC"
+        )
+        stored["belief_horizon"] = pd.to_timedelta(stored["belief_horizon"])
+        pairs = new.merge(stored, on="event_start")
+        # A belief its own source already recorded at the same time is a duplicate, which is never saved again.
+        duplicates = pairs.loc[
+            (pairs["source_id"] == source.id)
+            & (pairs["belief_horizon"] == pairs["horizon"]),
+            "row",
+        ]
+        # The belief right before the new one, about the same event; between equal belief times, the highest source id wins, as when choosing between sources.
+        before = pairs[pairs["belief_horizon"] > pairs["horizon"]].sort_values(
+            ["row", "belief_horizon", "source_id"], ascending=[True, True, False]
+        )
+        right_before = before.drop_duplicates("row")
+        back_on_top = right_before.loc[right_before["source_id"] != source.id, "row"]
+        is_back_on_top[back_on_top[~back_on_top.isin(duplicates)].to_numpy()] = True
+    return is_back_on_top

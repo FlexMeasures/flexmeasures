@@ -126,6 +126,21 @@ Together with the one-hour resolution requested above, this response describes
 four hourly events: 07:00–08:00, 08:00–09:00, 09:00–10:00, and 10:00–11:00.
 The schedule therefore covers the four-hour period from 07:00 to 11:00.
 
+.. _schedule_data_sources:
+
+Schedules recorded under several configurations
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A scheduler records each schedule under a data source that also stores the flex-model and flex-context it computed with,
+leaving out values that only hold for one moment, such as ``soc-at-start`` and time series written out in the request.
+So a sensor scheduled under different configurations carries schedules from several data sources, one per configuration.
+Reading the sensor's data with ``source-type=scheduler``, for instance through ``GET /api/v3_0/sensors/<id>/data``, gives the most recently computed value for each time slot, whichever configuration computed it.
+To follow the schedules of one configuration only, filter by its data source instead, with ``source=<id>``.
+
+For a value that changes over time, such as the power a charge point may draw, which depends on whether a car is connected,
+we recommend a :ref:`sensor reference <sensor_references>` (e.g. ``"power-capacity": {"sensor": 42}``) over sending a different fixed value with each request.
+The configuration then stays the same, so its schedules stay under one data source, and the value's history is kept as sensor data.
+
 Schedules can be inspected alongside prices, forecasts, measurements, and
 state of charge in the FlexMeasures UI:
 
