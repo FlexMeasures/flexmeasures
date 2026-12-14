@@ -4672,6 +4672,7 @@ class StorageScheduler(MetaStorageScheduler):
         price_kink: dict[str, np.ndarray],
         commitments: list,
         n: int,
+        tolerance: float,
         planned_net: dict[str, np.ndarray] | None = None,
     ) -> dict[str, list[list[tuple[float, float]]]]:
         """Per commodity and slot, the connection's kinks as ``(position, slope)``, for the response curves (see :meth:`_response_curve`).
@@ -4683,6 +4684,7 @@ class StorageScheduler(MetaStorageScheduler):
         a custom commitment on the commodity's whole connection (the flex-context's ``commitments``, not scoped to some devices) adds its up price less its down price at its baseline.
         Commitments on groups of devices are kinks in a device's own power (see :meth:`_group_kinks`).
         Given the planned connection power per commodity (``planned_net``), the window's peak breach ("any breach") adds a kink too (see :meth:`_peak_breach_kinks`).
+        Kinks at the same position (within ``tolerance``) that cost on the same side are one kink (see :meth:`_merge_kinks`).
         """
         consumption_prices: dict[str, np.ndarray] = {}
         production_prices: dict[str, np.ndarray] = {}
@@ -4765,8 +4767,32 @@ class StorageScheduler(MetaStorageScheduler):
                     )
                 ):
                     per_slot[t] += kinks
-            slopes[commodity] = per_slot
+            slopes[commodity] = [
+                self._merge_kinks(kinks, tolerance) for kinks in per_slot
+            ]
         return slopes
+
+    @staticmethod
+    def _merge_kinks(
+        kinks: list[tuple[float, ...]], tolerance: float
+    ) -> list[tuple[float, ...]]:
+        """The kinks with those at the same position (within ``tolerance``) that cost on the same side merged into one, with the sum of their slopes, at the position of the first.
+
+        Where no other slot breaches a breach-priced site capacity, the window's peak breach puts its kink at the capacity too (see :meth:`_peak_breach_kinks`),
+        a rounding error apart (such as 0.007 and 0.007000000000000001 MW), which would give the curve two breakpoints where there is one.
+        A kink without a side (or with side 0) costs both ways, so it merges only with another such kink.
+        """
+        merged: list[tuple[float, ...]] = []
+        for kink in kinks:
+            side = kink[2] if len(kink) > 2 else 0
+            for j, other in enumerate(merged):
+                other_side = other[2] if len(other) > 2 else 0
+                if side == other_side and abs(kink[0] - other[0]) <= tolerance:
+                    merged[j] = (other[0], other[1] + kink[1], *other[2:])
+                    break
+            else:
+                merged.append(tuple(kink))
+        return merged
 
     @staticmethod
     def _peak_breach_kinks(
@@ -6153,6 +6179,7 @@ class StorageScheduler(MetaStorageScheduler):
             price_kink,
             commitments,
             n,
+            tolerance,
             planned_net=planned_net,
         )
 
