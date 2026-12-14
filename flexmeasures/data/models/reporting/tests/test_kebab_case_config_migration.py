@@ -312,3 +312,50 @@ def test_data_sources_identical_but_for_a_stale_hash_are_merged(migration, app, 
     assert db.session.get(DataSource, first_id) is None
     assert _pandas_reporter(factor=0.75).data_source.id == second_id
     assert _beliefs_per_source(db, sensor, [first_id, second_id]) == {second_id: [4, 5]}
+
+
+def test_data_sources_that_refer_to_merged_sources_alike_are_merged_too(
+    migration, app, db
+):
+    """Two data sources that differ only in which of two merged sources they refer to become identical once their references move to the kept source.
+
+    Such as two scheduler sources whose recorded flex-context filters a price on either source.
+    They are merged in a next round, rather than tripping the unique index on data sources.
+    """
+    reporter = _pandas_reporter(factor=0.9)
+    sensor = get_test_sensor(db)
+    old_source = get_or_create_source(
+        **{**reporter.get_data_source_info(), "source_type": reporter.source_type},
+        attributes=_in_snake_case(reporter.get_data_source_attributes()),
+    )
+    db.session.flush()
+    _record(db, old_source, sensor, [6])
+    new_source = _pandas_reporter(factor=0.9).data_source
+    db.session.flush()
+    _record(db, new_source, sensor, [7])
+    schedulers = []
+    for source, day in ((old_source, 8), (new_source, 9)):
+        scheduler = get_or_create_source(
+            "Seita",
+            source_type="scheduler",
+            model="StorageScheduler",
+            attributes={
+                "flex-context": {
+                    "consumption-price": {"sensor": sensor.id, "sources": [source.id]}
+                }
+            },
+        )
+        db.session.flush()
+        _record(db, scheduler, sensor, [day])
+        schedulers.append(scheduler.id)
+    new_id = new_source.id
+
+    migration.upgrade()
+    db.session.expire_all()
+
+    assert db.session.get(DataSource, schedulers[0]) is None
+    kept_scheduler = db.session.get(DataSource, schedulers[1])
+    assert kept_scheduler.attributes["flex-context"]["consumption-price"][
+        "sources"
+    ] == [new_id]
+    assert _beliefs_per_source(db, sensor, schedulers) == {schedulers[1]: [8, 9]}
