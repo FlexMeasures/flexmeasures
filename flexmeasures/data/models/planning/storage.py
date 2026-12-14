@@ -4542,25 +4542,68 @@ class StorageScheduler(MetaStorageScheduler):
                             )
         points = sorted(points)
 
-        deviations: list[float] = []
-        powers: list[float] = []
-        segments = [
+        def served(at: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            """Per deviation, the best key and every key's best power."""
+            costs, ties, powers, breaches, errors = options_many(at)
+            return best_keys(costs, ties, breaches, errors), powers
+
+        # Each segment's chosen range (at its midpoint) and that range's power at two inner points, as right at an end its best power may tie with another.
+        # The chosen power is taken to be linear within a segment, as the points above bound every breakpoint of a convex piecewise-linear cost.
+        # As a guard against a breakpoint they miss, the best power at the inner points, at the midpoint and just inside both ends must lie on the segment as served (within a few times the tolerance),
+        # or the segment is split in two, until it does or it is too short to matter.
+        # Just inside an end means a few times the tolerance in, past a jump that a breach within the tolerance moves by as much.
+        pending = [
             (d0, d1) for d0, d1 in zip(points, points[1:]) if d1 - d0 > tolerance
         ]
-        lefts = np.array([d0 for d0, _ in segments])
-        rights = np.array([d1 for _, d1 in segments])
-        mid_costs, mid_ties, _, mid_breaches, mid_errors = options_many(
-            0.5 * (lefts + rights)
-        )
-        chosen = best_keys(mid_costs, mid_ties, mid_breaches, mid_errors)
-        _, _, powers_a, _, _ = options_many(lefts + 0.25 * (rights - lefts))
-        _, _, powers_b, _, _ = options_many(lefts + 0.75 * (rights - lefts))
-        for k, (d0, d1) in enumerate(segments):
-            i = int(chosen[k])
-            # The chosen range's power is linear within the segment; extend it to both ends from two inner points, as right at an end its best power may tie with another.
+        pieces: list[tuple[float, float, int, float, float]] = []
+        while pending:
+            lefts = np.array([d0 for d0, _ in pending])
+            rights = np.array([d1 for _, d1 in pending])
+            widths = rights - lefts
+            rows = np.arange(len(pending))
+            chosen, mid_powers = served(lefts + 0.5 * widths)
+            best_a, all_powers_a = served(lefts + 0.25 * widths)
+            best_b, all_powers_b = served(lefts + 0.75 * widths)
+            powers_a = all_powers_a[rows, chosen]
+            powers_b = all_powers_b[rows, chosen]
+            # The segment as served: the line through the inner points, its ends clipped to the chosen range.
+            slopes = (powers_b - powers_a) / (0.5 * widths)
+            bounds = np.array([ranges[key_range[int(i)]] for i in chosen])
+            starts = np.clip(
+                powers_a - 0.25 * widths * slopes, bounds[:, 0], bounds[:, 1]
+            )
+            ends = np.clip(
+                powers_b + 0.25 * widths * slopes, bounds[:, 0], bounds[:, 1]
+            )
+            inset = np.minimum(4 * tolerance, 0.01 * widths)
+            checks = [
+                (lefts + 0.25 * widths, best_a, all_powers_a),
+                (lefts + 0.5 * widths, chosen, mid_powers),
+                (lefts + 0.75 * widths, best_b, all_powers_b),
+            ]
+            checks += [(at, *served(at)) for at in (lefts + inset, rights - inset)]
+            off = np.zeros(len(pending), dtype=bool)
+            for at, best, powers_at in checks:
+                line = starts + (ends - starts) * (at - lefts) / widths
+                off |= np.abs(powers_at[rows, best] - line) > 4 * tolerance
+            off &= widths > 4 * tolerance
+            next_pending = []
+            for k, (d0, d1) in enumerate(pending):
+                if off[k]:
+                    middle = 0.5 * (d0 + d1)
+                    next_pending += [(d0, middle), (middle, d1)]
+                else:
+                    pieces.append(
+                        (d0, d1, int(chosen[k]), float(powers_a[k]), float(powers_b[k]))
+                    )
+            pending = next_pending
+        pieces.sort()
+
+        deviations: list[float] = []
+        powers: list[float] = []
+        for d0, d1, i, pa, pb in pieces:
+            # The chosen range's power is linear within the segment; extend it to both ends from its two inner points.
             da, db = d0 + 0.25 * (d1 - d0), d0 + 0.75 * (d1 - d0)
-            pa = float(powers_a[k, i])
-            pb = float(powers_b[k, i])
             slope = (pb - pa) / (db - da)
             lo_i, hi_i = ranges[key_range[i]]
             p0 = min(max(pa - slope * (da - d0), lo_i), hi_i)
