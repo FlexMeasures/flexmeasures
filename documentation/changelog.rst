@@ -15,8 +15,10 @@ v1.2.0 | December xx, 2026
              and add each automation's retry settings and each job's retry count.
              They also create the ``refresh_token_tracker`` table for API refresh-token families.
              Another migration lets an asset's ``sensors_to_show`` be unset and unsets it on every asset where it was empty.
-             Another respells the configs stored on the data sources of ``PandasReporter`` and ``ProfitOrLossReporter`` reports in kebab-case, so these reporters keep recording under the same data source.
              Another creates the ``automation_monitoring`` table, subscribing each account admin to their own account and each consultant to all its client accounts, so they keep receiving a digest of failed automation runs.
+             Another respells the configs stored on the data sources of ``PandasReporter`` and ``ProfitOrLossReporter`` reports in kebab-case, so these reporters keep recording under the same data source.
+             Where that makes two data sources identical (for instance, when a reporter already ran on the new code before the upgrade, and recorded under a new data source), they are merged as in the upgrade to v1.1: the one that recorded most recently keeps its ID, and the upgrade prints which data source was merged into which.
+             Afterwards, ``flexmeasures jobs check-source-references`` lists report jobs still waiting in Redis that refer to a merged data source.
 
 New features
 -------------
@@ -88,6 +90,7 @@ Bugfixes
 * Posting an annotation again with a prior and a different end no longer fails with a server error, but updates the end, or is refused (409) when the annotation is also shown on other sensors, assets or organisations [see `PR #2877 <https://www.github.com/FlexMeasures/flexmeasures/pull/2877>`_]
 * ``flexmeasures add forecasts --source`` refuses a source that stores no forecaster, such as the source of a sum of forecasts, saying what it stores instead, rather than crashing [see `PR #2948 <https://www.github.com/FlexMeasures/flexmeasures/pull/2948>`_]
 * An ``AggregatorReporter`` input that sets a search criterion the reporter sets itself, such as ``event-starts-after``, ``prior`` or ``horizons-at-most``, is refused with a message saying what to set instead, rather than crashing [see `PR #2985 <https://www.github.com/FlexMeasures/flexmeasures/pull/2985>`_]
+* Pages for recovering a password or entering a two-factor login code show each message once, rather than twice, such as "Instructions to reset your password have been sent to ..." [see `PR #3020 <https://www.github.com/FlexMeasures/flexmeasures/pull/3020>`_]
 
 
 v1.1.4 | December xx, 2026
@@ -95,6 +98,7 @@ v1.1.4 | December xx, 2026
 
 Bugfixes
 -----------
+* A schedule that equals one computed earlier under the same flex config is saved again if a schedule from another flex config was saved in between, so that it is the one shown on the sensor page and returned by the sensor data endpoint (also for forecasts and reports under several configs); the docs now recommend sensor references for flex-model values that change over time, which keeps such schedules under one data source [see `PR #3018 <https://www.github.com/FlexMeasures/flexmeasures/pull/3018>`_]
 * Queue a report job for a reporter that takes no input, such as one that reads a site's devices from its flex-config: the job's ``input`` and ``output`` are validated with the reporter's own fields, instead of always needing at least one input, and a report job that has no sensor to read from or record on is refused, rather than failing with a server error or in the worker [see `PR #2972 <https://www.github.com/FlexMeasures/flexmeasures/pull/2972>`_]
 * Default a storage's ``soc-min`` to 0 again, as before v1.0.0: a flex-model without a ``soc-min`` behaves like ``soc-min: 0``, so a battery is no longer scheduled into a negative state of charge, and a ``soc-usage`` beyond what the stock holds is left out at the ``soc-delta-breach-price`` (or, with ``relax-soc-constraints`` off, makes the schedule infeasible); the toy battery now also sets ``soc-min`` explicitly [see `PR #2884 <https://www.github.com/FlexMeasures/flexmeasures/pull/2884>`_]
 * Future regressors from sensors that only ever record forecasts (no belief is ever realized by the sensor's knowledge horizon, e.g. weather forecasts) no longer drop out of the forecasting pipeline's training window entirely; the training window now falls back to the latest forecast per event where no realized belief exists; for market data such as day-ahead prices, set the sensor's knowledge horizon to the gate closure instead, under which prices recorded after it already count as realized (whatever their source, so a forecast recorded between gate closure and publication stands in until the published price is recorded) [see `PR #2373 <https://www.github.com/FlexMeasures/flexmeasures/pull/2373>`_]
