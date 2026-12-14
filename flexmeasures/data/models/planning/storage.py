@@ -4097,7 +4097,11 @@ class StorageScheduler(MetaStorageScheduler):
                 return True
         return False
 
-    #: The slope (per MW) a hard site capacity adds to the connection's cost in a response curve: high enough that no finite price outweighs it.
+    #: Not a price: a hard site capacity has none.
+    #: It is the sentinel slope (per MW) that marks a hard site capacity among the connection's kinks, high enough that no finite price outweighs it.
+    #: A response curve treats such a kink as a constraint, which it orders before any cost (see :meth:`_response_curve`),
+    #: but the least costs of the later devices in a chain (see :meth:`_downstream_costs`) are one sum, so there the sentinel is what keeps them within the capacity.
+    #: It also stands for the value of energy a device cannot use (or miss) at any price (see :meth:`_device_energy_values`).
     HARD_KINK_PRICE = 1e9
 
     #: Whether a response curve weighs the connection's cost against the device's own marginal value of energy (see :meth:`_device_energy_values`),
@@ -4404,7 +4408,7 @@ class StorageScheduler(MetaStorageScheduler):
                 )
                 power = np.clip(unclipped, lo, hi)
                 # A moving candidate within its range puts the connection exactly on its position, which `x + power` may miss by a rounding error,
-                # and the price of a hard site capacity there would make that error count.
+                # and a steep kink there (a breach price, or the sentinel slope of a hard site capacity in the chain's least costs) would multiply that error into the cost.
                 # So either the connection power is exact (for such a candidate) or the device's power is (for the others, which are fixed or clipped to a range end).
                 moving = np.zeros(unclipped.shape, dtype=bool)
                 moving[:, len(static_candidates[key]) :] = True
@@ -4674,7 +4678,7 @@ class StorageScheduler(MetaStorageScheduler):
 
         Capacities, and commitments priced one way only, carry the side beyond which they cost (see :meth:`_connection_cost`);
         a device with a stock drops it, so a capacity at its plan costs both ways for it (see :meth:`_device_kinks_for`).
-        The price kink adds the consumption price less the production price; a hard site capacity adds :attr:`HARD_KINK_PRICE`;
+        The price kink adds the consumption price less the production price; a hard site capacity adds the sentinel slope :attr:`HARD_KINK_PRICE` (it has no price);
         a breach-priced one adds its breach price;
         a custom commitment on the commodity's whole connection (the flex-context's ``commitments``, not scoped to some devices) adds its up price less its down price at its baseline.
         Commitments on groups of devices are kinks in a device's own power (see :meth:`_group_kinks`).
