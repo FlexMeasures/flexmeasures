@@ -60,6 +60,18 @@ CONFIG_KEYS = {
 # The ProfitOrLossReporter's prices, which changed from a bare sensor ID to a sensor reference, by their kebab-case keys.
 PRICE_KEYS = ("consumption-price", "production-price")
 
+# The unique index on data sources, as migration 7c4e1a9d2b58 created it.
+INDEX_NAME = "data_source_identity_idx"
+IDENTITY_EXPRESSIONS = (
+    "name",
+    "coalesce(type, '')",
+    "coalesce(user_id, -1)",
+    "coalesce(account_id, -1)",
+    "coalesce(model, '')",
+    "coalesce(version, '')",
+    "coalesce(attributes_hash, '\\x'::bytea)",
+)
+
 # The keys renamed in each of a PandasReporter's transformations.
 TRANSFORMATION_KEYS = {
     "df_input": "df-input",
@@ -139,6 +151,9 @@ def _rename_config(model: str, config: dict, to_kebab_case: bool) -> bool:
 def _migrate(to_kebab_case: bool):
     bind = op.get_bind()
     other_references = _find_other_references(bind)
+    # Pointing references at a kept data source can make two data sources that record such references identical,
+    # until the next round merges them, so the unique index is set aside meanwhile, as migration 7c4e1a9d2b58 does.
+    bind.execute(text(f"DROP INDEX {INDEX_NAME}"))
     while True:
         sources = bind.execute(
             text(
@@ -164,6 +179,11 @@ def _migrate(to_kebab_case: bool):
             ),
             {"a": json.dumps(attributes), "h": _hash(attributes), "id": row_id},
         )
+    bind.execute(
+        text(
+            f"CREATE UNIQUE INDEX {INDEX_NAME} ON data_source ({', '.join(IDENTITY_EXPRESSIONS)})"
+        )
+    )
 
 
 def _rewritten_attributes(sources, to_kebab_case: bool) -> dict[int, dict]:
@@ -294,7 +314,7 @@ def _merge_source(bind, keep: int, duplicate: int, other_references):
     # Its remaining sensor_data_source rows cascade.
     bind.execute(text("DELETE FROM data_source WHERE id = :duplicate"), ids)
     print(
-        f"Merged data source {duplicate} into data source {keep}, as spelling their configs alike makes them identical: "
+        f"Merged data source {duplicate} into data source {keep}, as this migration would make them identical: "
         f"moved {moved} beliefs, and dropped {dropped} beliefs that data source {keep} already held."
     )
 
