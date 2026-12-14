@@ -1,9 +1,12 @@
 import pytest
 from flask_login import current_user, logout_user
 from flask_security.core import AnonymousUser
-from flask import url_for
+from flask import g, url_for
+from sqlalchemy import select
 
 from flexmeasures.api.tests.utils import UserContext
+from flexmeasures.data import db
+from flexmeasures.data.models.user import User
 
 
 def test_auth_token(app, client, setup_api_test_data):
@@ -90,3 +93,25 @@ def test_request_auth_token_with_two_factor_still_checks_the_password_first(
 
     assert response.status_code == 401
     assert response.json["errors"] == ["User password does not match."]
+
+
+def test_request_auth_token_with_an_access_token_is_no_session(
+    app, client, setup_api_test_data, monkeypatch
+):
+    """With 2FA on, an access token in the request does not count as the signed-in session, so the password alone still gets no token."""
+    monkeypatch.setitem(app.config, "SECURITY_TWO_FACTOR", True)
+    user = db.session.execute(
+        select(User).filter_by(email="test_prosumer_user@seita.nl")
+    ).scalar_one()
+    # The authentication state that Flask-Security's token loader sets for a request with an access token.
+    g._login_user = user
+    g.fs_authn_via = "token"
+    try:
+        response = _request_token(client, user.email)
+    finally:
+        for key in ("_login_user", "fs_authn_via"):
+            g.pop(key, None)
+
+    assert response.status_code == 401, response.json
+    assert "auth_token" not in response.json
+    assert "two-factor" in response.json["errors"][0]
