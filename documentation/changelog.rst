@@ -16,6 +16,8 @@ v1.2.0 | December xx, 2026
              They also create the ``refresh_token_tracker`` table for API refresh-token families.
              Another migration lets an asset's ``sensors_to_show`` be unset and unsets it on every asset where it was empty.
              Another respells the configs stored on the data sources of ``PandasReporter`` and ``ProfitOrLossReporter`` reports in kebab-case, so these reporters keep recording under the same data source.
+             Where that makes two data sources identical (for instance, when a reporter already ran on the new code before the upgrade, and recorded under a new data source), they are merged as in the upgrade to v1.1: the one that recorded most recently keeps its ID, and the upgrade prints which data source was merged into which.
+             Afterwards, ``flexmeasures jobs check-source-references`` lists report jobs still waiting in Redis that refer to a merged data source.
 
 New features
 -------------

@@ -1096,12 +1096,12 @@ def check_source_references(queue: str | None):
     Jobs can refer to data sources by ID, for instance where a sensor reference in a flex-context filters on its sources.
     Such a job fails once the data source it refers to is gone.
     Upgrading to FlexMeasures v1.1 merges each group of identical data sources into one of them,
-    so run this before `flexmeasures db upgrade` to see which jobs that affects, and again after,
-    to find the jobs that still refer to a merged data source.
+    and upgrading to v1.2 merges the reporter data sources that respelling their configs in kebab-case makes identical.
+    Run this before `flexmeasures db upgrade` to see which jobs the v1.1 merges affect, and after it,
+    to find the jobs that still refer to a merged data source (only after it for the v1.2 merges, which it cannot foresee).
     Queued, deferred, scheduled and started jobs are checked.
 
-    This command exists for that one upgrade, so it is expected to be dropped again in v1.2:
-    from v1.1 on, the database refuses duplicate data sources, so there are no further merges to prepare for.
+    This command exists for those upgrades, so it is expected to be dropped once upgrading no longer merges data sources.
     """
     q_list = parse_queue_list(queue) if queue else list(app.queues.values())
     configure_mappers()
