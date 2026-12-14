@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import json
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,10 +14,11 @@ import pytest
 from sqlalchemy import select
 
 import flexmeasures
+from flexmeasures.data.models.automations import Automation
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.reporting.pandas_reporter import PandasReporter
 from flexmeasures.data.models.reporting.profit import ProfitOrLossReporter
-from flexmeasures.data.models.time_series import Sensor
+from flexmeasures.data.models.time_series import Sensor, TimedBelief
 from flexmeasures.data.services.data_sources import get_or_create_source
 from flexmeasures.tests.utils import get_test_sensor
 
@@ -63,7 +67,7 @@ def migration(db):
     return module
 
 
-def _pandas_reporter() -> PandasReporter:
+def _pandas_reporter(factor: float = 0.25) -> PandasReporter:
     return PandasReporter(
         config={
             "required-input": [{"name": "power", "unit": "kW"}],
@@ -73,7 +77,7 @@ def _pandas_reporter() -> PandasReporter:
                     "df-input": "power",
                     "df-output": "energy",
                     "method": "multiply",
-                    "args": [0.25],
+                    "args": [factor],
                     "skip-if-empty": True,
                 },
             ],
@@ -193,3 +197,118 @@ def test_the_migration_leaves_the_data_sources_of_other_reporters_alone(
     db.session.expire_all()
 
     assert db.session.get(DataSource, source.id).attributes == attributes
+
+
+def _record(db, source: DataSource, sensor: Sensor, days: list[int]):
+    """Record a belief for each given day of December 2026, believed at the start of that day."""
+    db.session.add_all(
+        TimedBelief(
+            event_start=datetime(2026, 12, day, tzinfo=timezone.utc),
+            belief_horizon=timedelta(0),
+            event_value=float(day),
+            source=source,
+            sensor=sensor,
+        )
+        for day in days
+    )
+    db.session.flush()
+
+
+def _beliefs_per_source(
+    db, sensor: Sensor, source_ids: list[int]
+) -> dict[int, list[int]]:
+    """The days recorded on the sensor by each of the given sources."""
+    beliefs = db.session.scalars(
+        select(TimedBelief).filter(
+            TimedBelief.sensor_id == sensor.id,
+            TimedBelief.source_id.in_(source_ids),
+        )
+    ).all()
+    days: dict[int, list[int]] = {}
+    for belief in beliefs:
+        days.setdefault(belief.source_id, []).append(belief.event_start.day)
+    return {source_id: sorted(d) for source_id, d in days.items()}
+
+
+def test_a_data_source_recorded_by_the_new_code_before_the_migration_is_merged(
+    migration, app, db
+):
+    """A reporter that ran on the new code before the migration recorded under a kebab-case source, which the migrated source would clash with.
+
+    The two are merged into the one that recorded most recently, which the reporter then finds.
+    """
+    reporter = _pandas_reporter(factor=0.5)
+    sensor = get_test_sensor(db)
+    old_source = get_or_create_source(
+        **{**reporter.get_data_source_info(), "source_type": reporter.source_type},
+        attributes=_in_snake_case(reporter.get_data_source_attributes()),
+    )
+    db.session.flush()
+    _record(db, old_source, sensor, [1, 2])
+    new_source = _pandas_reporter(factor=0.5).data_source
+    db.session.flush()
+    assert new_source.id != old_source.id
+    _record(db, new_source, sensor, [2, 3])
+    automation = Automation(
+        asset=sensor.generic_asset,
+        type="reporting",
+        name="report recorded under the old source",
+        cronstr="0 1 * * *",
+        parameters={},
+        generator_id=old_source.id,
+    )
+    db.session.add(automation)
+    db.session.flush()
+    old_id, new_id, automation_id = old_source.id, new_source.id, automation.id
+
+    migration.upgrade()
+    db.session.expire_all()
+
+    assert db.session.get(DataSource, old_id) is None
+    assert _pandas_reporter(factor=0.5).data_source.id == new_id
+    # Day 2 was recorded by both, and the kept source's belief stays.
+    assert _beliefs_per_source(db, sensor, [old_id, new_id]) == {new_id: [1, 2, 3]}
+    assert db.session.get(Automation, automation_id).generator_id == new_id
+
+
+def test_data_sources_identical_but_for_a_stale_hash_are_merged(migration, app, db):
+    """Two sources holding the same snake_case config can exist where one has a hash its attributes no longer give, such as one written before hashes sorted keys.
+
+    Recomputing their hashes would make them identical, so they are merged into the one that recorded most recently.
+    """
+    reporter = _pandas_reporter(factor=0.75)
+    sensor = get_test_sensor(db)
+    snake_case_attributes = _in_snake_case(reporter.get_data_source_attributes())
+    source_info = {
+        **reporter.get_data_source_info(),
+        "source_type": reporter.source_type,
+    }
+    first_source = get_or_create_source(
+        **source_info, attributes=deepcopy(snake_case_attributes)
+    )
+    db.session.flush()
+    # The same source again, hashed as FlexMeasures did before hashes sorted keys.
+    stale_hash = hashlib.sha256(
+        json.dumps(snake_case_attributes).encode("utf-8")
+    ).digest()
+    assert stale_hash != DataSource.hash_attributes(snake_case_attributes)
+    second_source = DataSource(
+        name=source_info["source"],
+        type=source_info["source_type"],
+        model=source_info["model"],
+        version=source_info.get("version"),
+        attributes=deepcopy(snake_case_attributes),
+    )
+    second_source.attributes_hash = stale_hash
+    db.session.add(second_source)
+    db.session.flush()
+    _record(db, first_source, sensor, [4])
+    _record(db, second_source, sensor, [5])
+    first_id, second_id = first_source.id, second_source.id
+
+    migration.upgrade()
+    db.session.expire_all()
+
+    assert db.session.get(DataSource, first_id) is None
+    assert _pandas_reporter(factor=0.75).data_source.id == second_id
+    assert _beliefs_per_source(db, sensor, [first_id, second_id]) == {second_id: [4, 5]}
