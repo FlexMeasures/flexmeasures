@@ -37,7 +37,10 @@ from flexmeasures.data.models.planning.utils import (
     get_continuous_series_sensor_or_quantity,
     evaluate_curve,
 )
-from flexmeasures.data.models.planning.exceptions import InfeasibleProblemException
+from flexmeasures.data.models.planning.exceptions import (
+    InfeasibleProblemException,
+    ResponseCurveSegmentError,
+)
 from flexmeasures.data.schemas.scheduling.storage import (
     REACTION_DIRECTIONS,
     OperationModeSchema,
@@ -4121,6 +4124,11 @@ class StorageScheduler(MetaStorageScheduler):
     #: Without it, the best exchange's value holds however much the device moves.
     CURVE_VALUE_STEPS = True
 
+    #: Whether a response curve checks that each of its segments gives the best setpoint at its midpoint and just inside both ends, and raises :class:`ResponseCurveSegmentError` where one does not.
+    #: The segments are straight as long as the breakpoints the builder enumerates are complete (see :meth:`_kink_deviations`), so this is off in production;
+    #: the tests switch it on, so that every curve a test builds is checked.
+    CHECK_CURVE_SEGMENTS = False
+
     @staticmethod
     def _connection_cost(
         connection_power: float,
@@ -4545,72 +4553,58 @@ class StorageScheduler(MetaStorageScheduler):
                             )
         points = sorted(points)
 
-        def served(at: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-            """Per deviation, the best key and every key's best power."""
-            costs, ties, powers, breaches, errors = options_many(at)
-            return best_keys(costs, ties, breaches, errors), powers
-
-        # Each segment's chosen range (at its midpoint) and that range's power at two inner points, as right at an end its best power may tie with another.
-        # The chosen power is taken to be linear within a segment, as the points above bound every breakpoint of a convex piecewise-linear cost.
-        # As a guard against a breakpoint they miss, the best power at the inner points, at the midpoint and just inside both ends must lie on the segment as served (within a few times the tolerance),
-        # or the segment is split in two, until it does or it is too short to matter.
-        # Just inside an end means a few times the tolerance in, past a jump that a breach within the tolerance moves by as much.
-        pending = [
+        segments = [
             (d0, d1) for d0, d1 in zip(points, points[1:]) if d1 - d0 > tolerance
         ]
-        pieces: list[tuple[float, float, int, float, float]] = []
-        while pending:
-            lefts = np.array([d0 for d0, _ in pending])
-            rights = np.array([d1 for _, d1 in pending])
-            widths = rights - lefts
-            rows = np.arange(len(pending))
-            chosen, mid_powers = served(lefts + 0.5 * widths)
-            best_a, all_powers_a = served(lefts + 0.25 * widths)
-            best_b, all_powers_b = served(lefts + 0.75 * widths)
-            powers_a = all_powers_a[rows, chosen]
-            powers_b = all_powers_b[rows, chosen]
-            # The segment as served: the line through the inner points, its ends clipped to the chosen range.
-            slopes = (powers_b - powers_a) / (0.5 * widths)
-            bounds = np.array([ranges[key_range[int(i)]] for i in chosen])
-            starts = np.clip(
-                powers_a - 0.25 * widths * slopes, bounds[:, 0], bounds[:, 1]
-            )
-            ends = np.clip(
-                powers_b + 0.25 * widths * slopes, bounds[:, 0], bounds[:, 1]
-            )
-            inset = np.minimum(4 * tolerance, 0.01 * widths)
-            checks = [
-                (lefts + 0.25 * widths, best_a, all_powers_a),
-                (lefts + 0.5 * widths, chosen, mid_powers),
-                (lefts + 0.75 * widths, best_b, all_powers_b),
-            ]
-            checks += [(at, *served(at)) for at in (lefts + inset, rights - inset)]
-            off = np.zeros(len(pending), dtype=bool)
+        lefts = np.array([d0 for d0, _ in segments])
+        rights = np.array([d1 for _, d1 in segments])
+        widths = rights - lefts
+        rows = np.arange(len(segments))
+        mid_costs, mid_ties, mid_powers, mid_breaches, mid_errors = options_many(
+            lefts + 0.5 * widths
+        )
+        chosen = best_keys(mid_costs, mid_ties, mid_breaches, mid_errors)
+        # The chosen range's power at two inner points, as right at an end its best power may tie with another.
+        powers_a = options_many(lefts + 0.25 * widths)[2][rows, chosen]
+        powers_b = options_many(lefts + 0.75 * widths)[2][rows, chosen]
+        # The chosen range's power is linear within each segment, as the points above bound every breakpoint of the convex piecewise-linear costs:
+        # extend it to both ends from the inner points, clipped to the range.
+        slopes = (powers_b - powers_a) / (0.5 * widths)
+        bounds = np.array([ranges[key_range[int(i)]] for i in chosen]).reshape(-1, 2)
+        first_powers = np.clip(
+            powers_a - 0.25 * widths * slopes, bounds[:, 0], bounds[:, 1]
+        )
+        last_powers = np.clip(
+            powers_b + 0.25 * widths * slopes, bounds[:, 0], bounds[:, 1]
+        )
+        if StorageScheduler.CHECK_CURVE_SEGMENTS:
+            # Each segment as served must give the best power at its midpoint and just inside both ends, within a few times the tolerance;
+            # otherwise a breakpoint is missing from the ones enumerated above.
+            # Just inside an end means a few times the tolerance in (past a jump that a breach within the tolerance moves by as much),
+            # or a millionth of the segment, past a jump that rounding errors in large costs (such as the sentinel slope of a hard capacity) move by as much.
+            # A segment shorter than four such insets is not checked.
+            inset = np.maximum(4 * tolerance, 1e-6 * widths)
+            checks = [(lefts + 0.5 * widths, chosen, mid_powers)]
+            for at in (lefts + inset, rights - inset):
+                costs, ties, powers_at, breaches, errors = options_many(at)
+                checks.append((at, best_keys(costs, ties, breaches, errors), powers_at))
             for at, best, powers_at in checks:
-                line = starts + (ends - starts) * (at - lefts) / widths
-                off |= np.abs(powers_at[rows, best] - line) > 4 * tolerance
-            off &= widths > 4 * tolerance
-            next_pending = []
-            for k, (d0, d1) in enumerate(pending):
-                if off[k]:
-                    middle = 0.5 * (d0 + d1)
-                    next_pending += [(d0, middle), (middle, d1)]
-                else:
-                    pieces.append(
-                        (d0, d1, int(chosen[k]), float(powers_a[k]), float(powers_b[k]))
+                line = (
+                    first_powers + (last_powers - first_powers) * (at - lefts) / widths
+                )
+                offsets = np.abs(powers_at[rows, best] - line)
+                offsets[widths <= 4 * inset] = 0.0
+                if np.any(offsets > 4 * tolerance):
+                    k = int(np.argmax(offsets))
+                    raise ResponseCurveSegmentError(
+                        f"The response segment from deviation {lefts[k]} to {rights[k]} (setpoints {first_powers[k]} to {last_powers[k]}) is off the best setpoint by {offsets[k]} at deviation {at[k]}: "
+                        f"a breakpoint is missing (ranges {ranges}, plan {p}, planned connection power {planned_connection_power}, kinks {kinks}, device kinks {device_kinks})."
                     )
-            pending = next_pending
-        pieces.sort()
 
         deviations: list[float] = []
         powers: list[float] = []
-        for d0, d1, i, pa, pb in pieces:
-            # The chosen range's power is linear within the segment; extend it to both ends from its two inner points.
-            da, db = d0 + 0.25 * (d1 - d0), d0 + 0.75 * (d1 - d0)
-            slope = (pb - pa) / (db - da)
-            lo_i, hi_i = ranges[key_range[i]]
-            p0 = min(max(pa - slope * (da - d0), lo_i), hi_i)
-            p1 = min(max(pb + slope * (d1 - db), lo_i), hi_i)
+        for k, (d0, d1) in enumerate(segments):
+            p0, p1 = float(first_powers[k]), float(last_powers[k])
             if deviations and abs(deviations[-1] - d0) <= tolerance:
                 # The same point, up to float noise: a jump must repeat its deviation exactly, or a client sees a segment through the hole.
                 d0 = deviations[-1]
@@ -6414,6 +6408,18 @@ class StorageScheduler(MetaStorageScheduler):
                 device_kink_slopes = kink_slopes.get(commodity, [[]] * n)
                 plan_below, plan_above = plan_slopes[commodity]
 
+            def curve_in_slot(t: int, *args, device: int = d, **kwargs):
+                """The device's response curve in slot ``t`` (see :meth:`_response_curve`), with the device and slot named in any error from checking its segments.
+
+                The device is bound when this is defined, as a group curve may build the curve again later (see :meth:`_group_curves`).
+                """
+                try:
+                    return self._response_curve(*args, **kwargs)
+                except ResponseCurveSegmentError as error:
+                    raise ResponseCurveSegmentError(
+                        f"Device {sensors[device]}, slot {t} ({index[t]}): {error}"
+                    ) from error
+
             def device_value(t: int, curve_connection_power: float):
                 """The device's value of energy in slot ``t``, with the connection's marginal prices just below and above the planned connection power the curve sees."""
                 if values_up is None:
@@ -6451,7 +6457,8 @@ class StorageScheduler(MetaStorageScheduler):
                 if not in_soft_group:
                     return None
                 build = functools.partial(
-                    self._response_curve,
+                    curve_in_slot,
+                    t,
                     curve_ranges(t),
                     float(p[t]),
                     curve_connection_power,
@@ -6476,7 +6483,8 @@ class StorageScheduler(MetaStorageScheduler):
                     planned_net[commodity][t] + reference[t] - uncontrolled_plan[t]
                 )
                 responses.append(
-                    self._response_curve(
+                    curve_in_slot(
+                        t,
                         curve_ranges(t),
                         float(p[t]),
                         curve_connection_power,
@@ -6509,7 +6517,8 @@ class StorageScheduler(MetaStorageScheduler):
                     curve_connection_power = float(
                         connection_power + reference[t] - uncontrolled_plan[t]
                     )
-                    responses[-1] = self._response_curve(
+                    responses[-1] = curve_in_slot(
+                        t,
                         curve_ranges(t),
                         float(p[t]),
                         curve_connection_power,

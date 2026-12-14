@@ -1,36 +1,18 @@
 """The response curve builder takes a device's setpoint to be linear between the breakpoints it enumerates: tests that guard that assumption.
 
-The builder checks each segment, and splits one where the setpoint it serves leaves the line (see :meth:`StorageScheduler._response_curve`).
-These tests drop breakpoints on purpose, to see the check recover them.
+With ``StorageScheduler.CHECK_CURVE_SEGMENTS`` on (as for every test here, see conftest.py), the builder checks each segment and raises where one does not give the best setpoint.
+These tests drop breakpoints on purpose, to see that check raise.
 """
 
 from __future__ import annotations
 
-import numpy as np
 import pytest
 
+from flexmeasures.data.models.planning.exceptions import ResponseCurveSegmentError
 from flexmeasures.data.models.planning.storage import StorageScheduler
 
 HARD = StorageScheduler.HARD_KINK_PRICE
 TOLERANCE = 1e-6
-
-
-def evaluate(curve: tuple[list[float], list[float]], deviation: float) -> float:
-    """The setpoint at a deviation away from a jump: linear between breakpoints, flat beyond the ends."""
-    deviations, powers = curve
-    return float(np.interp(deviation, deviations, powers))
-
-
-def assert_same_curve(curve, expected, probes):
-    """Two curves give the same setpoint at each probe (away from their breakpoints, where a jump may be a hair apart)."""
-    breakpoints = list(curve[0]) + list(expected[0])
-    for deviation in probes:
-        if min(abs(deviation - b) for b in breakpoints) < 1e-4:
-            continue
-        assert evaluate(curve, deviation) == pytest.approx(
-            evaluate(expected, deviation), abs=10 * TOLERANCE
-        ), deviation
-
 
 #: Sites whose curves have breakpoints of every kind the builder enumerates:
 #: where an edge, the plan or a group kink puts the connection on a kink, where a range starts to cross a hard capacity, and where two ranges' costs cross.
@@ -63,21 +45,26 @@ SITES = {
 }
 
 
-@pytest.mark.parametrize("drop", ["all", "every other"])
-@pytest.mark.parametrize("site", SITES.values(), ids=SITES.keys())
-def test_a_breakpoint_the_builder_misses_is_recovered(monkeypatch, site, drop):
-    """Dropping breakpoints from the ones the builder enumerates (all but the outermost, or every other one) leaves the curve as it was.
-
-    The check that each segment's setpoint lies on one line (at its midpoint and just inside both ends) splits a segment that holds a breakpoint, until each piece is linear.
-    """
+def _curve(site: dict):
     kwargs = {
         key: value
         for key, value in site.items()
         if key not in ("ranges", "p", "planned", "kinks")
     }
-    args = (site["ranges"], site["p"], site["planned"], site["kinks"], TOLERANCE)
-    expected = StorageScheduler._response_curve(*args, **kwargs)
-    assert len(expected[0]) > 2, "the curve has breakpoints to miss"
+    return StorageScheduler._response_curve(
+        site["ranges"], site["p"], site["planned"], site["kinks"], TOLERANCE, **kwargs
+    )
+
+
+@pytest.mark.parametrize("drop", ["all", "every other"])
+@pytest.mark.parametrize("site", SITES.values(), ids=SITES.keys())
+def test_a_breakpoint_the_builder_misses_makes_the_check_raise(monkeypatch, site, drop):
+    """Dropping breakpoints from the ones the builder enumerates (all but the outermost, or every other one) leaves a segment that is not straight, and the check says so.
+
+    With every breakpoint, the same site builds its curve without an error.
+    """
+    assert StorageScheduler.CHECK_CURVE_SEGMENTS, "the tests check every curve"
+    assert len(_curve(site)[0]) > 2, "the curve has breakpoints to miss"
 
     enumerate_all = StorageScheduler._kink_deviations
 
@@ -92,6 +79,5 @@ def test_a_breakpoint_the_builder_misses_is_recovered(monkeypatch, site, drop):
     monkeypatch.setattr(
         StorageScheduler, "_kink_deviations", staticmethod(missing_some)
     )
-    curve = StorageScheduler._response_curve(*args, **kwargs)
-    probes = np.linspace(expected[0][0] - 5, expected[0][-1] + 5, 400)
-    assert_same_curve(curve, expected, probes)
+    with pytest.raises(ResponseCurveSegmentError, match="a breakpoint is missing"):
+        _curve(site)
