@@ -4496,6 +4496,9 @@ class StorageScheduler(MetaStorageScheduler):
             """
             rows = np.arange(costs.shape[0])
             lowest = np.argmin(costs, axis=1)
+            # The factor 16 is headroom for the roundings the bound leaves out (summing several terms, interpolating a chain's breakpoints, which carry rounding errors of their own).
+            # It is bounded on both sides: with the segment check on, as in the tests, the curve, reaction and linearity tests pass with any factor from 4 to 1e3;
+            # at 2, a near-tie is missed as a breakpoint, and at 1e4, costs that really differ are tied, and either way a segment is not straight.
             margin = 16 * (errors + errors[rows, lowest][:, None])
             within = costs <= costs[rows, lowest][:, None] + margin
             return np.argmin(np.where(within, ties, np.inf), axis=1)
