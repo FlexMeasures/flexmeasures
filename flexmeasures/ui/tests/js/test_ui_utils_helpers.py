@@ -595,9 +595,9 @@ def test_saving_subscriptions_sends_only_the_ticked_enabled_boxes(assert_js):
         const stale = addBox("2", true, true); // ticked, but takes no effect, so not submitted
         const unticked = addBox("3", false, false);
         const calls = stubFetch(new Response(JSON.stringify([
-            {"account-id": 1, "subscribed": true, "effective": true},
-            {"account-id": 2, "subscribed": true, "effective": false},
-            {"account-id": 3, "subscribed": true, "effective": true},
+            {"account": 1, "subscribed": true, "effective": true},
+            {"account": 2, "subscribed": true, "effective": false},
+            {"account": 3, "subscribed": true, "effective": true},
         ]), {status: 200, headers: {"content-type": "application/json"}}));
         form.dispatchEvent(new Event("submit", {cancelable: true}));
         await flush();
@@ -605,7 +605,7 @@ def test_saving_subscriptions_sends_only_the_ticked_enabled_boxes(assert_js):
         eq("one call is made", calls.length, 1);
         check("the call goes to the user's notifications endpoint", calls[0].url.endsWith("/api/ui/users/7/notifications"), calls[0].url);
         eq("as a PATCH", calls[0].options.method, "PATCH");
-        eq("only the ticked, enabled boxes are sent", JSON.parse(calls[0].options.body), {"account-ids": [1]});
+        eq("only the ticked, enabled boxes are sent", JSON.parse(calls[0].options.body), {"accounts": [1]});
         check("the modal closes once the save is confirmed", modalHidden === true);
         eq("a success toast is shown", toasts, [{message: "Subscriptions saved.", type: "success"}]);
         check("the stale tick stays ticked and disabled, as the server answered", stale.checked === true && stale.disabled === true);

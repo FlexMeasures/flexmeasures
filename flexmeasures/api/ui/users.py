@@ -36,7 +36,7 @@ class NotificationSubscriptionsSchema(Schema):
 
     account_ids = fields.List(
         fields.Int(),
-        data_key="account-ids",
+        data_key="accounts",
         required=True,
         validate=is_a_set_of_unique_account_ids,
         metadata=dict(
@@ -83,7 +83,7 @@ class UserNotificationsAPI(FlaskView):
         db.session.commit()
         return [
             {
-                "account-id": subscription.account.id,
+                "account": subscription.account.id,
                 "subscribed": subscription.subscribed,
                 "effective": subscription.effective,
             }

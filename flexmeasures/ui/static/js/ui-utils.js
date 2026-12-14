@@ -498,7 +498,7 @@ export function initNotificationSubscriptions() {
           "Content-Type": "application/json",
           "X-CSRFToken": "{{ csrf_token }}",
         },
-        body: JSON.stringify({ "account-ids": accountIds }),
+        body: JSON.stringify({ accounts: accountIds }),
       })
         .then(rejectIfNotOk)
         .then((response) => response.json())
@@ -506,7 +506,7 @@ export function initNotificationSubscriptions() {
           // Show the saved state, including subscriptions that take no effect, as the server sees it.
           subscriptions.forEach((subscription) => {
             const checkbox = form.querySelector(
-              `input[name="account_id"][value="${subscription["account-id"]}"]`,
+              `input[name="account_id"][value="${subscription.account}"]`,
             );
             if (checkbox) {
               checkbox.checked = subscription.subscribed;
