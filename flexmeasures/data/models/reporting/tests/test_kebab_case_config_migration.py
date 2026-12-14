@@ -359,3 +359,46 @@ def test_data_sources_that_refer_to_merged_sources_alike_are_merged_too(
         "sources"
     ] == [new_id]
     assert _beliefs_per_source(db, sensor, schedulers) == {schedulers[1]: [8, 9]}
+
+
+def test_a_downgrade_merges_data_sources_that_snake_case_makes_identical(
+    migration, app, db
+):
+    """A reporter that ran on the previous code after the upgrade recorded under a snake_case source of its own, which the downgraded source would clash with.
+
+    The two are merged into the one that recorded most recently, which the previous code then finds.
+    """
+    reporter = _pandas_reporter(factor=0.95)
+    sensor = get_test_sensor(db)
+    snake_case_attributes = _in_snake_case(reporter.get_data_source_attributes())
+    source_info = {
+        **reporter.get_data_source_info(),
+        "source_type": reporter.source_type,
+    }
+    migrated_source = get_or_create_source(
+        **source_info, attributes=deepcopy(snake_case_attributes)
+    )
+    db.session.flush()
+    _record(db, migrated_source, sensor, [10, 11])
+    migration.upgrade()
+    db.session.expire_all()
+    previous_code_source = get_or_create_source(
+        **source_info, attributes=deepcopy(snake_case_attributes)
+    )
+    db.session.flush()
+    assert previous_code_source.id != migrated_source.id
+    _record(db, previous_code_source, sensor, [11, 12])
+    migrated_id, previous_id = migrated_source.id, previous_code_source.id
+
+    migration.downgrade()
+    db.session.expire_all()
+
+    assert db.session.get(DataSource, migrated_id) is None
+    kept_source = db.session.get(DataSource, previous_id)
+    assert kept_source.attributes == snake_case_attributes
+    assert kept_source.attributes_hash == DataSource.hash_attributes(
+        snake_case_attributes
+    )
+    assert _beliefs_per_source(db, sensor, [migrated_id, previous_id]) == {
+        previous_id: [10, 11, 12]
+    }
