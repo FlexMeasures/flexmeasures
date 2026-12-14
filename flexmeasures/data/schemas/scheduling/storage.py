@@ -590,7 +590,7 @@ class StorageFlexModelSchema(Schema):
 
     @validates_schema
     def check_whether_targets_exceed_max_planning_horizon(self, data: dict, **kwargs):
-        # skip check if the flex-model does not define a sensor: the StorageScheduler will not base its resolution on this flex-model
+        # Skip check if the flex-model does not define a sensor: the StorageScheduler will not base its resolution on this flex-model.
         if self.sensor is None:
             return
         soc_targets: list[SoCTarget] | Sensor | None = data.get("soc_targets")
@@ -599,7 +599,14 @@ class StorageFlexModelSchema(Schema):
             return
         max_target_datetime = max([target["end"] for target in soc_targets])
         max_server_horizon = current_app.config.get("FLEXMEASURES_MAX_PLANNING_HORIZON")
+        # A disabled server limit means there is no horizon to compare against.
+        if max_server_horizon is None:
+            return
         if isinstance(max_server_horizon, int):
+            # Integer limits are measured in power-sensor steps. An instantaneous
+            # sensor cannot define their duration.
+            if self.sensor.event_resolution == timedelta(0):
+                return
             max_server_horizon *= self.sensor.event_resolution
         # just telling the type checker that we are sure it is a timedelta now
         max_server_horizon = cast(timedelta, max_server_horizon)
