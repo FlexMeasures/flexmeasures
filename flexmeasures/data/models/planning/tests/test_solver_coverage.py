@@ -38,6 +38,7 @@ EXEMPT = {
     "test_validate_constraints.py": "checks constraint validation, not scheduling",
     "test_curve_chain.py": "builds response curves from given costs, no scheduling",
     "test_response_curve_linearity.py": "builds response curves from given kinks, no scheduling",
+    "test_response_curve_costs.py": "checks the costs the curve builder takes, no scheduling",
 }
 
 TESTS_DIR = pathlib.Path(__file__).parent

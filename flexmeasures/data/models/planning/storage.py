@@ -4203,6 +4203,10 @@ class StorageScheduler(MetaStorageScheduler):
                                           Without them, the other devices are taken to keep their plans.
         :returns:                         The breakpoints, as a list of deviations (ascending) and a list of powers (MW).
         """
+        if StorageScheduler.CHECK_CURVE_SEGMENTS:
+            StorageScheduler._check_curve_costs(
+                ranges, kinks, device_kinks, energy_value, downstream
+            )
         # The hard site capacities, as the highest and lowest connection power they allow, before the kinks at the plan are replaced below.
         hard_max = min(
             (
@@ -4258,6 +4262,13 @@ class StorageScheduler(MetaStorageScheduler):
                 reference_price,
                 tolerance,
             )
+            if StorageScheduler.CHECK_CURVE_SEGMENTS:
+                from flexmeasures.data.models.planning.curve_chain import ConvexPWL
+
+                if not all(isinstance(cost, ConvexPWL) for cost in chain):
+                    raise TypeError(
+                        f"The later devices' least costs must be convex piecewise-linear (ConvexPWL), whose breakpoints the curve enumerates: {chain}."
+                    )
         # Per combination of the later devices' ranges (in the order of :func:`chain_costs`), how far they can move the connection down and up from their plans.
         room_down = [0.0]
         room_up = [0.0]
@@ -4649,6 +4660,82 @@ class StorageScheduler(MetaStorageScheduler):
                 for lo, hi in ranges
             ), f"A response segment runs through a hole: {pa} to {pb} in {ranges}."
         return deviations, powers
+
+    #: The keys a later device in a chain may have (see :meth:`_response_curve`): its ranges, plan and values of energy, and the kinks of its groups.
+    CURVE_DOWNSTREAM_KEYS = frozenset(
+        {"ranges", "p", "value_up", "value_down", "device_kinks"}
+    )
+
+    @staticmethod
+    def _check_curve_costs(
+        ranges, kinks, device_kinks, energy_value, downstream
+    ) -> None:
+        """Raise a TypeError unless every cost :meth:`_response_curve` gets is one it knows to be convex and piecewise linear, with breakpoints it enumerates (see :meth:`_kink_deviations`).
+
+        Those are kinks, as ``(position, slope)`` or ``(position, slope, side)`` with a side of -1, 0 or 1 (at the connection, or in the device's own power),
+        a device's values of energy, as four numbers,
+        and later devices in a chain, as dicts with only the keys in :attr:`CURVE_DOWNSTREAM_KEYS`, whose least costs are piecewise linear too (see :meth:`_downstream_costs`).
+        A cost of any other form (a callable, a curve of another shape, a new key) needs its breakpoints enumerated before it is declared here.
+        Only checked with :attr:`CHECK_CURVE_SEGMENTS`, as in the tests.
+        """
+
+        def is_number(value) -> bool:
+            return isinstance(
+                value, (int, float, np.integer, np.floating)
+            ) and not isinstance(value, bool)
+
+        def check_ranges(value, what: str):
+            if not all(
+                isinstance(r, (tuple, list))
+                and len(r) == 2
+                and all(is_number(x) for x in r)
+                for r in value
+            ):
+                raise TypeError(f"{what} must be (min, max) pairs of numbers: {value}.")
+
+        def check_kinks(value, what: str):
+            for kink in value:
+                if not (
+                    isinstance(kink, (tuple, list))
+                    and len(kink) in (2, 3)
+                    and all(is_number(x) for x in kink)
+                    and (len(kink) == 2 or kink[2] in (-1, 0, 1))
+                ):
+                    raise TypeError(
+                        f"{what} must be kinks, as (position, slope) or (position, slope, side) with a side of -1, 0 or 1: {kink}."
+                    )
+
+        check_ranges(ranges, "A device's ranges")
+        check_kinks(kinks, "The connection's costs")
+        check_kinks(device_kinks, "The costs on the device's groups")
+        if energy_value is not None and not (
+            isinstance(energy_value, (tuple, list))
+            and len(energy_value) == 4
+            and all(is_number(x) for x in energy_value)
+        ):
+            raise TypeError(
+                f"A device's value of energy must be four numbers (slope_below, slope_above, value_up, value_down): {energy_value}."
+            )
+        for device in downstream:
+            if not isinstance(device, dict):
+                raise TypeError(
+                    f"A later device in the chain must be a dict: {device}."
+                )
+            unknown = set(device) - StorageScheduler.CURVE_DOWNSTREAM_KEYS
+            if unknown:
+                raise TypeError(
+                    f"A later device in the chain has costs the curve does not know to be piecewise linear: {sorted(unknown)}."
+                )
+            check_ranges(device["ranges"], "A later device's ranges")
+            check_kinks(
+                device.get("device_kinks", ()), "The costs on a later device's groups"
+            )
+            if not all(
+                is_number(device[key]) for key in ("p", "value_up", "value_down")
+            ):
+                raise TypeError(
+                    f"A later device's plan and values of energy must be numbers: {device}."
+                )
 
     @staticmethod
     def _kink_deviations(
