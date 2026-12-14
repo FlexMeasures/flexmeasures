@@ -265,3 +265,48 @@ def test_an_exact_duplicate_within_one_save_is_saved_once(
     fresh_db.session.commit()
 
     assert stored(sensor) == [("00:00", 10.0), ("01:00", 12.0)]
+
+
+@by_time_and_by_horizon
+@pytest.mark.parametrize(
+    "in_between_name, rerun_is_saved",
+    [
+        # Another config of the same generator recorded in between, so the rerun has to be on top again.
+        ("forecaster", True),
+        # A different generator recorded in between, which the rerun does not compete with.
+        ("other forecaster", False),
+    ],
+)
+def test_an_unchanged_belief_is_saved_to_be_on_top_of_its_family_again(
+    fresh_db, sensor_and_source, by_horizon, in_between_name, rerun_is_saved
+):
+    """An unchanged belief is saved after all when another source of its family recorded the belief right before it (#3017).
+
+    Sources of one family (same name, type and model) differ by the config they keep,
+    and between them, the most recent belief about an event wins.
+    """
+    sensor, config_a = sensor_and_source
+    config_a.attributes = {"data_generator": {"config": {"config": "A"}}}
+    in_between = DataSource(
+        name=in_between_name,
+        type="forecaster",
+        attributes={"data_generator": {"config": {"config": "B"}}},
+    )
+    fresh_db.session.add(in_between)
+    fresh_db.session.commit()
+
+    save_to_db(frame(sensor, config_a, [("01:00", 1.0)], by_horizon))
+    save_to_db(frame(sensor, in_between, [("02:00", 2.0)], by_horizon))
+    save_to_db(frame(sensor, config_a, [("03:00", 1.0)], by_horizon))
+    expected = [("01:00", 1.0), ("02:00", 2.0)]
+    if rerun_is_saved:
+        expected.append(("03:00", 1.0))
+    assert stored(sensor) == expected
+
+    # Once its source is on top again, a rerun skips unchanged beliefs as before.
+    save_to_db(frame(sensor, config_a, [("04:00", 1.0)], by_horizon))
+    assert stored(sensor) == expected
+
+    # The rerun's value is the one on top, as the data endpoint chooses it between the sources.
+    on_top = sensor.search_beliefs(one_deterministic_belief_per_event=True)
+    assert on_top["event_value"].tolist() == [1.0 if rerun_is_saved else 2.0]
