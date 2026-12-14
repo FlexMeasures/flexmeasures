@@ -3,7 +3,7 @@ FlexMeasures API routes and implementations.
 """
 
 from flask import Flask, Blueprint, request, current_app
-from flask_security.utils import hash_password, verify_password
+from flask_security.utils import get_request_attr, hash_password, verify_password
 from flask_json import as_json
 from flask_login import current_user
 from webargs.flaskparser import use_args
@@ -93,7 +93,13 @@ def request_auth_token(args) -> tuple[dict, int]:
             return {"errors": ["Please provide the 'email' parameter."]}, 400
 
         email = request.json["email"]
-        if current_user.is_authenticated and current_user.email == email:
+        # Only a session counts as the signed-in user here: Flask-Security also authenticates `current_user` from an access token in the request,
+        # which must not let a two-factor user get a token with just the password.
+        if (
+            current_user.is_authenticated
+            and get_request_attr("fs_authn_via") == "session"
+            and current_user.email == email
+        ):
             user = current_user
             issued_by = "session"
             # A session alone does not get a token: that would turn a copied session cookie into a portable credential
