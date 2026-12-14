@@ -4506,15 +4506,13 @@ class StorageScheduler(MetaStorageScheduler):
             for limit in (hard_max - room_down[c], hard_min - room_up[c])
             if np.isfinite(limit)
         ]
-        candidates = {0.0}
-        for position in positions:
-            for value in (
-                [p]
-                + [edge for lo, hi in ranges for edge in (lo, hi)]
-                + [kink[0] for kink in device_kinks]
-            ):
-                candidates.add(position - offset - value)
-        candidates = sorted(candidates)
+        candidates = StorageScheduler._kink_deviations(
+            positions,
+            [p]
+            + [edge for lo, hi in ranges for edge in (lo, hi)]
+            + [kink[0] for kink in device_kinks],
+            offset,
+        )
         # Between candidates every range's power and cost are linear in the deviation, so where two ranges' costs cross, the choice flips.
         span = max(1.0, candidates[-1] - candidates[0])
         grid = [candidates[0] - span] + candidates + [candidates[-1] + span]
@@ -4611,6 +4609,21 @@ class StorageScheduler(MetaStorageScheduler):
                 for lo, hi in ranges
             ), f"A response segment runs through a hole: {pa} to {pb} in {ranges}."
         return deviations, powers
+
+    @staticmethod
+    def _kink_deviations(
+        positions: list[float], values: list[float], offset: float
+    ) -> list[float]:
+        """The deviations at which a power among ``values`` puts the connection on one of the ``positions``, and zero deviation, sorted.
+
+        In :meth:`_response_curve`, these bound the stretches over which each range's best power and cost are linear in the deviation
+        (the connection power is the deviation plus ``offset`` plus the device's power).
+        """
+        candidates = {0.0}
+        for position in positions:
+            for value in values:
+                candidates.add(position - offset - value)
+        return sorted(candidates)
 
     @staticmethod
     def _downstream_costs(
