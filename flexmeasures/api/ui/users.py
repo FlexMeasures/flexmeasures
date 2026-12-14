@@ -83,7 +83,7 @@ class UserNotificationsAPI(FlaskView):
         db.session.commit()
         return [
             {
-                "account_id": subscription.account.id,
+                "account-id": subscription.account.id,
                 "subscribed": subscription.subscribed,
                 "effective": subscription.effective,
             }

@@ -44,7 +44,7 @@ def test_saving_your_own_subscriptions(
 
     assert response.status_code == 200
     assert response.json == [
-        {"account_id": account_id, "subscribed": True, "effective": True}
+        {"account-id": account_id, "subscribed": True, "effective": True}
     ]
     assert get_monitored_account_ids(reload_user(fresh_db, requesting_user.email)) == {
         account_id
@@ -68,7 +68,7 @@ def test_saving_an_empty_set_unsubscribes(
     assert response.status_code == 200
     assert response.json == [
         {
-            "account_id": requesting_user.account_id,
+            "account-id": requesting_user.account_id,
             "subscribed": False,
             "effective": True,
         }

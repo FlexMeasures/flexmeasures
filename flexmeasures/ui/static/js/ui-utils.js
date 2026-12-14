@@ -506,7 +506,7 @@ export function initNotificationSubscriptions() {
           // Show the saved state, including subscriptions that take no effect, as the server sees it.
           subscriptions.forEach((subscription) => {
             const checkbox = form.querySelector(
-              `input[name="account_id"][value="${subscription.account_id}"]`,
+              `input[name="account_id"][value="${subscription["account-id"]}"]`,
             );
             if (checkbox) {
               checkbox.checked = subscription.subscribed;

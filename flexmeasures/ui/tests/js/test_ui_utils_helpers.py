@@ -595,9 +595,9 @@ def test_saving_subscriptions_sends_only_the_ticked_enabled_boxes(assert_js):
         const stale = addBox("2", true, true); // ticked, but takes no effect, so not submitted
         const unticked = addBox("3", false, false);
         const calls = stubFetch(new Response(JSON.stringify([
-            {"account_id": 1, "subscribed": true, "effective": true},
-            {"account_id": 2, "subscribed": true, "effective": false},
-            {"account_id": 3, "subscribed": true, "effective": true},
+            {"account-id": 1, "subscribed": true, "effective": true},
+            {"account-id": 2, "subscribed": true, "effective": false},
+            {"account-id": 3, "subscribed": true, "effective": true},
         ]), {status: 200, headers: {"content-type": "application/json"}}));
         form.dispatchEvent(new Event("submit", {cancelable: true}));
         await flush();
