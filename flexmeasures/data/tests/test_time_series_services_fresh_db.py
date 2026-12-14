@@ -318,3 +318,41 @@ def test_an_unchanged_belief_is_saved_to_be_on_top_of_its_family_again(
     # The rerun's value is the one on top, as the data endpoint chooses it between the sources.
     on_top = sensor.search_beliefs(one_deterministic_belief_per_event=True)
     assert on_top["event_value"].tolist() == [1.0 if rerun_is_saved else 2.0]
+
+
+@by_time_and_by_horizon
+@pytest.mark.parametrize(
+    "held_twice_in_one_save",
+    [False, True],
+    ids=["saved-again-later", "held-twice-in-one-save"],
+)
+def test_a_belief_back_on_top_of_its_family_is_saved_once(
+    fresh_db, sensor_and_source, by_horizon, held_twice_in_one_save
+):
+    """A belief saved to be on top of its family again is saved once,
+    also when it is saved again at the same belief time, or held twice within one save.
+
+    Its own source then holds it at that belief time already,
+    so saving it a second time would violate the unique key of the beliefs table.
+    """
+    sensor, config_a = sensor_and_source
+    config_a.attributes = {"data_generator": {"config": {"config": "A"}}}
+    config_b = DataSource(
+        name="forecaster",
+        type="forecaster",
+        attributes={"data_generator": {"config": {"config": "B"}}},
+    )
+    fresh_db.session.add(config_b)
+    fresh_db.session.commit()
+
+    save_to_db(frame(sensor, config_a, [("01:00", 1.0)], by_horizon))
+    save_to_db(frame(sensor, config_b, [("02:00", 2.0)], by_horizon))
+    rerun = frame(sensor, config_a, [("03:00", 1.0)], by_horizon)
+    if held_twice_in_one_save:
+        save_to_db(pd.concat([rerun, rerun]))
+    else:
+        save_to_db(rerun)
+        save_to_db(rerun)
+    fresh_db.session.commit()
+
+    assert stored(sensor) == [("01:00", 1.0), ("02:00", 2.0), ("03:00", 1.0)]
