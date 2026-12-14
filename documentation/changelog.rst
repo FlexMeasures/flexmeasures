@@ -7,6 +7,11 @@ FlexMeasures Changelog
 v1.0.4 | December xx, 2026
 ============================
 
+Infrastructure / Support
+-------------------------
+* The ``latest`` tag of the FlexMeasures Docker image always points to the newest release, also when a patch release for an older version is published at the same time [see `PR #2895 <https://www.github.com/FlexMeasures/flexmeasures/pull/2895>`_]
+* The documentation builds again, and a second FlexMeasures app can be started in the same process: the task dashboard's admin guard is added only once [see `PR #2896 <https://www.github.com/FlexMeasures/flexmeasures/pull/2896>`_]
+
 Bugfixes
 -----------
 * Require pandas below 3: timely-beliefs 5.0.0 no longer keeps pandas below 3, and on pandas 3 a schedule with a flex-config field given as time segments failed, as pandas 3 removed ``fillna(method=...)``; pandas 3 is supported from v1.2.0 on [see `PR #2955 <https://www.github.com/FlexMeasures/flexmeasures/pull/2955>`_]
