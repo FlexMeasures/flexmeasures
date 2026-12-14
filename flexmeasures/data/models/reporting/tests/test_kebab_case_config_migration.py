@@ -231,7 +231,7 @@ def _beliefs_per_source(
 
 
 def test_a_data_source_recorded_by_the_new_code_before_the_migration_is_merged(
-    migration, app, db
+    migration, app, db, add_market_prices
 ):
     """A reporter that ran on the new code before the migration recorded under a kebab-case source, which the migrated source would clash with.
 
@@ -271,7 +271,9 @@ def test_a_data_source_recorded_by_the_new_code_before_the_migration_is_merged(
     assert db.session.get(Automation, automation_id).generator_id == new_id
 
 
-def test_data_sources_identical_but_for_a_stale_hash_are_merged(migration, app, db):
+def test_data_sources_identical_but_for_a_stale_hash_are_merged(
+    migration, app, db, add_market_prices
+):
     """Two sources holding the same snake_case config can exist where one has a hash its attributes no longer give, such as one written before hashes sorted keys.
 
     Recomputing their hashes would make them identical, so they are merged into the one that recorded most recently.
@@ -315,7 +317,7 @@ def test_data_sources_identical_but_for_a_stale_hash_are_merged(migration, app, 
 
 
 def test_data_sources_that_refer_to_merged_sources_alike_are_merged_too(
-    migration, app, db
+    migration, app, db, add_market_prices
 ):
     """Two data sources that differ only in which of two merged sources they refer to become identical once their references move to the kept source.
 
@@ -362,7 +364,7 @@ def test_data_sources_that_refer_to_merged_sources_alike_are_merged_too(
 
 
 def test_a_downgrade_merges_data_sources_that_snake_case_makes_identical(
-    migration, app, db
+    migration, app, db, add_market_prices
 ):
     """A reporter that ran on the previous code after the upgrade recorded under a snake_case source of its own, which the downgraded source would clash with.
 
