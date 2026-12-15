@@ -44,11 +44,11 @@
     {% endif %}
 
     {% if is_consultant or has_admin_reader_rights %}
-        {% do navigation_bar.append(('accounts', 'accounts', 'Accounts', '', 'cubes')) %}
+        {% do navigation_bar.append(('accounts', 'accounts', 'Organisations', '', 'cubes')) %}
         {% do navigation_bar.append(('assets', 'assets', 'Assets', '', 'list-ul'))  %}
         {% do navigation_bar.append(('users', 'users', 'Users', '', 'users')) %}
     {% else %}
-        {% do navigation_bar.append(("accounts/{}".format(current_user.account.id), 'accounts', 'My Account', '', 'cubes')) %}
+        {% do navigation_bar.append(("accounts/{}".format(current_user.account.id), 'accounts', 'My Organisation', '', 'cubes')) %}
     {% endif %}
 
     {% do navigation_bar.append(('logged-in-user', 'logged-in-user', '', user_name, 'user')) %}
