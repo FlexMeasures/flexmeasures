@@ -4619,12 +4619,10 @@ class StorageScheduler(MetaStorageScheduler):
         powers: list[float] = []
         for k, (d0, d1) in enumerate(segments):
             p0, p1 = float(first_powers[k]), float(last_powers[k])
-            if deviations and abs(deviations[-1] - d0) <= tolerance:
-                # The same point, up to float noise: a jump must repeat its deviation exactly, or a client sees a segment through the hole.
-                d0 = deviations[-1]
-                if abs(powers[-1] - p0) <= tolerance:
-                    deviations.pop()
-                    powers.pop()
+            # Each segment starts exactly where the one before it ends (see `_merge_close`), so where their powers differ, the curve repeats that deviation: a jump.
+            if deviations and abs(powers[-1] - p0) <= tolerance:
+                deviations.pop()
+                powers.pop()
             deviations += [d0, d1]
             powers += [p0, p1]
         # Drop interior points on a straight line, and the flat stretches beyond the ends.
