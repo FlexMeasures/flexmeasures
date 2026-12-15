@@ -2269,3 +2269,74 @@ def test_curves_never_rise_where_a_battery_values_its_energy_a_hair_below_the_pr
             assert slope == pytest.approx(0, abs=1e-3) or slope == pytest.approx(
                 -1, abs=1e-3
             ), f"a piece of slope {slope}: {curve}"
+
+
+@pytest.mark.parametrize("direction", ["consumption", "production"])
+@pytest.mark.parametrize(
+    "load_kw", [None, 0], ids=["alone on its connection", "next to a load"]
+)
+def test_curve_does_not_absorb_past_a_breach_priced_device_capacity(
+    app, db, direction, load_kw
+):
+    """A battery with a breach-priced consumption (or production) capacity below its power capacity reacts up to that capacity, not past it, though its band reaches further.
+
+    Two hourly slots (powers in kW, consumption positive), with a power capacity of 10 and a capacity of 4 in the given direction, at a breach price of 1000 EUR/MW.
+    Consumption: the empty battery charges cheaply in the first hour (import 10, feed-in 5 EUR/MWh) and sells in the second (feed-in 90), so its plan is 4 and -4;
+    its production capacity is set to its power capacity, as a consumption capacity alone would leave it none.
+    Then 6 kW of extra sun in the first hour would push the battery to charge past its capacity, to keep the site from exporting it.
+    Production: the battery, holding 10 kWh, sells in both hours (feed-in 90, import 100), so its plan is -4 and -4;
+    its consumption capacity is set to its power capacity.
+    Then 6 kW of extra load in the first hour would push the battery to discharge past its capacity, to keep the site from importing it.
+    A breach-priced capacity is soft, so it does not narrow the band: in the first slot the band reaches the power capacity of 10.
+    But each kW past the capacity costs 1000 EUR/MW per hour, far more than the 100 EUR/MWh at most that it would save,
+    so the curve keeps the battery at its capacity.
+    The battery is alone on its connection, or next to a load (of zero), so that it is not the connection's only device.
+    """
+    sign = 1 if direction == "consumption" else -1
+    site, battery_power, load_sensor, price_fields, end = _build_site(
+        db,
+        site_name=f"Reaction site (breach-priced device {direction} capacity, load {load_kw})",
+        consumption_prices=[10, 100] if direction == "consumption" else [100, 100],
+        production_prices=[5, 90] if direction == "consumption" else [90, 90],
+        load_kw=load_kw,
+        n_hours=2,
+    )
+    other = "production" if direction == "consumption" else "consumption"
+    flex_model = _battery_flex_model(
+        battery_power,
+        **{
+            "soc-at-start": "0 MWh" if direction == "consumption" else "0.01 MWh",
+            f"{direction}-capacity": "4 kW",
+            f"{other}-capacity": "10 kW",
+        },
+    )
+    data = _compute_reaction(
+        site,
+        battery_power,
+        load_sensor,
+        price_fields,
+        end,
+        site_power_capacity="100 kW",
+        flex_model=[flex_model],
+        flex_context_extra={f"{direction}-breach-price": "1000 EUR/MW"},
+    )[battery_power.id]["data"]
+    capacity = 0.004
+    np.testing.assert_allclose(
+        data["p"],
+        [capacity, -capacity] if direction == "consumption" else [-capacity] * 2,
+        atol=TOLERANCE,
+        err_msg="plan",
+    )
+    row = data.iloc[0]
+    # The band reaches past the soft capacity, so only the curve can keep the battery within it.
+    assert sign * (
+        row["band"][-1][1] if sign > 0 else row["band"][0][0]
+    ) == pytest.approx(0.010, abs=TOLERANCE), row["band"]
+    assert row["curve"] is not None
+    curve = [[float(d), float(s)] for d, s in zip(*row["curve"])]
+    for surprise_kw in (1, 2, 6, 10):
+        # Extra sun pushes the battery to charge more, extra load to discharge more.
+        setpoint = evaluate_curve(curve, -sign * surprise_kw / 1000, plan=row["p"])
+        assert (
+            sign * setpoint <= capacity + TOLERANCE
+        ), f"With a surprise of {surprise_kw} kW, the setpoint ({setpoint * 1000} kW) lies past the {direction} capacity: {curve}."
