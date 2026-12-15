@@ -384,74 +384,47 @@
           </div>
         </div>
       </div>
-      <div class="card">
-         <div class="d-flex justify-content-between align-items-center">
-          <h3 id="usersTableTitle">All users</h3>
-          {% if user_can_create_children %}
-          <a class="btn bg-primary-custom text-decoration-none text-light nav-button" data-bs-toggle="modal"
-            data-bs-target="#createUserModal">
-            Create user
-          </a>
-          {% endif %}
-        </div>
-
-        <div class="form-check form-check-inline">
-          <label class="form-check-label">
-            <input
-              id="inactiveUsersCheckbox"
-              name="include_inactive"
-              type="checkbox"
-            />
-            Include inactive
-          </label>
-        </div>
-        <div class="table-responsive">
-          <table
-            class="table table-striped paginate nav-on-click"
-            title="View this user"
-            id="usersTable"
-          ></table>
+      {% from "includes/listing.html" import listing_header, listing_search, listing_switch %}
+      <div class="fm-listing fm-listing-embedded">
+        {{ listing_header(
+             "Users",
+             "usersCount",
+             action_url="#" if user_can_create_children else None,
+             action_label="Create user",
+             action_modal="#createUserModal",
+             heading_level=3,
+        ) }}
+        <div class="fm-listing-card">
+          <div class="fm-listing-toolbar">
+            {{ listing_search("usersSearch", "Search by name or email") }}
+            <div class="d-flex flex-wrap">
+              {{ listing_switch("inactiveUsersCheckbox", "include_inactive", "Include inactive users") }}
+            </div>
+          </div>
+          <div class="table-responsive">
+            <table class="table nav-on-click" title="View this user" id="usersTable"></table>
+          </div>
         </div>
       </div>
-      <div class="card">
-        <h3>Assets
-        {% if user_can_create_children %}
-            <a href="/assets/new?account_id={{ account.id }}" style="float: right;"
-                class="btn bg-primary-custom text-decoration-none text-light nav-button">
-                Create asset
-            </a>
-        {% endif %}
-        </h3>
-        <div class="d-flex flex-wrap">
-          <div class="form-check form-check-inline">
-            <label class="form-check-label">
-              <input
-                id="topLevelAssetsOnlyCheckbox"
-                name="top_level_assets_only"
-                type="checkbox"
-                checked
-              />
-              Top-level only
-            </label>
+      <div class="fm-listing fm-listing-embedded">
+        {{ listing_header(
+             "Assets",
+             "assetsCount",
+             action_url="/assets/new?account_id=" ~ account.id if user_can_create_children else None,
+             action_label="Create asset",
+             heading_level=3,
+        ) }}
+        <div class="fm-listing-card">
+          <div class="fm-listing-toolbar">
+            {{ listing_search("assetsSearch", "Search by name or type") }}
+            <div class="d-flex flex-wrap">
+              {{ listing_switch("topLevelAssetsOnlyCheckbox", "top_level_assets_only", "Top-level only", checked=True) }}
+              {{ listing_switch("includePublicAssetsCheckbox", "include_public_assets", "Include public assets") }}
+            </div>
           </div>
-          <div class="form-check form-check-inline">
-            <label class="form-check-label">
-              <input
-                id="includePublicAssetsCheckbox"
-                name="include_public_assets"
-                type="checkbox"
-              />
-              Include public assets
-            </label>
+          <div class="table-responsive">
+            <table class="table nav-on-click" title="View this asset" id="assetTable"></table>
           </div>
-        </div>
-
-        <div class="table-responsive">
-          <table
-            class="table table-striped paginate nav-on-click"
-            title="View this asset"
-            id="assetTable"
-          ></table>
         </div>
       </div>
     </div>
@@ -473,286 +446,24 @@
 {{ create_user_modal([account]) }}
 {% endif %}
 
-<script>
-  function User(
-    id,
-    username,
-    email,
-    roles,
-    account,
-    timezone,
-    lastLogin,
-    lastSeen,
-    active
- ) {
-    this.id = id;
-    this.username = `<span>${escapeHtml(username)}</span>`;
-    this.email = `<a href="mailto:${escapeHtml(email)}" title="Mail this user">${escapeHtml(email)}</a>`;
-    this.roles = escapeHtml(roles.join(", "));
-    this.url = `/users/${id}`;
+<script type="module">
+  import { initUserListing, initAssetListing } from "{{ url_for('flexmeasures_ui.static', filename='js/listings.js') }}?v={{ flexmeasures_version }}";
 
-    if (account == null) this.account = "PUBLIC";
-    else
-       this.account = `
-              <a href="/accounts/${account["id"]}" title="View this account">${escapeHtml(account["name"])}</a>
-            `;
-    this.timezone = escapeHtml(timezone);
-    this.lastLogin = lastLogin
-      ? getHumanFriendlyDeltaOrTimeStr(lastLogin, { dateOnlyForOlder: true })
-      : "";
-    this.lastSeen = lastSeen
-      ? getHumanFriendlyDeltaOrTimeStr(lastSeen, { dateOnlyForOlder: true })
-      : "";
-    this.active = active;
- }
-
-$(document).ready(function () {
-  let includeInactiveUsers = false;
-  const usersTableTitle = $("#usersTableTitle");
-  // Initialize the DataTable
-  const usersTable = $("#usersTable").dataTable({
-      order: [
-        [0, "asc"]
-      ],
-      serverSide: true,
-      // make the table row vertically aligned with header
-      columns: [{
-            data: "username",
-            title: "Username",
-            orderable: true
-        },
-        {
-            data: "email",
-            title: "Email",
-            orderable: true
-        },
-        {
-            data: "roles",
-            title: "Roles",
-            orderable: false
-        },
-        {
-            data: "account",
-            title: "Account",
-            orderable: false
-        },
-        {
-            data: "timezone",
-            title: "Timezone",
-            orderable: false
-        },
-        {
-            data: "lastLogin",
-            title: "Last login",
-            orderable: true
-        },
-        {
-            data: "lastSeen",
-            title: "Last seen",
-            orderable: true
-        },
-        {
-            data: "active",
-            title: "Active",
-            orderable: false
-        },
-        {
-            data: "url",
-            title: "URL",
-            className: "d-none"
-        },
-      ],
-
-      ajax: function (data, callback, settings) {
-
-        const basePath = window.location.origin;
-        let filter = data["search"]["value"];
-        let orderColumnIndex = data["order"][0]["column"]
-        let orderDirection = data["order"][0]["dir"];
-        let orderColumnName = data["columns"][orderColumnIndex]["data"];
-
-        let url = `${basePath}/api/v3_0/users?page=${data["start"] / data["length"] + 1}&per_page=${data["length"]}&include_inactive=${includeInactiveUsers}&account_id={{ account.id }}`;
-
-        if (filter.length > 0) {
-            url = `${url}&filter=${encodeURIComponent(filter)}`;
-        }
-
-        if (orderColumnName) {
-            url = `${url}&sort_by=${orderColumnName}&sort_dir=${orderDirection}`;
-        }
-
-        $.ajax({
-            type: "get",
-            url: url,
-            success: function (response, text) {
-              let clean_response = [];
-              response["data"].forEach((element) =>
-                  clean_response.push(
-                    new User(
-                        element["id"],
-                        element["username"],
-                        element["email"],
-                        element["flexmeasures_roles"],
-                        element["account"],
-                        element["timezone"],
-                        element["last_login_at"],
-                        element["last_seen_at"],
-                        element["active"]
-                    )
-                  )
-              );
-
-              callback({
-                  data: clean_response,
-                  recordsTotal: response["num-records"],
-                  recordsFiltered: response["filtered-records"],
-              });
-            },
-            error: function (request, status, error) {
-              console.log("Error: ", error);
-            },
-        });
-      },
+  initUserListing({
+    table: "#usersTable",
+    search: "#usersSearch",
+    count: "#usersCount",
+    inactiveSwitch: "#inactiveUsersCheckbox",
+    accountId: {{ account.id }},
   });
-
-
-  // Event listener for the checkbox to toggle includeInactive state
-  $("#inactiveUsersCheckbox").change(function () {
-      includeInactiveUsers = this.checked;
-      usersTable.api().ajax.reload();
-      if (includeInactiveUsers) {
-        usersTableTitle.text("All users");
-      } else {
-        usersTableTitle.text("All active users");
-      }
-  });
-}); 
-
-  const asset_icon_map = JSON.parse('{{ asset_icon_map | tojson | safe }}');
-
-  function Asset(id, name, account, latitude, longitude, sensors, asset_type) {
-    let icon = asset_icon_map[asset_type.toLowerCase()];
-    if (icon === undefined) icon = `icon-${asset_type}`;
-    // Asset types and names are user-defined, and DataTables inserts these cells as HTML.
-    icon = escapeHtml(icon);
-
-    this.name = `
-    <i class="${icon} left-icon">${escapeHtml(name)}</i>
-  `;
-
-    this.id = id;
-    this.location = "";
-    this.url = `/assets/${id}`;
-    this.status = `
-        <a href="/assets/${id}/status">
-          <button type="button" class="btn btn-primary">Status</button>
-        </a>
-      `;
-
-    if (account == null) this.owner = "PUBLIC";
-    else
-      this.owner = `
-          <a href="/accounts/${account["id"]}" title="View this account">${escapeHtml(account["name"])}</a>
-        `;
-
-    this.num_sensors = sensors.length;
-
-    if (latitude != null && longitude != null)
-      this.location = `LAT: ${latitude}, LONG: ${longitude}`;
-  }
-
-  $(document).ready(function () {
-    let includePublicAssets = false;
-    let topLevelAssetsOnly = $("#topLevelAssetsOnlyCheckbox").is(":checked");
-    const assetsTableTitle = $("#assetsTableTitle");
-    const assetsTable = $("#assetTable").dataTable({
-      order: [[1, "asc"]],
-      serverSide: true,
-      columns: [
-        { data: "id", title: "Asset ID" },
-        {data: "name", title: "Name", orderable: true},
-        {data: "owner", title: "Account", orderable: true},
-        {data: "location", title: "Location", orderable: false},
-        {data: "num_sensors", title: "Sensors", orderable: false},
-        {data: "status", title: "Status", orderable: false},
-        { data: "url", title: "URL", className: "d-none" },
-      ],
-      ajax: function (data, callback, settings) {
-        const basePath = window.location.origin;
-        let filter = data["search"]["value"];
-        let orderColumnIndex = data["order"][0]["column"]
-        let orderDirection = data["order"][0]["dir"];
-        let orderColumnName = data["columns"][orderColumnIndex]["data"];
-
-        let url = `${basePath}/api/v3_0/assets?page=${
-          Math.floor(data["start"] / data["length"]) + 1
-        }&per_page=${data["length"]}&include_public=${includePublicAssets}&account_id=${
-          {{ account.id }}
-        }`;
-        
-        url += "&fields=id|name|generic_asset_type|owner|latitude|longitude|sensors";
-
-        if (topLevelAssetsOnly) {
-          // depth=0 keeps the descendants of top-level assets out of the list
-          url += "&depth=0";
-        }
-
-        if (filter.length > 0) {
-          url = `${url}&filter=${encodeURIComponent(filter)}`;
-        }
-
-        if (orderColumnName){
-          url = `${url}&sort_by=${orderColumnName}&sort_dir=${orderDirection}`;
-        }
-
-        $.ajax({
-          type: "get",
-          url: url,
-          success: function (response, text) {
-            let clean_response = [];
-            response["data"].forEach((element) =>
-              clean_response.push(
-                new Asset(
-                  element["id"],
-                  element["name"],
-                  element["owner"],
-                  element["latitude"],
-                  element["longitude"],
-                  element["sensors"],
-                  element["generic_asset_type"]["name"]
-                )
-              )
-            );
-            callback({
-              data: clean_response,
-              recordsTotal: response["num-records"],
-              recordsFiltered: response["filtered-records"],
-            });
-          },
-          error: function (request, status, error) {
-            console.log("Error: ", error);
-          },
-        });
-      },
-    });
-    
-    // Event listener for the checkbox to toggle the topLevelAssetsOnly state
-    $("#topLevelAssetsOnlyCheckbox").change(function () {
-      topLevelAssetsOnly = this.checked;
-      assetsTable.api().ajax.reload();
-    });
-
-    // Event listener for the checkbox to toggle includePublicAssets state
-    $("#includePublicAssetsCheckbox").change(function () {
-      includePublicAssets = this.checked;
-      assetsTable.api().ajax.reload();
-      if (includePublicAssets) {
-        assetsTableTitle.text("All assets (incl. public)");
-      } else {
-        assetsTableTitle.text("All assets");
-      }
-    });
-  
+  initAssetListing({
+    table: "#assetTable",
+    search: "#assetsSearch",
+    count: "#assetsCount",
+    topLevelSwitch: "#topLevelAssetsOnlyCheckbox",
+    publicSwitch: "#includePublicAssetsCheckbox",
+    assetTypeIcons: {{ asset_type_icons | tojson }},
+    accountId: {{ account.id }},
   });
 </script>
 
@@ -862,8 +573,6 @@ $(document).ready(function () {
   import { initPlanQuotaWarning } from "{{ url_for('flexmeasures_ui.static', filename='js/plan-quota-warning.js') }}?v={{ flexmeasures_version }}";
   initPlanQuotaWarning(document.getElementById("plan_id"), document.getElementById("plan-quota-warning"));
 </script>
-{% block paginate_tables_script %} {{ super() }} {% endblock %}
-
 {% if user_can_update_account %}
 {% from "_macros.html" import json_attributes_editor_modal %}
 {{ json_attributes_editor_modal(

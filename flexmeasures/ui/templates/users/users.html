@@ -31,47 +31,13 @@
 {% endif %}
 
 <script type="module">
-  import { escapeHtml } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
-  import { initListingTable, avatarHtml, badgesHtml, organisationHtml, roleLabel, timeAgoHtml } from "{{ url_for('flexmeasures_ui.static', filename='js/listing-table.js') }}?v={{ flexmeasures_version }}";
+  import { initUserListing } from "{{ url_for('flexmeasures_ui.static', filename='js/listings.js') }}?v={{ flexmeasures_version }}";
 
-  const table = initListingTable({
+  initUserListing({
     table: "#usersTable",
-    endpoint: "/api/v3_0/users",
-    noun: { one: "user", many: "users" },
-    countNoun: () => $("#inactiveUsersCheckbox").is(":checked")
-      ? { one: "user", many: "users" }
-      : { one: "active user", many: "active users" },
     search: "#usersSearch",
     count: "#usersCount",
-    extraParams: () => ({ include_inactive: $("#inactiveUsersCheckbox").is(":checked") }),
-    columns: [
-      { data: "id", name: "id", title: "ID", className: "fm-id" },
-      { data: "user", name: "username", title: "User" },
-      { data: "account", title: "Organisation", orderable: false },
-      { data: "roles", title: "Roles", orderable: false },
-      { data: "lastLogin", name: "lastLogin", title: "Last login" },
-      { data: "lastSeen", name: "lastSeen", title: "Last seen" },
-      { data: "timezone", title: "Timezone", orderable: false, className: "fm-muted" },
-      { data: "active", title: "Status", orderable: false },
-      { data: "url", title: "URL", className: "d-none", orderable: false },
-    ],
-    // Names and emails are user-defined, and DataTables inserts cells as HTML, so the cells escape them.
-    mapRow: (user) => ({
-      id: user.id,
-      user: `<div class="fm-name-cell">${avatarHtml(user.username, user.id)}<div><span class="fm-name">${escapeHtml(user.username)}</span><span class="fm-subtext"><a href="mailto:${escapeHtml(user.email)}" title="Mail this user">${escapeHtml(user.email)}</a></span></div></div>`,
-      account: organisationHtml(user.account),
-      roles: badgesHtml(user.flexmeasures_roles.map(roleLabel)),
-      lastLogin: timeAgoHtml(user.last_login_at),
-      lastSeen: timeAgoHtml(user.last_seen_at),
-      timezone: escapeHtml(user.timezone),
-      active: user.active
-        ? '<span class="fm-badge fm-badge-active">Active</span>'
-        : '<span class="fm-badge fm-badge-inactive">Inactive</span>',
-      url: `/users/${user.id}`,
-    }),
+    inactiveSwitch: "#inactiveUsersCheckbox",
   });
-
-  $("#inactiveUsersCheckbox").on("change", () => table.ajax.reload());
 </script>
-{% block paginate_tables_script %} {{ super() }} {% endblock %}
 {% endblock %}

@@ -3,10 +3,11 @@
 
 {#- The page title, the number of records below it, and the page's main action on the right. -#}
 {#- With action_modal, the action opens that modal rather than following action_url. -#}
-{% macro listing_header(title, count_id, action_url=None, action_label=None, action_modal=None) %}
+{#- A listing that is a section of a larger page, such as an organisation's users, takes heading_level=3. -#}
+{% macro listing_header(title, count_id, action_url=None, action_label=None, action_modal=None, heading_level=2) %}
 <div class="fm-listing-header">
   <div>
-    <h2 class="fm-listing-title">{{ title }}</h2>
+    <h{{ heading_level }} class="fm-listing-title">{{ title }}</h{{ heading_level }}>
     <div class="fm-listing-count" id="{{ count_id }}" aria-live="polite">&nbsp;</div>
   </div>
   {% if action_url %}

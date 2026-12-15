@@ -29,66 +29,17 @@
 </div>
 
 <script type="module">
-  import { escapeHtml } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
-  import { initListingTable, organisationHtml } from "{{ url_for('flexmeasures_ui.static', filename='js/listing-table.js') }}?v={{ flexmeasures_version }}";
+  import { initAssetListing } from "{{ url_for('flexmeasures_ui.static', filename='js/listings.js') }}?v={{ flexmeasures_version }}";
 
-  const assetTypeIcons = {{ asset_type_icons | tojson }};
-  const fallbackIcon = "{{ url_for('flexmeasures_ui.static', filename='icons/fa-solid/question-circle.svg') }}";
-
-  function locationHtml(latitude, longitude) {
-    if (latitude == null || longitude == null) return '<span class="fm-muted">—</span>';
-    const coordinates = `${Number(latitude).toFixed(4)}, ${Number(longitude).toFixed(4)}`;
-    return `<span class="fm-location" title="Latitude, longitude"><i class="fa fa-map-marker" aria-hidden="true"></i>${coordinates}</span>`;
-  }
-
-  const table = initListingTable({
+  initAssetListing({
     table: "#assetTable",
-    endpoint: "/api/v3_0/assets",
-    noun: { one: "asset", many: "assets" },
     search: "#assetsSearch",
     count: "#assetsCount",
-    extraParams: () => ({
-      fields: "id|name|generic_asset_type|owner|latitude|longitude|sensors",
-      // depth=0 keeps the descendants of top-level assets out of the list
-      depth: $("#topLevelAssetsOnlyCheckbox").is(":checked") ? 0 : null,
-      {% if account %}
-      account: {{ account.id }},
-      {% else %}
-      all_accessible: true,
-      {% endif %}
-      // all_accessible would include public assets on its own, so we always state the choice.
-      include_public: $("#includePublicAssetsCheckbox").is(":checked"),
-    }),
-    columns: [
-      { data: "id", name: "id", title: "ID", className: "fm-id" },
-      { data: "name", name: "name", title: "Asset" },
-      { data: "asset_type", name: "asset_type", title: "Type" },
-      { data: "owner", name: "owner", title: "Organisation" },
-      { data: "location", title: "Location", orderable: false },
-      { data: "num_sensors", title: "Sensors", orderable: false, className: "text-end fm-num" },
-      { data: "status", title: "", orderable: false, className: "text-end fm-shrink" },
-      { data: "url", title: "URL", className: "d-none", orderable: false },
-    ],
-    // Asset names and types are user-defined, and DataTables inserts cells as HTML, so the cells escape them.
-    mapRow: (asset) => {
-      const assetType = asset.generic_asset_type.name;
-      const icon = assetTypeIcons[assetType] || fallbackIcon;
-      return {
-        id: asset.id,
-        name: `<div class="fm-name-cell"><span class="fm-asset-icon"><img src="${escapeHtml(icon)}" alt=""></span><span class="fm-name">${escapeHtml(asset.name)}</span></div>`,
-        asset_type: `<span class="fm-badge">${escapeHtml(assetType)}</span>`,
-        owner: organisationHtml(asset.owner),
-        location: locationHtml(asset.latitude, asset.longitude),
-        num_sensors: asset.sensors.length,
-        status: `<a class="fm-row-action" href="/assets/${asset.id}/status" title="See whether this asset's sensors are up to date"><i class="fa fa-heartbeat" aria-hidden="true"></i>Status</a>`,
-        url: `/assets/${asset.id}`,
-      };
-    },
+    topLevelSwitch: "#topLevelAssetsOnlyCheckbox",
+    publicSwitch: "#includePublicAssetsCheckbox",
+    assetTypeIcons: {{ asset_type_icons | tojson }},
+    accountId: {{ account.id if account else "null" }},
   });
-
-  $("#topLevelAssetsOnlyCheckbox, #includePublicAssetsCheckbox").on("change", () => table.ajax.reload());
 </script>
-
-{% block paginate_tables_script %} {{ super() }} {% endblock %}
 
 {% endblock %}

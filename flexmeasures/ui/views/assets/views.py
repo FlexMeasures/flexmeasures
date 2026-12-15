@@ -28,7 +28,7 @@ from flexmeasures.data.models.generic_assets import (
     get_bounding_box_of_assets,
 )
 from flexmeasures.data.schemas.generic_assets import GenericAssetSchema as AssetSchema
-from flexmeasures.ui.utils.view_utils import svg_asset_icon_name
+from flexmeasures.ui.utils.view_utils import asset_type_icons
 from flexmeasures.data.models.user import Account
 from flexmeasures.utils.time_utils import duration_isoformat
 from flexmeasures.utils.secrets_utils import get_secret_overview
@@ -99,14 +99,6 @@ def _account_and_parent_for_new_asset(
             # A parent in another account than the given one is fine, if the user may place assets there
             check_parent_asset_access(parent_asset, account.id)
     return account, parent_asset, None
-
-
-def asset_type_icons() -> dict[str, str]:
-    """The icon of each asset type, by its name, as the asset listing shows them."""
-    return {
-        asset_type.name: svg_asset_icon_name(asset_type.name)
-        for asset_type in db.session.scalars(select(GenericAssetType))
-    }
 
 
 class AssetCrudUI(FlaskView):
