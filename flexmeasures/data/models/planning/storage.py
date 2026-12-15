@@ -5741,7 +5741,9 @@ class StorageScheduler(MetaStorageScheduler):
         full_sets: list[set[int]],
         n: int,
         commodity_to_devices_keys=(),
-    ) -> tuple[list[list[tuple[float, float]]], np.ndarray, np.ndarray]:
+    ) -> tuple[
+        list[list[tuple[float, float, str | None, int]]], np.ndarray, np.ndarray
+    ]:
         """Per slot, the kinks of the commitments on groups of devices that device ``d`` belongs to, in its own power, and the room the groups' hard capacities leave it.
 
         A group's flow moves only with the device itself (the other devices are taken to keep their plans), so a kink of the group's flow at ``q``
@@ -5768,7 +5770,7 @@ class StorageScheduler(MetaStorageScheduler):
                 np.zeros(n),
             )
 
-        kinks: list[list[tuple[float, float]]] = [[] for _ in range(n)]
+        kinks: list[list[tuple[float, float, str | None, int]]] = [[] for _ in range(n)]
         for c in commitments:
             if (
                 not isinstance(c, FlowCommitment)
