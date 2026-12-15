@@ -210,6 +210,22 @@ class ConnectorUI(FlaskView):
             return _render_connector(connector, error=exc.message)
         return _render_connector(connector, pairing=pairing)
 
+    @route("/<slug>/pairing-code", methods=["GET"])
+    @login_required
+    @roles_required(ADMIN_ROLE)
+    def pairing_code_address(self, slug: str):
+        """GET /connectors/<slug>/pairing-code: lead back to the connector's page, as when the page of a shown code is reloaded or its address opened.
+
+        A pairing code is only shown as the answer to asking for one, and never kept, so there is nothing to show again;
+        asking for a new code takes the button, which also carries the CSRF token.
+        """
+        _connector_or_404(slug)
+        flash(
+            "A pairing code is shown only once. Press New pairing code to get another one.",
+            "info",
+        )
+        return redirect(url_for("ConnectorUI:get", slug=slug))
+
     @route("/<slug>/devices/<node_id>/unpair", methods=["POST"])
     @login_required
     @roles_required(ADMIN_ROLE)

@@ -326,6 +326,21 @@ def test_pairing_code_rate_limit_shows_as_a_message(
     assert configured_connectors.codes_issued == ["flexmeasures-A7k2Q0"]
 
 
+def test_opening_the_pairing_code_address_leads_back_to_the_connector(
+    client, configured_connectors, as_admin
+):
+    """Opening or reloading the address of a shown pairing code asks for no new code, and leads back to the connector's page with a hint, rather than to an error.
+
+    A pairing code is only shown as the answer to asking for one, and never kept, so there is nothing to show again.
+    """
+    response = client.get(LAB_URL + "/pairing-code")
+    assert response.status_code == 302
+    assert response.headers["Location"].endswith(LAB_URL)
+    assert configured_connectors.codes_issued == []
+    html = client.get(LAB_URL).get_data(as_text=True)
+    assert "A pairing code is shown only once" in html
+
+
 def test_pairing_code_on_a_daemon_which_is_down(
     client, configured_connectors, as_admin
 ):
