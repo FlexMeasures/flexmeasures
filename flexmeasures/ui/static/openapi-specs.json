@@ -3074,6 +3074,7 @@
             "schema": {
               "type": "string",
               "enum": [
+                "id",
                 "username",
                 "email",
                 "lastLogin",
@@ -7476,6 +7477,7 @@
           "sort-by": {
             "type": "string",
             "enum": [
+              "id",
               "username",
               "email",
               "lastLogin",

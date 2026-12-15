@@ -88,7 +88,7 @@ class UserAPIQuerySchema(PaginationSchema):
     sort_by = fields.Str(
         data_key="sort-by",
         required=False,
-        validate=validate.OneOf(["username", "email", "lastLogin", "lastSeen"]),
+        validate=validate.OneOf(["id", "username", "email", "lastLogin", "lastSeen"]),
     )
     account = AccountIdField(data_key="account", required=False)
     include_inactive = fields.Bool(load_default=False)
@@ -191,6 +191,7 @@ class UserAPI(FlaskView):
 
         if sort_by is not None and sort_dir is not None:
             valid_sort_columns = {
+                "id": UserModel.id,
                 "username": UserModel.username,
                 "email": UserModel.email,
                 "lastLogin": UserModel.last_login_at,
