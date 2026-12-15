@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from flexmeasures.cli.tests.utils import to_flags
 from flexmeasures.data.models.automations import Automation, AutomationRun
@@ -930,3 +930,27 @@ def test_digests_do_not_depend_on_the_order_users_are_processed_in(
     plain_digest = digests["order_test_plain@seita.nl"]
     assert f"Automation {automations['consultancy'].id} " in plain_digest
     assert f"Automation {automations['client'].id} " not in plain_digest
+
+
+def test_admins_and_consultants_are_emailed_by_default_without_any_saved_choice(
+    app, fresh_db, automations_per_organisation
+):
+    """No subscription rows at all: the role alone subscribes account admins to their own organisation and consultants to each client organisation, so new ones are covered from day one."""
+    from flexmeasures.data.models.automations import AutomationMonitoring
+
+    fresh_db.session.execute(delete(AutomationMonitoring))
+    fresh_db.session.commit()
+    prosumer, client, _public = (
+        automations_per_organisation[key] for key in ("prosumer", "client", "public")
+    )
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    digests = emails_by_user(outbox)
+    assert f"Automation {prosumer.id} " in digests["test_prosumer_user_2@seita.nl"]
+    assert f"Automation {client.id} " in digests["test_consultant@seita.nl"]
+    assert f"Automation {client.id} " in digests["test_consultant_client@seita.nl"]
+    # Plain users are subscribed to nothing by default.
+    assert "test_prosumer_user@seita.nl" not in digests
+    assert "test_prosumer_user_3@seita.nl" not in digests

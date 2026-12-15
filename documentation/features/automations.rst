@@ -584,12 +584,11 @@ Switching it off only keeps the automation out of these digests; the automation 
 The digest goes to :ref:`default_monitoring_mail_recipients`, or to whoever you name with ``--recipient`` (a user ID or an email address, as often as needed).
 The command stays out of ``flexmeasures jobs run-automations``, so that a problem with monitoring, such as an unreachable mail server, never holds up the automations themselves.
 
-Users can subscribe to the automations of an organisation, in the *Notifications* dialogue on their own user page (``/logged-in-user``), or, for account admins, on the page of a user in their account (``/users/<id>``).
-Each subscribed user then receives one email per monitoring run, listing only the automations of the organisations they subscribed to that they can see:
+Users choose the organisations whose automations they hear about, in the *Notifications* dialogue on their own user page (``/logged-in-user``), or, for account admins, on the page of a user in their account (``/users/<id>``).
+Each user then receives one email per monitoring run, listing only the automations of the organisations they are subscribed to that they can see:
 a user hears about the organisations they ticked, not about every failure they may read, which is stricter than the former ``--notify-users`` flag that went by the ACL alone.
-So an account admin who wants to keep hearing about their own organisation, which the migration subscribed them to, leaves that box ticked.
 The dialogue offers a checkbox per organisation: the user's own organisation, and — for users with the ``consultant`` role — each client organisation.
-Existing subscriptions are set up by the database migration: each account admin is subscribed to their own account, and each consultant to all client accounts of their account.
+Without a tick or an untick, the role decides: account admins are subscribed to their own organisation, and consultants to each client organisation of theirs, so new admins, consultants and client organisations are covered from day one.
 Inactive users and users without an email address are skipped.
 A subscription counts only while the user may still monitor that organisation: a consultant who loses the ``consultant`` role, or a user who moves to another organisation, is not mailed about it until that right is back, and their subscription is kept for that day, shown ticked and disabled in the dialogue, with a warning that it has no effect for now.
 Automations on public assets belong to no organisation, so they only appear in your digest, which keeps listing every failed run.

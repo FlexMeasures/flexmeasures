@@ -59,7 +59,9 @@ def test_set_monitored_accounts_roundtrip(fresh_db, setup_roles_users_fresh_db):
 
     set_monitored_accounts(user, [])
     assert get_monitored_account_ids(user) == set()
-    assert fresh_db.session.scalars(select(AutomationMonitoring)).all() == []
+    # The untick is an explicit choice, not just a missing row.
+    row = fresh_db.session.scalars(select(AutomationMonitoring)).one()
+    assert row.account_id == account_id and row.subscribed is False
 
 
 def test_set_monitored_accounts_refuses_other_accounts(
@@ -161,3 +163,34 @@ def test_saving_subscriptions_keeps_a_subscription_that_takes_no_effect(
         consultant.account_id,
         client_account_id,
     }
+
+
+def test_the_role_decides_the_default_subscription(
+    fresh_db, setup_roles_users_fresh_db
+):
+    """Without an explicit choice, account admins are subscribed to their own account and consultants to each client account; other users to nothing."""
+    admin = _user("test_prosumer_user_2@seita.nl")
+    assert get_monitored_account_ids(admin) == set()
+    assert get_effective_monitored_account_ids(admin) == {admin.account_id}
+
+    consultant = _user("test_consultant@seita.nl")
+    client_account_id = _client_account_id(fresh_db)
+    assert get_effective_monitored_account_ids(consultant) == {client_account_id}
+
+    plain = _user("test_prosumer_user@seita.nl")
+    assert get_effective_monitored_account_ids(plain) == set()
+
+
+def test_an_explicit_untick_overrides_the_role_default(
+    fresh_db, setup_roles_users_fresh_db
+):
+    """An account admin who unticks their own account stays unsubscribed, also across later saves."""
+    admin = _user("test_prosumer_user_2@seita.nl")
+    assert get_effective_monitored_account_ids(admin) == {admin.account_id}
+
+    set_monitored_accounts(admin, [])
+    assert get_effective_monitored_account_ids(admin) == set()
+
+    set_monitored_accounts(admin, [admin.account_id])
+    set_monitored_accounts(admin, [])
+    assert get_effective_monitored_account_ids(admin) == set()

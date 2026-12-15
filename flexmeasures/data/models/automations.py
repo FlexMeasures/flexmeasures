@@ -244,10 +244,13 @@ class Automation(db.Model, AuthModelMixin):
 
 
 class AutomationMonitoring(db.Model):
-    """A user's subscription to the automations of an account.
+    """A user's explicit choice about the automations of an account.
 
-    When `flexmeasures monitor automations` reports failed runs, each subscribed user
+    When `flexmeasures monitor automations` reports failed runs, each user whose choice says so
     receives a digest of the failed automations on the account's assets (that they may read).
+
+    A row stores an explicit choice (`subscribed`); without a row, the role decides:
+    account admins are subscribed to their own account and consultants to each client account of theirs.
     """
 
     __tablename__ = "automation_monitoring"
@@ -270,6 +273,7 @@ class AutomationMonitoring(db.Model):
         nullable=False,
         index=True,
     )
+    subscribed = db.Column(db.Boolean, nullable=False, default=True)
 
     user = db.relationship(
         "User",
