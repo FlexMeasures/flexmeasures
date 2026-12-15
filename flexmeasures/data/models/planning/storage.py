@@ -5709,6 +5709,16 @@ class StorageScheduler(MetaStorageScheduler):
         return g < len(labels) and str(labels[g]).startswith(("asset:", "sensor:"))
 
     @staticmethod
+    def _is_device_commitment(c) -> bool:
+        """Whether a commitment is a device's own, such as its breach-priced consumption or production capacity, rather than one on a connection, a group or a scoped set of devices.
+
+        Only a device's own commitments keep the default device groups (one per device, labelled by number);
+        the others are labelled by their commodity, ``group:...`` or ``scoped-commitment-...`` (see :meth:`_device_group_labels`).
+        """
+        labels = StorageScheduler._device_group_labels(c)
+        return bool(labels) and not any(isinstance(label, str) for label in labels)
+
+    @staticmethod
     def _device_group_labels(c) -> set:
         """The labels of a commitment's device groups: the commodity for a commitment on a whole connection, ``group:...`` for a group, ``scoped-commitment-...`` for a scoped one."""
         if isinstance(c.device_group, pd.Series):
@@ -5731,6 +5741,7 @@ class StorageScheduler(MetaStorageScheduler):
         lies at ``q - (planned group flow - p)`` in the device's power, with the commitment's up price less its down price as its slope:
         a soft intermediate constraint (a group's consumption or production capacity, at its breach price),
         or a custom commitment scoped to some devices (``sensors`` or ``group``).
+        The device's own breach-priced consumption or production capacity counts as such a kink too (a group of the device alone), even where the device is alone on its connection.
         A group's hard power capacity bounds the device's power to what keeps the group's flow within it.
 
         :returns: The kinks per slot, and the lowest and highest power the hard group capacities leave the device per slot (MW, -inf and inf where none applies).
@@ -5763,8 +5774,11 @@ class StorageScheduler(MetaStorageScheduler):
                     if isinstance(devices, (list, tuple, set))
                     else {devices}
                 )
+                # A commitment on every device of a commodity is one on its connection (see :meth:`_kink_slopes`),
+                # except a device's own, such as its breach-priced consumption or production capacity, which binds the device even where it is alone on its connection.
                 if d not in devices or (
                     not self._is_group_commitment(c)
+                    and not (devices == {d} and self._is_device_commitment(c))
                     and any(devices >= full for full in full_sets)
                 ):
                     continue
@@ -6193,6 +6207,8 @@ class StorageScheduler(MetaStorageScheduler):
         All values are in MW (consumption positive).
         Range sides are finite, since the scheduler requires a power capacity for every device.
         Soft (breach-priced) capacities do not narrow the band; only hard bounds do.
+        So a band may reach past the device's own breach-priced consumption or production capacity, up to its power capacity,
+        and it is the curve that weighs the breach price there (see :meth:`_group_kinks`).
         Each entry also carries ``retrigger_on_band_exit``, whether the client should trigger a new schedule when a reaction leaves its band.
         """
         num_flexible = len(sensors)

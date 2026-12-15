@@ -49,10 +49,10 @@ COMMITMENTS = {
     "{} production peak": "not weighed: the site's peak price is not a kink of the curve yet",
     "group {} any consumption breach": "not weighed: a group's peak breach is not a kink of the curve yet",
     "group {} any production breach": "not weighed: a group's peak breach is not a kink of the curve yet",
-    "any consumption breach device {}": "not weighed: the device's band stops at its own power bounds (see _device_band_ranges)",
-    "all consumption breaches device {}": "not weighed: the device's band stops at its own power bounds (see _device_band_ranges)",
-    "any production breach device {}": "not weighed: the device's band stops at its own power bounds (see _device_band_ranges)",
-    "all production breaches device {}": "not weighed: the device's band stops at its own power bounds (see _device_band_ranges)",
+    "any consumption breach device {}": "not weighed: a device's peak breach is not a kink of the curve yet",
+    "all consumption breaches device {}": "a breach-priced device capacity, a kink in the device's power, also for a device alone on its connection (see _group_kinks)",
+    "any production breach device {}": "not weighed: a device's peak breach is not a kink of the curve yet",
+    "all production breaches device {}": "a breach-priced device capacity, a kink in the device's power, also for a device alone on its connection (see _group_kinks)",
 }
 
 
