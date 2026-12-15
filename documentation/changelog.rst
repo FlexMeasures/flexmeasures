@@ -9,7 +9,7 @@ v1.3.0 | January xx, 2027
 
 New features
 -------------
-* The listings of organisations, assets and users share a modern look, with the main button in the same place on each (the user listing now offers "Create user"), a search box next to the filters, avatars, asset type icons, roles in plain words and an ID column, and they sort correctly: organisations by their own number of assets or users, users by ID, and users who never logged in after those who did; every other table in the UI, such as those of an organisation's users and assets, an asset's sensors and child assets, audit logs and jobs, has the same look; login and audit log times show in the right timezone, hovering over a user no longer says "View this asset", and the menu says "Organisations" [see `PR #3024 <https://www.github.com/FlexMeasures/flexmeasures/pull/3024>`_]
+* The listings of organisations, assets and users share a modern look, with the main button in the same place on each (the user listing now offers "Create user"), a search box next to the filters, avatars, asset type icons, roles in plain words and an ID column, and they sort correctly: organisations by their own number of assets or users, users by ID, and users who never logged in after those who did; every other table in the UI, such as those of an organisation's users and assets, an asset's sensors and child assets, audit logs and jobs, has the same look; login and audit log times show in the right timezone, hovering over a user no longer says "View this asset", and the UI says "organisation" for organisations (the menu says "Organisations", or a member's own organisation by name) [see `PR #3028 <https://www.github.com/FlexMeasures/flexmeasures/pull/3028>`_]
 
 Infrastructure / Support
 -------------------------
