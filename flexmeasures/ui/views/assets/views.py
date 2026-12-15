@@ -28,7 +28,7 @@ from flexmeasures.data.models.generic_assets import (
     get_bounding_box_of_assets,
 )
 from flexmeasures.data.schemas.generic_assets import GenericAssetSchema as AssetSchema
-from flexmeasures.ui.utils.view_utils import ICON_MAPPING
+from flexmeasures.ui.utils.view_utils import svg_asset_icon_name
 from flexmeasures.data.models.user import Account
 from flexmeasures.utils.time_utils import duration_isoformat
 from flexmeasures.utils.secrets_utils import get_secret_overview
@@ -101,6 +101,14 @@ def _account_and_parent_for_new_asset(
     return account, parent_asset, None
 
 
+def asset_type_icons() -> dict[str, str]:
+    """The icon of each asset type, by its name, as the asset listing shows them."""
+    return {
+        asset_type.name: svg_asset_icon_name(asset_type.name)
+        for asset_type in db.session.scalars(select(GenericAssetType))
+    }
+
+
 class AssetCrudUI(FlaskView):
     """
     These views help us offer a Jinja2-based UI.
@@ -120,7 +128,7 @@ class AssetCrudUI(FlaskView):
 
         return render_flexmeasures_template(
             "assets/assets.html",
-            asset_icon_map=ICON_MAPPING,
+            asset_type_icons=asset_type_icons(),
             message=msg,
             account=None,
             user_can_create_assets=user_can_create_assets(),
@@ -141,7 +149,7 @@ class AssetCrudUI(FlaskView):
             assets = account.generic_assets
         return render_flexmeasures_template(
             "assets/assets.html",
-            asset_icon_map=ICON_MAPPING,
+            asset_type_icons=asset_type_icons(),
             account=account,
             assets=assets,
             msg=msg,
