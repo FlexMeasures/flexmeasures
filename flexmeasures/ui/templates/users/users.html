@@ -9,7 +9,7 @@
     <div class="col-md-8">
       <div class="card">
 
-        <h3 id="usersTableTitle">All users</h3>
+        <h3 id="usersTableTitle">All active users</h3>
 
         <div class="form-check form-check-inline">
           <label class="form-check-label">
@@ -181,7 +181,7 @@
     $("#inactiveUsersCheckbox").change(function () {
         includeInactive = this.checked;
         table.api().ajax.reload();
-        if (!includeInactive) {
+        if (includeInactive) {
           tableTitle.text("All users");
         } else {
           tableTitle.text("All active users");
