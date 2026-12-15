@@ -1,3 +1,6 @@
+import re
+
+import pytest
 from flask import url_for
 
 from flexmeasures.data.services.users import find_user_by_email
@@ -11,7 +14,26 @@ Actual logic is tested in the API tests.
 def test_user_list(client, as_admin):
     user_index = client.get(url_for("UserCrudUI:index"), follow_redirects=True)
     assert user_index.status_code == 200
-    assert b"All active users" in user_index.data
+    assert b'<h2 class="fm-listing-title">Users</h2>' in user_index.data
+    # Regression test: hovering over a user said "View this asset".
+    assert b'title="View this user"' in user_index.data
+    assert b"View this asset" not in user_index.data
+
+
+@pytest.mark.parametrize(
+    "query, expect_checked", [({}, False), ({"include_inactive": "1"}, True)]
+)
+def test_user_list_includes_inactive_users_if_asked(
+    client, as_admin, query, expect_checked
+):
+    """The switch to include inactive users starts out as the URL asks."""
+    user_index = client.get(url_for("UserCrudUI:index", **query))
+    assert user_index.status_code == 200
+    switch = re.search(
+        rb'<input\s[^>]*id="inactiveUsersCheckbox"[^>]*>', user_index.data
+    )
+    assert switch is not None
+    assert (b"checked" in switch.group(0)) == expect_checked
 
 
 def test_user_page_as_nonadmin_from_other_account(client, as_prosumer_user1):
