@@ -512,6 +512,35 @@ def test_assets_of_an_account_need_read_access_to_it(
     assert other_account.name.encode() not in response.data
 
 
+def test_assets_of_an_account_offer_to_create_one_there(
+    client, db, setup_assets, as_admin
+):
+    """The page listing an organisation's assets is titled after it, and creates new assets in it."""
+    from flexmeasures.data.services.users import find_user_by_email
+
+    account = find_user_by_email("test_prosumer_user@seita.nl").account
+    response = client.get(f"/assets/owned_by/{account.id}")
+    assert response.status_code == 200
+    assert (
+        f'<h2 class="fm-listing-title">Assets of {account.name}</h2>'.encode()
+        in response.data
+    )
+    assert f'href="/assets/new?account_id={account.id}"'.encode() in response.data
+
+
+def test_asset_listing_shows_asset_type_icons(client, db, setup_assets, as_admin):
+    """The asset listing gets the icon of each asset type, the same as the asset tree shows."""
+    from flexmeasures.ui.utils.view_utils import svg_asset_icon_name
+
+    response = client.get(url_for("AssetCrudUI:index"))
+    assert response.status_code == 200
+    icons = re.search(rb"const assetTypeIcons = (\{.*?\});", response.data)
+    assert icons is not None, "the asset listing does not embed the asset type icons"
+    icons = json.loads(icons.group(1))
+    assert icons["battery"] == svg_asset_icon_name("battery")
+    assert icons["battery"] != svg_asset_icon_name("no-such-type")
+
+
 def test_inherited_flex_context_in_editor(
     client, db, as_admin, setup_accounts, setup_generic_asset_types
 ):
