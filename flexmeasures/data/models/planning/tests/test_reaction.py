@@ -2340,3 +2340,100 @@ def test_curve_does_not_absorb_past_a_breach_priced_device_capacity(
         assert (
             sign * setpoint <= capacity + TOLERANCE
         ), f"With a surprise of {surprise_kw} kW, the setpoint ({setpoint * 1000} kW) lies past the {direction} capacity: {curve}."
+
+
+@pytest.mark.parametrize("direction", ["production", "consumption"])
+@pytest.mark.parametrize(
+    "device, load_kw",
+    [
+        ("curtailable", None),
+        ("curtailable", 0),
+        ("battery", None),
+    ],
+    ids=["curtailable alone", "curtailable next to a load", "battery"],
+)
+def test_device_at_its_breach_priced_capacity_moves_back_within_it_for_free(
+    app, db, direction, device, load_kw
+):
+    """A device that the plan holds at its own breach-priced capacity pays no breach price for moving back within it, so it makes room for a surprise that would breach a site capacity.
+
+    One hourly slot (powers in kW, consumption positive), with a device capacity of 4 in the given direction at a breach price of 1000 EUR/MW,
+    and a site capacity of 5 in that direction at a breach price of 500 EUR/MW.
+    A curtailable device without a stock (PV producing, or a load consuming, for which feeding in or consuming pays 50 EUR/MWh) is planned at its capacity of 4,
+    as each kW beyond it costs more than it earns; alone on its connection, or next to an uncontrolled load (of zero).
+    A battery is planned at its capacity of 4 too, in the first of two hours: empty, it charges at 10 to sell at 90 in the second hour (or, holding 10 kWh, it sells at 90 now, as feeding in pays nothing later).
+    Then the uncontrolled power moves towards the site capacity by 1, 2 or 3 kW.
+    Up to 1 kW, the site stays within its capacity, so the device keeps its plan;
+    beyond, each kW the device moves back costs it at most 90 EUR/MWh of lost value, far less than the 500 EUR/MW the site breach would cost,
+    so it moves back to hold the connection at 5 kW: to 3 and 2 kW, as a re-plan with the surprise does.
+    """
+    sign = 1 if direction == "consumption" else -1
+    other = "production" if direction == "consumption" else "consumption"
+    curtailable = device == "curtailable"
+    if curtailable:
+        consumption_prices = [60] if direction == "production" else [-50]
+        production_prices = [50] if direction == "production" else [-60]
+    else:
+        # The battery charges at 10 to sell at 90 (consumption), or sells at 90 now, as feeding in pays nothing later (production).
+        consumption_prices = [10, 100] if direction == "consumption" else [100, 100]
+        production_prices = [5, 90] if direction == "consumption" else [90, 0]
+
+    def plan(surprise_kw: float):
+        site, battery_power, load_sensor, price_fields, end = _build_site(
+            db,
+            site_name=f"Breach-priced device {direction} capacity, {device}, {load_kw}, {surprise_kw}",
+            consumption_prices=consumption_prices,
+            production_prices=production_prices,
+            load_kw=(
+                None
+                if load_kw is None and not surprise_kw
+                else [sign * surprise_kw] + ([] if curtailable else [0])
+            ),
+            n_hours=1 if curtailable else 2,
+        )
+        if curtailable:
+            power = _hourly_kw_sensor(db, site, f"{direction} device power", [])
+            flex_model = {
+                "sensor": power.id,
+                "power-capacity": "10 kW",
+                f"{other}-capacity": "0 kW",
+                f"{direction}-capacity": "4 kW",
+                "react": True,
+            }
+        else:
+            power = battery_power
+            flex_model = _battery_flex_model(
+                battery_power,
+                **{
+                    "soc-at-start": (
+                        "0 MWh" if direction == "consumption" else "0.01 MWh"
+                    ),
+                    f"{direction}-capacity": "4 kW",
+                    f"{other}-capacity": "10 kW",
+                },
+            )
+        return _compute_reaction(
+            site,
+            power,
+            load_sensor,
+            price_fields,
+            end,
+            site_power_capacity="100 kW",
+            flex_model=[flex_model],
+            flex_context_extra={
+                f"{direction}-breach-price": "1000 EUR/MW",
+                f"site-{direction}-capacity": "5 kW",
+                f"site-{direction}-breach-price": "500 EUR/MW",
+            },
+        )[power.id]["data"].iloc[0]
+
+    row = plan(0)
+    assert row["p"] == pytest.approx(sign * 0.004, abs=TOLERANCE), "plan"
+    curve = [[float(d), float(s)] for d, s in zip(*row["curve"])]
+    for surprise_kw, expected_kw in ((1, 4), (2, 3), (3, 2)):
+        setpoint = evaluate_curve(curve, sign * surprise_kw / 1000, plan=row["p"])
+        assert setpoint == pytest.approx(
+            sign * expected_kw / 1000, abs=TOLERANCE
+        ), f"With a surprise of {surprise_kw} kW, the setpoint is {setpoint * 1000} kW: {curve}."
+    # A re-plan with the largest surprise agrees.
+    assert plan(3)["p"] == pytest.approx(sign * 0.002, abs=TOLERANCE), "re-plan"

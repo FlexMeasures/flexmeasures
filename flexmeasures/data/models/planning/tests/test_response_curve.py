@@ -1310,7 +1310,7 @@ def test_a_group_curve_holds_the_group_where_breaching_does_not_pay(app, db, mem
         ),
         (
             [-9, 2],
-            [[-54.8, 11.4], [-18.4, 11.4], [-7, 0], [3, 0], [9, -6], [54.8, -6]],
+            [[-46.8, 11.4], [-18.4, 11.4], [-7, 0], [3, 0], [9, -6], [46.8, -6]],
         ),
     ],
     ids=["below the limit (the docs example)", "at the limit"],

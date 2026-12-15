@@ -5725,6 +5725,13 @@ class StorageScheduler(MetaStorageScheduler):
             return set(c.device_group.dropna().values)
         return {c.device_group}
 
+    @staticmethod
+    def _unlabeled_kink(kink: tuple) -> tuple:
+        """A kink of :meth:`_group_kinks` without its group label, as ``(position, slope, side)``, or as given if it has no label (such as a kink of the device's own value of energy)."""
+        if len(kink) > 3:
+            return (kink[0], kink[1], kink[3])
+        return tuple(kink[:2])
+
     def _group_kinks(
         self,
         d: int,
@@ -5734,7 +5741,9 @@ class StorageScheduler(MetaStorageScheduler):
         full_sets: list[set[int]],
         n: int,
         commodity_to_devices_keys=(),
-    ) -> tuple[list[list[tuple[float, float]]], np.ndarray, np.ndarray]:
+    ) -> tuple[
+        list[list[tuple[float, float, str | None, int]]], np.ndarray, np.ndarray
+    ]:
         """Per slot, the kinks of the commitments on groups of devices that device ``d`` belongs to, in its own power, and the room the groups' hard capacities leave it.
 
         A group's flow moves only with the device itself (the other devices are taken to keep their plans), so a kink of the group's flow at ``q``
@@ -5743,6 +5752,9 @@ class StorageScheduler(MetaStorageScheduler):
         or a custom commitment scoped to some devices (``sensors`` or ``group``).
         The device's own breach-priced consumption or production capacity counts as such a kink too (a group of the device alone), even where the device is alone on its connection.
         A group's hard power capacity bounds the device's power to what keeps the group's flow within it.
+        Each kink comes as ``(position, slope, label, side)``, with the label of the commitment's group and the side beyond which it costs:
+        a commitment priced one way only (such as a breach-priced capacity) costs only beyond it, also where the plan sits at it (see :meth:`_connection_cost`),
+        as moving back within a capacity breaches nothing.
 
         :returns: The kinks per slot, and the lowest and highest power the hard group capacities leave the device per slot (MW, -inf and inf where none applies).
         """
@@ -5758,7 +5770,7 @@ class StorageScheduler(MetaStorageScheduler):
                 np.zeros(n),
             )
 
-        kinks: list[list[tuple[float, float]]] = [[] for _ in range(n)]
+        kinks: list[list[tuple[float, float, str | None, int]]] = [[] for _ in range(n)]
         for c in commitments:
             if (
                 not isinstance(c, FlowCommitment)
@@ -5782,14 +5794,16 @@ class StorageScheduler(MetaStorageScheduler):
                     and any(devices >= full for full in full_sets)
                 ):
                     continue
-                slope = float(c.upwards_deviation_price.iloc[t]) - float(
-                    c.downwards_deviation_price.iloc[t]
-                )
+                up = float(c.upwards_deviation_price.iloc[t])
+                down = float(c.downwards_deviation_price.iloc[t])
+                slope = up - down
                 position = float(c.quantity.iloc[t])
                 if slope > 0 and np.isfinite(position):
                     others = float(planned(devices)[t]) - p[t]
                     label = next(iter(self._device_group_labels(c)), None)
-                    kinks[t].append((position - others, slope, label))
+                    # A commitment priced one way only is a soft capacity: it costs only beyond it (as on the connection, see :meth:`_custom_connection_kinks`).
+                    side = 1 if down == 0 else (-1 if up == 0 else 0)
+                    kinks[t].append((position - others, slope, label, side))
 
         low = np.full(n, -np.inf)
         high = np.full(n, np.inf)
@@ -6419,7 +6433,8 @@ class StorageScheduler(MetaStorageScheduler):
             }
             # Every kink, the groups' ones included, for the curves of the groups with a breach-priced limit (see :meth:`_group_curves`).
             info["group_kinks_all"] = [
-                [kink[:2] for kink in slot] for slot in info["group_kinks"]
+                [self._unlabeled_kink(kink) for kink in slot]
+                for slot in info["group_kinks"]
             ]
             # The same, with each kink's group label, so that the group curves can move a group's kinks to the room the other members leave.
             info["group_kinks_labeled"] = [
@@ -6428,7 +6443,7 @@ class StorageScheduler(MetaStorageScheduler):
             # Kinks of the device's own value of energy carry no group label, and stay.
             info["group_kinks"] = [
                 [
-                    kink[:2]
+                    self._unlabeled_kink(kink)
                     for kink in slot
                     if len(kink) < 3 or kink[2] not in served_groups
                 ]
@@ -6509,6 +6524,9 @@ class StorageScheduler(MetaStorageScheduler):
             )
             values_up = device_info[d]["values_up"]
             values_down = device_info[d]["values_down"]
+            if not self.CURVE_DEVICE_VALUES:
+                # Without the device's own value of energy, a device with a stock counts its groups' kinks at the plan both ways, as the connection's (see :meth:`_device_kinks_for`).
+                group_kinks = self._device_kinks_for(d, group_kinks)
             if self.CURVE_DEVICE_VALUES:
                 # With the device's own value of energy, every kink at the plan counts one way, measured from the slope below (see :meth:`_response_curve`).
                 device_kink_slopes = kink_slopes.get(commodity, [[]] * n)
@@ -6768,7 +6786,9 @@ class StorageScheduler(MetaStorageScheduler):
                                     moved_kinks.append((p, kink[1]))
                                     matched = True
                                 else:
-                                    moved_kinks.append(kink[:2])
+                                    moved_kinks.append(
+                                        StorageScheduler._unlabeled_kink(kink)
+                                    )
                             if matched:
                                 # Only a side with a breach-priced limit of this group has a breach to pay.
                                 curve = build(device_kinks=moved_kinks)
