@@ -36,6 +36,40 @@ def test_user_list_includes_inactive_users_if_asked(
     assert (b"checked" in switch.group(0)) == expect_checked
 
 
+@pytest.mark.parametrize(
+    "login_fixture, expected_organisations",
+    [
+        ("as_admin", None),  # every organisation
+        ("as_prosumer_account_admin", ["Test Prosumer Account"]),
+        ("as_prosumer_user1", []),
+    ],
+)
+def test_user_list_offers_to_create_users_where_allowed(
+    client, request, login_fixture, expected_organisations
+):
+    """The user listing offers to create a user in the organisations where the current user may manage users, if any."""
+    request.getfixturevalue(login_fixture)
+    user_index = client.get(url_for("UserCrudUI:index"))
+    assert user_index.status_code == 200
+    offered = re.findall(
+        rb'<select class="form-select" id="createUserAccount".*?</select>',
+        user_index.data,
+        re.S,
+    )
+    if expected_organisations == []:
+        assert b'data-bs-target="#createUserModal"' not in user_index.data
+        assert not offered
+        return
+    assert b'data-bs-target="#createUserModal"' in user_index.data
+    names = re.findall(rb"<option value=\"\d+\">([^<]*)</option>", offered[0])
+    names = [name.decode() for name in names]
+    if expected_organisations is None:
+        assert len(names) > 1
+        assert names == sorted(names, key=str.lower)
+    else:
+        assert names == expected_organisations
+
+
 def test_user_page_as_nonadmin_from_other_account(client, as_prosumer_user1):
     dummy_user_id = find_user_by_email("test_dummy_user_3@seita.nl").id
     user_page = client.get(
