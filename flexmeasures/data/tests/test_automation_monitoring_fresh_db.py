@@ -7,8 +7,9 @@ from sqlalchemy import select
 
 from flexmeasures.data.models.automations import AutomationMonitoring
 from flexmeasures.data.models.user import Account, Role, User
-from flexmeasures.auth.policy import CONSULTANT_ROLE
+from flexmeasures.auth.policy import ACCOUNT_ADMIN_ROLE, CONSULTANT_ROLE
 from flexmeasures.data.services.automation_monitoring import (
+    get_account_choices,
     get_effective_monitored_account_ids,
     get_monitored_account_ids,
     get_notification_subscriptions,
@@ -59,9 +60,8 @@ def test_set_monitored_accounts_roundtrip(fresh_db, setup_roles_users_fresh_db):
 
     set_monitored_accounts(user, [])
     assert get_monitored_account_ids(user) == set()
-    # The untick is an explicit choice, not just a missing row.
-    row = fresh_db.session.scalars(select(AutomationMonitoring)).one()
-    assert row.account_id == account_id and row.subscribed is False
+    # A plain user's own account is unticked by default, so the untick leaves no row: the box follows the role again.
+    assert fresh_db.session.scalars(select(AutomationMonitoring)).all() == []
 
 
 def test_set_monitored_accounts_refuses_other_accounts(
@@ -86,7 +86,7 @@ def test_consultant_can_subscribe_to_client_account_but_not_to_unrelated_account
         select(User.account_id).where(User.email == "test_consultant_client@seita.nl")
     ).scalar_one()
     set_monitored_accounts(consultant, [client_account_id])
-    assert get_monitored_account_ids(consultant) == {client_account_id}
+    assert get_effective_monitored_account_ids(consultant) == {client_account_id}
 
     prosumer_account_id = fresh_db.session.execute(
         select(User.account_id).where(User.email == "test_prosumer_user@seita.nl")
@@ -104,7 +104,7 @@ def _client_account_id(fresh_db) -> int:
 def test_a_subscription_counts_only_while_the_user_may_monitor_the_account(
     fresh_db, setup_roles_users_fresh_db
 ):
-    """Losing the consultant role keeps the client subscription, but it takes no effect until the role is back."""
+    """Losing the consultant role stops the client digests, and getting the role back brings them back."""
     consultant = _user("test_consultant@seita.nl")
     client_account_id = _client_account_id(fresh_db)
     set_monitored_accounts(consultant, [client_account_id])
@@ -115,8 +115,6 @@ def test_a_subscription_counts_only_while_the_user_may_monitor_the_account(
     ]
     fresh_db.session.commit()
 
-    # The subscription is still there, so it comes back with the role.
-    assert get_monitored_account_ids(consultant) == {client_account_id}
     assert get_effective_monitored_account_ids(consultant) == set()
 
     consultant.roles.append(
@@ -145,24 +143,28 @@ def test_a_subscription_to_the_account_the_user_left_takes_no_effect(
     assert get_effective_monitored_account_ids(user) == set()
 
 
-def test_saving_subscriptions_keeps_a_subscription_that_takes_no_effect(
+def test_saving_subscriptions_keeps_a_choice_that_takes_no_effect(
     fresh_db, setup_roles_users_fresh_db
 ):
-    """Saving replaces only the subscribable subscriptions, so a stale one survives an unrelated save and comes back with the role."""
+    """Saving replaces only the choices about subscribable accounts, so a stale one survives an unrelated save and comes back with the role."""
     consultant = _user("test_consultant@seita.nl")
     client_account_id = _client_account_id(fresh_db)
-    set_monitored_accounts(consultant, [client_account_id])
-    consultant.flexmeasures_roles = [
-        role for role in consultant.flexmeasures_roles if role.name != CONSULTANT_ROLE
-    ]
+    consultant_role = fresh_db.session.scalars(
+        select(Role).filter_by(name=CONSULTANT_ROLE)
+    ).one()
+    set_monitored_accounts(consultant, [])  # unticks the client account
+    consultant.roles.remove(consultant_role)
     fresh_db.session.commit()
 
     set_monitored_accounts(consultant, [consultant.account_id])
+    consultant.roles.append(consultant_role)
+    fresh_db.session.commit()
 
-    assert get_monitored_account_ids(consultant) == {
-        consultant.account_id,
-        client_account_id,
+    assert get_account_choices(consultant) == {
+        consultant.account_id: True,
+        client_account_id: False,
     }
+    assert get_effective_monitored_account_ids(consultant) == {consultant.account_id}
 
 
 def test_the_role_decides_the_default_subscription(
@@ -194,3 +196,26 @@ def test_an_explicit_untick_overrides_the_role_default(
     set_monitored_accounts(admin, [admin.account_id])
     set_monitored_accounts(admin, [])
     assert get_effective_monitored_account_ids(admin) == set()
+
+
+def test_a_box_left_as_the_role_sets_it_keeps_following_the_role(
+    fresh_db, setup_roles_users_fresh_db
+):
+    """Saving the dialogue unchanged stores no choice, so a later role change still decides: the role, not the save date."""
+    account_admin_role = fresh_db.session.scalars(
+        select(Role).filter_by(name=ACCOUNT_ADMIN_ROLE)
+    ).one()
+
+    admin = _user("test_prosumer_user_2@seita.nl")
+    set_monitored_accounts(admin, [admin.account_id])
+    assert get_account_choices(admin) == {}
+    admin.roles.remove(account_admin_role)
+    fresh_db.session.commit()
+    assert get_effective_monitored_account_ids(admin) == set()
+
+    plain = _user("test_prosumer_user@seita.nl")
+    set_monitored_accounts(plain, [])
+    assert get_account_choices(plain) == {}
+    plain.roles.append(account_admin_role)
+    fresh_db.session.commit()
+    assert get_effective_monitored_account_ids(plain) == {plain.account_id}

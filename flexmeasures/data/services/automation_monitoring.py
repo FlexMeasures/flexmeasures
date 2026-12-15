@@ -274,10 +274,9 @@ def get_effective_monitored_account_ids(
 
     That is each subscribable account (see `get_subscribable_accounts`) the user did not explicitly
     unsubscribe from, plus each they explicitly subscribed to; without a choice, the role decides
-    (see `is_subscribed_by_default`). A subscription outlives the right it rests on: a consultant
-    who loses the consultant role keeps their client subscriptions, which count again once the role
-    is back, and a user who is moved to another account keeps the subscriptions of the account they left.
-    Until then they take no effect, so the monitor checks them against the user's current
+    (see `is_subscribed_by_default`). A stored choice outlives the right it rests on: a user who is
+    moved to another account keeps the choices about the account they left, which count again once
+    they may monitor it again. Until then they take no effect, so the monitor checks them against the user's current
     authorisation at send time, rather than relying on every write path that can change a role or
     an account to prune the table.
 
@@ -347,13 +346,20 @@ def get_stale_subscription_accounts(user: User) -> list[Account]:
 def set_monitored_accounts(user: User, account_ids: list[int]) -> None:
     """Record the user's choice for exactly the given accounts: subscribed to those, unsubscribed from the rest.
 
+    Only a choice that differs from the role's default (see `is_subscribed_by_default`) is stored, as a row;
+    a box left as the role sets it stores nothing, so that it keeps following the role: an account admin
+    who saved the dialogue and later loses the role stops hearing about their own account, and a user who
+    saved it and later becomes an account admin or consultant starts hearing about the accounts that role brings.
+    An untick of a box the role ticks is stored, and sticks.
+
     Only subscribable accounts (see `get_subscribable_accounts`) may be chosen.
     Choices about accounts the user may no longer monitor are left alone:
     they take no effect until the right is back (see `get_effective_monitored_account_ids`),
     and are replaced once the user may monitor the account again and saves the dialogue.
     The changes are flushed, not committed: the caller commits, so that one user action is one transaction.
     """
-    subscribable_ids = {account.id for account in get_subscribable_accounts(user)}
+    subscribable_accounts = get_subscribable_accounts(user)
+    subscribable_ids = {account.id for account in subscribable_accounts}
     invalid_ids = sorted(set(account_ids) - subscribable_ids)
     if invalid_ids:
         raise ValueError(
@@ -366,14 +372,15 @@ def set_monitored_accounts(user: User, account_ids: list[int]) -> None:
             AutomationMonitoring.account_id.in_(subscribable_ids),
         )
     )
-    for account_id in sorted(subscribable_ids):
-        db.session.add(
-            AutomationMonitoring(
-                user_id=user.id,
-                account_id=account_id,
-                subscribed=account_id in set(account_ids),
+    chosen_ids = set(account_ids)
+    for account in sorted(subscribable_accounts, key=lambda account: account.id):
+        subscribed = account.id in chosen_ids
+        if subscribed != is_subscribed_by_default(user, account):
+            db.session.add(
+                AutomationMonitoring(
+                    user_id=user.id, account_id=account.id, subscribed=subscribed
+                )
             )
-        )
     db.session.flush()
 
 
