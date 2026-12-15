@@ -1,6 +1,9 @@
 {#- A modal to create a user in one of the given organisations, opened by a button with data-bs-target="#createUserModal".
+    With one organisation, it is fixed, so a user cannot end up in another one by accident (as on an organisation's page).
+    With several, preselected_account_id (the current user's own organisation) is preselected if it is among them,
+    and otherwise (such as for consultants, who manage users of their clients only) the user has to choose one.
     After creating the user, it reloads the page's #usersTable. -#}
-{% macro create_user_modal(accounts) %}
+{% macro create_user_modal(accounts, preselected_account_id=None) %}
 <div class="modal fade" id="createUserModal" tabindex="-1" aria-labelledby="createUserModalLabel" aria-hidden="true">
   <div class="modal-dialog">
     <div class="modal-content">
@@ -13,8 +16,12 @@
           <div class="mb-3">
             <label for="createUserAccount" class="form-label">Organisation</label>
             <select class="form-select" id="createUserAccount" name="account"{% if accounts | length == 1 %} disabled{% endif %} required>
+              {% set preselection_offered = accounts | selectattr("id", "equalto", preselected_account_id) | list | length > 0 %}
+              {% if accounts | length > 1 and not preselection_offered %}
+              <option value="" selected disabled>Choose an organisation</option>
+              {% endif %}
               {% for account in accounts %}
-              <option value="{{ account.id }}">{{ account.name }}</option>
+              <option value="{{ account.id }}"{% if account.id == preselected_account_id %} selected{% endif %}>{{ account.name }}</option>
               {% endfor %}
             </select>
           </div>

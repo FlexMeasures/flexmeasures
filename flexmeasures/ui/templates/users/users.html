@@ -27,7 +27,7 @@
 
 {% if accounts_to_create_users_in %}
 {% from "includes/create_user_modal.html" import create_user_modal %}
-{{ create_user_modal(accounts_to_create_users_in) }}
+{{ create_user_modal(accounts_to_create_users_in, preselected_account_id=current_user.account_id) }}
 {% endif %}
 
 <script type="module">
