@@ -89,6 +89,49 @@ function handleClick(event, url) {
 }
 
 
+/**
+ * Set the defaults of every DataTables table, and give each the table look (see .fm-table in flexmeasures.css).
+ * base.html calls this right after loading DataTables, so tables a page builds before this script's ready() get them too.
+ */
+function setDataTablesDefaults() {
+    $.extend(true, $.fn.dataTable.defaults, {
+        "conditionalPaging": {
+            style: 'fade',
+            speed: 2000,
+        },
+        "searching": true,
+        "ordering": true,
+        "info": true,
+        "order": [],
+        "lengthMenu": [[5, 10, 25, 50, 100, -1], [5, 10, 25, 50, 100, "All"]],
+        "pageLength": 10,  // initial page length
+        // The search box above the table, then the table, then a footer with the page length, the record range and the pages,
+        // as in the listings of organisations, assets and users (see listing-table.js).
+        "dom": '<"fm-table-toolbar"f>rt<"fm-listing-footer"<"fm-listing-length"l><"fm-listing-info"i><"fm-listing-pages"p>>',
+        "language": {
+            "lengthMenu": "Rows per page _MENU_",
+            "search": "",
+            "searchPlaceholder": "Search",
+            "info": "_START_–_END_ of _TOTAL_",
+            "infoFiltered": "(of _MAX_)",
+            "infoEmpty": "",
+            "zeroRecords": "Nothing matches your search",
+            "emptyTable": "Nothing to show yet",
+            "paginate": {"previous": "‹", "next": "›"},
+        },
+        "columnDefs": [{
+            "targets": 'no-sort',
+            "orderable": false,
+        }],
+        "stateSave": true,
+    });
+    // Every DataTables table gets the table look (see .fm-table in flexmeasures.css), also those built later on.
+    $(document).on('preInit.dt', function (event, settings) {
+        $(settings.nTable).addClass('fm-table');
+    });
+}
+
+
 function ready() {
 
     console.log("ready...");
@@ -108,32 +151,8 @@ function ready() {
         }
     );
 
-    // Table pagination
+    // Table pagination (the defaults are set by setDataTablesDefaults, once DataTables has loaded)
 
-    $.extend(true, $.fn.dataTable.defaults, {
-        "conditionalPaging": {
-            style: 'fade',
-            speed: 2000,
-        },
-        "searching": true,
-        "ordering": true,
-        "info": true,
-        "order": [],
-        "lengthMenu": [[5, 10, 25, 50, 100, -1], [5, 10, 25, 50, 100, "All"]],
-        "pageLength": 10,  // initial page length
-        "oLanguage": {
-            "sLengthMenu": "Show _MENU_ records",
-            "sSearch": "Filter records:",
-            "sInfo": "Showing _START_ to _END_ out of _TOTAL_ records",
-            "sInfoFiltered": "(filtered from _MAX_ total records)",
-            "sInfoEmpty": "No records to show",
-        },
-        "columnDefs": [{
-            "targets": 'no-sort',
-            "orderable": false,
-        }],
-        "stateSave": true,
-    });
     // just searching and ordering, no paging
     $('.paginate-without-paging').DataTable({
         "paging": false,
@@ -164,7 +183,8 @@ function ready() {
     // pointer events over the real (DataTables-bound) header cells, making
     // sort clicks fail silently. DataTables tables get the "dataTable" class
     // synchronously on init, and their own scripts run before this one.
-    $('table').not('.dataTable').floatThead({
+    // Nor tables with the table look, whose headers it styles; these tables are short.
+    $('table').not('.dataTable').not('.fm-table').floatThead({
         position: 'absolute',
         top: $('#topnavbar').height(),
         scrollContainer: true

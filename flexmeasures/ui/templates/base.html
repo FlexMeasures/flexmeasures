@@ -262,6 +262,8 @@
     {% block paginate_tables_script %}
     {% import "includes/vendor.html" as vendor %}
     {{ vendor.datatables_js() }}
+    {#- Some pages load DataTables early, before flexmeasures.js, and then again here, where the defaults are set. -#}
+    <script>if (typeof setDataTablesDefaults === "function") setDataTablesDefaults();</script>
     {% endblock paginate_tables_script %}
 
     {% endblock body %}
