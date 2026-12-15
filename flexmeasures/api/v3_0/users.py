@@ -197,11 +197,14 @@ class UserAPI(FlaskView):
                 "lastLogin": UserModel.last_login_at,
                 "lastSeen": UserModel.last_seen_at,
             }
-
+            sort_column = valid_sort_columns[sort_by]
+            # Users who never logged in (or were never seen) come last in either direction,
+            # and the user ID breaks ties, so pages neither repeat nor skip users.
             query = query.order_by(
-                valid_sort_columns[sort_by].asc()
-                if sort_dir == "asc"
-                else valid_sort_columns[sort_by].desc()
+                (
+                    sort_column.asc() if sort_dir == "asc" else sort_column.desc()
+                ).nulls_last(),
+                UserModel.id,
             )
 
         if page is not None:
