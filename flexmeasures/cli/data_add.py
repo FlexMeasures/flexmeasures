@@ -2677,12 +2677,18 @@ def add_report(  # noqa: C901
     if start_offset is not None:
         if start is None:
             start = now
-        start = apply_offset_chain(start, start_offset)
+        try:
+            start = apply_offset_chain(start, start_offset)
+        except ValueError as e:
+            raise click.BadParameter(str(e), param_hint="--start-offset")
 
     if end_offset is not None:
         if end is None:
             end = now
-        end = apply_offset_chain(end, end_offset)
+        try:
+            end = apply_offset_chain(end, end_offset)
+        except ValueError as e:
+            raise click.BadParameter(str(e), param_hint="--end-offset")
 
     # the case of not getting --start or --start-offset
     if start is None:

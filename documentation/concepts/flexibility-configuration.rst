@@ -518,56 +518,262 @@ For more details on the possible formats for field values, see :ref:`variable_qu
 Reacting to deviations at the connection
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+.. warning::
+
+    Reacting to deviations is experimental. The design of the reaction rules is not final yet:
+    please test them, but expect breaking changes, which may come without a deprecation period.
+    The ``react`` field of the flex-model and the ``reaction`` field of the schedule response are not part of the stable API v3,
+    so do not rely on them in production yet.
+
 A schedule plans each device's power against a forecast of the uncontrolled power at the connection (the base load and generation behind the main meter).
 For a device whose flex-model sets ``react`` to true, the scheduler also tells the client how the device should react locally when the meter deviates from that forecast,
 so the site keeps to the plan's intent between two schedule triggers.
+
+Reaction rules carry the economic intent of the plan; they are not a protection function.
+They rest on forecasts, on a schedule that may be out of date, on the devices that opted in and their bands,
+and on the controller's own measurements, timing and communication.
+Keeping a connection, fuse or other physical limit within its rating remains the job of the installation's own protection,
+which should work independently of FlexMeasures and of these rules.
+A local load balancer, such as a charger's dynamic load balancing, holds a limit of its own by curtailing loads,
+usually set with a margin below the physical rating or at a contracted capacity: in effect a soft limit, enforced locally.
+Keep it in place; where its limit is also a site capacity in the flex-context, the plan avoids it, and the rules and the load balancer lean against the same limit.
+What the load balancer curtails shows to the rules as a deviation from the plan (or from the forecast, for a load FlexMeasures does not schedule),
+which lowers what the reacting devices are asked to absorb; so whichever of the two reacts first takes the rise.
+A site capacity in the flex-context is a limit the plan respects and the rules lean against, not one FlexMeasures enforces.
 
 Where it pays to react hinges on the price kink.
 The price kink is the bend in the cost of the connection as a function of its net power:
 at 0 kW where importing costs the consumption price and exporting earns only the lower production price, or at a capacity that binds.
 A site capacity binds where the plan sits at it, whether it is a hard limit or a breach-priced one (as ``site-consumption-capacity`` and ``site-production-capacity`` are by default),
 since crossing a breach-priced limit costs the breach price.
-Where the plan breaches such a limit on purpose, it is off that kink: beyond the limit, each kW costs the breach price on top of the energy price, which the plan found worth paying, so a deviation there is left to the plan's own trade-off.
+Where the plan breaches such a limit on purpose, it is off that kink: beyond the limit, each kW costs the breach price on top of the energy price, which the plan found worth paying, so the breached limit is no kink beyond it, and the headroom (below) reaches past it in that direction; on the way back, the cost bends at the limit again, so it bounds the headroom on that side.
 Only the window's largest breach is priced once more (the peak part of the breach price), so where two or more slots tie at that peak, a rise in one of them raises the peak, while a drop leaves it to the others: the planned connection power is a kink in each of them.
 Where the plan traded that peak (a device could have gone further beyond the limit, and one back towards it, but the plan kept them there), the device holds the planned connection power in those slots, so a deviation does not raise the peak.
 A slot alone at the peak is no kink: a drop there lowers the peak as much as a rise raises it.
 The plan sits on such a kink, so a deviation there is best absorbed by the device.
 
-Each schedule value of such a device then comes with an entry of the ``reaction`` array, served by ``GET /api/v3_0/sensors/<id>/schedules/<uuid>``, holding:
+Each schedule value of such a device then comes with an entry of the ``reaction`` array, served by ``GET /api/v3_0/sensors/<id>/schedules/<uuid>``.
+Its values share one sign convention with the schedule values: the one the response states as ``sign-convention`` (``consumption-positive`` by default, or ``production-positive``).
+That goes for the ``reference``, both axes of the ``curve``, and each group's ``reference`` and ``range``.
+A deviation is the uncontrolled power minus the reference in that convention: consumption-positive, a positive deviation is more uncontrolled consumption (or less production).
+So a device absorbing a deviation one to one has a slope of -1 in either convention.
+The examples below are consumption-positive.
+Each entry holds:
 
-- ``reference``: the uncontrolled power the plan is balanced against, in the schedule's unit. Usually this is the uncontrolled forecast the plan assumed. Where a device's operation modes make the plan miss the price kink (the power that would balance the connection falls in a gap between two of its ranges, and the plan sits at the gap's edge), it is the balance point instead: the forecast shifted by the plan's miss, which is the negative of the planned device power where the plan holds the connection at zero, and the capacity minus the planned device power where a capacity binds;
-- ``react``: the share of the deviation from the balance point the device should absorb, ``1`` to absorb it one to one and ``0`` to stick to the plan (this version emits ``0`` or ``1``; shares in between are reserved for a later version);
-- ``band``: the power ranges the device may move within during the slot, as a list of ``[min, max]`` pairs of numbers, in the schedule's unit: every range the plan leaves feasible (the device's operation modes cut to its own limits), each narrowed by its state-of-charge limits, hard and soft alike. Whether and when a device changes mode is the controller's policy; a reacting device rounds a value that falls in a hole between two ranges to the edge on the side of its current mode, so the house as forecast returns the plan. A deviation beyond the band leaves a residual, which is what the retrigger is for. A device whose whole band is a single point does not react, and gets just the plan as band.
+- ``reference``: the uncontrolled power the plan is balanced against, in the schedule's unit, uncontrolled as the client sees it: everything at the connection but the devices that set ``react``. Usually this is the power the plan assumed for it: the uncontrolled forecast, plus the plans of the flexible devices that did not set ``react``, so that a device deviating from its plan counts as a deviation. Where a device's operation modes make the plan miss the price kink (the power that would balance the connection falls in a gap between two of its ranges, and the plan sits at the gap's edge), it is the balance point instead: the forecast shifted by the plan's miss, which is the negative of the planned device power where the plan holds the connection at zero, and the capacity minus the planned device power where a capacity binds;
+- ``curve``: the device's setpoint for each deviation from the reference, as a list of ``[deviation, setpoint]`` pairs in the schedule's unit and sign convention, with ascending deviations (see :ref:`reaction_curve`). Where the device does not react in a slot, the curve is a single point at the scheduled value, so it gives the plan whatever the deviation.
 
 The client evaluates the reaction itself.
 Writing ``p`` for the scheduled value, ``meter`` for the measured net power at the connection and ``m_uncontrolled`` for ``meter - Σ device power``,
-with ``Σ device power`` the realised power of the reacting devices,
-the deviation from the balance point is ``m_uncontrolled - reference``,
-and the device's setpoint for the slot is the clip of ``p - react * (m_uncontrolled - reference)`` to the band.
-Where the reference is the forecast, the deviation is zero when the connection behaves as forecast, and the setpoint equals the plan.
-In a slot where the operation modes shape the plan, the deviation is expected to be non-zero even for a house exactly as forecast:
-the setpoint then falls in a hole of the band, and the client's rounding brings it back to the plan.
-Devices react in series, in the order of the flex-model, each absorbing what the devices before it could not.
-The react share is ``1`` in the slots where the price kink is within the device's reach: the production price is below the consumption price or at or below zero, or a site capacity binds (hard or breach-priced),
-and the device could reach the power that balances the connection at that kink; it is ``0`` elsewhere, and wherever the band is a single point, with a band of just the scheduled value.
-The band only reflects the device's own limits (its power capacity, operation modes and the state of charge it must still reach).
-A reacting slot is off the kink when the plan's connection power is not at the kink, the plan's miss is not shaped by operation modes, and no capacity binds.
-Off the kink, the band only extends from the plan to the side that absorbs deviations towards the kink,
-so the device absorbs deviations that would push the connection across the kink, and follows the plan against deviations that push it further away.
-A deviation away from the kink then leaves a residual outside the band, which a controller may treat as a reason to re-plan: an expected band exit, not a failed rule.
+with ``Σ device power`` the power of the devices that set ``react``: the measured power of each one whose curve is not flat in the slot, and the planned power of the others,
+so that a device deviating from its plan while it does not react in that slot counts as a deviation (flexible devices that did not set ``react`` are part of the reference, so the same holds for them),
+the deviation is ``m_uncontrolled - reference``, and the device's setpoint for the slot is the curve's value at that deviation.
+Where the reference is the forecast, the deviation is zero when the connection behaves as forecast, and the curve gives the plan.
+Devices react in series, in the order of the flex-model, each absorbing what the devices before it could not:
+the deviation handed to the next device is the deviation minus what the devices before it moved.
+So a client needs to know every device that set ``react``, and their order: the flex-model it sent with the trigger says so.
+Where ``react`` is set in a flex-model stored on the asset instead, the client finds those devices among the sensors the finished job lists in its result's ``outputs`` (``GET /api/v3_0/jobs/<uuid>``):
+they are the ones whose schedule comes with a ``reaction`` array; their order is that of the stored flex-model.
+The order is that of the flex-model the scheduler ends up with, merging the trigger's flex-model with the ones stored on assets:
+with every flex-model stored on assets, it follows the asset tree (the site first, then each child asset by asset ID, followed by its own children);
+where the trigger passes flex-models too, the devices with a flex-model only on their asset come first, and the trigger's devices follow in the trigger's order
+(see ``collect_flex_config`` in ``flexmeasures/data/models/planning/__init__.py``).
+To set the order, list every device in the trigger: an entry with just its ``asset`` is enough, as the rest of its flex-model then comes from the asset.
+With the default joint chain, the total the devices move should not depend on the order, but which device takes a deviation does:
+of two equal batteries, swapping their order swaps which of them takes it.
+A client that cannot measure one of them, or knows no plan for it, cannot compute the deviation, and should follow the plan.
 
-The rules are computed at the scheduling resolution.
-A sensor with a coarser resolution keeps a slot's rule only where the rules of all its sub-slots agree (the same react share, the same reference and identical bands) and the served value lies within that band;
-any other slot gets react ``0``, the mean of the sub-slot references, and the served value as its band.
+.. _reaction_curve:
+
+The reaction curve
+""""""""""""""""""
+
+The curve is linear between two points and flat beyond its first and last point.
+A repeated deviation is a jump between two of the device's operation modes; right at a jump, the setpoint on the side of zero deviation applies, so the device moves only once it must.
+A jump at exactly zero deviation has no such side: there, the device keeps its scheduled value (one of the jump's two setpoints).
+No segment between two different deviations runs through a hole between the device's modes.
+Where the curve jumps between two operation modes, a device (a charger with a minimum power, say) can switch on and off as the deviation changes a little; near a group limit this shows too.
+The curve does not damp this.
+A client that holds a switch no longer follows the curve, and the limits the curve keeps are then not guaranteed: follow at once any switch away from the planned mode.
+Clients must evaluate any curve this way, whatever its number of points, rather than assume a shape: later versions of FlexMeasures may serve curves with more points for the same device.
+
+Where the curve slopes, the device absorbs the deviation; where it is flat, the device lets the deviation pass to the connection, as absorbing it would cost more than letting it through.
+For example, a battery planned at 0 kW gets the curve below (consumption-positive): it absorbs a deviation one to one beyond the kinks around its plan, up to its power capacity,
+and lets the deviation pass between them.
+Served production-positive, the same curve is ``[[-14.5, 5], [-9.5, 0], [2.5, 0], [7.5, -5]]``: both axes negated, and the points in reverse order, so the deviations ascend again.
+
+.. figure:: https://raw.githubusercontent.com/FlexMeasures/screenshots/main/reaction-curves/reaction-curve-battery.png
+    :width: 600px
+
+    A battery's curve ``[[-7.5, 5], [-2.5, 0], [9.5, 0], [14.5, -5]]``: absorb, let pass, absorb.
+
+For each deviation, the setpoint is the power, among the device's ranges, that minimises the cost of every commitment the device moves, with every kink at once,
+without taking the connection past a hard site capacity: that is a constraint, not a price, so no value the device puts on its energy outweighs it (where no power keeps the connection within it, the one that crosses it least wins).
+At the connection, the commitments are the price kink (the consumption price less the production price), breach-priced site capacities (their breach price),
+and custom commitments in the flex-context's ``commitments`` (their up price less their down price, at their baseline), such as a stepped tariff.
+Custom commitments scoped to some devices count too, taking the other devices they cover to keep their plans.
+The capacities of a group of devices the device belongs to (see :ref:`intermediate_power_constraints`) are not in the curve:
+each group comes with the device's reaction object, under ``groups``, with its own reference and range, and the client keeps the group within them.
+
+.. code-block:: json
+
+    {
+        "reference": 1.5,
+        "curve": [[-6.0, 9.5], [4.0, -0.5]],
+        "groups": [
+            {"group": {"asset": 12}, "members": [{"sensor": 3}, {"sensor": 4}], "reference": 4.5, "range": [-10.5, 1.5]}
+        ]
+    }
+
+The group is referenced as in the flex-model's ``group`` field, and its members by their power sensors, as sensor references.
+The group's reference is its planned flow (here a charger planned at 4.5 kW and a battery at 0 kW behind a feeder with a ``power-capacity`` of 6 kW),
+and its range the lowest and highest deviation of the group's flow from it that its limits allow (``null`` on a side without a limit):
+its hard ``power-capacity``, and its breach-priced ``consumption-capacity`` and ``production-capacity`` where the plan keeps within them.
+The client caps the device's setpoint so that the group's flow stays within ``reference + range``,
+given what the group's other members (``members``, by power sensor) run at that moment: the setpoints of those before it in the order of the flex-model, and the power of the others.
+A member the client does not control counts at its measured power, or at its plan where the client does not measure it.
+An inflexible device joins a group through its own flex-model entry (see :ref:`inflexible_devices_in_flex_model`); it is then among the members, and its forecast counts in the group's reference.
+What the cap leaves of the deviation passes to the devices after it, like anything a device does not absorb;
+so with a charger and a battery behind a feeder, and a PV panel outside it, extra sun the feeder cannot take is curtailed.
+A device held from moving (by its own mode policy, say) leaves the group's room to the devices after it.
+
+The curves and the range deal with different surprises.
+
+- A deviation of the uncontrolled power (base load, sun): each member's own curve answers it.
+- Where breaching a group's breach-priced limit pays for such a deviation: the group's curve says how far.
+- A surprise of a flexible device (a car plugged in early, a battery found full, curtailable PV that is not curtailed): no curve covers it; the group's range is the fence it has to stay within.
+- A hard limit gets no curve: it is never to be crossed.
+
+A device's curve is a function of the deviation of the uncontrolled power (the base load and generation that FlexMeasures does not schedule), wherever on the site it occurs,
+and says how the device answers that deviation.
+The flexible devices can surprise too: a car plugged in early, a battery that turns out to be full, or a curtailable PV panel that is not curtailed and produces more than its plan, whose extra power the client steers into a charger.
+Such a surprise is not on the curves' axis, so no curve accounts for it.
+The range is what bounds it: it tells the client how far the group's flow may go, for whatever reason, without breaching a limit.
+For example, take a feeder with a 6 kW limit, a battery behind it planned to charge 1.5 kW, and a charger behind it planned to idle, while the uncontrolled power is as forecast.
+When a car arrives early and needs 3 kW, the range lets the charger take it while the battery keeps charging: a feeder flow of 4.5 kW.
+Without the range, the client would only know the group's planned flow of 1.5 kW, and would have to make the car wait, or discharge the battery to make room, for a limit never at risk.
+Where a breach-priced limit narrows the range, the group also gets a ``curve`` of how far the group's flow pays to deviate per deviation of the uncontrolled power,
+as ``[deviation, group deviation]`` pairs (read like a device's curve).
+A group with only a hard limit gets no curve: its range is all the client needs.
+The client keeps the group within its range, widened as far as the curve goes at the deviation it sees:
+the group gives way where breaching its limit costs less than what the connection would cost otherwise (an export the site cannot take, say), and holds elsewhere.
+The curve never goes past the group's hard ``power-capacity``, so it holds all a client needs of it.
+The curve counts each device's value of energy and the breach price, and walks the chain as the client does; it is exact, with a point wherever the chain has a kink, and a repeated deviation where it jumps.
+Each member moves freely within the room the members before it leave, and past it where breaching pays to it, so the curve reaches what all members can take together, whatever their order.
+For example, take a charger (idle, or charging between 1.4 and 7.4 kW) and a 10 kW battery, both empty, behind a feeder with a physical ``power-capacity`` of 100 kW and a breach-priced ``consumption-capacity`` of 6 kW,
+at a site with a hard export limit of 10 kW and 2 kW of surplus sun, which the plan stores in the battery while the charger idles (the charger comes first in the flex-model).
+The feeder then gets
+
+.. code-block:: json
+
+    {
+        "group": {"asset": 12},
+        "members": [{"sensor": 3}, {"sensor": 4}],
+        "reference": 2.0,
+        "range": [-102.0, 4.0],
+        "curve": [[-60.8, 15.4], [-25.4, 15.4], [-14.0, 4.0], [-4.0, 4.0], [2.0, -2.0], [60.8, -2.0]]
+    }
+
+The range's low side is the 100 kW physical capacity, as the feeder has no breach-priced production capacity, and its high side the 6 kW breach-priced one, 4 kW above the plan.
+The battery takes the first 4 kW of extra sun within that room, as storing it is worth more than exporting it.
+The feeder then holds at 6 kW until the deviation passes −14 kW, beyond which the export limit would be breached otherwise,
+and then gives way kW for kW, up to what its members can take together: 15.4 kW over its plan (the battery's remaining 8 kW and the charger's 7.4 kW), from −25.4 kW on.
+Towards positive deviations, the curve only follows the battery charging less, within the range, so it changes nothing there.
+The group curve widens the range only for a deviation of the uncontrolled power, as only that lies on its axis:
+a surprise of a flexible device has to fit within the range as served, so for that, the client holds the group at a breach-priced limit, even where breaching it would pay.
+Mostly, that only costs money (a car that arrives early waits, where breaching would pay).
+But a curtailable PV panel that is not curtailed, inside or outside the group, is such a surprise too:
+the client holds the group at its breach-priced limit rather than let its batteries take the extra sun, so the site can go past its hard export limit, by up to the surprise.
+A client that counts a deviation it cannot control (a curtailable PV panel that is not curtailed, a battery found full) as uncontrolled power when it reads the curves would avoid this;
+FlexMeasures may serve something for that later.
+The group's ``range`` and ``curve`` come with the reaction object of each of its members, rather than with a schedule of the group itself:
+a group referenced by its ``asset`` has no power sensor, so no schedule of its own, and the client caps each member by the group as it walks the chain,
+so it finds what it needs with the device it is setting, in the one response it already reads for it.
+Against the cost of these commitments stands what the energy is worth to the device itself, its marginal value:
+a device without a stock, such as a PV panel, values its power at nothing, as the plan does;
+a device with a stock values a kWh more (or less) by the best trade the plan leaves it with another slot, such as charging less later, or discharging more later,
+and only where its stock stays within its limits in between (a soft limit counts at its breach price).
+Where the plan holds a device strictly within its own bounds, that value equals the plan's marginal price, so a deviation between the kinks around the plan passes.
+Where the plan holds it at one of its own bounds, the value may differ: a battery discharging all it can into a dear hour, before a cheap one, keeps discharging when the load drops, rather than holding the import at a capacity.
+And at a kink the plan sits on, the value decides the side: a curtailed PV panel at an export limit produces more when the load rises, but is not curtailed further to fill an import capacity at a positive price.
+Where several powers cost the same, the one nearest the plan wins.
+So at a hard capacity a device jumps to its next mode exactly where its current mode stops keeping the connection within it,
+at a breach-priced one where the breach costs as much as over-absorbing past another kink, and on the price kink halfway across the hole.
+
+.. figure:: https://raw.githubusercontent.com/FlexMeasures/screenshots/main/reaction-curves/reaction-curve-charger-kink.png
+    :width: 600px
+
+    A charger that is off, or charges between 1.4 and 7.4 kW, on the price kink: staying off and charging 1.4 kW cost the same halfway across the hole,
+    so its curve ``[[-7.4, 7.4], [-1.4, 1.4], [-0.7, 1.4], [-0.7, 0]]`` jumps at a deviation of -0.7 kW.
+
+Right after a jump, the device absorbs more than needed, by a margin that shrinks to nothing as the deviation grows towards the next mode.
+The peak breach of a breach-priced site capacity (the "any breach" part of its breach price, charged once for the largest breach in the window) counts too, as one more kink:
+seen from one slot, with the other slots keeping their plans, it costs its price beyond the largest breach the plan has in the other slots, or beyond the capacity where they breach nothing.
+So a device absorbs a deviation that would raise the peak more readily than one that stays within a breach the window has anyway.
+Breaches before the schedule's start, such as an earlier peak in the same billing month, are not known to the curve.
+Not yet counted in the curve, in a device's value: storage losses, the device's own commitments, and trades through other devices.
+
+The curve says which mode the cost prefers at each deviation; whether and when the device actually changes mode is up to the client's own policy for the device,
+such as a minimum time between two mode changes, or a minimum time in a mode, against flapping around a jump.
+The curve itself holds no state.
+
+The flat stretch of the curve that contains zero deviation is what an earlier design called the headroom: the deviations the device lets pass, as they cross no kink.
+Other flat stretches are not: a device holding a mode at its edge, for example, lets a deviation pass for a while before it jumps, which is not the same as having nothing to gain from absorbing it.
+To tell whether the device absorbs a deviation, a client looks at the slope of the curve at that deviation.
+A deviation beyond the curve's first or last point leaves the device at that point's setpoint, and the rest of the deviation to the devices after it, or to nobody:
+that is the band exit, where a controller triggers a new schedule.
+
+For example, an idle charger that can charge between 1.4 and 7.4 kW or between 9 and 11 kW, on a site exporting 7.5 kW with a hard export limit of 10 kW, gets
+
+.. code-block:: json
+
+    {"reference": -7.5,
+     "curve": [[-13.5, 11], [-11.5, 9], [-9.9, 9], [-9.9, 7.4], [-3.9, 1.4], [-2.5, 1.4], [-2.5, 0]]}
+
+It stays idle until 2.5 kW of extra sun brings the export to the limit, jumps to 1.4 kW there, follows the sun from 3.9 kW of it up to 7.4 kW,
+jumps to 9 kW where 7.4 kW no longer keeps the export within the limit, and follows the sun again from 11.5 kW of it.
+
+.. figure:: https://raw.githubusercontent.com/FlexMeasures/screenshots/main/reaction-curves/reaction-curve-charger-holes.png
+    :width: 100%
+
+    The charger's setpoint (left) never runs through one of its holes (shaded), and the connection (right) never crosses the export limit:
+    each jump comes exactly where the current mode stops keeping the export within it.
+
+For another example, take a slot in which the site imports 11.363 kW: 1.5 kW of base load, an EV that does not react charging at 11 kW,
+and a battery discharging 1.137 kW of the 5 kW it could, so the reference is 12.5 kW.
+Import costs 100 EUR/MWh in this hour and 101 EUR/MWh in the next, feed-in pays 10 EUR/MWh,
+and a breach-priced import limit (``site-consumption-capacity``) stands at 12 kW.
+The connection's cost bends at 0 kW, the price kink, and at 12 kW, the limit; in between, every kWh costs the import price.
+So the battery gets
+
+.. code-block:: json
+
+    {"reference": 12.5,
+     "curve": [[-17.5, 5], [-11.363, -1.137], [0.637, -1.137], [4.5, -5]]}
+
+The client measures how far the base load deviates from its forecast:
+
+- A rise of 2 kW lies 1.363 kW beyond the flat stretch, which ends where the site reaches the limit.
+  The battery discharges ``-1.137 - 1.363 = -2.5`` kW,
+  and the site imports ``11.363 + 2 - 1.363 = 12`` kW: at the limit, and no further.
+- A rise of 0.5 kW lies within the flat stretch, so the battery keeps to its plan, and the site imports 11.863 kW.
+  Absorbing it would only move the battery's energy from the dearer next hour into this one.
+- A drop of 2 kW lies within the flat stretch too, far from the price kink, so the battery keeps to its plan, and the site imports 9.363 kW.
+
+The curves are computed at the scheduling resolution.
+A sensor with a coarser resolution keeps a slot's curve only where the curves of all its sub-slots agree (the same reference and the same curve), and the curve gives the served value at zero deviation;
+any other slot gets the mean of the sub-slot references, and a single point at the served value as its curve.
 
 Absorbing a deviation costs the device energy (or adds energy) that nothing in the rules makes up for, so its state of charge drifts from the plan;
 so a controller that follows the rules must trigger a new schedule after absorbing:
 once the state of charge has drifted by a set amount from the plan, and in any case before a target.
-Likewise, when a reaction leaves the band, trigger a new schedule.
+Likewise, when a deviation goes beyond the curve's ends (the band exit), trigger a new schedule.
 
 The rules live in the scheduling job's meta data, and so expire with the job.
 Reading the rules of a schedule from sensor data, after the job has expired, is not supported yet.
 
+
+.. _intermediate_power_constraints:
 
 Intermediate power constraints
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

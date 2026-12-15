@@ -74,7 +74,12 @@ from flexmeasures.data.services.data_generators import (
     resolve_data_generator_sensors,
 )
 from flexmeasures.utils.flexmeasures_inflection import pluralize
-from flexmeasures.utils.time_utils import apply_offset_chain, get_timezone, server_now
+from flexmeasures.utils.time_utils import (
+    apply_offset_chain,
+    get_timezone,
+    parse_offset,
+    server_now,
+)
 
 AUTOMATION_RUN_CLAIM_LEASE = timedelta(minutes=10)
 # The error type recorded on a waiting run canceled as its automation was deactivated (see `_cancel_waiting_scheduled_runs`).
@@ -2371,6 +2376,14 @@ def _check_window_is_positive(start: pd.Timestamp, end: pd.Timestamp) -> None:
         )
 
 
+def _apply_offsets(moment: pd.Timestamp, offset_chain: str, field: str) -> pd.Timestamp:
+    """Apply an automation's offset chain, refusing one it cannot apply as invalid parameters, as on creation (see `validate_automation_window`)."""
+    try:
+        return apply_offset_chain(moment, offset_chain)
+    except ValueError as e:
+        raise ValidationError(f"Invalid {field}: {e}") from e
+
+
 def _window_anchor(
     automation_timezone: str, scheduled_at: datetime | None
 ) -> pd.Timestamp:
@@ -2433,12 +2446,12 @@ def resolve_automation_window(
     # As Timestamps, which count real time when subtracted, rather than as datetimes,
     # which count wall-clock time when they share a timezone, so that the day the clocks go forward lasts 23 hours.
     end = (
-        pd.Timestamp(apply_offset_chain(anchor, end_offset))
+        pd.Timestamp(_apply_offsets(anchor, end_offset, "end-offset"))
         if end_offset is not None
         else None
     )
     if start_offset is not None:
-        start = pd.Timestamp(apply_offset_chain(anchor, start_offset))
+        start = pd.Timestamp(_apply_offsets(anchor, start_offset, "start-offset"))
     elif "duration" in message:
         start = _add_duration(end, message["duration"], sign=-1)
     else:
@@ -2806,22 +2819,15 @@ def prepare_schedule_trigger_message(
 
 
 def validate_offset_chain(offset_chain: str):
-    """Raise a ValueError on any offset that apply_offset_chain would silently skip.
+    """Raise a ValueError on any offset that apply_offset_chain cannot apply.
 
-    Valid offsets are Pandas offset strings, plus "DB" (day begin) and "HB" (hour begin).
+    Valid offsets are Pandas offset strings, also as spelled before pandas 3, plus "DB" (day begin) and "HB" (hour begin).
     """
-    from pandas.tseries.frequencies import to_offset
-
     for offset in str(offset_chain).split(","):
         offset = offset.strip()
         if offset.lower() in ("db", "hb"):
             continue
-        try:
-            to_offset(offset)
-        except ValueError:
-            raise ValueError(
-                f"'{offset}' is not a valid Pandas offset string (nor 'DB'/'HB')."
-            )
+        parse_offset(offset)
 
 
 def _last_run_redis_key(automation_id: int) -> str:
@@ -2915,12 +2921,12 @@ def prepare_report_parameters(
     end_offset = message.pop("end-offset", None)
     duration = message.pop("duration", None)
     start = (
-        apply_offset_chain(pd.Timestamp(now), start_offset)
+        _apply_offsets(pd.Timestamp(now), start_offset, "start-offset")
         if start_offset is not None
         else None
     )
     end = (
-        apply_offset_chain(pd.Timestamp(now), end_offset)
+        _apply_offsets(pd.Timestamp(now), end_offset, "end-offset")
         if end_offset is not None
         else None
     )

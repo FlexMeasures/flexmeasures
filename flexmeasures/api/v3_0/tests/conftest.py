@@ -24,6 +24,14 @@ from flexmeasures.data.models.time_series import TimedBelief
 GAS_MEASUREMENTS_10MIN = [91.3, 91.7, 92.1]
 
 
+@pytest.fixture(autouse=True)
+def check_response_curve_segments(monkeypatch):
+    """Every response curve a test builds checks that each of its segments gives the best setpoint, and raises where one does not (see ``StorageScheduler.CHECK_CURVE_SEGMENTS``)."""
+    from flexmeasures.data.models.planning.storage import StorageScheduler
+
+    monkeypatch.setattr(StorageScheduler, "CHECK_CURVE_SEGMENTS", True)
+
+
 @pytest.fixture(scope="module")
 def setup_api_test_data(
     db, setup_roles_users, setup_generic_assets
