@@ -35,7 +35,7 @@ from flexmeasures.data.services.users import (
 )
 from flexmeasures.auth.decorators import permission_required_for_context
 from flexmeasures.data import db
-from flexmeasures.utils.time_utils import server_now
+from flexmeasures.utils.time_utils import as_user_time_isoformat, server_now
 from flexmeasures.api.common.schemas.generic_schemas import PaginationSchema
 
 """
@@ -161,8 +161,8 @@ class UserAPI(FlaskView):
                           id: 1
                           timezone: Europe/Amsterdam
                           username: Test Prosumer User
-                          last_login_at: "2022-05-09T10:47:13.410321"
-                          last_seen_at: "2022-05-09T10:47:13.410321"
+                          last_login_at: "2022-05-09T12:47:13.410321+02:00"
+                          last_seen_at: "2022-05-09T12:47:13.410321+02:00"
             400:
               description: INVALID_REQUEST
             401:
@@ -222,16 +222,8 @@ class UserAPI(FlaskView):
                     "flexmeasures_roles": [
                         role.name for role in user.flexmeasures_roles
                     ],
-                    "last_login_at": (
-                        user.last_login_at.isoformat()
-                        if user.last_login_at is not None
-                        else None
-                    ),
-                    "last_seen_at": (
-                        user.last_seen_at.isoformat()
-                        if user.last_seen_at is not None
-                        else None
-                    ),
+                    "last_login_at": as_user_time_isoformat(user.last_login_at),
+                    "last_seen_at": as_user_time_isoformat(user.last_seen_at),
                 }
                 for user in paginated_users.items
             ]
@@ -249,16 +241,8 @@ class UserAPI(FlaskView):
                     "flexmeasures_roles": [
                         role.name for role in user.flexmeasures_roles
                     ],
-                    "last_login_at": (
-                        user.last_login_at.isoformat()
-                        if user.last_login_at is not None
-                        else None
-                    ),
-                    "last_seen_at": (
-                        user.last_seen_at.isoformat()
-                        if user.last_seen_at is not None
-                        else None
-                    ),
+                    "last_login_at": as_user_time_isoformat(user.last_login_at),
+                    "last_seen_at": as_user_time_isoformat(user.last_seen_at),
                 }
                 for user in users
             ]
@@ -395,8 +379,8 @@ class UserAPI(FlaskView):
                           id: 1
                           timezone: Europe/Amsterdam
                           username: Test Prosumer User
-                          last_login_at: "2022-05-09T10:47:13.410321"
-                          last_seen_at: "2022-05-09T10:47:13.410321"
+                          last_login_at: "2022-05-09T12:47:13.410321+02:00"
+                          last_seen_at: "2022-05-09T12:47:13.410321+02:00"
             400:
               description: INVALID_REQUEST, REQUIRED_INFO_MISSING, UNEXPECTED_PARAMS
             401:
@@ -466,8 +450,8 @@ class UserAPI(FlaskView):
                           id: 1
                           timezone: Europe/Amsterdam
                           username: Test Prosumer User
-                          last_login_at: "2022-05-09T10:47:13.410321"
-                          last_seen_at: "2022-05-09T10:47:13.410321"
+                          last_login_at: "2022-05-09T12:47:13.410321+02:00"
+                          last_seen_at: "2022-05-09T12:47:13.410321+02:00"
             400:
               description: INVALID_REQUEST, REQUIRED_INFO_MISSING, UNEXPECTED_PARAMS
             401:
@@ -662,7 +646,7 @@ class UserAPI(FlaskView):
                       value:
                         data:
                           - event: 'User test user deleted'
-                            event_datetime: '2021-01-01T00:00:00'
+                            event_datetime: '2021-01-01T00:00:00+01:00'
                             active_user_name: 'Test user'
                         num-records: 1
                         filtered-records: 1
@@ -707,7 +691,7 @@ class UserAPI(FlaskView):
             response = [
                 {
                     "event": audit_log.event,
-                    "event_datetime": audit_log.event_datetime.isoformat(),
+                    "event_datetime": as_user_time_isoformat(audit_log.event_datetime),
                     "active_user_name": audit_log.active_user_name,
                     "active_user_id": audit_log.active_user_id,
                 }
@@ -725,7 +709,7 @@ class UserAPI(FlaskView):
             audit_logs_response = [
                 {
                     "event": audit_log.event,
-                    "event_datetime": audit_log.event_datetime.isoformat(),
+                    "event_datetime": as_user_time_isoformat(audit_log.event_datetime),
                     "active_user_name": audit_log.active_user_name,
                     "active_user_id": audit_log.active_user_id,
                 }

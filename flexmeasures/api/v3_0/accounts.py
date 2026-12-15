@@ -38,7 +38,7 @@ from flexmeasures.data.schemas.account import (
     AccountPatchSchema,
 )
 from flexmeasures.data.schemas.annotations import AnnotationSchema
-from flexmeasures.utils.time_utils import server_now
+from flexmeasures.utils.time_utils import as_user_time_isoformat, server_now
 from flexmeasures.api.common.schemas.users import AccountAPIQuerySchema
 
 """
@@ -551,7 +551,7 @@ class AccountAPI(FlaskView):
                         event_datetime:
                           type: string
                           format: date-time
-                          description: Timestamp when the event occurred.
+                          description: Timestamp when the event occurred, in the timezone of the requesting user.
                         active_user_id:
                           type: integer
                           description: The ID of the user who performed the action.
@@ -560,10 +560,10 @@ class AccountAPI(FlaskView):
                       summary: A list of account history events
                       value:
                         - event: 'User test user deleted'
-                          event_datetime: '2021-01-01T00:00:00'
+                          event_datetime: '2021-01-01T00:00:00+01:00'
                           active_user_id: 1
                         - event: 'Account name changed to "New Corp"'
-                          event_datetime: '2021-01-02T10:30:00'
+                          event_datetime: '2021-01-02T10:30:00+01:00'
                           active_user_id: 5
             400:
               description: INVALID_REQUEST, REQUIRED_INFO_MISSING, or UNEXPECTED_PARAMS
@@ -578,7 +578,11 @@ class AccountAPI(FlaskView):
         """
         audit_logs = get_audit_log_records(account)
         audit_logs = [
-            {k: getattr(log, k) for k in ("event", "event_datetime", "active_user_id")}
+            {
+                "event": log.event,
+                "event_datetime": as_user_time_isoformat(log.event_datetime),
+                "active_user_id": log.active_user_id,
+            }
             for log in audit_logs
         ]
         return audit_logs, 200

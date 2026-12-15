@@ -2312,7 +2312,7 @@
                       "event_datetime": {
                         "type": "string",
                         "format": "date-time",
-                        "description": "Timestamp when the event occurred."
+                        "description": "Timestamp when the event occurred, in the timezone of the requesting user."
                       },
                       "active_user_id": {
                         "type": "integer",
@@ -2327,12 +2327,12 @@
                     "value": [
                       {
                         "event": "User test user deleted",
-                        "event_datetime": "2021-01-01T00:00:00",
+                        "event_datetime": "2021-01-01T00:00:00+01:00",
                         "active_user_id": 1
                       },
                       {
                         "event": "Account name changed to \"New Corp\"",
-                        "event_datetime": "2021-01-02T10:30:00",
+                        "event_datetime": "2021-01-02T10:30:00+01:00",
                         "active_user_id": 5
                       }
                     ]
@@ -2837,7 +2837,7 @@
                       "data": [
                         {
                           "event": "User test user deleted",
-                          "event_datetime": "2021-01-01T00:00:00",
+                          "event_datetime": "2021-01-01T00:00:00+01:00",
                           "active_user_name": "Test user"
                         }
                       ],
@@ -2912,8 +2912,8 @@
                         "id": 1,
                         "timezone": "Europe/Amsterdam",
                         "username": "Test Prosumer User",
-                        "last_login_at": "2022-05-09T10:47:13.410321",
-                        "last_seen_at": "2022-05-09T10:47:13.410321"
+                        "last_login_at": "2022-05-09T12:47:13.410321+02:00",
+                        "last_seen_at": "2022-05-09T12:47:13.410321+02:00"
                       }
                     }
                   }
@@ -2999,8 +2999,8 @@
                           "id": 1,
                           "timezone": "Europe/Amsterdam",
                           "username": "Test Prosumer User",
-                          "last_login_at": "2022-05-09T10:47:13.410321",
-                          "last_seen_at": "2022-05-09T10:47:13.410321"
+                          "last_login_at": "2022-05-09T12:47:13.410321+02:00",
+                          "last_seen_at": "2022-05-09T12:47:13.410321+02:00"
                         }
                       ]
                     }
@@ -3144,8 +3144,8 @@
                           "id": 1,
                           "timezone": "Europe/Amsterdam",
                           "username": "Test Prosumer User",
-                          "last_login_at": "2022-05-09T10:47:13.410321",
-                          "last_seen_at": "2022-05-09T10:47:13.410321"
+                          "last_login_at": "2022-05-09T12:47:13.410321+02:00",
+                          "last_seen_at": "2022-05-09T12:47:13.410321+02:00"
                         }
                       ]
                     }
@@ -3521,7 +3521,7 @@
                         "data": [
                           {
                             "event": "Asset test asset deleted",
-                            "event_datetime": "2021-01-01T00:00:00",
+                            "event_datetime": "2021-01-01T00:00:00+01:00",
                             "active_user_name": "Test user"
                           }
                         ],
