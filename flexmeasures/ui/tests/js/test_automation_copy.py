@@ -328,6 +328,34 @@ def test_the_examples_in_the_form_follow_the_chosen_type(assert_js):
     """)
 
 
+def test_the_form_offers_and_sends_only_the_retry_settings_a_type_takes(assert_js):
+    """The API refuses a retry setting that does not apply, so the form neither shows nor sends it."""
+    assert_js(f"""
+        const holder = document.createElement("div");
+        holder.innerHTML = {json.dumps(creation_form_html())};
+        document.body.appendChild(holder);
+        {JQUERY_STUB}
+        const page = new Function({json.dumps(copy_script())}
+            + "\\nreturn {{ showRetrySettings, retrySettingValues }};")();
+        const shown = (id) => document.getElementById(id).closest("[style*='display: none']") === null;
+        document.getElementById("automationMaxJobRetries").value = "2";
+
+        page.showRetrySettings("automation", "forecasting");
+        check("a forecast shows its job retries", shown("automationMaxJobRetries"), "");
+        check("and its tries to queue a run", shown("automationMaxDispatchAttempts"), "");
+        eq("and sends all four", Object.keys(page.retrySettingValues("automation", "forecasting")).length, 4);
+
+        page.showRetrySettings("automation", "reporting");
+        check("a report shows its job retries", shown("automationMaxJobRetries"), "");
+        check("but not its tries to queue a run", !shown("automationMaxDispatchAttempts"), "");
+        eq("and sends only those", JSON.stringify(page.retrySettingValues("automation", "reporting")), '{{"max-job-retries":2,"job-retry-delay":null}}');
+
+        page.showRetrySettings("automation", "mock-ingestion");
+        check("a plugin type that does not declare retries safe shows none", !shown("automationMaxJobRetries"), "");
+        eq("and sends none", JSON.stringify(page.retrySettingValues("automation", "mock-ingestion")), "{{}}");
+    """)
+
+
 def test_a_new_automation_starts_as_the_type_of_the_tab_in_front(assert_js):
     """New automation starts from the tab the user is on, when the form offers that type."""
     assert_js(f"""

@@ -38,6 +38,11 @@ class AutomationHandler:
     Plugins expose instances in ``__automation_types__``.
     Generator sensor properties must enumerate every sensor read or written by the computation.
     Credentials belong in server settings, never configuration or parameters persisted by this handler.
+
+    Set ``safe_to_retry`` if a job of this type that failed can be run again without harm, also when it failed halfway,
+    which lets its automations retry failed jobs (see ``max-job-retries``).
+    A job that only fetches data and records it is safe to run again, as its results are saved all together or not at all.
+    A job that acts on the outside world, such as by sending a command to a device, may not be, so this is off by default.
     """
 
     type_id: str
@@ -45,6 +50,7 @@ class AutomationHandler:
     generator_class: type[DataGenerator] | None = None
     queue: str = "ingestion"
     result_noun: str = "result"
+    safe_to_retry: bool = False
 
     def _generator_from_source(
         self, source, check_permissions: bool, config_given: bool
@@ -326,13 +332,25 @@ def initialize_automation_handlers(app):
     """Install built-in handlers in this application's registry."""
     app.automation_handlers = {
         "forecasting": AutomationHandler(
-            "forecasting", "Forecasts", queue="forecasting", result_noun="forecast"
+            "forecasting",
+            "Forecasts",
+            queue="forecasting",
+            result_noun="forecast",
+            safe_to_retry=True,
         ),
         "scheduling": AutomationHandler(
-            "scheduling", "Schedules", queue="scheduling", result_noun="schedule"
+            "scheduling",
+            "Schedules",
+            queue="scheduling",
+            result_noun="schedule",
+            safe_to_retry=True,
         ),
         "reporting": AutomationHandler(
-            "reporting", "Reports", queue="reporting", result_noun="report"
+            "reporting",
+            "Reports",
+            queue="reporting",
+            result_noun="report",
+            safe_to_retry=True,
         ),
     }
 

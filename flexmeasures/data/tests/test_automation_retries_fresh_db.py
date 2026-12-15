@@ -636,18 +636,36 @@ def test_invalid_retry_settings_are_refused(settings, refused_field):
     assert refused_field in exc_info.value.messages
 
 
-def test_a_report_automation_cannot_set_retries(app, fresh_db):
-    """Report and plugin runs are not retried, so setting their retries would be silently ignored, and is refused instead."""
+def test_a_report_automation_sets_job_retries_only(app, fresh_db):
+    """A failed report job can be retried, but a report run is not queued again, so setting how would be silently ignored, and is refused instead."""
     from marshmallow import ValidationError
 
     from flexmeasures.data.services.automations import validate_retry_settings
 
+    validate_retry_settings(
+        "reporting", {"max_job_retries": 2, "job_retry_delay": timedelta(minutes=10)}
+    )
     with pytest.raises(ValidationError) as exc_info:
         validate_retry_settings(
-            "reporting", {"max_job_retries": 2, "job_retry_delay": None}
+            "reporting",
+            {
+                "max_job_retries": 2,
+                "max_dispatch_attempts": 3,
+                "dispatch_retry_delay": timedelta(minutes=5),
+            },
         )
-    assert list(exc_info.value.messages) == ["max-job-retries"]
+    assert list(exc_info.value.messages) == [
+        "max-dispatch-attempts",
+        "dispatch-retry-delay",
+    ]
     # Restoring the defaults is always fine.
     validate_retry_settings(
         "reporting", {"max_job_retries": 0, "max_dispatch_attempts": None}
     )
+
+
+def test_a_type_whose_plugin_is_missing_is_not_retried(app, fresh_db):
+    """Whether its jobs may run twice is unknown, so its automations cannot set retries."""
+    from flexmeasures.data.services.automations import retries_failed_jobs
+
+    assert not retries_failed_jobs("gone-plugin")

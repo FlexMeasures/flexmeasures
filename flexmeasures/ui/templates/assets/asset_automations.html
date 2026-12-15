@@ -395,8 +395,8 @@ An active automation follows its cron recurrence in the timezone shown below. Th
                   <div class="form-text">Only admins can switch monitoring off or on.</div>
                   {% endif %}
                 </div>
-                <!-- Only forecast and schedule runs are retried, so the retry settings belong to those types. -->
-                <details class="mb-3 retried-type-only" id="automationRetries">
+                <!-- Each type takes the retry settings that apply to it (see showRetrySettings). -->
+                <details class="mb-3" id="automationRetries">
                   <summary>Retries</summary>
                   <div class="form-text mb-2">Leave a field empty to keep its default.</div>
                   <div class="row g-2">
@@ -410,12 +410,12 @@ An active automation follows its cron recurrence in the timezone shown below. Th
                       <input type="text" class="form-control" id="automationJobRetryDelay" placeholder="PT1M">
                       <div class="form-text">An ISO 8601 duration of at most a day, such as PT10M for 10 minutes.</div>
                     </div>
-                    <div class="col-sm-6">
+                    <div class="col-sm-6 dispatch-retry-setting">
                       <label class="form-label" for="automationMaxDispatchAttempts">Tries to queue a run</label>
                       <input type="number" class="form-control" id="automationMaxDispatchAttempts" min="1" max="20" step="1" placeholder="5">
                       <div class="form-text">How often a runner tries to queue the jobs of a run, the first try included.</div>
                     </div>
-                    <div class="col-sm-6">
+                    <div class="col-sm-6 dispatch-retry-setting">
                       <label class="form-label" for="automationDispatchRetryDelay">Wait between tries</label>
                       <input type="text" class="form-control" id="automationDispatchRetryDelay" placeholder="longer after each try">
                       <div class="form-text">By default, the wait grows after each try, up to an hour.</div>
@@ -547,8 +547,8 @@ An active automation follows its cron recurrence in the timezone shown below. Th
                   <div class="form-text">Only admins can switch monitoring off or on.</div>
                   {% endif %}
                 </div>
-                <!-- Only forecast and schedule runs are retried, so the retry settings belong to those types. -->
-                <details class="mb-3 retried-type-only" id="editAutomationRetries">
+                <!-- Each type takes the retry settings that apply to it (see showRetrySettings). -->
+                <details class="mb-3" id="editAutomationRetries">
                   <summary>Retries</summary>
                   <div class="form-text mb-2">Leave a field empty to keep its default.</div>
                   <div class="row g-2">
@@ -562,12 +562,12 @@ An active automation follows its cron recurrence in the timezone shown below. Th
                       <input type="text" class="form-control" id="editAutomationJobRetryDelay" placeholder="PT1M">
                       <div class="form-text">An ISO 8601 duration of at most a day, such as PT10M for 10 minutes.</div>
                     </div>
-                    <div class="col-sm-6">
+                    <div class="col-sm-6 dispatch-retry-setting">
                       <label class="form-label" for="editAutomationMaxDispatchAttempts">Tries to queue a run</label>
                       <input type="number" class="form-control" id="editAutomationMaxDispatchAttempts" min="1" max="20" step="1" placeholder="5">
                       <div class="form-text">How often a runner tries to queue the jobs of a run, the first try included.</div>
                     </div>
-                    <div class="col-sm-6">
+                    <div class="col-sm-6 dispatch-retry-setting">
                       <label class="form-label" for="editAutomationDispatchRetryDelay">Wait between tries</label>
                       <input type="text" class="form-control" id="editAutomationDispatchRetryDelay" placeholder="longer after each try">
                       <div class="form-text">By default, the wait grows after each try, up to an hour.</div>
@@ -927,8 +927,9 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     return typeChoosesGenerator() && BUILTIN_AUTOMATION_TYPES.includes($("#automationType").val());
   }
 
-  // The types whose runs are retried, which are the ones that take retry settings (see AUTOMATION_RUN_RETRIED_TYPES).
-  const RETRIED_AUTOMATION_TYPES = ["forecasting", "scheduling"];
+  // The types that can retry a failed job, and the ones whose runs are queued again when queueing their jobs failed.
+  const TYPES_RETRYING_JOBS = {{ automation_types_retrying_jobs | tojson }};
+  const TYPES_RETRYING_DISPATCH = {{ automation_types_retrying_dispatch | tojson }};
   const RETRY_SETTINGS = {
     "max-job-retries": "MaxJobRetries",
     "job-retry-delay": "JobRetryDelay",
@@ -936,10 +937,25 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     "dispatch-retry-delay": "DispatchRetryDelay",
   };
 
-  /* Read the retry settings of a form, where an empty field asks for the default, which the API takes as null. */
-  function retrySettingValues(prefix) {
+  /* Whether an automation type takes a retry setting, as the API refuses one that does not apply. */
+  function typeTakesRetrySetting(automationType, key) {
+    return (key.includes("dispatch") ? TYPES_RETRYING_DISPATCH : TYPES_RETRYING_JOBS).includes(automationType);
+  }
+
+  /* Show the retry settings of a form that an automation type takes, if any. */
+  function showRetrySettings(prefix, automationType) {
+    const takesAny = Object.keys(RETRY_SETTINGS).some((key) => typeTakesRetrySetting(automationType, key));
+    $(`#${prefix}Retries`).toggle(takesAny);
+    $(`#${prefix}Retries .dispatch-retry-setting`).toggle(TYPES_RETRYING_DISPATCH.includes(automationType));
+  }
+
+  /* Read the retry settings of a form that an automation type takes, where an empty field asks for the default, which the API takes as null. */
+  function retrySettingValues(prefix, automationType) {
     const values = {};
     for (const [key, suffix] of Object.entries(RETRY_SETTINGS)) {
+      if (!typeTakesRetrySetting(automationType, key)) {
+        continue;
+      }
       const raw = String($(`#${prefix}${suffix}`).val() ?? "").trim();
       values[key] = raw === "" ? null : key.startsWith("max-") ? Number(raw) : raw;
     }
@@ -986,7 +1002,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     $(".names-generator-class").toggle(typeNamesGeneratorClass() && template === null);
     $(".builtin-type-only").toggle(BUILTIN_AUTOMATION_TYPES.includes($("#automationType").val()));
     $("#automationParametersField").toggle(template === null);
-    $("#automationRetries").toggle(RETRIED_AUTOMATION_TYPES.includes($("#automationType").val()));
+    showRetrySettings("automation", $("#automationType").val());
     // Each field shows the chosen type's own example.
     const examples = EXAMPLES_PER_TYPE[$("#automationType").val()] || {};
     $("#automationGenerator").attr("placeholder", examples.generator || "");
@@ -2712,7 +2728,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
       $("#editAutomationCritical").prop("checked", automation.critical);
       $("#editAutomationMonitored").prop("checked", automation.monitored);
       fillRetrySettings("editAutomation", automation);
-      $("#editAutomationRetries").toggle(RETRIED_AUTOMATION_TYPES.includes(automation.type));
+      showRetrySettings("editAutomation", automation.type);
       $("#editAutomationErr").addClass("d-none").text("");
       editAutomationLoaded = null;
       resetEditAutomationDefinition();
@@ -2857,7 +2873,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         ),
         critical: $("#editAutomationCritical").is(":checked"),
         ...(userCanChangeMonitoring ? { monitored: $("#editAutomationMonitored").is(":checked") } : {}),
-        ...(RETRIED_AUTOMATION_TYPES.includes(automationsById.get(Number(automationId))?.type) ? retrySettingValues("editAutomation") : {}),
+        ...retrySettingValues("editAutomation", automationsById.get(Number(automationId))?.type),
       };
       if (editAutomationLoaded !== null) {
         try {
@@ -3196,7 +3212,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         active: $("#automationActive").is(":checked"),
         critical: $("#automationCritical").is(":checked"),
         ...(userCanChangeMonitoring ? { monitored: $("#automationMonitored").is(":checked") } : {}),
-        ...(RETRIED_AUTOMATION_TYPES.includes($("#automationType").val()) ? retrySettingValues("automation") : {}),
+        ...retrySettingValues("automation", $("#automationType").val()),
         parameters: parameters,
         "depends-on": dependsOnValues("#automationDependsOn", "#automationAllowFailure"),
       };

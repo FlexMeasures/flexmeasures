@@ -158,7 +158,10 @@ AUTOMATION_RUN_RESUMABLE_DISPATCH_STATES = (
 # Their jobs carry IDs derived from the run, so a retry recognises the ones an earlier attempt queued.
 # The jobs of other types, such as reports and plugin types, take a fresh ID on every dispatch,
 # so retrying one could queue the same work twice; such a run is recorded and reported, but left where it failed.
+# Retrying a failed job is another matter: that puts the same job back in its queue (see `retries_failed_jobs`).
 AUTOMATION_RUN_RETRIED_TYPES = ("forecasting", "scheduling")
+# The retry settings that only apply to those types, by their name on `Automation`.
+DISPATCH_RETRY_SETTINGS = ("max_dispatch_attempts", "dispatch_retry_delay")
 # How long a failed job waits before it is queued again, for an automation that retries its failed jobs without saying how long to wait.
 AUTOMATION_JOB_DEFAULT_RETRY_DELAY = timedelta(minutes=1)
 # The error type of a run skipped for being older than a runner's catch-up bound (see `skip_stale_automation_runs`).
@@ -1206,10 +1209,23 @@ def job_retry_delay(automation: Automation) -> timedelta:
     return AUTOMATION_JOB_DEFAULT_RETRY_DELAY
 
 
+def retries_failed_jobs(automation_type: str) -> bool:
+    """Whether automations of this type can retry their failed jobs.
+
+    A retry queues the same job again, under the job ID it had, so it never adds a second one.
+    What matters is whether running a job again after it failed can do harm, which the type's handler says (see `AutomationHandler.safe_to_retry`).
+    A type whose plugin is not installed here is not retried.
+    """
+    from flexmeasures.data.automations import get_automation_types
+
+    handler = get_automation_types().get(automation_type)
+    return handler is not None and handler.safe_to_retry
+
+
 def _job_retries_end_reason(run: AutomationRun, now: datetime) -> str | None:
     """Say why the failed jobs of this run are not (or no longer) retried, or return None if they may be.
 
-    Only the scheduled runs of the types whose jobs can safely run twice are retried (see `AUTOMATION_RUN_RETRIED_TYPES`).
+    Only the scheduled runs of the types whose jobs can safely run twice are retried (see `retries_failed_jobs`).
     Retries stop once the automation's next run is due, as that run computes the same results anew,
     and a schedule computed for an older run must not overwrite a newer one.
     They also stop once the automation is deactivated.
@@ -1217,7 +1233,7 @@ def _job_retries_end_reason(run: AutomationRun, now: datetime) -> str | None:
     automation = run.automation
     if (
         run.trigger != "schedule"
-        or run.automation_type not in AUTOMATION_RUN_RETRIED_TYPES
+        or not retries_failed_jobs(run.automation_type)
         or automation.max_job_retries <= 0
     ):
         return "its automation does not retry failed jobs"
@@ -4138,16 +4154,16 @@ RETRY_SETTING_LABELS = {
 
 def describe_retry_settings(automation: Automation) -> tuple[str, str]:
     """Describe how a run of this automation is retried, when its dispatch fails, and when one of its jobs fails."""
-    if automation.type not in AUTOMATION_RUN_RETRIED_TYPES:
-        return ("not retried",) * 2
     attempts = pluralize(
         "attempt", max_dispatch_attempts(automation), include_count=True
     )
-    if automation.dispatch_retry_delay is None:
+    if automation.type not in AUTOMATION_RUN_RETRIED_TYPES:
+        dispatch = "not retried"
+    elif automation.dispatch_retry_delay is None:
         dispatch = f"up to {attempts}, waiting longer after each"
     else:
         dispatch = f"up to {attempts}, {humanize.naturaldelta(automation.dispatch_retry_delay)} apart"
-    if automation.max_job_retries <= 0:
+    if automation.max_job_retries <= 0 or not retries_failed_jobs(automation.type):
         return dispatch, "not retried"
     retries = pluralize("retry", automation.max_job_retries, include_count=True)
     return (
@@ -4157,19 +4173,23 @@ def describe_retry_settings(automation: Automation) -> tuple[str, str]:
 
 
 def validate_retry_settings(automation_type: str, settings: dict[str, Any]) -> None:
-    """Refuse retry settings for an automation type whose runs are not retried, as they would be silently ignored.
+    """Refuse the retry settings that do not apply to an automation type, as they would be silently ignored.
 
     :raises marshmallow.ValidationError: naming each setting that is refused.
     """
-    if automation_type in AUTOMATION_RUN_RETRIED_TYPES:
-        return
-    refused = {
-        name.replace("_", "-"): [
-            f"Only forecast and schedule automations are retried, so a {automation_type} automation cannot set this."
-        ]
-        for name, value in settings.items()
-        if value not in (None, 0)
-    }
+    refused = {}
+    for name, value in settings.items():
+        if value in (None, 0):
+            continue
+        if name in DISPATCH_RETRY_SETTINGS:
+            if automation_type not in AUTOMATION_RUN_RETRIED_TYPES:
+                refused[name.replace("_", "-")] = [
+                    f"Only the runs of forecast and schedule automations are queued again, so a {automation_type} automation cannot set this."
+                ]
+        elif not retries_failed_jobs(automation_type):
+            refused[name.replace("_", "-")] = [
+                f"The plugin of the {automation_type} automation type does not declare its jobs safe to retry, so its automations cannot set this."
+            ]
     if refused:
         raise ValidationError(refused)
 

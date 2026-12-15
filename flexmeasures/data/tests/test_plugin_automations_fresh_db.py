@@ -573,6 +573,110 @@ def test_a_failed_plugin_run_is_reported_by_monitoring(
     assert "last error: ConnectionError: The meter portal is down." in body
 
 
+def _fail_once(monkeypatch, generator_class) -> list:
+    """Make the first computation of a plugin's generator fail, as on a service that is briefly down, and return its calls."""
+    compute = generator_class._compute
+    calls = []
+
+    def fail_once(generator, **parameters):
+        calls.append(parameters)
+        if len(calls) == 1:
+            raise ConnectionError("The meter portal is down.")
+        return compute(generator, **parameters)
+
+    monkeypatch.setattr(generator_class, "_compute", fail_once)
+    return calls
+
+
+def test_a_failed_plugin_job_is_retried_when_its_type_declares_that_safe(
+    fresh_db,
+    app,
+    ingestion_plugin,
+    ingestion_assets,
+    monkeypatch,
+    freeze_server_now,
+):
+    """The same job is queued again after its delay, so the run succeeds without a second job, and saves its results once."""
+    from datetime import datetime, timezone
+
+    from flexmeasures.data.models.automations import AutomationRun
+    from flexmeasures.data.services.automations import retry_failed_automation_jobs
+
+    now = datetime(2026, 8, 5, 1, 0, tzinfo=timezone.utc)
+    freeze_server_now(now)
+    root, sensors = ingestion_assets
+    automation = make_automation(
+        fresh_db,
+        root,
+        sensors[0],
+        parameters={"value": 3},
+        max_job_retries=1,
+        job_retry_delay=timedelta(minutes=10),
+    )
+    run = _claimed_run(fresh_db, automation)
+    run_id = run.id
+    calls = _fail_once(monkeypatch, MockIngestionGenerator)
+    queue = app.queues["ingestion"]
+
+    job_id = run_automation(automation, automation_run=run)["job_id"]
+    work_on_rq(queue)
+
+    run = fresh_db.session.get(AutomationRun, run_id)
+    assert (run.execution_state, run.job_intents[0].status) == ("running", "failed")
+
+    retry_failed_automation_jobs(now + timedelta(minutes=9))
+    assert queue.job_ids == [], "the retry waits for its delay"
+
+    retry_failed_automation_jobs(now + timedelta(minutes=10))
+    assert queue.job_ids == [job_id], "the same job is queued again"
+    work_on_rq(queue)
+
+    fresh_db.session.expire_all()
+    run = fresh_db.session.get(AutomationRun, run_id)
+    assert run.execution_state == "succeeded"
+    assert [(intent.rq_job_id, intent.retry_count) for intent in run.job_intents] == [
+        (job_id, 1)
+    ]
+    assert calls == [{"value": 3}, {"value": 3}]
+    assert len(fresh_db.session.scalars(select(TimedBelief)).all()) == 1
+
+
+def test_a_plugin_type_does_not_retry_unless_it_declares_that_safe(
+    fresh_db, app, ingestion_plugin, ingestion_assets, monkeypatch
+):
+    """A job that may do harm when run twice is left failed, and its automation cannot ask for retries.
+
+    That also goes for an automation that set them while an earlier version of its plugin still declared them safe.
+    """
+    from flexmeasures.data.models.automations import AutomationRun
+
+    root, sensors = ingestion_assets
+    automation = make_automation(
+        fresh_db, root, sensors[0], parameters={"value": 3}, max_job_retries=1
+    )
+    app.automation_handlers["mock-ingestion"] = replace(
+        app.automation_handlers["mock-ingestion"], safe_to_retry=False
+    )
+
+    with pytest.raises(ValidationError) as exc_info:
+        make_automation(
+            fresh_db, root, sensors[0], parameters={"value": 3}, max_job_retries=1
+        )
+    assert "does not declare its jobs safe to retry" in str(exc_info.value.messages)
+    fresh_db.session.rollback()
+
+    run = _claimed_run(fresh_db, automation)
+    run_id = run.id
+    _fail_once(monkeypatch, MockIngestionGenerator)
+    job_id = run_automation(automation, automation_run=run)["job_id"]
+    work_on_rq(
+        app.queues["ingestion"], job=Job.fetch(job_id, connection=app.redis_connection)
+    )
+    run = fresh_db.session.get(AutomationRun, run_id)
+    assert run.execution_state == "failed"
+    assert run.job_intents[0].retry_due_at is None
+
+
 def test_a_job_that_ended_before_its_run_recorded_it_is_caught_up_on(
     fresh_db, app, ingestion_plugin, ingestion_assets, monkeypatch
 ):

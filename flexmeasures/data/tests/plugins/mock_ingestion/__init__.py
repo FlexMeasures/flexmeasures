@@ -61,5 +61,7 @@ __automation_types__ = [
         generator_class=MockIngestionGenerator,
         queue="ingestion",
         result_noun="measurement",
+        # Fetching the same measurements twice does no harm, so a failed job may be run again.
+        safe_to_retry=True,
     )
 ]
