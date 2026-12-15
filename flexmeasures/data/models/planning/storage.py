@@ -4397,6 +4397,10 @@ class StorageScheduler(MetaStorageScheduler):
             ]
         )
 
+        # Breaches of a hard site capacity this close count as equal: float noise, far below the tolerance,
+        # so that a device leaves a mode right where it starts to cross a hard capacity, rather than up to a tolerance past it.
+        breach_noise = 1e-9 * max(1.0, power_scale)
+
         def options_many(
             deviations: np.ndarray,
         ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -4404,7 +4408,7 @@ class StorageScheduler(MetaStorageScheduler):
 
             The best power crosses a hard site capacity least; among those, the cost is convex and piecewise linear in the device's power,
             so its minimum within a range lies at a range end, at a kink, at a hard capacity, or (where it is flat) nearest the plan.
-            Costs within their rounding errors of each other count as equal (see `ties_within_error`), and so do breaches within the tolerance.
+            Costs within their rounding errors of each other count as equal (see `ties_within_error`), and so do breaches within float noise of each other.
             """
             x = np.asarray(deviations, dtype=float)[:, None] + offset
             costs = np.empty((x.shape[0], len(keys)))
@@ -4476,7 +4480,7 @@ class StorageScheduler(MetaStorageScheduler):
                 tie = np.abs(power - p)
                 breach = hard_breach(connection, c)
                 least = np.min(breach, axis=1, keepdims=True)
-                cost = np.where(breach <= least + tolerance, cost, np.inf)
+                cost = np.where(breach <= least + breach_noise, cost, np.inf)
                 j = ties_within_error(cost, error, tie)
                 costs[:, key] = cost[rows, j]
                 ties[:, key] = tie[rows, j]
@@ -4511,7 +4515,7 @@ class StorageScheduler(MetaStorageScheduler):
         ) -> np.ndarray:
             """Per deviation, among the keys that cross a hard site capacity least, the one with the lowest cost, and among costs within their rounding errors of it the lowest tie-break (the first on a tie)."""
             least = np.min(breaches, axis=1, keepdims=True)
-            costs = np.where(breaches <= least + tolerance, costs, np.inf)
+            costs = np.where(breaches <= least + breach_noise, costs, np.inf)
             return ties_within_error(costs, errors, ties)
 
         # Deviations where a range's best power or cost changes slope: where one of its edges, or the plan, puts the connection on a kink.
@@ -4538,8 +4542,10 @@ class StorageScheduler(MetaStorageScheduler):
         # Between candidates every range's power and cost are linear in the deviation, so where two ranges' costs cross, the choice flips.
         span = max(1.0, candidates[-1] - candidates[0])
         grid = [candidates[0] - span] + candidates + [candidates[-1] + span]
+        # Deviations within the tolerance of each other count as one, so the stretches between them leave no gaps.
+        grid = StorageScheduler._merge_close(grid, tolerance)
         points = set(grid)
-        intervals = [(d0, d1) for d0, d1 in zip(grid, grid[1:]) if d1 - d0 > tolerance]
+        intervals = list(zip(grid, grid[1:]))
         if intervals and len(keys) > 1:
             starts = np.array([d0 for d0, _ in intervals])
             ends = np.array([d1 for _, d1 in intervals])
@@ -4565,11 +4571,9 @@ class StorageScheduler(MetaStorageScheduler):
                                     / (f0[crossing] - f1[crossing])
                                 ).tolist()
                             )
-        points = sorted(points)
+        points = StorageScheduler._merge_close(sorted(points), tolerance)
 
-        segments = [
-            (d0, d1) for d0, d1 in zip(points, points[1:]) if d1 - d0 > tolerance
-        ]
+        segments = list(zip(points, points[1:]))
         lefts = np.array([d0 for d0, _ in segments])
         rights = np.array([d1 for _, d1 in segments])
         widths = rights - lefts
@@ -4619,12 +4623,10 @@ class StorageScheduler(MetaStorageScheduler):
         powers: list[float] = []
         for k, (d0, d1) in enumerate(segments):
             p0, p1 = float(first_powers[k]), float(last_powers[k])
-            if deviations and abs(deviations[-1] - d0) <= tolerance:
-                # The same point, up to float noise: a jump must repeat its deviation exactly, or a client sees a segment through the hole.
-                d0 = deviations[-1]
-                if abs(powers[-1] - p0) <= tolerance:
-                    deviations.pop()
-                    powers.pop()
+            # Each segment starts exactly where the one before it ends (see `_merge_close`), so where their powers differ, the curve repeats that deviation: a jump.
+            if deviations and abs(powers[-1] - p0) <= tolerance:
+                deviations.pop()
+                powers.pop()
             deviations += [d0, d1]
             powers += [p0, p1]
         # Drop interior points on a straight line, and the flat stretches beyond the ends.
@@ -4739,6 +4741,22 @@ class StorageScheduler(MetaStorageScheduler):
                 raise TypeError(
                     f"A later device's plan and values of energy must be numbers: {device}."
                 )
+
+    @staticmethod
+    def _merge_close(values: list[float], tolerance: float) -> list[float]:
+        """Sorted ``values`` without those within the tolerance of the one kept before them, keeping zero where it is among them.
+
+        Dropping each stretch no longer than the tolerance instead would leave a gap wherever several such stretches follow each other,
+        and the curve would bridge that gap with a sloped segment (through a hole between ranges, at a jump).
+        """
+        kept: list[float] = []
+        for value in values:
+            if kept and value - kept[-1] <= tolerance:
+                if value == 0.0:
+                    kept[-1] = value
+                continue
+            kept.append(value)
+        return kept
 
     @staticmethod
     def _kink_deviations(
