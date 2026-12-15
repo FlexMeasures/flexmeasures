@@ -71,6 +71,7 @@ Infrastructure / Support
 
 Bugfixes
 -----------
+* A scheduling job whose solver needs longer than the job's timeout now gets the best schedule the solver found in time, rather than having its worker killed (failing with "Work-horse terminated unexpectedly"): HiGHS stops a margin before the job times out (10% of the timeout, at least 10 seconds), whatever time limit is configured, and the job fails clearly if no feasible schedule was found by then [see `PR #3028 <https://www.github.com/FlexMeasures/flexmeasures/pull/3028>`_]
 * A storage device pinned at zero power throughout a schedule, such as a charge point without a car (its power capacity, or both its consumption and production capacity, at zero), is scheduled without a recent state-of-charge reading, rather than failing the schedule; it gets no state-of-charge constraints, as its stock cannot change [see `PR #2973 <https://www.github.com/FlexMeasures/flexmeasures/pull/2973>`_]
 * KPI cards now say when some selected days have no results and that their values use only days where the project was run [see `PR #2824 <https://www.github.com/FlexMeasures/flexmeasures/pull/2824>`_]
 * In the Charge Points chart, a Power flow by type graph now shows only the charge points power also when its title starts with a lowercase letter [see `PR #2803 <https://www.github.com/FlexMeasures/flexmeasures/pull/2803>`_]

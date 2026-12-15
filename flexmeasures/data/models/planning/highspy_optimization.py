@@ -34,6 +34,7 @@ from flexmeasures.data.models.planning import (
     FlowCommitment,
     StockCommitment,
 )
+from flexmeasures.data.models.planning.exceptions import SolverTimeLimitException
 from flexmeasures.data.models.planning.scheduling_problem import (
     aggregate_commodity_costs,
     aggregate_subcommitment_costs,
@@ -730,6 +731,10 @@ def device_scheduler_highspy(  # noqa C901
     )
 
     solution = h.getSolution()
+    if status == highspy.HighsModelStatus.kTimeLimit and not solution.value_valid:
+        raise SolverTimeLimitException(
+            "HiGHS reached its time limit before it found any feasible schedule."
+        )
     if solution.value_valid:
         col_value = np.asarray(solution.col_value)
     else:

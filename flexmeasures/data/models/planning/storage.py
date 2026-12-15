@@ -6979,6 +6979,10 @@ class StorageScheduler(MetaStorageScheduler):
         )
         if "infeasible" in (tc := scheduler_results.solver.termination_condition):
             raise InfeasibleProblemException(tc)
+        if tc == "maxTimeLimit":
+            current_app.logger.warning(
+                "The solver reached its time limit, so the schedule is the best one it found in time, which it did not prove optimal."
+            )
         device_constraints = self._apply_stock_delta_slack(
             device_constraints,
             model,

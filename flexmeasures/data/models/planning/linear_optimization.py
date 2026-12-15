@@ -14,6 +14,7 @@ from flexmeasures.data.models.planning import (
     FlowCommitment,
     StockCommitment,
 )
+from flexmeasures.data.models.planning.exceptions import SolverTimeLimitException
 from flexmeasures.data.models.planning.utils import (
     solver_output_kept_off_our_log_handlers,
 )
@@ -842,6 +843,10 @@ def device_scheduler(  # noqa C901
     # load the results only if a feasible solution has been found
     if len(results.solution) > 0:
         model.solutions.load_from(results)
+    elif str(results.solver.termination_condition) == "maxTimeLimit":
+        raise SolverTimeLimitException(
+            f"{solver_name} reached its time limit before it found any feasible schedule."
+        )
 
     planned_costs = value(model.costs)
     subcommitment_costs = {g: value(cost) for g, cost in model.commitment_costs.items()}
