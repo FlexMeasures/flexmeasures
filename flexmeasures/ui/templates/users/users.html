@@ -5,8 +5,13 @@
 {% from "includes/listing.html" import listing_header, listing_search, listing_switch %}
 
 <div class="fm-listing">
-  {#- Users are created from their organisation's page, so this listing has no main action. -#}
-  {{ listing_header("Users", "usersCount") }}
+  {{ listing_header(
+       "Users",
+       "usersCount",
+       action_url="#" if accounts_to_create_users_in else None,
+       action_label="Create user",
+       action_modal="#createUserModal",
+  ) }}
   <div class="fm-listing-card">
     <div class="fm-listing-toolbar">
       {{ listing_search("usersSearch", "Search by name or email") }}
@@ -19,6 +24,11 @@
     </div>
   </div>
 </div>
+
+{% if accounts_to_create_users_in %}
+{% from "includes/create_user_modal.html" import create_user_modal %}
+{{ create_user_modal(accounts_to_create_users_in) }}
+{% endif %}
 
 <script type="module">
   import { escapeHtml } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";

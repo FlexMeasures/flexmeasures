@@ -2,14 +2,15 @@
     The table itself is filled by initListingTable in static/js/listing-table.js. -#}
 
 {#- The page title, the number of records below it, and the page's main action on the right. -#}
-{% macro listing_header(title, count_id, action_url=None, action_label=None) %}
+{#- With action_modal, the action opens that modal rather than following action_url. -#}
+{% macro listing_header(title, count_id, action_url=None, action_label=None, action_modal=None) %}
 <div class="fm-listing-header">
   <div>
     <h2 class="fm-listing-title">{{ title }}</h2>
     <div class="fm-listing-count" id="{{ count_id }}" aria-live="polite">&nbsp;</div>
   </div>
   {% if action_url %}
-  <a class="fm-listing-action" href="{{ action_url }}">
+  <a class="fm-listing-action" href="{{ action_url }}"{% if action_modal %} role="button" data-bs-toggle="modal" data-bs-target="{{ action_modal }}"{% endif %}>
     <i class="fa fa-plus" aria-hidden="true"></i>
     <span>{{ action_label }}</span>
   </a>
