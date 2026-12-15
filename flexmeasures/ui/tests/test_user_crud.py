@@ -1,7 +1,9 @@
 import re
+from types import SimpleNamespace
 
 import pytest
-from flask import url_for
+from flask import render_template_string, url_for
+from flask_login import current_user
 
 from flexmeasures.data.services.users import find_user_by_email
 
@@ -61,13 +63,66 @@ def test_user_list_offers_to_create_users_where_allowed(
         assert not offered
         return
     assert b'data-bs-target="#createUserModal"' in user_index.data
-    names = re.findall(rb"<option value=\"\d+\">([^<]*)</option>", offered[0])
+    names = re.findall(rb"<option value=\"\d+\"[^>]*>([^<]*)</option>", offered[0])
     names = [name.decode() for name in names]
     if expected_organisations is None:
         assert len(names) > 1
         assert names == sorted(names, key=str.lower)
     else:
         assert names == expected_organisations
+
+
+def organisation_select(page_data: bytes) -> bytes:
+    select = re.search(
+        rb'<select class="form-select" id="createUserAccount".*?</select>',
+        page_data,
+        re.S,
+    )
+    assert select is not None, "no organisation select in the create-user modal"
+    return select.group(0)
+
+
+def test_user_list_preselects_own_organisation(client, as_admin):
+    """An admin creating a user from the user listing starts with their own organisation, and may choose another."""
+    select = organisation_select(client.get(url_for("UserCrudUI:index")).data)
+    selected = re.findall(rb'<option value="\d+" selected>([^<]*)</option>', select)
+    assert selected == [current_user.account.name.encode()]
+    assert b" disabled" not in select.split(b">")[0]
+    assert b"Choose an organisation" not in select
+
+
+def test_user_list_fixes_a_consultants_only_client(client, as_consultant):
+    """A consultant who may manage users of one client organisation only gets that one, fixed."""
+    select = organisation_select(client.get(url_for("UserCrudUI:index")).data)
+    assert b" disabled" in select.split(b">")[0]
+    assert re.findall(rb'<option value="\d+"[^>]*>([^<]*)</option>', select) == [
+        b"Test ConsultancyClient Account"
+    ]
+
+
+@pytest.mark.parametrize(
+    "preselected_account_id, expect_choice", [(None, True), (99, True), (2, False)]
+)
+def test_create_user_modal_asks_to_choose_unless_it_can_preselect(
+    app, preselected_account_id, expect_choice
+):
+    """With several organisations and none of them preselected (such as for a consultant, who may not create users in their own), the modal asks to choose one."""
+    accounts = [
+        SimpleNamespace(id=1, name="Client A"),
+        SimpleNamespace(id=2, name="Own"),
+    ]
+    with app.test_request_context():
+        html = render_template_string(
+            '{% from "includes/create_user_modal.html" import create_user_modal %}'
+            "{{ create_user_modal(accounts, preselected_account_id=preselected_account_id) }}",
+            accounts=accounts,
+            preselected_account_id=preselected_account_id,
+        ).encode()
+    select = organisation_select(html)
+    assert (
+        b'<option value="" selected disabled>Choose an organisation</option>' in select
+    ) == expect_choice
+    assert (b'<option value="2" selected>Own</option>' in select) != expect_choice
 
 
 def test_user_page_as_nonadmin_from_other_account(client, as_prosumer_user1):
