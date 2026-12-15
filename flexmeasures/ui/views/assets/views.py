@@ -101,6 +101,23 @@ def _account_and_parent_for_new_asset(
     return account, parent_asset, None
 
 
+def child_asset_row(asset: GenericAsset) -> dict:
+    """An asset as the asset listings get it from the API, with the fields they show."""
+    return {
+        "id": asset.id,
+        "name": asset.name,
+        "generic_asset_type": {"name": asset.generic_asset_type.name},
+        "owner": (
+            {"id": asset.owner.id, "name": asset.owner.name}
+            if asset.owner is not None
+            else None
+        ),
+        "latitude": asset.latitude,
+        "longitude": asset.longitude,
+        "sensors": [sensor.id for sensor in asset.sensors],
+    }
+
+
 class AssetCrudUI(FlaskView):
     """
     These views help us offer a Jinja2-based UI.
@@ -626,6 +643,8 @@ class AssetCrudUI(FlaskView):
         return render_flexmeasures_template(
             "assets/asset_properties.html",
             asset=asset,
+            child_asset_rows=[child_asset_row(child) for child in asset.child_assets],
+            asset_type_icons=asset_type_icons(),
             account_assets=account_assets,
             other_organisation_parent=other_organisation_parent,
             site_asset=site_asset,

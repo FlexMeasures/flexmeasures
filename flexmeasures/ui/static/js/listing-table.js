@@ -186,3 +186,52 @@ export function initListingTable({ table, endpoint, columns, mapRow, extraParams
   }
   return api;
 }
+
+/**
+ * Turn a table into a listing of rows the page already holds, searched and sorted in the browser.
+ *
+ * @param {object} options
+ * @param {string} options.table   Selector of the table element.
+ * @param {Array}  options.rows    The rows, as mapRow of initListingTable would make them.
+ * @param {Array}  options.columns DataTables columns.
+ * @param {{one: string, many: string}} options.noun What a record is called, for the count and empty states.
+ * @param {string} [options.search] Selector of the search box.
+ * @param {string} [options.count]  Selector of the element that shows the number of records.
+ * @param {Array}  [options.order]  Initial order, by default by the first column.
+ * @returns The DataTables API of the table.
+ */
+export function initLocalListingTable({ table, rows, columns, noun, search, count, order = [[0, "asc"]] }) {
+  const api = $(table).DataTable({
+    data: rows,
+    order: order,
+    columns: columns,
+    autoWidth: false,
+    dom: 'rt<"fm-listing-footer"<"fm-listing-length"l><"fm-listing-info"i><"fm-listing-pages"p>>',
+    lengthMenu: [[10, 25, 50, 100], [10, 25, 50, 100]],
+    language: {
+      lengthMenu: "Rows per page _MENU_",
+      info: "_START_–_END_ of _TOTAL_",
+      infoEmpty: "",
+      infoFiltered: "",
+      zeroRecords: `No ${noun.many} match your search`,
+      emptyTable: `No ${noun.many} yet`,
+      paginate: { previous: "‹", next: "›" },
+    },
+    createdRow: function (row) {
+      row.classList.add("fm-listing-row");
+    },
+  });
+  const showCount = () => {
+    if (count) $(count).text(countText(api.rows({ search: "applied" }).count(), rows.length, noun));
+  };
+  api.on("draw", showCount);
+  showCount();
+  if (search) {
+    const $search = $(search);
+    $search.val(api.search());
+    $search.on("input", function () {
+      api.search(this.value).draw();
+    });
+  }
+  return api;
+}

@@ -225,84 +225,40 @@
                 </div>
             </div>
 
-            <div class="sensors-asset card">
-                <div class="d-flex justify-content-between align-items-center">
-                    <h3>All sensors for {{ asset.name }}</h3>
-
-                    {% if user_can_create_children %}
-                    <a href="/assets/{{asset.id}}/sensors/new"
-                        class="btn bg-primary-custom text-decoration-none text-light nav-button">
-                        Create sensor
-                    </a>
-                    {% endif %}
-                </div>
-                <div class="table-responsive">
-                    <table class="table table-striped paginate nav-on-click" title="View data" id="sensorsTable">
-                    </table>
+            {% from "includes/listing.html" import listing_header, listing_search %}
+            <div class="fm-listing fm-listing-embedded">
+                {{ listing_header(
+                     "Sensors",
+                     "sensorsCount",
+                     action_url="/assets/" ~ asset.id ~ "/sensors/new" if user_can_create_children else None,
+                     action_label="Create sensor",
+                     heading_level=3,
+                ) }}
+                <div class="fm-listing-card">
+                    <div class="fm-listing-toolbar">
+                        {{ listing_search("sensorsSearch", "Search by name or ID") }}
+                    </div>
+                    <div class="table-responsive">
+                        <table class="table nav-on-click" title="View this sensor's data" id="sensorsTable"></table>
+                    </div>
                 </div>
             </div>
 
-            <div class="sensors-asset card">
-                <div class="d-flex justify-content-between align-items-center">
-                    <h3>All child assets for {{ asset.name }} </h3>
-                    {% if user_can_create_assets %}
-                    <a href="/assets/new?parent_asset_id={{asset.id}}"
-                        class="btn bg-primary-custom text-decoration-none text-light nav-button" style="float:right;">
-                        Create asset
-                    </a>
-                    {% endif %}
-                </div>
-                <div class="table-responsive">
-                    <table class="table table-striped paginate nav-on-click w-100 mx-auto" title="View this asset">
-                        <thead>
-                            <tr>
-                                <th><i class="left-icon">Name</i></th>
-                                <th>Location</th>
-                                <th>Asset ID</th>
-                                <th>Account</th>
-                                <th>Sensors</th>
-                                <th class="d-none">URL</th>
-                                <th class="no-sort"></th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            {% for child in asset.child_assets %}
-                            <tr>
-                                <td>
-                                    <i class="{{ child.generic_asset_type.name | asset_icon }} left-icon">{{ child.name
-                                        }}</i>
-                                </td>
-                                <td>
-                                    {% if child.latitude and child.longitude %}
-                                    LAT: {{ "{:,.4f}".format( child.latitude ) }} LONG:
-                                    {{ "{:,.4f}".format( child.longitude ) }}
-                                    {% endif %}
-                                </td>
-                                <td>
-                                    {{ child.id }}
-                                </td>
-                                <td>
-                                    {% if child.owner %}
-                                    {{ child.owner.name }}
-                                    {% else %}
-                                    PUBLIC
-                                    {% endif %}
-                                </td>
-                                <td>
-                                    {{ child.sensors | length }}
-                                </td>
-                                <td class="d-none">
-                                    /assets/{{ child.id }}
-                                </td>
-                                <td>
-                                    <a href="/assets/{{ child.id }}/status">
-                                        <button type="button" class="btn">Status</button>
-                                    </a>
-                                </td>
-                            </tr>
-                            {% endfor %}
-                        </tbody>
-                    </table>
+            <div class="fm-listing fm-listing-embedded">
+                {{ listing_header(
+                     "Child assets",
+                     "childAssetsCount",
+                     action_url="/assets/new?parent_asset_id=" ~ asset.id if user_can_create_assets else None,
+                     action_label="Create asset",
+                     heading_level=3,
+                ) }}
+                <div class="fm-listing-card">
+                    <div class="fm-listing-toolbar">
+                        {{ listing_search("childAssetsSearch", "Search by name or type") }}
+                    </div>
+                    <div class="table-responsive">
+                        <table class="table nav-on-click" title="View this asset" id="childAssetsTable"></table>
+                    </div>
                 </div>
             </div>
         </div>
@@ -1450,102 +1406,46 @@
         });
     </script>
 
-    <script>
-        function Sensor(
-            id,
-            name,
-            unit,
-            resolution,
-            active
-        ) {
-            this.id = id;
-            this.name = name;
-            this.unit = unit === '' ? '<span title="A sensor recording numbers rather than physical or economical quantities.">dimensionless</span>' : unit;
-            this.resolution = humanizeIsoDuration(resolution);
-            this.url = `/sensors/${id}`;
-        }
+    <script type="module">
+        import { escapeHtml } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
+        import { initListingTable, initLocalListingTable } from "{{ url_for('flexmeasures_ui.static', filename='js/listing-table.js') }}?v={{ flexmeasures_version }}";
+        import { assetColumns, assetRow } from "{{ url_for('flexmeasures_ui.static', filename='js/listings.js') }}?v={{ flexmeasures_version }}";
 
-        $(document).ready(function () {
-            let unit = "";
-            // Initialize the DataTable
-            const table = $("#sensorsTable").dataTable({
-                order: [[0, "asc"]],
-                pageLength: 5,
-                lengthMenu: [5, 10, 25, 50, 75, 100],
-                serverSide: true,
-                // make the table row vertically aligned with header
-                columns: [
-                    { data: "id", title: "ID", orderable: true },
-                    { data: "name", title: "Name", orderable: true },
-                    { data: "unit", title: "Unit", orderable: false },
-                    { data: "resolution", title: "Resolution", orderable: true },
-                    { data: "url", title: "URL", className: "d-none" },
-                ],
+        initListingTable({
+            table: "#sensorsTable",
+            endpoint: "/api/v3_0/assets/{{ asset.id }}/sensors",
+            noun: { one: "sensor", many: "sensors" },
+            search: "#sensorsSearch",
+            count: "#sensorsCount",
+            columns: [
+                { data: "id", name: "id", title: "ID", className: "fm-id" },
+                { data: "name", name: "name", title: "Sensor" },
+                { data: "unit", title: "Unit", orderable: false },
+                { data: "resolution", name: "resolution", title: "Resolution" },
+                { data: "url", title: "URL", className: "d-none", orderable: false },
+            ],
+            // Sensor names and units are user-defined, and DataTables inserts cells as HTML, so the cells escape them.
+            mapRow: (sensor) => ({
+                id: sensor.id,
+                name: `<span class="fm-name">${escapeHtml(sensor.name)}</span>`,
+                unit: sensor.unit === ""
+                    ? '<span class="fm-muted" title="A sensor recording numbers rather than physical or economical quantities.">dimensionless</span>'
+                    : `<span class="fm-badge">${escapeHtml(sensor.unit)}</span>`,
+                resolution: escapeHtml(humanizeIsoDuration(sensor.event_resolution)),
+                url: `/sensors/${Number(sensor.id)}`,
+            }),
+        });
 
-                ajax: function (data, callback, settings) {
-                    const basePath = window.location.origin;
-                    let filter = data["search"]["value"];
-                    let orderColumnIndex = data["order"][0]["column"]
-                    let orderDirection = data["order"][0]["dir"];
-                    let orderColumnName = data["columns"][orderColumnIndex]["data"];
-
-                    let url = `${basePath}/api/v3_0/assets/{{asset.id}}/sensors?page=${data["start"] / data["length"] + 1
-                        }&per_page=${data["length"]}`;
-
-                    if (orderColumnName) {
-                        url = `${url}&sort_by=${orderColumnName}&sort_dir=${orderDirection}`;
-                    }
-
-                    if (filter.length > 0) {
-                        url = `${url}&filter=${encodeURIComponent(filter)}`;
-                    }
-
-                    if (unit !== "") {
-                        url = `${url}&unit=${unit}`;
-                    }
-
-
-
-                    $.ajax({
-                        type: "get",
-                        url: url,
-                        success: function (response, text) {
-                            let clean_response = [];
-                            response["data"].forEach((element) =>
-                                clean_response.push(
-                                    new Sensor(
-                                        element["id"],
-                                        element["name"],
-                                        element["unit"],
-                                        element["event_resolution"],
-                                        element["active"]
-                                    )
-                                )
-                            );
-
-                            callback({
-                                data: clean_response,
-                                recordsTotal: response["num-records"],
-                                recordsFiltered: response["filtered-records"],
-                            });
-                        },
-                        error: function (request, status, error) {
-                            showToast(error, "error");
-                        },
-                    });
-                },
-            });
-
-
-            // Event listener for the select box
-            $("#unitFilterOptions").change(function () {
-                unit = this.value;
-                table.api().ajax.reload();
-            });
+        initLocalListingTable({
+            table: "#childAssetsTable",
+            rows: {{ child_asset_rows | tojson }}.map((child) => assetRow(child, {{ asset_type_icons | tojson }})),
+            columns: assetColumns(),
+            noun: { one: "child asset", many: "child assets" },
+            search: "#childAssetsSearch",
+            count: "#childAssetsCount",
         });
     </script>
 
-    {% block paginate_tables_script %} {{ super() }} {% endblock %}
 
     {% if user_can_update_asset %}
     {% from "_macros.html" import json_attributes_editor_modal %}
