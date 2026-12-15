@@ -179,6 +179,26 @@ def test_kinks_within_a_few_tolerances_of_the_plan_leave_no_segment_through_a_ho
     assert_no_segment_in_a_hole(curve, ranges)
 
 
+@pytest.mark.parametrize("p", [0.0014, 0.005, 0.008])
+def test_a_charger_holding_a_relaxed_soc_minimum_jumps_to_idle_below_a_hard_site_capacity(
+    p,
+):
+    """A two-way charger plans to charge, and charging less would breach a relaxed SoC minimum, so it values its planned energy far above the price.
+
+    As the site's consumption rises towards a hard site capacity, the charger gives way down to its minimum charging power, then jumps to idle and on to its minimum discharging power.
+    The costs of its ranges cross within a few tolerances of other breakpoints there, and those breakpoints count as one, so each jump stays a jump.
+    """
+    tolerance = 1e-6
+    ranges = [(-0.0054, -0.0014), (0.0, 0.0), (0.0014, 0.01)]
+    kinks = [(0.01725, HARD, 1), (-0.01725, HARD, -1)]
+    curve = StorageScheduler._response_curve(
+        ranges, p, p, kinks, tolerance, energy_value=(11.15, 11.15, 10.0, 5e5)
+    )
+    assert_no_segment_in_a_hole(curve, ranges)
+    # Once the uncontrolled consumption fills the site capacity, the charger discharges.
+    assert evaluate(curve, 0.01725 + 0.001) < 0
+
+
 @pytest.mark.parametrize(
     "site_power_capacity, flex_context_extra",
     [("12 kW", {}), ("100 kW", {"site-production-capacity": "12 kW"})],
