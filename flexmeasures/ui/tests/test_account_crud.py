@@ -1,4 +1,5 @@
 import re
+from datetime import datetime, timezone
 
 import pytest
 
@@ -387,12 +388,18 @@ def test_account_audit_log_shows_acting_user_name_and_id(db, client, as_admin):
     )
 
     assert audit_log_page.status_code == 200
-    assert b"Acting User" in audit_log_page.data
-    assert f"{user.username} (Id: {user.id})".encode() in audit_log_page.data
-    assert (
-        f'data-event-datetime="{audit_log.event_datetime.isoformat()}"'.encode()
-        in audit_log_page.data
-    )
+    assert b"<th>By</th>" in audit_log_page.data
+    assert f"{user.username} (ID {user.id})".encode() in audit_log_page.data
+    # The time is stored in UTC without a timezone, and the page gives it with the user's offset.
+    shown = [
+        datetime.fromisoformat(value.decode())
+        for value in re.findall(rb'data-event-datetime="([^"]+)"', audit_log_page.data)
+    ]
+    assert shown and all(time.tzinfo is not None for time in shown)
+    stored = audit_log.event_datetime
+    if stored.tzinfo is None:
+        stored = stored.replace(tzinfo=timezone.utc)
+    assert stored in shown
     assert re.search(
         rb'<span class="audit-log-datetime"[^>]*>[^<\s][^<]*</span>',
         audit_log_page.data,
