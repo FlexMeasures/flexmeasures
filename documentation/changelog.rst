@@ -16,6 +16,7 @@ Infrastructure / Support
 
 Bugfixes
 -----------
+* A committed quantity far beyond the devices' flow limits, or a stock commitment on a storage with losses, no longer makes the scheduling problem infeasible under a non-convex cost curve. Should the bound on commitment deviations turn out too tight, which shows as an infeasible problem or a deviation at that bound, the scheduler solves again under a loose bound and logs an error [see `PR #2411 <https://www.github.com/FlexMeasures/flexmeasures/pull/2411>`_]
 
 
 v1.2.0 | December xx, 2026

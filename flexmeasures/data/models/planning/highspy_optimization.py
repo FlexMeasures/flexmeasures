@@ -38,8 +38,10 @@ from flexmeasures.data.models.planning.scheduling_problem import (
     aggregate_commodity_costs,
     aggregate_subcommitment_costs,
     header_price,
+    loss_coefficient_arrays,
     planned_power_per_device,
     prepare_scheduling_problem,
+    solve_under_commitment_big_ms,
     solver_options,
 )
 
@@ -123,38 +125,6 @@ class HighspyModel:
         self.stock_delta_slack = _IndexedVarView({})
 
 
-def _column(df: pd.DataFrame, name: str) -> np.ndarray:
-    """Return a DataFrame column as a float array (NaN featuring as np.nan)."""
-    return df[name].astype(float).to_numpy()
-
-
-def _column_or_default(df: pd.DataFrame, name: str, default: float) -> np.ndarray:
-    """Return a DataFrame column as a float array, with missing column or NaN values replaced by a default.
-
-    Mirrors e.g. ``device_efficiency`` in the Pyomo implementation
-    ("assume perfect efficiency if no efficiency information is available").
-    """
-    if name not in df.columns:
-        return np.full(len(df), float(default))
-    values = df[name].astype(float).to_numpy()
-    return np.where(np.isnan(values), float(default), values)
-
-
-def _loss_coefficient_arrays(efficiency: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Vectorized version of ``_loss_coefficients`` in the Pyomo implementation.
-
-    stock[j] = a[j] * stock[j-1] + b[j] * change[j]
-    """
-    if np.any((efficiency != 1) & (efficiency <= 0)):
-        # Mirror math.log raising on non-positive efficiencies
-        raise ValueError("math domain error")
-    a = efficiency.astype(float)
-    b = np.ones_like(a)
-    mask = a != 1
-    b[mask] = (a[mask] - 1) / np.log(a[mask])
-    return a, b
-
-
 class _RowBuilder:
     """Accumulates constraint rows (in CSR form) for a single HiGHS addRows call.
 
@@ -203,6 +173,11 @@ class _RowBuilder:
             np.array([index], dtype=np.int64),
             np.array([value], dtype=float),
         )
+
+    @property
+    def n_rows(self) -> int:
+        """The number of rows added (and kept) so far."""
+        return sum(len(lower) for lower in self._lower)
 
     def build(self):
         if not self._lower:
@@ -277,7 +252,9 @@ def device_scheduler_highspy(  # noqa C901
     device_group_lookup = problem.device_group_lookup
     convex_cost_curve = problem.convex_cost_curve
     merged_constituents = problem.merged_constituents
-    Md, Mc = problem.Md, problem.Mc
+    Md = problem.Md
+    # Only the commitment-sign constraints of a non-convex cost curve use Mc, so it is not derived otherwise.
+    Mc = None if convex_cost_curve else problem.Mc
     band_lookup = problem.band_lookup
     coupling_device_specs = problem.coupling_device_specs
     balance_group_specs = problem.balance_group_specs
@@ -291,45 +268,16 @@ def device_scheduler_highspy(  # noqa C901
     T = len(device_constraints[0].index)
     C = len(commitments)
 
-    stock_min = np.empty((D, T))  # device_min_select
-    stock_max = np.empty((D, T))  # device_max_select
-    deriv_min = np.empty((D, T))  # device_derivative_min_select
-    deriv_max = np.empty((D, T))  # device_derivative_max_select
-    eff = np.empty((D, T))  # device_efficiency
-    down_eff = np.empty((D, T))  # device_derivative_down_efficiency
-    up_eff = np.empty((D, T))  # device_derivative_up_efficiency
-    delta = np.empty((D, T))  # stock delta
-
-    with np.errstate(invalid="ignore"):
-        for d in range(D):
-            dc = device_constraints[d]
-            minv = _column(dc, "min")
-            maxv = _column(dc, "max")
-            eqv = _column(dc, "equals")
-            # make min <= equals <= max where equals is given (see Pyomo reference)
-            eq_hi = np.where(np.isnan(eqv), np.nan, np.fmax(eqv, minv))
-            eq_lo = np.where(np.isnan(eqv), np.nan, np.fmin(eqv, maxv))
-            stock_max[d] = np.where(
-                np.isnan(maxv) & np.isnan(eqv), infinity, np.fmin(maxv, eq_hi)
-            )
-            stock_min[d] = np.where(
-                np.isnan(minv) & np.isnan(eqv), -infinity, np.fmax(minv, eq_lo)
-            )
-
-            dminv = _column(dc, "derivative min")
-            dmaxv = _column(dc, "derivative max")
-            deqv = _column(dc, "derivative equals")
-            deriv_max[d] = np.where(
-                np.isnan(dmaxv) & np.isnan(deqv), infinity, np.fmin(dmaxv, deqv)
-            )
-            deriv_min[d] = np.where(
-                np.isnan(dminv) & np.isnan(deqv), -infinity, np.fmax(dminv, deqv)
-            )
-
-            eff[d] = _column_or_default(dc, "efficiency", 1)
-            down_eff[d] = _column_or_default(dc, "derivative down efficiency", 1)
-            up_eff[d] = _column_or_default(dc, "derivative up efficiency", 1)
-            delta[d] = _column(dc, "stock delta")
+    # Shared with the derivation of the commitments' big-Ms, so the two cannot disagree on a device's bounds.
+    bounds = problem.device_bounds
+    stock_min = bounds.stock_min  # device_min_select
+    stock_max = bounds.stock_max  # device_max_select
+    deriv_min = bounds.derivative_min  # device_derivative_min_select
+    deriv_max = bounds.derivative_max  # device_derivative_max_select
+    eff = bounds.efficiency  # device_efficiency
+    down_eff = bounds.derivative_down_efficiency  # device_derivative_down_efficiency
+    up_eff = bounds.derivative_up_efficiency  # device_derivative_up_efficiency
+    delta = bounds.stock_delta  # stock delta
 
     # ---------------------------------------------------------------
     # Column (variable) layout
@@ -427,7 +375,7 @@ def device_scheduler_highspy(  # noqa C901
         gi = group_index[g_key]
         devs = group_to_devices[g_key]
         d0 = devs[0]
-        a, b = _loss_coefficient_arrays(eff[d0])
+        a, b = loss_coefficient_arrays(eff[d0])
         delta_sum = delta[devs].sum(axis=0)
         init = _initial_stock_of(d0)
 
@@ -509,33 +457,36 @@ def device_scheduler_highspy(  # noqa C901
     )
 
     # ems_derivative_bounds: ems min <= sum of device flows <= ems max
-    for g, ems_df in enumerate(ems_constraints_list):
+    for g in range(len(ems_constraints_list)):
         devices = ems_constraint_device_groups[g]
         if not devices:
             continue
-        v_max = _column(ems_df, "derivative max")
-        v_min = _column(ems_df, "derivative min")
-        ems_max = np.where(np.isnan(v_max), infinity, v_max)
-        ems_min = np.where(np.isnan(v_min), -infinity, v_min)
+        ems_min, ems_max = problem.ems_bounds[g]
         js = np.arange(T)
         idx = np.column_stack([col_ems + int(d) * T + js for d in devices])
         rows.add_uniform_rows(ems_min, ems_max, idx, np.ones_like(idx, dtype=float))
 
     # commitment_up/down_derivative_sign (only for non-convex cost curves):
     # up deviation active only if sign points up, down deviation only if down
+    commitment_sign_rows = None
     if col_csign is not None and C > 0:
         cs = np.arange(C)
+        # Both families are kept in full (each row has a finite upper bound),
+        # so their row indices follow from the rows added so far.
+        commitment_sign_rows = rows.n_rows + cs
+        # up_dev - Mc * sign <= 0
         rows.add_uniform_rows(
             np.full(C, -infinity),
             np.zeros(C),
             np.column_stack([col_cup + cs, col_csign + cs]),
-            np.tile([1.0, -Mc], (C, 1)),
+            np.column_stack([np.ones(C), -Mc]),
         )
+        # -down_dev + Mc * sign <= Mc
         rows.add_uniform_rows(
             np.full(C, -infinity),
-            np.full(C, float(Mc)),
+            Mc,
             np.column_stack([col_cdown + cs, col_csign + cs]),
-            np.tile([-1.0, Mc], (C, 1)),
+            np.column_stack([-np.ones(C), Mc]),
         )
 
     # grouped_commitment_equalities:
@@ -713,29 +664,49 @@ def device_scheduler_highspy(  # noqa C901
     if nrow > 0:
         h.addRows(nrow, row_lower, row_upper, nnz, row_starts, a_index, a_value)
 
-    h.run()
+    def solve(new_Mc):
+        """Solve the model under these commitment big-Ms (see solve_under_commitment_big_ms)."""
+        if new_Mc is not None and new_Mc is not Mc and commitment_sign_rows is not None:
+            for c in range(C):
+                up_row = int(commitment_sign_rows[c])
+                down_row = up_row + C
+                # up_dev - Mc * sign <= 0
+                h.changeCoeff(up_row, col_csign + c, -float(new_Mc[c]))
+                # -down_dev + Mc * sign <= Mc
+                h.changeCoeff(down_row, col_csign + c, float(new_Mc[c]))
+                h.changeRowBounds(down_row, -infinity, float(new_Mc[c]))
 
-    status = h.getModelStatus()
-    termination_condition = {
-        highspy.HighsModelStatus.kOptimal: "optimal",
-        highspy.HighsModelStatus.kInfeasible: "infeasible",
-        highspy.HighsModelStatus.kUnboundedOrInfeasible: "infeasibleOrUnbounded",
-        highspy.HighsModelStatus.kUnbounded: "unbounded",
-        highspy.HighsModelStatus.kTimeLimit: "maxTimeLimit",
-        highspy.HighsModelStatus.kIterationLimit: "maxIterations",
-    }.get(status, str(status))
-    results = HighspySolverResults(
-        termination_condition,
-        "ok" if status == highspy.HighsModelStatus.kOptimal else "warning",
-    )
+        h.run()
 
-    solution = h.getSolution()
-    if solution.value_valid:
-        col_value = np.asarray(solution.col_value)
-    else:
-        # Mirror the Pyomo path: when no feasible solution was found, the
-        # variables keep their initial values (all zeros).
-        col_value = np.zeros(ncol)
+        status = h.getModelStatus()
+        termination_condition = {
+            highspy.HighsModelStatus.kOptimal: "optimal",
+            highspy.HighsModelStatus.kInfeasible: "infeasible",
+            highspy.HighsModelStatus.kUnboundedOrInfeasible: "infeasibleOrUnbounded",
+            highspy.HighsModelStatus.kUnbounded: "unbounded",
+            highspy.HighsModelStatus.kTimeLimit: "maxTimeLimit",
+            highspy.HighsModelStatus.kIterationLimit: "maxIterations",
+        }.get(status, str(status))
+        results = HighspySolverResults(
+            termination_condition,
+            "ok" if status == highspy.HighsModelStatus.kOptimal else "warning",
+        )
+
+        solution = h.getSolution()
+        if solution.value_valid:
+            col_value = np.asarray(solution.col_value)
+        else:
+            # Mirror the Pyomo path: when no feasible solution was found, the variables keep their initial values (all zeros).
+            col_value = np.zeros(ncol)
+        return (
+            termination_condition,
+            col_value[col_cup : col_cup + C],
+            col_value[col_cdown : col_cdown + C],
+            results,
+            col_value,
+        )
+
+    *_, results, col_value = solve_under_commitment_big_ms(problem, solve)
 
     # ---------------------------------------------------------------
     # Extract results (mirroring the Pyomo path's return contract)
