@@ -1497,7 +1497,7 @@
                     }
 
                     if (filter.length > 0) {
-                        url = `${url}&filter=${filter}`;
+                        url = `${url}&filter=${encodeURIComponent(filter)}`;
                     }
 
                     if (unit !== "") {

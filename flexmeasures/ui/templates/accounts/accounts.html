@@ -83,7 +83,7 @@
           }&per_page=${data["length"]}`; 
 
           if (filter.length > 0) {
-            url = `${url}&filter=${filter}`;
+            url = `${url}&filter=${encodeURIComponent(filter)}`;
           }
 
           const selectedRole = $("#accountRoleFilter").val();

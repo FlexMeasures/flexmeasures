@@ -654,7 +654,7 @@ $(document).ready(function () {
         let url = `${basePath}/api/v3_0/users?page=${data["start"] / data["length"] + 1}&per_page=${data["length"]}&include_inactive=${includeInactiveUsers}&account_id={{ account.id }}`;
 
         if (filter.length > 0) {
-            url = `${url}&filter=${filter}`;
+            url = `${url}&filter=${encodeURIComponent(filter)}`;
         }
 
         if (orderColumnName) {
@@ -778,7 +778,7 @@ $(document).ready(function () {
         }
 
         if (filter.length > 0) {
-          url = `${url}&filter=${filter}`;
+          url = `${url}&filter=${encodeURIComponent(filter)}`;
         }
 
         if (orderColumnName){
