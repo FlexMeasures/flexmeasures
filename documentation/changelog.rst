@@ -89,6 +89,7 @@ Bugfixes
 * ``flexmeasures add forecasts --source`` refuses a source that stores no forecaster, such as the source of a sum of forecasts, saying what it stores instead, rather than crashing [see `PR #2948 <https://www.github.com/FlexMeasures/flexmeasures/pull/2948>`_]
 * An ``AggregatorReporter`` input that sets a search criterion the reporter sets itself, such as ``event-starts-after``, ``prior`` or ``horizons-at-most``, is refused with a message saying what to set instead, rather than crashing [see `PR #2985 <https://www.github.com/FlexMeasures/flexmeasures/pull/2985>`_]
 * Pages for recovering a password or entering a two-factor login code show each message once, rather than twice, such as "Instructions to reset your password have been sent to ..." [see `PR #3020 <https://www.github.com/FlexMeasures/flexmeasures/pull/3020>`_]
+* The audit log no longer says a change to an organisation or an automation was made "via API" when it may have been made in the UI, which makes its changes through the API, too; it now says "via the API or UI" [see `PR #3024 <https://www.github.com/FlexMeasures/flexmeasures/pull/3024>`_]
 
 
 v1.1.4 | December 14, 2026
