@@ -4538,8 +4538,10 @@ class StorageScheduler(MetaStorageScheduler):
         # Between candidates every range's power and cost are linear in the deviation, so where two ranges' costs cross, the choice flips.
         span = max(1.0, candidates[-1] - candidates[0])
         grid = [candidates[0] - span] + candidates + [candidates[-1] + span]
+        # Deviations within the tolerance of each other count as one, so the stretches between them leave no gaps.
+        grid = StorageScheduler._merge_close(grid, tolerance)
         points = set(grid)
-        intervals = [(d0, d1) for d0, d1 in zip(grid, grid[1:]) if d1 - d0 > tolerance]
+        intervals = list(zip(grid, grid[1:]))
         if intervals and len(keys) > 1:
             starts = np.array([d0 for d0, _ in intervals])
             ends = np.array([d1 for _, d1 in intervals])
@@ -4565,11 +4567,9 @@ class StorageScheduler(MetaStorageScheduler):
                                     / (f0[crossing] - f1[crossing])
                                 ).tolist()
                             )
-        points = sorted(points)
+        points = StorageScheduler._merge_close(sorted(points), tolerance)
 
-        segments = [
-            (d0, d1) for d0, d1 in zip(points, points[1:]) if d1 - d0 > tolerance
-        ]
+        segments = list(zip(points, points[1:]))
         lefts = np.array([d0 for d0, _ in segments])
         rights = np.array([d1 for _, d1 in segments])
         widths = rights - lefts
@@ -4739,6 +4739,22 @@ class StorageScheduler(MetaStorageScheduler):
                 raise TypeError(
                     f"A later device's plan and values of energy must be numbers: {device}."
                 )
+
+    @staticmethod
+    def _merge_close(values: list[float], tolerance: float) -> list[float]:
+        """Sorted ``values`` without those within the tolerance of the one kept before them, keeping zero where it is among them.
+
+        Dropping each stretch no longer than the tolerance instead would leave a gap wherever several such stretches follow each other,
+        and the curve would bridge that gap with a sloped segment (through a hole between ranges, at a jump).
+        """
+        kept: list[float] = []
+        for value in values:
+            if kept and value - kept[-1] <= tolerance:
+                if value == 0.0:
+                    kept[-1] = value
+                continue
+            kept.append(value)
+        return kept
 
     @staticmethod
     def _kink_deviations(

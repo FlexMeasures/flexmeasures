@@ -154,6 +154,31 @@ def test_no_segment_runs_through_a_hole(seed):
     )
 
 
+@pytest.mark.parametrize("planned_connection_power", [-0.004, 0.002])
+def test_kinks_within_a_few_tolerances_of_the_plan_leave_no_segment_through_a_hole(
+    planned_connection_power,
+):
+    """Kinks a few tolerances either side of the planned connection power (say, breach-priced site capacities the plan reaches up to a rounding error) put several breakpoints within the tolerance of each other.
+
+    The curve counts those as one deviation, so the jump across the hole between idle and the minimum power each way stays a jump.
+    """
+    tolerance = 1e-6
+    ranges = [(-0.0054, -0.0014), (0.0, 0.0), (0.0014, 0.01)]
+    kinks = [
+        (planned_connection_power + 0.5 * tolerance, 1.0),
+        (planned_connection_power - 2 * tolerance, 1000.0),
+    ]
+    curve = StorageScheduler._response_curve(
+        ranges,
+        0.0,
+        planned_connection_power,
+        kinks,
+        tolerance,
+        energy_value=(0.25, 0.5, 0.1, 0.1),
+    )
+    assert_no_segment_in_a_hole(curve, ranges)
+
+
 @pytest.mark.parametrize(
     "site_power_capacity, flex_context_extra",
     [("12 kW", {}), ("100 kW", {"site-production-capacity": "12 kW"})],
