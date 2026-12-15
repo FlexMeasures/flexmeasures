@@ -5,6 +5,12 @@ API change log
 
 .. note:: The FlexMeasures API follows its own versioning scheme. This is also reflected in the URL (e.g. `/api/v3_0`), allowing developers to upgrade at their own pace.
 
+v3.0-39 | January xx, 2027
+""""""""""""""""""""""""""""
+
+- ``GET /api/v3_0/users`` accepts ``id`` as ``sort-by``, and lists users without a last login (or last seen) time last when sorting by it, in either direction. ``GET /api/v3_0/accounts`` sorted by ``assets`` or ``users`` follows that number alone, where each count used to be multiplied by the other. Both endpoints break ties by ID, so pages neither repeat nor skip records.
+- ``GET /api/v3_0/users``, ``GET /api/v3_0/users/<id>`` and the audit logs of users, accounts and assets (``GET /api/v3_0/users/<id>/auditlog``, ``GET /api/v3_0/accounts/<id>/auditlog`` and ``GET /api/v3_0/assets/<id>/auditlog``) return ``last_login_at``, ``last_seen_at`` and ``event_datetime`` timezone-aware, in the timezone of the requesting user, where they used to be naive (in UTC). [see `PR #3028 <https://www.github.com/FlexMeasures/flexmeasures/pull/3028>`_]
+
 v3.0-38 | December xx, 2026
 """"""""""""""""""""""""""""
 
