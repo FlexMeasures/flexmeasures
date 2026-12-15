@@ -89,6 +89,7 @@ Bugfixes
 * ``flexmeasures add forecasts --source`` refuses a source that stores no forecaster, such as the source of a sum of forecasts, saying what it stores instead, rather than crashing [see `PR #2948 <https://www.github.com/FlexMeasures/flexmeasures/pull/2948>`_]
 * An ``AggregatorReporter`` input that sets a search criterion the reporter sets itself, such as ``event-starts-after``, ``prior`` or ``horizons-at-most``, is refused with a message saying what to set instead, rather than crashing [see `PR #2985 <https://www.github.com/FlexMeasures/flexmeasures/pull/2985>`_]
 * Pages for recovering a password or entering a two-factor login code show each message once, rather than twice, such as "Instructions to reset your password have been sent to ..." [see `PR #3020 <https://www.github.com/FlexMeasures/flexmeasures/pull/3020>`_]
+* On asset pages, users whose menu has no *Assets* item, such as users without admin rights, see *My Account* highlighted, as their assets are reached through it [see `PR #3025 <https://www.github.com/FlexMeasures/flexmeasures/pull/3025>`_]
 
 
 v1.1.4 | December 14, 2026
