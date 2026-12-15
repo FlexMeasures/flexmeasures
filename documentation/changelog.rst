@@ -4,6 +4,20 @@ FlexMeasures Changelog
 **********************
 
 
+v1.3.0 | January xx, 2027
+============================
+
+New features
+-------------
+* The listings of organisations, assets and users share a modern look, with the main button in the same place on each, a search box next to the filters, avatars, asset type icons, roles in plain words and an ID column, and they sort correctly: organisations by their own number of assets or users, users by ID, and users who never logged in after those who did; login times show in the right timezone, and hovering over a user no longer says "View this asset" [see `PR #3024 <https://www.github.com/FlexMeasures/flexmeasures/pull/3024>`_]
+
+Infrastructure / Support
+-------------------------
+
+Bugfixes
+-----------
+
+
 v1.2.0 | December xx, 2026
 ============================
 

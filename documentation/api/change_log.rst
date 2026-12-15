@@ -5,6 +5,11 @@ API change log
 
 .. note:: The FlexMeasures API follows its own versioning scheme. This is also reflected in the URL (e.g. `/api/v3_0`), allowing developers to upgrade at their own pace.
 
+v3.0-39 | January xx, 2027
+""""""""""""""""""""""""""""
+
+- ``GET /api/v3_0/users`` accepts ``id`` as ``sort-by``, and lists users without a last login (or last seen) time last when sorting by it, in either direction. ``GET /api/v3_0/accounts`` sorted by ``assets`` or ``users`` follows that number alone, where each count used to be multiplied by the other. Both endpoints break ties by ID, so pages neither repeat nor skip records. [see `PR #3024 <https://www.github.com/FlexMeasures/flexmeasures/pull/3024>`_]
+
 v3.0-38 | December xx, 2026
 """"""""""""""""""""""""""""
 
