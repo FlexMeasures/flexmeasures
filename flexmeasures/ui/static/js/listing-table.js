@@ -73,7 +73,10 @@ export function parseApiTime(timestamp) {
 export function timeAgoHtml(timestamp) {
   const date = parseApiTime(timestamp);
   if (date === null) return '<span class="fm-muted">Never</span>';
-  const friendly = getHumanFriendlyDeltaOrTimeStr(date.toISOString(), { dateOnlyForOlder: true });
+  // flexmeasures.js is a classic script that a page (or a test) may not have loaded.
+  const friendly = typeof getHumanFriendlyDeltaOrTimeStr === "function"
+    ? getHumanFriendlyDeltaOrTimeStr(date.toISOString(), { dateOnlyForOlder: true })
+    : date.toLocaleString();
   return `<span title="${escapeHtml(date.toLocaleString())}">${escapeHtml(friendly)}</span>`;
 }
 

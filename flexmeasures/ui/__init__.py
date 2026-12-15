@@ -28,6 +28,7 @@ from flexmeasures.utils.time_utils import (
     localized_datetime_str,
     naturalized_datetime_str,
     to_utc_timestamp,
+    as_user_time_isoformat,
 )
 from flexmeasures.utils.app_utils import (
     parse_config_entry_by_account_roles,
@@ -297,6 +298,7 @@ def add_jinja_filters(app):
     app.jinja_env.filters["localized_datetime"] = localized_datetime_str
     app.jinja_env.filters["naturalized_datetime"] = naturalized_datetime_str
     app.jinja_env.filters["to_utc_timestamp"] = to_utc_timestamp
+    app.jinja_env.filters["user_time_isoformat"] = as_user_time_isoformat
     app.jinja_env.filters["naturalized_timedelta"] = naturaldelta
     app.jinja_env.filters["capitalize"] = capitalize
     app.jinja_env.filters["pluralize"] = pluralize
