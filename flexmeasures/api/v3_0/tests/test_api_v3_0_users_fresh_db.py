@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta
+
 import pytest
 from flask import url_for, request
 from flask_security import url_for_security
@@ -8,6 +10,7 @@ from flexmeasures.data.services.users import find_user_by_email
 from flexmeasures.data.models.audit_log import AuditLog
 from flexmeasures.data.models.user import Account, User, Role
 from flexmeasures.auth.policy import ACCOUNT_READER_ROLE
+from flexmeasures.utils.time_utils import server_now
 
 
 @pytest.mark.parametrize(
@@ -250,6 +253,41 @@ def test_user_creation_api(
     )
     print("Server responded with:\n%s" % user_creation_response.data)
     assert user_creation_response.status_code == status_code
+
+
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+@pytest.mark.parametrize("sort_by", ["lastLogin", "lastSeen"])
+@pytest.mark.parametrize("sort_dir", ["asc", "desc"])
+def test_get_users_sorted_by_activity_lists_absent_users_last(
+    fresh_db, client, setup_inactive_user_fresh_db, requesting_user, sort_by, sort_dir
+):
+    """Users who never logged in, or were never seen, come last in either sort direction, and the user ID breaks ties among them."""
+    column = {"lastLogin": "last_login_at", "lastSeen": "last_seen_at"}[sort_by]
+    user = find_user_by_email("test_prosumer_user_2@seita.nl")
+    setattr(user, column, server_now() - timedelta(days=1))
+    fresh_db.session.commit()
+
+    response = client.get(
+        url_for("UserAPI:index"),
+        query_string={
+            "include_inactive": True,
+            "sort-by": sort_by,
+            "sort-dir": sort_dir,
+        },
+    )
+    assert response.status_code == 200, response.json
+    users = response.json
+    activity = [u[column] for u in users]
+    assert any(a is None for a in activity), "the test needs users without activity"
+    first_absent = activity.index(None)
+    assert all(
+        a is None for a in activity[first_absent:]
+    ), f"users without activity should come last, got {activity}"
+    present = [datetime.fromisoformat(a) for a in activity[:first_absent]]
+    assert present, "the test needs users with activity"
+    assert present == sorted(present, reverse=sort_dir == "desc")
+    absent_ids = [u["id"] for u in users[first_absent:]]
+    assert absent_ids == sorted(absent_ids)
 
 
 @pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
