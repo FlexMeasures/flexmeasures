@@ -80,3 +80,32 @@ def test_profit_reporter(app, db, profit_report, use_power_sensor, loss_is_posit
     assert (result_hourly[12:16] == -10 * sign).event_value.all()
 
     assert result_daily.event_value.iloc[0] == result_hourly.sum().iloc[0]
+
+
+def test_profit_reporter_without_prices_reports_no_value(app, db, profit_report):
+    """A day without prices has no profit, rather than a profit of 0."""
+    _, profit_sensor_daily, power_sensor, _ = profit_report
+    epex_da = get_test_sensor(db)
+    price_sensor = Sensor(
+        "price without data",
+        generic_asset=epex_da.generic_asset,
+        event_resolution=epex_da.event_resolution,
+        unit=epex_da.unit,
+        timezone=epex_da.timezone,
+    )
+    db.session.add(price_sensor)
+    db.session.flush()
+    tz = timezone("Europe/Amsterdam")
+
+    result = ProfitOrLossReporter(
+        consumption_price_sensor=price_sensor,
+        production_price_sensor=price_sensor,
+    ).compute(
+        start=tz.localize(datetime(2015, 1, 3)),
+        end=tz.localize(datetime(2015, 1, 4)),
+        input=[dict(sensor=power_sensor)],
+        output=[dict(sensor=profit_sensor_daily)],
+    )
+
+    assert len(result[0]["data"]) > 0  # a row was computed, so this is not vacuous
+    assert result[0]["data"].event_value.isna().all()
