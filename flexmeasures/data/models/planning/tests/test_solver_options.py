@@ -12,7 +12,10 @@ from flexmeasures.data.models.planning.linear_optimization import (
     device_scheduler,
     validate_highs_options,
 )
-from flexmeasures.data.models.planning.scheduling_problem import solver_options
+from flexmeasures.data.models.planning.scheduling_problem import (
+    solver_options,
+    time_limit_warning,
+)
 from flexmeasures.data.models.planning.utils import initialize_df
 
 highspy = pytest.importorskip("highspy")
@@ -139,6 +142,7 @@ def solve_a_tiny_schedule():
         ],
     )
     assert results.solver.termination_condition == "optimal"
+    return results
 
 
 def test_highspy_writes_nothing_to_the_console_outside_debug(
@@ -230,3 +234,31 @@ def test_running_out_of_time_without_a_schedule_fails_the_job(app, monkeypatch, 
     monkeypatch.setitem(app.config, "FLEXMEASURES_LP_SOLVER_OPTIONS", {"time_limit": 0})
     with app.app_context(), pytest.raises(SolverTimeLimitException):
         solve_a_tiny_schedule()
+
+
+@pytest.mark.parametrize("solver", ["highspy", "appsi_highs"])
+def test_both_backends_report_the_bounds_on_the_costs(app, monkeypatch, solver):
+    """The time-limit warning reads how far from optimal a schedule may be from these bounds."""
+    monkeypatch.setitem(app.config, "FLEXMEASURES_LP_SOLVER", solver)
+    with app.app_context():
+        results = solve_a_tiny_schedule()
+    assert float(results.problem.lower_bound) == pytest.approx(
+        float(results.problem.upper_bound)
+    )
+
+
+@pytest.mark.parametrize(
+    "lower, upper, expected",
+    [
+        (-90, -10, "its costs (-10) may be up to 80 above the best possible."),
+        (95, 100.5, "its costs (100.5) may be up to 5.5 above the best possible."),
+        (100, 100, "its costs (100) may be up to 0 above the best possible."),
+        (None, 100, "did not prove optimal."),
+        (float("-inf"), 100, "did not prove optimal."),
+    ],
+)
+def test_the_time_limit_warning_says_how_far_from_optimal(lower, upper, expected):
+    results = SimpleNamespace(
+        problem=SimpleNamespace(lower_bound=lower, upper_bound=upper)
+    )
+    assert time_limit_warning(results).endswith(expected)

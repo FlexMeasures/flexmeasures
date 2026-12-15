@@ -61,15 +61,30 @@ class _SolverInformation:
         self.status = status
 
 
+class _ProblemInformation:
+    """Mimics the ``problem`` entry of a Pyomo ``SolverResults`` object: the bounds on the objective (costs) of a minimisation."""
+
+    def __init__(self, lower_bound: float | None, upper_bound: float | None):
+        self.lower_bound = lower_bound
+        self.upper_bound = upper_bound
+
+
 class HighspySolverResults:
     """Small stand-in for Pyomo's ``SolverResults``.
 
-    Callers only consume ``results.solver.termination_condition`` (a string containing "optimal"/"infeasible")
-    and ``results.solver.status``.
+    Callers only consume ``results.solver.termination_condition`` (a string containing "optimal"/"infeasible"),
+    ``results.solver.status`` and, for a schedule cut short by a time limit, ``results.problem``'s bounds.
     """
 
-    def __init__(self, termination_condition: str, status: str):
+    def __init__(
+        self,
+        termination_condition: str,
+        status: str,
+        lower_bound: float | None = None,
+        upper_bound: float | None = None,
+    ):
         self.solver = _SolverInformation(termination_condition, status)
+        self.problem = _ProblemInformation(lower_bound, upper_bound)
 
 
 class _IndexedVarView:
@@ -725,12 +740,21 @@ def device_scheduler_highspy(  # noqa C901
         highspy.HighsModelStatus.kTimeLimit: "maxTimeLimit",
         highspy.HighsModelStatus.kIterationLimit: "maxIterations",
     }.get(status, str(status))
+    solution = h.getSolution()
+    info = h.getInfo()
+    is_mip = len(integer_cols) > 0
     results = HighspySolverResults(
         termination_condition,
         "ok" if status == highspy.HighsModelStatus.kOptimal else "warning",
+        # bounds on the costs: an optimal schedule meets both; short of that, only a MIP solve with a schedule has a lower bound
+        lower_bound=(
+            info.objective_function_value
+            if status == highspy.HighsModelStatus.kOptimal
+            else (info.mip_dual_bound if is_mip and solution.value_valid else None)
+        ),
+        upper_bound=info.objective_function_value if solution.value_valid else None,
     )
 
-    solution = h.getSolution()
     if status == highspy.HighsModelStatus.kTimeLimit and not solution.value_valid:
         raise SolverTimeLimitException(
             "HiGHS reached its time limit before it found any feasible schedule."
