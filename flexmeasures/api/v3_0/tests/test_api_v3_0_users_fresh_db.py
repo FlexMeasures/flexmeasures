@@ -250,3 +250,19 @@ def test_user_creation_api(
     )
     print("Server responded with:\n%s" % user_creation_response.data)
     assert user_creation_response.status_code == status_code
+
+
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+@pytest.mark.parametrize("sort_dir", ["asc", "desc"])
+def test_get_users_sorted_by_id(
+    fresh_db, client, setup_inactive_user_fresh_db, requesting_user, sort_dir
+):
+    """The user listing can be sorted by user ID."""
+    response = client.get(
+        url_for("UserAPI:index"),
+        query_string={"include_inactive": True, "sort-by": "id", "sort-dir": sort_dir},
+    )
+    assert response.status_code == 200, response.json
+    ids = [u["id"] for u in response.json]
+    assert len(ids) > 1
+    assert ids == sorted(ids, reverse=sort_dir == "desc")
