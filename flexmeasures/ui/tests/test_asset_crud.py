@@ -534,7 +534,7 @@ def test_asset_listing_shows_asset_type_icons(client, db, setup_assets, as_admin
 
     response = client.get(url_for("AssetCrudUI:index"))
     assert response.status_code == 200
-    icons = re.search(rb"const assetTypeIcons = (\{.*?\});", response.data)
+    icons = re.search(rb"assetTypeIcons: (\{.*?\}),", response.data)
     assert icons is not None, "the asset listing does not embed the asset type icons"
     icons = json.loads(icons.group(1))
     assert icons["battery"] == svg_asset_icon_name("battery")

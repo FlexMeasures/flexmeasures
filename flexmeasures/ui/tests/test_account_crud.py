@@ -36,7 +36,8 @@ def test_account_page(db, client, as_prosumer_user1):
     )
     assert account_page.status_code == 200
     assert str(f"Account: {current_user.account.name}") in str(account_page.data)
-    assert b"All users" in account_page.data
+    assert b'<h3 class="fm-listing-title">Users</h3>' in account_page.data
+    assert b'<h3 class="fm-listing-title">Assets</h3>' in account_page.data
     assert str(current_user.username) in str(account_page.data)
 
 
