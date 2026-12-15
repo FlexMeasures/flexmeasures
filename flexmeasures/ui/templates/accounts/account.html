@@ -2,7 +2,7 @@
 
 {% set active_page = "accounts" %}
 
-{% block title %} {{ account.name }} account {% endblock %}
+{% block title %} {{ account.name }} {% endblock %}
 
 {% block divs %}
 
@@ -17,7 +17,7 @@
       {% from "_macros.html" import json_attributes_editor_button %}
       <div class="sidepanel">
       <div class="sidepanel-container" style="--sidepanel-width: 450px">
-        <div class="sidepanel-label">Edit account</div>
+        <div class="sidepanel-label">Edit organisation</div>
         <div class="sidepanel-content">
           <form class="form-horizontal" id="editaccount">
             <fieldset>
@@ -158,7 +158,7 @@
                   <div class="form-group">
                     <div class="col-md-3">
                       <label for="account_roles" class="control-label"
-                        >Account roles</label
+                        >Organisation roles</label
                       >
                       <select
                         class="form-select"
@@ -181,7 +181,7 @@
                   <div class="form-group">
                     <div class="col-md-3">
                       <label for="consultant_account_id" class="control-label"
-                        >Consultant Account</label
+                        >Consultancy organisation</label
                       >
                       <select
                         class="form-select"
@@ -198,7 +198,7 @@
                           consultancy_account.id ==
                           account.consultancy_account_id %} {{
                           consultancy_account.name }} {% endif %} {% endfor %}
-                          {% else %} Select Account {% endif %}
+                          {% else %} No consultancy {% endif %}
                         </option>
                         {% for account in accounts %}
                         <option value="{{ account.id }}">
@@ -260,13 +260,16 @@
     <div class="col-md-8">
       <div class="card">
         <div class="d-flex justify-content-between align-items-center">
-          <h3>Account: {{ account.name }}</h3>
+          <div>
+            <h3>{{ account.name }}</h3>
+            <div class="fm-subtitle">Organisation</div>
+          </div>
           {% if can_add_client_account %}
           <a
             class="btn bg-primary-custom text-decoration-none text-light nav-button"
             href="{{ url_for('AccountCrudUI:new', consultancy_account_id=account.id) }}"
           >
-            Add client account
+            Add client organisation
           </a>
           {% endif %}
         </div>
@@ -290,7 +293,7 @@
                   </tr>
                   {% endif %}
                   <tr>
-                    <td>Client accounts</td>
+                    <td>Client organisations</td>
                     <td>
                       {% if account.get_all_client_accounts() %}
                       {% for client_account in account.get_all_client_accounts() %}
@@ -433,7 +436,7 @@
       <button
         class="btn p-3 btn-info border-0 mb-3 mt-3" type="button"
         onclick="window.location.href='/accounts/auditlog/{{ account.id }}'"
-        title="View history of actions on this account.">
+        title="View the history of actions on this organisation.">
         Audit log
       </button>
       {% endif %}
@@ -547,7 +550,7 @@
         )
         .then(({ ok, data }) => {
           if (ok) {
-            showToast("Account updated successfully!", "success");
+            showToast("Organisation updated.", "success");
             return;
           }
 
@@ -564,7 +567,7 @@
             return;
           }
 
-          showToast("Could not update account.", "error");
+          showToast("Could not update the organisation.", "error");
         });
     });
   }

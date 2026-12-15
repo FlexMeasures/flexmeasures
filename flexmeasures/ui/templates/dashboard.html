@@ -71,7 +71,7 @@
             {% if user_has_admin_reader_rights or user_is_consultant %}
             <div class="row">
                 <form class="col-sm-12 text-right form-inline" role="form" target="" method="get" id="dashboard-grouping-options">
-                    Group by account:
+                    Group by organisation:
                     <label class="switch">
                         <input name="group_by_accounts" {% if group_by_accounts %} checked{% endif %} type="checkbox" data-toggle="toggle">
                         <span class="slider"></span>
@@ -139,7 +139,7 @@
                     <div class="col-sm-9">
                         {# Names go into this JS template literal as JSON strings of their HTML-escaped text, so neither ${...} nor backticks nor markup in a name can run. #}
                         <h4>${ {{ asset.name | e | tojson }} } </h4>
-                        {% if user_has_admin_reader_rights %} <small>Account: ${ {{ asset.owner.name | e | tojson }} } </small> {% endif %}
+                        {% if user_has_admin_reader_rights %} <small>Organisation: ${ {{ asset.owner.name | e | tojson }} } </small> {% endif %}
                     </div>
                 </div>
                 <div class="row top-buffer">

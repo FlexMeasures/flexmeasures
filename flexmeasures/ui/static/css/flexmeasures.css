@@ -2263,6 +2263,13 @@ body.touched [title]:hover:after {
     margin: 0;
     padding: 0;
 }
+/* What kind of thing a page is about, below its name, such as "Organisation" below an organisation's name. */
+.fm-subtitle {
+    color: var(--fm-muted);
+    font-size: 14px;
+    margin-top: 2px;
+}
+
 .fm-listing-count {
     color: var(--fm-muted);
     font-size: 14px;

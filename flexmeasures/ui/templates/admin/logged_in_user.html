@@ -40,17 +40,17 @@
               <td>{{ logged_in_user.email }}</td>
             </tr>
             <tr>
-              <td>Account</td>
+              <td>Organisation</td>
               <td><a href="/accounts/{{ logged_in_user.account.id }}">{{ logged_in_user.account.name }}</a></td>
             </tr>
             {% if account_roles %}
             <tr>
-              <td>Account Roles</td>
+              <td>Organisation roles</td>
               <td>{{ account_role_names | join(", ") }}</td>
             </tr>
             {% endif %}
             <tr>
-              <td>Assets in account</td>
+              <td>Assets in organisation</td>
               <td><a href="/assets/owned_by/{{ logged_in_user.account.id }}">{{ num_assets }}</a></td>
             </tr>
             <tr>
@@ -90,7 +90,7 @@
         <div>
           <a href="/accounts/auditlog/{{ logged_in_user.account.id }}"
              class="btn btn-sm btn-responsive btn-info bt-md-0 mb-3 d-inline-block nav-button"
-             title="View history of account actions.">Account audit log</a>
+             title="View the history of actions on this organisation.">Organisation audit log</a>
         </div>
         {% endif %}
         {% if can_view_user_auditlog %}
