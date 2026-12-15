@@ -594,7 +594,7 @@ function showSourceDetails(sourceId) {
     .then(source => {
         title.textContent = `Data source ${source.id}: ${source.description}`;
         const table = document.createElement('table');
-        table.className = 'table table-striped';
+        table.className = 'table fm-table';
         Object.entries(source).forEach(([field, value]) => {
             const row = document.createElement('tr');
             const fieldCell = document.createElement('th');

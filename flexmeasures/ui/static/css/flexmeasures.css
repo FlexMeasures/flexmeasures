@@ -1571,41 +1571,7 @@ table.dataTable.no-footer {
 /* ---- Sensors on asset page ---- */
 /* [id^=DataTables_Table] [id$=filter] matches all the ids starting with DataTables_Table and ending with filter */
 
-.sensors-asset .dataTables_wrapper {
-    margin-top: 30px;
-}
-
-.sensors-asset .dataTables_filter input {
-    border: var(--light-gray) 1px solid;
-    padding: 10px;
-    outline: none;
-    transition: .4s;
-    -webkit-transition: .4s;
-    -moz-transition: .4s;
-    -ms-transition: .4s;
-    -o-transition: .4s;
-}
-
-.sensors-asset .dataTables_filter input:focus {
-    box-shadow: 0 0 10px rgba(0,0,0,.1);
-    border-color: var(--secondary-color);
-}
-
-.sensors-asset .dataTables_length select {
-    border: var(--light-gray) 1px solid !important;
-    padding: 10px !important;
-    outline: none !important;
-    transition: .4s;
-    -webkit-transition: .4s;
-    -moz-transition: .4s;
-    -ms-transition: .4s;
-    -o-transition: .4s;
-}
-
-.sensors-asset .dataTables_length select:focus {
-    box-shadow: 0 0 10px rgba(0,0,0,.1);
-    border-color: var(--secondary-color) !important;
-}
+/* Their search box, rows-per-page select and spacing come with the table look (see .fm-table). */
 
 .sensors-asset td a {
     padding: 10px 20px;
@@ -2411,8 +2377,21 @@ body.touched [title]:hover:after {
     margin: 0;
     padding: 0;
 }
-table.fm-table {
+table.fm-table:not(.dataTable) {
+    margin: 16px 0;
+}
+/* Plain tables mostly pair a label with a value: keep labels on one line, and let long values, such as tokens, wrap. */
+table.fm-table:not(.dataTable) > tbody > tr > :first-child {
+    white-space: nowrap;
+    width: 1%;
+}
+table.fm-table:not(.dataTable) > tbody > tr > td {
+    overflow-wrap: anywhere;
+}
+table.fm-table.dataTable {
     margin: 0 !important;
+}
+table.fm-table {
     width: 100% !important;
     border-collapse: collapse;
     color: var(--fm-text);
@@ -2425,7 +2404,6 @@ table.fm-table thead th {
     font-weight: 600;
     letter-spacing: .04em;
     text-transform: uppercase;
-    white-space: nowrap;
     vertical-align: middle;
     line-height: 18px;
     /* !important, to override the site-wide padding of table headers, which is itself !important. */
@@ -2468,6 +2446,11 @@ table.fm-table > tbody > tr > td {
     border-color: var(--fm-border-light);
     border-bottom-width: 0;
 }
+/* In a listing's card, headers stay on one line; the card scrolls sideways if needed. Elsewhere, they wrap, to stay within their card. */
+.fm-listing-card table.fm-table thead th {
+    white-space: nowrap;
+}
+
 /* Columns that take no more room than their content needs. */
 table.fm-table th.fm-id,
 table.fm-table th.fm-shrink {
@@ -2701,7 +2684,7 @@ table.fm-table tbody td.dataTables_empty {
     color: var(--fm-muted);
     pointer-events: none;
 }
-.fm-table-toolbar .dataTables_filter input {
+.dataTables_wrapper .fm-table-toolbar .dataTables_filter input {
     width: 260px;
     height: 36px;
     margin: 0;
@@ -2710,8 +2693,9 @@ table.fm-table tbody td.dataTables_empty {
     border-radius: 8px;
     font-size: 14px;
 }
-.dataTables_wrapper .dataTables_length select {
+.dataTables_wrapper .fm-listing-footer .dataTables_length select {
     height: 32px;
+    line-height: 30px;
     margin: 0 0 0 8px;
     padding: 0 28px 0 10px;
     border: 1px solid #d0d5dd;

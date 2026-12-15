@@ -181,7 +181,7 @@
 {% endmacro %}
 
 {% macro render_attributes(attributes) %}
-<table class="table table-striped table-responsive">
+<table class="table fm-table table-responsive">
   <thead>
       <tr>
           <th scope="col">Attribute</th>
@@ -204,7 +204,7 @@
 {% macro render_stored_secrets(stored_secrets) %}
 {% if stored_secrets %}
 {% set show_expiry = stored_secrets | selectattr("expires_at", "defined") | list %}
-<table class="table table-striped">
+<table class="table fm-table">
   <thead>
     <tr>
       <th scope="col">Stored secret</th>

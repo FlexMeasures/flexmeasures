@@ -446,7 +446,7 @@ For the data, note the following:
 
                           <h5>Properties</h5>
 
-                          <table class="table table-striped">
+                          <table class="table fm-table">
                               <tr>
                                   <th>Name</th>
                                   <td>{{ sensor.name }}</td>
@@ -471,7 +471,7 @@ For the data, note the following:
                           {% if sensor.attributes %}
                               <h5 style="margin-top: 20px;">Attributes</h5>
 
-                              <table class="table table-striped">
+                              <table class="table fm-table">
                                   {% for name, value in sensor.attributes.items() %}
                                   <tr>
                                       <th>{{ name }}</th>
@@ -486,7 +486,7 @@ For the data, note the following:
                                   <span class="fa fa-info-circle" title="Automations that write data to this sensor. Inactive ones do not run until they are activated again."></span>
                               </h5>
 
-                              <table class="table table-striped">
+                              <table class="table fm-table">
                                   {% for automation in feeding_automations %}
                                   <tr>
                                       <th>
@@ -504,7 +504,7 @@ For the data, note the following:
                       <div class="card col-lg-5" id="statsContainer" style="align-items: center;">
                         <span id="spinner-run-simulation" class="spinner-border spinner-border-sm d-none" role="status"></span>
                         <h5 id="statsHeader">Statistics</h5>
-                        <table id="statsTable" class="table table-striped">
+                        <table id="statsTable" class="table fm-table">
                             <tbody id="statsTableBody">
                             </tbody>
                         </table>
