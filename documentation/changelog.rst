@@ -62,7 +62,7 @@ Infrastructure / Support
 * Support Python 3.13 and 3.14 [see `PR #2962 <https://www.github.com/FlexMeasures/flexmeasures/pull/2962>`_]
 * The footer's *Get Support* link keeps the referrer when ``FLEXMEASURES_SUPPORT_PAGE`` is a page on the same site, so that a plugin's support form can tell which page the user came from; an external support page still gets no referrer [see `PR #2949 <https://www.github.com/FlexMeasures/flexmeasures/pull/2949>`_]
 * Saving beliefs leaves out the unchanged ones with ``drop_unchanged_beliefs`` from timely-beliefs, which FlexMeasures' own ``drop_unchanged_beliefs`` now calls, so the frame no longer switches between belief times and belief horizons on its way to the database [see `PR #2967 <https://www.github.com/FlexMeasures/flexmeasures/pull/2967>`_ and `timely-beliefs PR #214 <https://www.github.com/SeitaBV/timely-beliefs/pull/214>`_]
-* Upgrade to pandas 3 (pandas 2 remains supported), with daily data still following local calendar days across DST changes; this requires timely-beliefs 5.0.1 or newer, so that searches with a time in a regional timezone stay right around DST changes [see `PR #2955 <https://www.github.com/FlexMeasures/flexmeasures/pull/2955>`_, `PR #2932 <https://www.github.com/FlexMeasures/flexmeasures/pull/2932>`_ and `PR #2990 <https://www.github.com/FlexMeasures/flexmeasures/pull/2990>`_]
+* Upgrade to pandas 3 (pandas 2 remains supported), with daily data still following local calendar days across DST changes; this requires timely-beliefs 5.0.1 or newer, so that searches with a time in a regional timezone stay right around DST changes; offsets spelled as before pandas 3, such as an automation's ``start-offset`` of ``"HB,-3H"``, keep their meaning, and an offset that cannot be read is refused rather than skipped [see `PR #2955 <https://www.github.com/FlexMeasures/flexmeasures/pull/2955>`_, `PR #2932 <https://www.github.com/FlexMeasures/flexmeasures/pull/2932>`_, `PR #2990 <https://www.github.com/FlexMeasures/flexmeasures/pull/2990>`_ and `PR #3023 <https://www.github.com/FlexMeasures/flexmeasures/pull/3023>`_]
 * A plugin which registers no Blueprint is no longer dropped before its other registrations run, so a plugin can exist only to register automation types, data generators or critical-automation-failure hooks [see `PR #2856 <https://www.github.com/FlexMeasures/flexmeasures/pull/2856>`_]
 * ``StorageScheduler`` now also stores a ``commodity_costs`` breakdown in the job's ``scheduler_info``, for schedules with several commodities or a commodity other than electricity [see `PR #2448 <https://www.github.com/FlexMeasures/flexmeasures/pull/2448>`_]
 * Speed up preparing a schedule for a flex-model with many devices, such as one device per charging session, by reading each commitment's constant values once instead of off each of its thousands of one-row sub-commitments [see `PR #2516 <https://www.github.com/FlexMeasures/flexmeasures/pull/2516>`_]
@@ -93,11 +93,13 @@ Bugfixes
 * Pages for recovering a password or entering a two-factor login code show each message once, rather than twice, such as "Instructions to reset your password have been sent to ..." [see `PR #3020 <https://www.github.com/FlexMeasures/flexmeasures/pull/3020>`_]
 
 
-v1.1.4 | December xx, 2026
+v1.1.4 | December 14, 2026
 ============================
 
 Bugfixes
 -----------
+* When requesting an API token, an access token sent along no longer counts as a signed-in session, so a user who logs in with a second factor cannot get a token with their password alone [see `GHSA-v959-v38h-wh9r <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-v959-v38h-wh9r>`_]
+* Require pandas below 3: timely-beliefs 5.0.0 no longer keeps pandas below 3, and on pandas 3 a schedule with a flex-config field given as time segments failed, as pandas 3 removed ``fillna(method=...)``; pandas 3 is supported from v1.2.0 on [see `PR #2955 <https://www.github.com/FlexMeasures/flexmeasures/pull/2955>`_]
 * A schedule that equals one computed earlier under the same flex config is saved again if a schedule from another flex config was saved in between, so that it is the one shown on the sensor page and returned by the sensor data endpoint (also for forecasts and reports under several configs); the docs now recommend sensor references for flex-model values that change over time, which keeps such schedules under one data source [see `PR #3018 <https://www.github.com/FlexMeasures/flexmeasures/pull/3018>`_]
 * Queue a report job for a reporter that takes no input, such as one that reads a site's devices from its flex-config: the job's ``input`` and ``output`` are validated with the reporter's own fields, instead of always needing at least one input, and a report job that has no sensor to read from or record on is refused, rather than failing with a server error or in the worker [see `PR #2972 <https://www.github.com/FlexMeasures/flexmeasures/pull/2972>`_]
 * Default a storage's ``soc-min`` to 0 again, as before v1.0.0: a flex-model without a ``soc-min`` behaves like ``soc-min: 0``, so a battery is no longer scheduled into a negative state of charge, and a ``soc-usage`` beyond what the stock holds is left out at the ``soc-delta-breach-price`` (or, with ``relax-soc-constraints`` off, makes the schedule infeasible); the toy battery now also sets ``soc-min`` explicitly [see `PR #2884 <https://www.github.com/FlexMeasures/flexmeasures/pull/2884>`_]
@@ -106,11 +108,18 @@ Bugfixes
 * Saving from the UI's flex-context editor no longer deletes the fields it does not edit, such as ``relax-constraints`` set through the API; in a commodity tab, such fields are now also shown as uneditable [see `PR #2892 <https://www.github.com/FlexMeasures/flexmeasures/pull/2892>`_]
 
 
-v1.0.4 | December xx, 2026
+v1.0.4 | December 14, 2026
 ============================
+
+Infrastructure / Support
+-------------------------
+* The ``latest`` tag of the FlexMeasures Docker image always points to the newest release, also when a patch release for an older version is published at the same time [see `PR #2895 <https://www.github.com/FlexMeasures/flexmeasures/pull/2895>`_]
+* The documentation builds again, and a second FlexMeasures app can be started in the same process: the task dashboard's admin guard is added only once [see `PR #2896 <https://www.github.com/FlexMeasures/flexmeasures/pull/2896>`_]
 
 Bugfixes
 -----------
+* When requesting an API token, an access token sent along no longer counts as a signed-in session, so a user who logs in with a second factor cannot get a token with their password alone [see `GHSA-v959-v38h-wh9r <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-v959-v38h-wh9r>`_]
+* Require pandas below 3: timely-beliefs 5.0.0 no longer keeps pandas below 3, and on pandas 3 a schedule with a flex-config field given as time segments failed, as pandas 3 removed ``fillna(method=...)``; pandas 3 is supported from v1.2.0 on [see `PR #2955 <https://www.github.com/FlexMeasures/flexmeasures/pull/2955>`_]
 * Default a storage's ``soc-min`` to 0 again, as before v1.0.0: a flex-model without a ``soc-min`` behaves like ``soc-min: 0``, so a battery is no longer scheduled into a negative state of charge, and a ``soc-usage`` beyond what the stock holds makes the schedule infeasible again; the toy battery now also sets ``soc-min`` explicitly [see `PR #2884 <https://www.github.com/FlexMeasures/flexmeasures/pull/2884>`_]
 
 

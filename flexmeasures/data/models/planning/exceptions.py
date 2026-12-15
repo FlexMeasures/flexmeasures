@@ -26,6 +26,10 @@ class InfeasibleProblemException(Exception):
     pass
 
 
+class ResponseCurveSegmentError(Exception):
+    """A segment of a response curve does not give the best setpoint within it, so the curve builder missed a breakpoint (see ``StorageScheduler.CHECK_CURVE_SEGMENTS``)."""
+
+
 class UpstreamSchedulingFailure(Exception):
     """A schedule could not be computed, because a scheduling job it depended on failed."""
 
