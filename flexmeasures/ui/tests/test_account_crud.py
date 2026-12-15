@@ -188,9 +188,9 @@ def test_accounts_index_create_account_button_visibility(
     account_page = client.get(url_for("AccountCrudUI:index"), follow_redirects=True)
     assert account_page.status_code == 200
     if expect_create_button:
-        assert b"Create account" in account_page.data
+        assert b"Create organisation" in account_page.data
     else:
-        assert b"Create account" not in account_page.data
+        assert b"Create organisation" not in account_page.data
 
 
 def test_accounts_index_role_filter_lists_accessible_roles(db, client, as_admin):
@@ -202,8 +202,8 @@ def test_accounts_index_role_filter_lists_accessible_roles(db, client, as_admin)
     assert b'<option value="">All roles</option>' in account_page.data
     assert b'<option value="Prosumer">Prosumer</option>' in account_page.data
     assert b'<option value="Supplier">Supplier</option>' in account_page.data
-    assert b"role=${encodeURIComponent(selectedRole)}" in account_page.data
-    assert b"table.api().ajax.reload()" in account_page.data
+    assert b'role: $("#accountRoleFilter").val()' in account_page.data
+    assert b"table.ajax.reload()" in account_page.data
 
 
 def test_accounts_index_role_filter_hides_inaccessible_roles(
