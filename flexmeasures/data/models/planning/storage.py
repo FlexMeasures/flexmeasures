@@ -27,6 +27,7 @@ from flexmeasures.data.models.planning.devices import (
     resolve_group_reference,
 )
 from flexmeasures.data.models.planning.linear_optimization import device_scheduler
+from flexmeasures.data.models.planning.scheduling_problem import time_limit_warning
 from flexmeasures.data.models.planning.utils import (
     add_tiny_price_slope,
     ensure_prices_are_not_empty,
@@ -6997,6 +6998,8 @@ class StorageScheduler(MetaStorageScheduler):
         )
         if "infeasible" in (tc := scheduler_results.solver.termination_condition):
             raise InfeasibleProblemException(tc)
+        if tc == "maxTimeLimit":
+            current_app.logger.warning(time_limit_warning(scheduler_results))
         device_constraints = self._apply_stock_delta_slack(
             device_constraints,
             model,
