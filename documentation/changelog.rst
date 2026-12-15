@@ -4,6 +4,14 @@ FlexMeasures Changelog
 **********************
 
 
+v1.3.0 | January xx, 2027
+============================
+
+New features
+-------------
+* Admins can manage the connector daemons a host lists in ``FLEXMEASURES_CONNECTORS``, such as an S2 Connect CEM, from a **Connectors** page in the UI: each connector's health and paired devices, a one-time pairing code with its QR code and the certificate fingerprint to compare on the device, pairing a device which waits for the connector by typing its code, and unpairing a device while its asset is kept; a daemon with a self-signed certificate is trusted by pinning its fingerprint (``tls_fingerprint``), and plain HTTP is only allowed per connector (``allow_http``) [see `PR #3027 <https://www.github.com/FlexMeasures/flexmeasures/pull/3027>`_]
+
+
 v1.2.0 | December xx, 2026
 ============================
 
