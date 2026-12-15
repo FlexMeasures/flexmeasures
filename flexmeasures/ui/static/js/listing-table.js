@@ -57,7 +57,7 @@ export function badgesHtml(labels, { variant = "" } = {}) {
 
 /**
  * Parse an API timestamp.
- * Login and activity times are stored in UTC without an offset, so a timestamp without one is read as UTC, not as local time.
+ * The API gives times with an offset; one without is read as UTC, which is how FlexMeasures stores them, rather than as local time.
  */
 export function parseApiTime(timestamp) {
   if (!timestamp) return null;
