@@ -197,6 +197,9 @@ def test_a_charger_holding_a_relaxed_soc_minimum_jumps_to_idle_below_a_hard_site
     assert_no_segment_in_a_hole(curve, ranges)
     # Once the uncontrolled consumption fills the site capacity, the charger discharges.
     assert evaluate(curve, 0.01725 + 0.001) < 0
+    # Wherever the charger can keep the connection within the hard capacity (idle up to it, then discharging), it does, not even a tolerance past it.
+    for deviation in np.linspace(0.0158, 0.0187, 2901):
+        assert deviation + evaluate(curve, deviation) <= 0.01725 + 1e-9
 
 
 @pytest.mark.parametrize(

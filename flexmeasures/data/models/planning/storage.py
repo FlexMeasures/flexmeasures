@@ -4397,6 +4397,10 @@ class StorageScheduler(MetaStorageScheduler):
             ]
         )
 
+        # Breaches of a hard site capacity this close count as equal: float noise, far below the tolerance,
+        # so that a device leaves a mode right where it starts to cross a hard capacity, rather than up to a tolerance past it.
+        breach_noise = 1e-9 * max(1.0, power_scale)
+
         def options_many(
             deviations: np.ndarray,
         ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -4404,7 +4408,7 @@ class StorageScheduler(MetaStorageScheduler):
 
             The best power crosses a hard site capacity least; among those, the cost is convex and piecewise linear in the device's power,
             so its minimum within a range lies at a range end, at a kink, at a hard capacity, or (where it is flat) nearest the plan.
-            Costs within their rounding errors of each other count as equal (see `ties_within_error`), and so do breaches within the tolerance.
+            Costs within their rounding errors of each other count as equal (see `ties_within_error`), and so do breaches within float noise of each other.
             """
             x = np.asarray(deviations, dtype=float)[:, None] + offset
             costs = np.empty((x.shape[0], len(keys)))
@@ -4476,7 +4480,7 @@ class StorageScheduler(MetaStorageScheduler):
                 tie = np.abs(power - p)
                 breach = hard_breach(connection, c)
                 least = np.min(breach, axis=1, keepdims=True)
-                cost = np.where(breach <= least + tolerance, cost, np.inf)
+                cost = np.where(breach <= least + breach_noise, cost, np.inf)
                 j = ties_within_error(cost, error, tie)
                 costs[:, key] = cost[rows, j]
                 ties[:, key] = tie[rows, j]
@@ -4511,7 +4515,7 @@ class StorageScheduler(MetaStorageScheduler):
         ) -> np.ndarray:
             """Per deviation, among the keys that cross a hard site capacity least, the one with the lowest cost, and among costs within their rounding errors of it the lowest tie-break (the first on a tie)."""
             least = np.min(breaches, axis=1, keepdims=True)
-            costs = np.where(breaches <= least + tolerance, costs, np.inf)
+            costs = np.where(breaches <= least + breach_noise, costs, np.inf)
             return ties_within_error(costs, errors, ties)
 
         # Deviations where a range's best power or cost changes slope: where one of its edges, or the plan, puts the connection on a kink.
