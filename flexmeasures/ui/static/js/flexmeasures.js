@@ -78,8 +78,8 @@ function clickableTable(element, urlColumn) {
 
 
 function handleClick(event, url) {
-    // ignore clicks on <a href>, <button> or <input> elements
-    if (['a', 'button', 'input'].includes(event.target.tagName.toLowerCase())) {
+    // ignore clicks on (or inside) links, buttons and form controls, which act on their own
+    if (event.target.closest('a, button, input, select, label')) {
         return
     } else if (event.ctrlKey) {
         window.open(url, "_blank");
