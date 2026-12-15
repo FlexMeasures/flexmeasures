@@ -1,4 +1,6 @@
+import logging
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from unittest import mock
 
 import pytz
@@ -20,6 +22,7 @@ from flexmeasures.data.models.planning.storage import (
     StorageScheduler,
     validate_power_constraints,
 )
+from flexmeasures.data.schemas.scheduling.storage import StorageFlexModelSchema
 from flexmeasures.data.models.planning.utils import initialize_df, initialize_index
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
@@ -2574,6 +2577,99 @@ def test_off_tick_soc_relaxation_covers_all_devices_of_a_shared_stock(
     assert constraints_2.loc[start, "min"] == pytest.approx(
         4
     ), "the on-tick device's soc-minima should remain a hard constraint"
+
+
+def test_stock_only_soc_targets_skip_instantaneous_sensor_horizon_check(app, caplog):
+    """A stock-only SoC entry must not use an instantaneous sensor as a time horizon."""
+    tz = pytz.timezone("Europe/Amsterdam")
+    start = tz.localize(datetime(2015, 1, 1, 16, 45))
+    target_end = tz.localize(datetime(2015, 1, 1, 17, 12))
+    sensor = SimpleNamespace(
+        event_resolution=timedelta(0),
+        timezone=tz,
+        unit="MWh",
+    )
+    schema = StorageFlexModelSchema(start=start, sensor=sensor)
+    with caplog.at_level(logging.WARNING), app.app_context():
+        flex_model = schema.load(
+            {
+                "soc-at-start": "0 MWh",
+                "soc-min": "0 MWh",
+                "soc-max": "1 MWh",
+                "soc-targets": [
+                    {"datetime": target_end.isoformat(), "value": "0.5 MWh"}
+                ],
+            }
+        )
+
+    assert not any(
+        "Maximum scheduling horizon is 0:00:00" in record.getMessage()
+        for record in caplog.records
+    )
+    target = flex_model["soc_targets"][0]
+    assert target["end"] == target_end
+    assert target["value"].magnitude == pytest.approx(0.5)
+
+
+def test_soc_targets_allow_disabled_horizon(app, monkeypatch):
+    """A disabled horizon limit must allow targets with a sensor."""
+    start = datetime(2015, 1, 1, 16, 45, tzinfo=pytz.UTC)
+    target_end = start + timedelta(hours=2)
+    monkeypatch.setitem(app.config, "FLEXMEASURES_MAX_PLANNING_HORIZON", None)
+    sensor = SimpleNamespace(
+        event_resolution=timedelta(minutes=15),
+        timezone=pytz.UTC,
+        unit="MWh",
+    )
+    schema = StorageFlexModelSchema(start=start, sensor=sensor)
+
+    with app.app_context():
+        flex_model = schema.load(
+            {
+                "soc-at-start": "0 MWh",
+                "soc-min": "0 MWh",
+                "soc-max": "1 MWh",
+                "soc-targets": [
+                    {"datetime": target_end.isoformat(), "value": "0.5 MWh"}
+                ],
+            }
+        )
+
+    assert flex_model["soc_targets"][0]["end"] == target_end
+
+
+def test_instantaneous_sensor_still_checks_fixed_duration_horizon(
+    app, caplog, monkeypatch
+):
+    """A fixed duration does not depend on the instantaneous sensor resolution."""
+    tz = pytz.timezone("Europe/Amsterdam")
+    start = tz.localize(datetime(2015, 1, 1, 16, 45))
+    target_end = start + timedelta(hours=2)
+    sensor = SimpleNamespace(
+        event_resolution=timedelta(0),
+        timezone=tz,
+        unit="MWh",
+    )
+    monkeypatch.setitem(
+        app.config, "FLEXMEASURES_MAX_PLANNING_HORIZON", timedelta(hours=1)
+    )
+    schema = StorageFlexModelSchema(start=start, sensor=sensor)
+    with caplog.at_level(logging.WARNING), app.app_context():
+        schema.load(
+            {
+                "soc-at-start": "0 MWh",
+                "soc-min": "0 MWh",
+                "soc-max": "1 MWh",
+                "soc-targets": [
+                    {"datetime": target_end.isoformat(), "value": "0.5 MWh"}
+                ],
+            }
+        )
+
+    assert any(
+        "Maximum scheduling horizon is 1:00:00" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 def _schedule_shared_and_single_stock(
