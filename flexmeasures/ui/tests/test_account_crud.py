@@ -36,7 +36,8 @@ def test_account_page(db, client, as_prosumer_user1):
         follow_redirects=True,
     )
     assert account_page.status_code == 200
-    assert str(f"Account: {current_user.account.name}") in str(account_page.data)
+    assert f"<h3>{current_user.account.name}</h3>" in account_page.data.decode()
+    assert '<div class="fm-subtitle">Organisation</div>' in account_page.data.decode()
     assert b'<h3 class="fm-listing-title">Users</h3>' in account_page.data
     assert b'<h3 class="fm-listing-title">Assets</h3>' in account_page.data
     assert str(current_user.username) in str(account_page.data)
@@ -250,7 +251,7 @@ def test_create_account_page_shows_default_consultancy_for_non_admin(
     response = client.get(url_for("AccountCrudUI:new"), follow_redirects=True)
 
     assert response.status_code == 200
-    assert b"Consultancy account" in response.data
+    assert b"Consultancy organisation" in response.data
     assert b"Test Consultancy Account" in response.data
     assert b"The new account will be linked as a client account" in response.data
 
@@ -266,7 +267,7 @@ def test_account_page_add_client_account_button_for_consultancy_account(
         follow_redirects=True,
     )
     assert account_page.status_code == 200
-    assert b"Add client account" in account_page.data
+    assert b"Add client organisation" in account_page.data
 
 
 def test_account_page_no_add_client_account_button_for_client_account(
@@ -281,7 +282,7 @@ def test_account_page_no_add_client_account_button_for_client_account(
     )
 
     assert account_page.status_code == 200
-    assert b"Add client account" not in account_page.data
+    assert b"Add client organisation" not in account_page.data
 
 
 def test_account_page_shows_consultancy_account_for_client_account(
@@ -310,7 +311,7 @@ def test_account_page_lists_client_accounts_for_consultancy_account(
     )
 
     assert account_page.status_code == 200
-    assert b"Client accounts" in account_page.data
+    assert b"Client organisations" in account_page.data
     assert b"Test ConsultancyClient Account" in account_page.data
 
 
@@ -325,7 +326,7 @@ def test_account_page_shows_no_client_accounts_for_non_consultancy_account(
     )
 
     assert account_page.status_code == 200
-    assert b"Client accounts" in account_page.data
+    assert b"Client organisations" in account_page.data
     assert b"None" in account_page.data
 
 
@@ -342,7 +343,7 @@ def test_account_page_no_add_client_account_button_for_non_consultancy_account(
         follow_redirects=True,
     )
     assert account_page.status_code == 200
-    assert b"Add client account" not in account_page.data
+    assert b"Add client organisation" not in account_page.data
 
 
 def test_account_page_add_client_account_button_for_site_admin(db, client, as_admin):
@@ -353,7 +354,7 @@ def test_account_page_add_client_account_button_for_site_admin(db, client, as_ad
         follow_redirects=True,
     )
     assert account_page.status_code == 200
-    assert b"Add client account" in account_page.data
+    assert b"Add client organisation" in account_page.data
 
 
 def test_account_page_account_roles_are_editable_for_site_admin(db, client, as_admin):
@@ -494,5 +495,5 @@ def test_account_page_offers_editing_to_account_admins(
         url_for("AccountCrudUI:get", account_id=account.id), follow_redirects=True
     )
     assert account_page.status_code == 200
-    assert (b"Edit account" in account_page.data) == expect_edit_panel
+    assert (b"Edit organisation" in account_page.data) == expect_edit_panel
     assert (b'id="editaccount"' in account_page.data) == expect_edit_panel
