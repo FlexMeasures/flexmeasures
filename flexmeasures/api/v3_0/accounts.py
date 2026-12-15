@@ -182,18 +182,21 @@ class AccountAPI(FlaskView):
             )
 
         if sort_by is not None and sort_dir is not None:
+            # Joining both assets and users yields a row per asset-user pair,
+            # so count distinct IDs, or each count would be multiplied by the other.
             valid_sort_columns = {
                 "id": Account.id,
                 "name": Account.name,
-                "assets": func.count(GenericAsset.id),
-                "users": func.count(User.id),
+                "assets": func.count(GenericAsset.id.distinct()),
+                "users": func.count(User.id.distinct()),
             }
+            sort_column = valid_sort_columns[sort_by]
 
             query = query.join(GenericAsset, isouter=True).join(User, isouter=True)
+            # The account ID breaks ties, so pages neither repeat nor skip accounts.
             query = query.group_by(Account.id).order_by(
-                valid_sort_columns[sort_by].asc()
-                if sort_dir == "asc"
-                else valid_sort_columns[sort_by].desc()
+                sort_column.asc() if sort_dir == "asc" else sort_column.desc(),
+                Account.id,
             )
 
         if page:
