@@ -275,7 +275,7 @@ class AccountAPI(FlaskView):
             - Accounts
         """
 
-        context = "via API"
+        context = "via the API or UI"
         consultancy_account_id = account_data.get("consultancy_account_id")
         if consultancy_account_id is not None:
             consultancy_account = db.session.get(Account, consultancy_account_id)

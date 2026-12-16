@@ -15,7 +15,7 @@ from werkzeug.exceptions import Forbidden
 
 from flexmeasures.data import db
 from flexmeasures.data.models.data_sources import DataGenerator
-from flexmeasures.data.services.automations import record_outcome_on_automation_run
+from flexmeasures.data.services.automations import record_outcome_on_automation_run, via
 from flexmeasures.utils.job_utils import KNOWN_JOB_QUEUES, job_result_ttl
 
 
@@ -231,7 +231,7 @@ class AutomationHandler:
         db.session.flush()
         AssetAuditLog.add_record(
             asset,
-            f"Created automation '{automation.name}' ({automation.id}) via {kwargs.get('origin', 'API')}.",
+            f"Created automation '{automation.name}' ({automation.id}) via {via(kwargs.get('origin', 'API'))}.",
         )
         return automation, prepared.warnings
 

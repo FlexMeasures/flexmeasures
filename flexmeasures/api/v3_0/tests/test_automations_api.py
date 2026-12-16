@@ -634,6 +634,21 @@ def test_post_and_patch_automation_monitoring(
             AssetAuditLog.event.contains("monitoring switched on"),
         )
     ).all()
+    # The UI edits through the API too, so the audit log does not claim it was "via API" (#2858).
+    events = db.session.scalars(
+        select(AssetAuditLog.event).where(
+            AssetAuditLog.affected_asset_id == battery.id,
+            AssetAuditLog.event.contains(f"({automation.id})"),
+        )
+    ).all()
+    assert any(
+        e.startswith("Created automation") and e.endswith(" via the API or UI.")
+        for e in events
+    ), events
+    assert any(
+        e.startswith("Updated automation") and e.endswith(" Via the API or UI.")
+        for e in events
+    ), events
 
 
 @pytest.mark.parametrize(
