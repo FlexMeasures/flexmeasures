@@ -56,6 +56,10 @@ request can add or override the parts that are specific to that run. See
 :ref:`flexibility_configuration` for the complete flex-context and flex-model
 reference.
 
+A schedule can also come with reaction rules:
+a device that sets ``react`` in its flex-model can then follow a surprise at the connection within seconds, between two schedules.
+See :ref:`reaction_rules`.
+
 
 Triggering a schedule computation
 ---------------------------------

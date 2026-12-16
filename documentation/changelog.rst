@@ -82,6 +82,7 @@ Infrastructure / Support
 * Show a complete, tested example of a plugin automation type in the plugin docs, including how to enable it and try out one run, and correct which rules plugin schemas need to follow [see `PR #2705 <https://www.github.com/FlexMeasures/flexmeasures/pull/2705>`_]
 * Read the beliefs of several sensors with one database query per group of sensors that share timing properties, rather than one query per sensor, for instance when showing several sensors in one chart or when a scheduler reads the signals of many sites [see `PR #2799 <https://www.github.com/FlexMeasures/flexmeasures/pull/2799>`_]
 * Old automation runs are deleted from the database once an hour, after a time-to-live per automation type (by default 14 days for ingestion, 90 for scheduling and 60 for others), set with the new ``FLEXMEASURES_AUTOMATION_DBLOGS_TTL`` setting; each automation's latest run and failures that monitoring has not reported yet are kept [see `PR #2908 <https://www.github.com/FlexMeasures/flexmeasures/pull/2908>`_]
+* Show a tree icon (graph 2) for assets of the type ``feeder`` [see `PR #3034 <https://www.github.com/FlexMeasures/flexmeasures/pull/3034>`_]
 
 Bugfixes
 -----------
