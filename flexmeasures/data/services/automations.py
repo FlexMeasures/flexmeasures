@@ -400,7 +400,8 @@ def claim_existing_automation_run(
     A runner which fails releases its own claim, so its run is immediately retryable.
 
     :param dispatch_states: the dispatch states the run may be in to be claimed;
-                            a run that is 'waiting' for its upstream runs is claimed only once they ended (see `release_automation_runs_waiting_for`).
+                            a run that is 'waiting' for its upstream runs is claimed only once they ended (see `release_automation_runs_waiting_for`),
+                            however many attempts it has left, as starting to wait counts as an attempt, but nothing failed.
     """
     owner = owner or _runner_owner()
     now = _now_utc()
@@ -410,7 +411,10 @@ def claim_existing_automation_run(
             AutomationRun.id == run.id,
             AutomationRun.dispatch_state.in_(dispatch_states),
             AutomationRun.dispatch_completed_at.is_(None),
-            AutomationRun.attempt_count < max_dispatch_attempts(run.automation),
+            or_(
+                AutomationRun.dispatch_state == "waiting",
+                AutomationRun.attempt_count < max_dispatch_attempts(run.automation),
+            ),
             _claim_is_available(now),
         )
         .values(

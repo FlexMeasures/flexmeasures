@@ -240,6 +240,24 @@ def test_a_dependent_run_waits_while_its_upstream_job_is_retried(
     assert _run_of(fresh_db, tariff).execution_state == "succeeded"
 
 
+def test_a_dependent_run_with_one_dispatch_attempt_does_not_use_it_up_by_waiting(
+    fresh_db, app, make_automation
+):
+    """Starting to wait is no failed attempt, so a run that may only be dispatched once still runs once its upstream run ended."""
+    prices = make_automation("Import prices")
+    tariff = make_automation("Compute tariff", depends_on=[prices])
+    tariff.max_dispatch_attempts = 1
+    fresh_db.session.commit()
+    assert _tick()[tariff.id]["dispatch_state"] == "waiting"
+
+    _work(app, _run_of(fresh_db, prices))
+
+    tariff_run = _run_of(fresh_db, tariff)
+    assert tariff_run.dispatch_state == "queued"
+    _work(app, tariff_run)
+    assert _run_of(fresh_db, tariff).execution_state == "succeeded"
+
+
 def test_a_dependent_run_that_allows_for_failure_runs_anyway(
     fresh_db, app, make_automation, failing_value
 ):
