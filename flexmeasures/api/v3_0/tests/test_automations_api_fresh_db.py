@@ -624,13 +624,13 @@ def test_retry_settings_are_set_and_reset_through_the_api(
 @pytest.mark.parametrize(
     "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
 )
-def test_a_report_automation_cannot_set_dispatch_retries_through_the_api(
+def test_a_report_automation_can_set_dispatch_retries_through_the_api(
     app,
     fresh_db,
     add_battery_assets_fresh_db,
     requesting_user,
 ):
-    """Only forecast and schedule runs are queued again, so a report automation that sets how is refused, rather than silently not retried."""
+    """Report runs are queued again, so neither retry setting is what a report automation is refused for (its parameters are)."""
     battery = add_battery_assets_fresh_db["Test battery"]
     with app.test_client() as client:
         response = client.post(
@@ -646,5 +646,5 @@ def test_a_report_automation_cannot_set_dispatch_retries_through_the_api(
             },
         )
     assert response.status_code == 422, response.json
-    assert "max-dispatch-attempts" in str(response.json)
+    assert "max-dispatch-attempts" not in str(response.json)
     assert "max-job-retries" not in str(response.json)

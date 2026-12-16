@@ -2011,6 +2011,66 @@ def test_a_failed_report_job_is_retried(
     assert (stored_report.values.T == [1, 2 + 3, 4 + 5, 6 + 7, 8 + 9]).all()
 
 
+def test_a_report_run_that_failed_to_be_queued_keeps_its_window(
+    app,
+    fresh_db,
+    setup_dummy_data_fresh_db,
+    clean_redis,
+    tmp_path,
+    freeze_server_now,
+    monkeypatch,
+):
+    """A second attempt queues the report the first one planned, also when another report covered part of its window since."""
+    from flexmeasures.cli.data_add import add_automation
+    from flexmeasures.cli.jobs import run_automations
+    from flexmeasures.data.models.automations import AutomationRun
+    from flexmeasures.data.models.time_series import Sensor
+    from flexmeasures.data.services.automations import record_automation_run
+
+    sensor1_id, sensor2_id, report_sensor_id, _ = setup_dummy_data_fresh_db
+    report_sensor = fresh_db.session.get(Sensor, report_sensor_id)
+    runner = app.test_cli_runner()
+    cli_input = _report_automation_cli_input(
+        tmp_path,
+        sensor1_id,
+        sensor2_id,
+        report_sensor_id,
+        asset_id=report_sensor.generic_asset_id,
+    )
+    cli_input[cli_input.index("0 1 * * *")] = "0 10 * * *"
+    cli_input += ["--timezone", "UTC"]
+    due_at = datetime(2023, 4, 10, 10, 0, tzinfo=timezone.utc)
+    freeze_server_now(due_at)
+    result = runner.invoke(add_automation, cli_input)
+    assert "Successfully created" in result.output, result.output
+    automation = fresh_db.session.scalars(select(Automation)).one()
+    record_automation_run(automation.id, due_at - timedelta(hours=10))
+
+    def drop_connection(job):
+        raise ConnectionError("The connection dropped.")
+
+    queue = app.queues["reporting"]
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "enqueue_job", drop_connection)
+        runner.invoke(run_automations)
+    run = fresh_db.session.scalars(select(AutomationRun)).one()
+    assert (run.attempt_count, run.dispatch_state) == (1, "failed")
+    assert queue.job_ids == []
+
+    record_automation_run(automation.id, due_at - timedelta(hours=5))
+    freeze_server_now(due_at + timedelta(minutes=1))
+    result = runner.invoke(run_automations)
+    assert result.exit_code == 0, result.output
+
+    [job] = queue.jobs
+    assert job.id == f"automation-run-{run.id}-report"
+    window = [
+        datetime.fromisoformat(job.kwargs["parameters"][field])
+        for field in ("start", "end")
+    ]
+    assert window == [due_at - timedelta(hours=10), due_at]
+
+
 @pytest.mark.parametrize("edited", ["after queueing", "before dispatching"])
 def test_report_run_planned_before_an_edit_reports_what_it_was_planned_with(
     app,

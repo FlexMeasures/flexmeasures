@@ -944,15 +944,17 @@ def test_a_schedule_run_is_dispatched_a_second_time_as_a_forecast_run_is(
     assert schedule_run.id in claimed_ids
 
 
-@pytest.mark.parametrize("automation_type", ("reporting", "my-plugin-type"))
-def test_a_run_of_another_type_is_not_dispatched_a_second_time(
-    fresh_db, due_forecast_automation, freeze_server_now, automation_type
+@pytest.mark.parametrize(
+    "automation_type, expect_retried", [("reporting", True), ("gone-plugin", False)]
+)
+def test_a_run_of_another_type_is_dispatched_a_second_time_if_its_type_is_installed(
+    fresh_db,
+    due_forecast_automation,
+    freeze_server_now,
+    automation_type,
+    expect_retried,
 ):
-    """Only forecast and schedule runs are retried, as only their jobs carry IDs derived from the run.
-
-    A report or plugin run whose dispatch stopped halfway is left where it failed,
-    since its jobs take a fresh ID on every dispatch, and a retry could queue the same work twice.
-    """
+    """A report run is dispatched again as a forecast run is, and a run of a type whose plugin is gone is left where it failed."""
     from flexmeasures.data.services.automations import (
         get_dispatchable_automation_runs,
     )
@@ -969,7 +971,60 @@ def test_a_run_of_another_type_is_not_dispatched_a_second_time(
         claimed.run.id for claimed in get_dispatchable_automation_runs(owner="runner:1")
     }
 
-    assert run.id not in claimed_ids
+    assert (run.id in claimed_ids) == expect_retried
+
+
+def test_report_runs_that_failed_before_the_upgrade_are_not_dispatched_again(
+    fresh_db, due_forecast_automation, freeze_server_now
+):
+    """The migration counts their attempts as used up, as they may be old, and leaves forecast runs and waiting runs alone."""
+    from importlib import util
+    from pathlib import Path
+
+    import flexmeasures
+    from flexmeasures.data.services.automations import (
+        get_dispatchable_automation_runs,
+    )
+
+    path = (
+        Path(flexmeasures.__file__).parent
+        / "data/migrations/versions/c4b8e1f72a96_leave_failed_report_and_plugin_runs_as_they_are.py"
+    )
+    spec = util.spec_from_file_location("use_up_attempts_migration", path)
+    migration = util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+
+    freeze_server_now(datetime(2026, 8, 5, 2, 0, tzinfo=timezone.utc))
+    runs = {
+        name: _add_partially_queued_run(
+            fresh_db,
+            due_forecast_automation,
+            automation_type,
+            datetime(2026, 8, 5, 1, minute, tzinfo=timezone.utc),
+        )
+        for name, automation_type, minute in [
+            ("report", "reporting", 15),
+            ("waiting report", "reporting", 20),
+            ("forecast", "forecasting", 25),
+        ]
+    }
+    runs["waiting report"].dispatch_state = "waiting"
+    fresh_db.session.commit()
+
+    migration.use_up_dispatch_attempts(fresh_db.session.connection())
+    fresh_db.session.commit()
+    fresh_db.session.expire_all()
+
+    assert {name: run.attempt_count for name, run in runs.items()} == {
+        "report": 20,
+        "waiting report": 1,
+        "forecast": 1,
+    }
+    claimed_ids = {
+        claimed.run.id for claimed in get_dispatchable_automation_runs(owner="runner:1")
+    }
+    assert runs["report"].id not in claimed_ids
+    assert runs["forecast"].id in claimed_ids
 
 
 def test_a_dispatch_that_keeps_failing_is_given_up_on(

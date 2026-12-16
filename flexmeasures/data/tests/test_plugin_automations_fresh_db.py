@@ -677,79 +677,116 @@ def test_a_plugin_type_does_not_retry_unless_it_declares_that_safe(
     assert run.job_intents[0].retry_due_at is None
 
 
-def test_a_job_that_ended_before_its_run_recorded_it_is_caught_up_on(
-    fresh_db, app, ingestion_plugin, ingestion_assets, monkeypatch
+@pytest.mark.parametrize("outcome", ["succeeded", "failed"])
+def test_a_job_that_ended_before_it_was_recorded_as_queued_keeps_its_outcome(
+    fresh_db, app, ingestion_plugin, ingestion_assets, monkeypatch, outcome
 ):
-    """A worker may finish a job before the run that queued it has recorded it, so the run takes the outcome from Redis."""
+    """A worker may finish a job before the runner gets to record that it was queued, which must not undo what the worker recorded."""
     from flexmeasures.data.models.automations import AutomationRun
-    from flexmeasures.data.services import automations as automation_services
-
-    root, sensors = ingestion_assets
-    automation = make_automation(fresh_db, root, sensors[0], parameters={"value": 3})
-    run = _claimed_run(fresh_db, automation)
-    run_id = run.id
-    record_automation_run_jobs = automation_services.record_automation_run_jobs
-    held_back = []
-    monkeypatch.setattr(
-        automation_services,
-        "record_automation_run_jobs",
-        lambda *args: held_back.append(args),
-    )
-    result = run_automation(automation, automation_run=run)
-    work_on_rq(
-        app.queues["ingestion"],
-        job=Job.fetch(result["job_id"], connection=app.redis_connection),
-    )
-
-    record_automation_run_jobs(*held_back[0])
-
-    fresh_db.session.expire_all()
-    run = fresh_db.session.get(AutomationRun, run_id)
-    assert run.execution_state == "succeeded"
-
-
-def test_a_job_that_failed_before_its_run_recorded_it_is_caught_up_on_with_its_error(
-    fresh_db, app, ingestion_plugin, ingestion_assets, monkeypatch
-):
-    """A worker may fail a job before the run that queued it has recorded it, so the run takes the error from Redis.
-
-    That is the summary the queue's exception handler stored, so the run names the error's own type, rather than a stand-in.
-    """
-    from flexmeasures.cli.jobs import handle_worker_exception
-    from flexmeasures.data.models.automations import AutomationRun
-    from flexmeasures.data.services import automations as automation_services
 
     def fail(self, value):
         raise ValueError("no readings to ingest")
 
-    monkeypatch.setattr(MockIngestionGenerator, "_compute", fail)
+    if outcome == "failed":
+        monkeypatch.setattr(MockIngestionGenerator, "_compute", fail)
     root, sensors = ingestion_assets
     automation = make_automation(fresh_db, root, sensors[0], parameters={"value": 3})
     run = _claimed_run(fresh_db, automation)
     run_id = run.id
-    record_automation_run_jobs = automation_services.record_automation_run_jobs
-    held_back = []
-    monkeypatch.setattr(
-        automation_services,
-        "record_automation_run_jobs",
-        lambda *args: held_back.append(args),
-    )
-    result = run_automation(automation, automation_run=run)
-    work_on_rq(
-        app.queues["ingestion"],
-        exc_handler=handle_worker_exception,
-        job=Job.fetch(result["job_id"], connection=app.redis_connection),
-    )
+    queue = app.queues["ingestion"]
+    enqueue_job = queue.enqueue_job
 
-    record_automation_run_jobs(*held_back[0])
+    def enqueue_and_work(job):
+        monkeypatch.setattr(queue, "enqueue_job", enqueue_job)
+        enqueue_job(job)
+        work_on_rq(queue)
+
+    monkeypatch.setattr(queue, "enqueue_job", enqueue_and_work)
+    run_automation(automation, automation_run=run)
 
     fresh_db.session.expire_all()
     run = fresh_db.session.get(AutomationRun, run_id)
-    assert run.execution_state == "failed"
-    assert (run.last_error_type, run.last_error_message) == (
-        "ValueError",
-        "no readings to ingest",
+    assert (run.execution_state, run.job_intents[0].status) == (outcome, outcome)
+    assert run.dispatch_state == "queued"
+    if outcome == "failed":
+        assert (run.last_error_type, run.last_error_message) == (
+            "ValueError",
+            "no readings to ingest",
+        )
+
+
+@pytest.mark.parametrize("failing_step", ["before queueing", "after queueing"])
+def test_a_plugin_run_that_failed_to_be_queued_is_queued_once(
+    fresh_db,
+    app,
+    ingestion_plugin,
+    ingestion_assets,
+    monkeypatch,
+    freeze_server_now,
+    failing_step,
+):
+    """A second attempt queues the run's job only if the first one did not, whether or not the type declares its jobs safe to retry."""
+    from datetime import datetime, timezone
+
+    from flexmeasures.cli.jobs import run_automations
+    from flexmeasures.data.models.automations import AutomationRun
+
+    app.automation_handlers["mock-ingestion"] = replace(
+        app.automation_handlers["mock-ingestion"], safe_to_retry=False
     )
+    due_at = datetime(2026, 8, 5, 1, 0, tzinfo=timezone.utc)
+    freeze_server_now(due_at)
+    root, sensors = ingestion_assets
+    make_automation(fresh_db, root, sensors[0], parameters={"value": 3}, timezone="UTC")
+    queue = app.queues["ingestion"]
+    broken, method = (
+        (queue, "enqueue_job")
+        if failing_step == "before queueing"
+        else (app.job_map, "add")
+    )
+
+    def drop_connection(*args, **kwargs):
+        raise ConnectionError("The connection dropped.")
+
+    runner = app.test_cli_runner()
+    with monkeypatch.context() as patch:
+        patch.setattr(broken, method, drop_connection)
+        runner.invoke(run_automations)
+    run = fresh_db.session.scalars(select(AutomationRun)).one()
+    job_id = f"automation-run-{run.id}-job"
+    assert run.attempt_count == 1
+    assert run.dispatch_completed_at is None
+    assert queue.job_ids == ([] if failing_step == "before queueing" else [job_id])
+
+    freeze_server_now(due_at + timedelta(minutes=1))
+    result = runner.invoke(run_automations)
+    assert result.exit_code == 0, result.output
+    assert queue.job_ids == [job_id]
+    work_on_rq(queue)
+
+    fresh_db.session.expire_all()
+    run = fresh_db.session.scalars(select(AutomationRun)).one()
+    assert (run.attempt_count, run.dispatch_state, run.execution_state) == (
+        2,
+        "queued",
+        "succeeded",
+    )
+    assert len(fresh_db.session.scalars(select(TimedBelief)).all()) == 1
+
+
+def test_a_type_that_queues_its_own_jobs_is_not_dispatched_again(app, ingestion_plugin):
+    """FlexMeasures cannot tell which jobs such a handler queued, so a second attempt could queue them twice."""
+    from flexmeasures.data.services.automations import types_retrying_dispatch
+
+    class OwnQueueingHandler(AutomationHandler):
+        def run(self, automation, automation_run=None, scheduled_at=None):
+            raise NotImplementedError
+
+    assert "mock-ingestion" in types_retrying_dispatch()
+    app.automation_handlers["mock-ingestion"] = OwnQueueingHandler(
+        "mock-ingestion", "Own queueing", generator_class=MockIngestionGenerator
+    )
+    assert "mock-ingestion" not in types_retrying_dispatch()
 
 
 @pytest.mark.parametrize("edited", ["after queueing", "before dispatching"])

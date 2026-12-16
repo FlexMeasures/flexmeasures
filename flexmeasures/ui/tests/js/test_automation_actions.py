@@ -76,7 +76,7 @@ def automation_script(
         always_shown_automation_types=["forecasting", "scheduling"],
         plugin_automation_types=PLUGIN_AUTOMATION_TYPES,
         automation_types_retrying_jobs=["forecasting", "scheduling", "reporting"],
-        automation_types_retrying_dispatch=("forecasting", "scheduling"),
+        automation_types_retrying_dispatch=("forecasting", "scheduling", "reporting"),
         config={"FLEXMEASURES_JOB_TTL": timedelta(days=7)},
         current_user={"id": 2, "account_id": user_account_id},
     )

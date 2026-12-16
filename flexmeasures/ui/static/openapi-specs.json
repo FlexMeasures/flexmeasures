@@ -7877,7 +7877,7 @@
             "default": null,
             "minimum": 1,
             "maximum": 20,
-            "description": "How often a runner may try to queue the jobs of one scheduled run, the first try included, before giving up on it (1 to 20). Null keeps the default of 5. Only for forecast and schedule automations; for other types, leave it null.",
+            "description": "How often a runner may try to queue the jobs of one scheduled run, the first try included, before giving up on it (1 to 20). Null keeps the default of 5.",
             "example": 5
           },
           "dispatch-retry-delay": {
@@ -8005,7 +8005,7 @@
             ],
             "minimum": 1,
             "maximum": 20,
-            "description": "How often a runner may try to queue the jobs of one scheduled run, the first try included, before giving up on it (1 to 20). Null keeps the default of 5. Only for forecast and schedule automations; for other types, leave it null.",
+            "description": "How often a runner may try to queue the jobs of one scheduled run, the first try included, before giving up on it (1 to 20). Null keeps the default of 5.",
             "example": 5
           },
           "dispatch-retry-delay": {

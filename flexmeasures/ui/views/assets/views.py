@@ -13,8 +13,8 @@ from pytz import all_timezones
 from flexmeasures.data import db
 from flexmeasures.data.automations import get_automation_types
 from flexmeasures.data.services.automations import (
-    AUTOMATION_RUN_RETRIED_TYPES,
     retries_failed_jobs,
+    types_retrying_dispatch,
     user_administers_automations,
 )
 from flexmeasures.auth.policy import check_access
@@ -350,7 +350,7 @@ class AssetCrudUI(FlaskView):
             automation_types_retrying_jobs=[
                 type_id for type_id in registered_types if retries_failed_jobs(type_id)
             ],
-            automation_types_retrying_dispatch=AUTOMATION_RUN_RETRIED_TYPES,
+            automation_types_retrying_dispatch=types_retrying_dispatch(),
             automation_types_shown_at_first=automation_types_shown_at_first,
             automation_counts_at_first=automation_counts_at_first,
             automation_type_open_at_first=automation_type_open_at_first,

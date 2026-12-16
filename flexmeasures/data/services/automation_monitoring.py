@@ -23,9 +23,9 @@ from flexmeasures.data.models.automations import (
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.models.user import Role, User
 from flexmeasures.data.services.automations import (
-    AUTOMATION_RUN_RETRIED_TYPES,
     DIRECT_RUN_OF,
     max_dispatch_attempts_criterion,
+    types_retrying_dispatch,
 )
 from flexmeasures.utils.time_utils import server_now
 
@@ -106,8 +106,8 @@ def _dispatch_failed_for_good(now: datetime):
 
     No runner may hold a live claim on it, or it is still being dispatched.
     A run waiting for the runs of other automations has not been dispatched yet, so it has not failed.
-    Only a scheduled forecast or schedule run is dispatched again, until its attempts are used up (see `get_dispatchable_automation_runs`),
-    so any other run has failed for good after its first attempt.
+    Only a scheduled run is dispatched again, until its attempts are used up (see `get_dispatchable_automation_runs`),
+    so a run on demand, or one of a type that is not retried (see `types_retrying_dispatch`), has failed for good after its first attempt.
     """
     return and_(
         AutomationRun.dispatch_completed_at.is_(None),
@@ -120,7 +120,7 @@ def _dispatch_failed_for_good(now: datetime):
         not_(
             and_(
                 AutomationRun.trigger == "schedule",
-                AutomationRun.automation_type.in_(AUTOMATION_RUN_RETRIED_TYPES),
+                AutomationRun.automation_type.in_(types_retrying_dispatch()),
                 AutomationRun.attempt_count < max_dispatch_attempts_criterion(),
             )
         ),

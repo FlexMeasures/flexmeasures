@@ -1955,8 +1955,7 @@ def add_forecast(  # noqa: C901
     "max_dispatch_attempts",
     type=click.IntRange(1, MAX_DISPATCH_ATTEMPTS),
     default=None,
-    help="How often a runner may try to queue the jobs of one scheduled run, the first try included. Defaults to 5."
-    " Forecast and schedule automations only.",
+    help="How often a runner may try to queue the jobs of one scheduled run, the first try included. Defaults to 5.",
 )
 @click.option(
     "--dispatch-retry-delay",
