@@ -199,6 +199,33 @@ def test_asset_page(db, client, setup_assets, as_prosumer_user1, view):
         assert "Location".encode() in asset_page.data
 
 
+def highlighted_menu_links(html: bytes) -> list[str]:
+    """The links of the menu items marked active."""
+    return re.findall(r'class="nav-item active".*?href="/([^"]*)"', html.decode(), re.S)
+
+
+@pytest.mark.parametrize(
+    "email, expected",
+    [
+        # Without the Assets item, a user reaches assets through My Account (#2864).
+        ("test_prosumer_user@seita.nl", "accounts/{account_id}"),
+        ("flexmeasures-admin@seita.nl", "assets"),
+    ],
+)
+def test_asset_page_highlights_the_menu_item_leading_to_it(
+    db, client, setup_assets, email, expected
+):
+    asset = find_user_by_email("test_prosumer_user@seita.nl").account.generic_assets[0]
+    expected = expected.format(account_id=asset.account_id)
+    login(client, email, "testtest")
+    asset_page = client.get(
+        url_for("AssetCrudUI:properties", id=asset.id), follow_redirects=True
+    )
+    logout(client)
+    assert asset_page.status_code == 200
+    assert highlighted_menu_links(asset_page.data) == [expected]
+
+
 @pytest.mark.parametrize("default_view", ["Automations", "Graphs"])
 def test_asset_page_opens_the_view_set_as_default(
     db, client, setup_assets, as_prosumer_user1, default_view
