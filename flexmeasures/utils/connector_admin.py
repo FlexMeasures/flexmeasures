@@ -27,6 +27,7 @@ import logging
 import os
 from datetime import datetime, timezone
 import re
+import ssl
 from typing import Any
 from urllib.parse import quote, urlsplit
 
@@ -349,6 +350,23 @@ def qr_svg_data_uri(value: Any) -> str | None:
     return "data:image/svg+xml;base64," + base64.b64encode(encoded).decode("ascii")
 
 
+def _reason(exc: requests.exceptions.RequestException) -> str:
+    """The innermost reason of a transport error, such as "Connection refused", rather than urllib3's whole retry message; the whole message otherwise."""
+    reason: BaseException | None = exc
+    while reason is not None:
+        if isinstance(reason, ssl.SSLError) and reason.reason:
+            return str(reason.reason).replace("_", " ").lower()
+        if isinstance(reason, OSError) and reason.strerror:
+            return reason.strerror
+        if isinstance(getattr(reason, "reason", None), BaseException):
+            reason = getattr(reason, "reason")  # urllib3's MaxRetryError
+        elif reason.args and isinstance(reason.args[0], BaseException):
+            reason = reason.args[0]
+        else:
+            reason = reason.__cause__ or reason.__context__
+    return str(exc)
+
+
 class FingerprintPinningAdapter(HTTPAdapter):
     """A transport adapter which accepts the one certificate whose SHA-256 fingerprint is given, and no other.
 
@@ -542,17 +560,21 @@ class ConnectorAdminClient:
                 allow_redirects=False,
             )
         except requests.exceptions.SSLError as exc:
-            raise ConnectorUnavailable(
-                self.name,
-                f"The TLS connection to {self.config.admin_url} failed: {exc}",
-            ) from exc
+            if "Fingerprints did not match" in str(exc):
+                message = (
+                    f"The TLS connection to {self.config.admin_url} was refused: the daemon's certificate does not match its 'tls_fingerprint'."
+                    " If the daemon got a new certificate, read its fingerprint on the daemon itself and update FLEXMEASURES_CONNECTORS."
+                )
+            else:
+                message = f"The TLS connection to {self.config.admin_url} failed: {_reason(exc)}"
+            raise ConnectorUnavailable(self.name, message) from exc
         except requests.exceptions.Timeout as exc:
             raise ConnectorUnavailable(
                 self.name, f"No answer from {self.config.admin_url} in time."
             ) from exc
         except requests.exceptions.RequestException as exc:
             raise ConnectorUnavailable(
-                self.name, f"Could not reach {self.config.admin_url}: {exc}"
+                self.name, f"Could not reach {self.config.admin_url}: {_reason(exc)}"
             ) from exc
         if response.status_code in expected:
             return response

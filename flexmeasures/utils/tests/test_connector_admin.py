@@ -517,8 +517,10 @@ def _tls_client(tls_daemon, **settings) -> ConnectorAdminClient:
 
 
 def test_a_self_signed_daemon_is_refused_without_a_pin(tls_daemon):
-    with pytest.raises(ConnectorUnavailable, match="TLS connection"):
+    with pytest.raises(ConnectorUnavailable, match="TLS connection") as info:
         _tls_client(tls_daemon).health()
+    # the reason, rather than urllib3's whole retry message
+    assert info.value.message.endswith("failed: certificate verify failed")
 
 
 def test_a_pinned_daemon_certificate_is_trusted(tls_daemon):
@@ -536,8 +538,26 @@ def test_a_pinned_daemon_certificate_is_trusted(tls_daemon):
 
 def test_a_certificate_with_another_fingerprint_is_refused(tls_daemon):
     other = "SHA256:" + ":".join(["AB"] * 32)
-    with pytest.raises(ConnectorUnavailable, match="TLS connection"):
+    with pytest.raises(ConnectorUnavailable, match="TLS connection") as info:
         _tls_client(tls_daemon, tls_fingerprint=other).health()
+    assert "does not match its 'tls_fingerprint'" in info.value.message
+    assert "HTTPSConnectionPool" not in info.value.message
+
+
+def test_a_daemon_which_refuses_the_connection_says_so_briefly():
+    import socket
+
+    with socket.socket() as closed:
+        closed.bind(("127.0.0.1", 0))
+        port = closed.getsockname()[1]
+    (config,) = normalize_connectors(
+        [{"name": "Gone", "admin_url": f"http://127.0.0.1:{port}/admin"}]
+    )
+    with pytest.raises(ConnectorUnavailable) as info:
+        ConnectorAdminClient(config).health()
+    assert info.value.message == (
+        f"Could not reach http://127.0.0.1:{port}/admin: Connection refused"
+    )
 
 
 def test_a_ca_bundle_verifies_the_daemon_certificate(tls_daemon):
