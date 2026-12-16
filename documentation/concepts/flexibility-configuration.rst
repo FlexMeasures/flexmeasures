@@ -513,11 +513,11 @@ For more details on the possible formats for field values, see :ref:`variable_qu
 For more details on the possible formats for field values, see :ref:`variable_quantities`.
 
 
-Reacting to deviations at the connection
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Reaction rules
+^^^^^^^^^^^^^^
 
-A device whose flex-model sets ``react`` to true gets reaction rules with its schedule:
-reflexes that let it respond locally, within seconds, to a deviation at the connection, as far as responding pays and the plan allows.
+A device whose flex-model sets ``react`` to true gets reaction rules with its schedule,
+with which it follows a surprise at the connection locally, within seconds, as far as that pays and the plan allows.
 See :ref:`reaction_rules` for what FlexMeasures serves, and how a controller applies it.
 
 

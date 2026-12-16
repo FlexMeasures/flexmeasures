@@ -1,17 +1,16 @@
 .. _reaction_rules:
 
-Reacting to deviations
-======================
+Reaction rules
+==============
 
-A schedule now comes with reflexes.
-Next to its plan, a device that opts in gets rules for responding to a surprise at the connection, such as a passing cloud, a kettle or a car that leaves early,
-within seconds and without waiting for a new schedule,
-as far as responding pays and the plan allows.
-These reflexes are the reaction rules: per device and per slot, a reference and a response curve.
+A schedule can come with reaction rules, which handle surprises between schedules.
+Next to its plan, a device that opts in gets, per slot, a reference and a response curve,
+with which it follows a surprise at the connection, such as a passing cloud, a kettle or a car that leaves early, within seconds and without waiting for a new schedule,
+as far as that pays and the plan allows.
 
 .. warning::
 
-    Reacting to deviations is experimental. The design of the reaction rules is not final yet:
+    Reaction rules are experimental. Their design is not final yet:
     please test them, but expect breaking changes, which may come without a deprecation period.
     The ``react`` field of the flex-model and the ``reaction`` field of the schedule response are not part of the stable API v3,
     so do not rely on them in production yet.
@@ -21,8 +20,8 @@ These reflexes are the reaction rules: per device and per slot, a reference and 
     :depth: 1
 
 
-Why a schedule needs reflexes
------------------------------
+Why a schedule needs reaction rules
+----------------------------------
 
 A schedule plans each device's power against a forecast of the uncontrolled power at the connection (the base load and generation behind the main meter, which FlexMeasures does not schedule).
 That forecast is wrong within minutes.
@@ -51,7 +50,7 @@ and the curves are evaluated with the client's own code.
     Following the plan blindly, the charger keeps charging at the planned rate through the cloud, so the house imports,
     and through the sunny spell, so the surplus is exported at a negative price;
     in the evening, it discharges as planned while the oven pushes the house into the peak price.
-    With its reflexes, the charger charges less during the cloud, more during the sunny spell, and discharges harder while the oven is on,
+    With reaction rules, the charger charges less during the cloud, more during the sunny spell, and discharges harder while the oven is on,
     and the connection stays where the plan put it.
 
 .. figure:: https://raw.githubusercontent.com/FlexMeasures/screenshots/main/flexmeasures-client/reaction-rules-cost.png
