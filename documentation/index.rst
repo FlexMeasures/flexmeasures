@@ -173,7 +173,6 @@ In :ref:`getting_started`, we have some helpful tips how to dive into this docum
     :maxdepth: 1
     
     features/scheduling
-    features/reacting
     features/forecasting
     features/reporting
     features/automations
@@ -206,6 +205,7 @@ In :ref:`getting_started`, we have some helpful tips how to dive into this docum
     concepts/time-series-and-beliefs
     concepts/data-pipelining
     concepts/flexibility-configuration
+    concepts/reacting
     concepts/security_auth
     concepts/commitments
     concepts/device_scheduler
