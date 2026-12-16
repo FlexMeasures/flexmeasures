@@ -21,7 +21,7 @@ as far as that pays and the plan allows.
 
 
 Why a schedule needs reaction rules
-----------------------------------
+-----------------------------------
 
 A schedule plans each device's power against a forecast of the uncontrolled power at the connection (the base load and generation behind the main meter, which FlexMeasures does not schedule).
 That forecast is wrong within minutes.
