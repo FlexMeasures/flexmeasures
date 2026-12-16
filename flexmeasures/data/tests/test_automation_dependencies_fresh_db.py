@@ -22,6 +22,7 @@ from flexmeasures.data.services.automations import (
     run_automation,
     get_chain_automations,
     plan_automation_chain,
+    retry_failed_automation_jobs,
     run_automation_chain,
     skip_stale_automation_runs,
     update_automation,
@@ -194,6 +195,49 @@ def test_a_dependent_run_is_skipped_when_its_upstream_run_failed(
         for job_id in app.queues["ingestion"].job_ids
     }
     assert flows.id not in queued_for
+
+
+@pytest.mark.parametrize("allow_failure", [False, True])
+def test_a_dependent_run_waits_while_its_upstream_job_is_retried(
+    fresh_db, app, make_automation, monkeypatch, freeze_server_now, allow_failure
+):
+    """A chain picks up where it was once a retried import succeeds, such as a price import that its forecasts and tariffs wait for.
+
+    Allowing for failure makes no difference: until the retries run out, the upstream run did not fail.
+    """
+    freeze_server_now(TICK)
+    prices = make_automation("Import prices")
+    prices.max_job_retries = 1
+    prices.job_retry_delay = timedelta(minutes=10)
+    tariff = make_automation(
+        "Compute tariff", depends_on=[prices], allow_failure=allow_failure
+    )
+    compute = MockIngestionGenerator._compute
+    failures = [ValueError("The prices for tomorrow are not published yet.")]
+
+    def _compute(self, value):
+        if failures:
+            raise failures.pop()
+        return compute(self, value)
+
+    monkeypatch.setattr(MockIngestionGenerator, "_compute", _compute)
+    _tick()
+    _work(app, _run_of(fresh_db, prices))
+
+    assert _run_of(fresh_db, prices).execution_state == "running"
+    tariff_run = _run_of(fresh_db, tariff)
+    assert tariff_run.dispatch_state == "waiting"
+    assert tariff_run.job_intents == []
+
+    retry_due_at = _run_of(fresh_db, prices).job_intents[0].retry_due_at
+    retry_failed_automation_jobs(retry_due_at)
+    _work(app, _run_of(fresh_db, prices))
+
+    assert _run_of(fresh_db, prices).execution_state == "succeeded"
+    tariff_run = _run_of(fresh_db, tariff)
+    assert tariff_run.dispatch_state == "queued"
+    _work(app, tariff_run)
+    assert _run_of(fresh_db, tariff).execution_state == "succeeded"
 
 
 def test_a_dependent_run_that_allows_for_failure_runs_anyway(
