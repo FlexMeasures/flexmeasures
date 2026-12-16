@@ -325,53 +325,91 @@ def device_scheduler(  # noqa C901
     def price_up_select(m, c):
         return deviation_price(commitments[c], "upwards deviation price")
 
+    quantity_by_j: dict[int, dict] = {}
+
     def commitment_quantity_select(m, c, j):
-        quantity = commitments[c][commitments[c]["j"] == j]["quantity"].values[0]
+        if c not in quantity_by_j:
+            # The first quantity per "j", read once per commitment rather than by filtering the frame for every (c, j).
+            lookup: dict = {}
+            for j_value, q in zip(
+                commitments[c]["j"].to_numpy(), commitments[c]["quantity"].to_numpy()
+            ):
+                lookup.setdefault(j_value, q)
+            quantity_by_j[c] = lookup
+        try:
+            quantity = quantity_by_j[c][j]
+        except KeyError:
+            raise IndexError(f"No quantity for commitment {c} at j={j}.") from None
         if np.isnan(quantity):
             return -infinity
         return quantity
 
+    column_arrays: dict[tuple[int, str], np.ndarray] = {}
+
+    def device_column(d, column):
+        """One numpy array per device column, read once (a scalar lookup per time step through pandas is slow)."""
+        key = (d, column)
+        if key not in column_arrays:
+            column_arrays[key] = device_constraints[d][column].to_numpy()
+        return column_arrays[key]
+
+    def nan_min(a, b):
+        """Same as np.nanmin([a, b]), for scalars."""
+        if np.isnan(a):
+            return b
+        if np.isnan(b):
+            return a
+        return a if a <= b else b
+
+    def nan_max(a, b):
+        """Same as np.nanmax([a, b]), for scalars."""
+        if np.isnan(a):
+            return b
+        if np.isnan(b):
+            return a
+        return a if a >= b else b
+
     def device_max_select(m, d, j):
-        min_v = device_constraints[d]["min"].iloc[j]
-        max_v = device_constraints[d]["max"].iloc[j]
-        equal_v = device_constraints[d]["equals"].iloc[j]
+        min_v = device_column(d, "min")[j]
+        max_v = device_column(d, "max")[j]
+        equal_v = device_column(d, "equals")[j]
         if np.isnan(max_v) and np.isnan(equal_v):
             return infinity
         else:
             if not np.isnan(equal_v):
                 # make min_v < equal_v
-                equal_v = np.nanmax([equal_v, min_v])
+                equal_v = nan_max(equal_v, min_v)
 
-            return np.nanmin([max_v, equal_v])
+            return nan_min(max_v, equal_v)
 
     def device_min_select(m, d, j):
-        min_v = device_constraints[d]["min"].iloc[j]
-        max_v = device_constraints[d]["max"].iloc[j]
-        equal_v = device_constraints[d]["equals"].iloc[j]
+        min_v = device_column(d, "min")[j]
+        max_v = device_column(d, "max")[j]
+        equal_v = device_column(d, "equals")[j]
         if np.isnan(min_v) and np.isnan(equal_v):
             return -infinity
         else:
             if not np.isnan(equal_v):
                 # make equal_v <= max_v
-                equal_v = np.nanmin([equal_v, max_v])
+                equal_v = nan_min(equal_v, max_v)
 
-            return np.nanmax([min_v, equal_v])
+            return nan_max(min_v, equal_v)
 
     def device_derivative_max_select(m, d, j):
-        max_v = device_constraints[d]["derivative max"].iloc[j]
-        equal_v = device_constraints[d]["derivative equals"].iloc[j]
+        max_v = device_column(d, "derivative max")[j]
+        equal_v = device_column(d, "derivative equals")[j]
         if np.isnan(max_v) and np.isnan(equal_v):
             return infinity
         else:
-            return np.nanmin([max_v, equal_v])
+            return nan_min(max_v, equal_v)
 
     def device_derivative_min_select(m, d, j):
-        min_v = device_constraints[d]["derivative min"].iloc[j]
-        equal_v = device_constraints[d]["derivative equals"].iloc[j]
+        min_v = device_column(d, "derivative min")[j]
+        equal_v = device_column(d, "derivative equals")[j]
         if np.isnan(min_v) and np.isnan(equal_v):
             return -infinity
         else:
-            return np.nanmax([min_v, equal_v])
+            return nan_max(min_v, equal_v)
 
     def ems_derivative_max_select(m, g, j):
         v = ems_constraints_list[g]["derivative max"].iloc[j]

@@ -1,3 +1,5 @@
+from functools import lru_cache
+
 import click
 import marshmallow as ma
 from click import get_current_context
@@ -119,6 +121,21 @@ def with_appcontext_if_needed():
     return decorator
 
 
+@lru_cache(maxsize=4096)
+def _parse_quantity_cached(text: str) -> ur.Quantity:
+    return ur.Quantity(text)
+
+
+def _parse_quantity(value) -> ur.Quantity:
+    """Parse a value into a quantity, remembering the result for strings (parsing with pint is slow, and the same few strings recur).
+
+    Quantities are not changed in place by the arithmetic used here, so sharing one is safe.
+    """
+    if isinstance(value, str):
+        return _parse_quantity_cached(value)
+    return ur.Quantity(value)
+
+
 def convert_to_quantity(value: str, to_unit: str) -> ur.Quantity:
     """Convert value to quantity in the given unit.
 
@@ -132,9 +149,9 @@ def convert_to_quantity(value: str, to_unit: str) -> ur.Quantity:
     try:
         if to_unit.startswith("/"):
             return to_preferred(
-                ur.Quantity(value) * ur.Quantity(to_unit[1:])
-            ) / ur.Quantity(to_unit[1:])
-        return ur.Quantity(value).to(ur.Quantity(to_unit))
+                _parse_quantity(value) * _parse_quantity(to_unit[1:])
+            ) / _parse_quantity(to_unit[1:])
+        return _parse_quantity(value).to(_parse_quantity(to_unit))
     except DimensionalityError as e:
         raise FMValidationError(f"Cannot convert value `{value}` to '{to_unit}'") from e
     except (AssertionError, DefinitionSyntaxError, UndefinedUnitError) as e:
