@@ -258,6 +258,30 @@ def test_non_json_and_unexpected_status_are_unavailable(requests_mock):
     assert info.value.status_code == 502
 
 
+def test_a_redirect_is_not_followed(requests_mock):
+    """A pinned certificate only guards the daemon's own address, so the client never follows the daemon elsewhere."""
+    requests_mock.get(
+        "https://cem.test:8443/admin/health",
+        status_code=302,
+        headers={"Location": "https://elsewhere.test:9443/admin/health"},
+    )
+    elsewhere = requests_mock.get(
+        "https://elsewhere.test:9443/admin/health", json={"status": "ok"}
+    )
+    client = ConnectorAdminClient(
+        ConnectorConfig(
+            name="Pinned",
+            slug="pinned",
+            admin_url="https://cem.test:8443/admin",
+            tls_fingerprint="ab" * 32,
+        )
+    )
+    with pytest.raises(ConnectorUnavailable, match="answered 302") as info:
+        client.health()
+    assert info.value.status_code == 302
+    assert not elsewhere.called
+
+
 def test_devices_are_listed_with_parsed_timestamps(fake_connector_admin):
     client = ConnectorAdminClient(make_config(fake_connector_admin))
     devices = client.devices()

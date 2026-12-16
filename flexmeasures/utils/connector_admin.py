@@ -537,6 +537,9 @@ class ConnectorAdminClient:
                 json=json,
                 timeout=self.timeout,
                 verify=self.config.requests_verify,
+                # A redirect to another host or port would leave the pinned certificate behind (the pinning adapter is mounted for the daemon's own address only),
+                # so a daemon's answer is taken as it comes, and a redirect shows as an unexpected status.
+                allow_redirects=False,
             )
         except requests.exceptions.SSLError as exc:
             raise ConnectorUnavailable(
