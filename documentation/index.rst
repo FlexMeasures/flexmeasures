@@ -173,6 +173,7 @@ In :ref:`getting_started`, we have some helpful tips how to dive into this docum
     :maxdepth: 1
     
     features/scheduling
+    features/reacting
     features/forecasting
     features/reporting
     features/automations
