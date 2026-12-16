@@ -400,12 +400,12 @@ An active automation follows its cron recurrence in the timezone shown below. Th
                   <summary>Retries</summary>
                   <div class="form-text mb-2">Leave a field empty to keep its default.</div>
                   <div class="row g-2">
-                    <div class="col-sm-6">
+                    <div class="col-sm-6 job-retry-setting">
                       <label class="form-label" for="automationMaxJobRetries">Retries per failed job</label>
                       <input type="number" class="form-control" id="automationMaxJobRetries" min="0" max="10" step="1" placeholder="0">
                       <div class="form-text">A job that fails is queued again, up to this often, until the next run is due. Jobs that succeeded are not run again.</div>
                     </div>
-                    <div class="col-sm-6">
+                    <div class="col-sm-6 job-retry-setting">
                       <label class="form-label" for="automationJobRetryDelay">Wait before a job retry</label>
                       <input type="text" class="form-control" id="automationJobRetryDelay" placeholder="PT1M">
                       <div class="form-text">An ISO 8601 duration of at most a day, such as PT10M for 10 minutes.</div>
@@ -552,12 +552,12 @@ An active automation follows its cron recurrence in the timezone shown below. Th
                   <summary>Retries</summary>
                   <div class="form-text mb-2">Leave a field empty to keep its default.</div>
                   <div class="row g-2">
-                    <div class="col-sm-6">
+                    <div class="col-sm-6 job-retry-setting">
                       <label class="form-label" for="editAutomationMaxJobRetries">Retries per failed job</label>
                       <input type="number" class="form-control" id="editAutomationMaxJobRetries" min="0" max="10" step="1" placeholder="0">
                       <div class="form-text">A job that fails is queued again, up to this often, until the next run is due. Jobs that succeeded are not run again.</div>
                     </div>
-                    <div class="col-sm-6">
+                    <div class="col-sm-6 job-retry-setting">
                       <label class="form-label" for="editAutomationJobRetryDelay">Wait before a job retry</label>
                       <input type="text" class="form-control" id="editAutomationJobRetryDelay" placeholder="PT1M">
                       <div class="form-text">An ISO 8601 duration of at most a day, such as PT10M for 10 minutes.</div>
@@ -946,6 +946,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
   function showRetrySettings(prefix, automationType) {
     const takesAny = Object.keys(RETRY_SETTINGS).some((key) => typeTakesRetrySetting(automationType, key));
     $(`#${prefix}Retries`).toggle(takesAny);
+    $(`#${prefix}Retries .job-retry-setting`).toggle(TYPES_RETRYING_JOBS.includes(automationType));
     $(`#${prefix}Retries .dispatch-retry-setting`).toggle(TYPES_RETRYING_DISPATCH.includes(automationType));
   }
 

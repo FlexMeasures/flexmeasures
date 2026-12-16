@@ -347,12 +347,18 @@ def test_the_form_offers_and_sends_only_the_retry_settings_a_type_takes(assert_j
 
         page.showRetrySettings("automation", "reporting");
         check("a report shows its job retries", shown("automationMaxJobRetries"), "");
-        check("but not its tries to queue a run", !shown("automationMaxDispatchAttempts"), "");
-        eq("and sends only those", JSON.stringify(page.retrySettingValues("automation", "reporting")), '{{"max-job-retries":2,"job-retry-delay":null}}');
+        check("and its tries to queue a run", shown("automationMaxDispatchAttempts"), "");
+        eq("and sends all four, too", Object.keys(page.retrySettingValues("automation", "reporting")).length, 4);
 
         page.showRetrySettings("automation", "mock-ingestion");
-        check("a plugin type that does not declare retries safe shows none", !shown("automationMaxJobRetries"), "");
-        eq("and sends none", JSON.stringify(page.retrySettingValues("automation", "mock-ingestion")), "{{}}");
+        check("a plugin type that does not declare retries safe shows no job retries", !shown("automationMaxJobRetries"), "");
+        check("nor the wait before one", !shown("automationJobRetryDelay"), "");
+        check("but does show its tries to queue a run", shown("automationMaxDispatchAttempts"), "");
+        eq("and sends only those", JSON.stringify(page.retrySettingValues("automation", "mock-ingestion")), '{{"max-dispatch-attempts":null,"dispatch-retry-delay":null}}');
+
+        page.showRetrySettings("automation", "gone-plugin");
+        check("a type whose plugin is gone shows none", !shown("automationMaxDispatchAttempts"), "");
+        eq("and sends none", JSON.stringify(page.retrySettingValues("automation", "gone-plugin")), "{{}}");
     """)
 
 
