@@ -260,6 +260,11 @@ def test_automations_page_offers_installed_plugin_types_for_creation(
         b'"display_name": "Mock ingestion", "parameters_example": "{\\"value\\": 42.0}", "source_model": "MockIngestionGenerator", "source_type": "ingestor", "type_id": "mock-ingestion"}'
         in response.data
     )
+    # It declares its jobs safe to retry, so the form offers it those settings.
+    assert (
+        b'TYPES_RETRYING_JOBS = ["forecasting", "scheduling", "reporting", "mock-ingestion"]'
+        in response.data
+    )
 
 
 @pytest.mark.parametrize(

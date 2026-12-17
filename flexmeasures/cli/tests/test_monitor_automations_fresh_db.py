@@ -233,7 +233,7 @@ def test_a_forecast_dispatch_is_reported_once_its_attempts_are_used_up(
 
 
 def test_which_runs_count_as_failed(fresh_db, forecast_automation):
-    """Failures are judged the same way for every automation type, except that only a forecast or schedule run is dispatched again."""
+    """Failures are judged the same way for every automation type, except that a run of a type whose plugin is gone is not dispatched again."""
     from flexmeasures.data.services.automation_monitoring import (
         get_unalerted_failed_automation_runs,
     )
@@ -262,7 +262,7 @@ def test_which_runs_count_as_failed(fresh_db, forecast_automation):
         # A runner which died mid-dispatch leaves its claim behind, until its lease runs out.
         add(
             4,
-            automation_type="reporting",
+            automation_type="gone-plugin",
             dispatch_state="claimed",
             dispatch_completed_at=None,
             claim_owner="runner:dead",
@@ -278,7 +278,14 @@ def test_which_runs_count_as_failed(fresh_db, forecast_automation):
         ),
         # A forecast run with attempts to spare will be dispatched again.
         add(7, dispatch_state="failed", dispatch_completed_at=None),
-        # So will a schedule run.
+        # So will a schedule run, and a report run.
+        add(
+            12,
+            automation_type="reporting",
+            dispatch_state="failed",
+            dispatch_completed_at=None,
+            attempt_count=1,
+        ),
         add(
             11,
             automation_type="scheduling",

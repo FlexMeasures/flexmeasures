@@ -434,6 +434,10 @@ A few things to note:
   A real ingestion plugin would fetch its data from an external service here.
 - Unknown top-level fields in the configuration or parameters are always refused.
 - The handler's ``queue`` must be one of ``forecasting``, ``scheduling``, ``ingestion`` or ``reporting``.
+- ``safe_to_retry=True`` declares that a job of this type can be run again after it failed, also when it failed halfway,
+  which lets its automations set ``max-job-retries`` (see :ref:`automation_retry_settings`).
+  Leave it out (it is off by default) for a generator that does more than return results, such as one that sends a command to a device,
+  as running it again could send that command twice.
 
 The generator's results are recorded under a data source, whose type is ``__data_generator_base__`` and whose version is the generator class's ``__version__``.
 The version is stored when the automation is created, and runs only go ahead while the installed generator has that same version.

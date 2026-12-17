@@ -12,7 +12,11 @@ from pytz import all_timezones
 
 from flexmeasures.data import db
 from flexmeasures.data.automations import get_automation_types
-from flexmeasures.data.services.automations import user_administers_automations
+from flexmeasures.data.services.automations import (
+    retries_failed_jobs,
+    types_retrying_dispatch,
+    user_administers_automations,
+)
 from flexmeasures.auth.policy import check_access
 from flexmeasures.auth.error_handling import unauthorized_handler
 from flexmeasures.data.schemas import StartEndTimeSchema
@@ -342,6 +346,11 @@ class AssetCrudUI(FlaskView):
             available_timezones=all_timezones,
             automation_types=automation_types,
             always_shown_automation_types=always_shown_automation_types,
+            # The forms only offer the retry settings that the chosen type takes.
+            automation_types_retrying_jobs=[
+                type_id for type_id in registered_types if retries_failed_jobs(type_id)
+            ],
+            automation_types_retrying_dispatch=types_retrying_dispatch(),
             automation_types_shown_at_first=automation_types_shown_at_first,
             automation_counts_at_first=automation_counts_at_first,
             automation_type_open_at_first=automation_type_open_at_first,

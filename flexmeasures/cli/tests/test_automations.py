@@ -1938,6 +1938,139 @@ def test_run_report_automation(
     )
 
 
+def test_a_failed_report_job_is_retried(
+    app,
+    fresh_db,
+    setup_dummy_data_fresh_db,
+    clean_redis,
+    tmp_path,
+    freeze_server_now,
+    monkeypatch,
+):
+    """A report that failed on a passing error is computed again by the same job, over the same window, and saved once."""
+    from flexmeasures.cli.data_add import add_automation
+    from flexmeasures.cli.jobs import run_automations
+    from flexmeasures.data.models.automations import AutomationRun
+    from flexmeasures.data.models.reporting.pandas_reporter import PandasReporter
+    from flexmeasures.data.models.time_series import Sensor
+    from flexmeasures.utils.job_utils import work_on_rq
+
+    sensor1_id, sensor2_id, report_sensor_id, _ = setup_dummy_data_fresh_db
+    report_sensor = fresh_db.session.get(Sensor, report_sensor_id)
+    runner = app.test_cli_runner()
+    cli_input = _report_automation_cli_input(
+        tmp_path,
+        sensor1_id,
+        sensor2_id,
+        report_sensor_id,
+        parameters_extra={"start-offset": "DB"},
+        asset_id=report_sensor.generic_asset_id,
+    )
+    cli_input[cli_input.index("0 1 * * *")] = "0 10 * * *"
+    cli_input += ["--timezone", "UTC", "--max-job-retries", "1"]
+    cli_input += ["--job-retry-delay", "PT10M"]
+    due_at = datetime(2023, 4, 10, 10, 0, tzinfo=timezone.utc)
+    freeze_server_now(due_at)
+    result = runner.invoke(add_automation, cli_input)
+    assert "Successfully created" in result.output, result.output
+
+    compute = PandasReporter._compute_report
+    calls = []
+
+    def fail_once(self, **kwargs):
+        calls.append((kwargs["start"], kwargs["end"]))
+        if len(calls) == 1:
+            raise ConnectionError("database connection dropped")
+        return compute(self, **kwargs)
+
+    monkeypatch.setattr(PandasReporter, "_compute_report", fail_once)
+    runner.invoke(run_automations)
+    queue = app.queues["reporting"]
+    job_ids = queue.job_ids
+    work_on_rq(queue)
+    run = fresh_db.session.scalars(select(AutomationRun)).one()
+    assert run.execution_state == "running"
+
+    freeze_server_now(due_at + timedelta(minutes=10))
+    result = runner.invoke(run_automations)
+    assert result.exit_code == 0, result.output
+    assert queue.job_ids == job_ids
+    work_on_rq(queue)
+
+    fresh_db.session.expire_all()
+    run = fresh_db.session.scalars(select(AutomationRun)).one()
+    assert run.execution_state == "succeeded"
+    assert run.job_intents[0].retry_count == 1
+    assert len(calls) == 2 and calls[0] == calls[1]
+    report_sensor = fresh_db.session.get(Sensor, report_sensor_id)
+    stored_report = report_sensor.search_beliefs(
+        event_starts_after="2023-04-10T00:00:00+00:00",
+        event_ends_before="2023-04-10T10:00:00+00:00",
+        most_recent_beliefs_only=False,
+    )
+    assert (stored_report.values.T == [1, 2 + 3, 4 + 5, 6 + 7, 8 + 9]).all()
+
+
+def test_a_report_run_that_failed_to_be_queued_keeps_its_window(
+    app,
+    fresh_db,
+    setup_dummy_data_fresh_db,
+    clean_redis,
+    tmp_path,
+    freeze_server_now,
+    monkeypatch,
+):
+    """A second attempt queues the report the first one planned, also when another report covered part of its window since."""
+    from flexmeasures.cli.data_add import add_automation
+    from flexmeasures.cli.jobs import run_automations
+    from flexmeasures.data.models.automations import AutomationRun
+    from flexmeasures.data.models.time_series import Sensor
+    from flexmeasures.data.services.automations import record_automation_run
+
+    sensor1_id, sensor2_id, report_sensor_id, _ = setup_dummy_data_fresh_db
+    report_sensor = fresh_db.session.get(Sensor, report_sensor_id)
+    runner = app.test_cli_runner()
+    cli_input = _report_automation_cli_input(
+        tmp_path,
+        sensor1_id,
+        sensor2_id,
+        report_sensor_id,
+        asset_id=report_sensor.generic_asset_id,
+    )
+    cli_input[cli_input.index("0 1 * * *")] = "0 10 * * *"
+    cli_input += ["--timezone", "UTC"]
+    due_at = datetime(2023, 4, 10, 10, 0, tzinfo=timezone.utc)
+    freeze_server_now(due_at)
+    result = runner.invoke(add_automation, cli_input)
+    assert "Successfully created" in result.output, result.output
+    automation = fresh_db.session.scalars(select(Automation)).one()
+    record_automation_run(automation.id, due_at - timedelta(hours=10))
+
+    def drop_connection(job):
+        raise ConnectionError("The connection dropped.")
+
+    queue = app.queues["reporting"]
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "enqueue_job", drop_connection)
+        runner.invoke(run_automations)
+    run = fresh_db.session.scalars(select(AutomationRun)).one()
+    assert (run.attempt_count, run.dispatch_state) == (1, "failed")
+    assert queue.job_ids == []
+
+    record_automation_run(automation.id, due_at - timedelta(hours=5))
+    freeze_server_now(due_at + timedelta(minutes=1))
+    result = runner.invoke(run_automations)
+    assert result.exit_code == 0, result.output
+
+    [job] = queue.jobs
+    assert job.id == f"automation-run-{run.id}-report"
+    window = [
+        datetime.fromisoformat(job.kwargs["parameters"][field])
+        for field in ("start", "end")
+    ]
+    assert window == [due_at - timedelta(hours=10), due_at]
+
+
 @pytest.mark.parametrize("edited", ["after queueing", "before dispatching"])
 def test_report_run_planned_before_an_edit_reports_what_it_was_planned_with(
     app,
