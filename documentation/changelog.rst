@@ -4,6 +4,14 @@ FlexMeasures Changelog
 **********************
 
 
+v1.1.5 | December xx, 2026
+============================
+
+Infrastructure / Support
+-------------------------
+* The toy tutorial scripts all take tomorrow's date in Amsterdam, so the release QA workflow no longer fails when started in the hour or two before midnight UTC [see `PR #3039 <https://www.github.com/FlexMeasures/flexmeasures/pull/3039>`_]
+
+
 v1.1.4 | December 14, 2026
 ============================
 
