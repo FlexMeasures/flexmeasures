@@ -141,6 +141,7 @@ Bugfixes
 * Getting data of a sensor with a non-zero resolution at another resolution (``GET /api/v3_0/sensors/data`` or a chart data request, with ``resolution``) keeps the resampled slots at the edges of the window that overlap it, rather than only those wholly within it, and searching beliefs with a ``resolution`` no longer fails when only one end of the window is given [see `PR #2925 <https://www.github.com/FlexMeasures/flexmeasures/pull/2925>`_]
 * Reading daily sensor data through the API over a daylight saving time change no longer returns ``null`` for every day after the change; the response is now laid out on the sensor's calendar [see `PR #2907 <https://www.github.com/FlexMeasures/flexmeasures/pull/2907>`_]
 * Posting an annotation again with a prior and a different end no longer fails with a server error, but updates the end, or is refused (409) when the annotation is also shown on other sensors, assets or organisations [see `PR #2877 <https://www.github.com/FlexMeasures/flexmeasures/pull/2877>`_]
+* Fix ``get_data_source()`` raising ``MultipleResultsFound`` when a source with the same name, model, version and type has attributes, and stop ``keep_latest_version()`` from hiding the beliefs of sources that differ only by their attributes [see `PR #2867 <https://www.github.com/FlexMeasures/flexmeasures/pull/2867>`_]
 
 **Reporting, forecasting and CLI**
 
