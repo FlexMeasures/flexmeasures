@@ -94,6 +94,8 @@ New features
 Infrastructure / Support
 -------------------------
 
+* The toy tutorial scripts all take tomorrow's date in Amsterdam, so the release QA workflow no longer fails when started in the hour or two before midnight UTC [see `PR #3039 <https://www.github.com/FlexMeasures/flexmeasures/pull/3039>`_]
+
 **Upgrading**
 
 * Report jobs, and the parameters and configs that reporters store, are spelled in kebab-case, which workers running an earlier version refuse, so restart the workers together with the web processes when upgrading; a reporter that saves its parameters (``save_parameters=True``, which no built-in reporter does) records under a new data source after the upgrade [see `PR #2948 <https://www.github.com/FlexMeasures/flexmeasures/pull/2948>`_ and `PR #2985 <https://www.github.com/FlexMeasures/flexmeasures/pull/2985>`_]
