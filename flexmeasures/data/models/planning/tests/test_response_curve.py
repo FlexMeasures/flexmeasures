@@ -154,6 +154,54 @@ def test_no_segment_runs_through_a_hole(seed):
     )
 
 
+@pytest.mark.parametrize("planned_connection_power", [-0.004, 0.002])
+def test_kinks_within_a_few_tolerances_of_the_plan_leave_no_segment_through_a_hole(
+    planned_connection_power,
+):
+    """Kinks a few tolerances either side of the planned connection power (say, breach-priced site capacities the plan reaches up to a rounding error) put several breakpoints within the tolerance of each other.
+
+    The curve counts those as one deviation, so the jump across the hole between idle and the minimum power each way stays a jump.
+    """
+    tolerance = 1e-6
+    ranges = [(-0.0054, -0.0014), (0.0, 0.0), (0.0014, 0.01)]
+    kinks = [
+        (planned_connection_power + 0.5 * tolerance, 1.0),
+        (planned_connection_power - 2 * tolerance, 1000.0),
+    ]
+    curve = StorageScheduler._response_curve(
+        ranges,
+        0.0,
+        planned_connection_power,
+        kinks,
+        tolerance,
+        energy_value=(0.25, 0.5, 0.1, 0.1),
+    )
+    assert_no_segment_in_a_hole(curve, ranges)
+
+
+@pytest.mark.parametrize("p", [0.0014, 0.005, 0.008])
+def test_a_charger_holding_a_relaxed_soc_minimum_jumps_to_idle_below_a_hard_site_capacity(
+    p,
+):
+    """A two-way charger plans to charge, and charging less would breach a relaxed SoC minimum, so it values its planned energy far above the price.
+
+    As the site's consumption rises towards a hard site capacity, the charger gives way down to its minimum charging power, then jumps to idle and on to its minimum discharging power.
+    The costs of its ranges cross within a few tolerances of other breakpoints there, and those breakpoints count as one, so each jump stays a jump.
+    """
+    tolerance = 1e-6
+    ranges = [(-0.0054, -0.0014), (0.0, 0.0), (0.0014, 0.01)]
+    kinks = [(0.01725, HARD, 1), (-0.01725, HARD, -1)]
+    curve = StorageScheduler._response_curve(
+        ranges, p, p, kinks, tolerance, energy_value=(11.15, 11.15, 10.0, 5e5)
+    )
+    assert_no_segment_in_a_hole(curve, ranges)
+    # Once the uncontrolled consumption fills the site capacity, the charger discharges.
+    assert evaluate(curve, 0.01725 + 0.001) < 0
+    # Wherever the charger can keep the connection within the hard capacity (idle up to it, then discharging), it does, not even a tolerance past it.
+    for deviation in np.linspace(0.0158, 0.0187, 2901):
+        assert deviation + evaluate(curve, deviation) <= 0.01725 + 1e-9
+
+
 @pytest.mark.parametrize(
     "site_power_capacity, flex_context_extra",
     [("12 kW", {}), ("100 kW", {"site-production-capacity": "12 kW"})],

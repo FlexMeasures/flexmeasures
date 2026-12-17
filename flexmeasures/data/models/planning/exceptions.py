@@ -26,6 +26,10 @@ class InfeasibleProblemException(Exception):
     pass
 
 
+class SolverTimeLimitException(Exception):
+    """The solver reached its time limit before it found any feasible schedule (see :func:`~flexmeasures.utils.job_utils.solver_time_limit`)."""
+
+
 class ResponseCurveSegmentError(Exception):
     """A segment of a response curve does not give the best setpoint within it, so the curve builder missed a breakpoint (see ``StorageScheduler.CHECK_CURVE_SEGMENTS``)."""
 

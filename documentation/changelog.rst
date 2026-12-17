@@ -4,6 +4,20 @@ FlexMeasures Changelog
 **********************
 
 
+v1.3.0 | January xx, 2027
+============================
+
+New features
+-------------
+
+Infrastructure / Support
+-------------------------
+
+Bugfixes
+-----------
+* A committed quantity far beyond the devices' flow limits, or a stock commitment on a storage with losses, no longer makes the scheduling problem infeasible under a non-convex cost curve. Should the bound on commitment deviations turn out too tight, which shows as an infeasible problem or a deviation at that bound, the scheduler solves again under a loose bound and logs an error [see `PR #2411 <https://www.github.com/FlexMeasures/flexmeasures/pull/2411>`_]
+
+
 v1.2.0 | December xx, 2026
 ============================
 
@@ -16,6 +30,7 @@ v1.2.0 | December xx, 2026
              The runs of report automations and plugin automations are now also queued again when queueing them failed, so another migration leaves those that failed before the upgrade as they are.
              They also create the ``refresh_token_tracker`` table for API refresh-token families.
              Another migration lets an asset's ``sensors_to_show`` be unset and unsets it on every asset where it was empty.
+             Another creates the ``automation_monitoring`` table, subscribing each account admin to their own account and each consultant to all its client accounts, so they keep receiving a digest of failed automation runs.
              Another respells the configs stored on the data sources of ``PandasReporter`` and ``ProfitOrLossReporter`` reports in kebab-case, so these reporters keep recording under the same data source.
              Where that makes two data sources identical (for instance, when a reporter already ran on the new code before the upgrade, and recorded under a new data source), they are merged as in the upgrade to v1.1: the one that recorded most recently keeps its ID, and the upgrade prints which data source was merged into which.
              Afterwards, ``flexmeasures jobs check-source-references`` lists report jobs still waiting in Redis that refer to a merged data source.
@@ -32,7 +47,8 @@ New features
 * An automation can retry its failed jobs, before its next run is due (for a plugin's automation type, if the plugin declares that safe with ``safe_to_retry=True``), and set how often and how far apart its runs are queued again: ``max-job-retries``, ``job-retry-delay``, ``max-dispatch-attempts`` and ``dispatch-retry-delay``, from the CLI, the API and the *Automations* page; only the failed jobs and the jobs waiting for them run again, and a run waiting for a retry is not reported as failed until its retries run out [see `PR #2958 <https://www.github.com/FlexMeasures/flexmeasures/pull/2958>`_ and `PR #3033 <https://www.github.com/FlexMeasures/flexmeasures/pull/3033>`_]
 * The asset listing shows asset types and supports searching and sorting by type [see `PR #2888 <https://www.github.com/FlexMeasures/flexmeasures/pull/2888>`_]
 * Flag an automation as critical, and implement a hook, from a plugin or by dotted path in the new ``FLEXMEASURES_CRITICAL_AUTOMATION_FAILURE_HOOKS`` setting, that acts on its failed runs, such as paging the engineer on duty [see `PR #2856 <https://www.github.com/FlexMeasures/flexmeasures/pull/2856>`_]
-* Hosts can be emailed a digest of the automation runs that failed, got stuck or could not be queued, with ``flexmeasures monitor automations``, run from cron; each run is reported once, repeated failures are collapsed per automation, with the new ``FLEXMEASURES_BASE_URL`` setting each automation links to its *Automations* page, hosts can have the admins and consultants of each organisation emailed, too, and admins can switch an automation's monitoring off [see `PR #2671 <https://www.github.com/FlexMeasures/flexmeasures/pull/2671>`_, `PR #2702 <https://www.github.com/FlexMeasures/flexmeasures/pull/2702>`_ and `PR #2703 <https://www.github.com/FlexMeasures/flexmeasures/pull/2703>`_]
+* Hosts can be emailed a digest of the automation runs that failed, got stuck or could not be queued, with ``flexmeasures monitor automations``, run from cron; each run is reported once, repeated failures are collapsed per automation, with the new ``FLEXMEASURES_BASE_URL`` setting each automation links to its *Automations* page, account admins and consultants are emailed about the organisations they may monitor, too, unless they untick them in the *Notifications* dialogue, and admins can switch an automation's monitoring off [see `PR #2671 <https://www.github.com/FlexMeasures/flexmeasures/pull/2671>`_, `PR #2702 <https://www.github.com/FlexMeasures/flexmeasures/pull/2702>`_ and `PR #2703 <https://www.github.com/FlexMeasures/flexmeasures/pull/2703>`_]
+* Users can subscribe to an organisation's automations in a new *Notifications* dialogue on their user page (``/logged-in-user``) or a user page of their account (``/users/<id>``), and each subscribed user receives a digest of the failed automation runs they may read — by default the account admins of an organisation for their own organisation and consultants for each client organisation of theirs — replacing the former ``--notify-users`` flag of ``flexmeasures monitor automations`` [see `PR #3001 <https://www.github.com/FlexMeasures/flexmeasures/pull/3001>`_]
 * An automation's parameters and data generator config can be edited after creation, from the CLI, the API and the UI; a new config moves the automation to the data source storing it, and the user the automation runs as is shown and can be taken over or handed to someone else [see `PR #2779 <https://www.github.com/FlexMeasures/flexmeasures/pull/2779>`_ and `PR #2942 <https://www.github.com/FlexMeasures/flexmeasures/pull/2942>`_]
 * See whether an automation's runs can start, or why they are refused (for instance because the user it runs as was deactivated, or a sensor it reads was deleted), and whether its latest run's jobs failed, on the *Automations* page, in the API and in ``flexmeasures show automations``, kept up to date after each run and whenever the automation, its run user or one of its sensors changes, and worked out for existing automations by the first ``flexmeasures jobs run-automations`` after upgrading [see `PR #2943 <https://www.github.com/FlexMeasures/flexmeasures/pull/2943>`_]
 * Replay data more smoothly on the asset graph and sensor pages: the ruler now moves continuously at a steady speed, the graphs update as soon as new data becomes known, the replay speed can be set, the ``n`` and ``b`` keys step ahead and back by a step of your choice, and the ``r`` key rewinds [see `PR #2882 <https://www.github.com/FlexMeasures/flexmeasures/pull/2882>`_]
@@ -69,9 +85,11 @@ Infrastructure / Support
 * Show a complete, tested example of a plugin automation type in the plugin docs, including how to enable it and try out one run, and correct which rules plugin schemas need to follow [see `PR #2705 <https://www.github.com/FlexMeasures/flexmeasures/pull/2705>`_]
 * Read the beliefs of several sensors with one database query per group of sensors that share timing properties, rather than one query per sensor, for instance when showing several sensors in one chart or when a scheduler reads the signals of many sites [see `PR #2799 <https://www.github.com/FlexMeasures/flexmeasures/pull/2799>`_]
 * Old automation runs are deleted from the database once an hour, after a time-to-live per automation type (by default 14 days for ingestion, 90 for scheduling and 60 for others), set with the new ``FLEXMEASURES_AUTOMATION_DBLOGS_TTL`` setting; each automation's latest run and failures that monitoring has not reported yet are kept [see `PR #2908 <https://www.github.com/FlexMeasures/flexmeasures/pull/2908>`_]
+* Show a tree icon (graph 2) for assets of the type ``feeder`` [see `PR #3034 <https://www.github.com/FlexMeasures/flexmeasures/pull/3034>`_]
 
 Bugfixes
 -----------
+* A scheduling job whose solver needs longer than the job's timeout now gets the best schedule the solver found in time, rather than having its worker killed (failing with "Work-horse terminated unexpectedly"): HiGHS stops a margin before the job times out (10% of the timeout, at least 10 seconds), whatever time limit is configured, and the job fails clearly if no feasible schedule was found by then [see `PR #3030 <https://www.github.com/FlexMeasures/flexmeasures/pull/3030>`_]
 * A storage device pinned at zero power throughout a schedule, such as a charge point without a car (its power capacity, or both its consumption and production capacity, at zero), is scheduled without a recent state-of-charge reading, rather than failing the schedule; it gets no state-of-charge constraints, as its stock cannot change [see `PR #2973 <https://www.github.com/FlexMeasures/flexmeasures/pull/2973>`_]
 * KPI cards now say when some selected days have no results and that their values use only days where the project was run [see `PR #2824 <https://www.github.com/FlexMeasures/flexmeasures/pull/2824>`_]
 * In the Charge Points chart, a Power flow by type graph now shows only the charge points power also when its title starts with a lowercase letter [see `PR #2803 <https://www.github.com/FlexMeasures/flexmeasures/pull/2803>`_]
