@@ -99,11 +99,13 @@ def _overview(connector: ConnectorConfig) -> dict:
     """One row of the connectors list: the health of the daemon, or why it could not be asked."""
     health: dict | None = None
     problem: str | None = None
+    problem_details: str | None = None
     try:
         health = _client(connector).health()
     except ConnectorUnavailable as exc:
         current_app.logger.warning(str(exc))
         problem = exc.message
+        problem_details = exc.details
     status = _status(health)
     return dict(
         connector=connector,
@@ -112,6 +114,7 @@ def _overview(connector: ConnectorConfig) -> dict:
         badge=HEALTH_BADGES[status],
         kind=_kind_label(health),
         problem=problem,
+        problem_details=problem_details,
     )
 
 
@@ -119,14 +122,17 @@ def _render_connector(
     connector: ConnectorConfig,
     pairing: dict | None = None,
     error: str | None = None,
+    error_details: str | None = None,
     candidate_errors: dict[str, str] | None = None,
 ):
     """Render a connector's page from what its daemon tells us, listing what the daemon would not tell us as problems.
 
+    :param error_details:    The whole text behind ``error``, shown on hover.
     :param candidate_errors: Messages to show inline with a waiting device, by node id.
     """
     client = _client(connector)
-    problems: list[str] = []
+    # Each problem is a ConnectorUnavailable, whose message the page shows, and whose details (when any) on hover.
+    problems: list[ConnectorUnavailable] = []
     health: dict | None = None
     devices: list[dict] = []
     attempts: list[dict] = []
@@ -135,24 +141,24 @@ def _render_connector(
         health = client.health()
     except ConnectorUnavailable as exc:
         current_app.logger.warning(str(exc))
-        problems.append(exc.message)
+        problems.append(exc)
     if health is not None:
         # A daemon which did not answer its health check will not answer these either, so spare the page their timeouts.
         try:
             devices = client.devices()
         except ConnectorUnavailable as exc:
             current_app.logger.warning(str(exc))
-            problems.append(exc.message)
+            problems.append(exc)
         try:
             attempts = client.pairing_attempts()
         except ConnectorUnavailable as exc:
             current_app.logger.warning(str(exc))
-            problems.append(exc.message)
+            problems.append(exc)
         try:
             candidates = client.pairing_candidates()
         except ConnectorUnavailable as exc:
             current_app.logger.warning(str(exc))
-            problems.append(exc.message)
+            problems.append(exc)
     status = _status(health)
     return render_flexmeasures_template(
         "connectors/connector.html",
@@ -168,6 +174,7 @@ def _render_connector(
         problems=problems,
         pairing=pairing,
         error=error,
+        error_details=error_details,
         csrf_token=generate_csrf(),
     )
 
@@ -207,7 +214,9 @@ class ConnectorUI(FlaskView):
             pairing = _client(connector).create_pairing_code()
         except ConnectorUnavailable as exc:
             current_app.logger.warning(str(exc))
-            return _render_connector(connector, error=exc.message)
+            return _render_connector(
+                connector, error=exc.message, error_details=exc.details
+            )
         return _render_connector(connector, pairing=pairing)
 
     @route("/<slug>/pairing-code", methods=["GET"])

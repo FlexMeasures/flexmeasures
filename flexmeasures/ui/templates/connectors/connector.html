@@ -25,10 +25,10 @@
     <div class="col-md-8">
 
       {% for problem in problems %}
-      <div class="alert alert-warning" role="alert">{{ problem }}</div>
+      <div class="alert alert-warning" role="alert"{% if problem.details %} title="{{ problem.details }}"{% endif %}>{{ problem.message }}</div>
       {% endfor %}
       {% if error %}
-      <div class="alert alert-danger" role="alert">{{ error }}</div>
+      <div class="alert alert-danger" role="alert"{% if error_details %} title="{{ error_details }}"{% endif %}>{{ error }}</div>
       {% endif %}
 
       {% if pairing %}

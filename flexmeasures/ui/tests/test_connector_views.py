@@ -157,6 +157,9 @@ def test_connector_list_shows_health_badges_and_counts(
     assert '<span class="badge text-bg-danger">unreachable</span>' in html
     assert "FlexMeasures CEM" in html
     assert "S2 Connect" in html
+    # The whole transport error is shown on hover over the reason.
+    unused = html.split('href="/connectors/ocpp-unused"')[1].split("</tr>")[0]
+    assert 'title="connection refused"' in unused
     row = html.split('href="/connectors/s2-connect-lab"')[1].split("</tr>")[0]
     assert "<td>2</td>" in row and "<td>1</td>" in row
     assert configured_connectors.token not in html
@@ -240,6 +243,8 @@ def test_unreachable_daemon_renders_the_page_in_the_unavailable_state(
     html = page.get_data(as_text=True)
     assert 'id="connectorStatus">unreachable<' in html
     assert "Could not reach" in html
+    # The whole transport error is shown on hover over the reason.
+    assert f'title="fake daemon at {configured_connectors.base_url} is down"' in html
     assert "cannot be reached right now" in html
     assert "Heat pump RM" not in html
     assert "New pairing code" not in html

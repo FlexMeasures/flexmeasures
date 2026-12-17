@@ -38,7 +38,7 @@
                 <td>
                   <span class="badge {{ row.badge }}">{{ row.status }}</span>
                   {% if row.problem %}
-                  <div><small class="text-muted">{{ row.problem }}</small></div>
+                  <div><small class="text-muted"{% if row.problem_details %} title="{{ row.problem_details }}"{% endif %}>{{ row.problem }}</small></div>
                   {% elif row.health and row.health.detail %}
                   <div><small class="text-muted">{{ row.health.detail }}</small></div>
                   {% endif %}

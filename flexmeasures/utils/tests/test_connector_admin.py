@@ -536,15 +536,20 @@ def test_a_pinned_daemon_certificate_is_trusted(tls_daemon):
         )
 
 
-def test_a_certificate_with_another_fingerprint_is_refused(tls_daemon):
+def test_a_certificate_with_another_fingerprint_is_refused(tls_daemon, caplog):
     other = "SHA256:" + ":".join(["AB"] * 32)
-    with pytest.raises(ConnectorUnavailable, match="TLS connection") as info:
-        _tls_client(tls_daemon, tls_fingerprint=other).health()
+    with caplog.at_level("WARNING", logger="flexmeasures.utils.connector_admin"):
+        with pytest.raises(ConnectorUnavailable, match="TLS connection") as info:
+            _tls_client(tls_daemon, tls_fingerprint=other).health()
     assert "does not match its 'tls_fingerprint'" in info.value.message
     assert "HTTPSConnectionPool" not in info.value.message
+    # urllib3's whole message is kept for the page to show on demand, and logged.
+    assert "Fingerprints did not match" in info.value.details
+    assert "Max retries exceeded" in info.value.details
+    assert info.value.details in caplog.text
 
 
-def test_a_daemon_which_refuses_the_connection_says_so_briefly():
+def test_a_daemon_which_refuses_the_connection_says_so_briefly(caplog):
     import socket
 
     with socket.socket() as closed:
@@ -553,11 +558,15 @@ def test_a_daemon_which_refuses_the_connection_says_so_briefly():
     (config,) = normalize_connectors(
         [{"name": "Gone", "admin_url": f"http://127.0.0.1:{port}/admin"}]
     )
-    with pytest.raises(ConnectorUnavailable) as info:
-        ConnectorAdminClient(config).health()
+    with caplog.at_level("WARNING", logger="flexmeasures.utils.connector_admin"):
+        with pytest.raises(ConnectorUnavailable) as info:
+            ConnectorAdminClient(config).health()
     assert info.value.message == (
         f"Could not reach http://127.0.0.1:{port}/admin: Connection refused"
     )
+    # urllib3's whole message is kept for the page to show on demand, and logged.
+    assert "Max retries exceeded" in info.value.details
+    assert info.value.details in caplog.text
 
 
 def test_a_ca_bundle_verifies_the_daemon_certificate(tls_daemon):

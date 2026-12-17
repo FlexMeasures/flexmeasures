@@ -66,12 +66,21 @@ class ConnectorUnavailable(Exception):
     """The connector daemon could not be reached, refused the request or answered in a way the UI cannot work with.
 
     The UI shows the message and renders the page without the daemon's facts, rather than failing.
+    ``details`` keeps the whole text of the underlying transport error, when the message only gives its reason in brief,
+    for the page to show on demand.
     """
 
-    def __init__(self, connector: str, message: str, status_code: int | None = None):
+    def __init__(
+        self,
+        connector: str,
+        message: str,
+        status_code: int | None = None,
+        details: str | None = None,
+    ):
         self.connector = connector
         self.message = message
         self.status_code = status_code
+        self.details = details
         super().__init__(f"{connector}: {message}")
 
 
@@ -560,6 +569,8 @@ class ConnectorAdminClient:
                 allow_redirects=False,
             )
         except requests.exceptions.SSLError as exc:
+            # The message gives the reason in brief, so the whole text is logged, and kept on the exception, for a TLS failure that needs it.
+            logger.warning("%s: %s", self.config.admin_url, exc)
             if "Fingerprints did not match" in str(exc):
                 message = (
                     f"The TLS connection to {self.config.admin_url} was refused: the daemon's certificate does not match its 'tls_fingerprint'."
@@ -567,14 +578,17 @@ class ConnectorAdminClient:
                 )
             else:
                 message = f"The TLS connection to {self.config.admin_url} failed: {_reason(exc)}"
-            raise ConnectorUnavailable(self.name, message) from exc
+            raise ConnectorUnavailable(self.name, message, details=str(exc)) from exc
         except requests.exceptions.Timeout as exc:
             raise ConnectorUnavailable(
                 self.name, f"No answer from {self.config.admin_url} in time."
             ) from exc
         except requests.exceptions.RequestException as exc:
+            logger.warning("%s: %s", self.config.admin_url, exc)
             raise ConnectorUnavailable(
-                self.name, f"Could not reach {self.config.admin_url}: {_reason(exc)}"
+                self.name,
+                f"Could not reach {self.config.admin_url}: {_reason(exc)}",
+                details=str(exc),
             ) from exc
         if response.status_code in expected:
             return response
