@@ -247,7 +247,7 @@ jobs:
           echo "$OUTPUT"
           ACCOUNT_ID=$(echo "$OUTPUT" | grep -oP '(?<=ID: )\d+')
           docker compose exec -T server bash -c \
-            "printf 'admin\nadmin\n' | flexmeasures add user --username admin --email admin@admin.com --account $ACCOUNT_ID --roles admin"
+            "printf 'admin-password\nadmin-password\n' | flexmeasures add user --username admin --email admin@admin.com --account $ACCOUNT_ID --roles admin"
 
       - name: Switch the server to play mode for HEMS
         run: |
@@ -363,7 +363,8 @@ jobs:
             echo "HEMS did not confirm successful forecast generation"
             exit 1
           fi
-          if ! grep -q 'Multi-device power and SoC schedules retrieved successfully' \
+          # Clients since flexmeasures-client#292 schedule the HEMS as a community.
+          if ! grep -qE '(Multi-device|Community) power and SoC schedules retrieved successfully' \
             "$RUNNER_TEMP/hems-output.log"; then
             echo "HEMS did not confirm successful power and SoC schedule retrieval"
             exit 1
