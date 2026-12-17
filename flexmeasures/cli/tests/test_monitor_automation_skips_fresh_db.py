@@ -209,7 +209,8 @@ def test_a_skip_for_a_public_automation_reaches_the_organisation_once(
     section = skip_section(body)
     assert (
         f"Automation {schedule.id} 'Battery schedule' (mock-ingestion) on asset {schedule.asset_id} 'prosumer site'"
-        f" of organisation 'Test Prosumer Account':" in section
+        f" of organisation 'Test Prosumer Account' (id {schedule.asset.account_id}):"
+        in section
     )
     assert (
         f"skipped once, last at 2026-08-05 01:00 UTC (run {schedule_run.id})" in section
@@ -375,7 +376,7 @@ def test_a_skip_for_another_organisations_automation_reaches_the_skipped_runs_or
         )
     assert (
         f"error of automation {readings.id} 'Snap meter readings' on asset {readings.asset_id} 'prosumer site'"
-        f" of organisation 'Test Prosumer Account': ValueError: {UPSTREAM_ERROR}"
+        f" of organisation 'Test Prosumer Account' (id {readings.asset.account_id}): ValueError: {UPSTREAM_ERROR}"
         in skip_section(host_digest.body)
     )
 
@@ -423,7 +424,8 @@ def test_a_skip_reaches_a_consultant_two_levels_up(
     section = skip_section(body)
     assert (
         f"Automation {flows.id} 'Compute flows' (mock-ingestion) on asset {flows.asset_id} 'client site'"
-        f" of organisation 'Test ConsultancyClient Account':" in section
+        f" of organisation 'Test ConsultancyClient Account' (id {flows.asset.account_id}):"
+        in section
     )
     assert (
         f"because: Snap meter readings (automation {readings.id}, run {run_of(fresh_db, readings).id}) failed."
@@ -467,8 +469,8 @@ def test_a_chain_crossing_back_into_another_organisation_is_reported_to_each(
     # The client's users may not read the prosumer's automation, while the host sees what failed further up.
     assert "was skipped, because" not in client_section
     assert (
-        f"automation {schedule.id} 'Battery schedule' on asset {schedule.asset_id} 'prosumer site' of organisation 'Test Prosumer Account'"
-        f" was skipped, because: Check prices (automation {prices.id}, run {run_of(fresh_db, prices).id}) failed."
+        f"automation {schedule.id} 'Battery schedule' on asset {schedule.asset_id} 'prosumer site'"
+        f" of organisation 'Test Prosumer Account' (id {schedule.asset.account_id}) was skipped, because: Check prices (automation {prices.id}, run {run_of(fresh_db, prices).id}) failed."
         in skip_section(host_digest.body)
     )
     assert host_digest.subject == (

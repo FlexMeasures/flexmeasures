@@ -10,9 +10,9 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import Integer, and_, column, func, not_, or_, select
+from sqlalchemy import Integer, and_, column, delete, func, not_, or_, select
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.orm import aliased, selectinload
+from sqlalchemy.orm import aliased, joinedload, selectinload
 
 from flexmeasures.auth.policy import (
     ACCOUNT_ADMIN_ROLE,
@@ -22,11 +22,12 @@ from flexmeasures.auth.policy import (
 from flexmeasures.data import db
 from flexmeasures.data.models.automations import (
     Automation,
+    AutomationMonitoring,
     AutomationRun,
     AutomationRunJob,
 )
 from flexmeasures.data.models.generic_assets import GenericAsset
-from flexmeasures.data.models.user import Role, User
+from flexmeasures.data.models.user import Account, Role, User
 from flexmeasures.data.services.automations import (
     AUTOMATION_RUN_RETRIED_TYPES,
     DIRECT_RUN_OF,
@@ -226,19 +227,187 @@ def group_failed_runs_by_automation(
     return list(failures.values())
 
 
+def get_subscribable_accounts(user: User) -> list[Account]:
+    """Return the accounts whose automations the user may subscribe to, ordered by name.
+
+    That is always the user's own account, and, for a user with the consultant role, every client account of it.
+    """
+    accounts = [user.account]
+    if user.has_role(CONSULTANT_ROLE):
+        accounts.extend(user.account.get_all_client_accounts())
+    return sorted(accounts, key=lambda account: account.name)
+
+
+def get_monitored_account_ids(user: User) -> set[int]:
+    """Return the IDs of the accounts the user explicitly subscribed to (a `subscribed` row)."""
+    return set(
+        db.session.scalars(
+            select(AutomationMonitoring.account_id).where(
+                AutomationMonitoring.user_id == user.id,
+                AutomationMonitoring.subscribed.is_(True),
+            )
+        )
+    )
+
+
+def get_account_choices(user: User) -> dict[int, bool]:
+    """Return the user's explicit choices per account: account ID -> subscribed."""
+    return dict(
+        db.session.execute(
+            select(
+                AutomationMonitoring.account_id, AutomationMonitoring.subscribed
+            ).where(AutomationMonitoring.user_id == user.id)
+        ).all()
+    )
+
+
+def is_subscribed_by_default(user: User, account: Account) -> bool:
+    """Return whether the user is subscribed to the account when they have no explicit choice for it.
+
+    That follows the role, not the upgrade date: account admins are subscribed to their own account,
+    and consultants to each client account of theirs. Other users are subscribed to nothing.
+    """
+    if account.id == user.account_id:
+        return user.has_role(ACCOUNT_ADMIN_ROLE)
+    return user.has_role(CONSULTANT_ROLE)
+
+
+def get_effective_monitored_account_ids(
+    user: User,
+    choices: dict[int, bool] | None = None,
+    subscribable_accounts: list[Account] | None = None,
+) -> set[int]:
+    """Return the IDs of the accounts whose automations the user is emailed about.
+
+    That is each subscribable account (see `get_subscribable_accounts`) the user did not explicitly
+    unsubscribe from, plus each they explicitly subscribed to; without a choice, the role decides
+    (see `is_subscribed_by_default`). A stored choice outlives the right it rests on: a user who is
+    moved to another account keeps the choices about the account they left, which count again once
+    they may monitor it again. Until then they take no effect, so the monitor checks them against the user's current
+    authorisation at send time, rather than relying on every write path that can change a role or
+    an account to prune the table.
+
+    :param choices:               The user's explicit choices, if already fetched (see `get_account_choices`).
+    :param subscribable_accounts: The accounts the user may monitor, if already resolved (see `get_subscribable_accounts`).
+    """
+    if choices is None:
+        choices = get_account_choices(user)
+    if subscribable_accounts is None:
+        subscribable_accounts = get_subscribable_accounts(user)
+    return {
+        account.id
+        for account in subscribable_accounts
+        if choices.get(account.id, is_subscribed_by_default(user, account))
+    }
+
+
+@dataclass(frozen=True)
+class NotificationSubscription:
+    """One row of the notifications dialogue.
+
+    That is an account the user may subscribe to, or a subscription they can no longer use, which is shown so that they can see it and know why no mail arrives.
+    """
+
+    account: Account
+    subscribed: bool
+    effective: bool
+
+
+def get_notification_subscriptions(user: User) -> list[NotificationSubscription]:
+    """Return the rows of the notifications dialogue, ordered by the account's name.
+
+    That is each account the user may subscribe to, ticked as the user's choice or the role's default
+    says (see `get_effective_monitored_account_ids`), and each explicit subscription that no longer
+    takes effect, which the dialogue shows ticked and disabled, with a warning: the user cannot add
+    such an account until they may monitor it again.
+    """
+    subscribable_accounts = get_subscribable_accounts(user)
+    choices = get_account_choices(user)
+    rows = [
+        NotificationSubscription(
+            account=account,
+            subscribed=choices.get(account.id, is_subscribed_by_default(user, account)),
+            effective=True,
+        )
+        for account in subscribable_accounts
+    ]
+    rows.extend(
+        NotificationSubscription(account=account, subscribed=True, effective=False)
+        for account in get_stale_subscription_accounts(user)
+    )
+    return sorted(rows, key=lambda row: row.account.name)
+
+
+def get_stale_subscription_accounts(user: User) -> list[Account]:
+    """Return the accounts the user explicitly subscribed to and may no longer monitor, ordered by name."""
+    subscribable_ids = {account.id for account in get_subscribable_accounts(user)}
+    stale_ids = get_monitored_account_ids(user) - subscribable_ids
+    if not stale_ids:
+        return []
+    return sorted(
+        db.session.scalars(select(Account).where(Account.id.in_(stale_ids))),
+        key=lambda account: account.name,
+    )
+
+
+def set_monitored_accounts(user: User, account_ids: list[int]) -> None:
+    """Record the user's choice for exactly the given accounts: subscribed to those, unsubscribed from the rest.
+
+    Only a choice that differs from the role's default (see `is_subscribed_by_default`) is stored, as a row;
+    a box left as the role sets it stores nothing, so that it keeps following the role: an account admin
+    who saved the dialogue and later loses the role stops hearing about their own account, and a user who
+    saved it and later becomes an account admin or consultant starts hearing about the accounts that role brings.
+    An untick of a box the role ticks is stored, and sticks.
+
+    Only subscribable accounts (see `get_subscribable_accounts`) may be chosen.
+    Choices about accounts the user may no longer monitor are left alone:
+    they take no effect until the right is back (see `get_effective_monitored_account_ids`),
+    and are replaced once the user may monitor the account again and saves the dialogue.
+    The changes are flushed, not committed: the caller commits, so that one user action is one transaction.
+    """
+    subscribable_accounts = get_subscribable_accounts(user)
+    subscribable_ids = {account.id for account in subscribable_accounts}
+    invalid_ids = sorted(set(account_ids) - subscribable_ids)
+    if invalid_ids:
+        raise ValueError(
+            f"User {user.id} may not monitor account(s) {invalid_ids}: "
+            "only their own account and, as a consultant, its client accounts."
+        )
+    db.session.execute(
+        delete(AutomationMonitoring).where(
+            AutomationMonitoring.user_id == user.id,
+            AutomationMonitoring.account_id.in_(subscribable_ids),
+        )
+    )
+    chosen_ids = set(account_ids)
+    for account in sorted(subscribable_accounts, key=lambda account: account.id):
+        subscribed = account.id in chosen_ids
+        if subscribed != is_subscribed_by_default(user, account):
+            db.session.add(
+                AutomationMonitoring(
+                    user_id=user.id, account_id=account.id, subscribed=subscribed
+                )
+            )
+    db.session.flush()
+
+
 def get_users_to_notify(
     failures: list[AutomationFailures],
     skips: list[AutomationSkips] = (),
 ) -> list[tuple[User, list[AutomationFailures], list[AutomationSkips]]]:
     """Return who should hear about which failed and skipped automations, in a digest of their own.
 
-    Those are the account admins of each asset's organisation and the consultants of its consultancy organisation,
+    Those are the users emailed about each asset's organisation (see `get_effective_monitored_account_ids`),
     as long as they are active, have an email address and may read the automation.
-    Automations on public assets have no organisation, so only the host hears about them.
+    A digest holds the failures and skips of the organisations the user is emailed about, which the ACL then
+    narrows down to the automations they may read, so a consultant who unsubscribed from one client
+    organisation does not hear about its failures, nor about those of their own organisation unless
+    they are subscribed to it. Automations on public assets have no organisation, so only the host
+    hears about them.
 
     :param failures:    The failed runs, collapsed per automation.
     :param skips:       The runs skipped because of another organisation's automation, collapsed per automation.
-    :returns:           Each user to notify, ordered by ID, with the failures and skips that user may read, in the given order.
+    :returns:           Each user to notify, ordered by ID, with the failures and skips that user is emailed about and may read, in the given order.
     """
     automations = [item.automation for item in (*failures, *skips)]
     owners = {
@@ -246,48 +415,81 @@ def get_users_to_notify(
         for automation in automations
         if automation.asset.owner is not None
     }
-    admin_account_ids = {owner.id for owner in owners}
-    consultancy_account_ids = {
-        ancestor.id
-        for owner in owners
-        for ancestor in owner.get_consultancy_ancestors()
-    }
-    if not admin_account_ids:
+    account_ids = {owner.id for owner in owners}
+    if not account_ids:
         return []
     users = db.session.scalars(
         select(User)
-        .join(User.roles)
         .where(
             User.active.is_(True),
             # In SQL, this also leaves out users whose email is NULL.
             User.email != "",
+            # Users of the failed organisations' own, and consultants, whose client organisations may be among them.
             or_(
-                and_(
-                    User.account_id.in_(admin_account_ids),
-                    Role.name == ACCOUNT_ADMIN_ROLE,
-                ),
-                and_(
-                    User.account_id.in_(consultancy_account_ids),
-                    Role.name == CONSULTANT_ROLE,
-                ),
+                User.account_id.in_(account_ids),
+                User.flexmeasures_roles.any(Role.name == CONSULTANT_ROLE),
             ),
         )
-        .distinct()
+        .options(joinedload(User.account), selectinload(User.flexmeasures_roles))
         .order_by(User.id)
     ).all()
+    if not users:
+        return []
+    # All explicit choices of the candidate users in one query, and the subscribable accounts with their
+    # role-based defaults resolved once per (account, roles) combination — the roles are part of what the
+    # answer depends on, so part of the key — so that this function does not run a query per user.
+    choices_by_user: dict[int, dict[int, bool]] = defaultdict(dict)
+    for user_id, account_id, subscribed in db.session.execute(
+        select(
+            AutomationMonitoring.user_id,
+            AutomationMonitoring.account_id,
+            AutomationMonitoring.subscribed,
+        ).where(AutomationMonitoring.user_id.in_([user.id for user in users]))
+    ):
+        choices_by_user[user_id][account_id] = subscribed
+    subscribable_by_key: dict[tuple[int, bool, bool], dict[int, bool]] = {}
 
-    def may_read(user: User, automation: Automation) -> bool:
-        # The roles above bring these users to the right organisations, and the ACL decides which automations they see there.
-        return automation.asset.owner is not None and user_has_scoped_permission(
-            user, "read", automation.__acl__()["read"]
-        )
+    def get_effective_ids(user: User) -> set[int]:
+        is_consultant = user.has_role(CONSULTANT_ROLE)
+        is_account_admin = user.has_role(ACCOUNT_ADMIN_ROLE)
+        key = (user.account_id, is_consultant, is_account_admin)
+        if key not in subscribable_by_key:
+            accounts = [user.account]
+            if is_consultant:
+                accounts.extend(user.account.get_all_client_accounts())
+            subscribable_by_key[key] = {
+                account.id: (
+                    is_account_admin if account.id == user.account_id else is_consultant
+                )
+                for account in accounts
+            }
+        subscribable_defaults = subscribable_by_key[key]
+        choices = choices_by_user[user.id]
+        return {
+            account_id
+            for account_id, default in subscribable_defaults.items()
+            if choices.get(account_id, default)
+        }
 
     users_to_notify = []
     for user in users:
+        # The subscriptions decide which organisations the user hears about, as far as the user's current roles and account allow,
+        # and the ACL narrows that down to the automations they may read.
+        monitored_account_ids = get_effective_ids(user)
+
+        def is_emailed_about(automation: Automation) -> bool:
+            return (
+                automation.asset.owner is not None
+                and automation.asset.account_id in monitored_account_ids
+                and user_has_scoped_permission(
+                    user, "read", automation.__acl__()["read"]
+                )
+            )
+
         readable_failures = [
-            failure for failure in failures if may_read(user, failure.automation)
+            failure for failure in failures if is_emailed_about(failure.automation)
         ]
-        readable_skips = [skip for skip in skips if may_read(user, skip.automation)]
+        readable_skips = [skip for skip in skips if is_emailed_about(skip.automation)]
         if readable_failures or readable_skips:
             users_to_notify.append((user, readable_failures, readable_skips))
     return users_to_notify

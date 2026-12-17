@@ -282,6 +282,7 @@ SVG_ICON_MAPPING = {
     "wind": "/ui/static/icons/mdi/wind-turbine.svg",
     "process": "/ui/static/icons/mdi/factory.svg",
     "heat-storage": "/ui/static/icons/mdi/storage-tank.svg",
+    "feeder": "/ui/static/icons/material-symbols/graph-2.svg",  # a feeder or sub-panel, also inside a house
     # EV infrastructure, which projects name in a variety of ways
     "chargepoint": CHARGER_ICON,
     "ev": CHARGER_ICON,

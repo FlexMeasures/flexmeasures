@@ -543,7 +543,7 @@ def _describe_where(automation) -> str:
     asset = automation.asset
     if asset.owner is None:
         return f"public asset {asset.id} '{asset.name}'"
-    return f"asset {asset.id} '{asset.name}' of organisation '{asset.owner.name}'"
+    return f"asset {asset.id} '{asset.name}' of organisation '{asset.owner.name}' (id {asset.owner.id})"
 
 
 def _shorten_error(error: str) -> str:
@@ -716,7 +716,7 @@ def send_automation_digests_to_users(
     stuck_after: timedelta,
     skips: list[AutomationSkips] = (),
 ):
-    """Email each account admin and consultant a digest of the failed and skipped automations they may read.
+    """Email each user subscribed to a failed or skipped automation's organisation a digest of the failed and skipped automations they may read.
 
     The runs are already marked as reported, so a digest that cannot be sent is logged rather than tried again.
     """
@@ -762,16 +762,17 @@ def send_automation_digests_to_users(
     help="User ID or email address to send the digest to. Use multiple times if needed. If not used, the default monitoring mail recipients are informed.",
 )
 @click.option(
-    "--notify-users",
-    is_flag=True,
-    default=False,
-    help="Also email the account admins and consultants of each asset's organisation a digest of the failed automations they may read,"
-    " and of the automations skipped because an automation they wait for failed in another organisation, or on a public asset.",
+    "--notify-users/--no-notify-users",
+    default=True,
+    help="Email each subscribed user of a failed automation's organisation a digest of "
+    "the automations they may read, failed or skipped because an automation they wait for "
+    "failed in another organisation, or on a public asset. Use --no-notify-users to send "
+    "only the host digest for this run; nobody's subscription changes.",
 )
 def monitor_automations(
     stuck_after_minutes: int | None = None,
     recipient: tuple[str, ...] = (),
-    notify_users: bool = False,
+    notify_users: bool = True,
 ):
     """
     Email a digest of the automation runs that failed since the last check, or were skipped because an automation in another organisation failed.
@@ -784,8 +785,9 @@ def monitor_automations(
     Only the first run skipped along a chain within an organisation is reported, listing the runs skipped because of it.
     Repeated failures and skips are collapsed per automation, and no email is sent when nothing failed or was skipped.
 
-    With --notify-users, the admins of each asset's organisation and its consultants also receive a digest,
-    listing only the automations they may read.
+    Besides the host's digest, each user subscribed to an asset's organisation (see `AutomationMonitoring`)
+    also receives a digest, listing only the automations they may read.
+    The per-user digests can be switched off for one run with --no-notify-users.
     A run counts as reported once the host's digest is sent.
 
     Meant to be run regularly, for instance hourly from cron.

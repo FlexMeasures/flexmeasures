@@ -1,4 +1,4 @@
-from marshmallow import fields, validate, validates_schema, ValidationError
+from marshmallow import fields, validate, validates, validates_schema, ValidationError
 
 from flexmeasures.data.schemas.reporting import (
     ReporterConfigSchema,
@@ -122,6 +122,23 @@ class AggregatorConfigSchema(ReporterConfigSchema):
             )
 
 
+# The search criteria the AggregatorReporter sets for each input itself, by their field name in an input,
+# with the key an input spells it with and a hint at what to do instead.
+CRITERIA_SET_BY_THE_AGGREGATOR = {
+    "event_starts_after": ("event-starts-after", "set the report's `start` instead"),
+    "event_ends_before": ("event-ends-before", "set the report's `end` instead"),
+    "belief_time": ("prior", "set the report's `prior` instead"),
+    "horizons_at_most": (
+        "horizons-at-most",
+        "set the report's `belief-horizon` instead",
+    ),
+    "one_deterministic_belief_per_event": (
+        "one-deterministic-belief-per-event",
+        "the aggregator always reads one belief per event",
+    ),
+}
+
+
 class AggregatorParametersSchema(ReporterParametersSchema):
     """Schema for the AggregatorReporter parameters
 
@@ -168,3 +185,23 @@ class AggregatorParametersSchema(ReporterParametersSchema):
         load_default=list,
         validate=validate.Length(max=1),
     )
+
+    @validates("input")
+    def refuse_criteria_the_aggregator_sets(self, value: list[dict], **kwargs):
+        """Refuse an input naming a search criterion the aggregator sets itself, such as the event window.
+
+        The aggregator would pass that criterion on to the search twice.
+        """
+        errors = {}
+        for index, input_description in enumerate(value):
+            refused = [
+                f"`{key}` ({hint})"
+                for field_name, (key, hint) in CRITERIA_SET_BY_THE_AGGREGATOR.items()
+                if field_name in input_description
+            ]
+            if refused:
+                errors[index] = [
+                    f"The AggregatorReporter sets these search criteria itself, so an input cannot: {', '.join(refused)}."
+                ]
+        if errors:
+            raise ValidationError(errors)

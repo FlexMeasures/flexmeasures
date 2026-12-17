@@ -5,6 +5,7 @@ Logic around scheduling (jobs)
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import math
 import os
 import sys
 import importlib.util
@@ -64,6 +65,12 @@ from flexmeasures.data.services.utils import (
     get_scheduler_instance,
     store_job_exception,
 )
+
+
+def _group_reference(label: str) -> dict:
+    """A group's label, such as ``"asset:8"``, as the flex-model's ``group`` field references it: ``{"asset": 8}``."""
+    kind, _, group_id = label.partition(":")
+    return {kind: int(group_id)} if group_id.isdigit() else {kind: group_id}
 
 
 def load_custom_scheduler(scheduler_specs: dict | str) -> type:
@@ -1357,6 +1364,58 @@ def make_schedule(  # noqa: C901
                     ]
                     for power_ranges in df["band"]
                 ],
+                # The response curve per slot, as [deviation, setpoint] pairs, or None where the device does not react.
+                "curve": (
+                    [
+                        (
+                            None
+                            if curve is None
+                            else [
+                                [float(deviation), float(setpoint)]
+                                for deviation, setpoint in zip(*curve)
+                            ]
+                        )
+                        for curve in df["curve"]
+                    ]
+                    if "curve" in df
+                    else None
+                ),
+                # The groups of devices the device belongs to, per slot: each referenced as in the flex-model's `group` field, with its members as sensor references,
+                # its reference (its planned flow), and the range its flow may deviate within, a side without a limit being None (JSON null).
+                # A group with a breach-priced limit also gets a curve of how far its flow pays to deviate past that range, never past its hard power capacity.
+                "groups": (
+                    [
+                        [
+                            {
+                                "group": _group_reference(group["group"]),
+                                "members": [
+                                    {"sensor": sensor.id}
+                                    for sensor in group["members"]
+                                    if sensor is not None
+                                ],
+                                "reference": float(group["reference"]),
+                                "range": [
+                                    float(side) if math.isfinite(side) else None
+                                    for side in group["range"]
+                                ],
+                                **(
+                                    {
+                                        "curve": [
+                                            [float(x), float(y)]
+                                            for x, y in group["curve"]
+                                        ],
+                                    }
+                                    if group.get("curve")
+                                    else {}
+                                ),
+                            }
+                            for group in (groups or [])
+                        ]
+                        for groups in df["groups"]
+                    ]
+                    if "groups" in df
+                    else None
+                ),
             }
             continue
         if "sensor" not in result:

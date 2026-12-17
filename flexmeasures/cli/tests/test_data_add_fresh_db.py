@@ -334,14 +334,14 @@ def test_add_report_as_job(
 
     input_1, input_2, output, _ = setup_dummy_data_fresh_db
     reporter_config = {
-        "required_input": [{"name": "one"}, {"name": "two"}],
-        "required_output": [{"name": "sum"}],
+        "required-input": [{"name": "one"}, {"name": "two"}],
+        "required-output": [{"name": "sum"}],
         "transformations": [
             {
-                "df_input": "one",
+                "df-input": "one",
                 "method": "add",
                 "args": ["@two"],
-                "df_output": "sum",
+                "df-output": "sum",
             }
         ],
     }
@@ -1264,19 +1264,19 @@ def test_add_multiple_output(app, fresh_db, setup_dummy_data_fresh_db, caplog):
 
 def _report_cli_input(tmp_path, sensor1_id, sensor2_id, report_sensor_id):
     """Config and parameters files for a single-output aggregation report."""
-    reporter_config = dict(
-        required_input=[{"name": "sensor_1"}, {"name": "sensor_2"}],
-        required_output=[{"name": "df_agg"}],
-        transformations=[
-            dict(
-                df_input="sensor_1",
-                method="add",
-                args=["@sensor_2"],
-                df_output="df_agg",
-            ),
-            dict(method="resample_events", args=["2h"]),
+    reporter_config = {
+        "required-input": [{"name": "sensor_1"}, {"name": "sensor_2"}],
+        "required-output": [{"name": "df_agg"}],
+        "transformations": [
+            {
+                "df-input": "sensor_1",
+                "method": "add",
+                "args": ["@sensor_2"],
+                "df-output": "df_agg",
+            },
+            {"method": "resample_events", "args": ["2h"]},
         ],
-    )
+    }
     parameters = dict(
         input=[
             dict(name="sensor_1", sensor=sensor1_id),

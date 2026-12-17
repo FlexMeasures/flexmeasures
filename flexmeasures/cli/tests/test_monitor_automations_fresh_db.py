@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from flexmeasures.cli.tests.utils import to_flags
 from flexmeasures.data.models.automations import Automation, AutomationRun
@@ -380,8 +380,10 @@ def test_without_recipients_nothing_is_marked_as_reported(
 def automations_per_organisation(fresh_db, setup_roles_users_fresh_db):
     """Create one automation on an asset of the prosumer organisation, one on an asset of the consultancy client, and one on a public asset.
 
-    Also add the users who should not hear about any of them: an inactive account admin and one without an email address.
+    Also subscribe the prosumer account admin to the prosumer account and both consultants to the client account,
+    and add the users who should not hear about any of them: an inactive account admin and one without an email address.
     """
+    from flexmeasures.data.models.automations import AutomationMonitoring
     from flexmeasures.data.models.data_sources import DataSource
     from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
     from flexmeasures.data.models.user import Account, Role, User
@@ -395,6 +397,16 @@ def automations_per_organisation(fresh_db, setup_roles_users_fresh_db):
     users = {user.email: user for user in fresh_db.session.scalars(select(User))}
     # The consultancy client gets an account admin of its own.
     users["test_consultant_client@seita.nl"].roles.append(account_admin)
+    for email, account_name in (
+        ("test_prosumer_user_2@seita.nl", "Test Prosumer Account"),
+        ("test_consultant@seita.nl", "Test ConsultancyClient Account"),
+        ("test_consultant_client@seita.nl", "Test ConsultancyClient Account"),
+    ):
+        fresh_db.session.add(
+            AutomationMonitoring(
+                user_id=users[email].id, account_id=accounts[account_name].id
+            )
+        )
     for email, active in (
         ("inactive_prosumer_admin@seita.nl", False),
         (None, True),
@@ -434,6 +446,42 @@ def automations_per_organisation(fresh_db, setup_roles_users_fresh_db):
     return automations
 
 
+@pytest.fixture()
+def automations_of_a_consultancy_and_its_client(fresh_db, automations_per_organisation):
+    """Add a failing automation on an asset of the consultancy's own organisation, next to those of the fixture.
+
+    The consultant may read it, as it is their own organisation, so the subscription is what decides whether it reaches their digest.
+    """
+    from flexmeasures.data.models.automations import Automation
+    from flexmeasures.data.models.data_sources import DataSource
+    from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
+    from flexmeasures.data.models.user import Account
+
+    accounts = {
+        account.name: account for account in fresh_db.session.scalars(select(Account))
+    }
+    asset_type = fresh_db.session.scalars(
+        select(GenericAssetType).filter_by(name="site")
+    ).one()
+    generator = fresh_db.session.scalars(
+        select(DataSource).filter_by(name="Monitored forecaster")
+    ).one()
+    automation = Automation(
+        asset=GenericAsset(
+            name="consultancy site",
+            generic_asset_type=asset_type,
+            owner=accounts["Test Consultancy Account"],
+        ),
+        name="consultancy forecasts",
+        cronstr="0 1 * * *",
+        generator=generator,
+    )
+    fresh_db.session.add(automation)
+    fresh_db.session.commit()
+    add_run(fresh_db, automation, DUE_AT, execution_state="failed")
+    return automation
+
+
 def emails_by_user(outbox) -> dict[str, str]:
     """Map each user who got their own digest to its body, leaving out the host's digest."""
     return {
@@ -447,12 +495,12 @@ def emails_by_user(outbox) -> dict[str, str]:
 def test_users_hear_only_about_the_automations_they_may_read(
     app, fresh_db, automations_per_organisation
 ):
-    """Account admins and consultants each get one digest, about their organisations' automations, while the host hears about all of them."""
+    """Subscribed users each get one digest, about their subscribed organisations' automations, while the host hears about all of them."""
     prosumer, client, public = (
         automations_per_organisation[key] for key in ("prosumer", "client", "public")
     )
 
-    result, outbox = monitor(app, "--notify-users")
+    result, outbox = monitor(app)
 
     assert result.exit_code == 0, result.output
     host_digests = [message for message in outbox if message.bcc]
@@ -464,7 +512,7 @@ def test_users_hear_only_about_the_automations_they_may_read(
         assert f"Automation {automation.id} " in host_digests[0].body
     digests = emails_by_user(outbox)
     # Plain users, inactive users, users without an email address,
-    # account admins of other organisations and consultancy users without the consultant role hear nothing.
+    # users of other organisations and users without a subscription hear nothing.
     assert set(digests) == {
         "test_prosumer_user_2@seita.nl",
         "test_consultant_client@seita.nl",
@@ -485,18 +533,170 @@ def test_users_hear_only_about_the_automations_they_may_read(
     )
 
 
-def test_user_digests_are_off_by_default(app, fresh_db, automations_per_organisation):
-    """Without --notify-users, only the host is told, and the runs still count as reported."""
+def test_the_digest_line_names_the_organisations_id(
+    app, fresh_db, automations_per_organisation
+):
+    """The line naming where an automation runs carries the organisation's id, so two organisations of the same name stay apart, in the host's digest as well as the user digests."""
+    client = automations_per_organisation["client"]
+    account = client.asset.owner
+    where = f"of organisation '{account.name}' (id {account.id})"
+
     result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    host_digest = next(message for message in outbox if message.bcc)
+    assert where in host_digest.body
+    assert where in emails_by_user(outbox)["test_consultant_client@seita.nl"]
+
+
+def test_a_consultant_hears_nothing_about_their_own_organisation_unless_subscribed(
+    app,
+    fresh_db,
+    automations_per_organisation,
+    automations_of_a_consultancy_and_its_client,
+):
+    """The consultant is subscribed to the client organisation only, so their own organisation's failure stays out of their digest, though they may read it."""
+    client = automations_per_organisation["client"]
+    own = automations_of_a_consultancy_and_its_client
+    assert own.asset.owner.name == "Test Consultancy Account"
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    digests = emails_by_user(outbox)
+    assert f"Automation {client.id} " in digests["test_consultant@seita.nl"]
+    assert f"Automation {own.id} " not in digests["test_consultant@seita.nl"]
+    # The host still hears about the new failure.
+    assert f"Automation {own.id} " in next(
+        message.body for message in outbox if message.bcc
+    )
+
+
+def test_a_consultant_subscribed_to_their_own_organisation_hears_about_it(
+    app,
+    fresh_db,
+    automations_per_organisation,
+    automations_of_a_consultancy_and_its_client,
+):
+    """Subscribing to their own organisation is how a consultant keeps hearing about it, and then the client's failures stay out instead."""
+    from flexmeasures.data.models.user import Account, User
+    from flexmeasures.data.services.automation_monitoring import (
+        set_monitored_accounts,
+    )
+
+    client = automations_per_organisation["client"]
+    own = automations_of_a_consultancy_and_its_client
+    consultant = fresh_db.session.scalars(
+        select(User).filter_by(email="test_consultant@seita.nl")
+    ).one()
+    own_account_id = fresh_db.session.scalars(
+        select(Account.id).filter_by(name="Test Consultancy Account")
+    ).one()
+    set_monitored_accounts(consultant, [own_account_id])
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    digest = emails_by_user(outbox)["test_consultant@seita.nl"]
+    assert f"Automation {own.id} " in digest
+    assert f"Automation {client.id} " not in digest
+
+
+def test_users_without_a_subscription_hear_nothing(
+    app, fresh_db, automations_per_organisation
+):
+    """A user who unsubscribes from an account no longer gets a digest about its automations, and the runs still count as reported."""
+    from flexmeasures.data.models.user import User
+    from flexmeasures.data.services.automation_monitoring import set_monitored_accounts
+
+    prosumer_admin = fresh_db.session.scalars(
+        select(User).filter_by(email="test_prosumer_user_2@seita.nl")
+    ).one()
+    set_monitored_accounts(prosumer_admin, [])
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    assert outbox[0].bcc == [RECIPIENT]
+    assert set(emails_by_user(outbox)) == {
+        "test_consultant_client@seita.nl",
+        "test_consultant@seita.nl",
+    }
+    assert all(
+        run.alerted_at is not None
+        for run in fresh_db.session.scalars(select(AutomationRun))
+    )
+
+
+def test_no_notify_users_sends_only_the_host_digest(
+    app, fresh_db, automations_per_organisation
+):
+    """With --no-notify-users, only the host is told on that run, and the runs still count as reported."""
+    result, outbox = monitor(app, "--no-notify-users")
 
     assert result.exit_code == 0, result.output
     assert len(outbox) == 1
     assert outbox[0].bcc == [RECIPIENT]
     assert emails_by_user(outbox) == {}
+    assert "Sent a digest of failed or skipped automation runs to" not in result.output
     assert all(
         run.alerted_at is not None
         for run in fresh_db.session.scalars(select(AutomationRun))
     )
+
+
+def test_a_consultant_who_lost_the_role_hears_nothing(
+    app, fresh_db, automations_per_organisation
+):
+    """A subscription that rests on a role takes no effect once the role is gone, and stays, so it comes back with the role."""
+    from flexmeasures.auth.policy import CONSULTANT_ROLE
+    from flexmeasures.data.models.user import User
+    from flexmeasures.data.services.automation_monitoring import (
+        get_monitored_account_ids,
+    )
+
+    consultant = fresh_db.session.scalars(
+        select(User).filter_by(email="test_consultant@seita.nl")
+    ).one()
+    client_account_id = automations_per_organisation["client"].asset.account_id
+    consultant.flexmeasures_roles = [
+        role for role in consultant.flexmeasures_roles if role.name != CONSULTANT_ROLE
+    ]
+    fresh_db.session.commit()
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    assert "test_consultant@seita.nl" not in emails_by_user(outbox)
+    assert (
+        "Sent a digest of failed or skipped automation runs to 2 user(s)."
+        in result.output
+    )
+    assert get_monitored_account_ids(consultant) == {client_account_id}
+
+
+def test_a_deactivated_subscriber_hears_nothing(
+    app, fresh_db, automations_per_organisation
+):
+    """Deactivating a user takes them off the digest, though their subscription stays in the table."""
+    from flexmeasures.data.models.user import User
+    from flexmeasures.data.services.automation_monitoring import (
+        get_monitored_account_ids,
+    )
+
+    prosumer_admin = fresh_db.session.scalars(
+        select(User).filter_by(email="test_prosumer_user_2@seita.nl")
+    ).one()
+    prosumer_admin.active = False
+    fresh_db.session.commit()
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    assert "test_prosumer_user_2@seita.nl" not in emails_by_user(outbox)
+    assert get_monitored_account_ids(prosumer_admin) == {
+        automations_per_organisation["prosumer"].asset.account_id
+    }
 
 
 def test_a_user_digest_that_cannot_be_sent_is_not_sent_again(
@@ -514,7 +714,7 @@ def test_a_user_digest_that_cannot_be_sent_is_not_sent_again(
 
     monkeypatch.setattr(app.mail, "send", refuse_the_consultant)
 
-    result, outbox = monitor(app, "--notify-users")
+    result, outbox = monitor(app)
 
     assert result.exit_code == 0, result.output
     assert set(emails_by_user(outbox)) == {
@@ -567,12 +767,12 @@ def test_an_unmonitored_automation_is_reported_once_it_is_monitored_again(
 def test_users_hear_nothing_about_an_unmonitored_automation(
     app, fresh_db, automations_per_organisation
 ):
-    """Opting out of monitoring also keeps the automation out of the digests to account admins and consultants."""
+    """Opting out of monitoring also keeps the automation out of the digests to subscribed users."""
     client = automations_per_organisation["client"]
     client.monitored = False
     fresh_db.session.commit()
 
-    result, outbox = monitor(app, "--notify-users")
+    result, outbox = monitor(app)
 
     assert result.exit_code == 0, result.output
     assert f"Automation {client.id} " not in outbox[0].body
@@ -645,3 +845,125 @@ def test_the_digest_links_to_the_automation_once_the_base_url_is_set(
 
     assert result.exit_code == 0, result.output
     assert f"  runs and jobs: https://ems.example.test{link}" in outbox[0].body
+
+
+def test_digests_do_not_depend_on_the_order_users_are_processed_in(
+    app, fresh_db, setup_accounts_fresh_db, setup_roles_users_fresh_db
+):
+    """A plain user and a consultant of one organisation each get the digest their subscription says, whichever of them has the lower user id.
+
+    Regression test: the subscribable accounts were cached per account only, so the first candidate of an
+    organisation decided the set for all users of it, and a consultant processed after a plain user of the
+    same organisation heard about no client at all.
+    """
+    from flexmeasures.data.models.automations import AutomationMonitoring
+    from flexmeasures.data.models.data_sources import DataSource
+    from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
+    from flexmeasures.data.models.user import Account, AccountRole, Role, User
+
+    consultant_role = fresh_db.session.scalars(
+        select(Role).filter_by(name="consultant")
+    ).one()
+    member_role = fresh_db.session.scalars(
+        select(Role).filter_by(name="account-member")
+    ).one()
+    consultancy = Account(
+        name="Order Test Consultancy",
+        account_roles=[
+            fresh_db.session.scalars(
+                select(AccountRole).filter_by(name="Consultancy")
+            ).one()
+        ],
+    )
+    fresh_db.session.add(consultancy)
+    fresh_db.session.flush()
+    client = Account(
+        name="Order Test Client",
+        account_roles=[
+            fresh_db.session.scalars(
+                select(AccountRole).filter_by(name="ConsultancyClient")
+            ).one()
+        ],
+        consultancy_account_id=consultancy.id,
+    )
+    fresh_db.session.add(client)
+    fresh_db.session.flush()
+    # The plain user is created first, so it gets the lower id and is processed first.
+    plain = User(
+        username="Order test plain user",
+        email="order_test_plain@seita.nl",
+        account=consultancy,
+        flexmeasures_roles=[member_role],
+        active=True,
+        fs_uniquifier=uuid.uuid4().hex,
+    )
+    consultant = User(
+        username="Order test consultant",
+        email="order_test_consultant@seita.nl",
+        account=consultancy,
+        flexmeasures_roles=[member_role, consultant_role],
+        active=True,
+        fs_uniquifier=uuid.uuid4().hex,
+    )
+    fresh_db.session.add_all([plain, consultant])
+    fresh_db.session.flush()
+    fresh_db.session.add_all(
+        [
+            AutomationMonitoring(user_id=plain.id, account_id=consultancy.id),
+            AutomationMonitoring(user_id=consultant.id, account_id=client.id),
+        ]
+    )
+    asset_type = GenericAssetType(name="order test site")
+    generator = DataSource(name="Order test forecaster", type="forecaster")
+    automations = {}
+    for key, owner in (("consultancy", consultancy), ("client", client)):
+        automation = Automation(
+            asset=GenericAsset(
+                name=f"order test {key} site",
+                generic_asset_type=asset_type,
+                owner=owner,
+            ),
+            name=f"order test {key} forecasts",
+            cronstr="0 1 * * *",
+            generator=generator,
+        )
+        automations[key] = automation
+        fresh_db.session.add(automation)
+    fresh_db.session.commit()
+    for automation in automations.values():
+        add_run(fresh_db, automation, DUE_AT, execution_state="failed")
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    digests = emails_by_user(outbox)
+    consultant_digest = digests["order_test_consultant@seita.nl"]
+    assert f"Automation {automations['client'].id} " in consultant_digest
+    assert f"Automation {automations['consultancy'].id} " not in consultant_digest
+    plain_digest = digests["order_test_plain@seita.nl"]
+    assert f"Automation {automations['consultancy'].id} " in plain_digest
+    assert f"Automation {automations['client'].id} " not in plain_digest
+
+
+def test_admins_and_consultants_are_emailed_by_default_without_any_saved_choice(
+    app, fresh_db, automations_per_organisation
+):
+    """No subscription rows at all: the role alone subscribes account admins to their own organisation and consultants to each client organisation, so new ones are covered from day one."""
+    from flexmeasures.data.models.automations import AutomationMonitoring
+
+    fresh_db.session.execute(delete(AutomationMonitoring))
+    fresh_db.session.commit()
+    prosumer, client, _public = (
+        automations_per_organisation[key] for key in ("prosumer", "client", "public")
+    )
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    digests = emails_by_user(outbox)
+    assert f"Automation {prosumer.id} " in digests["test_prosumer_user_2@seita.nl"]
+    assert f"Automation {client.id} " in digests["test_consultant@seita.nl"]
+    assert f"Automation {client.id} " in digests["test_consultant_client@seita.nl"]
+    # Plain users are subscribed to nothing by default.
+    assert "test_prosumer_user@seita.nl" not in digests
+    assert "test_prosumer_user_3@seita.nl" not in digests

@@ -40,3 +40,14 @@ repos:
           untracked and attach them to the PR/issue manually.
         files: '\.(png|jpe?g|gif|bmp|tiff?|webp|ico|psd)$'
         exclude: '^(flexmeasures/ui/static/|documentation/)'
+  - repo: local
+    hooks:
+      - id: no-issue-links-in-changelogs
+        name: >-
+          Changelog entries link their PR only: replace the FlexMeasures issue link with the link to the PR
+          (.../pull/<number>), which leads to the issues it closes or mentions
+          (see .github/instructions/changelog.instructions.md)
+        language: pygrep
+        entry: 'FlexMeasures/flexmeasures/issues/[0-9]+'
+        args: [--ignore-case]
+        files: '^documentation/(changelog|api/change_log|cli/change_log)\.rst$'

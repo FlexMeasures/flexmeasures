@@ -148,6 +148,49 @@ def test_trigger_report_rejects_missing_specialized_dataflow_fields_without_side
 @pytest.mark.parametrize(
     "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
 )
+@pytest.mark.parametrize(
+    "source_filter",
+    [{}, {"source-types": ["forecaster"]}],
+    ids=["a sensor only", "next to a source filter"],
+)
+def test_trigger_report_names_the_mistake_in_a_price_reference_without_side_effects(
+    app,
+    db,
+    setup_report_sensors,
+    clean_redis,
+    requesting_user,
+    source_filter,
+):
+    """A price reference to a sensor that does not exist is refused with a 422 naming the field and the mistake, rather than crashing."""
+    sensors = setup_report_sensors
+    message = {
+        "reporter": "ProfitOrLossReporter",
+        "config": {"consumption-price": {"sensor": 999999, **source_filter}},
+        "parameters": {
+            "input": [{"sensor": sensors["input_1"].id}],
+            "output": [{"sensor": sensors["cost_output"].id}],
+            "start": "2023-04-10T00:00:00+00:00",
+            "end": "2023-04-10T10:00:00+00:00",
+        },
+    }
+
+    source_count = reporter_source_count(db)
+    with app.test_client() as client:
+        response = client.post(
+            url_for("AssetAPI:trigger_report", id=sensors["asset"].id), json=message
+        )
+
+    assert response.status_code == 422
+    assert response.json["message"]["json"]["config"] == {
+        "consumption-price": {"sensor": ["No sensor found with ID 999999."]}
+    }
+    assert reporter_source_count(db) == source_count
+    assert app.queues["reporting"].jobs == []
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
 @pytest.mark.parametrize("dependency", ["parameter", "config"])
 def test_trigger_report_rejects_inaccessible_inputs_without_side_effects(
     app,
