@@ -64,9 +64,10 @@ jobs:
       - name: Checkout flexmeasures
         uses: actions/checkout@v4
         with:
-          # Named explicitly when called from the client's repository, which would otherwise be checked out.
+          # Named explicitly when called from the client's release workflow, whose own repository would otherwise be checked out.
+          # Any other repository checks out itself, as a fork of FlexMeasures does when QA is started there by hand.
           # Without a ref, this checks out the ref that started the run here, or the default branch when called from the client.
-          repository: ${{ endsWith(github.repository, '/flexmeasures-client') && 'FlexMeasures/flexmeasures' || github.repository }}
+          repository: ${{ github.repository == 'FlexMeasures/flexmeasures-client' && 'FlexMeasures/flexmeasures' || github.repository }}
           ref: ${{ inputs.flexmeasures-ref }}
           fetch-depth: 0 # full history + tags, required for hatch-vcs to resolve the version
 
