@@ -478,6 +478,9 @@ Solver options passed to the scheduling solver, overriding the defaults FlexMeas
 HiGHS writes its log straight to the console, bypassing FlexMeasures' logging, so FlexMeasures switches it off (``output_flag``) unless ``LOGGING_LEVEL`` is ``DEBUG``.
 Set ``output_flag`` here to override that either way.
 
+Within a job, HiGHS stops before the job times out (see ``FLEXMEASURES_JOB_TIMEOUT``), leaving 10% of the timeout (at least 10 seconds) for the rest of the job, and returns the best schedule it found by then.
+A ``time_limit`` set here applies only where it is shorter.
+
 Under ``appsi_highs`` (and Pyomo's other appsi solvers), FlexMeasures likewise shows the solver's output on stdout without passing it through its log handlers,
 because Pyomo captures that output and log handlers writing to the console would feed it back into the capture, which can hang a worker.
 One difference: ``appsi_highs`` applies the options only after HiGHS has printed its banner, so ``output_flag`` cannot suppress the banner there.

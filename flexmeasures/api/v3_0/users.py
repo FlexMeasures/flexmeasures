@@ -15,7 +15,7 @@ from flexmeasures.auth.policy import (
     check_access,
 )
 
-from flexmeasures.data.models.audit_log import AuditLog, truncate_string
+from flexmeasures.data.models.audit_log import AuditLog
 from flexmeasures.data.models.user import User as UserModel, Account
 from flexmeasures.api.common.schemas.users import AccountIdField, UserIdField
 from flexmeasures.api.common.utils.api_utils import get_accessible_accounts
@@ -28,6 +28,7 @@ from flexmeasures.data.services.automation_status import (
 )
 from flexmeasures.data.services.users import (
     InvalidFlexMeasuresUser,
+    create_user_audit_log,
     reset_password,
     remove_cookie_and_token_access,
     send_email_change_notice,
@@ -35,7 +36,6 @@ from flexmeasures.data.services.users import (
 )
 from flexmeasures.auth.decorators import permission_required_for_context
 from flexmeasures.data import db
-from flexmeasures.utils.time_utils import server_now
 from flexmeasures.api.common.schemas.generic_schemas import PaginationSchema
 
 """
@@ -735,26 +735,3 @@ class UserAPI(FlaskView):
             }
 
         return response, 200
-
-
-def create_user_audit_log(audit_event: str, user: UserModel):
-    """
-    Create audit log entry for changes on the user
-    """
-    active_user_id, active_user_name = None, None
-    if hasattr(current_user, "id"):
-        active_user_id, active_user_name = (
-            current_user.id,
-            current_user.username,
-        )
-    return AuditLog(
-        event_datetime=server_now(),
-        event=truncate_string(
-            f"Updated user {user.username!r} (ID: {user.id}): {audit_event.strip()}",
-            500,
-        ),
-        active_user_id=active_user_id,
-        active_user_name=active_user_name,
-        affected_user_id=user.id,
-        affected_account_id=user.account_id,
-    )
