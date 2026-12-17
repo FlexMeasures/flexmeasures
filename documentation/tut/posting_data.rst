@@ -92,6 +92,8 @@ If timestamps have no UTC offset, FlexMeasures interprets them in the sensor's t
 Explicit offsets avoid ambiguity around daylight-saving-time transitions.
 Aligning timestamps and frequency with the sensor's event resolution also makes the pipeline easier to reason about,
 although FlexMeasures can resample compatible resolutions.
+How it resamples depends on what the values are: a meter's consumption per interval in kWh or m³ needs the sensor attribute ``cell-method: sum``
+to be split and summed when posted at another resolution, while values without it are repeated and averaged (see :ref:`cell-method <cell_method>`).
 
 Optionally validate the file in the UI
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

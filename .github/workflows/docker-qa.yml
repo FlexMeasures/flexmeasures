@@ -1,6 +1,5 @@
 
-# Manually-triggered QA workflow for release testing. It spins up the local
-# docker compose stack, then runs:
+# QA workflow for release testing. It spins up the local docker compose stack, then runs:
 #   - the toy tutorials 1-5, using the runner scripts kept in this repo
 #     (documentation/tut/scripts/run-tutorial*-in-docker.sh)
 #   - the HEMS walkthrough, using the example kept in the
@@ -14,11 +13,33 @@
 
 name: QA (release)
 
+# It runs:
+#   - when started by hand,
+#   - on each pushed version tag, so the result is known before the PyPI release is approved (see pypi-publish.yml),
+#   - every night on main, against the client's main, to notice breakage from either repository within a day,
+#   - when called from the release workflow of FlexMeasures/flexmeasures-client, on each of its version tags.
 on:
   workflow_dispatch:
     inputs:
       flexmeasures-client-ref:
         description: "Branch/tag/ref to use from FlexMeasures/flexmeasures-client"
+        required: false
+        default: "main"
+  push:
+    tags:
+      - "v*"
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_call:
+    inputs:
+      flexmeasures-ref:
+        description: "Branch/tag/ref to use from FlexMeasures/flexmeasures (default: its default branch)"
+        type: string
+        required: false
+        default: ""
+      flexmeasures-client-ref:
+        description: "Branch/tag/ref to use from FlexMeasures/flexmeasures-client"
+        type: string
         required: false
         default: "main"
 
@@ -30,6 +51,11 @@ env:
   # configs bind mount (added via qa-hems-override.yml, see below) applies
   # consistently across the `up`, `exec`, and `down` steps.
   COMPOSE_FILE: docker-compose.yml:qa-hems-override.yml
+  # The HEMS admin this job creates, and logs in as from the HEMS example.
+  # Clients since flexmeasures-client#307 read these; up to v0.10.0, they have credentials built in, and v0.11.0 only prompts for them.
+  # The stack lives only as long as this job, so these need not be secret.
+  FLEXMEASURES_HEMS_EMAIL: admin@admin.com
+  FLEXMEASURES_HEMS_PASSWORD: admin-password
 
 jobs:
   qa:
@@ -38,19 +64,24 @@ jobs:
       - name: Checkout flexmeasures
         uses: actions/checkout@v4
         with:
+          # Named explicitly when called from the client's release workflow, whose own repository would otherwise be checked out.
+          # Any other repository checks out itself, as a fork of FlexMeasures does when QA is started there by hand.
+          # Without a ref, this checks out the ref that started the run here, or the default branch when called from the client.
+          repository: ${{ github.repository == 'FlexMeasures/flexmeasures-client' && 'FlexMeasures/flexmeasures' || github.repository }}
+          ref: ${{ inputs.flexmeasures-ref }}
           fetch-depth: 0 # full history + tags, required for hatch-vcs to resolve the version
 
       - name: Checkout flexmeasures-client
         uses: actions/checkout@v4
         with:
           repository: FlexMeasures/flexmeasures-client
-          ref: ${{ inputs.flexmeasures-client-ref }}
+          ref: ${{ inputs.flexmeasures-client-ref || 'main' }}
           path: flexmeasures-client
 
       - name: Determine client QA capabilities
         id: client-qa
         env:
-          CLIENT_REF: ${{ inputs.flexmeasures-client-ref }}
+          CLIENT_REF: ${{ inputs.flexmeasures-client-ref || 'main' }}
         run: |
           # The ingestion tutorial supports client 0.7.0 or newer. HEMS was
           # introduced in 0.8.0, and release tags should use the matching PyPI
@@ -247,7 +278,7 @@ jobs:
           echo "$OUTPUT"
           ACCOUNT_ID=$(echo "$OUTPUT" | grep -oP '(?<=ID: )\d+')
           docker compose exec -T server bash -c \
-            "printf 'admin\nadmin\n' | flexmeasures add user --username admin --email admin@admin.com --account $ACCOUNT_ID --roles admin"
+            "printf '%s\n%s\n' '$FLEXMEASURES_HEMS_PASSWORD' '$FLEXMEASURES_HEMS_PASSWORD' | flexmeasures add user --username admin --email '$FLEXMEASURES_HEMS_EMAIL' --account $ACCOUNT_ID --roles admin"
 
       - name: Switch the server to play mode for HEMS
         run: |
@@ -363,7 +394,8 @@ jobs:
             echo "HEMS did not confirm successful forecast generation"
             exit 1
           fi
-          if ! grep -q 'Multi-device power and SoC schedules retrieved successfully' \
+          # Clients since flexmeasures-client#292 schedule the HEMS as a community.
+          if ! grep -qE '(Multi-device|Community) power and SoC schedules retrieved successfully' \
             "$RUNNER_TEMP/hems-output.log"; then
             echo "HEMS did not confirm successful power and SoC schedule retrieval"
             exit 1

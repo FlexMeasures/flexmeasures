@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any
 
+import timely_beliefs as tb
 
 from flexmeasures.data.models.reporting import (
     INPUT_BOUND_KEYS,
@@ -14,7 +15,8 @@ from flexmeasures.data.schemas.reporting.profit import (
     ProfitOrLossReporterParametersSchema,
 )
 from flexmeasures.data.models.time_series import Sensor
-from flexmeasures.utils.time_utils import server_now
+from flexmeasures.data.schemas.sensors import SensorReference
+from flexmeasures.utils.time_utils import server_now, to_calendar_offset
 from flexmeasures.data.queries.utils import simplify_index
 from flexmeasures.utils.unit_utils import ur, determine_stock_unit, is_currency_unit
 
@@ -37,7 +39,7 @@ class ProfitOrLossReporter(Reporter):
 
     This sign convention can be adapted to your needs:
         - The power/energy convention can be inverted by setting the sensor attribute `consumption_is_positive` to True.
-        - The output (gains/losses) sign can be inverted by setting the reporter config attribute `loss_is_positive` to False.
+        - The output (gains/losses) sign can be inverted by setting the reporter config field `loss-is-positive` to True.
 
     """
 
@@ -57,6 +59,26 @@ class ProfitOrLossReporter(Reporter):
             super().input_sensors,
             self._config.get("consumption_price_sensor"),
             self._config.get("production_price_sensor"),
+        )
+
+    def _price_reference(self, field: str) -> SensorReference:
+        """The price reference loaded for a config field, also for a config passed deserialized with a sensor there."""
+        price = self._config.get(field)
+        return SensorReference(sensor=price) if isinstance(price, Sensor) else price
+
+    @staticmethod
+    def _read_prices(price: SensorReference, **search_criteria) -> tb.BeliefsDataFrame:
+        """Read the prices a price reference points at: those of its sensor that pass its source filters."""
+        return price.sensor.search_beliefs(
+            source=price.sources,
+            source_types=price.source_types,
+            exclude_source_types=price.exclude_source_types,
+            source_account_ids=(
+                [account.id for account in price.source_account]
+                if price.source_account
+                else None
+            ),
+            **search_criteria,
         )
 
     def _compute_report(
@@ -79,8 +101,10 @@ class ProfitOrLossReporter(Reporter):
                             It is used to filter input, and to assign a recording time to output.
         """
 
-        production_price_sensor: Sensor = self._config.get("production_price_sensor")
-        consumption_price_sensor: Sensor = self._config.get("consumption_price_sensor")
+        production_price_reference = self._price_reference("production_price_sensor")
+        consumption_price_reference = self._price_reference("consumption_price_sensor")
+        production_price_sensor: Sensor = production_price_reference.sensor
+        consumption_price_sensor: Sensor = consumption_price_reference.sensor
         loss_is_positive: bool = self._config.get("loss_is_positive", False)
 
         input_sensor: Sensor = input[0]["sensor"]  # power or energy sensor
@@ -93,7 +117,8 @@ class ProfitOrLossReporter(Reporter):
 
         # get prices
         production_price = simplify_index(
-            production_price_sensor.search_beliefs(
+            self._read_prices(
+                production_price_reference,
                 event_starts_after=start,
                 event_ends_before=end,
                 beliefs_before=belief_time,
@@ -104,7 +129,8 @@ class ProfitOrLossReporter(Reporter):
         )
         production_price = production_price.tz_convert(timezone)
         consumption_price = simplify_index(
-            consumption_price_sensor.search_beliefs(
+            self._read_prices(
+                consumption_price_reference,
                 event_starts_after=start,
                 event_ends_before=end,
                 beliefs_before=belief_time,
@@ -175,7 +201,9 @@ class ProfitOrLossReporter(Reporter):
             _result = result.copy()
 
             # resample result to the event_resolution of the output sensor
-            _result = _result.resample(output_sensor.event_resolution).sum()
+            _result = _result.resample(
+                to_calendar_offset(output_sensor.event_resolution)
+            ).sum()
 
             # convert BeliefsSeries into a BeliefsDataFrame
             _result["belief_time"] = belief_time

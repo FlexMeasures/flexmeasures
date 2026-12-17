@@ -26,6 +26,14 @@ class MockAccount:
     def has_role(self, role):
         return role in self.account_roles
 
+    def get_consultancy_ancestors(self):
+        ancestors = []
+        current = self.consultancy_account
+        while current is not None:
+            ancestors.append(current)
+            current = current.consultancy_account
+        return ancestors
+
 
 class MockUser:
 
@@ -41,6 +49,10 @@ class MockUser:
 
     def has_role(self, role):
         return role in self.roles
+
+    @property
+    def flexmeasures_roles(self):
+        return [SimpleNamespace(name=role) for role in self.roles]
 
 
 def make_mock_user(
@@ -173,10 +185,24 @@ def test_principals_match(mock_user, principals, should_match):
             [3],
             False,
         ),
-        # Account-admin user should be able to modify (consultant) role
+        # Account-admin user should be able to remove the (consultant) role
         (
             make_mock_user(18, ["account-admin"], 4, []),
             make_mock_user(24, ["consultant"], 4, []),
+            [4],
+            True,
+        ),
+        # Account-admin user should not be able to give the consultant role in an account without the Consultancy role
+        (
+            make_mock_user(18, ["account-admin"], 4, []),
+            make_mock_user(24, [], 4, []),
+            [4],
+            False,
+        ),
+        # Account-admin user should be able to give the consultant role in a consultancy account
+        (
+            make_mock_user(18, ["account-admin"], 4, ["Consultancy"]),
+            make_mock_user(24, [], 4, ["Consultancy"]),
             [4],
             True,
         ),
@@ -249,3 +275,26 @@ def test_can_modify_role_denies_unexplicit_role_changes(
     db, setup_roles_users, mock_user, modified_user, roles_to_modify
 ):
     assert can_modify_role(mock_user, roles_to_modify, modified_user) is False
+
+
+def test_consultant_can_modify_roles_at_any_depth_in_the_consultancy_chain():
+    top = MockAccount(1, ["Consultancy"])
+    mid = MockAccount(2, ["Consultancy"], consultancy_account=top)
+    leaf = MockAccount(3, [], consultancy_account=mid)
+    consultant = MockUser(19, "Tester", ["consultant"], top)
+    leaf_user = MockUser(20, "Leaf user", ["account-admin"], leaf)
+
+    # two levels down: the top consultancy's consultant may manage the leaf account's users
+    assert can_modify_role(
+        consultant, [SimpleNamespace(name="account-admin")], leaf_user
+    )
+    assert can_modify_role(
+        consultant, [SimpleNamespace(name="account-member")], leaf_user
+    )
+
+    # a user of an unrelated account is not a consultancy ancestor
+    other = MockAccount(9, [])
+    other_user = MockUser(21, "Other user", ["account-member"], other)
+    assert not can_modify_role(
+        consultant, [SimpleNamespace(name="account-member")], other_user
+    )

@@ -16,6 +16,8 @@ from flexmeasures.data.schemas.times import (
     DurationField,
     TimeIntervalSchema,
 )
+from flexmeasures.utils.time_utils import to_calendar_offset
+from flexmeasures.data.schemas.generic_assets import GenericAssetIdField
 
 
 from enum import Enum
@@ -33,6 +35,13 @@ class OptimizationDirection(Enum):
 
 
 class ProcessSchedulerFlexModelSchema(Schema):
+    # ID of the device's asset, which Scheduler.collect_flex_config sets on a
+    # single-device flex-model; declared here so it validates, as in
+    # StorageFlexModelSchema.
+    asset = GenericAssetIdField(
+        required=False,
+        metadata=dict(description="ID of the asset that is requested to be scheduled."),
+    )
     # time that the process last.
     duration = DurationField(required=True)
     # nominal power of the process.
@@ -73,7 +82,7 @@ class ProcessSchedulerFlexModelSchema(Schema):
             index=pd.date_range(
                 self.start,
                 self.end,
-                freq=self.sensor.event_resolution,
+                freq=to_calendar_offset(self.sensor.event_resolution),
                 inclusive="left",
                 name="event_start",
                 tz=self.start.tzinfo,

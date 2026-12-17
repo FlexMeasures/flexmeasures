@@ -801,20 +801,21 @@ const TOOL_GRAY = "#666";
 
 // Whether the range selection is *effectively* active right now: the chosen mode, unless Ctrl is held to pan.
 function effectiveSelect(instance) {
-  return !!instance._selectable && !!instance._selectMode && !instance._ctrlHeld;
+  return !!instance._selectable && !!instance._selectMode && !instance._drawMode && !instance._ctrlHeld;
 }
 
 // Whether the marquee zoom (vs pan) is *effectively* active right now: the chosen mode,
 // inverted while Ctrl is held. Drives both the marquee and the blue button highlight.
 // In select mode, Ctrl pans, as it does in zoom mode.
 function effectiveZoom(instance) {
+  if (instance._drawMode) return false;
   if (instance._selectMode && instance._selectable) return false;
   return (instance._zoomMode !== false) !== !!instance._ctrlHeld;
 }
 
 // The button colour of the Pan tool: blue when neither zooming nor selecting.
 function panColor(instance) {
-  return effectiveZoom(instance) || effectiveSelect(instance) ? TOOL_GRAY : TOOL_BLUE;
+  return effectiveZoom(instance) || effectiveSelect(instance) || instance._drawMode ? TOOL_GRAY : TOOL_BLUE;
 }
 
 function toolboxFeatures(elementId, datasetName, isSensorPage, zoomable) {
@@ -910,6 +911,7 @@ function applyChartMode(instance, { recolour = true } = {}) {
   if (!chart || chart.isDisposed()) return;
   const zoomActive = effectiveZoom(instance);
   const selectActive = effectiveSelect(instance);
+  const update = {};
   if (recolour) {
     const feature = {
       myZoom: { iconStyle: { borderColor: zoomActive ? TOOL_BLUE : TOOL_GRAY } },
@@ -918,9 +920,16 @@ function applyChartMode(instance, { recolour = true } = {}) {
     if (instance._selectable) {
       feature.mySelect = { iconStyle: { borderColor: selectActive ? TOOL_BLUE : TOOL_GRAY } };
     }
-    // Recolour the buttons first, then set the marquee (so the merge can't clear it).
-    chart.setOption({ toolbox: { feature: feature } });
+    update.toolbox = { feature: feature };
   }
+  // While drawing, a drag must draw rather than pan, so the inside zoom stops following the pointer.
+  // A freshly rendered option follows the pointer, so it only needs this while drawing.
+  const dataZoom = (instance.lastOption && instance.lastOption.dataZoom) || [];
+  if (dataZoom.length > 0 && (recolour || instance._drawMode)) {
+    update.dataZoom = dataZoom.map((dz) => (dz.type === "inside" ? { moveOnMouseMove: !instance._drawMode } : {}));
+  }
+  // Recolour the buttons first, then set the marquee (so the merge can't clear it).
+  if (Object.keys(update).length > 0) chart.setOption(update);
   // The global cursor goes to one tool at a time: taking it for the brush turns the marquee off, and vice versa.
   if (selectActive && instance.lastOption && instance.lastOption.brush) {
     chart.dispatchAction({ type: "takeGlobalCursor", key: "brush", brushOption: { brushType: "lineX", brushMode: "single" } });
@@ -936,7 +945,16 @@ function setChartMode(elementId, zoom) {
   if (!instance || instance.chart.isDisposed()) return;
   instance._zoomMode = zoom;
   instance._selectMode = false;
+  endDrawMode(instance, elementId);
   applyChartMode(instance);
+}
+
+// Picking another tool ends drawing, which the page is told, so a Draw toggle can follow.
+function endDrawMode(instance, elementId) {
+  if (!instance._drawMode) return;
+  instance._drawMode = false;
+  const container = document.getElementById(elementId);
+  if (container) container.dispatchEvent(new CustomEvent("chartdrawmodeended", { bubbles: true }));
 }
 
 // The Select button makes a drag select a time range instead of zooming into it.
@@ -944,7 +962,18 @@ function setSelectMode(elementId) {
   const instance = instances[elementId];
   if (!instance || instance.chart.isDisposed()) return;
   instance._selectMode = true;
+  endDrawMode(instance, elementId);
   applyChartMode(instance);
+}
+
+// Turn the select tool on, as its toolbox button does, or back off to zooming.
+// Returns whether the chart offers the select tool at all (it does not on touch devices, nor on charts without a time axis).
+export function setFastChartSelectMode(elementId, on) {
+  const instance = instances[elementId];
+  if (!instance || instance.chart.isDisposed() || !instance._selectable) return false;
+  if (on) setSelectMode(elementId);
+  else setChartMode(elementId, true);
+  return true;
 }
 
 function resetChartZoom(elementId) {
@@ -1198,6 +1227,21 @@ export function singlePointTooltip(meta, value, options) {
   return tooltipTable(rows);
 }
 
+// How far, in pixels, the pointer is from an axis-trigger param's data point (Infinity when that cannot be told).
+function paramPixelDistance(p, instance) {
+  const pointer = instance && instance._pointerPixel;
+  const chart = instance && instance.chart;
+  if (!pointer || !chart || !p.value) return Infinity;
+  let px;
+  try {
+    px = chart.convertToPixel({ seriesIndex: p.seriesIndex }, [p.value[0], p.value[1]]);
+  } catch (e) {
+    px = null;
+  }
+  if (!px) return Infinity;
+  return Math.hypot(px[0] - pointer[0], px[1] - pointer[1]);
+}
+
 // Choose, among the axis-trigger params (one point per series at the ruler), the
 // one whose data point is closest to the cursor. Since every series shares the
 // ruler's x, the distance is dominated by the vertical gap to each line, so the
@@ -1210,15 +1254,7 @@ function pickNearestParam(params, instance) {
     let best = null;
     let bestDist = Infinity;
     for (const p of params) {
-      if (!p.value) continue;
-      let px;
-      try {
-        px = chart.convertToPixel({ seriesIndex: p.seriesIndex }, [p.value[0], p.value[1]]);
-      } catch (e) {
-        px = null;
-      }
-      if (!px) continue;
-      const dist = (px[0] - pointer[0]) ** 2 + (px[1] - pointer[1]) ** 2;
+      const dist = paramPixelDistance(p, instance);
       if (dist < bestDist) {
         bestDist = dist;
         best = p;
@@ -1272,9 +1308,22 @@ function syncEmphasis(instance, seriesIndex, dataIndex) {
   const chart = instance.chart;
   requestAnimationFrame(() => {
     if (!chart || chart.isDisposed()) return;
-    chart.dispatchAction({ type: "downplay" });
+    downplayEmphasis(instance);
     chart.dispatchAction({ type: "highlight", seriesIndex: seriesIndex, dataIndex: dataIndex });
+    instance._emphasized = { seriesIndex: seriesIndex, dataIndex: dataIndex };
   });
+}
+
+// Downplay every series, and the point highlighted last by name:
+// on a line without symbols (such as the draft values), ECharts adds a marker for a highlighted point,
+// which only a downplay of that point removes, so a downplay of the whole chart would leave a trail of markers.
+function downplayEmphasis(instance) {
+  const chart = instance.chart;
+  if (!chart || chart.isDisposed()) return;
+  const previous = instance._emphasized;
+  instance._emphasized = null;
+  if (previous) chart.dispatchAction({ type: "downplay", seriesIndex: previous.seriesIndex, dataIndex: previous.dataIndex });
+  chart.dispatchAction({ type: "downplay" });
 }
 
 // Whether a point belongs to the subplot the pointer is in.
@@ -1307,7 +1356,17 @@ function seriesTooltipFormatter(seriesMeta, instance) {
       if (params.length === 0) {
         return "";
       }
-      const best = pickNearestParam(params, instance);
+      // The chart offers the series whose point lies closest in time to the pointer, which often leaves out the draft values,
+      // so they are looked up at the pointer instead, and win when the pointer is closer to them than to the data.
+      const isOverlay = (p) => seriesMeta[p.seriesIndex] && (seriesMeta[p.seriesIndex].isDraft || seriesMeta[p.seriesIndex].isSuperseded);
+      const dataParams = params.filter((p) => !isOverlay(p));
+      const best = dataParams.length > 0 ? pickNearestParam(dataParams, instance) : null;
+      const draftHit = draftUnderPointer(instance, seriesMeta);
+      if (draftHit && (!best || draftHit.distance <= paramPixelDistance(best, instance))) {
+        syncDraftEmphasis(instance, draftHit);
+        return draftTooltip(draftHit.meta, draftHit.draft);
+      }
+      if (!best) return "";
       const meta = seriesMeta[best.seriesIndex];
       if (instance) syncEmphasis(instance, best.seriesIndex, best.dataIndex);
       return singlePointTooltip(meta, nearestRealPoint(meta, best.value), tooltipOptions());
@@ -1319,8 +1378,169 @@ function seriesTooltipFormatter(seriesMeta, instance) {
       return "";
     }
     const meta = seriesMeta[params.seriesIndex];
+    if (meta && meta.isDraft) {
+      const draftHit = draftUnderPointer(instance, seriesMeta);
+      if (draftHit) syncDraftEmphasis(instance, draftHit);
+      return draftHit ? draftTooltip(draftHit.meta, draftHit.draft) : "";
+    }
+    if (meta && meta.isSuperseded) {
+      const overlap = meta.overlaps[params.dataIndex];
+      return overlap ? supersededTooltip(meta, overlap) : "";
+    }
     return singlePointTooltip(meta, nearestRealPoint(meta, params.value), tooltipOptions());
   };
+}
+
+/* ============================== draft values ============================== */
+
+// Draft values are not saved yet, so they stand apart from the data: their own colour, a dashed line, and a legend entry.
+const DRAFT_VALUES_NAME = "Draft values";
+const DRAFT_VALUES_COLOR = "#d6336c";
+
+// The overlay for draft values ({start, end, value}, sorted by start): a level line across each slot.
+// Neighbouring slots join with a step, and a gap between slots breaks the line.
+// Whether the chart draws the draft values: not during a preview, whose values to save include them, so the legend names them once.
+export function showsDraftValues(opts) {
+  return Array.isArray(opts.draftValues) && opts.draftValues.length > 0 && !opts.previewValues;
+}
+
+export function buildDraftValuesSeries(drafts, axisIndex) {
+  return {
+    name: DRAFT_VALUES_NAME,
+    type: "line",
+    xAxisIndex: axisIndex,
+    yAxisIndex: axisIndex,
+    data: slotLineData(drafts),
+    color: DRAFT_VALUES_COLOR,
+    lineStyle: { width: 3, type: "dashed" },
+    // Hovering the data fades the other series, but draft values are what the user is working on.
+    blur: { lineStyle: { opacity: 1 } },
+    showSymbol: false,
+    connectNulls: false,
+    z: 5, // above the data
+    animation: false,
+  };
+}
+
+// A level line across each slot ({start, end, value}, sorted by start), stepping between neighbours, and broken by a gap.
+function slotLineData(slots) {
+  const data = [];
+  slots.forEach((slot, k) => {
+    const start = slot.start.getTime();
+    if (k > 0 && slots[k - 1].end.getTime() !== start) data.push([start, null]);
+    data.push([start, slot.value], [slot.end.getTime(), slot.value]);
+  });
+  return data;
+}
+
+// What the preview of draft values would save (see draft-values-preview.js), and the existing values that would be superseded.
+const PREVIEW_VALUES_NAME = "Values to save";
+const SUPERSEDED_VALUES_NAME = "Superseded values";
+const SUPERSEDED_VALUES_COLOR = "#fd7e14";
+
+// The overlay for the values to save: a solid line in the colour of the draft values, which they include.
+export function buildPreviewValuesSeries(points, axisIndex) {
+  return {
+    name: PREVIEW_VALUES_NAME,
+    type: "line",
+    xAxisIndex: axisIndex,
+    yAxisIndex: axisIndex,
+    data: slotLineData(points),
+    color: DRAFT_VALUES_COLOR,
+    lineStyle: { width: 2, opacity: 0.8 },
+    blur: { lineStyle: { opacity: 0.8 } },
+    showSymbol: false,
+    connectNulls: false,
+    z: 4, // above the data, below the draft values
+    animation: false,
+  };
+}
+
+// The overlay for the existing values that the values to save supersede: a ring on each, in the middle of its slot, where its bar is drawn.
+export function buildSupersededValuesSeries(overlaps, axisIndex) {
+  return {
+    name: SUPERSEDED_VALUES_NAME,
+    type: "scatter",
+    xAxisIndex: axisIndex,
+    yAxisIndex: axisIndex,
+    data: overlaps.map((o) => [(o.start.getTime() + o.end.getTime()) / 2, o.existing]),
+    color: SUPERSEDED_VALUES_COLOR,
+    symbol: "emptyCircle",
+    symbolSize: 9,
+    itemStyle: { borderWidth: 2 },
+    blur: { itemStyle: { opacity: 1 } },
+    large: overlaps.length > 2000,
+    z: 6,
+    animation: false,
+  };
+}
+
+// The draft value of the slot at the given time, if any.
+export function draftValueAt(drafts, time) {
+  return drafts.find((d) => d.start.getTime() <= time && time < d.end.getTime()) ||
+    drafts.find((d) => d.end.getTime() === time) || null;
+}
+
+// The index in a draft values series of the end of a slot's line (see buildDraftValuesSeries) that lies closest to the given time.
+export function draftPointIndex(drafts, draft, time) {
+  let index = 0;
+  for (let k = 0; k < drafts.length; k++) {
+    // A gap before a slot adds a null point.
+    if (k > 0 && drafts[k - 1].end.getTime() !== drafts[k].start.getTime()) index++;
+    if (drafts[k] === draft) break;
+    index += 2;
+  }
+  const nearerTheEnd = Math.abs(draft.end.getTime() - time) < Math.abs(time - draft.start.getTime());
+  return nearerTheEnd ? index + 1 : index;
+}
+
+// Put the hover marker on the draft value the tooltip shows, as for a data point (see syncEmphasis).
+function syncDraftEmphasis(instance, draftHit) {
+  if (!instance) return;
+  syncEmphasis(instance, draftHit.seriesIndex, draftPointIndex(draftHit.drafts, draftHit.draft, draftHit.time));
+}
+
+// The draft value (or value to save) in the slot under the pointer, and how far the pointer is from its line, in pixels.
+// Of the overlays with slots, the one whose line is closest to the pointer wins.
+function draftUnderPointer(instance, seriesMeta) {
+  const pointer = instance && instance._pointerPixel;
+  const chart = instance && instance.chart;
+  if (!pointer || !chart || chart.isDisposed()) return null;
+  let best = null;
+  seriesMeta.forEach((meta, seriesIndex) => {
+    if (!meta || !meta.isDraft) return;
+    const time = chart.convertFromPixel({ seriesIndex: seriesIndex }, pointer)[0];
+    const draft = isFinite(time) ? draftValueAt(meta.drafts, time) : null;
+    if (!draft) return;
+    const y = chart.convertToPixel({ seriesIndex: seriesIndex }, [time, draft.value])[1];
+    const distance = Math.abs(y - pointer[1]);
+    if (!best || distance < best.distance) {
+      best = { meta: meta, draft: draft, drafts: meta.drafts, seriesIndex: seriesIndex, time: time, distance: distance };
+    }
+  });
+  return best;
+}
+
+function draftTooltip(meta, draft) {
+  return tooltipTable([
+    [meta.label || "Draft value", formatQuantity(draft.value, meta.unit)],
+    ["Time and date", formatFullDate(draft.start)],
+  ]);
+}
+
+function supersededTooltip(meta, overlap) {
+  return tooltipTable([
+    ["Existing value", formatQuantity(overlap.existing, meta.unit)],
+    ["Superseded by", formatQuantity(overlap.proposed, meta.unit)],
+    ["Time and date", formatFullDate(overlap.start)],
+  ]);
+}
+
+// The legend entries the overlays above add.
+function overlayLegendEntries(opts) {
+  const drafts = showsDraftValues(opts) ? 1 : 0;
+  const preview = opts.previewValues ? (opts.previewValues.superseded.length > 0 ? 2 : 1) : 0;
+  return drafts + preview;
 }
 
 /* ============================== annotations ============================== */
@@ -1474,7 +1694,7 @@ function buildLineBarOption(elementId, groups, opts) {
   const allSourceTypes = new Set(
     groups.flatMap((g) => g.series.map((s) => lineTypeForSource(s.source)))
   );
-  const showSourceKey = opts.chartType !== "bar_chart" && groups[0].nameBySensor && allSourceTypes.size > 1;
+  const showSourceKey = opts.chartType !== "bar-chart" && groups[0].nameBySensor && allSourceTypes.size > 1;
   const topOffset = TOP_OFFSET;
 
   // Vertical layout: subplots, then (in legends-below mode) the slider and
@@ -1486,7 +1706,7 @@ function buildLineBarOption(elementId, groups, opts) {
   // keep it horizontal for a few entries (e.g. the sensor page's sources).
   const numLegendEntries = new Set(
     groups.flatMap((g) => g.series.map((s) => s.name))
-  ).size;
+  ).size + overlayLegendEntries(opts);
   const bottomLegendVertical = numLegendEntries > 4;
   const itemsPerRow = Math.max(Math.floor((containerWidth - GRID_LEFT - 30) / 220), 1);
   const legendHeight = bottomLegendVertical
@@ -1699,7 +1919,7 @@ function buildLineBarOption(elementId, groups, opts) {
       seriesMeta.push(null); // keep series/meta aligned for the tooltip formatter
     }
     group.series.forEach((s) => {
-      const isBar = opts.chartType === "bar_chart";
+      const isBar = opts.chartType === "bar-chart";
       const entry = {
         name: s.name,
         type: isBar ? "bar" : "line",
@@ -1779,6 +1999,21 @@ function buildLineBarOption(elementId, groups, opts) {
         roundedList.push({ seriesIndex: series.length - 1, points: s.points, gridIndex: i });
       }
     });
+    // Draft values (see draft-values.js) overlay the first subplot, which on the sensor page shows the sensor they are for.
+    if (i === 0 && showsDraftValues(opts)) {
+      series.push(buildDraftValuesSeries(opts.draftValues, i));
+      seriesMeta.push({ isDraft: true, name: DRAFT_VALUES_NAME, unit: group.units[0] || "", drafts: opts.draftValues });
+    }
+    // So do the values a preview of them would save, and the existing values those supersede.
+    if (i === 0 && opts.previewValues) {
+      const unit = group.units[0] || "";
+      series.push(buildPreviewValuesSeries(opts.previewValues.points, i));
+      seriesMeta.push({ isDraft: true, name: PREVIEW_VALUES_NAME, label: "Value to save", unit: unit, drafts: opts.previewValues.points });
+      if (opts.previewValues.superseded.length > 0) {
+        series.push(buildSupersededValuesSeries(opts.previewValues.superseded, i));
+        seriesMeta.push({ isSuperseded: true, name: SUPERSEDED_VALUES_NAME, unit: unit, overlaps: opts.previewValues.superseded });
+      }
+    }
   });
 
   // Title above the bottom legend: "Sensor" for multi-sensor (asset) charts,
@@ -2001,7 +2236,7 @@ function buildHistogramOption(elementId, data, opts) {
 /* ============================== heatmaps ============================== */
 
 function buildHeatmapOption(elementId, data, opts) {
-  const split = opts.chartType === "weekly_heatmap" ? "weekly" : "daily";
+  const split = opts.chartType === "weekly-heatmap" ? "weekly" : "daily";
   const rows = mostPrevalentSourceRows(numericRows(data));
   if (rows.length === 0) {
     return null;
@@ -2262,7 +2497,7 @@ function buildSessionHitSeries(sessions, categoryIndex) {
 }
 
 // The graph titles and sensor name that the Charge Points chart goes by come in as opts.chargePointChart,
-// from the same constants the Python chart builder uses (CHARGE_POINT_CHART_NAMES in belief_charts.py):
+// from the registry of asset chart types, whose layout of the Charge Points chart uses the same names (CHARGE_POINT_CHART_NAMES in chart_types.py):
 // - sessionsTitle: the dashboard group holding the raw session-marker sensors (arrival, departure, plug in/out, start/stop charging).
 //   Their values are epoch timestamps, not plottable quantities, so (like Vega-Lite) only the Charge Points chart type shows them;
 //   the default multi-sensor view hides this group.
@@ -2280,15 +2515,31 @@ function capitalizeTitle(title) {
  * Whether the Charge Points chart shows this graph below its sessions.
  *
  * @param {string} title - The graph's title, as in sensors_to_show.
- * @param {Object} chargePointChart - The names the Charge Points chart goes by (CHARGE_POINT_CHART_NAMES in belief_charts.py).
+ * @param {Object} chargePointChart - The names the Charge Points chart goes by (CHARGE_POINT_CHART_NAMES in chart_types.py).
  * @returns {boolean}
  */
 export function isChargePointCompanionTitle(title, chargePointChart) {
   return ((chargePointChart || {}).companionTitles || []).includes(capitalizeTitle(title));
 }
 
+/**
+ * The names the Charge Points chart goes by, which an asset chart needs to tell its graphs apart.
+ *
+ * Throws when they are missing, rather than drawing an untitled sessions chart, or a default chart that shows the session timestamps:
+ * includes/graphs.html always passes them, so their absence is a mistake in the caller, which should show.
+ *
+ * @param {Object} opts - The fast chart options.
+ * @returns {Object} - opts.chargePointChart.
+ */
+function requireChargePointChart(opts) {
+  if (!opts.chargePointChart) {
+    throw new Error("An asset chart needs opts.chargePointChart (CHARGE_POINT_CHART_NAMES in chart_types.py) to tell its graphs apart.");
+  }
+  return opts.chargePointChart;
+}
+
 export function buildChargePointSessionsOption(elementId, data, opts) {
-  const chargePointChart = opts.chargePointChart || {};
+  const chargePointChart = requireChargePointChart(opts);
   const sessions = pivotChargePointSessions(data);
   if (sessions.length === 0) {
     return null;
@@ -2529,15 +2780,18 @@ export function buildChargePointSessionsOption(elementId, data, opts) {
  * @param {Object[]} data - Decompressed chart data rows.
  * @param {Object} [options] - { groupSpec, chartType, legendsBelow, datasetName,
  *   fullBeliefInfo }.
- *   chartType: "line" (default), "bar_chart", "histogram", "daily_heatmap",
- *   "weekly_heatmap" or "chart_for_chargepoint_sessions".
+ *   chartType: "line" (default), "bar-chart", "histogram", "daily-heatmap",
+ *   "weekly-heatmap" or "charge-point-sessions" (see fastChartDrawsChartType);
+ *   the legacy names "bar_chart", "daily_heatmap" and "weekly_heatmap" are accepted, too.
  */
 export function renderFastChart(elementId, data, options) {
   const container = document.getElementById(elementId);
   if (!container || typeof echarts === "undefined") {
     return;
   }
-  const opts = options || {};
+  // Work with the public chart type name, also when given a legacy one.
+  const opts = { ...(options || {}) };
+  opts.chartType = publicChartTypeName(opts.chartType);
 
   let instance = instances[elementId];
   if (!instance || instance.chart.isDisposed()) {
@@ -2582,12 +2836,13 @@ export function renderFastChart(elementId, data, options) {
   let option;
   if (opts.chartType === "histogram") {
     option = buildHistogramOption(elementId, data, opts);
-  } else if (opts.chartType === "daily_heatmap" || opts.chartType === "weekly_heatmap") {
+  } else if (opts.chartType === "daily-heatmap" || opts.chartType === "weekly-heatmap") {
     option = buildHeatmapOption(elementId, data, opts);
-  } else if (opts.chartType === "chart_for_chargepoint_sessions") {
+  } else if (opts.chartType === "charge-point-sessions") {
     option = buildChargePointSessionsOption(elementId, data, opts);
   } else {
-    const sessionsTitle = (opts.chargePointChart || {}).sessionsTitle;
+    // On the sensor page there is one sensor, and no sessions graph to leave out.
+    const sessionsTitle = opts.isSensorPage ? undefined : requireChargePointChart(opts).sessionsTitle;
     const groupSpec = (opts.groupSpec || []).filter((g) => g.title !== sessionsTitle);
     const groups = groupData(data, groupSpec);
     option = groups.length > 0 ? buildLineBarOption(elementId, groups, opts) : null;
@@ -2598,6 +2853,7 @@ export function renderFastChart(elementId, data, options) {
   if (instance._selectable && Array.isArray(option.dataZoom) && option.dataZoom.length > 0) {
     option.brush = selectionBrush(option);
   }
+  applyDrawScale(option, instance);
   // Settle what would otherwise take extra passes over the rendered chart, each about as costly as the render itself.
   presetTimeTicks(instance, option);
   preRoundSteps(instance, option);
@@ -2610,6 +2866,7 @@ export function renderFastChart(elementId, data, options) {
   wireZoomInteractions(instance, opts);
   wireZoomRefresh(instance);
   wireSelection(instance, elementId);
+  wireDrawing(instance, elementId);
   wireTouchTooltipDismiss(instance, elementId);
   wireReplayRuler(instance);
 }
@@ -2689,6 +2946,166 @@ function wireReplayRuler(instance) {
   instance.onReplayRulerZoom = () => drawReplayRuler(instance);
   chart.on("dataZoom", instance.onReplayRulerZoom);
   drawReplayRuler(instance);
+}
+
+/* ============================== drawing values ============================== */
+
+// Turn the draw tool on (a drag over the first plot draws values, see wireDrawing), or back off to zooming.
+// Returns whether the chart offers it at all, which is where it offers the select tool.
+export function setFastChartDrawMode(elementId, on) {
+  const instance = instances[elementId];
+  if (!instance || instance.chart.isDisposed() || !instance._selectable) return false;
+  instance._drawMode = !!on;
+  if (on) instance._selectMode = false;
+  applyChartMode(instance);
+  // The room to draw in applies while drawing only.
+  if (!on && (isFiniteNumber(instance._drawYMax) || isFiniteNumber(instance._drawYMin))) {
+    instance._drawYMax = null;
+    instance._drawYMin = null;
+    rerenderKeepingZoom(elementId, {});
+  }
+  return true;
+}
+
+// Let the first plot's y-axis reach up to yMax and down to yMin while drawing, so values beyond the data can be drawn.
+// Either may be null, to leave that side to the data.
+export function setFastChartDrawScale(elementId, yMax, yMin) {
+  const instance = instances[elementId];
+  if (!instance || instance.chart.isDisposed()) return;
+  instance._drawYMax = isFiniteNumber(yMax) ? yMax : null;
+  instance._drawYMin = isFiniteNumber(yMin) ? yMin : null;
+  rerenderKeepingZoom(elementId, {});
+}
+
+// The top of the first plot's y-axis as shown, e.g. to propose a scale to draw on.
+export function getFastChartYAxisMax(elementId) {
+  const extent = yAxisExtent(elementId);
+  return extent ? extent[1] : null;
+}
+
+// The bottom of the first plot's y-axis as shown, e.g. to propose a lowest value to draw.
+export function getFastChartYAxisMin(elementId) {
+  const extent = yAxisExtent(elementId);
+  return extent ? extent[0] : null;
+}
+
+function yAxisExtent(elementId) {
+  const instance = instances[elementId];
+  if (!instance || instance.chart.isDisposed()) return null;
+  const axis = instance.chart.getModel().getComponent("yAxis", 0);
+  return axis && axis.axis ? axis.axis.scale.getExtent() : null;
+}
+
+function isFiniteNumber(x) {
+  return typeof x === "number" && isFinite(x);
+}
+
+// While drawing, stretch the first plot's y-axis to the room to draw in, unless the data reach further.
+function applyDrawScale(option, instance) {
+  if (!instance._drawMode) return;
+  if (!isFiniteNumber(instance._drawYMax) && !isFiniteNumber(instance._drawYMin)) return;
+  fitYAxisToDraw(option, instance._drawYMax, instance._drawYMin);
+}
+
+// Let the first plot's y-axis reach up to drawMax and down to drawMin (either may be null), unless its values reach further.
+// ECharts only calls a function-valued bound for an axis that shows values, so a plot without any (no data and no draft values yet) gets fixed bounds instead.
+// Without a bound of its own, an axis keeps zero in view unless it fits the data (scale: true), as ECharts does.
+export function fitYAxisToDraw(option, drawMax, drawMin) {
+  const yAxis = Array.isArray(option.yAxis) ? option.yAxis[0] : option.yAxis;
+  if (!yAxis || yAxis.type !== "value") return;
+  let top = isFiniteNumber(drawMax) ? drawMax : null;
+  let bottom = isFiniteNumber(drawMin) ? drawMin : null;
+  // A lowest value typed above the highest one is read the other way round.
+  if (top !== null && bottom !== null && bottom > top) [top, bottom] = [bottom, top];
+  const hasValues = (option.series || []).some(
+    (s) => (s.yAxisIndex || 0) === 0 && Array.isArray(s.data) && s.data.some((p) => Array.isArray(p) && p[1] !== null && p[1] !== undefined)
+  );
+  if (!hasValues) {
+    yAxis.min = bottom !== null ? bottom : Math.min(0, top);
+    yAxis.max = top !== null ? top : Math.max(0, bottom);
+    return;
+  }
+  const bound = (own, extent, side) => {
+    if (typeof own === "function") return own(extent);
+    if (typeof own === "number") return own;
+    return yAxis.scale ? extent[side] : side === "max" ? Math.max(extent.max, 0) : Math.min(extent.min, 0);
+  };
+  if (top !== null) {
+    const max = yAxis.max;
+    yAxis.max = (extent) => Math.max(bound(max, extent, "max"), top);
+  }
+  if (bottom !== null) {
+    const min = yAxis.min;
+    yAxis.min = (extent) => Math.min(bound(min, extent, "min"), bottom);
+  }
+}
+
+// The finest step worth keeping in a drawn value: a power of ten no smaller than what one pixel of the y-axis spans.
+export function drawnValueStep(valuePerPixel) {
+  if (!(valuePerPixel > 0) || !isFinite(valuePerPixel)) return 1;
+  return Math.pow(10, Math.ceil(Math.log10(valuePerPixel)));
+}
+
+// With the draw tool, a press and drag over the first plot draws a stroke that follows the pointer,
+// and on release, the points it went through ({time, value}, in the order drawn) are reported,
+// with the step their values are worth rounding to, as a "chartdrawn" DOM event on the chart container.
+// The stroke is a plain zrender line, so the chart is not re-rendered while drawing.
+function wireDrawing(instance, elementId) {
+  const chart = instance.chart;
+  const zr = chart.getZr();
+  if (instance.onDrawDown) {
+    zr.off("mousedown", instance.onDrawDown);
+    zr.off("mousemove", instance.onDrawMove);
+    zr.off("mouseup", instance.onDrawEnd);
+    zr.off("globalout", instance.onDrawEnd);
+    instance.onDrawDown = null;
+  }
+  instance._stroke = null;
+  const container = document.getElementById(elementId);
+  if (!container || !instance._selectable) return;
+  const pointAt = (e) => {
+    if (!chart.containPixel({ gridIndex: 0 }, [e.offsetX, e.offsetY])) return null;
+    const [time, value] = chart.convertFromPixel({ gridIndex: 0 }, [e.offsetX, e.offsetY]);
+    return isFinite(time) && isFinite(value) ? { time: new Date(time), value: value } : null;
+  };
+  instance.onDrawDown = (e) => {
+    if (!instance._drawMode) return;
+    const point = pointAt(e);
+    if (!point) return;
+    const line = new echarts.graphic.Polyline({
+      shape: { points: [[e.offsetX, e.offsetY]] },
+      style: { stroke: DRAFT_VALUES_COLOR, lineWidth: 3, fill: null },
+      silent: true,
+      z: 100,
+    });
+    zr.add(line);
+    instance._stroke = { points: [point], line: line, y: e.offsetY };
+  };
+  instance.onDrawMove = (e) => {
+    const stroke = instance._stroke;
+    if (!stroke) return;
+    const point = pointAt(e);
+    if (!point) return;
+    stroke.points.push(point);
+    stroke.line.setShape({ points: stroke.line.shape.points.concat([[e.offsetX, e.offsetY]]) });
+  };
+  instance.onDrawEnd = () => {
+    const stroke = instance._stroke;
+    if (!stroke) return;
+    instance._stroke = null;
+    zr.remove(stroke.line);
+    const valuePerPixel = Math.abs(
+      chart.convertFromPixel({ gridIndex: 0 }, [0, stroke.y])[1] - chart.convertFromPixel({ gridIndex: 0 }, [0, stroke.y + 1])[1],
+    );
+    container.dispatchEvent(new CustomEvent("chartdrawn", {
+      bubbles: true,
+      detail: { points: stroke.points, step: drawnValueStep(valuePerPixel) },
+    }));
+  };
+  zr.on("mousedown", instance.onDrawDown);
+  zr.on("mousemove", instance.onDrawMove);
+  zr.on("mouseup", instance.onDrawEnd);
+  zr.on("globalout", instance.onDrawEnd);
 }
 
 /* ============================== range selection ============================== */
@@ -2877,11 +3294,25 @@ export function getFastChartVisibleTimeRange(elementId) {
 
 // Refresh annotation marks without discarding the user's current zoom.
 export function refreshFastChartAnnotations(elementId, annotations) {
+  rerenderKeepingZoom(elementId, { annotations });
+}
+
+// Show draft values (see draft-values.js) on the chart, without discarding the user's current zoom.
+export function refreshFastChartDraftValues(elementId, draftValues) {
+  rerenderKeepingZoom(elementId, { draftValues });
+}
+
+// Show what a preview of draft values would save (see draft-values-preview.js), or nothing (null), without discarding the zoom.
+export function refreshFastChartPreview(elementId, previewValues) {
+  rerenderKeepingZoom(elementId, { previewValues });
+}
+
+function rerenderKeepingZoom(elementId, changedOptions) {
   const instance = instances[elementId];
   if (!instance || instance.chart.isDisposed() || !instance.lastArgs) return;
   const zoom = (instance.chart.getOption().dataZoom || [])[0];
   const { data, options } = instance.lastArgs;
-  renderFastChart(elementId, data, { ...options, annotations });
+  renderFastChart(elementId, data, { ...options, ...changedOptions });
   if (zoom && typeof zoom.start === "number" && typeof zoom.end === "number") {
     instance.chart.dispatchAction({ type: "dataZoom", dataZoomIndex: 0, start: zoom.start, end: zoom.end });
   }
@@ -2890,7 +3321,42 @@ export function refreshFastChartAnnotations(elementId, annotations) {
 // Charts with a time x-axis carry the toolbox dataZoom (zoom/reset) feature and a
 // shared, resettable zoom; the category-axis charts (histogram, heatmaps) do not.
 function isZoomableChartType(chartType) {
-  return !["histogram", "daily_heatmap", "weekly_heatmap"].includes(chartType);
+  return !["histogram", "daily-heatmap", "weekly-heatmap"].includes(publicChartTypeName(chartType));
+}
+
+// The legacy names of the sensor chart types, mapped to their public, kebab-case names (see flexmeasures/data/models/charts/chart_types.py).
+const LEGACY_CHART_TYPE_NAMES = new Map([
+  ["bar_chart", "bar-chart"],
+  ["daily_heatmap", "daily-heatmap"],
+  ["weekly_heatmap", "weekly-heatmap"],
+]);
+
+// The chart types the fast chart draws, by their public names:
+// the default asset chart (drawn as lines), the Charge Points chart, and the built-in sensor chart types.
+// Chart types registered by plugins are not among them, so pages draw those with Vega-Lite.
+const FAST_CHART_TYPES = [
+  "line",
+  "default",
+  "charge-point-sessions",
+  "bar-chart",
+  "histogram",
+  "daily-heatmap",
+  "weekly-heatmap",
+];
+
+/**
+ * The public name of a chart type, given its public or legacy name; any other name is returned as it is.
+ */
+export function publicChartTypeName(chartType) {
+  return LEGACY_CHART_TYPE_NAMES.get(chartType) || chartType;
+}
+
+/**
+ * Whether the fast chart draws this chart type (given by its public or legacy name).
+ * For other chart types, such as those registered by plugins, pages show the Vega-Lite chart instead.
+ */
+export function fastChartDrawsChartType(chartType) {
+  return FAST_CHART_TYPES.includes(publicChartTypeName(chartType));
 }
 
 // Zoom conveniences on the time-axis charts. Desktop: pre-select the toolbox "Zoom"
@@ -3039,6 +3505,19 @@ function wirePointerTracking(instance) {
     instance._pointerPixel = [e.offsetX, e.offsetY];
   };
   zr.on("mousemove", instance.onPointerMove);
+  // The tooltip is drawn while the chart handles a move, before the handler above runs,
+  // so also record the pointer from the container, in the capture phase, which comes first.
+  const container = instance.chart.getDom();
+  if (instance.onPointerMoveEarly) {
+    container.removeEventListener("mousemove", instance.onPointerMoveEarly, true);
+  }
+  instance.onPointerMoveEarly = (e) => {
+    const root = instance.chart.isDisposed() ? null : instance.chart.getZr().painter.getViewportRoot();
+    if (!root) return;
+    const rect = root.getBoundingClientRect();
+    instance._pointerPixel = [e.clientX - rect.left, e.clientY - rect.top];
+  };
+  container.addEventListener("mousemove", instance.onPointerMoveEarly, true);
   // Record the press position too, so a touch tap's tooltip has a pointer to snap to
   // (there's no mousemove before a tap).
   if (instance.onPointerDown) {
@@ -3055,7 +3534,7 @@ function wirePointerTracking(instance) {
   instance.onPointerOut = () => {
     instance._pointerPixel = null;
     instance._emphKey = null;
-    if (!instance.chart.isDisposed()) instance.chart.dispatchAction({ type: "downplay" });
+    downplayEmphasis(instance);
   };
   zr.on("globalout", instance.onPointerOut);
 }
@@ -3371,6 +3850,9 @@ export function disposeFastChart(elementId) {
     }
     if (instance.onAnnotZoom && !instance.chart.isDisposed()) {
       instance.chart.off("datazoom", instance.onAnnotZoom);
+    }
+    if (instance.onPointerMoveEarly && !instance.chart.isDisposed()) {
+      instance.chart.getDom().removeEventListener("mousemove", instance.onPointerMoveEarly, true);
     }
     window.removeEventListener("resize", instance.onResize);
     // These are document-level listeners, so chart.dispose() won't remove them.

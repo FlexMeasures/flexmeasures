@@ -4,6 +4,7 @@ import pytest
 from rq.job import Job
 
 from flexmeasures.data.services.utils import failed_job_reason, job_status_description
+from flexmeasures.tests.utils import math_sqrt_error_message
 from flexmeasures.utils.job_utils import work_on_rq
 
 
@@ -19,6 +20,7 @@ def test_a_failed_job_says_why_on_every_queue(app, clean_redis, queue_name):
     from flexmeasures.cli.jobs import get_exception_handler
 
     queue = app.queues[queue_name]
+    message = math_sqrt_error_message()
     try:
         job = queue.enqueue("math.sqrt", -1)
         work_on_rq(queue, exc_handler=get_exception_handler(queue_name), job=job)
@@ -27,11 +29,11 @@ def test_a_failed_job_says_why_on_every_queue(app, clean_redis, queue_name):
         assert fetched.is_failed
         assert fetched.meta["exception"] == {
             "type": "ValueError",
-            "message": "math domain error",
+            "message": message,
         }
-        assert failed_job_reason(fetched) == "ValueError: math domain error"
+        assert failed_job_reason(fetched) == f"ValueError: {message}"
         assert job_status_description(fetched).endswith(
-            "job failed with ValueError: math domain error."
+            f"job failed with ValueError: {message}."
         )
     finally:
         # Leave no failed job behind, which clean_redis cannot fetch again on the next run.

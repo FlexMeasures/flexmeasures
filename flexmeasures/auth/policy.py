@@ -65,7 +65,8 @@ ROLE_DISPLAY_ORDER = (
 ROLE_PERMISSION_GRANTS = {
     ACCOUNT_READER_ROLE: frozenset({"read"}),
     ACCOUNT_DATA_INTEGRATOR_ROLE: frozenset({"read", "post-data", "reset-password"}),
-    ACCOUNT_MEMBER_ROLE: PERMISSIONS - {"delete-data", "manage-users", "delete"},
+    ACCOUNT_MEMBER_ROLE: PERMISSIONS
+    - {"delete-data", "manage-users", "delete", "edit-account"},
     ACCOUNT_ADMIN_ROLE: PERMISSIONS,
     CONSULTANT_ROLE: PERMISSIONS,
     ADMIN_READER_ROLE: frozenset({"read"}),
@@ -119,6 +120,10 @@ class AuthModelMixin(object):
             <context>:<identification>.
 
         Supported contexts are user and account IDs, as well as user and account roles. All of them feature in the example above.
+        There is also ``consultancy-of:<account_id>``, which matches users whose home account is a consultancy
+        ancestor of the given account at any depth (e.g. ``consultancy-of:5`` matches users of the consultancy of
+        Account 5, but also users of that consultancy's own consultancy). This lets consultants work in client accounts
+        of their clients, not just in their direct clients.
 
         Iterable principal descriptors should be treated as follows:
         - a list contains OR-connected items, which can be principal or tuples of principals (one of the items in the list is sufficient to grant the permission)
@@ -292,6 +297,7 @@ def user_matches_principals(user, principals: PRINCIPALS_TYPE) -> bool:
                     or check_user_role(user, principal)
                     or check_account_membership(user, principal)
                     or check_account_role(user, principal)
+                    or check_consultancy_ancestor(user, principal)
                 )
                 for principal in matchable_principals
             ]
@@ -340,6 +346,36 @@ def check_account_role(user, principal: str) -> bool:
     return False
 
 
+def user_is_consultancy_ancestor_of(user, account) -> bool:
+    """True if the user's home account is a consultancy ancestor of the given account, at any depth."""
+    return any(
+        ancestor.id == user.account.id
+        for ancestor in account.get_consultancy_ancestors()
+    )
+
+
+def check_consultancy_ancestor(user, principal: str) -> bool:
+    """Match ``consultancy-of:<account_id>``.
+
+    True if the user's home account is a consultancy ancestor of the given account at any depth:
+    the account's own consultancy, that consultancy's consultancy, and so on.
+    """
+    if principal.startswith("consultancy-of:"):
+        account_id = principal.split("consultancy-of:")[1]
+        if not account_id.isdigit():
+            current_app.logger.warning(
+                f"Cannot match principal for account ID {account_id} ― no digit."
+            )
+            return False
+        from flexmeasures.data.models.user import Account
+
+        account = current_app.db.session.get(Account, int(account_id))
+        if account is None:
+            return False
+        return user_is_consultancy_ancestor_of(user, account)
+    return False
+
+
 def can_modify_role(  # noqa: C901
     user,
     roles_to_modify,
@@ -356,9 +392,10 @@ def can_modify_role(  # noqa: C901
     - admin: can only be changed in CLI / directly in the DB, so not here
     - admin-reader: can be added and removed by admins
     - account-admin: can be added and removed by admins and consultants (in consultancy account)
-    - consultant: can be added and removed by admins and account-admins (in same account)
+    - consultant: can be added and removed by admins and account-admins (in same account);
+      account-admins can only add it in an account with the Consultancy account role
     - account-member, account-reader, account-data-integrator: can be changed by admins, account-admins
-      of the user's account, and consultants of its consultancy account
+      of the user's account, and consultants of any of its consultancy accounts (at any depth in the chain)
 
     """
     roles = []
@@ -388,10 +425,8 @@ def can_modify_role(  # noqa: C901
             # admins and consultants can do this
             if user.has_role(ADMIN_ROLE):
                 continue
-            if (
-                modified_user.account.consultancy_account is not None
-                and user.has_role(CONSULTANT_ROLE)
-                and user.account.id == modified_user.account.consultancy_account.id
+            if user.has_role(CONSULTANT_ROLE) and user_is_consultancy_ancestor_of(
+                user, modified_user.account
             ):
                 continue
             return False
@@ -402,6 +437,12 @@ def can_modify_role(  # noqa: C901
             if (
                 user.has_role(ACCOUNT_ADMIN_ROLE)
                 and user.account.id == modified_user.account.id
+                and (
+                    # account-admins may only hand out the consultant role in a consultancy account
+                    modified_user.account.has_role(CONSULTANCY_ACCOUNT_ROLE)
+                    # but they may always take it away
+                    or role.name in [r.name for r in modified_user.flexmeasures_roles]
+                )
             ):
                 continue
             return False
@@ -417,14 +458,36 @@ def can_modify_role(  # noqa: C901
                 and user.account.id == modified_user.account.id
             ):
                 continue
-            if (
-                user.has_role(CONSULTANT_ROLE)
-                and modified_user.account.consultancy_account_id == user.account.id
+            if user.has_role(CONSULTANT_ROLE) and user_is_consultancy_ancestor_of(
+                user, modified_user.account
             ):
                 continue
             return False
         return False
 
+    return True
+
+
+def can_manage_user_with_roles(user, managed_user) -> bool:
+    """Check that a user is at least as privileged as the user they manage.
+
+    Used for changes that could hand over or lock out another user's account,
+    such as their email address, their active status or a password reset.
+    For every role of the managed user, the managing user must either have that role themselves,
+    or be allowed to add and remove it (see can_modify_role).
+    So an account-admin cannot change the email address of an admin in their account,
+    while an admin can manage another admin.
+
+    :param user: The user attempting the change.
+    :param managed_user: The user whose account would be changed.
+    :return: True if the managing user may make such changes, False otherwise.
+    """
+    for role in managed_user.flexmeasures_roles:
+        if user.has_role(role.name):
+            continue
+        if can_modify_role(user, [role], managed_user):
+            continue
+        return False
     return True
 
 

@@ -5,7 +5,6 @@ import logging
 import os
 import sys
 
-from packaging import version
 from datetime import date, datetime, timedelta, timezone
 from typing import Iterator, Literal
 
@@ -23,6 +22,7 @@ from flexmeasures.data.schemas.sensors import SensorReference
 
 from flexmeasures.utils.flexmeasures_inflection import capitalize, pluralize
 from flexmeasures.utils.unit_utils import ur, convert_units
+from flexmeasures.utils.time_utils import to_calendar_offset
 
 
 def initialize_df(
@@ -55,22 +55,13 @@ def initialize_index(
     resolution: timedelta | str,
     inclusive: str = "left",
 ) -> pd.DatetimeIndex:
-    if version.parse(pd.__version__) >= version.parse("1.4.0"):
-        return pd.date_range(
-            start=start,
-            end=end,
-            freq=to_offset(resolution),
-            inclusive=inclusive,
-            name="datetime",
-        )
-    else:
-        return pd.date_range(
-            start=start,
-            end=end,
-            freq=to_offset(resolution),
-            closed=inclusive,
-            name="datetime",
-        )
+    return pd.date_range(
+        start=start,
+        end=end,
+        freq=to_calendar_offset(resolution),
+        inclusive=inclusive,
+        name="datetime",
+    )
 
 
 def add_tiny_price_slope(
@@ -347,6 +338,10 @@ def get_series_from_quantity_or_sensor(
                 resolution,
             )
             time_series = time_series.fillna(default_value)
+        if fill_sides and time_series.notna().any():
+            time_series = extend_to_edges(
+                time_series, query_window=query_window, resolution=resolution
+            )
     elif isinstance(variable_quantity, Sensor):
         bdf: tb.BeliefsDataFrame = TimedBelief.search(
             variable_quantity,
@@ -368,6 +363,10 @@ def get_series_from_quantity_or_sensor(
         time_series = convert_units(
             time_series, variable_quantity.unit, unit, resolution
         )
+        if fill_sides and time_series.notna().any():
+            time_series = extend_to_edges(
+                time_series, query_window=query_window, resolution=resolution
+            )
     elif isinstance(variable_quantity, list):
         time_series = process_time_series_segments(
             index=index,
@@ -444,9 +443,7 @@ def process_time_series_segments(
     # Resolve overlaps using the specified method
     if resolve_overlaps == "first":
         # Use backfill to fill NaNs with the first non-NaN value
-        time_series = (
-            time_series_segments.astype(float).fillna(method="bfill", axis=1).iloc[:, 0]
-        )
+        time_series = time_series_segments.astype(float).bfill(axis=1).iloc[:, 0]
     else:
         # Use the specified method to resolve overlaps (e.g., mean, max)
         time_series = getattr(time_series_segments, resolve_overlaps)(axis=1)
@@ -626,3 +623,65 @@ def solver_output_kept_off_our_log_handlers(solver) -> Iterator[None]:
     finally:
         if console is not None:
             console.close()
+
+
+def evaluate_curve(
+    curve: list[list[float]], deviation: float, plan: float | None = None
+) -> float:
+    """The setpoint a reaction curve gives for a deviation, as a client evaluates it (see :ref:`reaction_rules`).
+
+    The curve is a list of ``[deviation, setpoint]`` pairs with ascending deviations.
+    The setpoint is linear between two points and flat beyond the first and last point;
+    a repeated deviation is a jump, and right at a jump the setpoint on the side of zero deviation applies.
+    A jump at exactly zero deviation has no such side: there, the setpoint nearest the plan applies, so the device keeps to its plan.
+    Without a plan, it is the first of the jump's points, as the scheduler stores its consumption-positive curves.
+
+    :param curve:      The curve's points.
+    :param deviation:  The deviation from the reference.
+    :param plan:       The device's scheduled value, in the curve's unit and sign convention; needed only for a jump at exactly zero deviation.
+    :returns:          The setpoint.
+    """
+    deviations = [point[0] for point in curve]
+    setpoints = [point[1] for point in curve]
+    if deviation < deviations[0]:
+        return setpoints[0]
+    if deviation > deviations[-1]:
+        return setpoints[-1]
+    # The points at exactly this deviation: one, or two or more at a jump.
+    at = [i for i, d in enumerate(deviations) if d == deviation]
+    if at:
+        if deviation == 0 and plan is not None:
+            # A jump at exactly zero deviation: the point nearest the plan.
+            return min((setpoints[i] for i in at), key=lambda s: abs(s - plan))
+        # At a jump, the point nearer zero deviation: the last one coming from below zero, the first one coming from above.
+        return setpoints[at[-1]] if deviation < 0 else setpoints[at[0]]
+    for i in range(len(deviations) - 1):
+        d0, d1 = deviations[i], deviations[i + 1]
+        if d0 < deviation < d1:
+            return setpoints[i] + (setpoints[i + 1] - setpoints[i]) * (
+                deviation - d0
+            ) / (d1 - d0)
+    return setpoints[-1]
+
+
+def curve_reach(curve: list[list[float]], tolerance: float = 1e-9) -> list[list[float]]:
+    """The setpoints a reaction curve can give, as sorted, disjoint ``[min, max]`` ranges.
+
+    Each segment between two points of distinct deviations reaches the setpoints between its ends; a single point reaches just its setpoint.
+    Two points whose deviations differ by no more than ``tolerance`` are a jump, not a segment: float noise must not fill a hole between two modes.
+
+    :param curve:      The curve's points, ``[deviation, setpoint]`` with ascending deviations.
+    :param tolerance:  The largest difference in deviation still taken as the same deviation.
+    :returns:          The ranges.
+    """
+    ranges = [[point[1], point[1]] for point in curve]
+    for (d0, s0), (d1, s1) in zip(curve, curve[1:]):
+        if d1 - d0 > tolerance:
+            ranges.append([min(s0, s1), max(s0, s1)])
+    merged: list[list[float]] = []
+    for low, high in sorted(ranges):
+        if merged and low <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], high)
+        else:
+            merged.append([low, high])
+    return merged

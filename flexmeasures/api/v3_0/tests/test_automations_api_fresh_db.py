@@ -18,7 +18,7 @@ from flexmeasures.data.services.data_sources import get_data_generator
 @pytest.mark.parametrize(
     "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
 )
-def test_details_reject_inaccessible_sensor_metadata(
+def test_details_mask_inaccessible_sensor_metadata(
     client,
     fresh_db,
     setup_roles_users_fresh_db,
@@ -69,8 +69,19 @@ def test_details_reject_inaccessible_sensor_metadata(
         )
     )
 
-    assert response.status_code == 403
+    # Whoever may read the asset sees the automation, with a sensor they may not read named by its ID only.
+    assert response.status_code == 200, response.json
     assert hidden_sensor.name not in response.text
+    assert {
+        "id": hidden_sensor.id,
+        "name": None,
+        "readable": False,
+    } in response.json["input-sensors"]
+    assert {
+        "id": output_sensor.id,
+        "name": output_sensor.name,
+        "readable": True,
+    } in response.json["output-sensors"]
 
 
 @pytest.mark.parametrize(
@@ -131,10 +142,10 @@ def test_schedule_details_include_stored_flex_sensors(
 
     assert response.status_code == 200
     assert response.json["input-sensors"] == [
-        {"id": price_sensor.id, "name": price_sensor.name}
+        {"id": price_sensor.id, "name": price_sensor.name, "readable": True}
     ]
     assert response.json["output-sensors"] == [
-        {"id": power_sensor.id, "name": power_sensor.name}
+        {"id": power_sensor.id, "name": power_sensor.name, "readable": True}
     ]
 
 
@@ -560,3 +571,78 @@ def test_post_automation_refuses_a_source_one_may_only_read(
         ).scalar_one_or_none()
         is None
     )
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_retry_settings_are_set_and_reset_through_the_api(
+    app,
+    fresh_db,
+    add_battery_assets_fresh_db,
+    requesting_user,
+):
+    """An automation is created with retry settings, which the API reports back, and a null in a PATCH restores a setting's default."""
+    battery = add_battery_assets_fresh_db["Test battery"]
+    with app.test_client() as client:
+        response = client.post(
+            url_for("AssetAPI:post_automation", id=battery.id),
+            json={
+                "name": "Forecasts retried on failure",
+                "cron": "0 6 * * *",
+                "type": "forecasting",
+                "parameters": {"sensor": battery.sensors[0].id},
+                "max-job-retries": 2,
+                "job-retry-delay": "PT10M",
+                "max-dispatch-attempts": 3,
+            },
+        )
+        assert response.status_code == 201, response.json
+        assert response.json["max-job-retries"] == 2
+        assert response.json["job-retry-delay"] == "PT10M"
+        assert response.json["max-dispatch-attempts"] == 3
+        assert response.json["dispatch-retry-delay"] is None
+        automation_id = response.json["id"]
+
+        response = client.patch(
+            url_for(
+                "AssetAPI:patch_automation",
+                id=battery.id,
+                automation_id=automation_id,
+            ),
+            json={"job-retry-delay": None, "max-dispatch-attempts": None},
+        )
+    assert response.status_code == 200, response.json
+    automation = fresh_db.session.get(Automation, automation_id)
+    assert automation.job_retry_delay is None
+    assert automation.max_dispatch_attempts is None
+    # A setting left out of the PATCH stays as it was.
+    assert automation.max_job_retries == 2
+    assert automation.job_retry_delay is None
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_a_report_automation_cannot_set_retries_through_the_api(
+    app,
+    fresh_db,
+    add_battery_assets_fresh_db,
+    requesting_user,
+):
+    """Only forecast and schedule runs are retried, so a report automation that sets retries is refused, rather than silently not retried."""
+    battery = add_battery_assets_fresh_db["Test battery"]
+    with app.test_client() as client:
+        response = client.post(
+            url_for("AssetAPI:post_automation", id=battery.id),
+            json={
+                "name": "Reports retried on failure",
+                "cron": "0 6 * * *",
+                "type": "reporting",
+                "data-generator": "PandasReporter",
+                "parameters": {},
+                "max-job-retries": 1,
+            },
+        )
+    assert response.status_code == 422, response.json
+    assert "max-job-retries" in str(response.json)

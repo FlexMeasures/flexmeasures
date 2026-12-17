@@ -100,10 +100,26 @@
              title="View history of user actions.">User audit log</a>
         </div>
         {% endif %}
+        <div>
+          <button type="button"
+             class="btn btn-sm btn-responsive btn-info nav-button"
+             data-bs-toggle="modal"
+             data-bs-target="#notificationsModal"
+             title="Choose which organisations' automation failures you want to be notified about.">Notifications</button>
+        </div>
       </div>
     </div>
     
   </div>
 </div>
+
+{% set notifications_user = logged_in_user %}
+{% set own_page = true %}
+{% include "users/notifications_modal.html" %}
+
+<script type="module">
+  import { initNotificationSubscriptions } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
+  document.addEventListener("DOMContentLoaded", initNotificationSubscriptions);
+</script>
 
 {% endblock %}

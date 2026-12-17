@@ -5,6 +5,7 @@ from flexmeasures.data import db
 from webargs.flaskparser import use_kwargs, use_args
 from flask_security import current_user, auth_required
 from flask_json import as_json
+from werkzeug.exceptions import Forbidden
 from sqlalchemy import or_, select, func
 from flask_sqlalchemy.pagination import SelectPagination
 
@@ -13,7 +14,11 @@ from flexmeasures.auth.policy import (
     FlexMeasuresPlatform,
 )
 from flexmeasures.auth.decorators import permission_required_for_context
-from flexmeasures.data.models.annotations import Annotation, get_or_create_annotation
+from flexmeasures.data.models.annotations import (
+    Annotation,
+    AnnotationConflict,
+    get_or_create_annotation,
+)
 from flexmeasures.data.models.audit_log import AuditLog, truncate_string
 from flexmeasures.data.models.user import Account, AccountRole, Plan, User
 from flexmeasures.data.models.generic_assets import GenericAsset
@@ -22,7 +27,10 @@ from flexmeasures.data.services.accounts import (
     get_accounts,
     get_audit_log_records,
 )
-from flexmeasures.api.common.responses import unprocessable_entity
+from flexmeasures.api.common.responses import (
+    conflicting_annotation,
+    unprocessable_entity,
+)
 from flexmeasures.api.common.schemas.users import AccountIdField
 from flexmeasures.data.schemas.account import (
     AccountSchema,
@@ -45,6 +53,35 @@ accounts_schema = AccountSchema(many=True)
 partial_account_schema = AccountPatchSchema()
 account_create_schema = AccountCreateSchema()
 annotation_schema = AnnotationSchema()
+
+
+def log_consultancy_move(
+    account: Account, old_consultancy_id: int | None, new_consultancy_id: int | None
+):
+    """Record a change of an account's consultancy on its old and its new consultancy account.
+
+    A consultant further up the chain may move an account to another consultancy, or detach it.
+    The consultancy that loses it can then no longer read the account's own audit log.
+    """
+    consultancies = [
+        db.session.get(Account, consultancy_id) if consultancy_id else None
+        for consultancy_id in (old_consultancy_id, new_consultancy_id)
+    ]
+    old_name, new_name = (
+        repr(c.name) if c is not None else "no consultancy" for c in consultancies
+    )
+    move = f"Client organisation {account.name!r} (ID {account.id}) moved from {old_name} to {new_name}"
+    for consultancy in consultancies:
+        if consultancy is not None:
+            db.session.add(
+                AuditLog(
+                    event_datetime=server_now(),
+                    event=truncate_string(move, 500),
+                    active_user_id=current_user.id,
+                    active_user_name=current_user.username,
+                    affected_account_id=consultancy.id,
+                )
+            )
 
 
 class AccountAPI(FlaskView):
@@ -128,7 +165,7 @@ class AccountAPI(FlaskView):
             accounts = get_accounts()
         else:
             accounts = [current_user.account] + (
-                current_user.account.consultancy_client_accounts
+                current_user.account.get_all_client_accounts()
                 if "consultant" in current_user.roles
                 else []
             )
@@ -224,7 +261,7 @@ class AccountAPI(FlaskView):
                 schema: AccountCreateSchema
                 example:
                   name: New Customer Account
-                  consultancy_account_id: 2
+                  consultancy-account-id: 2
           responses:
             201:
               description: PROCESSED
@@ -311,15 +348,18 @@ class AccountAPI(FlaskView):
           summary: Update an existing account.
           description: |
             This endpoint updates the details for an existing account.
+            The account's account-admins, its consultants and admins may update it; its other users may only read it.
 
             In the JSON body, sent in only the fields you want to update.
 
             **Restrictions on Fields:**
             - The **id** field is read-only and cannot be updated.
-            - The **consultancy_account_id** field can be edited by admins. Non-admin users can only set it to their
-              own account, and only if their account has the {{CONSULTANCY_ACCOUNT_ROLE}} account role and they have
-              the consultant or account-admin user role.
+            - The **consultancy-account-id** field can be edited by admins. Non-admin users can only set it to their
+              own account, or to one of their client accounts (at any depth) with the {{CONSULTANCY_ACCOUNT_ROLE}}
+              account role, and only if their own account has the {{CONSULTANCY_ACCOUNT_ROLE}} account role and they
+              have the consultant or account-admin user role.
             - The **plan_id** field can only be edited by admins, and cannot be set to a legacy plan.
+            - The **account_roles** field can only be changed by admins.
 
           security:
             - ApiKeyAuth: []
@@ -342,7 +382,7 @@ class AccountAPI(FlaskView):
                   primary_color: '#1a3443'
                   secondary_color: '#f1a122'
                   logo_url: 'https://example.com/logo.png'
-                  consultancy_account_id: 2
+                  consultancy-account-id: 2
           responses:
             200:
               description: UPDATED (The entire updated account object is returned)
@@ -363,7 +403,7 @@ class AccountAPI(FlaskView):
             403:
               description: INVALID_SENDER
             422:
-              description: UNPROCESSABLE_ENTITY (e.g., trying to update 'consultancy_account_id' to a non-existing account)
+              description: UNPROCESSABLE_ENTITY (e.g., trying to update 'consultancy-account-id' to a non-existing account)
           tags:
             - Accounts
         """
@@ -379,6 +419,29 @@ class AccountAPI(FlaskView):
                     {
                         "plan_id": [
                             f"Plan '{new_plan.name}' has been retired and can no longer be assigned."
+                        ]
+                    }
+                )
+
+        # Prevent consultancy cycles: the new consultancy must not be the account
+        # itself or one of its current client accounts (at any depth).
+        new_consultancy_id = account_data.get("consultancy_account_id")
+        if (
+            new_consultancy_id is not None
+            and new_consultancy_id != account.consultancy_account_id
+        ):
+            new_consultancy = db.session.get(Account, new_consultancy_id)
+            if new_consultancy is not None and (
+                new_consultancy.id == account.id
+                or any(
+                    client.id == new_consultancy.id
+                    for client in account.get_all_client_accounts()
+                )
+            ):
+                return unprocessable_entity(
+                    {
+                        "consultancy-account-id": [
+                            "Setting this consultancy would create a cycle in the consultancy chain."
                         ]
                     }
                 )
@@ -407,6 +470,16 @@ class AccountAPI(FlaskView):
             if old_value != new_value:
                 modified_fields[field] = (old_value, new_value)
 
+        # Account roles decide what an organisation may do (e.g. the Consultancy role lets
+        # its users create client accounts), so only admins may change them.
+        # Resending the current roles (in any order) is fine.
+        if "account_roles" in modified_fields and not user_has_admin_access(
+            current_user, "update"
+        ):
+            raise Forbidden(
+                "Only platform administrators may change the roles of an organisation."
+            )
+
         # Compile modified fields with their old and new values before updating.
         changes = "; ".join(
             f"{field}: {old_value!r} -> {new_value!r}"
@@ -426,6 +499,9 @@ class AccountAPI(FlaskView):
                 affected_account_id=account.id,
             )
             db.session.add(account_audit_log)
+
+        if "consultancy_account_id" in modified_fields:
+            log_consultancy_move(account, *modified_fields["consultancy_account_id"])
         db.session.commit()
         return account_schema.dump(account), 200
 
@@ -517,6 +593,10 @@ class AccountAPI(FlaskView):
           description: |
             This endpoint creates a new :ref:`annotation <annotations>` on an account.
 
+            Posting an annotation that already exists (same content, start, prior, type and source) returns it with status 200.
+            With a prior, a different end updates the end of the existing annotation,
+            unless it is also linked to other sensors, assets or organisations: then the request is refused with status 409.
+
           security:
             - ApiKeyAuth: []
           parameters:
@@ -541,6 +621,8 @@ class AccountAPI(FlaskView):
               description: UNAUTHORIZED
             403:
               description: INVALID_SENDER
+            409:
+              description: CONFLICT
             422:
               description: UNPROCESSABLE_ENTITY
           tags:
@@ -549,7 +631,10 @@ class AccountAPI(FlaskView):
         """
 
         # Use get_or_create to handle duplicates gracefully
-        annotation, is_new = get_or_create_annotation(annotation)
+        try:
+            annotation, is_new = get_or_create_annotation(annotation, annotated=account)
+        except AnnotationConflict as exc:
+            return conflicting_annotation(str(exc))
 
         # Link annotation to account
         if annotation not in account.annotations:
