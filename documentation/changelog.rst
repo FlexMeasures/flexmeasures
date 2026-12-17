@@ -15,7 +15,6 @@ Infrastructure / Support
 
 Bugfixes
 -----------
-* A committed quantity far beyond the devices' flow limits, or a stock commitment on a storage with losses, no longer makes the scheduling problem infeasible under a non-convex cost curve. Should the bound on commitment deviations turn out too tight, which shows as an infeasible problem or a deviation at that bound, the scheduler solves again under a loose bound and logs an error [see `PR #2411 <https://www.github.com/FlexMeasures/flexmeasures/pull/2411>`_]
 
 
 v1.2.0 | December xx, 2026
@@ -134,6 +133,7 @@ Bugfixes
 * The process scheduler can be triggered through the API, and handles prices as the storage scheduler does: it uses the last available price when a price sensor runs out of data, and when there are no prices, or too few to place the whole process, it fails with an error naming the price sensor, rather than crashing inside pandas or returning an all-zero schedule as a success [see `PR #2966 <https://www.github.com/FlexMeasures/flexmeasures/pull/2966>`_]
 * A sequential schedule with a device that cannot be scheduled, by a scheduler without a fallback, now fails with a reason naming that device, the devices it left unscheduled and the ones it did schedule, rather than leaving the job the client polls deferred forever; an automation run of such a schedule records each of those jobs as failed [see `PR #2409 <https://www.github.com/FlexMeasures/flexmeasures/pull/2409>`_]
 * In a flex-context with several commodity contexts, each commodity context now relaxes the constraints of its own devices and site, at its own breach prices or the default ones, also in a flex-context passed as a list (as ``flexmeasures add schedule --flex-context`` does), while breach prices set at the top level no longer apply to devices of other commodities than electricity; fields at the top level, including those stored on the asset, now count for a listed electricity context rather than being ignored (a deprecated price sensor there is rejected), and fields passed for electricity now override those stored on the asset, rather than the other way round [see `PR #2891 <https://www.github.com/FlexMeasures/flexmeasures/pull/2891>`_]
+* A committed quantity far beyond the devices' flow limits, or a stock commitment on a storage with losses, no longer makes the scheduling problem infeasible under a non-convex cost curve. Should the bound on commitment deviations turn out too tight, which shows as an infeasible problem or a deviation at that bound, the scheduler solves again under a loose bound and logs an error [see `PR #2411 <https://www.github.com/FlexMeasures/flexmeasures/pull/2411>`_]
 
 **Sensor data**
 
