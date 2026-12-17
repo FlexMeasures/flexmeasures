@@ -633,7 +633,7 @@ def test_upload_csv_file_measured_instantly_with_resampling(
 
 
 @pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
-def test_upload_excel_file(client, requesting_user):
+def test_upload_excel_file(client, setup_api_test_data, requesting_user):
     import openpyxl
 
     auth_token = get_auth_token(client, "test_admin_user@seita.nl", "testtest")

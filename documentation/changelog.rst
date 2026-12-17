@@ -12,6 +12,7 @@ New features
 
 Infrastructure / Support
 -------------------------
+* Five API tests that passed only after an earlier test had created the user they log in as now set up that user themselves, so each of them also passes when run on its own [see `PR #XXXX <https://www.github.com/FlexMeasures/flexmeasures/pull/XXXX>`_]
 
 Bugfixes
 -----------
