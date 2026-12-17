@@ -103,6 +103,8 @@ class FakeConnectorAdmin:
             "rm-33333333-aaaa-bbbb-cccc-000000000003": "rm-7Hk3Pz"
         }
         self.paired_candidates: list[tuple[str, str]] = []
+        # Node ids of the devices asked to show their own pairing code (POST .../prepare), as cemlib queues preparePairing to them.
+        self.asked_for_their_code: list[str] = []
         self.codes_issued: list[str] = []
         self.qr_svg: str | None = SAMPLE_QR_SVG
         self.unpaired: list[str] = []
@@ -242,10 +244,10 @@ class FakeConnectorAdmin:
             self.candidates.remove(candidate)
             self.paired_candidates.append((node_id, code))
         elif request.method == "POST":
-            code = f"flexmeasures-P{len(self.codes_issued)}x"
-            self.codes_issued.append(code)
-            candidate.update(kind="prepare", prepared=True, pairing_code=code)
+            # Like cemlib: the device is asked to show its own code, and stays a candidate waiting for that code to be typed in.
+            self.asked_for_their_code.append(node_id)
         else:
+            # Withdraw the code of a device which asked for ours (kind "prepare"), as cemlib queues cancelPreparePairing to it.
             candidate.update(kind="longpolling", prepared=False)
             candidate.pop("pairing_code", None)
         context.status_code = 202

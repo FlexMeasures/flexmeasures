@@ -558,10 +558,11 @@ A daemon which answers these routes shows up on the page without any further cod
 * ``GET /pairing-attempts`` (optional, FlexMeasures tolerates a ``404``) answers a list of ``{"at", "address", "outcome", "detail"}``, with ``outcome`` one of ``paired``, ``rejected`` or ``expired``.
 * ``GET /pairing-candidates`` (optional: on a ``404`` the page leaves out its *Waiting to pair* section) answers a list of the devices which wait to be paired,
   ``{"node_id", "kind", "name", "brand", "model", "address", "prepared", "error"}``, where ``kind`` is ``"longpolling"`` for a device which waits for a code to be typed in,
-  or ``"prepare"`` once the daemon issued a code for it, which it then also lists as ``pairing_code`` (to be accepted on the device).
+  or ``"prepare"`` for a device which asked the daemon for a code (S2 Connect ``preparePairing``), which the daemon then also lists as ``pairing_code`` (to be accepted on the device).
 * ``POST /pairing-candidates/{node_id}/pair`` with ``{"pairing_code": "..."}``, the code the device shows, answers ``202`` once the daemon starts pairing,
   ``400 {"error": "invalid_pairing_code"}`` when it refuses the code, or ``404 {"error": "not_found"}`` when the device no longer waits.
-* ``POST /pairing-candidates/{node_id}/prepare`` (empty body) lets the daemon issue a code for that device, and ``DELETE /pairing-candidates/{node_id}/prepare`` withdraws it;
+* ``POST /pairing-candidates/{node_id}/prepare`` (empty body) asks the device, on its next poll, to show its own pairing code (S2 Connect ``preparePairing``), for the admin to type in with ``pair``,
+  and ``DELETE /pairing-candidates/{node_id}/prepare`` withdraws a request for a code (S2 Connect ``cancelPreparePairing``), also the code offered to a device of kind ``"prepare"``;
   both answer ``202`` (the ``DELETE`` also ``204``), or ``404 {"error": "not_found"}`` when the device no longer waits.
 
 Timestamps are RFC 3339 with an offset. A wrong or missing token answers ``401 {"error": "unauthorized"}``;

@@ -410,7 +410,8 @@ def test_candidate_actions_are_for_admins_only(
         == 403
     )
     assert configured_connectors.paired_candidates == []
-    assert configured_connectors.codes_issued == []
+    assert configured_connectors.asked_for_their_code == []
+    assert all(r.method == "GET" for r in configured_connectors.requests)
 
 
 def test_waiting_devices_are_listed_with_their_pairing_forms(
@@ -429,7 +430,8 @@ def test_waiting_devices_are_listed_with_their_pairing_forms(
     assert 'name="pairing_code"' in html
     # the device's name goes along, for the message after pairing
     assert '<input type="hidden" name="device_name" value="Boiler RM">' in html
-    assert "Show our code" in html
+    assert ">Ask the device for its code</button>" in html
+    assert "Show our code" not in html
 
 
 def test_an_older_daemon_shows_no_waiting_section(
@@ -448,7 +450,7 @@ def test_admin_reader_sees_waiting_devices_without_forms(
     html = client.get(LAB_URL).get_data(as_text=True)
     assert "Boiler RM" in html
     assert 'name="pairing_code"' not in html
-    assert "Show our code" not in html
+    assert "Ask the device for its code" not in html
 
 
 def test_pairing_a_waiting_device_with_its_code(
@@ -503,12 +505,34 @@ def test_a_device_which_stopped_waiting(client, configured_connectors, as_admin)
         )
 
 
-def test_show_our_code_and_cancel_it(client, configured_connectors, as_admin):
-    response = post_form(client, CANDIDATE_URL + "/prepare", follow_redirects=True)
+def test_ask_the_device_for_its_code(client, configured_connectors, as_admin):
+    response = post_form(
+        client,
+        CANDIDATE_URL + "/prepare",
+        data={"device_name": "Boiler RM"},
+        follow_redirects=True,
+    )
     assert response.status_code == 200
+    assert configured_connectors.asked_for_their_code == [CANDIDATE]
     html = response.get_data(as_text=True)
+    # The device shows its own code (S2 Connect preparePairing): the page confirms the request, and keeps the row's field to type that code in.
+    assert (
+        f'<li class="info fs-error-msg">Asked device Boiler RM ({CANDIDATE}) to show its pairing code.'
+        " Type it in its row when it does.</li>" in html
+    )
+    assert f'action="{CANDIDATE_URL}/pair"' in html
+    assert "candidate-code" not in html
+
+
+def test_a_device_which_asked_for_our_code_and_cancel_it(
+    client, configured_connectors, as_admin
+):
+    configured_connectors.candidates[0].update(
+        kind="prepare", prepared=True, pairing_code="flexmeasures-P0x"
+    )
+    html = client.get(LAB_URL).get_data(as_text=True)
     assert 'class="fs-3 font-monospace candidate-code">flexmeasures-P0x<' in html
-    assert "Accept this code on the device" in html
+    assert "The device asked for our code. Accept it on the device" in html
     assert f'action="{CANDIDATE_URL}/prepare/cancel"' in html
     assert f'action="{CANDIDATE_URL}/pair"' not in html
     response = post_form(

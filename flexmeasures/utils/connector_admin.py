@@ -520,7 +520,9 @@ class ConnectorAdminClient:
             raise ConnectorDeviceNotFound(self.name, node_id)
 
     def prepare_candidate(self, node_id: str) -> None:
-        """``POST /pairing-candidates/{node_id}/prepare``: let the daemon issue a code for this device, to be shown here.
+        """``POST /pairing-candidates/{node_id}/prepare``: ask the device to show its pairing code, for the admin to type in with ``pair_candidate``.
+
+        The daemon passes the request on to the device on its next poll (S2 Connect ``preparePairing``).
 
         :raises ConnectorDeviceNotFound: When the device is no longer waiting (404).
         """
@@ -533,7 +535,9 @@ class ConnectorAdminClient:
             raise ConnectorDeviceNotFound(self.name, node_id)
 
     def cancel_prepare(self, node_id: str) -> None:
-        """``DELETE /pairing-candidates/{node_id}/prepare``: withdraw the code issued for this device.
+        """``DELETE /pairing-candidates/{node_id}/prepare``: withdraw the request for a pairing code (S2 Connect ``cancelPreparePairing``).
+
+        A device of kind ``"prepare"`` asked the daemon for its code (``pairing_code``), to be accepted on the device; this withdraws that code.
 
         :raises ConnectorDeviceNotFound: When the device is no longer waiting (404).
         """

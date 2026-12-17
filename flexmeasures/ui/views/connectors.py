@@ -302,7 +302,10 @@ class ConnectorUI(FlaskView):
     @roles_required(ADMIN_ROLE)
     @csrf_protected
     def prepare_candidate(self, slug: str, node_id: str):
-        """POST /connectors/<slug>/candidates/<node_id>/prepare: have the daemon issue a code for a waiting device, shown in its row."""
+        """POST /connectors/<slug>/candidates/<node_id>/prepare: ask a waiting device to show its pairing code, for the admin to type in its row.
+
+        The daemon passes the request on to the device on its next poll (S2 Connect ``preparePairing``); the connector issues no code itself.
+        """
         connector = _connector_or_404(slug)
         try:
             _client(connector).prepare_candidate(node_id)
@@ -311,6 +314,11 @@ class ConnectorUI(FlaskView):
         except ConnectorUnavailable as exc:
             current_app.logger.warning(str(exc))
             flash(exc.message, "danger")
+        else:
+            flash(
+                f"Asked device {_device_label(node_id)} to show its pairing code. Type it in its row when it does.",
+                "info",
+            )
         return redirect(url_for("ConnectorUI:get", slug=slug))
 
     @route("/<slug>/candidates/<node_id>/prepare/cancel", methods=["POST"])
@@ -318,7 +326,7 @@ class ConnectorUI(FlaskView):
     @roles_required(ADMIN_ROLE)
     @csrf_protected
     def cancel_prepare(self, slug: str, node_id: str):
-        """POST /connectors/<slug>/candidates/<node_id>/prepare/cancel: withdraw the code issued for a waiting device."""
+        """POST /connectors/<slug>/candidates/<node_id>/prepare/cancel: withdraw the code offered to a device which asked for one (S2 Connect ``cancelPreparePairing``)."""
         connector = _connector_or_404(slug)
         try:
             _client(connector).cancel_prepare(node_id)

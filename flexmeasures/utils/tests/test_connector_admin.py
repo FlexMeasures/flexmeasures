@@ -415,9 +415,12 @@ def test_pair_candidate_posts_the_code_and_maps_refusals(fake_connector_admin):
 def test_prepare_and_cancel_a_candidate(fake_connector_admin):
     client = ConnectorAdminClient(make_config(fake_connector_admin))
     assert client.prepare_candidate(CANDIDATE) is None
-    candidate = client.pairing_candidates()[0]
-    assert candidate["kind"] == "prepare"
-    assert candidate["pairing_code"] == "flexmeasures-P0x"
+    # the device is asked to show its own code, and keeps waiting for it to be typed in
+    assert fake_connector_admin.asked_for_their_code == [CANDIDATE]
+    assert client.pairing_candidates()[0]["kind"] == "longpolling"
+    fake_connector_admin.candidates[0].update(
+        kind="prepare", prepared=True, pairing_code="flexmeasures-P0x"
+    )
     assert client.cancel_prepare(CANDIDATE) is None
     assert fake_connector_admin.requests[-1].method == "DELETE"
     assert client.pairing_candidates()[0]["kind"] == "longpolling"

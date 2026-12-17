@@ -165,7 +165,7 @@
       {% if candidates is not none %}
       <div class="card mb-3" id="candidates">
         <h3>Waiting to pair</h3>
-        <small>Devices which found this connector and wait to be paired. Type the code the device shows, or let the connector show a code for the device to accept.</small>
+        <small>Devices which found this connector and wait to be paired. Type the code the device shows; if it shows none yet, ask the device for its code. A device which asked for a code of ours instead shows it in its row, to accept on the device.</small>
         {% if not candidates %}
         <div class="text-muted mt-2">No device is waiting right now.</div>
         {% else %}
@@ -192,7 +192,7 @@
                 {% if user_is_admin %}
                 <td>
                   {% if candidate.kind == "prepare" and candidate.pairing_code %}
-                  <div>Accept this code on the device:</div>
+                  <div>The device asked for our code. Accept it on the device:</div>
                   <div class="fs-3 font-monospace candidate-code">{{ candidate.pairing_code }}</div>
                   <form method="post" action="{{ url_for('ConnectorUI:cancel_prepare', slug=connector.slug, node_id=candidate.node_id) }}" class="d-inline">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -207,7 +207,8 @@
                   </form>
                   <form method="post" action="{{ url_for('ConnectorUI:prepare_candidate', slug=connector.slug, node_id=candidate.node_id) }}" class="d-inline">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                    <button type="submit" class="btn btn-sm btn-outline-secondary" title="Let the connector issue a code, to be accepted on the device.">Show our code</button>
+                    <input type="hidden" name="device_name" value="{{ candidate.name or '' }}">
+                    <button type="submit" class="btn btn-sm btn-outline-secondary" title="Ask the device to show its pairing code, then type it in here.">Ask the device for its code</button>
                   </form>
                   {% endif %}
                   {% if candidate.error %}

@@ -54,7 +54,8 @@ and a countdown to the code's expiry. A daemon hands out a code at most every fe
 Devices which found the connector by themselves and wait to be paired (S2 Connect long polling) are listed under **Waiting to pair**, when the daemon supports it.
 Type the code a device shows and press **Pair**: the connector sends it to the device, which pairs on its next poll if the code is right.
 The connector cannot check the code itself, so a wrong code only shows as a failed or expired attempt under **Recent pairing attempts**.
-Or press **Show our code** to let the connector issue a code, which the row then shows for you to accept on the device (**Cancel** withdraws it).
+If the device shows no code yet, press **Ask the device for its code**: the connector asks the device, on its next poll, to show its pairing code, which you then type in its row.
+A device which asked the connector for a code instead shows that code in its row, for you to accept on the device (**Cancel** withdraws it).
 
 **Unpair** (after confirmation) tells the daemon to forget a device, closing its session if it has one. The device's asset in FlexMeasures is kept, with its data.
 
