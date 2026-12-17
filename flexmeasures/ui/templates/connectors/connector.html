@@ -201,8 +201,9 @@
                   {% else %}
                   <form method="post" action="{{ url_for('ConnectorUI:pair_candidate', slug=connector.slug, node_id=candidate.node_id) }}" class="d-flex gap-1 mb-1">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="device_name" value="{{ candidate.name or '' }}">
                     <input type="text" name="pairing_code" class="form-control form-control-sm font-monospace" placeholder="code on the device" autocomplete="off" required>
-                    <button type="submit" class="btn btn-sm btn-success" title="Pair with the code the device shows.">Pair</button>
+                    <button type="submit" class="btn btn-sm btn-success" title="Send the code the device shows to the device, which pairs on its next poll if the code is right.">Pair</button>
                   </form>
                   <form method="post" action="{{ url_for('ConnectorUI:prepare_candidate', slug=connector.slug, node_id=candidate.node_id) }}" class="d-inline">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

@@ -179,6 +179,12 @@ def _render_connector(
     )
 
 
+def _device_label(node_id: str) -> str:
+    """How to name a waiting device in a message: by the name its row on the page gave it, else by its node ID."""
+    name = (request.form.get("device_name") or "").strip()
+    return f"{name} ({node_id})" if name else node_id
+
+
 class ConnectorUI(FlaskView):
     """Pages under ``/connectors``."""
 
@@ -264,6 +270,9 @@ class ConnectorUI(FlaskView):
         """POST /connectors/<slug>/candidates/<node_id>/pair: pair a waiting device with the code typed from it.
 
         A refused code is shown inline with the device, since the admin will want to retype it right there.
+        The daemon accepts any code of the right format at once (202) and passes it on to the device on its next poll,
+        which only then checks it: so the page says the code was sent, not that the device paired,
+        and a wrong code only shows up later, as a failed or expired pairing attempt.
         """
         connector = _connector_or_404(slug)
         pairing_code = (request.form.get("pairing_code") or "").strip()
@@ -282,7 +291,10 @@ class ConnectorUI(FlaskView):
             current_app.logger.warning(str(exc))
             flash(exc.message, "danger")
         else:
-            flash(f"Pairing device {node_id} with {connector.name}.", "success")
+            flash(
+                f"Code sent to device {_device_label(node_id)}. It pairs on its next poll if the code is right: see Recent pairing attempts below.",
+                "info",
+            )
         return redirect(url_for("ConnectorUI:get", slug=slug))
 
     @route("/<slug>/candidates/<node_id>/prepare", methods=["POST"])

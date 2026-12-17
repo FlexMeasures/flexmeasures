@@ -52,7 +52,9 @@ the QR code to scan instead of typing it, the certificate fingerprint to compare
 and a countdown to the code's expiry. A daemon hands out a code at most every few seconds, so a second click within that time shows a message instead of a code.
 
 Devices which found the connector by themselves and wait to be paired (S2 Connect long polling) are listed under **Waiting to pair**, when the daemon supports it.
-Type the code a device shows and press **Pair**, or press **Show our code** to let the connector issue a code, which the row then shows for you to accept on the device (**Cancel** withdraws it).
+Type the code a device shows and press **Pair**: the connector sends it to the device, which pairs on its next poll if the code is right.
+The connector cannot check the code itself, so a wrong code only shows as a failed or expired attempt under **Recent pairing attempts**.
+Or press **Show our code** to let the connector issue a code, which the row then shows for you to accept on the device (**Cancel** withdraws it).
 
 **Unpair** (after confirmation) tells the daemon to forget a device, closing its session if it has one. The device's asset in FlexMeasures is kept, with its data.
 

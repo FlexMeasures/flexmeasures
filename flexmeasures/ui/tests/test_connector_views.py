@@ -427,6 +427,8 @@ def test_waiting_devices_are_listed_with_their_pairing_forms(
     assert f'action="{CANDIDATE_URL}/pair"' in html
     assert f'action="{CANDIDATE_URL}/prepare"' in html
     assert 'name="pairing_code"' in html
+    # the device's name goes along, for the message after pairing
+    assert '<input type="hidden" name="device_name" value="Boiler RM">' in html
     assert "Show our code" in html
 
 
@@ -455,14 +457,20 @@ def test_pairing_a_waiting_device_with_its_code(
     response = post_form(
         client,
         CANDIDATE_URL + "/pair",
-        data={"pairing_code": " rm-7Hk3Pz "},
+        data={"pairing_code": " rm-7Hk3Pz ", "device_name": "Boiler RM"},
         follow_redirects=True,
     )
     assert response.status_code == 200
     assert configured_connectors.paired_candidates == [(CANDIDATE, "rm-7Hk3Pz")]
     html = response.get_data(as_text=True)
-    assert f"Pairing device {CANDIDATE} with S2 Connect lab" in html
-    assert "Boiler RM" not in html
+    # The daemon only passes the code on to the device, which checks it on its next poll: the page says so, rather than that the device paired.
+    assert (
+        f'<li class="info fs-error-msg">Code sent to device Boiler RM ({CANDIDATE}).'
+        " It pairs on its next poll if the code is right: see Recent pairing attempts below.</li>"
+        in html
+    )
+    assert "Pairing device" not in html
+    assert 'class="candidate-row"' not in html
 
 
 def test_a_refused_code_is_shown_inline_with_the_device(
