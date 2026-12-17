@@ -910,7 +910,8 @@ def upstream_runs_for_reader(
     as the automation's dependencies show that anyway.
 
     :param run:         the run, which may wait for other automations.
-    :param may_read:    whether the reader may read an automation, or None for a reader who may read every one, such as the host.
+    :param may_read:    whether the reader may read an automation, or None for the host and for a reader who may read every automation (admin, admin-reader),
+                        who therefore also get the stored sentence, and the upstream run and its due time, for an upstream automation that was deleted.
     :returns:           the upstream runs (see `serialize_automation_run`), and the run's error message.
     """
     found = list((run.plan or {}).get("upstream-runs", []))
