@@ -15,6 +15,7 @@ Infrastructure / Support
 
 Bugfixes
 -----------
+* Posting sensor data with an empty or missing list of values, or with a request body that is not a JSON object, is refused with a message on what to send, rather than failing with a server error [see `PR #XXXX <https://www.github.com/FlexMeasures/flexmeasures/pull/XXXX>`_]
 * A committed quantity far beyond the devices' flow limits, or a stock commitment on a storage with losses, no longer makes the scheduling problem infeasible under a non-convex cost curve. Should the bound on commitment deviations turn out too tight, which shows as an infeasible problem or a deviation at that bound, the scheduler solves again under a loose bound and logs an error [see `PR #2411 <https://www.github.com/FlexMeasures/flexmeasures/pull/2411>`_]
 
 
