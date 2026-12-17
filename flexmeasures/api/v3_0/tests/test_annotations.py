@@ -859,10 +859,10 @@ def test_delete_sensor_annotations_refuses_until(
     assert "until" in response.json["message"]["json"]
 
 
-def test_post_annotation_with_prior_updates_end_unless_shared(
+def test_post_annotation_with_prior_updates_end_everywhere_it_is_shared(
     client, setup_api_test_data
 ):
-    """Re-posting with a later end updates the annotation, unless another sensor shows it too."""
+    """Re-posting with a later end updates the annotation, also on other sensors showing it."""
     from flexmeasures.api.tests.utils import get_auth_token
 
     auth_token = get_auth_token(client, "test_admin_user@seita.nl", "testtest")
@@ -891,14 +891,19 @@ def test_post_annotation_with_prior_updates_end_unless_shared(
         "2024-12-03T08:15:00+01:00"
     )
 
-    # Reusing it on another sensor with the same end links it there, too.
+    # Reusing it on another sensor links the same annotation there, too.
     shared = post(other_sensor.id, "2024-12-03T08:15:00+01:00")
     assert shared.status_code == 200, shared.json
     assert shared.json["id"] == first.json["id"]
 
-    # Changing its end from the other sensor would move it on the first sensor, so it is refused.
-    conflict = post(other_sensor.id, "2024-12-03T09:00:00+01:00")
-    assert conflict.status_code == 409, conflict.json
+    # Changing its end from the other sensor changes it for both sensors.
+    moved = post(other_sensor.id, "2024-12-03T09:00:00+01:00")
+    assert moved.status_code == 200, moved.json
     db.session.expire_all()
-    annotation = db.session.get(Annotation, first.json["id"])
-    assert annotation.end == pd.Timestamp("2024-12-03T08:15:00+01:00")
+    for s in (sensor, other_sensor):
+        ends = [
+            a.end
+            for a in db.session.get(Sensor, s.id).annotations
+            if a.id == first.json["id"]
+        ]
+        assert ends == [pd.Timestamp("2024-12-03T09:00:00+01:00")]

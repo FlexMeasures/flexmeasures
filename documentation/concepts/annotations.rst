@@ -354,8 +354,16 @@ This idempotency is based on a database uniqueness constraint on ``(content, sta
 - Simplifies client code (no need to check if annotation exists first)
 - Automated systems can safely re-run annotation creation scripts
 
-**Note:** Annotations with the same content but different ``end`` times are considered different annotations. 
-The ``end`` field is not part of the uniqueness constraint.
+The ``end`` field is not part of this identity.
+If you post an existing annotation again with a ``prior`` and a different ``end``, its end is updated and the API returns ``200 OK``.
+Without a ``prior``, a different ``end`` creates a separate annotation.
+
+**Annotations are shared events.**
+Posting the same annotation to several sensors, assets or organisations links one annotation to all of them,
+so updating its end through one of them changes it for all of them.
+For example, a public holiday shown on two sites is one event, and that is what you want.
+If the events are separate, such as two batteries going offline in the same check but recovering at different times,
+give them a distinct content, for example ``"Offline: battery A"`` and ``"Offline: battery B"``.
 
 
 Creating annotations via CLI
