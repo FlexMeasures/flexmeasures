@@ -51,6 +51,11 @@ env:
   # configs bind mount (added via qa-hems-override.yml, see below) applies
   # consistently across the `up`, `exec`, and `down` steps.
   COMPOSE_FILE: docker-compose.yml:qa-hems-override.yml
+  # The HEMS admin this job creates, and logs in as from the HEMS example.
+  # Clients since flexmeasures-client#307 read these; up to v0.10.0, they have credentials built in, and v0.11.0 only prompts for them.
+  # The stack lives only as long as this job, so these need not be secret.
+  FLEXMEASURES_HEMS_EMAIL: admin@admin.com
+  FLEXMEASURES_HEMS_PASSWORD: admin-password
 
 jobs:
   qa:
@@ -272,7 +277,7 @@ jobs:
           echo "$OUTPUT"
           ACCOUNT_ID=$(echo "$OUTPUT" | grep -oP '(?<=ID: )\d+')
           docker compose exec -T server bash -c \
-            "printf 'admin-password\nadmin-password\n' | flexmeasures add user --username admin --email admin@admin.com --account $ACCOUNT_ID --roles admin"
+            "printf '%s\n%s\n' '$FLEXMEASURES_HEMS_PASSWORD' '$FLEXMEASURES_HEMS_PASSWORD' | flexmeasures add user --username admin --email '$FLEXMEASURES_HEMS_EMAIL' --account $ACCOUNT_ID --roles admin"
 
       - name: Switch the server to play mode for HEMS
         run: |
