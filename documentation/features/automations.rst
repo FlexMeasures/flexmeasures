@@ -571,7 +571,12 @@ The six hours are set by :ref:`monitor_automations_stuck_after`, and ``--stuck-a
 
 Each run is reported once, so if one monitoring run is missed, the next one still reports what failed in the meantime.
 Repeated failures of an automation are collapsed into one entry, saying how often it failed, when it first and last did, and with which error.
-No email is sent when nothing failed.
+No email is sent when nothing failed or was skipped.
+
+A run skipped because a run it waits for failed (see :ref:`automation_dependencies`) is not reported when both automations belong to the same organisation, as the failed run is reported to the same people.
+When the failed run belongs to another organisation, or to a public asset, the skipped run is reported, too, as that failure only reaches the other organisation, or you.
+Its entry says which run it was skipped for, with that run's error, and lists the runs of its own organisation that were skipped because of it, which are not reported on their own.
+For example, when a battery schedule waits for a price check on a public asset, and the price check fails, the digest reports the battery schedule as skipped, and lists the battery report waiting for it under it.
 
 Every automation is monitored, unless it opts out, for instance an experiment whose failures nobody needs to hear about.
 Untick *Monitored* on the Automations page, create it with ``flexmeasures add automation --unmonitored``, switch it with ``flexmeasures edit automation --monitored/--unmonitored``, or send ``"monitored": false`` to the API.
@@ -589,6 +594,7 @@ Each user then receives one email per monitoring run, listing only the automatio
 a user hears about the organisations they ticked, not about every failure they may read, which is stricter than the former ``--notify-users`` flag that went by the ACL alone.
 The dialogue offers a checkbox per organisation: the user's own organisation, and — for users with the ``consultant`` role — each client organisation.
 Without a tick or an untick, the role decides: account admins are subscribed to their own organisation, and consultants to each client organisation of theirs, so new admins, consultants and client organisations are covered from day one.
+For a skipped run, they only see the error of the run it was skipped for if they can see that automation, too.
 Inactive users and users without an email address are skipped.
 Only a tick or untick that differs from the role is stored, so a box left as the role sets it keeps following the role: an account admin who loses that role stops hearing about their own organisation, and a user who gets it starts hearing about it, even if they saved the dialogue before.
 A subscription counts only while the user may still monitor that organisation: a consultant who loses the ``consultant`` role is not mailed about client organisations until the role is back, and a user who moves to another organisation is not mailed about the one they left; a tick they made there is kept, shown ticked and disabled in the dialogue, with a warning that it has no effect for now.
