@@ -1,7 +1,7 @@
 """Leave the report and plugin runs that failed to be queued as they are
 
 Revision ID: c4b8e1f72a96
-Revises: 38c7e373d3b4
+Revises: e872b1143fef
 Create Date: 2026-12-16 12:00:00.000000
 
 The runs of report automations, and of automations of a plugin's type, are from now on dispatched again after a failed dispatch.
@@ -16,7 +16,7 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision = "c4b8e1f72a96"
-down_revision = "38c7e373d3b4"
+down_revision = "e872b1143fef"
 branch_labels = None
 depends_on = None
 
