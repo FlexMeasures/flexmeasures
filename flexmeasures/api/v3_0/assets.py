@@ -2078,7 +2078,10 @@ class AssetAPI(FlaskView):
             redis_connection_err = (
                 "Redis is unavailable; job statistics could not be loaded."
             )
-        automation_data["run-stats"] = get_automation_run_stats(automation)
+        # A run may wait for another organisation's automation, which a skipped run's error and its upstream runs should not name.
+        automation_data["run-stats"] = get_automation_run_stats(
+            automation, may_read=_may_read_automation
+        )
         automation_data["redis-connection-err"] = redis_connection_err
         return automation_data, 200
 

@@ -357,6 +357,7 @@ Each run of the waiting automation then waits for the latest run of automation 7
 It queues its jobs as soon as that run has ended successfully, and is *skipped* if it failed, so that it never computes on input that was never produced.
 A skipped run says which upstream run it was skipped for, and anything waiting for a skipped run is skipped, too,
 unless a runner's catch-up bound skipped it (see below).
+A user who may not read that upstream automation, as it belongs to another organisation, is not told its name: to them, the run was skipped for an automation of another organisation.
 A job that gets killed cannot report how it ended, so the runner looks that up in Redis on each tick: its run counts as failed, rather than leaving what waits for it waiting forever.
 To have a run go ahead even when the run it waits for failed, also pass ``--allow-failure-of 7``.
 
