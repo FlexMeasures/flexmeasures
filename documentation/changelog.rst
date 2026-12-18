@@ -24,6 +24,10 @@ Infrastructure / Support
 -------------------------
 * The toy tutorials and their scripts all take tomorrow's date in Amsterdam, so the release QA workflow no longer fails when started in the hour or two before midnight UTC [see `PR #3039 <https://www.github.com/FlexMeasures/flexmeasures/pull/3039>`_]
 
+Bugfixes
+-----------
+* Sensor charts show events that reach past the selected period, such as a monthly or yearly tariff viewed over a few days, rather than leaving them out [see `PR #3044 <https://www.github.com/FlexMeasures/flexmeasures/pull/3044>`_]
+
 
 v1.2.0 | December 18, 2026
 ============================
