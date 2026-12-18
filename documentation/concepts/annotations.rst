@@ -160,8 +160,9 @@ The ``source`` identifies the data source that created the annotation (typically
 - ``200 OK``: An identical annotation already exists (idempotent behavior)
 - ``400 Bad Request``: Invalid request data (e.g., end before start, missing required fields)
 - ``401 Unauthorized``: Missing or invalid authentication token
-- ``403 Forbidden``: User lacks permission to annotate this entity
+- ``403 Forbidden``: User lacks permission to annotate this entity, or, when changing the end of an annotation, one of the entities it is linked to
 - ``404 Not Found``: The specified account, asset, or sensor does not exist
+- ``409 Conflict``: Changing the end of an existing annotation is not allowed on this server (see ``FLEXMEASURES_ALLOW_DATA_OVERWRITE``)
 - ``422 Unprocessable Entity``: Request data fails validation
 - ``500 Internal Server Error``: Server error during annotation creation
 
@@ -355,12 +356,17 @@ This idempotency is based on a database uniqueness constraint on ``(content, sta
 - Automated systems can safely re-run annotation creation scripts
 
 The ``end`` field is not part of this identity.
-If you post an existing annotation again with a ``prior`` and a different ``end``, its end is updated and the API returns ``200 OK``.
+If you post an existing annotation again with a ``prior`` and a different ``end``, that changes existing data,
+so it is only allowed if the server allows overwriting data (``FLEXMEASURES_ALLOW_DATA_OVERWRITE``, off by default).
+Then its end is updated and the API returns ``200 OK``; otherwise, the request is refused with ``409 Conflict`` and nothing changes.
 Without a ``prior``, a different ``end`` creates a separate annotation.
 
 **Annotations are shared events.**
 Posting the same annotation to several sensors, assets or organisations links one annotation to all of them,
 so updating its end through one of them changes it for all of them.
+That is why changing its end needs permission to annotate every sensor, asset and organisation it is linked to;
+otherwise, the request is refused with ``403 Forbidden`` and nothing changes.
+The message names where else the annotation is shown, as far as you can see those sensors, assets and organisations.
 For example, a public holiday shown on two sites is one event, and that is what you want.
 If the events are separate, such as two batteries going offline in the same check but recovering at different times,
 give them a distinct content, for example ``"Offline: battery A"`` and ``"Offline: battery B"``.

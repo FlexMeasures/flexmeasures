@@ -121,6 +121,7 @@ from flexmeasures.api.common.utils.api_utils import (
     get_accessible_accounts,
     copy_asset,
     json_text_response,
+    refuse_annotation_end_change,
 )
 from flexmeasures.api.v3_0.utils import use_legacy_job_responses
 from flexmeasures.api.common.responses import (
@@ -3606,9 +3607,11 @@ class AssetAPI(FlaskView):
             This endpoint creates a new :ref:`annotation <annotations>` on an asset.
 
             Posting an annotation that already exists (same content, start, prior, type and source) returns it with status 200.
-            With a prior, a different end updates the end of the existing annotation.
+            With a prior, a different end changes the end of the existing annotation, if this server allows overwriting data (FLEXMEASURES_ALLOW_DATA_OVERWRITE).
+            Otherwise, the request is refused with status 409.
             Without a prior, a different end creates a separate annotation.
             An annotation is one event, shared by every organisation, asset and sensor it is linked to, so its new end shows on all of them.
+            Changing its end therefore needs permission to annotate each of them; otherwise, the request is refused with status 403 and nothing changes.
             To keep separate events apart, give them a distinct content, for example by including the asset name.
 
           security:
@@ -3635,6 +3638,8 @@ class AssetAPI(FlaskView):
               description: UNAUTHORIZED
             403:
               description: INVALID_SENDER
+            409:
+              description: CONFLICT
             422:
               description: UNPROCESSABLE_ENTITY
           tags:
@@ -3644,6 +3649,11 @@ class AssetAPI(FlaskView):
 
         # Use get_or_create to handle duplicates gracefully
         annotation, is_new = get_or_create_annotation(annotation)
+        if not is_new:
+            refusal = refuse_annotation_end_change(annotation, annotated=asset)
+            if refusal is not None:
+                db.session.rollback()
+                return refusal
 
         # Link annotation to asset
         if annotation not in asset.annotations:

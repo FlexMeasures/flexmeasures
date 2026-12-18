@@ -78,6 +78,10 @@ v3.0-38 | December xx, 2026
 - Automation responses include ``status``, saying whether the automation's runs can start and work: ``{"state": "ok"}``, ``{"state": "runs-refused"}`` with a ``reason`` (``run-user-inactive``, ``run-user-lacks-access``, ``plugin-unavailable`` or ``definition-invalid``) and a ``message``, ``{"state": "runs-failing"}`` with the reason ``jobs-failed`` when the jobs of the latest run failed, or ``{"state": "unknown"}`` until first checked; ``since`` says when it last changed.
 - `GET /assets/(id)/automations/(id) <../api/v3_0.html#get--api-v3_0-assets-id-automations-automation-id>`_ answers anyone who may read the asset, also where the automation involves a sensor they may not read; such a sensor is listed with its ID only, with ``readable`` false.
 
+**Annotations**
+
+- ``POST /api/v3_0/accounts/<id>/annotations``, ``POST /api/v3_0/assets/<id>/annotations`` and ``POST /api/v3_0/sensors/<id>/annotations`` change the ``end`` of an existing annotation (re-posted with the same ``prior``) only if the server sets ``FLEXMEASURES_ALLOW_DATA_OVERWRITE``, and answer ``409`` otherwise. The new end shows everywhere the annotation is linked to, so it also needs permission to annotate every sensor, asset and account the annotation is linked to, or they answer ``403`` and change nothing. Both messages name where else the annotation is shown, as far as the user can read it. [see `PR #3042 <https://www.github.com/FlexMeasures/flexmeasures/pull/3042>`_]
+
 v3.0-37 (FlexMeasures v1.1.4) | December 14, 2026
 """""""""""""""""""""""""""""""""""""""""""""""""
 

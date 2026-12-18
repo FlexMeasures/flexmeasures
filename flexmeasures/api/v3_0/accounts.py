@@ -24,6 +24,7 @@ from flexmeasures.data.services.accounts import (
     get_audit_log_records,
 )
 from flexmeasures.api.common.responses import unprocessable_entity
+from flexmeasures.api.common.utils.api_utils import refuse_annotation_end_change
 from flexmeasures.api.common.schemas.users import AccountIdField
 from flexmeasures.data.schemas.account import (
     AccountSchema,
@@ -587,9 +588,11 @@ class AccountAPI(FlaskView):
             This endpoint creates a new :ref:`annotation <annotations>` on an account.
 
             Posting an annotation that already exists (same content, start, prior, type and source) returns it with status 200.
-            With a prior, a different end updates the end of the existing annotation.
+            With a prior, a different end changes the end of the existing annotation, if this server allows overwriting data (FLEXMEASURES_ALLOW_DATA_OVERWRITE).
+            Otherwise, the request is refused with status 409.
             Without a prior, a different end creates a separate annotation.
             An annotation is one event, shared by every organisation, asset and sensor it is linked to, so its new end shows on all of them.
+            Changing its end therefore needs permission to annotate each of them; otherwise, the request is refused with status 403 and nothing changes.
             To keep separate events apart, give them a distinct content, for example by including the asset name.
 
           security:
@@ -616,6 +619,8 @@ class AccountAPI(FlaskView):
               description: UNAUTHORIZED
             403:
               description: INVALID_SENDER
+            409:
+              description: CONFLICT
             422:
               description: UNPROCESSABLE_ENTITY
           tags:
@@ -625,6 +630,11 @@ class AccountAPI(FlaskView):
 
         # Use get_or_create to handle duplicates gracefully
         annotation, is_new = get_or_create_annotation(annotation)
+        if not is_new:
+            refusal = refuse_annotation_end_change(annotation, annotated=account)
+            if refusal is not None:
+                db.session.rollback()
+                return refusal
 
         # Link annotation to account
         if annotation not in account.annotations:
