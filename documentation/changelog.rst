@@ -13,6 +13,8 @@ New features
 Infrastructure / Support
 -------------------------
 
+* Upgrade the locked dependencies (which the Docker image installs), notably sentry-sdk to 3, python-dateutil to 4, croniter to 8 and highspy to 1.16; logged errors keep reaching Sentry as events, as they did before [see `PR #3043 <https://www.github.com/FlexMeasures/flexmeasures/pull/3043>`_]
+
 Bugfixes
 -----------
 
