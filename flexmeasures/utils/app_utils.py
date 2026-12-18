@@ -4,12 +4,15 @@ Utils for serving the FlexMeasures app
 
 from __future__ import annotations
 
+import logging
+
 import click
 from flask import Flask, current_app, redirect
 from flask.cli import FlaskGroup, with_appcontext
 from flask_security import current_user
 import sentry_sdk
 from sentry_sdk.integrations.flask import FlaskIntegration
+from sentry_sdk.integrations.logging import LoggingIntegration
 from sentry_sdk.integrations.rq import RqIntegration
 
 from flexmeasures import __version__ as fm_version
@@ -185,9 +188,16 @@ def init_sentry(app: Flask):
                 break
         return event
 
+    # Since sentry-sdk 3, the logging integration is no longer enabled by default and its
+    # event_level defaults to None, so logged errors would never reach before_send (and our
+    # filters) as events. Opt in explicitly to keep the sentry-sdk 2 behavior.
     sentry_sdk.init(
         dsn=sentry_dsn,
-        integrations=[FlaskIntegration(), RqIntegration()],
+        integrations=[
+            FlaskIntegration(),
+            RqIntegration(),
+            LoggingIntegration(event_level=logging.ERROR),
+        ],
         debug=app.debug,
         release=f"flexmeasures@{fm_version}",
         send_default_pii=send_default_pii,

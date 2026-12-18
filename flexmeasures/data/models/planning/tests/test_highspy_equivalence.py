@@ -327,6 +327,9 @@ def scenario_ems_level_commodity_commitment():
     Device 0 carries the commodity, device 1 does not,
     so the commitment must bind device 0's flow only --
     exercising the commodity_devices lookup rather than the sum-over-all-devices fallback.
+    Device 1's flow is priced by its own commitment, so the optimum is unique
+    and both backends must land on the same vertex (an unpriced device leaves a
+    degenerate optimum, whose vertex moved when HiGHS 1.16 rewrote its presolve).
     """
     index = make_index()
     prices = make_prices(index)
@@ -353,7 +356,7 @@ def scenario_ems_level_commodity_commitment():
     return dict(
         device_constraints=[make_battery_constraints(), make_battery_constraints()],
         ems_constraints=initialize_df(COLUMNS, START, END, RESOLUTION),
-        commitments=[frame, scoping],
+        commitments=[frame, scoping, make_energy_commitment(index, prices, devices=1)],
         initial_stock=[0.5, 0.5],
     )
 

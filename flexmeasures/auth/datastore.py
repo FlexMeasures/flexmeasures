@@ -4,7 +4,7 @@ from uuid import uuid4
 
 from flask import current_app
 from flask_security import SQLAlchemySessionUserDatastore
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, or_, select, update
 
 from flexmeasures.data.models.refresh_tokens import RefreshTokenTracker
 from flexmeasures.data.models.user import User
@@ -90,3 +90,35 @@ class FlexMeasuresUserDatastore(SQLAlchemySessionUserDatastore):
             .with_for_update()
             .execution_options(populate_existing=True)
         )
+
+    def exchange_refresh_tracker(
+        self, refresh_tracker: RefreshTokenTracker
+    ) -> tuple[bool, RefreshTokenTracker]:
+        """Rotate the generation atomically, leaving the commit to the caller.
+
+        Flask-Security 5.9.4 commits inside exchange_refresh_tracker (its fix for
+        GHSA-vm9m-262m-x92p), which splits our rotation into two transactions: the
+        generation bump commits before reuse_grace_until is set, so a concurrent
+        retry can read the new generation with a NULL grace deadline and revoke the
+        family. Keep the atomic compare-and-swap, but let exchange_refresh_token
+        commit once, while the family lock is still held.
+        """
+        now = current_app.extensions["security"].datetime_factory()
+        res = self.db.session.execute(
+            update(RefreshTokenTracker)
+            .where(
+                RefreshTokenTracker.refresh_family == refresh_tracker.refresh_family,
+                RefreshTokenTracker.gen == refresh_tracker.gen,
+            )
+            .values(gen=refresh_tracker.gen + 1, last_used_at=now)
+            .execution_options(synchronize_session=False)
+        )
+        if res.rowcount == 1:
+            # The compare-and-swap does not update the loaded object, which
+            # get_refresh_token reads for the new token's gen and last_used_at.
+            self.db.session.refresh(refresh_tracker)
+            return True, refresh_tracker
+        # Lost the race: mark the family revoked, like Flask-Security does.
+        refresh_tracker.revoked_at = now
+        self.put(refresh_tracker)
+        return False, refresh_tracker
