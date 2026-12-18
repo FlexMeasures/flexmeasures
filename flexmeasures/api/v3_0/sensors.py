@@ -3169,6 +3169,7 @@ class SensorAPI(FlaskView):
 
             Posting an annotation that already exists (same content, start, prior, type and source) returns it with status 200.
             With a prior, a different end updates the end of the existing annotation.
+            Without a prior, a different end creates a separate annotation.
             An annotation is one event, shared by every organisation, asset and sensor it is linked to, so its new end shows on all of them.
             To keep separate events apart, give them a distinct content, for example by including the asset name.
 

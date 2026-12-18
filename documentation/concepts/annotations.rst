@@ -133,7 +133,7 @@ All annotation endpoints accept the same request body format:
 **Optional fields:**
 
 - ``type`` (string): One of ``"alert"``, ``"holiday"``, ``"label"``, ``"feedback"``, ``"warning"``, ``"error"``. Defaults to ``"label"``.
-- ``prior`` (ISO 8601 datetime): When the annotation was recorded. Defaults to current time if omitted.
+- ``prior`` (ISO 8601 datetime): When the annotation was recorded. Stays empty if omitted, so a re-post without a ``prior`` also matches on ``end`` (see below).
 
 **Response Format**
 

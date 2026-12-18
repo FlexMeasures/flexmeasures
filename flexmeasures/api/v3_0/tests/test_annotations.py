@@ -907,3 +907,55 @@ def test_post_annotation_with_prior_updates_end_everywhere_it_is_shared(
             if a.id == first.json["id"]
         ]
         assert ends == [pd.Timestamp("2024-12-03T09:00:00+01:00")]
+
+
+def test_post_annotation_without_prior_makes_a_new_annotation_for_a_new_end(
+    client, setup_api_test_data
+):
+    """Without a prior, the prior stays empty and a different end makes a separate annotation, as the API docs say."""
+    import json
+    from pathlib import Path
+
+    import flexmeasures
+    from flexmeasures.api.tests.utils import get_auth_token
+
+    auth_token = get_auth_token(client, "test_admin_user@seita.nl", "testtest")
+    sensor = client.application.db.session.scalars(select(Sensor).limit(1)).first()
+
+    def post(end):
+        return client.post(
+            url_for("SensorAPI:post_annotation", id=sensor.id),
+            json={
+                "content": "EV target without prior",
+                "start": "2024-12-04T07:45:00+01:00",
+                "end": end,
+            },
+            headers={"Authorization": auth_token},
+        )
+
+    first = post("2024-12-04T08:00:00+01:00")
+    assert first.status_code == 201, first.json
+    assert first.json["prior"] is None
+    other_end = post("2024-12-04T08:15:00+01:00")
+    assert other_end.status_code == 201, other_end.json
+    assert other_end.json["id"] != first.json["id"]
+
+    # The published OpenAPI spec says the same.
+    spec_path = (
+        Path(flexmeasures.__file__).parent / "ui" / "static" / "openapi-specs.json"
+    )
+    spec = json.loads(spec_path.read_text())
+    post_descriptions = [
+        operation["post"]["description"]
+        for path, operation in spec["paths"].items()
+        if path.endswith("/annotations") and "post" in operation
+    ]
+    assert len(post_descriptions) == 3
+    for description in post_descriptions:
+        assert (
+            "Without a prior, a different end creates a separate annotation."
+            in description
+        )
+    prior = spec["components"]["schemas"]["AnnotationSchema"]["properties"]["prior"]
+    assert "Stays empty if omitted." in prior["description"]
+    assert "default: now" not in prior["description"]

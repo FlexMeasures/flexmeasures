@@ -553,7 +553,7 @@
       },
       "post": {
         "summary": "Creates a new sensor annotation.",
-        "description": "This endpoint creates a new <a href=\"/ui/static/documentation/html/search.html?q=annotation\" target=\"_blank\" rel=\"noopener noreferrer\">annotation</a> on a sensor.\n\nPosting an annotation that already exists (same content, start, prior, type and source) returns it with status 200.\nWith a prior, a different end updates the end of the existing annotation.\nAn annotation is one event, shared by every organisation, asset and sensor it is linked to, so its new end shows on all of them.\nTo keep separate events apart, give them a distinct content, for example by including the asset name.\n",
+        "description": "This endpoint creates a new <a href=\"/ui/static/documentation/html/search.html?q=annotation\" target=\"_blank\" rel=\"noopener noreferrer\">annotation</a> on a sensor.\n\nPosting an annotation that already exists (same content, start, prior, type and source) returns it with status 200.\nWith a prior, a different end updates the end of the existing annotation.\nWithout a prior, a different end creates a separate annotation.\nAn annotation is one event, shared by every organisation, asset and sensor it is linked to, so its new end shows on all of them.\nTo keep separate events apart, give them a distinct content, for example by including the asset name.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -2690,7 +2690,7 @@
     "/api/v3_0/accounts/{id}/annotations": {
       "post": {
         "summary": "Creates a new account annotation.",
-        "description": "This endpoint creates a new <a href=\"/ui/static/documentation/html/search.html?q=annotation\" target=\"_blank\" rel=\"noopener noreferrer\">annotation</a> on an account.\n\nPosting an annotation that already exists (same content, start, prior, type and source) returns it with status 200.\nWith a prior, a different end updates the end of the existing annotation.\nAn annotation is one event, shared by every organisation, asset and sensor it is linked to, so its new end shows on all of them.\nTo keep separate events apart, give them a distinct content, for example by including the asset name.\n",
+        "description": "This endpoint creates a new <a href=\"/ui/static/documentation/html/search.html?q=annotation\" target=\"_blank\" rel=\"noopener noreferrer\">annotation</a> on an account.\n\nPosting an annotation that already exists (same content, start, prior, type and source) returns it with status 200.\nWith a prior, a different end updates the end of the existing annotation.\nWithout a prior, a different end creates a separate annotation.\nAn annotation is one event, shared by every organisation, asset and sensor it is linked to, so its new end shows on all of them.\nTo keep separate events apart, give them a distinct content, for example by including the asset name.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -5436,7 +5436,7 @@
     "/api/v3_0/assets/{id}/annotations": {
       "post": {
         "summary": "Creates a new asset annotation.",
-        "description": "This endpoint creates a new <a href=\"/ui/static/documentation/html/search.html?q=annotation\" target=\"_blank\" rel=\"noopener noreferrer\">annotation</a> on an asset.\n\nPosting an annotation that already exists (same content, start, prior, type and source) returns it with status 200.\nWith a prior, a different end updates the end of the existing annotation.\nAn annotation is one event, shared by every organisation, asset and sensor it is linked to, so its new end shows on all of them.\nTo keep separate events apart, give them a distinct content, for example by including the asset name.\n",
+        "description": "This endpoint creates a new <a href=\"/ui/static/documentation/html/search.html?q=annotation\" target=\"_blank\" rel=\"noopener noreferrer\">annotation</a> on an asset.\n\nPosting an annotation that already exists (same content, start, prior, type and source) returns it with status 200.\nWith a prior, a different end updates the end of the existing annotation.\nWithout a prior, a different end creates a separate annotation.\nAn annotation is one event, shared by every organisation, asset and sensor it is linked to, so its new end shows on all of them.\nTo keep separate events apart, give them a distinct content, for example by including the asset name.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -7789,7 +7789,7 @@
               "null"
             ],
             "format": "date-time",
-            "description": "Time when the annotation was recorded, in ISO 8601 format (default: now).",
+            "description": "Time when the annotation was recorded, in ISO 8601 format. Stays empty if omitted.",
             "example": "2026-02-01T17:43:56+01:00"
           }
         },
