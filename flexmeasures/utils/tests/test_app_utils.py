@@ -9,6 +9,7 @@ from redis.exceptions import (
     TimeoutError as RedisTimeoutError,
 )
 from sentry_sdk.integrations.flask import FlaskIntegration
+from sentry_sdk.integrations.logging import LoggingIntegration
 from sentry_sdk.transport import Transport
 from werkzeug.exceptions import InternalServerError, NotFound, SecurityError
 
@@ -127,7 +128,10 @@ def test_sentry_filter_drops_flask_404_logging_event():
 
     sentry_sdk.init(
         dsn="https://public@example.com/1",
-        integrations=[FlaskIntegration()],
+        integrations=[
+            FlaskIntegration(),
+            LoggingIntegration(event_level=logging.ERROR),
+        ],
         before_send=before_send,
         transport=transport,
     )
