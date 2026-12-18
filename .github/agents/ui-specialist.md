@@ -101,6 +101,7 @@ When a feature is unavailable due to insufficient data (not insufficient permiss
   not `"some_key"` (snake_case)
 - [ ] Fields **without** a `data_key` use the Python attribute name (e.g., `duration` → `"duration"`)
 - [ ] Cross-check the API spec example in the endpoint docstring against what the JS sends
+- [ ] New JSON routes for the UI live in `flexmeasures/api/ui/` (not in `flexmeasures/ui/views/`), use kebab-case fields, and do not duplicate an official API endpoint
 
 ### UI Test Checklist
 
@@ -131,6 +132,12 @@ When a feature is unavailable due to insufficient data (not insufficient permiss
 ### FlexMeasures UI Architecture
 
 - **View layer**: `flexmeasures/ui/views/` — Flask class-based views (`FlaskView` from `flask_classful`)
+- **UI-internal JSON endpoints**: `flexmeasures/api/ui/` — `FlaskView`s registered under `/api/ui`, for JSON that only FlexMeasures' own UI fetches
+  (e.g. the session variables, the asset tree, the Run schedule dialog's suggestions). They are not part of the official API and may change in any version.
+  - A route that renders a page (HTML) belongs in `flexmeasures/ui/views/`; a route that returns JSON for the UI's JavaScript belongs in `flexmeasures/api/ui/`.
+  - Before adding one, check whether the official API (`flexmeasures/api/v3_0/`) already does the job (e.g. `PATCH /api/v3_0/assets/<id>` to save a flex-context,
+    `POST /api/v3_0/sensors` and `POST /api/v3_0/sensors/<id>/data` to create a sensor with data): reuse it rather than adding a UI-only variant.
+  - New field names in the JSON are kebab-case, the convention for new API fields (e.g. `price-sensors`, `start-time`), in requests and in responses.
 - **Templates**: `flexmeasures/ui/templates/` — Jinja2, extend `base.html`, use `{% block divs %}`
 - **Static assets**: `flexmeasures/ui/static/` — `flexmeasures.js`, `flexmeasures.css`, `ui-utils.js`, `chart-data-utils.js`
 - **Global JS functions**: `showToast` defined in `templates/includes/toasts.html` (attached to `window`)

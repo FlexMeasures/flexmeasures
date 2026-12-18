@@ -520,3 +520,70 @@ def test_pandas_reporter_calls_listed_methods_by_name(
     values = report[0]["data"].to_numpy()
     assert values.size > 0
     assert (values >= 0).all()
+
+
+# This test passes a method keyword on purpose, which pandas 3.1 deprecates for reindex_like
+@pytest.mark.filterwarnings("ignore:the 'method' keyword is deprecated")
+def test_pandas_reporter_costs_energy_at_a_coarser_price(app, db, setup_dummy_data):
+    """A 2-hourly price, forward-filled with reindex_like onto hourly energy values, gives an hourly cost.
+
+    Each hour of the 2-hour price block costs that block's price, which is what forward-filling a price means.
+    Runs reindex_like with a method keyword through compute, so through the run-time check as well as the schema.
+    """
+    s1, s2, s3, s4, report_sensor, daily_report_sensor = setup_dummy_data
+
+    def event_values(name: str) -> list[dict]:
+        """Keep the beliefs of source 1 only, indexed by event_start."""
+        return [
+            dict(
+                df_input=name,
+                df_output=name,
+                method="xs",
+                args=["@source_1"],
+                kwargs={"level": "source"},
+            ),
+            dict(
+                df_input=name,
+                df_output=name,
+                method="droplevel",
+                args=[["belief_time", "cumulative_probability"]],
+            ),
+            dict(df_input=name, df_output=name, method="sum", kwargs={"axis": 1}),
+        ]
+
+    reporter = PandasReporter(
+        config=dict(
+            required_input=[{"name": "price"}, {"name": "energy"}],
+            required_output=[{"name": "cost"}],
+            transformations=[
+                *event_values("price"),
+                *event_values("energy"),
+                # an hourly price made 2-hourly: the average price of each 2-hour block
+                dict(
+                    df_input="price", df_output="price", method="resample", args=["2h"]
+                ),
+                dict(df_input="price", df_output="price", method="mean"),
+                dict(
+                    df_input="price",
+                    df_output="price",
+                    method="reindex_like",
+                    args=["@energy"],
+                    kwargs={"method": "ffill"},
+                ),
+                dict(
+                    df_input="price", df_output="cost", method="mul", args=["@energy"]
+                ),
+            ],
+        )
+    )
+    report = reporter.compute(
+        start=datetime(2023, 4, 10, tzinfo=utc),
+        end=datetime(2023, 4, 10, 10, tzinfo=utc),
+        input=[dict(name="price", sensor=s1), dict(name="energy", sensor=s2)],
+        output=[dict(name="cost", sensor=report_sensor)],
+    )
+    cost = report[0]["data"].values.ravel()
+
+    # Source 1 has the value t at hour t (t = 0 ... 9) on both sensors, so the price of the block
+    # starting at hour 2k is 2k + 0.5, and the cost at hour t is that price times t.
+    assert list(cost) == [(t // 2 * 2 + 0.5) * t for t in range(10)]

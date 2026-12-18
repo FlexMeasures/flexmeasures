@@ -475,6 +475,60 @@ export function convertHtmlToElement(htmlString) {
 }
 
 /**
+ * Save the automation notification subscriptions of the notifications dialogue.
+ *
+ * The dialogue's Save button must not submit its form: the subscriptions are saved as one
+ * resource, through the API, and the outcome is reported in a toast. The dialogue closes only
+ * once the server confirmed the save, so a refusal leaves the user's ticks in place to fix.
+ *
+ * @returns {void}
+ */
+export function initNotificationSubscriptions() {
+  document.querySelectorAll(".js-notifications-form").forEach((form) => {
+    form.addEventListener("submit", function (event) {
+      event.preventDefault();
+      // A ticked box of a subscription that no longer takes effect is disabled, and so is not submitted:
+      // the server keeps that subscription, which takes effect again once the user may monitor the organisation again.
+      const accountIds = Array.from(
+        form.querySelectorAll('input[name="account_id"]:checked:not(:disabled)'),
+      ).map((checkbox) => Number(checkbox.value));
+      fetch(apiBasePath + "/api/ui/users/" + form.dataset.userId + "/notifications", {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRFToken": "{{ csrf_token }}",
+        },
+        body: JSON.stringify({ accounts: accountIds }),
+      })
+        .then(rejectIfNotOk)
+        .then((response) => response.json())
+        .then((subscriptions) => {
+          // Show the saved state, including subscriptions that take no effect, as the server sees it.
+          subscriptions.forEach((subscription) => {
+            const checkbox = form.querySelector(
+              `input[name="account_id"][value="${subscription.account}"]`,
+            );
+            if (checkbox) {
+              checkbox.checked = subscription.subscribed;
+              checkbox.disabled = !subscription.effective;
+            }
+          });
+          showToast("Subscriptions saved.", "success");
+          bootstrap.Modal.getOrCreateInstance(
+            form.closest(".modal"),
+          ).hide();
+        })
+        .catch((error) => {
+          showToast(
+            "Could not save your subscriptions: " + error.message,
+            "error",
+          );
+        });
+    });
+  });
+}
+
+/**
  * Remember this asset view as the one to open per default, or stop doing so.
  *
  * The click has already moved the checkbox, so a refusal puts it back:
@@ -631,6 +685,17 @@ export function extractApiErrorMessage(errorData, fallbackMessage) {
   return fallbackMessage || "Unknown error";
 }
 
+/** Append the local retry time from an HTTP Retry-After header, if available. */
+export function errorWithRetryAfter(message, retryAfter) {
+  if (!retryAfter) return message;
+  const seconds = Number(retryAfter);
+  const retryTime = Number.isFinite(seconds)
+    ? new Date(Date.now() + seconds * 1000)
+    : new Date(retryAfter);
+  if (Number.isNaN(retryTime.getTime())) return message;
+  return `${message} Try again at ${retryTime.toLocaleString()}.`;
+}
+
 /**
  * Turn an error response into a rejection that carries the server's own message.
  *
@@ -647,10 +712,15 @@ function rejectIfNotOk(response) {
   const contentType = response.headers.get("content-type");
   if (contentType && contentType.includes("application/json")) {
     return response.json().then((err) => {
-      throw new Error(extractApiErrorMessage(err, fallback));
+      const message = extractApiErrorMessage(err, fallback);
+      throw new Error(response.status === 429
+        ? errorWithRetryAfter(message, response.headers.get("Retry-After"))
+        : message);
     });
   }
-  throw new Error(fallback);
+  throw new Error(response.status === 429
+    ? errorWithRetryAfter(fallback, response.headers.get("Retry-After"))
+    : fallback);
 }
 
 /**

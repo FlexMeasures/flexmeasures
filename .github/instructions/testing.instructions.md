@@ -165,7 +165,7 @@ Say in the PR description what you broke to prove it — a reviewer cannot tell 
 ## Tests of a data migration
 
 A migration that moves, merges or rewrites data deserves tests that run its functions against a real database,
-such as `test_duplicate_source_ranking_fresh_db.py` does for migration `7c4e1a9d2b58`.
+importing the migration from `flexmeasures.data.migrations.versions`.
 
 Keep such tests as long as the migration is unreleased: it is still being changed, and they are what catches a change that breaks it.
 Remove them in the release cycle after the release that ships the migration.

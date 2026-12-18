@@ -4,35 +4,216 @@ FlexMeasures Changelog
 **********************
 
 
-v1.2.0 | December xx, 2026
+v1.3.0 | January xx, 2027
 ============================
-
-.. warning:: Python 3.10 is no longer supported. Upgrade to Python 3.11 or 3.12 before upgrading FlexMeasures.
 
 New features
 -------------
-* Flag an automation as critical, and implement a hook, from a plugin or by dotted path in the new ``FLEXMEASURES_CRITICAL_AUTOMATION_FAILURE_HOOKS`` setting, that acts on its failed runs, such as paging the engineer on duty [see `PR #2856 <https://www.github.com/FlexMeasures/flexmeasures/pull/2856>`_ and `issue #2844 <https://www.github.com/FlexMeasures/flexmeasures/issues/2844>`_]
-* Hosts can be emailed a digest of the automation runs that failed, got stuck or could not be queued, with ``flexmeasures monitor automations``, run from cron; each run is reported once, repeated failures are collapsed per automation, with the new ``FLEXMEASURES_BASE_URL`` setting each automation links to its *Automations* page, hosts can have the admins and consultants of each organisation emailed, too, and admins can switch an automation's monitoring off [see `PR #2671 <https://www.github.com/FlexMeasures/flexmeasures/pull/2671>`_, `PR #2702 <https://www.github.com/FlexMeasures/flexmeasures/pull/2702>`_ and `PR #2703 <https://www.github.com/FlexMeasures/flexmeasures/pull/2703>`_]
-* Replay data more smoothly on the asset graph and sensor pages: the ruler now moves continuously at a steady speed, the graphs update as soon as new data becomes known, the replay speed can be set, the ``n`` and ``b`` keys step ahead and back by a step of your choice, and the ``r`` key rewinds [see `PR #2882 <https://www.github.com/FlexMeasures/flexmeasures/pull/2882>`_]
-* ``flexmeasures show beliefs`` labels the time axis of its plot in local time: the timezone given with ``--timezone``, or else that of the first sensor with data, instead of UTC [see `PR #2893 <https://www.github.com/FlexMeasures/flexmeasures/pull/2893>`_]
 * Charts show only the most recent version of each annotation, so a finding that grows, escalates or is resolved is shown once, as it stands now [see `PR #2910 <https://www.github.com/FlexMeasures/flexmeasures/pull/2910>`_]
 
 Infrastructure / Support
 -------------------------
 * Data generators, such as a reporter checking for gaps in sensor data, can return findings about sensors, which FlexMeasures saves as versions of annotations on them and resolves once a finding is gone; annotation searches take ``most_recent_beliefs_only`` to see only the latest versions [see `PR #2910 <https://www.github.com/FlexMeasures/flexmeasures/pull/2910>`_]
+
+Bugfixes
+-----------
+
+
+v1.2.1 | December xx, 2026
+============================
+
+Infrastructure / Support
+-------------------------
+* The toy tutorials and their scripts all take tomorrow's date in Amsterdam, so the release QA workflow no longer fails when started in the hour or two before midnight UTC [see `PR #3039 <https://www.github.com/FlexMeasures/flexmeasures/pull/3039>`_]
+
+
+v1.2.0 | December 18, 2026
+============================
+
+.. note:: Read more on these features on `the FlexMeasures blog <https://flexmeasures.io/v120-easier-access-to-power-user-features/>`_.
+
+.. warning:: Python 3.10 is no longer supported. Upgrade to Python 3.11 or newer (3.11 to 3.14 are supported) before upgrading FlexMeasures.
+
+.. warning:: Upgrading to this version requires running ``flexmeasures db upgrade`` (you can create a backup first with ``flexmeasures db-ops dump``).
+             Most migrations add tables and columns for new features: automation dependencies, critical and unmonitored automations, runs on demand, retry settings and run statuses, and API refresh tokens.
+             A few change existing data:
+
+             - The automation's ``schedule_revision`` is renamed to ``revision``.
+             - Assets whose ``sensors_to_show`` was empty have it unset, so that their graphs are suggested again.
+             - Each account admin is subscribed to the failed automation runs of their own organisation, and each consultant to those of all its client organisations, so they keep receiving the digest of ``flexmeasures monitor automations``.
+             - The configs stored on the data sources of ``PandasReporter`` and ``ProfitOrLossReporter`` reports are respelled in kebab-case, so these reporters keep recording under the same data source.
+               Where that makes two data sources identical (for instance, when a reporter already ran on the new code before the upgrade), they are merged as in the upgrade to v1.1: the one that recorded most recently keeps its ID, and the upgrade prints which data source was merged into which.
+               Afterwards, ``flexmeasures jobs check-source-references`` lists report jobs still waiting in Redis that refer to a merged data source.
+
+.. important:: **What to do**
+
+   1. Run ``flexmeasures db upgrade``.
+   2. Restart the workers together with the web processes, as workers running an earlier version refuse the report jobs this version queues (see *Upgrading* below).
+   3. To email digests of failed automation runs, run ``flexmeasures monitor automations`` from cron, and set ``FLEXMEASURES_BASE_URL`` so that each automation links to its *Automations* page.
+   4. If a plugin's reporter extends the config of the ``PandasReporter`` or ``ProfitOrLossReporter``, give the plugin a migration of its own (see *Plugins* below).
+
+New features
+-------------
+
+**Automations**
+
+* An automation can wait for the automations whose results it uses: each of its runs waits for their latest runs due at or before its own scheduled time, also on another schedule, and is skipped if one of them failed; set this up from the CLI (``--depends-on``), the API (``depends-on``) or the *Automations* page, which also draws the chain, and re-run a chain from an automation (``--with-downstream``) or up to it (``--with-upstream``) [see `PR #2706 <https://www.github.com/FlexMeasures/flexmeasures/pull/2706>`_ and `PR #3038 <https://www.github.com/FlexMeasures/flexmeasures/pull/3038>`_]
+* A forecast or schedule automation can retry its failed jobs before its next run is due (``max-job-retries`` and ``job-retry-delay``), and set how often and how far apart its runs are queued again (``max-dispatch-attempts`` and ``dispatch-retry-delay``), from the CLI, the API and the *Automations* page; only the failed jobs and the jobs waiting for them run again, and a run waiting for a retry is not reported as failed until its retries run out [see `PR #2958 <https://www.github.com/FlexMeasures/flexmeasures/pull/2958>`_]
+* Hosts can email a digest of the automation runs that failed, got stuck or could not be queued, with ``flexmeasures monitor automations`` run from cron: each run is reported once, repeated failures are collapsed per automation, and with the new ``FLEXMEASURES_BASE_URL`` setting each automation links to its *Automations* page; users subscribe to an organisation's automations in a new *Notifications* dialogue on their user page, after which they receive a digest of the failed runs they may read, and admins can switch an automation's monitoring off [see `PR #2671 <https://www.github.com/FlexMeasures/flexmeasures/pull/2671>`_, `PR #2702 <https://www.github.com/FlexMeasures/flexmeasures/pull/2702>`_, `PR #2703 <https://www.github.com/FlexMeasures/flexmeasures/pull/2703>`_ and `PR #3001 <https://www.github.com/FlexMeasures/flexmeasures/pull/3001>`_]
+* Flag an automation as critical, and implement a hook that acts on its failed runs, such as paging the engineer on duty, from a plugin or by dotted path in the new ``FLEXMEASURES_CRITICAL_AUTOMATION_FAILURE_HOOKS`` setting [see `PR #2856 <https://www.github.com/FlexMeasures/flexmeasures/pull/2856>`_]
+* See whether an automation's runs can start, or why they are refused (for instance, because the user it runs as was deactivated, or a sensor it reads was deleted), and whether its latest run's jobs failed, on the *Automations* page, in the API and in ``flexmeasures show automations``; existing automations get their status from the first ``flexmeasures jobs run-automations`` after upgrading [see `PR #2943 <https://www.github.com/FlexMeasures/flexmeasures/pull/2943>`_]
+* An automation's parameters and data generator config can be edited after creation, from the CLI, the API and the UI; a new config moves the automation to the data source storing it, and the user the automation runs as is shown and can be taken over or handed to someone else [see `PR #2779 <https://www.github.com/FlexMeasures/flexmeasures/pull/2779>`_ and `PR #2942 <https://www.github.com/FlexMeasures/flexmeasures/pull/2942>`_]
+* Bound the catch-up of missed automation runs with ``flexmeasures jobs run-automations --max-catchup <minutes>``, for instance when restarting a runner after an outage: older missed runs are recorded as skipped, except for critical automations, and each automation resumes on its next scheduled run [see `PR #2663 <https://www.github.com/FlexMeasures/flexmeasures/pull/2663>`_]
+* The *New automation* form on an asset's *Automations* page also offers the automation types that installed plugins add, and the page only shows a tab for a plugin's automation type where the asset (or an included sub-asset) has an automation of that type, with a count on each tab [see `PR #2871 <https://www.github.com/FlexMeasures/flexmeasures/pull/2871>`_, `PR #2903 <https://www.github.com/FlexMeasures/flexmeasures/pull/2903>`_ and `PR #2937 <https://www.github.com/FlexMeasures/flexmeasures/pull/2937>`_]
+
+**Reporting and forecasting**
+
+* Define a report from one of nine prepared templates, such as energy costs, self-consumption, daily energy or a dynamic tariff, after filling in your own sensors: with ``flexmeasures add report --template`` or ``flexmeasures add automation --type reporting --template`` (list them with ``flexmeasures show report-templates``), or in the *New automation* form on an asset's *Automations* page, which offers only sensors in a fitting unit [see `PR #2300 <https://www.github.com/FlexMeasures/flexmeasures/pull/2300>`_, `PR #2945 <https://www.github.com/FlexMeasures/flexmeasures/pull/2945>`_ and `PR #2797 <https://www.github.com/FlexMeasures/flexmeasures/pull/2797>`_]
+* A report's input and parameters, and the configs of the ``PandasReporter`` and ``ProfitOrLossReporter``, take their multiword fields in kebab-case, like the flex-config (such as ``source-types``, ``check-output-resolution`` and ``required-input``); an input calls its cut-off ``prior`` and its organisation filter ``source-account``, and the ``ProfitOrLossReporter`` takes its prices as ``consumption-price`` and ``production-price``, each a sensor reference that can filter the prices by source, as in the flex-context; the old spellings are still accepted, so existing reports, templates and automations keep working, while a field given in two spellings is refused [see `PR #2948 <https://www.github.com/FlexMeasures/flexmeasures/pull/2948>`_ and `PR #2985 <https://www.github.com/FlexMeasures/flexmeasures/pull/2985>`_]
+* The ``AggregatorReporter`` saves a sum that includes a forecast as a forecast, under a ``forecaster``-type source (or one that includes a schedule as a schedule), so that, for instance, a forecast of a community's sum is not trained on the sum of its members' forecasts; a reporter can be set up again from such a source, and ``GET /api/v3_0/sources`` lists the sources of one data generator with its new ``data-generator`` filter [see `PR #2804 <https://www.github.com/FlexMeasures/flexmeasures/pull/2804>`_]
+
+**Scheduling**
+
+* Decide which devices give way when not all state-of-charge constraints can be met: name a ``priority`` in a device's flex-model, and set the ``soc-minima-breach-price`` and ``soc-maxima-breach-price`` for that priority in the flex-context's new ``priorities`` field (per commodity, in a multi-commodity flex-context), also in the UI's flex-context editor; for instance, an unavoidable charging shortfall then lands on one EV, rather than being spread over several [see `PR #2898 <https://www.github.com/FlexMeasures/flexmeasures/pull/2898>`_]
+* Schedules can come with per-slot reaction rules that tell a device how to react locally to a deviation at the connection: the uncontrolled power the plan is balanced against, a curve of the device's setpoint per deviation that minimises the cost of every commitment the device moves (the price kink, site capacities and custom commitments), and the range each group of devices (a feeder, say) may deviate within; opt in per device with the new flex-model field ``react``. This feature is experimental: test it, but expect breaking changes [see `PR #2905 <https://www.github.com/FlexMeasures/flexmeasures/pull/2905>`_, `PR #2918 <https://www.github.com/FlexMeasures/flexmeasures/pull/2918>`_, `PR #2963 <https://www.github.com/FlexMeasures/flexmeasures/pull/2963>`_, `PR #2965 <https://www.github.com/FlexMeasures/flexmeasures/pull/2965>`_ and `PR #2986 <https://www.github.com/FlexMeasures/flexmeasures/pull/2986>`_]
+* Run a schedule from an asset's context page, with checks for prices known at job time, temporary price and power-capacity choices, links to add missing power sensors, an option to create a sensor with repeating Dutch October or uniform demo prices, job progress, and an option to save the chosen defaults [see `PR #2713 <https://www.github.com/FlexMeasures/flexmeasures/pull/2713>`_]
+
+**Sensor data**
+
+* The sensor attribute ``cell-method``, which follows the `Climate and Forecast (CF) metadata conventions <https://cfconventions.org/Data/cf-conventions/cf-conventions-1.11/cf-conventions.html#cell-methods>`_, decides how data posted at another resolution is resampled, in any unit: ``sum`` (a change over the interval, such as kWh, m³, a ramp in kW or a price change) is split and summed, ``mean`` (a level, flow or price) is repeated and averaged, ``maximum`` and ``minimum`` are repeated and aggregated by maximum or minimum, and ``point`` (an instant) is repeated and its last value per interval kept; the attribute is validated on sensors, and a misspelt key such as ``cell_method`` is refused with a hint to use ``cell-method`` [see `PR #2929 <https://www.github.com/FlexMeasures/flexmeasures/pull/2929>`_]
+* Repeat posted sensor data, such as a day of SoC limits, daily, on the same weekday, on workdays or on weekends, until a given date, with ``repeat`` and ``until`` on ``[POST] /sensors/(id)/data``, each repeat landing on the same local time, also across daylight saving time transitions (``dry-run`` shows what would be saved); on a sensor's page, the new *Draft values* panel lets you draft such values over the chart, preview them next to the existing data, and save them [see `PR #2707 <https://www.github.com/FlexMeasures/flexmeasures/pull/2707>`_, `PR #2709 <https://www.github.com/FlexMeasures/flexmeasures/pull/2709>`_, `PR #2710 <https://www.github.com/FlexMeasures/flexmeasures/pull/2710>`_ and `PR #2712 <https://www.github.com/FlexMeasures/flexmeasures/pull/2712>`_]
+* ``search_beliefs`` (on sensors and assets), ``TimedBelief.search`` and the ``chart`` methods of sensors and assets accept ``events_occurring_after`` and ``events_occurring_before``, which select events that occur, at least in part, after or before the given time: that is how ``event_starts_after`` and ``event_ends_before`` have always been interpreted, despite what their names say, and the old names keep working [see `PR #2925 <https://www.github.com/FlexMeasures/flexmeasures/pull/2925>`_]
+
+**UI and charts**
+
+* Asset and sensor charts have public chart type names (``default`` and ``charge-point-sessions`` for assets; ``bar-chart``, ``histogram``, ``daily-heatmap`` and ``weekly-heatmap`` for sensors), which the chart endpoints document and check, while still accepting the names they took so far; an asset chart's data, also in its CSV export and when requested along with the chart from the API, holds only the sensors its chart type draws, and plugins can register their own chart types, which the asset and sensor pages offer where they apply [see `PR #2803 <https://www.github.com/FlexMeasures/flexmeasures/pull/2803>`_ and `PR #2805 <https://www.github.com/FlexMeasures/flexmeasures/pull/2805>`_]
+* Replay data more smoothly on the asset graph and sensor pages: the ruler now moves continuously at a steady speed, the graphs update as soon as new data becomes known, the replay speed can be set, the ``n`` and ``b`` keys step ahead and back by a step of your choice, and the ``r`` key rewinds [see `PR #2882 <https://www.github.com/FlexMeasures/flexmeasures/pull/2882>`_]
+* The asset listing shows asset types and supports searching and sorting by type [see `PR #2888 <https://www.github.com/FlexMeasures/flexmeasures/pull/2888>`_]
+* Show a tree icon for assets of the type ``feeder`` [see `PR #3034 <https://www.github.com/FlexMeasures/flexmeasures/pull/3034>`_]
+
+**Jobs and CLI**
+
+* Filter the jobs on an asset's status page by type (forecasts, schedules, reports or ingestion) from a dropdown on the Jobs tab, and re-run a failed job from there or through the API, for users who may trigger that kind of job [see `PR #2879 <https://www.github.com/FlexMeasures/flexmeasures/pull/2879>`_, `PR #2880 <https://www.github.com/FlexMeasures/flexmeasures/pull/2880>`_ and `PR #2904 <https://www.github.com/FlexMeasures/flexmeasures/pull/2904>`_]
+* ``flexmeasures jobs run-job --direct-run`` performs a job in the CLI process, for debugging, leaving the job's status and registries and the jobs that depend on it as they were, while whatever the job saves is still saved; for a job of an automation, a new run on demand, marked as a direct run, records its start and outcome [see `PR #1927 <https://www.github.com/FlexMeasures/flexmeasures/pull/1927>`_]
+* ``flexmeasures show beliefs`` labels the time axis of its plot in local time: the timezone given with ``--timezone``, or else that of the first sensor with data, instead of UTC [see `PR #2893 <https://www.github.com/FlexMeasures/flexmeasures/pull/2893>`_]
+
+**Access and plans**
+
+* Consultants can also work in their clients' clients, at any depth in the consultancy chain: they can read and edit those organisations' accounts, assets, sensors, users and audit logs, administer their automations and see them in listings, and a top-level consultancy can create client accounts under a client organisation that itself has the Consultancy role [see `PR #2974 <https://www.github.com/FlexMeasures/flexmeasures/pull/2974>`_]
+* Add opt-in rotating refresh tokens for API clients, with expiry, revocation, a configurable per-user family limit and a short grace period for retrying a refresh whose response was lost, while preserving existing access-token authentication [see `PR #2849 <https://www.github.com/FlexMeasures/flexmeasures/pull/2849>`_]
+* Enforce plan quotas for active users, assets and client organisations, show usage and warn when a selected plan restricts it, and explain quota errors in the CLI and UI [see `PR #2748 <https://www.github.com/FlexMeasures/flexmeasures/pull/2748>`_]
+
+Infrastructure / Support
+-------------------------
+
+**Upgrading**
+
+* Report jobs, and the parameters and configs that reporters store, are spelled in kebab-case, which workers running an earlier version refuse, so restart the workers together with the web processes when upgrading; a reporter that saves its parameters (``save_parameters=True``, which no built-in reporter does) records under a new data source after the upgrade [see `PR #2948 <https://www.github.com/FlexMeasures/flexmeasures/pull/2948>`_ and `PR #2985 <https://www.github.com/FlexMeasures/flexmeasures/pull/2985>`_]
+
+**Hosting and dependencies**
+
+* Support Python 3.13 and 3.14 [see `PR #2962 <https://www.github.com/FlexMeasures/flexmeasures/pull/2962>`_]
+* Upgrade to pandas 3 (pandas 2 remains supported), which requires timely-beliefs 5.0.1 or newer, so that searches with a time in a regional timezone stay right around DST changes; daily data still follows local calendar days across DST changes, offsets spelled as before pandas 3, such as an automation's ``start-offset`` of ``"HB,-3H"``, keep their meaning, and an offset that cannot be read is refused rather than skipped [see `PR #2955 <https://www.github.com/FlexMeasures/flexmeasures/pull/2955>`_, `PR #2932 <https://www.github.com/FlexMeasures/flexmeasures/pull/2932>`_, `PR #2990 <https://www.github.com/FlexMeasures/flexmeasures/pull/2990>`_ and `PR #3023 <https://www.github.com/FlexMeasures/flexmeasures/pull/3023>`_]
+* Old automation runs are deleted from the database once an hour, after a time-to-live per automation type (by default 14 days for ingestion, 90 for scheduling and 60 for others), set with the new ``FLEXMEASURES_AUTOMATION_DBLOGS_TTL`` setting; each automation's latest run and failures that monitoring has not reported yet are kept [see `PR #2908 <https://www.github.com/FlexMeasures/flexmeasures/pull/2908>`_]
+* The footer's *Get Support* link keeps the referrer when ``FLEXMEASURES_SUPPORT_PAGE`` is a page on the same site, so that a plugin's support form can tell which page the user came from; an external support page still gets no referrer [see `PR #2949 <https://www.github.com/FlexMeasures/flexmeasures/pull/2949>`_]
+
+**Plugins**
+
+* A plugin's reporter that extends the config schema of the ``PandasReporter`` or ``ProfitOrLossReporter`` records under a new data source after the upgrade, as the migration that respells stored configs in kebab-case covers only these two reporters themselves; to keep its data source, give the plugin a migration of its own that renames the stored config keys and recomputes the hash of the attributes, copying ``flexmeasures/data/migrations/versions/2c845b27d1af_spell_reporter_configs_in_kebab_case.py`` [see `PR #2985 <https://www.github.com/FlexMeasures/flexmeasures/pull/2985>`_]
 * A plugin which registers no Blueprint is no longer dropped before its other registrations run, so a plugin can exist only to register automation types, data generators or critical-automation-failure hooks [see `PR #2856 <https://www.github.com/FlexMeasures/flexmeasures/pull/2856>`_]
-* ``StorageScheduler`` now also stores a ``commodity_costs`` breakdown in the job's ``scheduler_info``, for schedules with several commodities or a commodity other than electricity [see `PR #2448 <https://www.github.com/FlexMeasures/flexmeasures/pull/2448>`_]
-* Speed up preparing a schedule for a flex-model with many devices, such as one device per charging session, by reading each commitment's constant values once instead of off each of its thousands of one-row sub-commitments [see `PR #2516 <https://www.github.com/FlexMeasures/flexmeasures/pull/2516>`_]
-* Correct the security and hosting documentation, which still said that FlexMeasures forces HTTPS in production mode and uses two-factor authentication (both opt-in settings since v0.20 and v0.27 respectively), described outdated password hashing and token internals, and showed Docker commands that the shell splits apart [see `PR #2842 <https://www.github.com/FlexMeasures/flexmeasures/pull/2842>`_]
 * Show a complete, tested example of a plugin automation type in the plugin docs, including how to enable it and try out one run, and correct which rules plugin schemas need to follow [see `PR #2705 <https://www.github.com/FlexMeasures/flexmeasures/pull/2705>`_]
+* ``StorageScheduler`` now also stores a ``commodity_costs`` breakdown in the job's ``scheduler_info``, for schedules with several commodities or a commodity other than electricity [see `PR #2448 <https://www.github.com/FlexMeasures/flexmeasures/pull/2448>`_]
+* Saving beliefs leaves out the unchanged ones with ``drop_unchanged_beliefs`` from timely-beliefs, which FlexMeasures' own ``drop_unchanged_beliefs`` now calls, so the frame no longer switches between belief times and belief horizons on its way to the database [see `PR #2967 <https://www.github.com/FlexMeasures/flexmeasures/pull/2967>`_ and `timely-beliefs PR #214 <https://www.github.com/SeitaBV/timely-beliefs/pull/214>`_]
+
+**Performance**
+
+* Speed up preparing a schedule for a flex-model with many devices, such as one device per charging session, by reading each commitment's constant values once instead of off each of its thousands of one-row sub-commitments [see `PR #2516 <https://www.github.com/FlexMeasures/flexmeasures/pull/2516>`_]
+* Read the beliefs of several sensors with one database query per group of sensors that share timing properties, rather than one query per sensor, for instance when showing several sensors in one chart or when a scheduler reads the signals of many sites [see `PR #2799 <https://www.github.com/FlexMeasures/flexmeasures/pull/2799>`_]
+
+**Documentation**
+
+* Correct the security and hosting documentation, which still said that FlexMeasures forces HTTPS in production mode and uses two-factor authentication (both opt-in settings since v0.20 and v0.27 respectively), described outdated password hashing and token internals, and showed Docker commands that the shell splits apart [see `PR #2842 <https://www.github.com/FlexMeasures/flexmeasures/pull/2842>`_]
+
+Bugfixes
+-----------
+
+**Scheduling**
+
+* A scheduling job whose solver needs longer than the job's timeout now gets the best schedule the solver found in time, rather than having its worker killed (failing with "Work-horse terminated unexpectedly"): HiGHS stops a margin before the job times out (10% of the timeout, at least 10 seconds), whatever time limit is configured, and the job fails clearly if no feasible schedule was found by then [see `PR #3030 <https://www.github.com/FlexMeasures/flexmeasures/pull/3030>`_]
+* A storage device pinned at zero power throughout a schedule, such as a charge point without a car (its power capacity, or both its consumption and production capacity, at zero), is scheduled without a recent state-of-charge reading, rather than failing the schedule; it gets no state-of-charge constraints, as its stock cannot change [see `PR #2973 <https://www.github.com/FlexMeasures/flexmeasures/pull/2973>`_]
+* When a price sensor runs out of data during a schedule, the storage scheduler uses the last available price through the end of the schedule [see `PR #2713 <https://www.github.com/FlexMeasures/flexmeasures/pull/2713>`_]
+* The process scheduler can be triggered through the API, and handles prices as the storage scheduler does: it uses the last available price when a price sensor runs out of data, and when there are no prices, or too few to place the whole process, it fails with an error naming the price sensor, rather than crashing inside pandas or returning an all-zero schedule as a success [see `PR #2966 <https://www.github.com/FlexMeasures/flexmeasures/pull/2966>`_]
+* A sequential schedule with a device that cannot be scheduled, by a scheduler without a fallback, now fails with a reason naming that device, the devices it left unscheduled and the ones it did schedule, rather than leaving the job the client polls deferred forever; an automation run of such a schedule records each of those jobs as failed [see `PR #2409 <https://www.github.com/FlexMeasures/flexmeasures/pull/2409>`_]
+* In a flex-context with several commodity contexts, each commodity context now relaxes the constraints of its own devices and site, at its own breach prices or the default ones, also in a flex-context passed as a list (as ``flexmeasures add schedule --flex-context`` does), while breach prices set at the top level no longer apply to devices of other commodities than electricity; fields at the top level, including those stored on the asset, now count for a listed electricity context rather than being ignored (a deprecated price sensor there is rejected), and fields passed for electricity now override those stored on the asset, rather than the other way round [see `PR #2891 <https://www.github.com/FlexMeasures/flexmeasures/pull/2891>`_]
+* A committed quantity far beyond the devices' flow limits, or a stock commitment on a storage with losses, no longer makes the scheduling problem infeasible under a non-convex cost curve. Should the bound on commitment deviations turn out too tight, which shows as an infeasible problem or a deviation at that bound, the scheduler solves again under a loose bound and logs an error [see `PR #2411 <https://www.github.com/FlexMeasures/flexmeasures/pull/2411>`_]
+
+**Sensor data**
+
+* Sensor data posted at another resolution than the sensor's is now recorded in the right amounts: kWh posted to a kW sensor is converted before it is repeated; on sensors with ``cell-method: sum`` (following the CF conventions), energy values are split when posted coarser and summed when posted finer; kW posted to a kWh sensor is converted per interval and summed (refused for sensors with another ``cell-method``); values posted with a horizon at a finer resolution are aggregated; and an unknown ``cell-method`` is refused [see `PR #2841 <https://www.github.com/FlexMeasures/flexmeasures/pull/2841>`_ and `PR #2928 <https://www.github.com/FlexMeasures/flexmeasures/pull/2928>`_]
+* Getting data of a sensor with a non-zero resolution at another resolution (``GET /api/v3_0/sensors/data`` or a chart data request, with ``resolution``) keeps the resampled slots at the edges of the window that overlap it, rather than only those wholly within it, and searching beliefs with a ``resolution`` no longer fails when only one end of the window is given [see `PR #2925 <https://www.github.com/FlexMeasures/flexmeasures/pull/2925>`_]
+* Reading daily sensor data through the API over a daylight saving time change no longer returns ``null`` for every day after the change; the response is now laid out on the sensor's calendar [see `PR #2907 <https://www.github.com/FlexMeasures/flexmeasures/pull/2907>`_]
+* Posting an annotation again with a prior and a different end no longer fails with a server error: with ``FLEXMEASURES_ALLOW_DATA_OVERWRITE`` on, it updates the end everywhere the annotation is shown (if you may annotate all of those places), and otherwise it is refused [see `PR #2877 <https://www.github.com/FlexMeasures/flexmeasures/pull/2877>`_ and `PR #3042 <https://www.github.com/FlexMeasures/flexmeasures/pull/3042>`_]
+
+**Reporting, forecasting and CLI**
+
+* ``flexmeasures add report --source`` names the source in an error when no reporter can be set up from it, rather than crashing [see `PR #2804 <https://www.github.com/FlexMeasures/flexmeasures/pull/2804>`_]
+* ``flexmeasures add forecasts --source`` refuses a source that stores no forecaster config, such as the source of a sum of forecasts, saying what it stores instead, rather than crashing [see `PR #2948 <https://www.github.com/FlexMeasures/flexmeasures/pull/2948>`_]
+* An ``AggregatorReporter`` input that sets a search criterion the reporter sets itself, such as ``event-starts-after``, ``prior`` or ``horizons-at-most``, is refused with a message saying what to set instead, rather than crashing [see `PR #2985 <https://www.github.com/FlexMeasures/flexmeasures/pull/2985>`_]
+* Correct the toy tutorial's data source IDs, so that the solar forecast is stored under the forecaster and the reports are computed by the ProfitOrLossReporter, rather than under or by whichever data source happens to have the ID the tutorial named [see `PR #2886 <https://www.github.com/FlexMeasures/flexmeasures/pull/2886>`_]
+
+**UI**
+
+* An asset whose graphs were never chosen shows two of its sensors as suggested graphs again, as it did before FlexMeasures v0.32, and the *Edit Graphs* dialogue starts from them, marked as suggested; removing every graph and saving now shows no graphs, rather than suggested ones, and "Use suggested graphs" in the dialogue goes back to them [see `PR #2953 <https://www.github.com/FlexMeasures/flexmeasures/pull/2953>`_]
+* KPI cards now say when some selected days have no results, and that their values use only the days with results [see `PR #2824 <https://www.github.com/FlexMeasures/flexmeasures/pull/2824>`_]
+* In the Charge Points chart, a Power flow by type graph now shows only the charge points power also when its title starts with a lowercase letter [see `PR #2803 <https://www.github.com/FlexMeasures/flexmeasures/pull/2803>`_]
+* An asset's properties page no longer suggests setting ``group`` to the parent asset when the asset's flex-model references that parent as its group already [see `PR #2959 <https://www.github.com/FlexMeasures/flexmeasures/pull/2959>`_]
+* Pages for recovering a password or entering a two-factor login code show each message once, rather than twice, such as "Instructions to reset your password have been sent to ..." [see `PR #3020 <https://www.github.com/FlexMeasures/flexmeasures/pull/3020>`_]
+
+
+v1.1.4 | December 14, 2026
+============================
+
+Bugfixes
+-----------
+* When requesting an API token, an access token sent along no longer counts as a signed-in session, so a user who logs in with a second factor cannot get a token with their password alone [see `GHSA-v959-v38h-wh9r <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-v959-v38h-wh9r>`_]
+* Require pandas below 3: timely-beliefs 5.0.0 no longer keeps pandas below 3, and on pandas 3 a schedule with a flex-config field given as time segments failed, as pandas 3 removed ``fillna(method=...)``; pandas 3 is supported from v1.2.0 on [see `PR #2955 <https://www.github.com/FlexMeasures/flexmeasures/pull/2955>`_]
+* A schedule that equals one computed earlier under the same flex config is saved again if a schedule from another flex config was saved in between, so that it is the one shown on the sensor page and returned by the sensor data endpoint (also for forecasts and reports under several configs); the docs now recommend sensor references for flex-model values that change over time, which keeps such schedules under one data source [see `PR #3018 <https://www.github.com/FlexMeasures/flexmeasures/pull/3018>`_]
+* Queue a report job for a reporter that takes no input, such as one that reads a site's devices from its flex-config: the job's ``input`` and ``output`` are validated with the reporter's own fields, instead of always needing at least one input, and a report job that has no sensor to read from or record on is refused, rather than failing with a server error or in the worker [see `PR #2972 <https://www.github.com/FlexMeasures/flexmeasures/pull/2972>`_]
+* Default a storage's ``soc-min`` to 0 again, as before v1.0.0: a flex-model without a ``soc-min`` behaves like ``soc-min: 0``, so a battery is no longer scheduled into a negative state of charge, and a ``soc-usage`` beyond what the stock holds is left out at the ``soc-delta-breach-price`` (or, with ``relax-soc-constraints`` off, makes the schedule infeasible); the toy battery now also sets ``soc-min`` explicitly [see `PR #2884 <https://www.github.com/FlexMeasures/flexmeasures/pull/2884>`_]
+* Future regressors from sensors that only ever record forecasts (no belief is ever realized by the sensor's knowledge horizon, e.g. weather forecasts) no longer drop out of the forecasting pipeline's training window entirely; the training window now falls back to the latest forecast per event where no realized belief exists; for market data such as day-ahead prices, set the sensor's knowledge horizon to the gate closure instead, under which prices recorded after it already count as realized (whatever their source, so a forecast recorded between gate closure and publication stands in until the published price is recorded) [see `PR #2373 <https://www.github.com/FlexMeasures/flexmeasures/pull/2373>`_]
+* Dict-typed CLI options such as ``flexmeasures add forecasts --model-params`` now parse their JSON (or Python-literal) argument instead of failing schema validation with "Not a valid mapping type"; an argument that parses to something other than a mapping is now reported as such by the option itself [see `PR #2373 <https://www.github.com/FlexMeasures/flexmeasures/pull/2373>`_]
+* Saving from the UI's flex-context editor no longer deletes the fields it does not edit, such as ``relax-constraints`` set through the API; in a commodity tab, such fields are now also shown as uneditable [see `PR #2892 <https://www.github.com/FlexMeasures/flexmeasures/pull/2892>`_]
+
+
+v1.0.4 | December 14, 2026
+============================
+
+Infrastructure / Support
+-------------------------
+* The ``latest`` tag of the FlexMeasures Docker image always points to the newest release, also when a patch release for an older version is published at the same time [see `PR #2895 <https://www.github.com/FlexMeasures/flexmeasures/pull/2895>`_]
+* The documentation builds again, and a second FlexMeasures app can be started in the same process: the task dashboard's admin guard is added only once [see `PR #2896 <https://www.github.com/FlexMeasures/flexmeasures/pull/2896>`_]
+
+Bugfixes
+-----------
+* When requesting an API token, an access token sent along no longer counts as a signed-in session, so a user who logs in with a second factor cannot get a token with their password alone [see `GHSA-v959-v38h-wh9r <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-v959-v38h-wh9r>`_]
+* Require pandas below 3: timely-beliefs 5.0.0 no longer keeps pandas below 3, and on pandas 3 a schedule with a flex-config field given as time segments failed, as pandas 3 removed ``fillna(method=...)``; pandas 3 is supported from v1.2.0 on [see `PR #2955 <https://www.github.com/FlexMeasures/flexmeasures/pull/2955>`_]
+* Default a storage's ``soc-min`` to 0 again, as before v1.0.0: a flex-model without a ``soc-min`` behaves like ``soc-min: 0``, so a battery is no longer scheduled into a negative state of charge, and a ``soc-usage`` beyond what the stock holds makes the schedule infeasible again; the toy battery now also sets ``soc-min`` explicitly [see `PR #2884 <https://www.github.com/FlexMeasures/flexmeasures/pull/2884>`_]
+
+
+v1.1.3 | November 29, 2026
+============================
+
+Infrastructure / Support
+-------------------------
 * The ``latest`` tag of the FlexMeasures Docker image always points to the newest release, also when a patch release for an older version is published at the same time [see `PR #2895 <https://www.github.com/FlexMeasures/flexmeasures/pull/2895>`_]
 
 Bugfixes
 -----------
-* Searching the annotations of a sensor, asset or organisation by source no longer fails [see `PR #2910 <https://www.github.com/FlexMeasures/flexmeasures/pull/2910>`_]
+* A ``soc-usage`` or ``soc-gain`` forecast that outruns what a device can deliver no longer makes the whole schedule fail: by default, the scheduler leaves the excess out as a last resort, at the new flex-context field ``soc-delta-breach-price``, and warns how much it left out [see `PR #2920 <https://www.github.com/FlexMeasures/flexmeasures/pull/2920>`_]
 * Saving beliefs that overlap stored ones in the hour that an autumn clock change repeats no longer fails with "Categorical categories must be unique" or keeps unchanged beliefs as new, when the new beliefs are in local time [see `PR #2869 <https://www.github.com/FlexMeasures/flexmeasures/pull/2869>`_]
 * Running a forecast no longer mutes all warnings for the rest of the process (for instance, in a worker); only warnings raised while fitting the model are muted [see `PR #2890 <https://www.github.com/FlexMeasures/flexmeasures/pull/2890>`_]
-* Saving from the UI's flex-context editor no longer deletes the fields it does not edit, such as ``relax-constraints`` set through the API; in a commodity tab, such fields are now also shown as uneditable [see `PR #2892 <https://www.github.com/FlexMeasures/flexmeasures/pull/2892>`_]
+* ``PandasReporter`` configurations may again use ``reindex_like`` and ``nearest``, which the allow-list of v1.1.2 refused, so automations running such configurations failed every run [see `PR #2917 <https://www.github.com/FlexMeasures/flexmeasures/pull/2917>`_]
+* Cleaning up an abandoned scheduling job no longer stops the worker [see `PR #2900 <https://www.github.com/FlexMeasures/flexmeasures/pull/2900>`_]
 
 
 v1.1.2 | November 23, 2026
@@ -385,7 +566,7 @@ Bugfixes
 * Saving several beliefs about the same event at once no longer drops a belief whose value changes back to an earlier one; ``flexmeasures edit resample-data`` lost such beliefs for good [see `PR #2687 <https://www.github.com/FlexMeasures/flexmeasures/pull/2687>`_]
 * Posting or uploading sensor data with a ``prior`` beyond the year 2262 is refused with an explanation, where it used to fail with a server error [see `PR #2735 <https://www.github.com/FlexMeasures/flexmeasures/pull/2735>`_]
 * ``GenericAsset.set_attribute`` and ``Sensor.set_attribute``, which plugins and scripts use, now create an attribute that does not exist yet, instead of silently ignoring it [see `PR #2649 <https://www.github.com/FlexMeasures/flexmeasures/pull/2649>`_]
-* A sensor reference in a flex-model or flex-context now refuses a key it does not take, naming the nearest key it does take, where it used to read past it, so that a source filter written in the singular (``source: 42`` rather than ``sources: [42]``) silently did not filter; a stored flex config carrying such a key starts failing, which is how it stops being ignored, and `Notation <https://flexmeasures.readthedocs.io/en/latest/api/notation.html>`_ sets out which spelling belongs where [see `PR #2656 <https://www.github.com/FlexMeasures/flexmeasures/pull/2656>`_]
+* A sensor reference in a flex-model or flex-context now refuses a key it does not take, naming the nearest key it does take, where it used to read past it, so that a source filter written in the singular (``source: 42`` rather than ``sources: [42]``) silently did not filter; a stored flex config carrying such a key starts failing, which is how it stops being ignored, and `Notation <https://flexmeasures.readthedocs.io/latest/api/notation.html>`_ sets out which spelling belongs where [see `PR #2656 <https://www.github.com/FlexMeasures/flexmeasures/pull/2656>`_]
 * Deleting a sensor now unsets it in the flex-model and flex-context references to it that carry a default, bounds or source filters, which used to keep pointing at the deleted sensor; until a new sensor is picked, schedules use the reference's default as a fixed value, or, without a default, ignore the field, so that an ancestor asset's value for it applies, and the UI marks such fields and lists them when you delete a sensor [see `PR #2726 <https://www.github.com/FlexMeasures/flexmeasures/pull/2726>`_, `PR #2767 <https://www.github.com/FlexMeasures/flexmeasures/pull/2767>`_ and `PR #2783 <https://www.github.com/FlexMeasures/flexmeasures/pull/2783>`_]
 
 **Reporting and forecasting**
@@ -425,7 +606,7 @@ Bugfixes
 * Show dates in the organisation audit log in the same local format as the asset and user audit logs, with the full date and time on hover [see `PR #2664 <https://www.github.com/FlexMeasures/flexmeasures/pull/2664>`_]
 * Organisation audit logs now show only changed fields with their previous and new values, and user role and active-status changes identify the affected user [see `PR #2522 <https://www.github.com/FlexMeasures/flexmeasures/pull/2522>`_]
 * Creating an organisation now records the action in its audit log, whether it is created in the UI, through the API or from the CLI [see `PR #2580 <https://www.github.com/FlexMeasures/flexmeasures/pull/2580>`_]
-* A chart row that combined a sensor with a fixed value from the flex-model or flex-context, such as ``soc-min``, drew the sensor's data with sloped lines between events, as if the sensor were instantaneous, instead of as steps [see `PR #2356 <https://www.github.com/FlexMeasures/flexmeasures/pull/2356>`_ and `issue #2253 <https://github.com/FlexMeasures/flexmeasures/issues/2253>`_]
+* A chart row that combined a sensor with a fixed value from the flex-model or flex-context, such as ``soc-min``, drew the sensor's data with sloped lines between events, as if the sensor were instantaneous, instead of as steps [see `PR #2356 <https://www.github.com/FlexMeasures/flexmeasures/pull/2356>`_]
 
 **Access and security**
 
@@ -537,7 +718,7 @@ New features
 * ``flexmeasures show data-sources`` now shows which organisation a data source belongs to, and can list the sensors holding data recorded by a given source [see `PR #2401 <https://www.github.com/FlexMeasures/flexmeasures/pull/2401>`_]
 * The flex-context can now define multiple commodities, each specifying their own prices and grid capacities [see `PR #1946 <https://www.github.com/FlexMeasures/flexmeasures/pull/1946>`_, `PR #2172 <https://www.github.com/FlexMeasures/flexmeasures/pull/2172>`_, `PR #2235 <https://www.github.com/FlexMeasures/flexmeasures/pull/2235>`_, `PR #2271 <https://www.github.com/FlexMeasures/flexmeasures/pull/2271>`_, `PR #2355 <https://www.github.com/FlexMeasures/flexmeasures/pull/2355>`_ and `PR #2380 <https://www.github.com/FlexMeasures/flexmeasures/pull/2380>`_]
 * Support multiple feeders to a shared storage [see `PR #2001 <https://www.github.com/FlexMeasures/flexmeasures/pull/2001>`_, `PR #2321 <https://www.github.com/FlexMeasures/flexmeasures/pull/2321>`_, `PR #2322 <https://www.github.com/FlexMeasures/flexmeasures/pull/2322>`_, `PR #2325 <https://www.github.com/FlexMeasures/flexmeasures/pull/2325>`_ and `PR #2431 <https://www.github.com/FlexMeasures/flexmeasures/pull/2431>`_]
-* Add support for intermediate power constraints on groups of devices, via a new ``group`` field in the storage flex-model [see `PR #2276 <https://www.github.com/FlexMeasures/flexmeasures/pull/2276>`_ and `issue #2092 <https://github.com/FlexMeasures/flexmeasures/issues/2092>`_]
+* Add support for intermediate power constraints on groups of devices, via a new ``group`` field in the storage flex-model [see `PR #2276 <https://www.github.com/FlexMeasures/flexmeasures/pull/2276>`_]
 * In the UI, asset and sensor charts now render with Apache ECharts (canvas) by default, for much faster drawing and interaction on dense time series, while staying visually and functionally equivalent to the previous Vega-Lite charts, which remain available as a fallback via a toggle [see `PR #2234 <https://www.github.com/FlexMeasures/flexmeasures/pull/2234>`_ and `PR #2399 <https://www.github.com/FlexMeasures/flexmeasures/pull/2399>`_]
 * The API is now rate-limited, with a generous default limit on all endpoints and a stricter limit on triggering schedules and forecasts (which only counts triggers we accepted). Limits are configurable, and can be set per organisation by putting its account on a plan, which hosts create with ``flexmeasures add plan`` and platform admins assign from the organisation's page in the UI; play servers are exempt, as they run simulations. See :ref:`plans-and-rate-limiting` [see `PR #2306 <https://www.github.com/FlexMeasures/flexmeasures/pull/2306>`_ and `PR #2407 <https://www.github.com/FlexMeasures/flexmeasures/pull/2407>`_]
 * New storage flex-model field ``operation-modes`` confines a device's power to one of several power bands, following the S2 standard's operation modes — for example, a device that is either off or running at one fixed power [see `PR #2278 <https://www.github.com/FlexMeasures/flexmeasures/pull/2278>`_]
@@ -570,7 +751,7 @@ New features
 * Breaking behaviour change: the built-in storage fallback scheduler has been retired, so an infeasible storage problem now fails with its failure reason instead of silently saving a fallback schedule; ``FLEXMEASURES_FALLBACK_REDIRECT`` is now only relevant for custom schedulers that define a fallback scheduler [see `PR #2252 <https://www.github.com/FlexMeasures/flexmeasures/pull/2252>`_]
 * Breaking behaviour change: the specific ``relax-soc-constraints`` and ``relax-site-capacity-constraints`` flags now follow the umbrella ``relax-constraints`` flag (which now defaults to true, see above) unless they are set explicitly, in which case they take precedence for their respective constraints, in either direction (previously, these flags were independent opt-ins defaulting to false); also fixed: explicitly set breach prices (including zero prices) are no longer overwritten with default breach prices when relaxation is enabled, and when only one breach price of the ``soc-minima``/``soc-maxima`` (or site capacity) pair is set explicitly, the other one still gets its default [see `PR #2252 <https://www.github.com/FlexMeasures/flexmeasures/pull/2252>`_]
 * New ``FLEXMEASURES_LP_SOLVER_OPTIONS`` config setting to pass solver options to the scheduling solver, validated against the installed HiGHS build so that unknown or unsupported options raise instead of being silently ignored [see `PR #2283 <https://www.github.com/FlexMeasures/flexmeasures/pull/2283>`_]
-* The ``group`` field now also accepts a ``{"asset": <id>}`` reference (in addition to ``{"sensor": <id>}``), allowing intermediate power constraints to be defined entirely from flex-models stored on the asset tree, with results saved via the group's ``consumption``/``production`` output sensors, without needing any flex-model in the scheduling trigger [see `issue #2092 <https://github.com/FlexMeasures/flexmeasures/issues/2092>`_]
+* The ``group`` field now also accepts a ``{"asset": <id>}`` reference (in addition to ``{"sensor": <id>}``), allowing intermediate power constraints to be defined entirely from flex-models stored on the asset tree, with results saved via the group's ``consumption``/``production`` output sensors, without needing any flex-model in the scheduling trigger [see `PR #2276 <https://www.github.com/FlexMeasures/flexmeasures/pull/2276>`_]
 * Flex-context commitments can be scoped to a subset of devices, via a new optional ``sensors`` list (any devices, possibly across electrical groups) or ``group`` reference (an electrical group's members); the commitment binds the net signed aggregate flow (consumption positive, production negative) of those devices — flexible and inflexible alike — as one commitment, instead of binding each device separately [see `PR #2295 <https://www.github.com/FlexMeasures/flexmeasures/pull/2295>`_]
 * Migrate the asset tree in the UI's Structure tab from Vega to ECharts, adding interactive pan/zoom navigation and refreshed node styling [see `PR #2025 <https://www.github.com/FlexMeasures/flexmeasures/pull/2025>`_ and `PR #2365 <https://www.github.com/FlexMeasures/flexmeasures/pull/2365>`_]
 
@@ -702,7 +883,7 @@ Infrastructure / Support
 Bugfixes
 -----------
 * Fix forecasting covariate assembly to retain the latest known value per regressor when regressors have different belief times for the same event [see `PR #2155 <https://www.github.com/FlexMeasures/flexmeasures/pull/2155>`_]
-* Fix ``StorageScheduler`` crash (``AttributeError: 'NoneType' object has no attribute 'event_resolution'``) when scheduling a site whose asset tree contains non-storage devices with only a ``power-capacity`` in their ``flex-model`` (no ``sensor`` key) [see `PR #2085 <https://github.com/FlexMeasures/flexmeasures/issues/2085>`_]
+* Fix ``StorageScheduler`` crash (``AttributeError: 'NoneType' object has no attribute 'event_resolution'``) when scheduling a site whose asset tree contains non-storage devices with only a ``power-capacity`` in their ``flex-model`` (no ``sensor`` key) [see `PR #2085 <https://www.github.com/FlexMeasures/flexmeasures/pull/2085>`_]
 * Fix DST transition handling by supporting both native Python ``datetime`` and pandas ``Timestamp`` objects in time series segment processing, preventing ``AttributeError`` when processing segments with differing UTC offsets [see `PR #2197 <https://github.com/FlexMeasures/flexmeasures/pull/2197>`_]
 * Fix forecasting regressor filtering to use only regressor beliefs known at the forecast ``belief_time`` [see `PR #2134 <https://www.github.com/FlexMeasures/flexmeasures/pull/2134>`_]
 * Make the sensor page forecast button train from available sensor history instead of the default 30-day window [see `PR #2187 <https://www.github.com/FlexMeasures/flexmeasures/pull/2187>`_]
@@ -1811,7 +1992,7 @@ v0.13.0 | May 1, 2023
 ============================
 
 .. warning:: Sunset notice for API versions 1.0, 1.1, 1.2, 1.3 and 2.0: after upgrading to ``flexmeasures==0.13``, users of these API versions may receive ``HTTP status 410 (Gone)`` responses.
-             See the `documentation for deprecation and sunset <https://flexmeasures.readthedocs.io/en/latest/api/introduction.html#deprecation-and-sunset>`_.
+             See the `documentation for deprecation and sunset <https://flexmeasures.readthedocs.io/latest/api/introduction.html#deprecation-and-sunset>`_.
              The relevant endpoints have been deprecated since ``flexmeasures==0.12``.
 
 .. warning:: The API endpoint (`[POST] /sensors/(id)/schedules/trigger <api/v3_0.html#post--api-v3_0-sensors-id-schedules-trigger>`_) to make new schedules sunsets the deprecated (since v0.12) storage flexibility parameters (they move to the ``flex-model`` parameter group), as well as the parameters describing other sensors (they move to ``flex-context``).
@@ -2185,7 +2366,7 @@ v0.6.0 | September 3, 2021
 
 .. warning:: The config setting ``FLEXMEASURES_LISTED_VIEWS`` has been renamed to ``FLEXMEASURES_MENU_LISTED_VIEWS``.
 
-.. warning:: Plugins now need to set their version on their module rather than on their blueprint. See the `documentation for writing plugins <https://flexmeasures.readthedocs.io/en/v0.6.0/dev/plugins.html>`_.
+.. warning:: Plugins now need to set their version on their module rather than on their blueprint. See the `documentation for writing plugins <https://flexmeasures.readthedocs.io/v0.6.0/dev/plugins.html>`_.
 
 New features
 ------------

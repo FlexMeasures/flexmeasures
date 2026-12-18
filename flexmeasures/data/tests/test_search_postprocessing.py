@@ -41,7 +41,7 @@ def naive_select_latest_version_and_belief_per_event(
 ) -> tb.BeliefsDataFrame:
     """Reference implementation, written per row rather than vectorised.
 
-    Per event, keep one belief per family of sources sharing a name, type and model,
+    Per event, keep one belief per family of sources sharing a name, type and model (a data generator's types counting as one),
     choosing the latest version, then the most recent belief, then a source missing no members, then the highest source id.
     Then, among those, choose the source the caller named first,
     again falling back on the most recent belief and then the highest source id.
@@ -60,7 +60,13 @@ def naive_select_latest_version_and_belief_per_event(
 
     per_family: dict = {}
     for i, (event_start, belief_time, source, _cp) in enumerate(bdf.index):
-        family = (event_start, source.name, source.type, source.model)
+        # a data generator's types do not split its family: one reporter saves as a forecast or as a report
+        kind = (
+            "generator"
+            if source.type in ("forecaster", "reporter", "scheduler")
+            else source.type
+        )
+        family = (event_start, source.name, kind, source.model)
         candidate = (
             Version(source.version or "0.0.0"),
             belief_time,
@@ -193,6 +199,62 @@ def test_versions_are_not_compared_between_families():
             ]
         )
         == 1.0
+    )
+
+
+def test_a_reporter_saving_under_several_types_is_one_family():
+    """An `AggregatorReporter` saves each event under the type of its inputs, so one reporter records as a forecaster and as a reporter.
+
+    Its complete aggregate (a forecast) replaces its partial one (a report) recorded with the same belief time,
+    whatever the ids, and whatever order a caller lists the two in.
+    Its versions are compared across the two types, too.
+    """
+    complete = DataSource(
+        id=1, name="FlexMeasures", model="AggregatorReporter", type="forecaster"
+    )
+    partial = DataSource(
+        id=2,
+        name="FlexMeasures",
+        model="AggregatorReporter",
+        type="reporter",
+        attributes={"data_generator": {"config": {"missing-members": [7]}}},
+    )
+    for complete_id, partial_id in ((1, 2), (2, 1)):
+        complete.id, partial.id = complete_id, partial_id
+        beliefs = [
+            (complete, "2024-12-31T00:00+00:00", 0.12),
+            (partial, "2024-12-31T00:00+00:00", 0.16),
+        ]
+        for preferred in (None, [complete, partial], [partial, complete]):
+            assert _chosen_value(beliefs, preferred_sources=preferred) == 0.12
+        # a more recent partial aggregate still wins, whatever order it is listed in
+        later_partial = [beliefs[0], (partial, "2024-12-31T06:00+00:00", 0.16)]
+        for preferred in (None, [complete, partial]):
+            assert _chosen_value(later_partial, preferred_sources=preferred) == 0.16
+
+    old = DataSource(
+        id=3,
+        name="FlexMeasures",
+        model="AggregatorReporter",
+        type="forecaster",
+        version="1.0.0",
+    )
+    new = DataSource(
+        id=4,
+        name="FlexMeasures",
+        model="AggregatorReporter",
+        type="reporter",
+        version="2.0.0",
+    )
+    assert (
+        _chosen_value(
+            [
+                (new, "2024-12-31T00:00+00:00", 2.0),
+                (old, "2024-12-31T06:00+00:00", 1.0),
+            ],
+            preferred_sources=[old, new],
+        )
+        == 2.0
     )
 
 

@@ -6,7 +6,10 @@ from flexmeasures.data.models.time_series import Sensor, TimedBelief
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.services.utils import get_or_create_model
 import timely_beliefs as tb
-from flexmeasures.data.models.planning.utils import get_series_from_quantity_or_sensor
+from flexmeasures.data.models.planning.utils import (
+    get_series_from_quantity_or_sensor,
+    initialize_index,
+)
 
 
 def test_get_series_from_quantity_or_sensor(
@@ -55,3 +58,18 @@ def test_get_series_from_quantity_or_sensor(
         unit="kW",
     )
     assert isinstance(result, pd.Series)
+
+
+def test_initialize_index_steps_by_calendar_days_across_dst():
+    """A daily index keeps to local midnights when DST ends, so the 26th of October lasts 25 hours."""
+    index = initialize_index(
+        pd.Timestamp("2025-10-25", tz="Europe/Amsterdam"),
+        pd.Timestamp("2025-10-29", tz="Europe/Amsterdam"),
+        timedelta(days=1),
+    )
+    assert list(index) == list(
+        pd.DatetimeIndex(
+            ["2025-10-25", "2025-10-26", "2025-10-27", "2025-10-28"],
+            tz="Europe/Amsterdam",
+        )
+    )

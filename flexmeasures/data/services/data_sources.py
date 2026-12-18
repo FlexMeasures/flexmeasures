@@ -116,7 +116,8 @@ def add_and_flush_source(source: DataSource, query) -> DataSource:
 
 
 # Keys holding a list of source IDs, such as the sources a sensor reference filters on.
-SOURCE_ID_LIST_KEYS = ("sources", "user_source_ids")
+# A reporter's input spells its user sources either way.
+SOURCE_ID_LIST_KEYS = ("sources", "user-source-ids", "user_source_ids")
 # The key holding a single source ID, next to a "sensor" key (as in reporter inputs).
 SOURCE_ID_KEY = "source"
 
@@ -277,8 +278,9 @@ def get_readable_source_account_ids() -> list[int] | None:
         return None  # all sources
     readable_ids = [current_user.account_id]
     if current_user.has_role(CONSULTANT_ROLE):
-        for client_account in current_user.account.consultancy_client_accounts:
-            readable_ids.append(client_account.id)
+        readable_ids.extend(
+            client.id for client in current_user.account.get_all_client_accounts()
+        )
     return readable_ids
 
 
