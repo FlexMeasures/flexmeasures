@@ -65,5 +65,7 @@ def test_the_solver_output_is_not_relogged_through_the_console_handler():
     assert solves.returncode == 0, output[-2000:]
     assert "solved" in solves.stdout
     assert "APP: APP:" not in output, output[:2000]
-    # Shown rather than dropped: the banner HiGHS prints once per solve reaches the console exactly that often.
-    assert output.count("Running HiGHS") == 5, output[:2000]
+    # Shown rather than dropped: the per-solve log reaches the console once per solve.
+    # Since HiGHS 1.16 the banner is printed only once per process, not once per solve.
+    assert output.count("Running HiGHS") == 1, output[:2000]
+    assert output.count("MIP has") == 5, output[:2000]
