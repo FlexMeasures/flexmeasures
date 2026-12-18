@@ -491,12 +491,22 @@ export function barsReachPastWindow(points, intervalMs, window) {
 // so an item that spans the view is kept, where a plain point would be dropped and take the stretch it starts with it.
 const SEGMENT_END_DIM = 3;
 
-// A line's data, each point carrying the x value of the point after it (see SEGMENT_END_DIM).
-// That keeps the point a line starts from when only its stretch reaches into view,
-// such as the start of a yearly event that began before the window, or the point just left of a zoomed-in view.
+// The x-dimension that holds the start of the line segment ending at a point, in the data of line series.
+const SEGMENT_START_DIM = 4;
+
+// A line's data, each point carrying the x values of the points after and before it (see SEGMENT_END_DIM and SEGMENT_START_DIM).
+// That keeps both points of a stretch that only reaches into view,
+// such as the start of a yearly event that began before the window, or the points just left and right of a zoomed-in view:
+// ECharts draws a line between kept points only, so a stretch needs both its ends to be drawn.
 // The belief horizon stays in the third slot (rounded step corners have none).
 export function withSegmentEnds(data) {
-  return data.map((p, k) => [p[0], p[1], p.length > 2 ? p[2] : null, k + 1 < data.length ? data[k + 1][0] : p[0]]);
+  return data.map((p, k) => [
+    p[0],
+    p[1],
+    p.length > 2 ? p[2] : null,
+    k + 1 < data.length ? data[k + 1][0] : p[0],
+    k > 0 ? data[k - 1][0] : p[0],
+  ]);
 }
 
 // A bar series drawn as a custom series, each bar spanning exactly the event it stands for, [start, start + interval).
@@ -2029,7 +2039,7 @@ function buildLineBarOption(elementId, groups, opts) {
           rounded = true;
           Object.assign(entry, {
             data: withSegmentEnds(roundedStepData(s.points, STEP_ROUND_FRACTION)),
-            encode: { x: [0, SEGMENT_END_DIM], y: 1 },
+            encode: { x: [0, SEGMENT_END_DIM, SEGMENT_START_DIM], y: 1 },
             smooth: 0.6, // arc the cut corners; straight runs stay straight (collinear)
             showSymbol: false,
             lineStyle: lineStyle,
@@ -2037,7 +2047,7 @@ function buildLineBarOption(elementId, groups, opts) {
         } else {
           Object.assign(entry, {
             data: withSegmentEnds(s.points),
-            encode: { x: [0, SEGMENT_END_DIM], y: 1 },
+            encode: { x: [0, SEGMENT_END_DIM, SEGMENT_START_DIM], y: 1 },
             ...(groupIsInstantaneous ? {} : { step: "end" }), // step-after for interval data
             showSymbol: false,
             sampling: "lttb", // downsample to the available pixels, preserving peaks

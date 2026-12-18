@@ -662,8 +662,8 @@ def test_only_events_reaching_past_the_window_draw_bars_over_their_events(assert
         eq("a yearly event starting before the window does not", barsReachPastWindow([[Date.UTC(2026, 0, 1), 1]], 366 * day, shownWindow), true);
         eq("nor does the last daily event of a window cut short", barsReachPastWindow([[start + 6.5 * day, 1]], day, shownWindow), true);
         eq("without a window, bars are drawn as before", barsReachPastWindow([[0, 1]], 366 * day, undefined), false);
-        eq("each point carries the x of the next, and the last its own",
-           withSegmentEnds([[1, 10, 0], [2, 20], [5, 30, 0]]), [[1, 10, 0, 2], [2, 20, null, 5], [5, 30, 0, 5]]);
+        eq("each point carries the x of the next and of the previous, and the last and first their own",
+           withSegmentEnds([[1, 10, 0], [2, 20], [5, 30, 0]]), [[1, 10, 0, 2, 1], [2, 20, null, 5, 1], [5, 30, 0, 5, 2]]);
         """)
 
 
@@ -755,6 +755,12 @@ def test_a_step_line_keeps_an_event_starting_before_the_window(
         await zoomTo(chart, Date.parse("2026-12-29T00:00:00Z"), Date.parse("2026-12-30T00:00:00Z"));
         check("zoomed into the middle of the first event, the line still crosses the view",
               shownStarts(chart, 0).includes("2026-01-01"), JSON.stringify(shownStarts(chart, 0)));
+        // ECharts draws a line only between points it keeps, so the point ending that stretch must stay too.
+        const kept = chart.getModel().getSeriesByIndex(0).getData();
+        const xs = [...Array(kept.count()).keys()].map((i) => kept.get(kept.mapDimension("x"), i));
+        check("and it is drawn from the left edge to the right edge",
+              xs.length >= 2 && Math.min(...xs) <= Date.parse("2026-12-29T00:00:00Z") && Math.max(...xs) >= Date.parse("2026-12-30T00:00:00Z"),
+              JSON.stringify(xs.map((x) => new Date(x).toISOString())));
         """
     )
 
