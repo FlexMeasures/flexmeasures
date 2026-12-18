@@ -262,6 +262,10 @@ docs = [
     "sphinx-tabs>=3.5.0",
     "sphinxcontrib-mermaid>=2.0",
     "sphinxcontrib-openapi>=0.8.4",
+    # mistune 3.4 refactored inline parsing, which makes sphinx-mdinclude (used by
+    # sphinxcontrib-openapi for :format: markdown) emit RST with unbalanced backticks
+    # from our OpenAPI descriptions, failing the ReadTheDocs build (fail_on_warning).
+    "mistune<3.4",
 ]
 
 visualize-data-model = [
