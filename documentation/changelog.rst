@@ -17,8 +17,10 @@ Bugfixes
 -----------
 
 
-v1.2.0 | December xx, 2026
+v1.2.0 | December 18, 2026
 ============================
+
+.. note:: Read more on these features on `the FlexMeasures blog <https://flexmeasures.io/v120-easier-access-to-power-user-features/>`_.
 
 .. warning:: Python 3.10 is no longer supported. Upgrade to Python 3.11 or newer (3.11 to 3.14 are supported) before upgrading FlexMeasures.
 
