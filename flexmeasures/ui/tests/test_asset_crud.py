@@ -332,6 +332,32 @@ def test_graphs_page_preserves_saved_y_axis_setting_in_editor(
     assert b'item["y-axis"] = graph["y-axis"];' in page.data
 
 
+def test_graphs_page_supports_description_in_editor(
+    db, client, setup_assets, as_admin
+):
+    """The graph editor preserves and supports editing a per-graph description."""
+    asset = setup_assets["wind-asset-1"]
+    asset.sensors_to_show = [
+        {
+            "title": "Power",
+            "description": "Average hourly power",
+            "plots": [{"sensor": asset.sensors[0].id}],
+        }
+    ]
+    db.session.commit()
+    page = client.get(
+        url_for("AssetCrudUI:graphs", id=asset.id),
+        follow_redirects=True,
+    )
+    assert page.status_code == 200
+    
+    assert b'"description": "Average hourly power"' in page.data
+    assert b'item["description"] = graph["description"];' in page.data
+    assert b"editDescription_${index}" in page.data
+    assert b"Description (optional)" in page.data
+    assert b"description: newDescription" in page.data
+    
+
 @pytest.mark.parametrize(
     "sensors_to_show, stored",
     [
@@ -358,6 +384,7 @@ def test_graphs_page_starts_editor_from_suggested_graphs_when_none_are_chosen(
     )
 
     assert page.status_code == 200
+
     assert f"const storedSensorsToShow = {stored};".encode() in page.data
     assert b"let graphsAreSuggested = storedSensorsToShow === null;" in page.data
     assert (
