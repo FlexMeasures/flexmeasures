@@ -181,6 +181,9 @@ class Config(object):
     FLEXMEASURES_MENU_LOGO_PATH: str = ""
     FLEXMEASURES_EXTRA_CSS_PATH: str = ""
     FLEXMEASURES_JSONEDITOR_THEME: str = "spectre"
+    FLEXMEASURES_ATTRIBUTE_NAMESPACES: list[str] = (
+        []
+    )  # attribute keys the UI shows as tables of their own, such as ["s2"]
     FLEXMEASURES_ROOT_VIEW: str | list[str | tuple[str, list[str]]] = []
     FLEXMEASURES_MENU_LISTED_VIEWS: list[str | tuple[str, list[str]]] = [
         "dashboard",

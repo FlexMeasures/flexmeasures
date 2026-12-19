@@ -331,6 +331,8 @@ In the same way, you can customize the siblings that are shown as drop-down for 
 For this, the attribute is named "breadcrumb_siblings" and follows the same syntax. One use case might be to set it to empty (``[]``).
 
 
+.. _attribute_namespaces:
+
 Keeping your attributes under a namespace of their own
 ---------------------------------------------------------
 
@@ -346,8 +348,10 @@ For example, a connector speaking S2 could keep a device's details like this:
         "power-ranges": [["0 kW", "0 kW"], ["0.8 kW", "2.5 kW"]],
     }
 
-The UI shows each attribute whose value is a mapping as a table of its own, headed by its name, on the asset, sensor and organisation pages.
-The other attributes share one table.
+The host lists the namespaces that its connectors write in the :ref:`FLEXMEASURES_ATTRIBUTE_NAMESPACES <attribute-namespaces-config>` setting,
+for example ``FLEXMEASURES_ATTRIBUTE_NAMESPACES = ["s2"]`` for the S2 connector in flexmeasures-client.
+On the asset, sensor and organisation pages, the UI shows each listed namespace as a table of its own, headed by its name.
+The other attributes share one table, where a mapping that is not a listed namespace (such as ``status_specs``) is shown as one row of JSON.
 
 .. note:: Secrets, such as a provider's tokens, do not belong in attributes. See :ref:`storing_connection_secrets`.
 

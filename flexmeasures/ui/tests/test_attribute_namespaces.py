@@ -1,5 +1,7 @@
 """
 Tests for showing attributes kept under a namespace, such as a connector's, as a table of their own.
+
+A key is a namespace if the FLEXMEASURES_ATTRIBUTE_NAMESPACES setting lists it and its value is a mapping.
 """
 
 from __future__ import annotations
@@ -73,7 +75,21 @@ def assert_attributes_are_grouped_by_namespace(response_data: bytes) -> None:
 
 
 @pytest.fixture
-def namespaced_asset(db, setup_assets):
+def declared_namespaces(app, monkeypatch):
+    """The host declares the namespaces its connectors write."""
+    monkeypatch.setitem(
+        app.config, "FLEXMEASURES_ATTRIBUTE_NAMESPACES", ["s2", "openadr3"]
+    )
+
+
+def render_attributes(app, attributes: dict, **kwargs) -> str:
+    with app.test_request_context():
+        macros = app.jinja_env.get_template("_macros.html").module
+        return str(macros.render_attributes(attributes, **kwargs))
+
+
+@pytest.fixture
+def namespaced_asset(db, setup_assets, declared_namespaces):
     user = find_user_by_email("flexmeasures-admin@seita.nl")
     asset = user.account.generic_assets[0]
     original_attributes = asset.attributes
@@ -118,24 +134,20 @@ def test_sensor_page_shows_each_namespace_as_a_table(
         db.session.commit()
 
 
-def test_attributes_without_namespaces_keep_one_table(app):
-    with app.test_request_context():
-        macros = app.jinja_env.get_template("_macros.html").module
-        html = str(macros.render_attributes({"a": 1, "b": "two"}))
+def test_attributes_without_namespaces_keep_one_table(app, declared_namespaces):
+    html = render_attributes(app, {"a": 1, "b": "two"})
     assert html.count("<table") == 1
     assert "data-namespace" not in html
     assert "two" in html
 
 
-def test_only_namespaces_leave_out_the_empty_first_table(app):
-    with app.test_request_context():
-        macros = app.jinja_env.get_template("_macros.html").module
-        html = str(macros.render_attributes({"s2": {"node-id": "n"}}))
+def test_only_namespaces_leave_out_the_empty_first_table(app, declared_namespaces):
+    html = render_attributes(app, {"s2": {"node-id": "n"}})
     assert html.count("<table") == 1
     assert 'data-namespace="s2"' in html
 
 
-def test_values_are_shown_as_json_people_can_read(app):
+def test_values_are_shown_as_json_people_can_read(app, declared_namespaces):
     with app.test_request_context():
         macros = app.jinja_env.get_template("_macros.html").module
         page = str(
@@ -158,3 +170,45 @@ def test_values_are_shown_as_json_people_can_read(app):
     # true and null as in JSON, as people edit attributes, both at the top and in a namespace.
     assert ">true<" in text and ">null<" in text
     assert ">True<" not in text and ">None<" not in text
+
+
+def test_a_declared_namespace_gets_a_table_of_its_own(app, monkeypatch):
+    monkeypatch.setitem(app.config, "FLEXMEASURES_ATTRIBUTE_NAMESPACES", ["s2"])
+    page = render_attributes(app, {"a": 1, "s2": {"node-id": "n"}})
+    assert page.count("<table") == 2
+    assert 'data-namespace="s2"' in page
+    assert ">s2</h5>" in page
+
+
+def test_status_specs_stays_one_row_of_json_in_the_first_table(
+    app, declared_namespaces
+):
+    """A core attribute holding a mapping, such as a sensor's status_specs, is not a namespace."""
+    status_specs = {"staleness_search": {}, "max_staleness": "P1D"}
+    page = render_attributes(
+        app, {"status_specs": status_specs, "s2": {"node-id": "n"}}
+    )
+    assert 'data-namespace="status_specs"' not in page
+    first_table = page[: page.index("data-namespace")]
+    assert "status_specs" in first_table
+    assert '{"staleness_search": {}, "max_staleness": "P1D"}' in html.unescape(
+        first_table
+    )
+
+
+def test_an_undeclared_mapping_stays_one_row_of_json(app, declared_namespaces):
+    """A mapping under a key that the host did not declare, such as an unknown connector's, stays in the first table."""
+    page = render_attributes(app, {"myconnector": {"setting": 1}})
+    assert page.count("<table") == 1
+    assert "data-namespace" not in page
+    assert ">myconnector<" in page
+    assert '{"setting": 1}' in html.unescape(page)
+
+
+def test_no_namespaces_by_default(app):
+    """Without FLEXMEASURES_ATTRIBUTE_NAMESPACES, every attribute shares one table, mappings included."""
+    assert app.config.get("FLEXMEASURES_ATTRIBUTE_NAMESPACES") == []
+    page = render_attributes(app, {"a": 1, "s2": {"node-id": "n"}})
+    assert page.count("<table") == 1
+    assert "data-namespace" not in page
+    assert '{"node-id": "n"}' in html.unescape(page)
