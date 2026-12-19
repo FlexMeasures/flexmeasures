@@ -4,6 +4,7 @@ Tests for showing attributes kept under a namespace, such as a connector's, as a
 
 from __future__ import annotations
 
+import html
 import re
 
 import pytest
@@ -59,7 +60,9 @@ def assert_attributes_are_grouped_by_namespace(response_data: bytes) -> None:
     assert b"ven-name" in openadr3_table and b"ven-1" in openadr3_table
 
     # A list is shown as JSON, not as a Python list.
-    assert b'[["0 kW", "0 kW"], ["0.8 kW", "2.5 kW"]]' in s2_table
+    assert '[["0 kW", "0 kW"], ["0.8 kW", "2.5 kW"]]' in html.unescape(
+        s2_table.decode()
+    )
     assert b"[['0 kW'" not in s2_table
 
     # The other attributes stay in the first table, without the namespaced ones.
@@ -128,3 +131,28 @@ def test_only_namespaces_leave_out_the_empty_first_table(app):
         html = str(macros.render_attributes({"s2": {"node-id": "n"}}))
     assert html.count("<table") == 1
     assert 'data-namespace="s2"' in html
+
+
+def test_values_are_shown_as_json_people_can_read(app):
+    with app.test_request_context():
+        macros = app.jinja_env.get_template("_macros.html").module
+        page = str(
+            macros.render_attributes(
+                {
+                    "is_producer": True,
+                    "s2": {
+                        "unit": "°C",
+                        "fallback": None,
+                        "models": ["Müller & Söhne <XL>"],
+                    },
+                }
+            )
+        )
+    text = html.unescape(page)
+    # Text keeps its accents and symbols, inside a list too, and is still escaped as HTML.
+    assert ">°C<" in text
+    assert '["Müller & Söhne <XL>"]' in text
+    assert "<XL>" not in page and "\\u00fc" not in page
+    # true and null as in JSON, as people edit attributes, both at the top and in a namespace.
+    assert ">true<" in text and ">null<" in text
+    assert ">True<" not in text and ">None<" not in text

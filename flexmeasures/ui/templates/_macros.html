@@ -181,13 +181,15 @@
 {% endmacro %}
 
 {#
-  Render an attribute's value: text and numbers as they are, lists and mappings as JSON.
+  Render an attribute's value: text as it is, anything else (numbers, true, null, lists and mappings) as JSON.
 #}
 {% macro render_attribute_value(value) %}
-{%- if value is mapping or (value is iterable and value is not string) -%}
-<span class="font-monospace">{{ value | tojson }}</span>
-{%- else -%}
+{%- if value is string -%}
 {{ value }}
+{%- elif value is mapping or value is iterable -%}
+<span class="font-monospace">{{ value | attribute_json }}</span>
+{%- else -%}
+{{ value | attribute_json }}
 {%- endif -%}
 {% endmacro %}
 
