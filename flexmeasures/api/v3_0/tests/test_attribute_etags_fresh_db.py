@@ -125,3 +125,22 @@ def test_patch_without_if_match_or_with_a_star_updates_as_before(
     )
     assert response.status_code == 200
     assert stored_attributes(fresh_db, kind, entity.id) == {"other": {"x": 1}}
+
+
+@pytest.mark.parametrize("kind", ["asset", "sensor"])
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_patch_with_the_weak_form_of_the_etag_updates(
+    client, setup_api_fresh_test_data, requesting_user, fresh_db, kind
+):
+    """A proxy that compresses responses sends the ETag on as W/"...": the weak form names the same attributes."""
+    entity = get_entity(fresh_db, kind)
+    etag = get(client, kind, entity.id).headers["ETag"]
+    response = patch_attributes(
+        client, kind, entity.id, {"s2": {"node-id": "n1"}}, if_match=f"W/{etag}"
+    )
+    assert response.status_code == 200
+    stale = patch_attributes(
+        client, kind, entity.id, {"other": {"x": 1}}, if_match=f"W/{etag}"
+    )
+    assert stale.status_code == 412
+    assert stored_attributes(fresh_db, kind, entity.id) == {"s2": {"node-id": "n1"}}
