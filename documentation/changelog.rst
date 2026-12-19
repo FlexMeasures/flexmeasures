@@ -9,7 +9,7 @@ v1.3.0 | January xx, 2027
 
 New features
 -------------
-* Clients can update an asset's or sensor's attributes without overwriting what another client changed meanwhile: ``GET`` and ``PATCH`` on an asset or sensor send an ``ETag``, and ``PATCH`` with that ETag in ``If-Match`` is refused with ``412`` if the attributes changed since [see `PR #3053 <https://www.github.com/FlexMeasures/flexmeasures/pull/3053>`_]
+* Clients can update an asset's or sensor's attributes without overwriting what another client changed meanwhile: ``GET`` and ``PATCH`` on an asset or sensor send an ``ETag``, and ``PATCH`` with that ETag in ``If-Match`` is refused with ``412`` if the attributes changed since (the new setting ``CORS_EXPOSE_HEADERS`` lets JavaScript on allowed cross-origins read that ETag) [see `PR #3053 <https://www.github.com/FlexMeasures/flexmeasures/pull/3053>`_]
 
 Infrastructure / Support
 -------------------------
