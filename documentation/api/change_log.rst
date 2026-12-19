@@ -10,8 +10,8 @@ v3.0-39 | January xx, 2027
 
 **Assets and sensors**
 
-- ``GET /api/v3_0/assets/<id>`` and ``GET /api/v3_0/sensors/<id>`` send an ``ETag`` header, which changes when the asset's or sensor's attributes change; ``PATCH`` on them sends the new one.
-- ``PATCH /api/v3_0/assets/<id>`` and ``PATCH /api/v3_0/sensors/<id>`` honour ``If-Match``: with an ETag that no longer matches the stored attributes, the update is refused with ``412`` (``PRECONDITION_FAILED``), so a client does not overwrite what another client changed meanwhile. It can then read the attributes again and retry. The ETag's weak form (``W/"…"``), which a proxy that compresses responses may send on, matches as well. Without ``If-Match`` (or with ``*``), ``PATCH`` works as before. [see `PR #3053 <https://www.github.com/FlexMeasures/flexmeasures/pull/3053>`_]
+- ``GET /api/v3_0/assets/<id>`` and ``GET /api/v3_0/sensors/<id>`` send an ``ETag`` header, which changes when the asset or sensor changes (anything that ``GET`` returns, its attributes included); ``PATCH`` on them sends the new one.
+- ``PATCH /api/v3_0/assets/<id>`` and ``PATCH /api/v3_0/sensors/<id>`` honour ``If-Match``: with an ETag that no longer matches the stored asset or sensor, the update is refused with ``412`` (``PRECONDITION_FAILED``), so a client does not overwrite what another client changed meanwhile. It can then read the asset or sensor again and retry. The ETag's weak form (``W/"…"``), which a proxy that compresses responses may send on, matches as well. Without ``If-Match`` (or with ``*``), ``PATCH`` works as before. [see `PR #3053 <https://www.github.com/FlexMeasures/flexmeasures/pull/3053>`_]
 
 
 v3.0-38 | December 18, 2026

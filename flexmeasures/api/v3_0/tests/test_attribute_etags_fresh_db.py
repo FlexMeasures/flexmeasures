@@ -1,5 +1,5 @@
 """
-Tests for updating an asset's or sensor's attributes with If-Match, so as not to overwrite what another client changed meanwhile.
+Tests for updating an asset or sensor with If-Match, so as not to overwrite what another client changed meanwhile.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from sqlalchemy import select
 
 from flexmeasures import Sensor
 from flexmeasures.data.models.generic_assets import GenericAsset
-from flexmeasures.api.common.utils.attribute_etags import attributes_etag
+from flexmeasures.api.common.utils.attribute_etags import json_etag
 from flexmeasures.api.tests.utils import AccountContext
 
 
@@ -49,13 +49,28 @@ def patch_attributes(
     )
 
 
-def test_attributes_etag_ignores_key_order():
-    assert attributes_etag({"a": 1, "s2": {"x": 1, "y": 2}}) == attributes_etag(
+def stored_name(fresh_db, kind: str, entity_id: int) -> str:
+    fresh_db.session.expire_all()
+    model = GenericAsset if kind == "asset" else Sensor
+    return fresh_db.session.get(model, entity_id).name
+
+
+def patch_fields(
+    client, kind: str, entity_id: int, fields: dict, if_match: str | None = None
+):
+    headers = {"If-Match": if_match} if if_match is not None else {}
+    return client.patch(
+        url_for(f"{ENDPOINTS[kind]}:patch", id=entity_id), json=fields, headers=headers
+    )
+
+
+def test_json_etag_ignores_key_order():
+    assert json_etag({"a": 1, "s2": {"x": 1, "y": 2}}) == json_etag(
         {"s2": {"y": 2, "x": 1}, "a": 1}
     )
-    assert attributes_etag({"a": 1}) != attributes_etag({"a": 2})
-    assert attributes_etag(None) == attributes_etag({})
-    assert attributes_etag({}).startswith('"') and attributes_etag({}).endswith('"')
+    assert json_etag({"a": 1}) != json_etag({"a": 2})
+    assert json_etag(None) == json_etag({})
+    assert json_etag({}).startswith('"') and json_etag({}).endswith('"')
 
 
 @pytest.mark.parametrize("kind", ["asset", "sensor"])
@@ -67,7 +82,8 @@ def test_get_sends_an_etag_that_changes_with_the_attributes(
     first = get(client, kind, entity.id)
     assert first.status_code == 200
     etag = first.headers.get("ETag")
-    assert etag == attributes_etag(stored_attributes(fresh_db, kind, entity.id))
+    # The ETag is of what GET returns (flask-json adds the status field to the body).
+    assert etag == json_etag({k: v for k, v in first.json.items() if k != "status"})
 
     patched = patch_attributes(client, kind, entity.id, {"s2": {"node-id": "n1"}})
     assert patched.status_code == 200
@@ -144,3 +160,27 @@ def test_patch_with_the_weak_form_of_the_etag_updates(
     )
     assert stale.status_code == 412
     assert stored_attributes(fresh_db, kind, entity.id) == {"s2": {"node-id": "n1"}}
+
+
+@pytest.mark.parametrize("kind", ["asset", "sensor"])
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_etag_covers_the_whole_resource(
+    client, setup_api_fresh_test_data, requesting_user, fresh_db, kind
+):
+    """Changing the name alone changes the ETag, so a name change with a stale If-Match gets a 412."""
+    entity = get_entity(fresh_db, kind)
+    etag_read_by_both = get(client, kind, entity.id).headers["ETag"]
+
+    renamed = patch_fields(
+        client, kind, entity.id, {"name": "renamed"}, if_match=etag_read_by_both
+    )
+    assert renamed.status_code == 200
+    assert renamed.headers["ETag"] != etag_read_by_both
+    assert get(client, kind, entity.id).headers["ETag"] == renamed.headers["ETag"]
+
+    stale = patch_fields(
+        client, kind, entity.id, {"name": "renamed again"}, if_match=etag_read_by_both
+    )
+    assert stale.status_code == 412
+    assert stale.json["status"] == "PRECONDITION_FAILED"
+    assert stored_name(fresh_db, kind, entity.id) == "renamed"

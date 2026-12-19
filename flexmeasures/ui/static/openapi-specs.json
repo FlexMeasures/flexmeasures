@@ -310,7 +310,7 @@
       },
       "get": {
         "summary": "Fetch a given sensor",
-        "description": "Fetch a given sensor by its ID.\n\nIts ETag header changes when the sensor's attributes change.\nSend it back in an If-Match header when you update the sensor's attributes, so that you do not overwrite what another client changed meanwhile.\n",
+        "description": "Fetch a given sensor by its ID.\n\nIts ETag header changes when the sensor changes (anything this endpoint returns, its attributes included).\nSend it back in an If-Match header when you update the sensor, so that you do not overwrite what another client changed meanwhile.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -331,7 +331,7 @@
             "description": "One Sensor",
             "headers": {
               "ETag": {
-                "description": "The ETag of the sensor's attributes. Send it back in If-Match on PATCH, so that the update is refused (412) if the attributes changed meanwhile.",
+                "description": "The ETag of the sensor, as GET returns it. Send it back in If-Match on PATCH, so that the update is refused (412) if the sensor changed meanwhile.",
                 "schema": {
                   "type": "string"
                 }
@@ -404,7 +404,7 @@
       },
       "patch": {
         "summary": "Update a sensor",
-        "description": "This endpoint updates the descriptive data of an existing sensor.\n\nAny subset of sensor fields can be sent.\nHowever, the following fields are not allowed to be updated:\n- id\n- generic_asset_id\n- entity_address\n\nOnly admin users have rights to update the sensor fields. Be aware that changing unit, event resolution and knowledge horizon should currently only be done on sensors without existing belief data (to avoid a serious mismatch), or if you really know what you are doing.\n\nSend the ETag from GET in an If-Match header to have the update refused (412) if the sensor's attributes changed since you read them.\nAttributes are replaced as a whole, so this keeps you from overwriting what another client changed meanwhile.\n",
+        "description": "This endpoint updates the descriptive data of an existing sensor.\n\nAny subset of sensor fields can be sent.\nHowever, the following fields are not allowed to be updated:\n- id\n- generic_asset_id\n- entity_address\n\nOnly admin users have rights to update the sensor fields. Be aware that changing unit, event resolution and knowledge horizon should currently only be done on sensors without existing belief data (to avoid a serious mismatch), or if you really know what you are doing.\n\nSend the ETag from GET in an If-Match header to have the update refused (412) if the sensor changed since you read it.\nAttributes are replaced as a whole, so this keeps you from overwriting what another client changed meanwhile.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -423,7 +423,7 @@
             "in": "header",
             "name": "If-Match",
             "required": false,
-            "description": "The ETag of the sensor's attributes, as read with GET. If they changed since, the update is refused with 412. Without it, the update is made regardless.",
+            "description": "The ETag of the sensor, as read with GET. If the sensor changed since, the update is refused with 412. Without it, the update is made regardless.",
             "schema": {
               "type": "string"
             }
@@ -452,7 +452,7 @@
             "description": "Updated Sensor",
             "headers": {
               "ETag": {
-                "description": "The ETag of the sensor's attributes. Send it back in If-Match on PATCH, so that the update is refused (412) if the attributes changed meanwhile.",
+                "description": "The ETag of the sensor, as GET returns it. Send it back in If-Match on PATCH, so that the update is refused (412) if the sensor changed meanwhile.",
                 "schema": {
                   "type": "string"
                 }
@@ -491,7 +491,7 @@
             "description": "INVALID_SENDER"
           },
           "412": {
-            "description": "PRECONDITION_FAILED (the sensor's attributes changed since the ETag sent in If-Match)"
+            "description": "PRECONDITION_FAILED (the sensor changed since the ETag sent in If-Match)"
           },
           "422": {
             "description": "UNPROCESSABLE_ENTITY"
@@ -3712,7 +3712,7 @@
       },
       "get": {
         "summary": "Fetch a given asset.",
-        "description": "This endpoint gets an asset.\n\nIts ETag header changes when the asset's attributes change.\nSend it back in an If-Match header when you update the asset's attributes, so that you do not overwrite what another client changed meanwhile.\n",
+        "description": "This endpoint gets an asset.\n\nIts ETag header changes when the asset changes (anything this endpoint returns, its attributes included).\nSend it back in an If-Match header when you update the asset, so that you do not overwrite what another client changed meanwhile.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -3734,7 +3734,7 @@
             "description": "PROCESSED",
             "headers": {
               "ETag": {
-                "description": "The ETag of the asset's attributes. Send it back in If-Match on PATCH, so that the update is refused (412) if the attributes changed meanwhile.",
+                "description": "The ETag of the asset, as GET returns it. Send it back in If-Match on PATCH, so that the update is refused (412) if the asset changed meanwhile.",
                 "schema": {
                   "type": "string"
                 }
@@ -3780,7 +3780,7 @@
       },
       "patch": {
         "summary": "Update an asset given its identifier.",
-        "description": "This endpoint sets data for an existing asset.\nAny subset of asset fields can be sent.\n\nThe following fields are not allowed to be updated:\n- id\n\nThe optional `account_id` field is deprecated. If supplied, it must match the asset's current account; it cannot change ownership.\n\nSend the ETag from GET in an If-Match header to have the update refused (412) if the asset's attributes changed since you read them.\nAttributes are replaced as a whole, so this keeps you from overwriting what another client changed meanwhile.\n",
+        "description": "This endpoint sets data for an existing asset.\nAny subset of asset fields can be sent.\n\nThe following fields are not allowed to be updated:\n- id\n\nThe optional `account_id` field is deprecated. If supplied, it must match the asset's current account; it cannot change ownership.\n\nSend the ETag from GET in an If-Match header to have the update refused (412) if the asset changed since you read it.\nAttributes are replaced as a whole, so this keeps you from overwriting what another client changed meanwhile.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -3800,7 +3800,7 @@
             "in": "header",
             "name": "If-Match",
             "required": false,
-            "description": "The ETag of the asset's attributes, as read with GET. If they changed since, the update is refused with 412. Without it, the update is made regardless.",
+            "description": "The ETag of the asset, as read with GET. If the asset changed since, the update is refused with 412. Without it, the update is made regardless.",
             "schema": {
               "type": "string"
             }
@@ -3829,7 +3829,7 @@
             "description": "PROCESSED",
             "headers": {
               "ETag": {
-                "description": "The ETag of the asset's attributes. Send it back in If-Match on PATCH, so that the update is refused (412) if the attributes changed meanwhile.",
+                "description": "The ETag of the asset, as GET returns it. Send it back in If-Match on PATCH, so that the update is refused (412) if the asset changed meanwhile.",
                 "schema": {
                   "type": "string"
                 }
@@ -3864,7 +3864,7 @@
             "description": "INVALID_SENDER"
           },
           "412": {
-            "description": "PRECONDITION_FAILED (the asset's attributes changed since the ETag sent in If-Match)"
+            "description": "PRECONDITION_FAILED (the asset changed since the ETag sent in If-Match)"
           },
           "422": {
             "description": "UNPROCESSABLE_ENTITY"

@@ -1117,8 +1117,8 @@ class AssetAPI(FlaskView):
           description: |
             This endpoint gets an asset.
 
-            Its ETag header changes when the asset's attributes change.
-            Send it back in an If-Match header when you update the asset's attributes, so that you do not overwrite what another client changed meanwhile.
+            Its ETag header changes when the asset changes (anything this endpoint returns, its attributes included).
+            Send it back in an If-Match header when you update the asset, so that you do not overwrite what another client changed meanwhile.
           security:
             - ApiKeyAuth: []
           parameters:
@@ -1132,7 +1132,7 @@ class AssetAPI(FlaskView):
               description: PROCESSED
               headers:
                 ETag:
-                  description: The ETag of the asset's attributes. Send it back in If-Match on PATCH, so that the update is refused (412) if the attributes changed meanwhile.
+                  description: The ETag of the asset, as GET returns it. Send it back in If-Match on PATCH, so that the update is refused (412) if the asset changed meanwhile.
                   schema:
                     type: string
               content:
@@ -1158,7 +1158,8 @@ class AssetAPI(FlaskView):
           tags:
             - Assets
         """
-        return asset_schema.dump(asset), 200, etag_header(asset)
+        body = asset_schema.dump(asset)
+        return body, 200, etag_header(body)
 
     @route("/<id>", methods=["PATCH"])
     @use_kwargs(
@@ -1186,7 +1187,7 @@ class AssetAPI(FlaskView):
 
             The optional `account_id` field is deprecated. If supplied, it must match the asset's current account; it cannot change ownership.
 
-            Send the ETag from GET in an If-Match header to have the update refused (412) if the asset's attributes changed since you read them.
+            Send the ETag from GET in an If-Match header to have the update refused (412) if the asset changed since you read it.
             Attributes are replaced as a whole, so this keeps you from overwriting what another client changed meanwhile.
           security:
             - ApiKeyAuth: []
@@ -1199,7 +1200,7 @@ class AssetAPI(FlaskView):
             - in: header
               name: If-Match
               required: false
-              description: The ETag of the asset's attributes, as read with GET. If they changed since, the update is refused with 412. Without it, the update is made regardless.
+              description: The ETag of the asset, as read with GET. If the asset changed since, the update is refused with 412. Without it, the update is made regardless.
               schema:
                 type: string
           requestBody:
@@ -1217,7 +1218,7 @@ class AssetAPI(FlaskView):
               description: PROCESSED
               headers:
                 ETag:
-                  description: The ETag of the asset's attributes. Send it back in If-Match on PATCH, so that the update is refused (412) if the attributes changed meanwhile.
+                  description: The ETag of the asset, as GET returns it. Send it back in If-Match on PATCH, so that the update is refused (412) if the asset changed meanwhile.
                   schema:
                     type: string
               content:
@@ -1240,7 +1241,7 @@ class AssetAPI(FlaskView):
             403:
               description: INVALID_SENDER
             412:
-              description: PRECONDITION_FAILED (the asset's attributes changed since the ETag sent in If-Match)
+              description: PRECONDITION_FAILED (the asset changed since the ETag sent in If-Match)
             422:
               description: UNPROCESSABLE_ENTITY
           tags:
@@ -1250,7 +1251,11 @@ class AssetAPI(FlaskView):
         asset_data = request.get_json()
         if not asset_data:
             return unprocessable_entity("No JSON data provided.")
-        if (stale := check_if_match(db_asset, "asset")) is not None:
+        if (
+            stale := check_if_match(
+                db_asset, "asset", lambda: AssetSchema().dump(db_asset)
+            )
+        ) is not None:
             return stale
         if {"flex_context", "flex_model"} & asset_data.keys():
             check_access(db_asset, "edit-flex-config")
@@ -1278,7 +1283,8 @@ class AssetAPI(FlaskView):
 
         db.session.add(db_asset)
         db.session.commit()
-        return AssetSchema().dump(db_asset), 200, etag_header(db_asset)
+        body = AssetSchema().dump(db_asset)
+        return body, 200, etag_header(body)
 
     @route("/<id>", methods=["DELETE"])
     @use_kwargs(

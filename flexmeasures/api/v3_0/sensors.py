@@ -2133,8 +2133,8 @@ class SensorAPI(FlaskView):
           description: |
             Fetch a given sensor by its ID.
 
-            Its ETag header changes when the sensor's attributes change.
-            Send it back in an If-Match header when you update the sensor's attributes, so that you do not overwrite what another client changed meanwhile.
+            Its ETag header changes when the sensor changes (anything this endpoint returns, its attributes included).
+            Send it back in an If-Match header when you update the sensor, so that you do not overwrite what another client changed meanwhile.
           security:
             - ApiKeyAuth: []
           parameters:
@@ -2147,7 +2147,7 @@ class SensorAPI(FlaskView):
               description: One Sensor
               headers:
                 ETag:
-                  description: The ETag of the sensor's attributes. Send it back in If-Match on PATCH, so that the update is refused (412) if the attributes changed meanwhile.
+                  description: The ETag of the sensor, as GET returns it. Send it back in If-Match on PATCH, so that the update is refused (412) if the sensor changed meanwhile.
                   schema:
                     type: string
               content:
@@ -2201,7 +2201,8 @@ class SensorAPI(FlaskView):
             - Sensors
         """
 
-        return sensor_schema.dump(sensor), 200, etag_header(sensor)
+        body = sensor_schema.dump(sensor)
+        return body, 200, etag_header(body)
 
     @route("", methods=["POST"])
     @use_args(sensor_schema)
@@ -2297,7 +2298,7 @@ class SensorAPI(FlaskView):
 
             Only admin users have rights to update the sensor fields. Be aware that changing unit, event resolution and knowledge horizon should currently only be done on sensors without existing belief data (to avoid a serious mismatch), or if you really know what you are doing.
 
-            Send the ETag from GET in an If-Match header to have the update refused (412) if the sensor's attributes changed since you read them.
+            Send the ETag from GET in an If-Match header to have the update refused (412) if the sensor changed since you read it.
             Attributes are replaced as a whole, so this keeps you from overwriting what another client changed meanwhile.
           security:
             - ApiKeyAuth: []
@@ -2309,7 +2310,7 @@ class SensorAPI(FlaskView):
             - in: header
               name: If-Match
               required: false
-              description: The ETag of the sensor's attributes, as read with GET. If they changed since, the update is refused with 412. Without it, the update is made regardless.
+              description: The ETag of the sensor, as read with GET. If the sensor changed since, the update is refused with 412. Without it, the update is made regardless.
               schema:
                 type: string
           requestBody:
@@ -2327,7 +2328,7 @@ class SensorAPI(FlaskView):
               description: Updated Sensor
               headers:
                 ETag:
-                  description: The ETag of the sensor's attributes. Send it back in If-Match on PATCH, so that the update is refused (412) if the attributes changed meanwhile.
+                  description: The ETag of the sensor, as GET returns it. Send it back in If-Match on PATCH, so that the update is refused (412) if the sensor changed meanwhile.
                   schema:
                     type: string
               content:
@@ -2352,13 +2353,17 @@ class SensorAPI(FlaskView):
             403:
               description: INVALID_SENDER
             412:
-              description: PRECONDITION_FAILED (the sensor's attributes changed since the ETag sent in If-Match)
+              description: PRECONDITION_FAILED (the sensor changed since the ETag sent in If-Match)
             422:
               description: UNPROCESSABLE_ENTITY
           tags:
             - Sensors
         """
-        if (stale := check_if_match(sensor, "sensor")) is not None:
+        if (
+            stale := check_if_match(
+                sensor, "sensor", lambda: sensor_schema.dump(sensor)
+            )
+        ) is not None:
             return stale
         audit_log_data = list()
         for k, v in sensor_data.items():
@@ -2374,7 +2379,8 @@ class SensorAPI(FlaskView):
             setattr(sensor, k, v)
         db.session.add(sensor)
         db.session.commit()
-        return sensor_schema.dump(sensor), 200, etag_header(sensor)
+        body = sensor_schema.dump(sensor)
+        return body, 200, etag_header(body)
 
     @route("/<id>", methods=["DELETE"])
     @use_kwargs({"sensor": SensorIdField(data_key="id")}, location="path")
