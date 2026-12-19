@@ -346,7 +346,7 @@ For example, a connector speaking S2 could keep a device's details like this:
         "power-ranges": [["0 kW", "0 kW"], ["0.8 kW", "2.5 kW"]],
     }
 
-The UI shows each attribute whose value is a mapping as a table of its own, headed by its name, on the asset and sensor pages.
+The UI shows each attribute whose value is a mapping as a table of its own, headed by its name, on the asset, sensor and organisation pages.
 The other attributes share one table.
 
 .. note:: Secrets, such as a provider's tokens, do not belong in attributes. See :ref:`storing_connection_secrets`.
