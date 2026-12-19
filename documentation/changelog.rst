@@ -24,6 +24,10 @@ Infrastructure / Support
 -------------------------
 * The toy tutorials and their scripts all take tomorrow's date in Amsterdam, so the release QA workflow no longer fails when started in the hour or two before midnight UTC [see `PR #3039 <https://www.github.com/FlexMeasures/flexmeasures/pull/3039>`_]
 
+Bugfixes
+-----------
+* The dynamic tariff and self-consumption report templates can combine sensor readings from different sources or belief times, and the daily self-consumption share only counts intervals with both a production and a consumption reading [see `PR #2983 <https://www.github.com/FlexMeasures/flexmeasures/pull/2983>`_]
+
 
 v1.2.0 | December 18, 2026
 ============================
