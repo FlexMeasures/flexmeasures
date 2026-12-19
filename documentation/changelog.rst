@@ -22,6 +22,7 @@ v1.2.1 | December xx, 2026
 
 Infrastructure / Support
 -------------------------
+* CI fetches the UI's third-party libraries before running the tests (cached between runs, and checked against their recorded SHA-256 hashes on every run), so the JavaScript tests that draw charts with ECharts run there instead of skipping themselves; one of them, which still left out the charge point chart names, is fixed [see `PR #3046 <https://www.github.com/FlexMeasures/flexmeasures/pull/3046>`_]
 * The toy tutorials and their scripts all take tomorrow's date in Amsterdam, so the release QA workflow no longer fails when started in the hour or two before midnight UTC [see `PR #3039 <https://www.github.com/FlexMeasures/flexmeasures/pull/3039>`_]
 
 
