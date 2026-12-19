@@ -1,0 +1,127 @@
+"""
+Tests for updating an asset's or sensor's attributes with If-Match, so as not to overwrite what another client changed meanwhile.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+from flask import url_for
+from sqlalchemy import select
+
+from flexmeasures import Sensor
+from flexmeasures.data.models.generic_assets import GenericAsset
+from flexmeasures.api.common.utils.attribute_etags import attributes_etag
+from flexmeasures.api.tests.utils import AccountContext
+
+
+def stored_attributes(fresh_db, kind: str, entity_id: int) -> dict:
+    fresh_db.session.expire_all()
+    model = GenericAsset if kind == "asset" else Sensor
+    return fresh_db.session.get(model, entity_id).attributes
+
+
+def get_entity(fresh_db, kind: str):
+    if kind == "asset":
+        with AccountContext("Test Supplier Account") as supplier:
+            return supplier.generic_assets[0]
+    return fresh_db.session.execute(
+        select(Sensor).filter_by(name="some gas sensor")
+    ).scalar_one()
+
+
+ENDPOINTS = {"asset": "AssetAPI", "sensor": "SensorAPI"}
+
+
+def get(client, kind: str, entity_id: int):
+    return client.get(url_for(f"{ENDPOINTS[kind]}:fetch_one", id=entity_id))
+
+
+def patch_attributes(
+    client, kind: str, entity_id: int, attributes: dict, if_match: str | None = None
+):
+    headers = {"If-Match": if_match} if if_match is not None else {}
+    return client.patch(
+        url_for(f"{ENDPOINTS[kind]}:patch", id=entity_id),
+        json={"attributes": json.dumps(attributes)},
+        headers=headers,
+    )
+
+
+def test_attributes_etag_ignores_key_order():
+    assert attributes_etag({"a": 1, "s2": {"x": 1, "y": 2}}) == attributes_etag(
+        {"s2": {"y": 2, "x": 1}, "a": 1}
+    )
+    assert attributes_etag({"a": 1}) != attributes_etag({"a": 2})
+    assert attributes_etag(None) == attributes_etag({})
+    assert attributes_etag({}).startswith('"') and attributes_etag({}).endswith('"')
+
+
+@pytest.mark.parametrize("kind", ["asset", "sensor"])
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_get_sends_an_etag_that_changes_with_the_attributes(
+    client, setup_api_fresh_test_data, requesting_user, fresh_db, kind
+):
+    entity = get_entity(fresh_db, kind)
+    first = get(client, kind, entity.id)
+    assert first.status_code == 200
+    etag = first.headers.get("ETag")
+    assert etag == attributes_etag(stored_attributes(fresh_db, kind, entity.id))
+
+    patched = patch_attributes(client, kind, entity.id, {"s2": {"node-id": "n1"}})
+    assert patched.status_code == 200
+    assert patched.headers.get("ETag") not in (None, etag)
+    assert get(client, kind, entity.id).headers.get("ETag") == patched.headers["ETag"]
+
+
+@pytest.mark.parametrize("kind", ["asset", "sensor"])
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_patch_with_a_matching_if_match_updates(
+    client, setup_api_fresh_test_data, requesting_user, fresh_db, kind
+):
+    entity = get_entity(fresh_db, kind)
+    etag = get(client, kind, entity.id).headers["ETag"]
+    response = patch_attributes(
+        client, kind, entity.id, {"s2": {"node-id": "n1"}}, if_match=etag
+    )
+    assert response.status_code == 200
+    assert stored_attributes(fresh_db, kind, entity.id) == {"s2": {"node-id": "n1"}}
+
+
+@pytest.mark.parametrize("kind", ["asset", "sensor"])
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_patch_with_a_stale_if_match_is_refused(
+    client, setup_api_fresh_test_data, requesting_user, fresh_db, kind
+):
+    """Two clients read the same attributes; the second to write gets a 412 rather than overwriting the first one's change."""
+    entity = get_entity(fresh_db, kind)
+    etag_read_by_both = get(client, kind, entity.id).headers["ETag"]
+
+    first = patch_attributes(
+        client, kind, entity.id, {"s2": {"node-id": "n1"}}, if_match=etag_read_by_both
+    )
+    assert first.status_code == 200
+
+    second = patch_attributes(
+        client, kind, entity.id, {"other": {"x": 1}}, if_match=etag_read_by_both
+    )
+    assert second.status_code == 412
+    assert second.json["status"] == "PRECONDITION_FAILED"
+    assert first.headers["ETag"] in second.json["message"]
+    assert stored_attributes(fresh_db, kind, entity.id) == {"s2": {"node-id": "n1"}}
+
+
+@pytest.mark.parametrize("kind", ["asset", "sensor"])
+@pytest.mark.parametrize("if_match", [None, "*"])
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_patch_without_if_match_or_with_a_star_updates_as_before(
+    client, setup_api_fresh_test_data, requesting_user, fresh_db, kind, if_match
+):
+    entity = get_entity(fresh_db, kind)
+    patch_attributes(client, kind, entity.id, {"s2": {"node-id": "n1"}})
+    response = patch_attributes(
+        client, kind, entity.id, {"other": {"x": 1}}, if_match=if_match
+    )
+    assert response.status_code == 200
+    assert stored_attributes(fresh_db, kind, entity.id) == {"other": {"x": 1}}
