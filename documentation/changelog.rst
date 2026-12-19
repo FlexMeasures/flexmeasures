@@ -16,6 +16,7 @@ Infrastructure / Support
 Bugfixes
 -----------
 
+* Editing a user with the ``admin`` role no longer sends a null role, which the API refused with a 422, and a refused edit now names the field the API objects to rather than showing ``[object Object]``; a user's own roles and active status are shown but cannot be edited, as the API already forbade [see `PR #3051 <https://www.github.com/FlexMeasures/flexmeasures/pull/3051>`_]
 
 v1.2.1 | December xx, 2026
 ============================

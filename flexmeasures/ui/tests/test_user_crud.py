@@ -1,11 +1,24 @@
-from flask import url_for
+import json
+import re
 
+from flask import url_for
+from sqlalchemy import select
+
+from flexmeasures.auth.policy import ADMIN_ROLE
+from flexmeasures.data.models.user import Role
 from flexmeasures.data.services.users import find_user_by_email
 
 """
 Testing if the UI crud views do auth checks and display answers.
 Actual logic is tested in the API tests.
 """
+
+
+def _opening_tag(html: str, element_id: str) -> str:
+    """The opening tag of the element with this ID, as the page rendered it."""
+    match = re.search(rf'<[a-zA-Z][^<>]*\bid="{element_id}"[^<>]*>', html)
+    assert match is not None, f"no element with ID {element_id}"
+    return match.group(0)
 
 
 def test_user_list(client, as_admin):
@@ -54,6 +67,43 @@ def test_user_role_editor_shows_role_descriptions(client, as_admin):
         for role in ("account-member", "account-admin", "consultant", "admin-reader")
     ]
     assert option_positions == sorted(option_positions)
+
+
+def test_user_editor_round_trips_roles_it_does_not_offer(client, as_admin, db):
+    """A role the picker does not offer, such as admin, keeps its ID for the form to submit, rather than becoming null."""
+    user = find_user_by_email("flexmeasures-admin@seita.nl")
+    html = client.get(url_for("UserCrudUI:get", id=user.id)).get_data(as_text=True)
+
+    role_ids = json.loads(
+        re.search(r"const roleIds = JSON\.parse\('(.*?)'\);", html).group(1)
+    )
+    assignable_roles = json.loads(
+        re.search(r"const assignableRoles = JSON\.parse\('(.*?)'\);", html).group(1)
+    )
+    admin_role = db.session.scalars(select(Role).filter_by(name=ADMIN_ROLE)).one()
+
+    assert role_ids[ADMIN_ROLE] == admin_role.id
+    assert ADMIN_ROLE not in assignable_roles
+    assert '<option value="admin">' not in html
+
+
+def test_user_editor_freezes_the_fields_one_may_not_edit_of_oneself(client, as_admin):
+    """One's own roles and active status cannot be edited through the API, so the form does not offer them."""
+    own = find_user_by_email("flexmeasures-admin@seita.nl")
+    html = client.get(url_for("UserCrudUI:get", id=own.id)).get_data(as_text=True)
+
+    assert "const canEditSecurityFields = false;" in html
+    for element_id in ("tagsInput", "addRoleBtn", "rolesHiddenInput", "active"):
+        assert "disabled" in _opening_tag(html, element_id), element_id
+    assert "You cannot change your own roles" in html
+    assert "You cannot change your own active status" in html
+
+    colleague = find_user_by_email("test_prosumer_user_2@seita.nl")
+    html = client.get(url_for("UserCrudUI:get", id=colleague.id)).get_data(as_text=True)
+
+    assert "const canEditSecurityFields = true;" in html
+    for element_id in ("tagsInput", "addRoleBtn", "rolesHiddenInput", "active"):
+        assert "disabled" not in _opening_tag(html, element_id), element_id
 
 
 def test_user_page_breadcrumb(client, as_admin, setup_accounts):
