@@ -197,12 +197,13 @@
   Render attributes as tables.
   An attribute whose value is a mapping is a namespace, such as the one a plugin or connector keeps its attributes under,
   and gets a table of its own, headed by its name.
-  The other attributes share the first table, which leaves out those ending in "_id".
+  The other attributes share the first table, which leaves out those ending in "_id", unless hide_ids is false.
   Parameters:
     attributes:  the attributes dict
     heading:     an optional heading above the first table
+    hide_ids:    whether the first table leaves out attributes ending in "_id" (the sensor page shows them)
 #}
-{% macro render_attributes(attributes, heading=None) %}
+{% macro render_attributes(attributes, heading=None, hide_ids=True) %}
 {% set items = (attributes or {}).items() | list %}
 {% set namespaces = items | selectattr(1, "mapping") | list %}
 {% set flat = items | rejectattr(1, "mapping") | list %}
@@ -217,7 +218,7 @@
   </thead>
   <tbody>
   {% for key, value in flat %}
-  {% if not key.endswith("_id") %}
+  {% if not (hide_ids and key.endswith("_id")) %}
       <tr>
           <td scope="row">{{ key }}</td>
           <td scope="row">{{ render_attribute_value(value) }}</td>

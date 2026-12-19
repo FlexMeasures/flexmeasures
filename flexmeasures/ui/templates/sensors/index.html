@@ -470,7 +470,7 @@ For the data, note the following:
                           </table>
                           {% if sensor.attributes %}
                               {% from "_macros.html" import render_attributes %}
-                              {{ render_attributes(sensor.attributes, heading="Attributes") }}
+                              {{ render_attributes(sensor.attributes, heading="Attributes", hide_ids=False) }}
                           {% endif %}
                           {% if feeding_automations %}
                               <h5 style="margin-top: 20px;">

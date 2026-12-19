@@ -111,6 +111,8 @@ def test_sensor_page_shows_each_namespace_as_a_table(
         )
         assert response.status_code == 200
         assert_attributes_are_grouped_by_namespace(response.data)
+        # The sensor page showed attributes ending in "_id" before, and still does.
+        assert b"market_id" in find_flat_attributes_table(response.data)
     finally:
         sensor.attributes = original_attributes
         db.session.commit()
