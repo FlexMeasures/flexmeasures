@@ -10,7 +10,7 @@ v3.0-39 | January xx, 2027
 
 **Users**
 
-- ``PATCH /api/v3_0/users/<id>`` and ``PATCH /api/v3_0/users/<id>/password-reset`` exempt site admins from the target user's role check, and no longer let installation-specific roles block consultants from changing another user's email address, active status or password; built-in roles are still checked for consultants. [see `PR #3048 <https://www.github.com/FlexMeasures/flexmeasures/pull/3048>`_]
+- ``PATCH /api/v3_0/users/<id>`` and ``PATCH /api/v3_0/users/<id>/password-reset`` exempt site admins from the target user's role check, and no longer let installation-specific roles block consultants from changing another user's email address, active status or password; built-in roles are still checked for consultants. [see `PR #3049 <https://www.github.com/FlexMeasures/flexmeasures/pull/3049>`_]
 
 v3.0-38 | December 18, 2026
 """"""""""""""""""""""""""""
