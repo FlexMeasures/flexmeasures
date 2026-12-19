@@ -24,7 +24,6 @@ from webargs.flaskparser import use_args, use_kwargs
 from sqlalchemy import delete, exists, select, or_
 
 from flexmeasures.api.common.responses import (
-    conflicting_annotation,
     request_accepted_for_processing,
     request_processed,
     unrecognized_event,
@@ -47,7 +46,10 @@ from flexmeasures.api.common.schemas.sensor_data import (  # noqa F401
 from flexmeasures.api.common.schemas.sensors import SensorId  # noqa F401
 from flexmeasures.api.common.schemas.users import AccountIdField
 from flexmeasures.api.common.rate_limiting import limit_triggers
-from flexmeasures.api.common.utils.api_utils import process_sensor_data_ingestion
+from flexmeasures.api.common.utils.api_utils import (
+    process_sensor_data_ingestion,
+    refuse_annotation_end_change,
+)
 from flexmeasures.api.v3_0.utils import use_legacy_job_responses
 from flexmeasures.data.services.utils import job_status_description
 from flexmeasures.api.common.utils.deprecation_utils import (
@@ -66,7 +68,6 @@ from flexmeasures.data import db
 from flexmeasures.data.models.annotations import (
     AccountAnnotationRelationship,
     Annotation,
-    AnnotationConflict,
     GenericAssetAnnotationRelationship,
     SensorAnnotationRelationship,
     get_or_create_annotation,
@@ -3170,8 +3171,12 @@ class SensorAPI(FlaskView):
             This endpoint creates a new :ref:`annotation <annotations>` on a sensor.
 
             Posting an annotation that already exists (same content, start, prior, type and source) returns it with status 200.
-            With a prior, a different end updates the end of the existing annotation,
-            unless it is also linked to other sensors, assets or organisations: then the request is refused with status 409.
+            With a prior, a different end changes the end of the existing annotation, if this server allows overwriting data (FLEXMEASURES_ALLOW_DATA_OVERWRITE).
+            Otherwise, the request is refused with status 409.
+            Without a prior, a different end creates a separate annotation.
+            An annotation is one event, shared by every organisation, asset and sensor it is linked to, so its new end shows on all of them.
+            Changing its end therefore needs permission to annotate each of them; otherwise, the request is refused with status 403 and nothing changes.
+            To keep separate events apart, give them a distinct content, for example by including the asset name.
 
           security:
             - ApiKeyAuth: []
@@ -3207,10 +3212,12 @@ class SensorAPI(FlaskView):
         """
 
         # Use get_or_create to handle duplicates gracefully
-        try:
-            annotation, is_new = get_or_create_annotation(annotation, annotated=sensor)
-        except AnnotationConflict as exc:
-            return conflicting_annotation(str(exc))
+        annotation, is_new = get_or_create_annotation(annotation)
+        if not is_new:
+            refusal = refuse_annotation_end_change(annotation, annotated=sensor)
+            if refusal is not None:
+                db.session.rollback()
+                return refusal
 
         # Link annotation to sensor
         if annotation not in sensor.annotations:
