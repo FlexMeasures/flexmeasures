@@ -473,8 +473,9 @@ def can_manage_user_with_roles(user, managed_user) -> bool:
 
     Used for changes that could hand over or lock out another user's account,
     such as their email address, their active status or a password reset.
-    For every role of the managed user, the managing user must either have that role themselves,
-    or be allowed to add and remove it (see can_modify_role).
+    Site admins may manage every user. For consultants, every built-in role of the managed user
+    must be held by the managing user or be modifiable by them (see can_modify_role);
+    custom roles are ignored. For other managing users, this applies to every role.
     So an account-admin cannot change the email address of an admin in their account,
     while an admin can manage another admin.
 
@@ -482,7 +483,11 @@ def can_manage_user_with_roles(user, managed_user) -> bool:
     :param managed_user: The user whose account would be changed.
     :return: True if the managing user may make such changes, False otherwise.
     """
+    if user.has_role(ADMIN_ROLE):
+        return True
     for role in managed_user.flexmeasures_roles:
+        if user.has_role(CONSULTANT_ROLE) and role.name not in ROLE_PERMISSION_GRANTS:
+            continue
         if user.has_role(role.name):
             continue
         if can_modify_role(user, [role], managed_user):
