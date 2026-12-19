@@ -9,9 +9,11 @@ v1.3.0 | January xx, 2027
 
 New features
 -------------
+* Charts show only the most recent version of each annotation, so a finding that grows, escalates or is resolved is shown once, as it stands now [see `PR #2910 <https://www.github.com/FlexMeasures/flexmeasures/pull/2910>`_]
 
 Infrastructure / Support
 -------------------------
+* Data generators, such as a reporter checking for gaps in sensor data, can return findings about sensors, which FlexMeasures saves as versions of annotations on them and resolves once a finding is gone; annotation searches take ``most_recent_beliefs_only`` to see only the latest versions [see `PR #2910 <https://www.github.com/FlexMeasures/flexmeasures/pull/2910>`_]
 
 Bugfixes
 -----------

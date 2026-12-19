@@ -17,7 +17,9 @@ from flexmeasures.data.services.automations import record_outcome_on_automation_
 from flexmeasures.data.services.generator_results import (
     check_generator_results,
     describe_generator,
+    is_annotation_result,
     outputs_of_job_result,
+    result_content,
     save_generator_results,
 )
 
@@ -26,8 +28,22 @@ if TYPE_CHECKING:
 
 
 def create_reporting_job(reporter: "Reporter", queue: str = "reporting") -> Job:
-    """Queue a job that computes a report and stores its results."""
+    """Queue a job that computes a report and stores its results.
+
+    A reporter that records annotations on sensors (its `annotated_sensors`) may name no output sensors,
+    in which case the job is listed under the sensors it annotates.
+    """
     parameters = reporter._parameters_schema.dump(reporter._parameters)
+    # A reporter that records annotations on sensors (its `annotated_sensors`) may name no output sensors:
+    # the job is then listed under the sensors it annotates, so the output is then not required.
+    annotated_sensor_ids = [
+        sensor.id for sensor in getattr(reporter, "annotated_sensors", [])
+    ]
+    checked_fields = (
+        ("input", "output")
+        if parameters.get("output") or not annotated_sensor_ids
+        else ("input",)
+    )
     # Validate the dataflow with the reporter's own input and output fields, which may relax the base schema's
     # (a reporter that finds its own input, say), and with the base schema's fields where the reporter's schema has none.
     # Only the fields are taken over, not the schema's own validators, which may need other parameters, such as start.
@@ -36,18 +52,19 @@ def create_reporting_job(reporter: "Reporter", queue: str = "reporting") -> Job:
     Schema.from_dict(
         {
             name: deepcopy(own_fields.get(name, base_fields[name]))
-            for name in ("input", "output")
+            for name in checked_fields
         }
     )().load(
-        {
-            field: parameters[field]
-            for field in ("input", "output")
-            if field in parameters
-        }
+        {field: parameters[field] for field in checked_fields if field in parameters}
     )
     # A reporter's own schema may leave the output out, when the reporter can find it elsewhere (the AggregatorReporter, from its device group, say).
     # So ask the reporter which sensors it records on, and refuse a report that records nowhere, before anything is stored or queued.
     output_sensor_ids = [sensor.id for sensor in reporter.output_sensors]
+    output_sensor_ids += [
+        sensor_id
+        for sensor_id in annotated_sensor_ids
+        if sensor_id not in output_sensor_ids
+    ]
     if not output_sensor_ids:
         raise ValidationError(
             {
@@ -114,8 +131,12 @@ def count_persistable_values(data) -> int:
 
     This does not account for valid values that ``save_to_db`` may skip because
     they are unchanged.
+    A list of findings (from a result of annotations) counts its findings.
     """
     from timely_beliefs import BeliefsSeries
+
+    if isinstance(data, list):
+        return len(data)
 
     if isinstance(data, BeliefsSeries):
         return int(data.notna().sum())
@@ -242,30 +263,7 @@ def run_report_job(data_source_id: int, parameters: dict) -> dict:
     )
     db.session.commit()
 
-    # Say both counts, as saving none of what was computed is not the same as computing nothing.
-    summary = ", ".join(
-        f"sensor {result['sensor_id']}: computed {result['n_computed']}, recorded {result['n_rows']}"
-        for result in saved
-    )
-    if any(result["n_rows"] for result in saved):
-        current_app.logger.info(
-            "Report by %s ran successfully, recording the values that were not yet on record (%s).",
-            source,
-            summary,
-        )
-    elif any(count_persistable_values(result["data"]) for result in results):
-        # Saving nothing is not the same as computing nothing: the values it computed were on record already, or NaN.
-        current_app.logger.info(
-            "Report by %s ran successfully, but recorded nothing new, as every value it computed was already on record or had no value (%s).",
-            source,
-            summary,
-        )
-    else:
-        current_app.logger.warning(
-            "Report by %s produced no persistable values (%s). This can happen when its inputs do not align on source and belief time.",
-            source,
-            summary,
-        )
+    log_report_outcome(source, results, saved)
 
     # The job's trigger says whether an automation created it, as it does for the guard above.
     # An automation deleted since the job was queued has no permitted set, and no next run to continue from.
@@ -281,3 +279,45 @@ def run_report_job(data_source_id: int, parameters: dict) -> dict:
         )
 
     return {"outputs": outputs_of_job_result(saved)}
+
+
+def log_report_outcome(source, results: list[dict], saved: list[dict]) -> None:
+    """Log what a report job computed and recorded.
+
+    A report of findings (results of the kind "annotations") that finds nothing ran as it should, so that is no warning.
+    """
+    if results and all(is_annotation_result(result) for result in results):
+        summary = ", ".join(
+            f"sensor {result['sensor_id']}: {result['n_computed']} finding(s), {result['n_rows']} version(s) recorded"
+            for result in saved
+        )
+        current_app.logger.info(
+            "Report by %s ran successfully, recording the findings that were new or changed (%s).",
+            source,
+            summary,
+        )
+        return
+    # Say both counts, as saving none of what was computed is not the same as computing nothing.
+    summary = ", ".join(
+        f"sensor {result['sensor_id']}: computed {result['n_computed']}, recorded {result['n_rows']}"
+        for result in saved
+    )
+    if any(result["n_rows"] for result in saved):
+        current_app.logger.info(
+            "Report by %s ran successfully, recording the values that were not yet on record (%s).",
+            source,
+            summary,
+        )
+    elif any(count_persistable_values(result_content(result)) for result in results):
+        # Saving nothing is not the same as computing nothing: the values it computed were on record already, or NaN.
+        current_app.logger.info(
+            "Report by %s ran successfully, but recorded nothing new, as every value it computed was already on record or had no value (%s).",
+            source,
+            summary,
+        )
+    else:
+        current_app.logger.warning(
+            "Report by %s produced no persistable values (%s). This can happen when its inputs do not align on source and belief time.",
+            source,
+            summary,
+        )

@@ -28,6 +28,7 @@ since v1.2.0 | December 18, 2026
 **Sensor data**
 
 * ``flexmeasures show beliefs`` labels the time axis of its plot in the timezone given with ``--timezone``, or else in that of the first sensor with data, instead of in UTC, so ``--timezone`` no longer warns when it is given without ``--to-file``.
+* ``flexmeasures add report`` can run a reporter that annotates its input sensors with findings (such as gaps in their data) instead of recording data, so it needs no output sensor, but then needs ``--start`` or ``--start-offset``. With ``--dry-run``, it prints the findings instead of saving them.
 
 **Tutorials**
 
