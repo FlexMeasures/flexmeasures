@@ -26,6 +26,9 @@ def handle_error(error, req, schema, *, error_status_code, error_headers):
         # Flatten custom location wrapper
         if isinstance(messages, dict) and "args_and_json" in messages:
             messages = messages["args_and_json"]
+        # Report errors in the JSON body under "json", whether or not the location loader also allows a namespace
+        if isinstance(messages, dict) and "json_unless_namespace" in messages:
+            messages = {"json": messages["json_unless_namespace"]}
 
         raise FMValidationError(message=messages)
 
@@ -122,6 +125,17 @@ def load_data(request, schema):
                 )
         newdata.update(json_params)
     return MultiDictProxy(newdata, schema)
+
+
+@parser.location_loader("json_unless_namespace")
+def load_json_unless_namespace(request: Request, schema):
+    """Load the JSON body, unless the request names a namespace of the attributes (``?namespace=s2``).
+
+    With a namespace, the body holds that namespace's new contents, which the endpoint reads itself.
+    """
+    if "namespace" in request.args:
+        return {}
+    return parser.load_json(request, schema)
 
 
 @parser.location_loader("combined_sensor_data_upload")

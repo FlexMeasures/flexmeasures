@@ -224,3 +224,154 @@ def test_attribute_changes_are_audited_per_namespace_in_full(
         assert [event for event in events if event.endswith(entry)], entry
     # The namespace that did not change after it was added is audited once, when it was added.
     assert len([event for event in events if "Updated attributes.steady" in event]) == 1
+
+
+def get_namespace(client, kind: str, entity_id: int, namespace: str):
+    return client.get(
+        url_for(f"{ENDPOINTS[kind]}:fetch_one", id=entity_id, namespace=namespace)
+    )
+
+
+def patch_namespace(
+    client,
+    kind: str,
+    entity_id: int,
+    namespace: str,
+    contents,
+    if_match: str | None = None,
+):
+    headers = {"If-Match": if_match} if if_match is not None else {}
+    return client.patch(
+        url_for(f"{ENDPOINTS[kind]}:patch", id=entity_id, namespace=namespace),
+        json=contents,
+        headers=headers,
+    )
+
+
+@pytest.mark.parametrize("kind", ["asset", "sensor"])
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_namespace_get_and_patch_touch_only_that_namespace(
+    client, setup_api_fresh_test_data, requesting_user, fresh_db, kind
+):
+    entity = get_entity(fresh_db, kind)
+    patch_attributes(client, kind, entity.id, {"other": {"x": 1}})
+    name = stored_name(fresh_db, kind, entity.id)
+
+    # A namespace that does not exist yet reads as {}, with its ETag, so a client can create it with If-Match.
+    missing = get_namespace(client, kind, entity.id, "s2")
+    assert missing.status_code == 200
+    assert missing.json == {}
+    assert missing.headers["ETag"] == json_etag({})
+
+    patched = patch_namespace(
+        client,
+        kind,
+        entity.id,
+        "s2",
+        {"node-id": "n1", "status": "on"},
+        if_match=missing.headers["ETag"],
+    )
+    assert patched.status_code == 200
+    assert patched.json == {"node-id": "n1", "status": "on"}
+    assert patched.headers["ETag"] == json_etag({"node-id": "n1", "status": "on"})
+    assert stored_attributes(fresh_db, kind, entity.id) == {
+        "other": {"x": 1},
+        "s2": {"node-id": "n1", "status": "on"},
+    }
+    assert stored_name(fresh_db, kind, entity.id) == name
+
+    read = get_namespace(client, kind, entity.id, "s2")
+    assert read.json == {"node-id": "n1", "status": "on"}
+    assert read.headers["ETag"] == patched.headers["ETag"]
+    assert [
+        event
+        for event in audit_events(fresh_db, kind, entity.id)
+        if "Updated attributes.s2, From: None, To: {" in event
+        and "'node-id': 'n1'" in event
+        and "'status': 'on'" in event
+    ]
+
+    # Without the parameter, GET returns the whole asset or sensor, as before.
+    whole = get(client, kind, entity.id)
+    assert whole.json["name"] == name
+    assert whole.headers["ETag"] != read.headers["ETag"]
+
+
+@pytest.mark.parametrize("kind", ["asset", "sensor"])
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_namespace_patch_with_a_stale_if_match_is_refused(
+    client, setup_api_fresh_test_data, requesting_user, fresh_db, kind
+):
+    entity = get_entity(fresh_db, kind)
+    etag_read_by_both = get_namespace(client, kind, entity.id, "s2").headers["ETag"]
+    first = patch_namespace(
+        client, kind, entity.id, "s2", {"node-id": "n1"}, if_match=etag_read_by_both
+    )
+    assert first.status_code == 200
+
+    second = patch_namespace(
+        client, kind, entity.id, "s2", {"node-id": "n2"}, if_match=etag_read_by_both
+    )
+    assert second.status_code == 412
+    assert second.json["status"] == "PRECONDITION_FAILED"
+    assert first.headers["ETag"] in second.json["message"]
+    assert stored_attributes(fresh_db, kind, entity.id)["s2"] == {"node-id": "n1"}
+
+
+@pytest.mark.parametrize("kind", ["asset", "sensor"])
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_namespace_writes_to_two_namespaces_both_land(
+    client, setup_api_fresh_test_data, requesting_user, fresh_db, kind
+):
+    """Two clients each read their own namespace, then both write: a change in another namespace does not make an ETag stale, and neither change is lost."""
+    entity = get_entity(fresh_db, kind)
+    s2_etag = get_namespace(client, kind, entity.id, "s2").headers["ETag"]
+    other_etag = get_namespace(client, kind, entity.id, "other").headers["ETag"]
+
+    s2 = patch_namespace(
+        client, kind, entity.id, "s2", {"node-id": "n1"}, if_match=s2_etag
+    )
+    other = patch_namespace(
+        client, kind, entity.id, "other", {"x": 1}, if_match=other_etag
+    )
+    assert (s2.status_code, other.status_code) == (200, 200)
+    attributes = stored_attributes(fresh_db, kind, entity.id)
+    assert attributes["s2"] == {"node-id": "n1"}
+    assert attributes["other"] == {"x": 1}
+
+    # The weak form of the namespace's ETag matches too.
+    weak = patch_namespace(
+        client,
+        kind,
+        entity.id,
+        "s2",
+        {"node-id": "n2"},
+        if_match=f"W/{s2.headers['ETag']}",
+    )
+    assert weak.status_code == 200
+
+
+@pytest.mark.parametrize("kind", ["asset", "sensor"])
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_namespace_must_be_named(
+    client, setup_api_fresh_test_data, requesting_user, fresh_db, kind
+):
+    entity = get_entity(fresh_db, kind)
+    assert get_namespace(client, kind, entity.id, "").status_code == 422
+    response = patch_namespace(client, kind, entity.id, " ", {"node-id": "n1"})
+    assert response.status_code == 422
+    assert " " not in stored_attributes(fresh_db, kind, entity.id)
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_supplier_user_4@seita.nl"], indirect=True
+)
+def test_namespace_patch_has_the_same_permission_checks(
+    client, setup_api_fresh_test_data, requesting_user, fresh_db
+):
+    """Only admins may update a sensor, with or without a namespace."""
+    entity = get_entity(fresh_db, "sensor")
+    before = stored_attributes(fresh_db, "sensor", entity.id)
+    response = patch_namespace(client, "sensor", entity.id, "s2", {"node-id": "n1"})
+    assert response.status_code == 403
+    assert stored_attributes(fresh_db, "sensor", entity.id) == before

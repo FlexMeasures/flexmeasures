@@ -12,7 +12,7 @@ v1.3.0 | January xx, 2027
 
 New features
 -------------
-* Clients can update an asset or sensor without overwriting what another client changed meanwhile: ``GET`` and ``PATCH`` on an asset or sensor send an ``ETag``, and ``PATCH`` with that ETag in ``If-Match`` is refused with ``412`` if the asset or sensor changed since (the new setting ``CORS_EXPOSE_HEADERS`` lets JavaScript on allowed cross-origins read that ETag); each change to an asset's or sensor's attributes is audited per namespace (top-level key, such as ``attributes.s2``), with its full old and new value [see `PR #3053 <https://www.github.com/FlexMeasures/flexmeasures/pull/3053>`_]
+* Clients can update an asset or sensor without overwriting what another client changed meanwhile: ``GET`` and ``PATCH`` on an asset or sensor send an ``ETag``, and ``PATCH`` with that ETag in ``If-Match`` is refused with ``412`` if the asset or sensor changed since (the new setting ``CORS_EXPOSE_HEADERS`` lets JavaScript on allowed cross-origins read that ETag); with ``?namespace=s2``, ``GET`` and ``PATCH`` work on one namespace of the attributes only, with an ETag of its own, so clients that each keep to their own namespace do not get in each other's way; each change to an asset's or sensor's attributes is audited per namespace (top-level key, such as ``attributes.s2``), with its full old and new value [see `PR #3053 <https://www.github.com/FlexMeasures/flexmeasures/pull/3053>`_]
 
 Infrastructure / Support
 -------------------------
