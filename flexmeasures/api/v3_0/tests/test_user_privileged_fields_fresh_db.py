@@ -1,5 +1,5 @@
 """
-Changing another user's email address, active status or password needs at least that user's privileges,
+Changing another user's email address, active status or password is restricted by the target user's roles,
 and an email change is announced to the previous address.
 """
 
@@ -7,8 +7,101 @@ import pytest
 from flask import url_for
 from sqlalchemy import select
 
+from flexmeasures.auth.policy import ACCOUNT_ADMIN_ROLE, ADMIN_ROLE
 from flexmeasures.data.models.audit_log import AuditLog
+from flexmeasures.data.models.user import Role
 from flexmeasures.data.services.users import find_user_by_email
+
+
+def _add_custom_role_to_client_user(fresh_db, requesting_user):
+    account_admin_role = fresh_db.session.execute(
+        select(Role).filter_by(name=ACCOUNT_ADMIN_ROLE)
+    ).scalar_one()
+    requesting_user.flexmeasures_roles.append(account_admin_role)
+    target = find_user_by_email("test_consultant_client@seita.nl")
+    target.flexmeasures_roles.extend(
+        [account_admin_role, Role(name="HA-FM-Integrator")]
+    )
+    fresh_db.session.commit()
+    return target
+
+
+@pytest.mark.parametrize(
+    "requesting_user",
+    ["test_consultant@seita.nl", "test_admin_user@seita.nl"],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "field, value", [("active", False), ("email", "new-address@seita.nl")]
+)
+def test_custom_roles_do_not_block_user_field_changes(
+    fresh_db, app, client, setup_roles_users_fresh_db, requesting_user, field, value
+):
+    target = _add_custom_role_to_client_user(fresh_db, requesting_user)
+
+    with app.mail.record_messages():
+        response = client.patch(
+            url_for("UserAPI:patch", id=target.id), json={field: value}
+        )
+
+    assert response.status_code == 200, response.json
+    assert response.json[field] == value
+
+
+@pytest.mark.parametrize(
+    "requesting_user",
+    ["test_consultant@seita.nl", "test_admin_user@seita.nl"],
+    indirect=True,
+)
+def test_custom_roles_do_not_block_password_reset(
+    fresh_db, app, client, setup_roles_users_fresh_db, requesting_user
+):
+    target = _add_custom_role_to_client_user(fresh_db, requesting_user)
+
+    with app.mail.record_messages() as outbox:
+        response = client.patch(url_for("UserAPI:reset_user_password", id=target.id))
+
+    assert response.status_code == 200, response.json
+    assert len(outbox) == 2
+
+
+@pytest.mark.parametrize("requesting_user", ["test_consultant@seita.nl"], indirect=True)
+def test_consultant_cannot_manage_user_with_more_privileged_builtin_role(
+    fresh_db, client, setup_roles_users_fresh_db, requesting_user
+):
+    target = _add_custom_role_to_client_user(fresh_db, requesting_user)
+    admin_role = fresh_db.session.execute(
+        select(Role).filter_by(name=ADMIN_ROLE)
+    ).scalar_one()
+    target.flexmeasures_roles.append(admin_role)
+    fresh_db.session.commit()
+
+    response = client.patch(
+        url_for("UserAPI:patch", id=target.id), json={"active": False}
+    )
+
+    assert response.status_code == 403, response.json
+    fresh_db.session.expire_all()
+    assert find_user_by_email("test_consultant_client@seita.nl").active is True
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user_2@seita.nl"], indirect=True
+)
+def test_custom_role_still_blocks_account_admin_without_consultant_role(
+    fresh_db, client, setup_roles_users_fresh_db, requesting_user
+):
+    target = find_user_by_email("test_prosumer_user@seita.nl")
+    target.flexmeasures_roles.append(Role(name="HA-FM-Integrator"))
+    fresh_db.session.commit()
+
+    response = client.patch(
+        url_for("UserAPI:patch", id=target.id), json={"active": False}
+    )
+
+    assert response.status_code == 403, response.json
+    fresh_db.session.expire_all()
+    assert find_user_by_email("test_prosumer_user@seita.nl").active is True
 
 
 @pytest.mark.parametrize(

@@ -422,8 +422,9 @@ class UserAPI(FlaskView):
             Any subset of user fields can be sent.
             If the user is not an (account-)admin, they can only edit a few of their own fields.
             User role updates require explicit permission for every role being added or removed, generally by a user with a higher access level than the role being updated. Unsupported, unknown, or otherwise unresolved roles are denied.
-            Changing another user's email address or active status requires having (or being allowed to add and remove) each of their roles,
-            so an account-admin cannot change these fields of an admin. When the email address changes, the previous address is notified.
+            Changing another user's email address or active status requires having (or being allowed to add and remove) each of their roles.
+            Site admins are exempt, and custom roles are ignored for consultants. An account-admin cannot change these fields of an admin.
+            When the email address changes, the previous address is notified.
 
             The following fields are not allowed to be updated at all:
             - id
@@ -575,6 +576,7 @@ class UserAPI(FlaskView):
 
             Users can reset their own passwords. Only admins can use this endpoint to reset passwords of other users.
             Resetting another user's password requires having (or being allowed to add and remove) each of their roles.
+            Site admins are exempt, and custom roles are ignored for consultants.
           parameters:
             - in: path
               name: id
