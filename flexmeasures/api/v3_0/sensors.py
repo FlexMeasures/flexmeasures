@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 from datetime import datetime, timedelta
 
+from flexmeasures.data.services.attribute_namespaces import attribute_namespace_changes
 from flexmeasures.data.services.sensors import (
     serialize_sensor_status_data,
 )
@@ -2366,14 +2367,27 @@ class SensorAPI(FlaskView):
         ) is not None:
             return stale
         audit_log_data = list()
+        attribute_changes = list()
         for k, v in sensor_data.items():
-            if getattr(sensor, k) != v:
-                audit_log_data.append(
-                    f"Field name: {k}, Old value: {getattr(sensor, k)}, New value: {v}"
-                )
-        audit_log_event = f"Updated sensor '{sensor.name}': {sensor.id}. Updated fields: {'; '.join(audit_log_data)}"
-
-        AssetAuditLog.add_record(sensor.generic_asset, audit_log_event)
+            if getattr(sensor, k) == v:
+                continue
+            if k == "attributes":
+                # One entry per namespace (top-level key) added, changed or removed, in full
+                attribute_changes = attribute_namespace_changes(sensor.attributes, v)
+                continue
+            audit_log_data.append(
+                f"Field name: {k}, Old value: {getattr(sensor, k)}, New value: {v}"
+            )
+        prefix = f"Updated sensor '{sensor.name}': {sensor.id}."
+        if audit_log_data or not attribute_changes:
+            AssetAuditLog.add_record(
+                sensor.generic_asset,
+                f"{prefix} Updated fields: {'; '.join(audit_log_data)}",
+            )
+        for change in attribute_changes:
+            AssetAuditLog.add_record(
+                sensor.generic_asset, f"{prefix} {change}", truncate=False
+            )
 
         for k, v in sensor_data.items():
             setattr(sensor, k, v)

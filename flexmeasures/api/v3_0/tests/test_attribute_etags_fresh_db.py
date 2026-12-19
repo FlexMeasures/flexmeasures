@@ -11,6 +11,7 @@ from flask import url_for
 from sqlalchemy import select
 
 from flexmeasures import Sensor
+from flexmeasures.data.models.audit_log import AssetAuditLog
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.api.common.utils.attribute_etags import json_etag
 from flexmeasures.api.tests.utils import AccountContext
@@ -184,3 +185,42 @@ def test_etag_covers_the_whole_resource(
     assert stale.status_code == 412
     assert stale.json["status"] == "PRECONDITION_FAILED"
     assert stored_name(fresh_db, kind, entity.id) == "renamed"
+
+
+def audit_events(fresh_db, kind: str, entity_id: int) -> list[str]:
+    fresh_db.session.expire_all()
+    model = GenericAsset if kind == "asset" else Sensor
+    entity = fresh_db.session.get(model, entity_id)
+    asset_id = entity.id if kind == "asset" else entity.generic_asset_id
+    return list(
+        fresh_db.session.scalars(
+            select(AssetAuditLog.event).filter_by(affected_asset_id=asset_id)
+        )
+    )
+
+
+@pytest.mark.parametrize("kind", ["asset", "sensor"])
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_attribute_changes_are_audited_per_namespace_in_full(
+    client, setup_api_fresh_test_data, requesting_user, fresh_db, kind
+):
+    """Adding, changing and removing a namespace each get an audit entry naming it, with the full old and new value."""
+    entity = get_entity(fresh_db, kind)
+    long_value = "x" * 1000  # longer than an audit entry used to hold
+    # Keys in the order in which the database (JSONB) keeps them, as they come back from it.
+    added = {"s2": {"long": long_value, "node-id": "n1"}, "steady": 1}
+    changed = {"s2": {"long": long_value, "node-id": "n2"}, "steady": 1}
+    removed = {"steady": 1}
+    for attributes in (added, changed, removed):
+        assert patch_attributes(client, kind, entity.id, attributes).status_code == 200
+
+    events = audit_events(fresh_db, kind, entity.id)
+    expected = [
+        f"Updated attributes.s2, From: None, To: {added['s2']}",
+        f"Updated attributes.s2, From: {added['s2']}, To: {changed['s2']}",
+        f"Updated attributes.s2, From: {changed['s2']}, To: None",
+    ]
+    for entry in expected:
+        assert [event for event in events if event.endswith(entry)], entry
+    # The namespace that did not change after it was added is audited once, when it was added.
+    assert len([event for event in events if "Updated attributes.steady" in event]) == 1

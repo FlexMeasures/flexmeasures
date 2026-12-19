@@ -17,6 +17,7 @@ from flexmeasures.data.models.annotations import (
 from flexmeasures.data.schemas.scheduling import DBFlexContextSchema
 from flexmeasures.data.schemas.scheduling.storage import DBStorageFlexModelSchema
 from flexmeasures.data.schemas.generic_assets import SensorsToShowSchema
+from flexmeasures.data.services.attribute_namespaces import attribute_namespace_changes
 from flexmeasures.data.services.group_membership_audit import (
     note_deletion as note_group_membership_deletion,
 )
@@ -838,6 +839,7 @@ def patch_asset(db_asset: GenericAsset, asset_data: dict) -> GenericAsset:
     Creates an audit log.
     """
     audit_log_data = list()
+    attribute_changes = list()
     _validate_updated_kpi_sensors(db_asset, asset_data)
     _validate_updated_parent_account(db_asset, asset_data)
 
@@ -852,12 +854,8 @@ def patch_asset(db_asset: GenericAsset, asset_data: dict) -> GenericAsset:
         if getattr(db_asset, k) == v:
             continue
         if k == "attributes":
-            current_attributes = getattr(db_asset, k)
-            for attr_key, attr_value in v.items():
-                if current_attributes.get(attr_key) != attr_value:
-                    audit_log_data.append(
-                        f"Updated Attr: {attr_key}, From: {current_attributes.get(attr_key)}, To: {attr_value}"
-                    )
+            # One entry per namespace (top-level key) added, changed or removed, in full
+            attribute_changes = attribute_namespace_changes(getattr(db_asset, k), v)
             continue
         if k in schema_map:
             # Validate the JSON field against the given schema
@@ -879,6 +877,8 @@ def patch_asset(db_asset: GenericAsset, asset_data: dict) -> GenericAsset:
     # Iterate over each field or attribute updates and create a separate audit log entry for each.
     for event in audit_log_data:
         AssetAuditLog.add_record(db_asset, event)
+    for event in attribute_changes:
+        AssetAuditLog.add_record(db_asset, event, truncate=False)
 
     for k, v in asset_data.items():
         if k == "external_id" and str(v).strip() == "":
