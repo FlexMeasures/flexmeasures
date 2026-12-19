@@ -953,6 +953,7 @@ def test_one_hover_marker_shows_while_moving_along_the_draft_values(
         const draftValues = [1, 2, 3, 4, 5, 6].map((h) => ({start: new Date(start + h * hour), end: new Date(start + (h + 1) * hour), value: 50}));
         renderFastChart(container.id, rows, {
             chartType: "line", groupSpec: [{title: "One", sensorIds: [1]}], timeWindow: {start, end: start + 8 * hour}, draftValues,
+            chargePointChart: CHARGE_POINT_CHART_NAMES,
         });
         const chart = echarts.getInstanceByDom(container);
         const draftIndex = chart.getOption().series.findIndex((s) => s.name === "Draft values");
@@ -974,7 +975,7 @@ def test_one_hover_marker_shows_while_moving_along_the_draft_values(
         eq("hovering a draft value shows its marker", markers(), 1);
         for (const hours of [1.8, 2.2, 3.2, 4.8, 5.2]) await moveTo(hours);
         eq("moving along the line keeps one marker", markers(), 1);
-    """)
+    """.replace("CHARGE_POINT_CHART_NAMES", json.dumps(CHARGE_POINT_CHART_NAMES)))
 
 
 def test_drawing_room_reaches_an_empty_plot(assert_js):
