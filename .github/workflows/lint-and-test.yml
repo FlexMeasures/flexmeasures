@@ -60,35 +60,10 @@ jobs:
           path: flexmeasures/ui/static/vendor
           key: vendor-${{ hashFiles('flexmeasures/ui/utils/vendor_assets.py') }}
 
-      - name: Fetch the UI's third-party libraries
-        # Only on a cache miss, so each test job does not download them from the CDNs again.
-        if: steps.vendor-cache.outputs.cache-hit != 'true'
+      - name: Fetch the UI's third-party libraries, and check them against their recorded hashes
+        # Also on a cache hit: the fetch checks each file it finds against its SHA-256 hash in vendor_assets.py and downloads only what is missing or does not match,
+        # so a cache hit costs no downloads, and the step fails if a download does not match its hash.
         run: uv run python -m flexmeasures.ui.utils.fetch_vendor_assets
-
-      - name: Check the UI's third-party libraries against their recorded hashes
-        # Also on a cache hit: missing_files() only checks that the files are there,
-        # so check each file's SHA-256 hash against vendor_assets.py, and fail on any mismatch or missing file.
-        run: |
-          uv run python - <<'EOF'
-          import sys
-          from flexmeasures.ui.utils.vendor_assets import VENDOR_LIBRARIES, _sha256, local_file
-
-          checked, problems = 0, []
-          for key, library in VENDOR_LIBRARIES.items():
-              hashes = dict(library.files)
-              hashes.update({path: sha256 for path, _, sha256 in library.licence_files()})
-              for path, sha256 in hashes.items():
-                  if sha256 is None:
-                      continue
-                  checked += 1
-                  target = local_file(key, path, VENDOR_LIBRARIES)
-                  if not target.is_file():
-                      problems.append(f"missing: {target}")
-                  elif _sha256(target.read_bytes()) != sha256:
-                      problems.append(f"hash mismatch: {target}")
-          print(f"Checked {checked} file(s) against their recorded SHA-256 hashes, {len(problems)} problem(s).")
-          sys.exit("\n".join(problems) or None)
-          EOF
 
       - name: Run all tests AND record coverage
         # NB the --ignore and -k "not ..." statements are not used to ignore test modules,
