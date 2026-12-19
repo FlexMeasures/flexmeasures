@@ -24,6 +24,10 @@ Infrastructure / Support
 -------------------------
 * The toy tutorials and their scripts all take tomorrow's date in Amsterdam, so the release QA workflow no longer fails when started in the hour or two before midnight UTC [see `PR #3039 <https://www.github.com/FlexMeasures/flexmeasures/pull/3039>`_]
 
+Bugfixes
+-----------
+* The dynamic tariff and self-consumption report templates can combine sensor readings from different sources or belief times, and the daily self-consumption share only counts intervals with both a production and a consumption reading [see `PR #2983 <https://www.github.com/FlexMeasures/flexmeasures/pull/2983>`_]
+
 
 v1.2.0 | December 18, 2026
 ============================
@@ -166,7 +170,6 @@ Bugfixes
 * In the Charge Points chart, a Power flow by type graph now shows only the charge points power also when its title starts with a lowercase letter [see `PR #2803 <https://www.github.com/FlexMeasures/flexmeasures/pull/2803>`_]
 * An asset's properties page no longer suggests setting ``group`` to the parent asset when the asset's flex-model references that parent as its group already [see `PR #2959 <https://www.github.com/FlexMeasures/flexmeasures/pull/2959>`_]
 * Pages for recovering a password or entering a two-factor login code show each message once, rather than twice, such as "Instructions to reset your password have been sent to ..." [see `PR #3020 <https://www.github.com/FlexMeasures/flexmeasures/pull/3020>`_]
-* The dynamic tariff and self-consumption report templates can combine sensor readings from different sources or belief times, and the daily self-consumption share only counts intervals with both a production and a consumption reading [see `PR #2983 <https://www.github.com/FlexMeasures/flexmeasures/pull/2983>`_]
 
 
 v1.1.4 | December 14, 2026
