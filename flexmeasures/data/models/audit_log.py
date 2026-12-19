@@ -5,7 +5,7 @@ from collections.abc import Mapping
 
 from flask_security import current_user
 from flask_security.core import AnonymousUser
-from sqlalchemy import DateTime, Column, Integer, String, Text, ForeignKey, select
+from sqlalchemy import DateTime, Column, Integer, String, ForeignKey, select
 
 from flexmeasures.auth.policy import AuthModelMixin, CONSULTANT_ROLE, ACCOUNT_ADMIN_ROLE
 from flexmeasures.data import db
@@ -232,7 +232,7 @@ class AssetAuditLog(db.Model, AuthModelMixin):
     __tablename__ = "asset_audit_log"
     id = Column(Integer, primary_key=True)
     event_datetime = Column(DateTime())
-    event = Column(Text)
+    event = Column(String(500))
     active_user_name = Column(String(255))
     active_user_id = Column(
         "active_user_id", Integer(), ForeignKey("fm_user.id", ondelete="SET NULL")
@@ -294,20 +294,19 @@ class AssetAuditLog(db.Model, AuthModelMixin):
         cls,
         asset: GenericAsset | Sensor,
         event: str,
-        truncate: bool = True,
     ) -> None:
         """Add audit log record about asset related crud actions.
 
-        :param asset:    asset or sensor object
-        :param event:    event to log
-        :param truncate: whether to shorten an event of over 500 characters (with ellipses in the middle);
-                         changes to attributes are logged in full.
+        :param asset: asset or sensor object
+        :param event: event to log
         """
         current_user_id, current_user_name = get_current_user_id_name()
 
         audit_log = AssetAuditLog(
             event_datetime=server_now(),
-            event=truncate_string(event, 500) if truncate else event,
+            event=truncate_string(
+                event, 500
+            ),  # we truncate the event string if it exceeds 500 characters by adding ellipses in the middle
             active_user_id=current_user_id,
             active_user_name=current_user_name,
             affected_asset_id=asset.id,

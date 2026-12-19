@@ -11,7 +11,7 @@ from flask import url_for
 from sqlalchemy import select
 
 from flexmeasures import Sensor
-from flexmeasures.data.models.audit_log import AssetAuditLog
+from flexmeasures.data.models.audit_log import AssetAuditLog, truncate_string
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.api.common.utils.attribute_etags import json_etag
 from flexmeasures.api.tests.utils import AccountContext
@@ -201,12 +201,16 @@ def audit_events(fresh_db, kind: str, entity_id: int) -> list[str]:
 
 @pytest.mark.parametrize("kind", ["asset", "sensor"])
 @pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
-def test_attribute_changes_are_audited_per_namespace_in_full(
+def test_attribute_changes_are_audited_per_namespace(
     client, setup_api_fresh_test_data, requesting_user, fresh_db, kind
 ):
-    """Adding, changing and removing a namespace each get an audit entry naming it, with the full old and new value."""
+    """Adding, changing and removing a namespace each get an audit entry naming it, with its old and new value.
+
+    An entry of over 500 characters is shortened in the middle, as any asset audit log entry is.
+    """
     entity = get_entity(fresh_db, kind)
-    long_value = "x" * 1000  # longer than an audit entry used to hold
+    prefix = "" if kind == "asset" else f"Updated sensor '{entity.name}': {entity.id}. "
+    long_value = "x" * 1000  # longer than an audit entry holds
     # Keys in the order in which the database (JSONB) keeps them, as they come back from it.
     added = {"s2": {"long": long_value, "node-id": "n1"}, "steady": 1}
     changed = {"s2": {"long": long_value, "node-id": "n2"}, "steady": 1}
@@ -221,7 +225,10 @@ def test_attribute_changes_are_audited_per_namespace_in_full(
         f"Updated attributes.s2, From: {changed['s2']}, To: None",
     ]
     for entry in expected:
-        assert [event for event in events if event.endswith(entry)], entry
+        assert len(prefix + entry) > 500
+        shortened = truncate_string(prefix + entry, 500)
+        assert " ... " in shortened and len(shortened) <= 500
+        assert shortened in events, entry
     # The namespace that did not change after it was added is audited once, when it was added.
     assert len([event for event in events if "Updated attributes.steady" in event]) == 1
 

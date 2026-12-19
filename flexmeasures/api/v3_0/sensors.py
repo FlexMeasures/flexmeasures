@@ -785,7 +785,7 @@ def _only_sensors_in_fitting_units(
 
 
 def update_sensor(sensor: Sensor, sensor_data: dict):
-    """Set the sensor's new field values, auditing each change (changes to its attributes per namespace, in full).
+    """Set the sensor's new field values, auditing each change (changes to its attributes per namespace).
 
     Does not commit the session.
     """
@@ -795,7 +795,7 @@ def update_sensor(sensor: Sensor, sensor_data: dict):
         if getattr(sensor, k) == v:
             continue
         if k == "attributes":
-            # One entry per namespace (top-level key) added, changed or removed, in full
+            # One entry per namespace (top-level key) added, changed or removed
             attribute_changes = attribute_namespace_changes(sensor.attributes, v)
             continue
         audit_log_data.append(
@@ -808,9 +808,7 @@ def update_sensor(sensor: Sensor, sensor_data: dict):
             f"{prefix} Updated fields: {'; '.join(audit_log_data)}",
         )
     for change in attribute_changes:
-        AssetAuditLog.add_record(
-            sensor.generic_asset, f"{prefix} {change}", truncate=False
-        )
+        AssetAuditLog.add_record(sensor.generic_asset, f"{prefix} {change}")
 
     for k, v in sensor_data.items():
         setattr(sensor, k, v)

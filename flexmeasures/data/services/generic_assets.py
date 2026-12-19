@@ -854,7 +854,7 @@ def patch_asset(db_asset: GenericAsset, asset_data: dict) -> GenericAsset:
         if getattr(db_asset, k) == v:
             continue
         if k == "attributes":
-            # One entry per namespace (top-level key) added, changed or removed, in full
+            # One entry per namespace (top-level key) added, changed or removed
             attribute_changes = attribute_namespace_changes(getattr(db_asset, k), v)
             continue
         if k in schema_map:
@@ -878,7 +878,7 @@ def patch_asset(db_asset: GenericAsset, asset_data: dict) -> GenericAsset:
     for event in audit_log_data:
         AssetAuditLog.add_record(db_asset, event)
     for event in attribute_changes:
-        AssetAuditLog.add_record(db_asset, event, truncate=False)
+        AssetAuditLog.add_record(db_asset, event)
 
     for k, v in asset_data.items():
         if k == "external_id" and str(v).strip() == "":

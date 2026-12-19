@@ -63,7 +63,7 @@ A top-level key of the attributes can act as a namespace, grouping the details o
 Through the API, a client can read and update one namespace alone, with the ``namespace`` parameter of ``GET`` and ``PATCH`` on ``/api/v3_0/assets/<id>`` and ``/api/v3_0/sensors/<id>`` (e.g. ``?namespace=s2``).
 Its ETag then covers only that namespace, so clients that each keep to their own namespace do not get in each other's way.
 
-Every change to the attributes is recorded in the asset's audit log in full, per namespace (e.g. ``attributes.s2``), with its old and new value.
+Every change to the attributes is recorded in the asset's audit log, per namespace (e.g. ``attributes.s2``), with its old and new value (an entry of over 500 characters is shortened in the middle).
 So attributes are meant for fairly steady details and settings.
 Values that change often (such as a state of charge or a status that changes many times a day) belong in sensors, as time series data.
 

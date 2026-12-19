@@ -13,7 +13,8 @@ def attribute_namespace_changes(old: dict | None, new: dict | None) -> list[str]
     """Describe each namespace that was added, changed or removed, with its full old and new value.
 
     A namespace that was added reads ``From: None``, one that was removed reads ``To: None``.
-    The values are never shortened.
+    The values are not shortened here,
+    but the audit log keeps at most 500 characters of an entry (cutting out the middle, see ``AssetAuditLog.add_record``).
 
     :param old: The attributes before the change.
     :param new: The attributes after the change.
