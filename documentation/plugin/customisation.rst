@@ -349,7 +349,7 @@ For example, a connector speaking S2 could keep a device's details like this:
     }
 
 The host lists the namespaces that its connectors write in the :ref:`FLEXMEASURES_ATTRIBUTE_NAMESPACES <attribute-namespaces-config>` setting,
-for example ``FLEXMEASURES_ATTRIBUTE_NAMESPACES = ["s2"]`` for the S2 connector in flexmeasures-client.
+for example ``FLEXMEASURES_ATTRIBUTE_NAMESPACES = ["s2"]`` for a connector that keeps its details under ``s2``.
 On the asset, sensor and organisation pages, the UI shows each listed namespace as a table of its own, headed by its name.
 The other attributes share one table, where a mapping that is not a listed namespace (such as ``status_specs``) is shown as one row of JSON.
 
