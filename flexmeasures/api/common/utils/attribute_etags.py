@@ -85,11 +85,25 @@ def check_if_match(
 
 
 def requested_namespace() -> tuple[str | None, ResponseTuple | None]:
-    """Return the request's ``namespace`` query parameter (None without it), or a 422 response if it is empty."""
+    """Return the request's ``namespace`` query parameter (None without it), or a 422 response if it is empty.
+
+    The 422 names the parameter under ``query``, as a query parameter that fails validation is reported elsewhere in the API.
+    """
     namespace = request.args.get("namespace")
     if namespace is not None and not namespace.strip():
-        return None, unprocessable_entity(
-            "The namespace parameter must name a top-level key of the attributes, such as s2."
+        return None, (
+            dict(
+                result="Rejected",
+                status="UNPROCESSABLE_ENTITY",
+                message=dict(
+                    query=dict(
+                        namespace=[
+                            "Must name a top-level key of the attributes, such as s2."
+                        ]
+                    )
+                ),
+            ),
+            422,
         )
     return namespace, None
 

@@ -364,9 +364,12 @@ def test_namespace_must_be_named(
     client, setup_api_fresh_test_data, requesting_user, fresh_db, kind
 ):
     entity = get_entity(fresh_db, kind)
-    assert get_namespace(client, kind, entity.id, "").status_code == 422
+    empty = get_namespace(client, kind, entity.id, "")
+    assert empty.status_code == 422
+    assert "namespace" in empty.json["message"]["query"]
     response = patch_namespace(client, kind, entity.id, " ", {"node-id": "n1"})
     assert response.status_code == 422
+    assert "namespace" in response.json["message"]["query"]
     assert " " not in stored_attributes(fresh_db, kind, entity.id)
 
 
