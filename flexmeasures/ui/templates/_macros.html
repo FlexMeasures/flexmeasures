@@ -573,9 +573,16 @@
     .then(function (r) { return r.json(); })
     .then(function (resp) {
       if (resp.id !== undefined) {
-        showToast("Attributes saved successfully!", "success");
+        /* Reload, so the page's attribute tables show what was saved;
+           the toast waits in session storage for the reloaded page (see base.html). */
+        try {
+          sessionStorage.setItem("flexmeasures-toast-after-redirect", "Attributes saved successfully!");
+        } catch (e) {
+          showToast("Attributes saved successfully!", "success");
+        }
         bootstrap.Modal.getInstance(document.getElementById(_modalId)).hide();
         _startval = data;
+        window.location.reload();
       } else {
         var msg =
           (resp.message && resp.message.json &&

@@ -16,6 +16,7 @@ Infrastructure / Support
 
 Bugfixes
 -----------
+* After saving attributes in the attributes editor, the asset, sensor and organisation pages reload, so they show the saved attributes rather than the ones from before [see `PR #3048 <https://www.github.com/FlexMeasures/flexmeasures/pull/3048>`_]
 
 
 v1.2.1 | December xx, 2026
