@@ -331,6 +331,27 @@ In the same way, you can customize the siblings that are shown as drop-down for 
 For this, the attribute is named "breadcrumb_siblings" and follows the same syntax. One use case might be to set it to empty (``[]``).
 
 
+Keeping your attributes under a namespace of their own
+---------------------------------------------------------
+
+A plugin or connector that stores its own details on assets or sensors, such as a device's identifier in another system, best keeps them under one attribute named after it.
+That keeps them apart from attributes that FlexMeasures, users and other plugins set, and makes it clear who wrote them.
+For example, a connector speaking S2 could keep a device's details like this:
+
+.. code-block:: python
+
+    my_asset.attributes["s2"] = {
+        "node-id": "e3b0c442",
+        "manufacturer": "Acme",
+        "power-ranges": [["0 kW", "0 kW"], ["0.8 kW", "2.5 kW"]],
+    }
+
+The UI shows each attribute whose value is a mapping as a table of its own, headed by its name, on the asset and sensor pages.
+The other attributes share one table.
+
+.. note:: Secrets, such as a provider's tokens, do not belong in attributes. See :ref:`storing_connection_secrets`.
+
+
 Creating your own template assets (for scaling setups)
 -----------------------------------------------------------
 
