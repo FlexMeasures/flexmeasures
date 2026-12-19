@@ -9,6 +9,7 @@ v1.3.0 | January xx, 2027
 
 New features
 -------------
+* The asset, sensor and organisation pages show each attribute whose value is a mapping, such as the details a plugin or connector keeps under a namespace of its own, as a table of its own, and show lists as JSON [see `PR #3048 <https://www.github.com/FlexMeasures/flexmeasures/pull/3048>`_]
 
 Infrastructure / Support
 -------------------------
