@@ -16,6 +16,7 @@ Infrastructure / Support
 
 Bugfixes
 -----------
+* The API refuses attributes of an asset, sensor or organisation that are not a JSON object (such as a list) with a message saying so, rather than failing with a server error [see `PR #XXXX <https://www.github.com/FlexMeasures/flexmeasures/pull/XXXX>`_]
 
 
 v1.2.1 | December xx, 2026

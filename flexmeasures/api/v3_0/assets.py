@@ -1231,6 +1231,10 @@ class AssetAPI(FlaskView):
         asset_data = request.get_json()
         if not asset_data:
             return unprocessable_entity("No JSON data provided.")
+        if not isinstance(asset_data, dict):
+            return unprocessable_entity(
+                'The request body must be a JSON object, such as {"name": "my asset"}.'
+            )
         if {"flex_context", "flex_model"} & asset_data.keys():
             check_access(db_asset, "edit-flex-config")
 
