@@ -16,6 +16,7 @@ Infrastructure / Support
 
 Bugfixes
 -----------
+* Site admins can manage users with installation-specific roles, and such roles no longer block consultants from changing a user's email address, active status or password; built-in role privileges are still checked for consultants [see `PR #3049 <https://www.github.com/FlexMeasures/flexmeasures/pull/3049>`_]
 
 
 v1.2.1 | December xx, 2026
