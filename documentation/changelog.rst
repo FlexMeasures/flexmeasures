@@ -9,6 +9,7 @@ v1.3.0 | January xx, 2027
 
 New features
 -------------
+* A schedule whose devices react to deviations first refreshes the near term of the forecasts of the site's inflexible devices with the latest measurements, holding the measured level and fading it into the forecast on record within the hour, whatever recorded that forecast, on the sensors of the site's own organisation, so that a schedule triggered again starts from where the site is [see `PR #2960 <https://www.github.com/FlexMeasures/flexmeasures/pull/2960>`_]
 
 Infrastructure / Support
 -------------------------
