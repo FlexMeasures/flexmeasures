@@ -630,3 +630,45 @@ def test_an_earlier_nowcast_does_not_override_a_forecast_recorded_since(
     assert load_seen_by(battery, later, 8) == pytest.approx(
         NOWCAST_INTO_POSTED + [POSTED_FORECAST] * 4
     )
+
+
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_the_latest_nowcast_fills_a_gap_the_client_never_filled(
+    app, fresh_db, site_with_battery_and_load, requesting_user
+):
+    """Where no forecast is on record, the next schedule reads the latest nowcast's fill at the measured level, not nothing.
+
+    The client's forecast ends an hour after the first schedule, and the client never posts for the hour after.
+    A quarter of an hour on, the site reschedules: its nowcast fills that hour again, and only that nowcast overrides the source filter.
+    """
+    site, battery, load, client_source, meter = (
+        site_with_battery_and_load[key]
+        for key in ("site", "battery", "load", "client", "meter")
+    )
+    for belief in (
+        fresh_db.session.query(TimedBelief).filter_by(source=client_source).all()
+    ):
+        if belief.event_start >= PRIOR + timedelta(hours=1):
+            fresh_db.session.delete(belief)
+    fresh_db.session.commit()
+    reference = {"sensor": load.id, "sources": [client_source.id]}
+    later = PRIOR + timedelta(minutes=15)
+    with app.test_client() as client:
+        run_schedule(app, client, site, trigger_message(battery, reference))
+        fresh_db.session.add(
+            TimedBelief(
+                sensor=load,
+                source=meter,
+                event_start=PRIOR,
+                belief_time=later,
+                event_value=MEASURED,
+            )
+        )
+        fresh_db.session.commit()
+        message = trigger_message(battery, reference)
+        message["start"] = message["prior"] = later.isoformat()
+        run_schedule(app, client, site, message)
+    # From 11:00 to 12:00, the latest nowcast holds the measured level.
+    assert load_seen_by(battery, PRIOR + timedelta(hours=1), 4) == pytest.approx(
+        [MEASURED] * 4
+    )
