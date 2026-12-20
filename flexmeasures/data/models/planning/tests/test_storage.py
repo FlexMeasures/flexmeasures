@@ -2888,6 +2888,75 @@ def test_multi_device_validation_survives_stockless_device(add_battery_assets, d
         scheduler.compute()
 
 
+def test_multi_device_accepts_state_of_charge_time_series(add_battery_assets, db):
+    """A device in a multi-device flex-model may give its state of charge as a time series.
+
+    This used to crash with ``AttributeError: 'list' object has no attribute 'get'``,
+    because only a sensor reference (a dict) has a ``sensor`` key.
+    """
+    template = add_battery_assets["Test battery"]
+    asset = GenericAsset(
+        name="Test soc time series site",
+        generic_asset_type=template.generic_asset_type,
+        owner=template.owner,
+    )
+    sensors = [
+        Sensor(
+            name=f"power {i}",
+            generic_asset=asset,
+            event_resolution=timedelta(minutes=15),
+            unit="MW",
+        )
+        for i in range(2)
+    ]
+    db.session.add_all([asset, *sensors])
+    db.session.flush()
+    tz = pytz.timezone("Europe/Amsterdam")
+    start = tz.localize(datetime(2015, 1, 1))
+    end = tz.localize(datetime(2015, 1, 2))
+
+    scheduler = StorageScheduler(
+        asset,
+        start,
+        end,
+        timedelta(minutes=15),
+        flex_model=[
+            {
+                "sensor": sensors[0].id,
+                "soc-min": "0 MWh",
+                "soc-max": "1 MWh",
+                "power-capacity": "0.04 MW",
+                "state-of-charge": [
+                    {
+                        "start": "2015-01-01T00:00:00+01:00",
+                        "end": "2015-01-01T00:00:00+01:00",
+                        "value": "0.5 MWh",
+                    }
+                ],
+            },
+            {
+                "sensor": sensors[1].id,
+                "soc-at-start": "0 MWh",
+                "soc-min": "0 MWh",
+                "soc-max": "1 MWh",
+                "power-capacity": "0.04 MW",
+            },
+        ],
+        flex_context={
+            "consumption-price": "10 EUR/MWh",
+            "production-price": "5 EUR/MWh",
+            "site-power-capacity": "2 MW",
+        },
+        return_multiple=True,
+    )
+
+    results = scheduler.compute()
+
+    for sensor in sensors:
+        schedule = _storage_schedule_for_sensor(results, sensor)
+        assert len(schedule) == 96
+
+
 def _evse_power_sensor(db, asset, resolution, name):
     power_sensor = Sensor(
         name=name,

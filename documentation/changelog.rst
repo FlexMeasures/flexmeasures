@@ -27,6 +27,7 @@ Infrastructure / Support
 
 Bugfixes
 -----------
+* A device in a multi-device flex-model can give its ``state-of-charge`` as a time series, instead of crashing the scheduler [see `PR #3055 <https://www.github.com/FlexMeasures/flexmeasures/pull/3055>`_]
 * Sensor charts show events that reach past the selected period, such as a monthly or yearly tariff viewed over a few days, rather than leaving them out [see `PR #3044 <https://www.github.com/FlexMeasures/flexmeasures/pull/3044>`_]
 
 
