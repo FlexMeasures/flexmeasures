@@ -13,6 +13,7 @@ New features
 
 Infrastructure / Support
 -------------------------
+* A schedule with reaction rules no longer serves the ``react`` and ``band`` of the v1.2.0 release candidates, which were due for removal before v1.2.0: its reaction objects hold only the ``reference`` and ``curve`` (and any ``groups``) [see `PR #XXXX <https://www.github.com/FlexMeasures/flexmeasures/pull/XXXX>`_]
 
 Bugfixes
 -----------
