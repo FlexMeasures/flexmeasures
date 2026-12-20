@@ -2893,6 +2893,8 @@ def test_multi_device_accepts_state_of_charge_time_series(add_battery_assets, db
 
     This used to crash with ``AttributeError: 'list' object has no attribute 'get'``,
     because only a sensor reference (a dict) has a ``sensor`` key.
+    The first device has to reach 1 MWh by the end of the day, without losses,
+    so it charges exactly what its state of charge at the start (0.5 MWh) lacks.
     """
     template = add_battery_assets["Test battery"]
     asset = GenericAsset(
@@ -2926,11 +2928,20 @@ def test_multi_device_accepts_state_of_charge_time_series(add_battery_assets, db
                 "soc-min": "0 MWh",
                 "soc-max": "1 MWh",
                 "power-capacity": "0.04 MW",
+                "charging-efficiency": "100%",
+                "storage-efficiency": "100%",
                 "state-of-charge": [
                     {
                         "start": "2015-01-01T00:00:00+01:00",
                         "end": "2015-01-01T00:00:00+01:00",
                         "value": "0.5 MWh",
+                    }
+                ],
+                "soc-targets": [
+                    {
+                        "start": "2015-01-02T00:00:00+01:00",
+                        "end": "2015-01-02T00:00:00+01:00",
+                        "value": "1 MWh",
                     }
                 ],
             },
@@ -2955,6 +2966,73 @@ def test_multi_device_accepts_state_of_charge_time_series(add_battery_assets, db
     for sensor in sensors:
         schedule = _storage_schedule_for_sensor(results, sensor)
         assert len(schedule) == 96
+    # The time series sets the first device's state of charge at the start (0.5 MWh),
+    # so it charges the other 0.5 MWh (in MW per quarter-hour) to reach its 1 MWh target.
+    charged_mwh = _storage_schedule_for_sensor(results, sensors[0]).sum() / 4
+    assert charged_mwh == pytest.approx(0.5)
+
+
+def test_multi_device_accepts_state_of_charge_time_series_on_stock_only_entry(
+    add_battery_assets, db
+):
+    """An entry without a power sensor may give its state of charge as a time series, too.
+
+    Finding the entry's asset used to crash with
+    ``TypeError: list indices must be integers or slices, not str``,
+    because only a sensor reference (a dict) points to an asset.
+    """
+    template = add_battery_assets["Test battery"]
+    asset = GenericAsset(
+        name="Test soc time series stock-only site",
+        generic_asset_type=template.generic_asset_type,
+        owner=template.owner,
+    )
+    sensor = Sensor(
+        name="power",
+        generic_asset=asset,
+        event_resolution=timedelta(minutes=15),
+        unit="MW",
+    )
+    db.session.add_all([asset, sensor])
+    db.session.flush()
+    tz = pytz.timezone("Europe/Amsterdam")
+
+    scheduler = StorageScheduler(
+        asset,
+        tz.localize(datetime(2015, 1, 1)),
+        tz.localize(datetime(2015, 1, 2)),
+        timedelta(minutes=15),
+        flex_model=[
+            {
+                "soc-min": "0 MWh",
+                "soc-max": "1 MWh",
+                "state-of-charge": [
+                    {
+                        "start": "2015-01-01T00:00:00+01:00",
+                        "end": "2015-01-01T00:00:00+01:00",
+                        "value": "0.5 MWh",
+                    }
+                ],
+            },
+            {
+                "sensor": sensor.id,
+                "soc-at-start": "0 MWh",
+                "soc-min": "0 MWh",
+                "soc-max": "1 MWh",
+                "power-capacity": "0.04 MW",
+            },
+        ],
+        flex_context={
+            "consumption-price": "10 EUR/MWh",
+            "production-price": "5 EUR/MWh",
+            "site-power-capacity": "2 MW",
+        },
+        return_multiple=True,
+    )
+
+    results = scheduler.compute()
+
+    assert len(_storage_schedule_for_sensor(results, sensor)) == 96
 
 
 def _evse_power_sensor(db, asset, resolution, name):
