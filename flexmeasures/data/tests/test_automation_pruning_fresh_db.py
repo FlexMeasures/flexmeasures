@@ -250,6 +250,35 @@ def test_an_unreported_failure_is_kept_until_the_monitor_reported_it(
     assert remaining_run_ids(fresh_db) == {latest}
 
 
+def test_a_failed_or_stuck_direct_run_is_deleted_once_expired(fresh_db, automation):
+    """A direct run of a job (see `flexmeasures jobs run-job --direct-run`) is never reported, so its failure does not keep it."""
+    from flexmeasures.data.services.automations import DIRECT_RUN_OF
+
+    original = add_run(
+        fresh_db, automation, timedelta(days=101), execution_state="failed"
+    )
+    failed = add_run(
+        fresh_db, automation, timedelta(days=100), execution_state="failed"
+    )
+    stuck = add_run(
+        fresh_db,
+        automation,
+        timedelta(days=99),
+        execution_state="running",
+        execution_completed_at=None,
+    )
+    for run_id in (failed, stuck):
+        run = fresh_db.session.get(AutomationRun, run_id)
+        run.trigger = "on-demand"
+        run.plan = {DIRECT_RUN_OF: {"run": original, "job": "some-job"}}
+    fresh_db.session.commit()
+    latest = add_run(fresh_db, automation, timedelta(days=1))
+
+    assert prune() == 2
+
+    assert remaining_run_ids(fresh_db) == {original, latest}
+
+
 def test_a_run_that_never_finished_is_deleted_once_expired(fresh_db, automation):
     """A run whose jobs never reported back, which nothing will finish any more, does not stay forever."""
     unfinished = add_run(

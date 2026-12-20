@@ -280,3 +280,44 @@ def test_a_calendar_duration_keeps_its_sub_second_part():
     assert _add_duration(
         pd.Timestamp("2026-01-01T00:00:00+00:00"), "P1MT0.5S"
     ) == pd.Timestamp("2026-02-01T00:00:00.5+00:00")
+
+
+@pytest.mark.parametrize("automation_type", ["forecasting", "scheduling"])
+def test_offsets_spelled_before_pandas_3_keep_their_meaning(app, automation_type):
+    """An automation stored under pandas 2 may spell an hour "H", which pandas 3 refuses, so it is read as "h"."""
+    message = resolve_automation_window(
+        {"start-offset": "HB,-3H", "end-offset": "HB,1H"},
+        automation_type,
+        TIMEZONE,
+        SCHEDULED_AT,
+    )
+    assert message["start"] == "2026-03-27T09:00:00+01:00"
+    if automation_type == "scheduling":
+        assert message["duration"] == "PT4H"
+    else:
+        assert message["end"] == "2026-03-27T13:00:00+01:00"
+
+
+def test_report_offsets_spelled_before_pandas_3_keep_their_meaning(app):
+    """A report automation stored under pandas 2 with an hourly window, once failing for want of a window, as "-3H" and "1H" were skipped."""
+    message = prepare_report_parameters(
+        {"start-offset": "HB,-3H", "end-offset": "HB,1H"},
+        "3 * * * *",
+        TIMEZONE,
+        scheduled_at=datetime(2026, 12, 14, 22, 3, tzinfo=timezone.utc),
+    )
+    assert message["start"] == "2026-12-14T20:00:00+01:00"
+    assert message["end"] == "2026-12-15T00:00:00+01:00"
+
+
+@pytest.mark.parametrize("field", ["start-offset", "end-offset"])
+def test_an_offset_no_run_can_apply_is_refused(app, field):
+    """A stored offset that is no Pandas offset is named, rather than skipped, which would silently move the window."""
+    timing = {"start-offset": "-1D,DB", "end-offset": "DB"}
+    timing[field] = "DB,-3X"
+    with pytest.raises(ValidationError, match=f"Invalid {field}: '-3X'"):
+        prepare_report_parameters(
+            timing, "0 12 * * *", TIMEZONE, scheduled_at=SCHEDULED_AT
+        )
+    with pytest.raises(ValidationError, match=f"Invalid {field}: '-3X'"):
+        resolve_automation_window(timing, "forecasting", TIMEZONE, SCHEDULED_AT)

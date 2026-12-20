@@ -202,7 +202,7 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
             f"account:{self.generic_asset.account_id}",
             (
                 (
-                    f"account:{self.generic_asset.owner.consultancy_account_id}",
+                    f"consultancy-of:{self.generic_asset.owner.id}",
                     f"role:{CONSULTANT_ROLE}",
                 )
                 if self.generic_asset.owner is not None
@@ -216,7 +216,7 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
             ),
             (
                 (
-                    f"account:{self.generic_asset.owner.consultancy_account_id}",
+                    f"consultancy-of:{self.generic_asset.owner.id}",
                     f"role:{CONSULTANT_ROLE}",
                 )
                 if self.generic_asset.owner is not None
@@ -565,7 +565,7 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
 
     def chart(
         self,
-        chart_type: str = "bar_chart",
+        chart_type: str = "bar-chart",
         event_starts_after: datetime_type | None = None,
         event_ends_before: datetime_type | None = None,
         beliefs_after: datetime_type | None = None,
@@ -586,7 +586,7 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
     ) -> dict:
         """Create a vega-lite chart showing sensor data.
 
-        :param chart_type: one of the SENSOR_CHART_TYPES (see flexmeasures.data.models.charts), such as "bar_chart"
+        :param chart_type: name of a sensor chart type, as listed in the registry of sensor chart types (SENSOR_CHART_TYPES in flexmeasures.data.models.charts.chart_types), such as "bar-chart"; legacy names such as "bar_chart" are still accepted
         :param event_starts_after: only return beliefs about events that occur, at least in part, after this datetime: despite the name, the events that end after it (see https://github.com/FlexMeasures/flexmeasures/issues/484); ``events_occurring_after`` is a clearer name for it
         :param event_ends_before: only return beliefs about events that occur, at least in part, before this datetime: despite the name, the events that start before it; ``events_occurring_before`` is a clearer name for it
         :param events_occurring_after: only return beliefs about events that occur, at least in part, after this datetime; a clearer name for ``event_starts_after``, which has this same meaning (see https://github.com/FlexMeasures/flexmeasures/issues/484)
@@ -1302,25 +1302,28 @@ class TimedBelief(db.Model, tb.TimedBeliefDBMixin):
         )
 
         bdf_dict = {}
-        for sensor in sensors:
-            bdf = cls.search_session(
-                session=db.session,
-                sensor=sensor,
-                # Workaround (1st half) for https://github.com/FlexMeasures/flexmeasures/issues/484
-                event_ends_after=event_starts_after,
-                event_starts_before=event_ends_before,
-                beliefs_after=beliefs_after,
-                beliefs_before=beliefs_before,
-                horizons_at_least=horizons_at_least,
-                horizons_at_most=horizons_at_most,
-                source=parsed_sources,
-                **most_recent_filters,
-                custom_filter_criteria=source_criteria,
-                custom_join_targets=custom_join_targets,
-                # Look the view up once for all sensors, not once per sensor.
-                use_materialized_view=most_recent_beliefs_mview is not None,
-                most_recent_beliefs_mview=most_recent_beliefs_mview,
-            )
+        # Read every sensor's beliefs in as few queries as the filters allow: one per group of sensors that share timing, rather than one per sensor.
+        # Only the database reads are batched; the per-sensor post-processing below is unchanged.
+        # search_session_multi returns one frame per given sensor, in the order given, each the same as what search_session returns for that sensor alone.
+        raw_bdfs = cls.search_session_multi(
+            session=db.session,
+            sensors=sensors,
+            # Workaround (1st half) for https://github.com/FlexMeasures/flexmeasures/issues/484
+            event_ends_after=event_starts_after,
+            event_starts_before=event_ends_before,
+            beliefs_after=beliefs_after,
+            beliefs_before=beliefs_before,
+            horizons_at_least=horizons_at_least,
+            horizons_at_most=horizons_at_most,
+            source=parsed_sources,
+            **most_recent_filters,
+            custom_filter_criteria=source_criteria,
+            custom_join_targets=custom_join_targets,
+            # Look the view up once for all sensors, not once per sensor.
+            use_materialized_view=most_recent_beliefs_mview is not None,
+            most_recent_beliefs_mview=most_recent_beliefs_mview,
+        )
+        for bdf in raw_bdfs:
             if use_latest_version_per_event and not one_deterministic_belief_per_event:
                 # Asking for one belief per event settles the versions itself, family by family,
                 # so it does not need this pass first.

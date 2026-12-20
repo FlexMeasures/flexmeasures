@@ -41,6 +41,7 @@ from flexmeasures.data.schemas.times import (
 from flexmeasures.data.services.automations import (
     AutomationSensorsUnknown,
     describe_cronstr,
+    describe_retry_settings,
     get_automations_waiting_for,
     resolve_automation_sensors,
 )
@@ -99,10 +100,7 @@ def list_accounts():
 @with_appcontext
 def list_plans():
     """
-    List all plans on this FlexMeasures instance, with the rate limits they set.
-
-    The quota fields a plan carries (max_users, max_assets and max_clients) are left out,
-    as long as nothing enforces them yet.
+    List all plans on this FlexMeasures instance, with their limits and quotas.
     """
     plans = db.session.scalars(select(Plan).order_by(Plan.name)).all()
     if not plans:
@@ -115,6 +113,9 @@ def list_plans():
             plan.name,
             plan.default_rate_limit,
             plan.trigger_rate_limit,
+            plan.max_users,
+            plan.max_assets,
+            plan.max_clients,
             "yes" if plan.legacy else "no",
         )
         for plan in plans
@@ -127,12 +128,15 @@ def list_plans():
                 "Name",
                 "Default rate limit",
                 "Trigger rate limit",
+                "Max active users",
+                "Max assets",
+                "Max clients",
                 "Legacy",
             ],
         )
     )
     click.echo(
-        "\nAn empty cell means the server-wide setting applies."
+        "\nAn empty rate limit uses the server-wide setting; an empty quota means unlimited."
         "\nA legacy plan keeps applying to the accounts already on it, but is no longer offered when assigning a plan."
     )
 
@@ -321,14 +325,17 @@ def show_generic_asset(asset):
         )
     click.echo(f"======{len(asset.name) * '='}{separator_num * '='}\n")
 
-    standardized_sensors_to_show = SensorsToShowSchema().deserialize(
-        asset.sensors_to_show
-    )
+    if asset.sensors_to_show is None:
+        formatted_sensors_to_show = "Not set (graphs are suggested)"
+    else:
+        formatted_sensors_to_show = _format_sensors_to_show(
+            SensorsToShowSchema().deserialize(asset.sensors_to_show)
+        )
     asset_data = [
         (
             asset.generic_asset_type.name,
             asset.location,
-            _format_sensors_to_show(standardized_sensors_to_show),
+            formatted_sensors_to_show,
             "".join([f"{k}: {v}\n" for k, v in asset.attributes.items()]),
             asset.external_id,
         )
@@ -541,6 +548,7 @@ def list_automations(
                     automation.cronstr,
                     automation.timezone,
                     _runs_as(automation),
+                    _status(automation),
                 )
                 for automation in automations
             ],
@@ -555,6 +563,7 @@ def list_automations(
                 "Cron",
                 "Timezone",
                 "Runs as",
+                "Status",
             ],
         )
     )
@@ -568,6 +577,16 @@ def _runs_as(automation: Automation) -> str:
         # Set up through the CLI, which is trusted, so its runs check nobody's access.
         return "nobody (CLI)"
     return describe_run_user(automation.execution_user_id)
+
+
+def _status(automation: Automation, with_message: bool = False) -> str:
+    """Say whether the automation's runs can start and work, as stored on it, and if not, why not."""
+    status = automation.status
+    if automation.status_reason is not None:
+        status += f" ({automation.status_reason})"
+    if with_message and automation.status_message is not None:
+        status += f": {automation.status_message}"
+    return status
 
 
 def _show_automation(automation: Automation):
@@ -586,12 +605,17 @@ def _show_automation(automation: Automation):
                 ("Active", "yes" if automation.active else "no"),
                 ("Critical", "yes" if automation.critical else "no"),
                 ("Monitored", "yes" if automation.monitored else "no"),
+                *zip(
+                    ("Dispatch retries", "Job retries"),
+                    describe_retry_settings(automation),
+                ),
                 (
                     "Recurrence",
                     f"{automation.cronstr} ({describe_cronstr(automation.cronstr)})",
                 ),
                 ("Timezone", automation.timezone),
                 ("Runs as", _runs_as(automation)),
+                ("Status", _status(automation, with_message=True)),
                 ("Created at", automation.created_at.isoformat()),
                 ("Cursor", automation.cursor.isoformat()),
                 (

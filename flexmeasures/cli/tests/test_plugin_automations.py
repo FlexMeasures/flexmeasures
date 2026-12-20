@@ -240,6 +240,109 @@ def test_the_page_renders_the_tabs_its_first_listing_holds_visible(
     assert tab_is_rendered_hidden(render(include_child_assets=False), "mock-ingestion")
 
 
+def tab_count(page: str, type_id: str) -> str:
+    """The count a type's tab is rendered with."""
+    match = re.search(
+        rf'id="{type_id}-tab"[^>]*>[^<]*<span class="automation-count">\((\d+)\)</span>',
+        page,
+    )
+    assert match is not None, f"no count on the {type_id} tab"
+    return match.group(1)
+
+
+def tab_open_at_first(page: str) -> str:
+    """The type whose tab and table the page is rendered with in front."""
+    tabs = re.findall(r'<button class="nav-link( active)?"[^>]*id="([\w-]+)-tab"', page)
+    panes = re.findall(
+        r'<div class="tab-pane fade( show active)?" id="([\w-]+)-tab-pane"', page
+    )
+    open_tabs = [type_id for active, type_id in tabs if active]
+    open_panes = [type_id for active, type_id in panes if active]
+    assert len(open_tabs) == 1 and open_tabs == open_panes, (open_tabs, open_panes)
+    return open_tabs[0]
+
+
+def test_the_page_renders_each_tab_with_the_count_of_its_first_listing(
+    app, fresh_db, ingestion_plugin, ingestion_assets, setup_roles_users_fresh_db
+):
+    """Each tab arrives saying how many automations of its type the first listing holds, following the scope the page was last left on."""
+    from flask import session
+    from flask_security import login_user, logout_user
+
+    from flexmeasures.data.models.user import User
+    from flexmeasures.ui.views.assets.views import AssetCrudUI
+
+    root, sensors = ingestion_assets
+    user = fresh_db.session.get(User, setup_roles_users_fresh_db["Test Prosumer User"])
+    root.owner = user.account
+    child = [asset for asset in root.child_assets if asset.name != root.name][0]
+    child.owner = user.account
+    fresh_db.session.commit()
+
+    def render(include_child_assets: bool) -> str:
+        with app.test_request_context(f"/assets/{root.id}/automations"):
+            login_user(user)
+            try:
+                session["automations_page_include_child_assets"] = include_child_assets
+                return AssetCrudUI().automations(str(root.id))
+            finally:
+                logout_user()
+
+    # An asset without automations opens on the first tab.
+    assert tab_open_at_first(render(include_child_assets=True)) == "forecasting"
+
+    make_automation(fresh_db, root, sensors[0])
+    make_automation(fresh_db, child, sensors[1])
+    page = render(include_child_assets=True)
+    # The page opens on the first tab with automations in it, rather than on the empty Forecasts tab.
+    assert tab_open_at_first(page) == "mock-ingestion"
+    assert tab_count(page, "mock-ingestion") == "2"
+    assert tab_count(page, "scheduling") == "0"
+    # The child asset's automation is not listed when the page lists the asset's own automations only.
+    assert tab_count(render(include_child_assets=False), "mock-ingestion") == "1"
+
+
+def test_an_empty_asset_opens_on_a_built_in_tab_when_a_plugin_type_registered_first(
+    app,
+    fresh_db,
+    ingestion_plugin,
+    ingestion_assets,
+    setup_roles_users_fresh_db,
+    monkeypatch,
+):
+    """An asset without automations opens on a tab that is shown, even when a plugin type registered before the built-in types.
+
+    A plugin type's tab is hidden while it lists nothing, so opening on it would leave the page without a tab in front.
+    """
+    from flask_security import login_user, logout_user
+
+    from flexmeasures.data.models.user import User
+    from flexmeasures.ui.views.assets import views
+    from flexmeasures.ui.views.assets.views import AssetCrudUI
+
+    root, _ = ingestion_assets
+    user = fresh_db.session.get(User, setup_roles_users_fresh_db["Test Prosumer User"])
+    root.owner = user.account
+    fresh_db.session.commit()
+
+    registered_types = views.get_automation_types()
+    plugin_first = {"mock-ingestion": registered_types["mock-ingestion"]} | {
+        type_id: handler
+        for type_id, handler in registered_types.items()
+        if type_id != "mock-ingestion"
+    }
+    monkeypatch.setattr(views, "get_automation_types", lambda: plugin_first)
+
+    with app.test_request_context(f"/assets/{root.id}/automations"):
+        login_user(user)
+        try:
+            page = AssetCrudUI().automations(str(root.id))
+        finally:
+            logout_user()
+    assert tab_open_at_first(page) == "forecasting"
+    assert tab_is_rendered_hidden(page, "mock-ingestion")
+
+
 def test_window_options_are_refused_for_a_plugin_type(
     app, fresh_db, ingestion_plugin, ingestion_assets, tmp_path
 ):

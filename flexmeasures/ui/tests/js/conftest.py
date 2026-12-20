@@ -25,6 +25,7 @@ STATIC_JS = Path(__file__).resolve().parents[3] / "ui" / "static" / "js"
 # The vendored libraries are downloaded on demand and not checked in,
 # so tests that need one skip themselves when it is absent (see the `echarts_available` fixture).
 STATIC_VENDOR = Path(__file__).resolve().parents[3] / "ui" / "static" / "vendor"
+STATIC_CSS = Path(__file__).resolve().parents[3] / "ui" / "static" / "css"
 
 # Layered so that whichever budget a slow machine exhausts, the page has already said why:
 # the page's own watchdog fires first, then the wait for it, then the HTTP client.
@@ -110,6 +111,11 @@ class _Handler(http.server.SimpleHTTPRequestHandler):
                 and STATIC_VENDOR.resolve() in target.resolve().parents
             ):
                 self._send(target.read_bytes(), "text/javascript")
+                return
+        if self.path.startswith("/css/"):
+            target = STATIC_CSS / self.path[len("/css/") :].split("?")[0]
+            if target.is_file() and STATIC_CSS in target.resolve().parents:
+                self._send(target.read_bytes(), "text/css")
                 return
         if self.path.startswith("/js/"):
             target = STATIC_JS / self.path[len("/js/") :].split("?")[0]

@@ -295,15 +295,16 @@ def test_consultant_cannot_update_account_consultant(
     ["test_consultant@seita.nl"],
     indirect=["requesting_user"],
 )
+@pytest.mark.parametrize("key", ["consultancy-account-id", "consultancy_account_id"])
 def test_consultant_can_set_own_account_as_consultancy_account(
-    client, setup_api_test_data, requesting_user
+    client, setup_api_test_data, requesting_user, key
 ):
-    """consultancy_account_id PATCH validation is handled by AccountPatchSchema."""
+    """consultancy-account-id PATCH validation is handled by AccountPatchSchema (the snake_case key remains accepted)."""
     client_account = requesting_user.account.consultancy_client_accounts[0]
 
     response = client.patch(
         url_for("AccountAPI:patch", id=client_account.id),
-        json={"consultancy_account_id": requesting_user.account.id},
+        json={key: requesting_user.account.id},
     )
 
     assert response.status_code == 200
@@ -636,7 +637,7 @@ def test_patch_account_roles_invalid_role_id(
             "test_consultant@seita.nl",
             "other",
             403,
-            "You can only set consultancy_account_id to your own account",
+            "You can only set consultancy-account-id to your own account",
         ),
         # Consultant setting non-existent account ID - validation error
         ("test_consultant@seita.nl", 999999, 422, "No account found with id 999999"),

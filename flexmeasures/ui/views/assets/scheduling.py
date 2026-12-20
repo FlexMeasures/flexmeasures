@@ -12,7 +12,6 @@ from flask_security import current_user
 from flexmeasures.data import db
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.generic_assets import GenericAsset
-from flexmeasures.data.models.user import Account
 from flexmeasures.data.models.planning.storage import (
     nearest_soc_belief,
     soc_lookup_radius,
@@ -66,10 +65,9 @@ def readable_price_candidates(start_time, end_time):
     """Filter price candidates by readable organisation and event window in SQL."""
     account_ids = [current_user.account_id]
     if current_user.has_role("consultant"):
-        client_ids = select(Account.id).where(
-            Account.consultancy_account_id == current_user.account_id
+        account_ids.extend(
+            client.id for client in current_user.account.get_all_client_accounts()
         )
-        account_ids.extend(db.session.scalars(client_ids).all())
     scope = or_(
         GenericAsset.account_id.in_(account_ids), GenericAsset.account_id.is_(None)
     )

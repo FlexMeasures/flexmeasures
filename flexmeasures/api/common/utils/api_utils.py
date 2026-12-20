@@ -10,12 +10,12 @@ from typing import Sequence
 from datetime import timedelta
 
 from flask import Response, current_app
-from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import ConnectionError as RedisConnectionError, RedisError
 from werkzeug.exceptions import Forbidden, Unauthorized
 from numpy import array
 from rq import Queue, Worker
 from rq.job import Job
-from sqlalchemy import select
+from sqlalchemy import inspect as sa_inspect, select
 from sqlalchemy.exc import IntegrityError
 
 from flexmeasures.data import db
@@ -33,6 +33,7 @@ from flexmeasures.data.services.automation_copies import (
     SkippedAutomation,
 )
 from flexmeasures.data.models.time_series import Sensor
+from flexmeasures.data.services.job_map import NoRedisConfigured
 from flexmeasures.data.utils import (
     SAVE_TO_DB_SUCCESS,
     SAVE_TO_DB_SUCCESS_BUT_NOTHING_NEW,
@@ -41,7 +42,9 @@ from flexmeasures.data.utils import (
 )
 from flexmeasures.auth.policy import check_access
 from flexmeasures.api.common.responses import (
+    conflicting_annotation,
     invalid_replacement,
+    invalid_sender,
     ResponseTuple,
     request_processed,
     request_accepted_for_processing,
@@ -195,6 +198,23 @@ def process_sensor_data_ingestion(
                 error,
             )
         else:
+            # Index the job under its sensor, so the status page of the sensor's asset lists it.
+            # The job is queued already, so failing to index it only hides it from that page.
+            # Any Redis error counts, also one after the connection check, such as a failing write of the index.
+            try:
+                current_app.job_map.add(
+                    sensor_id,
+                    job.id,
+                    queue="ingestion",
+                    asset_or_sensor_type="sensor",
+                )
+            except (NoRedisConfigured, RedisError) as error:
+                current_app.logger.warning(
+                    "Unable to index ingestion job %s under sensor %s: %r.",
+                    job.id,
+                    sensor_id,
+                    error,
+                )
             return request_accepted_for_processing(
                 job.id,
                 "Sensor data has been accepted for processing.",
@@ -240,6 +260,91 @@ def catch_timed_belief_replacements(error: IntegrityError):
 def handle_belief_replacement_not_allowed(error: BeliefReplacementNotAllowed):
     """Answer a refused replacement with the INVALID_REPLACEMENT response."""
     return invalid_replacement()
+
+
+ANNOTATION_END_CHANGE_NOT_ALLOWED_MESSAGE = (
+    "Changing the end of an existing annotation is not allowed on this server."
+)
+ANNOTATION_END_CHANGE_CONFLICT_REMEDY = (
+    "To give this item its own end, post it with a distinct content, for example including the asset name. "
+    "A host can allow changing ends with FLEXMEASURES_ALLOW_DATA_OVERWRITE."
+)
+ANNOTATION_END_CHANGE_FORBIDDEN_MESSAGE = "The end of this annotation cannot change, as it would also change where you may not annotate."
+ANNOTATION_END_CHANGE_FORBIDDEN_REMEDY = "To give the items you may annotate their own end, post it to them with a distinct content, for example including the asset name."
+
+
+def _items_annotated_with(annotation, except_for) -> list:
+    """List the sensors, assets and accounts the annotation is linked to, except the given one."""
+    items = [
+        *annotation.sensors.all(),
+        *annotation.assets.all(),
+        *annotation.accounts.all(),
+    ]
+    return [
+        item
+        for item in items
+        if not (type(item) is type(except_for) and item.id == except_for.id)
+    ]
+
+
+def _has_access(item, permission: str) -> bool:
+    try:
+        check_access(item, permission)
+    except (Forbidden, Unauthorized):
+        return False
+    return True
+
+
+def _where_also_shown(items: list, suffix: str = "") -> str:
+    """Say where else the annotation is shown, naming only the items the current user can read.
+
+    The others are only mentioned as "elsewhere", without their ids, kinds or count.
+    """
+    names = {Sensor: "sensor", GenericAsset: "asset", Account: "account"}
+    readable = [
+        f"{names[type(item)]} {item.id}" for item in items if _has_access(item, "read")
+    ]
+    if not readable:
+        return f"This annotation is also shown elsewhere{suffix}."
+    places = ", ".join(readable)
+    if len(readable) < len(items):
+        places += ", and elsewhere"
+    return f"This annotation is also shown on {places}{suffix}."
+
+
+def refuse_annotation_end_change(annotation, annotated) -> ResponseTuple | None:
+    """Refuse changing the end of an existing annotation, unless this server and user may change it everywhere it is shown.
+
+    Call this after get_or_create_annotation found an existing annotation, and before committing.
+    With FLEXMEASURES_ALLOW_DATA_OVERWRITE off, any end change is refused with 409.
+    With it on, an end change needs annotate-permission on every sensor, asset and account the annotation is linked to, or it is refused with 403.
+    The caller should roll back the session when a response is returned, so that nothing changes.
+
+    :param annotation:  the existing annotation, with its end possibly set to a new value.
+    :param annotated:   the sensor, asset or account the annotation is being posted to.
+    :returns:           a refusal response, or None if the end did not change or may change.
+    """
+    end_history = sa_inspect(annotation).attrs.end.history
+    if not end_history.has_changes():
+        return None
+    elsewhere = _items_annotated_with(annotation, except_for=annotated)
+    if not current_app.config.get("FLEXMEASURES_ALLOW_DATA_OVERWRITE", False):
+        message = ANNOTATION_END_CHANGE_NOT_ALLOWED_MESSAGE
+        if elsewhere:
+            message += " " + _where_also_shown(elsewhere)
+        message += " " + ANNOTATION_END_CHANGE_CONFLICT_REMEDY
+        return conflicting_annotation(message)
+    blocking = [item for item in elsewhere if not _has_access(item, "annotate")]
+    if blocking:
+        message = " ".join(
+            [
+                ANNOTATION_END_CHANGE_FORBIDDEN_MESSAGE,
+                _where_also_shown(blocking, suffix=", where you may not annotate"),
+                ANNOTATION_END_CHANGE_FORBIDDEN_REMEDY,
+            ]
+        )
+        return invalid_sender(message=message)
+    return None
 
 
 def get_accessible_accounts() -> list[Account]:

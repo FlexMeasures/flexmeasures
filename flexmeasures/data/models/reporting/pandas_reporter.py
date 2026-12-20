@@ -366,7 +366,7 @@ class PandasReporter(Reporter):
 
         All data exchange is made through the dictionary `self.data`. The superclass Reporter already fetches BeliefsDataFrames of
         the sensors and saves them in the self.data dictionary fields  `sensor_<sensor_id>`. In case you need to perform complex operations on dataframes, you can
-        split the operations in several steps and saving the intermediate results using the parameters `df_input` and `df_output` for the
+        split the operations in several steps and saving the intermediate results using the fields `df-input` and `df-output` for the
         input and output dataframes, respectively.
 
         Example:

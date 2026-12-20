@@ -181,8 +181,8 @@ def get_asset_group_queries(
                     )
                 )
         elif current_user.has_role("consultant"):
-            # show only their account and their direct clients
-            eligible_accounts += current_user.account.consultancy_client_accounts
+            # show only their account and all its client accounts, at any depth
+            eligible_accounts += current_user.account.get_all_client_accounts()
             for account in eligible_accounts:
                 asset_queries[account.name] = select(GenericAsset).filter_by(
                     account_id=account.id

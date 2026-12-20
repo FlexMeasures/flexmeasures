@@ -43,7 +43,7 @@ docker cp headroom-config.json "$CONTAINER_NAME":/app
 echo "
 {
     'input': [{'name': 'grid connection capacity', 'sensor': ${FM_TOY_GRID_CAPACITY_SENSOR_ID}},
-               {'name': 'PV', 'sensor': ${FM_TOY_SOLAR_SENSOR_ID}, 'source_types': ['forecaster']}],
+               {'name': 'PV', 'sensor': ${FM_TOY_SOLAR_SENSOR_ID}, 'source-types': ['forecaster']}],
     'output': [{'sensor': ${FM_TOY_HEADROOM_SENSOR_ID}}]
 }" > headroom-parameters.json
 docker cp headroom-parameters.json "$CONTAINER_NAME":/app

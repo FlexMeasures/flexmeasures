@@ -170,6 +170,43 @@ def test_data_generator_save_parameters(
 
 
 @pytest.mark.parametrize(
+    "window",
+    [
+        {
+            "event-starts-after": "2023-01-01T06:00:00+00:00",
+            "event-ends-before": "2023-01-01T18:00:00+00:00",
+            "prior": "2023-01-02T00:00:00+00:00",
+        },
+        {
+            "event_starts_after": "2023-01-01T06:00:00+00:00",
+            "event_ends_before": "2023-01-01T18:00:00+00:00",
+            "belief_time": "2023-01-02T00:00:00+00:00",
+        },
+    ],
+    ids=["kebab-case", "snake_case"],
+)
+def test_data_generator_save_parameters_leaves_out_each_inputs_window(
+    db, app, test_reporter, add_nearby_weather_sensors, window
+):
+    """An input's window changes from run to run, so it stays off the data source, which would otherwise differ per run."""
+    TestReporter = app.data_generators["reporter"].get("TestReporter")
+    sensor = add_nearby_weather_sensors.get("farther_temperature")
+    reporter = TestReporter(config={"a": "1"}, save_parameters=True)
+
+    res = reporter.compute(
+        parameters={
+            "input": [{"sensor": sensor.id, "source-types": ["forecaster"], **window}],
+            "output": [{"sensor": sensor.id}],
+            "start": "2023-01-01T00:00:00+00:00",
+            "end": "2023-01-02T00:00:00+00:00",
+        }
+    )[0]["data"]
+
+    saved = res.lineage.sources[0].attributes["data_generator"]["parameters"]
+    assert saved["input"] == [{"sensor": sensor.id, "source-types": ["forecaster"]}]
+
+
+@pytest.mark.parametrize(
     "source_type, expected_type, expected_display_type",
     [
         ("forecaster", "forecaster", "forecaster"),
@@ -615,6 +652,7 @@ def test_get_data_source_recovers_from_losing_the_race(db, app, monkeypatch):
     [
         ({"consumption-price": {"sensor": 1, "sources": [3, 4]}}, {3, 4}),
         ([{"sensor": 1, "source": 5}, {"sensor": 2, "user_source_ids": [6]}], {5, 6}),
+        ([{"sensor": 2, "user-source-ids": [6, 11]}], {6, 11}),
         ({"data_source_id": 10, "parameters": {}}, {10}),
         ({"data_source_id": True}, set()),
         # a "source" key only holds a source ID next to a "sensor" key

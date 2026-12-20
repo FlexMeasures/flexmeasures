@@ -184,7 +184,8 @@ def test_asset_page(db, client, setup_assets, as_prosumer_user1, view):
         )
         # A schedule automation's generator follows from the asset, so it is not offered one.
         assert (
-            b'$(".chooses-generator").toggle(typeChoosesGenerator())' in asset_page.data
+            b'$(".chooses-generator").toggle(typeChoosesGenerator() && template === null)'
+            in asset_page.data
         )
         assert b'$("#automationType").val() !== "scheduling"' in asset_page.data
         # The per-automation panel is called Info, and reports the data source's configuration.
@@ -329,6 +330,44 @@ def test_graphs_page_preserves_saved_y_axis_setting_in_editor(
     assert page.status_code == 200
     assert b'"y-axis": "data"' in page.data
     assert b'item["y-axis"] = graph["y-axis"];' in page.data
+
+
+@pytest.mark.parametrize(
+    "sensors_to_show, stored",
+    [
+        (None, "null"),  # no graphs chosen: the editor starts from the suggested graphs
+        ([], "[]"),  # no graphs: the editor starts from no graphs
+    ],
+)
+def test_graphs_page_starts_editor_from_suggested_graphs_when_none_are_chosen(
+    db, client, setup_assets, as_admin, sensors_to_show, stored
+):
+    """The graph editor starts from the suggested graphs (marked as such) only when sensors_to_show is not set, and does not save them unedited.
+
+    Once graphs have been chosen, it offers to go back to suggested graphs.
+    """
+    asset = setup_assets["wind-asset-1"]
+    asset.sensors_to_show = sensors_to_show
+    db.session.commit()
+    assert asset.sensors  # so there is something to suggest
+    suggested_graphs = json.dumps(asset.suggested_sensors_to_show(), sort_keys=True)
+
+    page = client.get(
+        url_for("AssetCrudUI:graphs", id=asset.id),
+        follow_redirects=True,
+    )
+
+    assert page.status_code == 200
+    assert f"const storedSensorsToShow = {stored};".encode() in page.data
+    assert b"let graphsAreSuggested = storedSensorsToShow === null;" in page.data
+    assert (
+        f"graphsAreSuggested ? {suggested_graphs} : storedSensorsToShow".encode()
+        in page.data
+    )
+    assert b"if (graphsAreSuggested) {" in page.data
+    assert b"Nothing to save: these graphs are suggested." in page.data
+    # the subtle option to go back to suggested graphs shows only once graphs have been chosen
+    assert (b'id="useSuggestedGraphsBtn"' in page.data) == (sensors_to_show is not None)
 
 
 def test_add_asset(db, client, setup_assets, as_admin):
@@ -994,6 +1033,19 @@ def test_group_field_hints_on_properties_page(
         parent_asset_id=parent_with_capacity.id,
     )
     db.session.add(child)
+    db.session.flush()
+
+    # A second child, which has joined its parent's group already.
+    grouped_child = GenericAsset(
+        name="child-in-parent-group",
+        generic_asset_type=setup_generic_asset_types["battery"],
+        owner=setup_accounts["Prosumer"],
+        latitude=10,
+        longitude=100,
+        parent_asset_id=parent_with_capacity.id,
+        flex_model={"group": {"asset": parent_with_capacity.id}},
+    )
+    db.session.add(grouped_child)
 
     # Parent without children with power-capacity and without children (no hints).
     lone_asset = GenericAsset(
@@ -1036,6 +1088,16 @@ def test_group_field_hints_on_properties_page(
     assert lone_page.status_code == 200
     assert b"Consider setting" not in lone_page.data
     assert b"Child assets can" not in lone_page.data
+
+    # (d) a child that has joined its parent's group already: no hint to join it.
+    grouped_page = client.get(
+        url_for("AssetCrudUI:properties", id=grouped_child.id),
+        follow_redirects=True,
+    )
+    assert grouped_page.status_code == 200
+    assert b"Consider setting" not in grouped_page.data
+    # The page still knows the parent limits the group, for the `group` field's own info panel.
+    assert b"const parentHasPowerCapacity = true;" in grouped_page.data
 
 
 def test_status_page_lists_only_real_sensors(

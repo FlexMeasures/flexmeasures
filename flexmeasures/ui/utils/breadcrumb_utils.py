@@ -176,7 +176,7 @@ def get_siblings(entity: Sensor | Asset | Account | User | None) -> list[dict]:
             sibling_accounts = session.scalars(select(Account)).all()
         else:
             sibling_accounts = [current_user.account] + (
-                current_user.account.consultancy_client_accounts
+                current_user.account.get_all_client_accounts()
                 if "consultant" in current_user.roles
                 else []
             )

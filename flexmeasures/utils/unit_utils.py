@@ -463,6 +463,37 @@ def get_unit_dimension(unit: str) -> str:
     return "value"
 
 
+def unit_fits(
+    unit: str, compatible_unit: str | None = None, dimension: str | None = None
+) -> bool:
+    """Whether a sensor's unit converts to a given unit, and has a given dimension, for whichever of the two is given.
+
+    A flow and its stock count as convertible, as data can be converted between them knowing its resolution,
+    and an empty unit counts as dimensionless.
+    For example:
+    >>> unit_fits("kWh", compatible_unit="kW")
+    True
+    >>> unit_fits("EUR", compatible_unit="kW")
+    False
+    >>> unit_fits("", compatible_unit="dimensionless")
+    True
+    >>> unit_fits("KRW/kWh", dimension="energy price")
+    True
+    >>> unit_fits("not a unit", dimension="power")
+    False
+    """
+    unit = unit or "dimensionless"
+    if not is_valid_unit(unit):
+        return False
+    if compatible_unit is not None and not units_are_convertible(
+        unit, compatible_unit or "dimensionless"
+    ):
+        return False
+    if dimension is not None and get_unit_dimension(unit) != dimension:
+        return False
+    return True
+
+
 def split_into_magnitude_and_unit(value: str) -> tuple[str | None, str | None]:
     """Extract the unit part from a string representing a quantity, as well as the number value.
 

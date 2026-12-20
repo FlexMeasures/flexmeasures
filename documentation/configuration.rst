@@ -125,6 +125,7 @@ FLEXMEASURES_SUPPORT_PAGE
 
 A URL where users can ask the FlexMeasures host for technical support.
 Will be displayed in the UI footer and on top of the OpenAPI docs page.
+A path on the same site (such as ``/support``, from a plugin) is told which page the user came from (the referrer); an external URL is not.
 
 Default: ``None``
 
@@ -389,6 +390,15 @@ If you do not set it, it is the same as ``FLEXMEASURES_MAX_SENSOR_DATA_INGESTION
 Set it yourself to give other requests another limit, or to ``None`` to disable it (e.g. if your reverse proxy limits request bodies already).
 
 Default: ``FLEXMEASURES_MAX_SENSOR_DATA_INGESTION_BYTES``
+FLEXMEASURES_MAX_REPEATED_SENSOR_VALUES
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Maximum number of values that one request to the sensor data API may expand to, when it asks to repeat its values (with ``repeat`` and ``until``).
+Such a request is small, so the request size limit above does not bound what it saves.
+A year of 15-minute values (about 35,000) fits within the default.
+Set to ``None`` to disable this limit (repeating stays limited to one year).
+
+Default: ``100000``
 
 .. _datasource_config:
 
@@ -430,6 +440,9 @@ Solver options passed to the scheduling solver, overriding the defaults FlexMeas
 
 HiGHS writes its log straight to the console, bypassing FlexMeasures' logging, so FlexMeasures switches it off (``output_flag``) unless ``LOGGING_LEVEL`` is ``DEBUG``.
 Set ``output_flag`` here to override that either way.
+
+Within a job, HiGHS stops before the job times out (see ``FLEXMEASURES_JOB_TIMEOUT``), leaving 10% of the timeout (at least 10 seconds) for the rest of the job, and returns the best schedule it found by then.
+A ``time_limit`` set here applies only where it is shorter.
 
 Under ``appsi_highs`` (and Pyomo's other appsi solvers), FlexMeasures likewise shows the solver's output on stdout without passing it through its log handlers,
 because Pyomo captures that output and log handlers writing to the console would feed it back into the capture, which can hang a worker.
@@ -694,6 +707,34 @@ Maximal age of security tokens in seconds.
 .. note:: Token expiration time can be user-specific, see `SECURITY_TOKEN_EXPIRE_TIMESTAMP <https://flask-security-too.readthedocs.io/en/stable/configuration.html#SECURITY_TOKEN_EXPIRE_TIMESTAMP>`_.
 
 Default: ``60 * 60 * 6``  (six hours)
+
+.. _refresh_token_family_limit:
+
+FLEXMEASURES_REFRESH_TOKEN_FAMILY_LIMIT
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Maximum number of active API refresh-token families per user. Each opt-in login creates
+one family; rotating its refresh token does not create another. Revoked or expired API
+families are removed when that user next opts in. A login at the limit returns HTTP 409
+without revoking existing families. The value must be a positive integer and can also be
+set as an environment variable. See :ref:`api_refresh_tokens` for client guidance.
+
+Default: ``1000``
+
+.. _refresh_token_reuse_grace_period:
+
+FLEXMEASURES_REFRESH_TOKEN_REUSE_GRACE_PERIOD
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Number of seconds after a refresh-token rotation in which the previous refresh token is accepted once more,
+so that a client which lost the refresh response can retry.
+Such a retry returns the same replacement refresh token as the rotation did, and does not rotate it again.
+A second retry, or a retry after this period, revokes the token family, as any other reuse does.
+Set it to zero to revoke the family on any reuse.
+The value must be a non-negative integer and can also be set as an environment variable.
+See :ref:`api_refresh_tokens` for client guidance.
+
+Default: ``60``
 
 SESSION_COOKIE_SECURE, SESSION_COOKIE_SAMESITE, REMEMBER_COOKIE_SECURE, REMEMBER_COOKIE_SAMESITE, REMEMBER_COOKIE_DURATION
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
