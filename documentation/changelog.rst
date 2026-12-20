@@ -13,6 +13,7 @@ New features
 
 Infrastructure / Support
 -------------------------
+* Speed up the jobs table on an asset's status page, which now reads the job indexes of the asset, its child assets and all their sensors in a fixed number of Redis round trips, rather than three per asset or sensor and queue; for a site with 10 child assets of 5 sensors each, a page now loads in ~30 ms instead of ~1 s when a Redis round trip takes 1 ms [see `PR #XXXX <https://www.github.com/FlexMeasures/flexmeasures/pull/XXXX>`_]
 
 Bugfixes
 -----------

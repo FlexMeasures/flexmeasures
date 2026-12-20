@@ -187,3 +187,41 @@ def test_get_many_takes_a_fixed_number_of_round_trips(fake_redis):
     assert direct_commands.call_count == 1
     assert pipelines.call_count == 3
     assert expired.id.encode() not in fake_redis.smembers("scheduling:sensor:3")
+
+
+def test_get_enqueued_at_many_takes_a_fixed_number_of_round_trips(fake_redis):
+    """Reading the enqueue times of several entries costs a ping and a few pipelines, however many entries and jobs there are.
+
+    Commands sent in a pipeline share one round trip, so only direct commands and pipelines are counted.
+    """
+    job_map = JobMap(fake_redis)
+    entries = [(sensor_id, "scheduling", "sensor") for sensor_id in (1, 2, 3)]
+    jobs = {entry: [_saved_job(fake_redis) for _ in range(4)] for entry in entries}
+    # A job indexed under two entries is listed under both.
+    shared = _saved_job(fake_redis)
+    jobs[entries[0]].append(shared)
+    jobs[entries[1]].append(shared)
+    for entry, entry_jobs in jobs.items():
+        for job in entry_jobs:
+            job_map.add(entry[0], job.id, entry[1], entry[2])
+    expired = _saved_job(fake_redis)
+    job_map.add(3, expired.id, "scheduling", "sensor")
+    expired.delete()
+
+    with (
+        patch.object(
+            fake_redis, "execute_command", wraps=fake_redis.execute_command
+        ) as direct_commands,
+        patch.object(fake_redis, "pipeline", wraps=fake_redis.pipeline) as pipelines,
+    ):
+        result = job_map.get_enqueued_at_many(entries)
+
+    # Saved jobs were not enqueued, so they are listed without an enqueue time.
+    assert {entry: set(enqueued_ats) for entry, enqueued_ats in result.items()} == {
+        entry: {(job.id, None) for job in entry_jobs}
+        for entry, entry_jobs in jobs.items()
+    }
+    # One ping, then one pipeline each to read the job IDs, read the enqueue times and remove the expired ID.
+    assert direct_commands.call_count == 1
+    assert pipelines.call_count == 3
+    assert expired.id.encode() not in fake_redis.smembers("scheduling:sensor:3")

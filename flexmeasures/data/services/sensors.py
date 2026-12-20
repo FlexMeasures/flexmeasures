@@ -1048,47 +1048,26 @@ def _can_read_automation(automation: Automation | None) -> bool:
 ASSET_JOB_QUEUES = ("scheduling", "forecasting", "reporting", "ingestion")
 
 
-def _collect_asset_jobs(
+def _asset_job_entries(
     asset: Asset,
-    lookup: Callable[[int, str, str], list],
     queues: tuple[str, ...] = ASSET_JOB_QUEUES,
-) -> list[tuple]:
-    """List the indexed jobs of one asset and of its own sensors.
+) -> list[tuple[str, str, int, str]]:
+    """List the job indexes of one asset and of its own sensors.
 
-    Each tuple is (queue, entity type, entity id, entity name, jobs), and the asset the jobs happened on is the one passed in.
+    Each tuple is (queue, entity type, entity id, entity name), and the asset the jobs happened on is the one passed in.
+    Look up their jobs with JobMap.get_many (full jobs) or JobMap.get_enqueued_at_many (IDs and enqueue times).
 
-    :param asset:   Asset to list the jobs for.
-    :param lookup:  JobMap method for looking up an asset's or sensor's jobs by ID, queue, and entity type.
-                    Use get for full jobs or get_enqueued_at for IDs and enqueue times.
-    :param queues:  Queues to list the jobs of.
+    :param asset:   Asset to list the job indexes for.
+    :param queues:  Queues to list the job indexes of.
     """
-    jobs = list()
-
     # Jobs indexed under the asset itself: schedules for the asset, and the jobs of automations on it, which can run on any queue.
-    for queue in queues:
-        jobs.append(
-            (
-                queue,
-                "asset",
-                asset.id,
-                asset.name,
-                lookup(asset.id, queue, "asset"),
-            )
-        )
-
-    for sensor in asset.sensors:
-        for queue in queues:
-            jobs.append(
-                (
-                    queue,
-                    "sensor",
-                    sensor.id,
-                    sensor.name,
-                    lookup(sensor.id, queue, "sensor"),
-                )
-            )
-
-    return jobs
+    entries = [(queue, "asset", asset.id, asset.name) for queue in queues]
+    entries.extend(
+        (queue, "sensor", sensor.id, sensor.name)
+        for sensor in asset.sensors
+        for queue in queues
+    )
+    return entries
 
 
 def build_asset_jobs_data(
@@ -1132,19 +1111,41 @@ def build_asset_jobs_data(
 
     job_map = current_app.job_map
     # A page only needs every job's enqueue time for sorting, and the full jobs on that page.
-    lookup = job_map.get if page is None else job_map.get_enqueued_at
+    lookup_many = job_map.get_many if page is None else job_map.get_enqueued_at_many
 
     # A page reports the count of all jobs next to the filtered count, so it looks up every queue and filters afterwards.
     # Without a page, only look up the requested queue, as each lookup fetches full jobs.
     queues = ASSET_JOB_QUEUES if page is not None or queue is None else (queue,)
 
-    jobs = list()
-    for asset_to_report_on in assets:
-        # Pair each entry with the asset it came from, so that every job can name the asset it happened on.
-        jobs.extend(
-            (asset_to_report_on, entry)
-            for entry in _collect_asset_jobs(asset_to_report_on, lookup, queues)
+    # Pair each index with the asset it came from, so that every job can name the asset it happened on.
+    asset_entries = [
+        (asset_to_report_on, entry)
+        for asset_to_report_on in assets
+        for entry in _asset_job_entries(asset_to_report_on, queues)
+    ]
+    # Look up the indexes of the whole asset tree at once, in a fixed number of Redis round trips.
+    found = lookup_many(
+        (entity_id, entry_queue, asset_or_sensor_type)
+        for _, (entry_queue, asset_or_sensor_type, entity_id, _) in asset_entries
+    )
+    jobs = [
+        (
+            asset_to_report_on,
+            (
+                entry_queue,
+                asset_or_sensor_type,
+                entity_id,
+                entity_name,
+                found[(entity_id, entry_queue, asset_or_sensor_type)],
+            ),
         )
+        for asset_to_report_on, (
+            entry_queue,
+            asset_or_sensor_type,
+            entity_id,
+            entity_name,
+        ) in asset_entries
+    ]
 
     if page is not None:
         # Sort before fetching the full jobs and building their metadata, which is expensive for large job histories.
