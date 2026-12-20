@@ -292,6 +292,26 @@ def test_fetch_stores_files_and_licence(not_fetched, fake_library):
 
 
 @pytest.mark.parametrize("path", ["dist/lib.css", "NOTICE"])
+def test_fetch_replaces_a_stored_file_that_does_not_match_its_hash(
+    not_fetched, fake_library, path
+):
+    """A stored file whose content no longer matches its hash (say, from a corrupted CI cache) is downloaded again.
+
+    CI relies on this: it runs the fetch on every run, also when the vendor folder came from its cache.
+    """
+    contents, downloads, download = fake_library
+    libraries = vendor_assets.VENDOR_LIBRARIES
+    assert vendor_assets.fetch(download=download, libraries=libraries) == 4
+    target = vendor_assets.local_file("lib", path, libraries)
+    target.write_bytes(b"corrupted")
+
+    downloads.clear()
+    assert vendor_assets.fetch(download=download, libraries=libraries) == 1
+    assert downloads == [f"https://cdn.example/lib@1.0/{path}"]
+    assert target.read_bytes() == contents[f"https://cdn.example/lib@1.0/{path}"]
+
+
+@pytest.mark.parametrize("path", ["dist/lib.css", "NOTICE"])
 def test_fetch_rejects_a_file_that_does_not_match_its_hash(
     not_fetched, fake_library, path
 ):
