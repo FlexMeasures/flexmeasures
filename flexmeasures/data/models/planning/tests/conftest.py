@@ -14,6 +14,14 @@ from flexmeasures.data.models.time_series import Sensor, TimedBelief
 from flexmeasures.utils.unit_utils import ur
 
 
+@pytest.fixture(autouse=True)
+def check_response_curve_segments(monkeypatch):
+    """Every response curve a test builds checks that each of its segments gives the best setpoint, and raises where one does not (see ``StorageScheduler.CHECK_CURVE_SEGMENTS``)."""
+    from flexmeasures.data.models.planning.storage import StorageScheduler
+
+    monkeypatch.setattr(StorageScheduler, "CHECK_CURVE_SEGMENTS", True)
+
+
 @pytest.fixture(params=["appsi_highs", "cbc", "highspy"])
 def app_with_each_solver(app, request):
     """Set up the app config to run with different solvers.

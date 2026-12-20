@@ -27,6 +27,7 @@ from flexmeasures.data.models.planning.devices import (
     resolve_group_reference,
 )
 from flexmeasures.data.models.planning.linear_optimization import device_scheduler
+from flexmeasures.data.models.planning.scheduling_problem import time_limit_warning
 from flexmeasures.data.models.planning.utils import (
     add_tiny_price_slope,
     ensure_prices_are_not_empty,
@@ -37,7 +38,10 @@ from flexmeasures.data.models.planning.utils import (
     get_continuous_series_sensor_or_quantity,
     evaluate_curve,
 )
-from flexmeasures.data.models.planning.exceptions import InfeasibleProblemException
+from flexmeasures.data.models.planning.exceptions import (
+    InfeasibleProblemException,
+    ResponseCurveSegmentError,
+)
 from flexmeasures.data.schemas.scheduling.storage import (
     REACTION_DIRECTIONS,
     OperationModeSchema,
@@ -4097,7 +4101,11 @@ class StorageScheduler(MetaStorageScheduler):
                 return True
         return False
 
-    #: The slope (per MW) a hard site capacity adds to the connection's cost in a response curve: high enough that no finite price outweighs it.
+    #: Not a price: a hard site capacity has none.
+    #: It is the sentinel slope (per MW) that marks a hard site capacity among the connection's kinks, high enough that no finite price outweighs it.
+    #: A response curve treats such a kink as a constraint, which it orders before any cost (see :meth:`_response_curve`),
+    #: but the least costs of the later devices in a chain (see :meth:`_downstream_costs`) are one sum, so there the sentinel is what keeps them within the capacity.
+    #: It also stands for the value of energy a device cannot use (or miss) at any price (see :meth:`_device_energy_values`).
     HARD_KINK_PRICE = 1e9
 
     #: Whether a response curve weighs the connection's cost against the device's own marginal value of energy (see :meth:`_device_energy_values`),
@@ -4116,6 +4124,11 @@ class StorageScheduler(MetaStorageScheduler):
     #: so beyond that, the next best exchange sets the value (see :meth:`_device_energy_value_kinks`).
     #: Without it, the best exchange's value holds however much the device moves.
     CURVE_VALUE_STEPS = True
+
+    #: Whether a response curve checks that each of its segments gives the best setpoint at its midpoint and just inside both ends, and raises :class:`ResponseCurveSegmentError` where one does not.
+    #: The segments are straight as long as the breakpoints the builder enumerates are complete (see :meth:`_kink_deviations`), so this is off in production;
+    #: the tests switch it on, so that every curve a test builds is checked.
+    CHECK_CURVE_SEGMENTS = False
 
     @staticmethod
     def _connection_cost(
@@ -4191,6 +4204,10 @@ class StorageScheduler(MetaStorageScheduler):
                                           Without them, the other devices are taken to keep their plans.
         :returns:                         The breakpoints, as a list of deviations (ascending) and a list of powers (MW).
         """
+        if StorageScheduler.CHECK_CURVE_SEGMENTS:
+            StorageScheduler._check_curve_costs(
+                ranges, kinks, device_kinks, energy_value, downstream
+            )
         # The hard site capacities, as the highest and lowest connection power they allow, before the kinks at the plan are replaced below.
         hard_max = min(
             (
@@ -4246,6 +4263,13 @@ class StorageScheduler(MetaStorageScheduler):
                 reference_price,
                 tolerance,
             )
+            if StorageScheduler.CHECK_CURVE_SEGMENTS:
+                from flexmeasures.data.models.planning.curve_chain import ConvexPWL
+
+                if not all(isinstance(cost, ConvexPWL) for cost in chain):
+                    raise TypeError(
+                        f"The later devices' least costs must be convex piecewise-linear (ConvexPWL), whose breakpoints the curve enumerates: {chain}."
+                    )
         # Per combination of the later devices' ranges (in the order of :func:`chain_costs`), how far they can move the connection down and up from their plans.
         room_down = [0.0]
         room_up = [0.0]
@@ -4280,24 +4304,41 @@ class StorageScheduler(MetaStorageScheduler):
         ]
         key_range = [i for i, _ in keys]
 
-        def connection_costs(z: np.ndarray, planned: float, kink_list) -> np.ndarray:
-            """:meth:`_connection_cost` for an array of connection powers."""
+        def connection_costs(
+            z: np.ndarray, planned: float, kink_list
+        ) -> tuple[np.ndarray, np.ndarray]:
+            """:meth:`_connection_cost` for an array of connection powers, and the sum of the slopes of the kinks that add to each cost (for its rounding error)."""
             cost = np.zeros_like(z)
+            slopes = np.zeros_like(z)
             for position, slope, *side in kink_list:
                 if position > planned + tolerance:
-                    cost += slope * np.maximum(z - position, 0.0)
+                    distance = np.maximum(z - position, 0.0)
                 elif position < planned - tolerance:
-                    cost += slope * np.maximum(position - z, 0.0)
+                    distance = np.maximum(position - z, 0.0)
                 elif side and side[0]:
-                    cost += slope * np.maximum(side[0] * (z - position), 0.0)
+                    distance = np.maximum(side[0] * (z - position), 0.0)
                 else:
-                    cost += slope * np.abs(z - position)
-            return cost
+                    distance = np.abs(z - position)
+                cost += slope * distance
+                slopes += np.where(distance > 0, slope, 0.0)
+            return cost, slopes
 
-        def pwl_costs(f, z: np.ndarray) -> np.ndarray:
-            """A convex piecewise-linear cost (see :class:`~flexmeasures.data.models.planning.curve_chain.ConvexPWL`) for an array of arguments."""
+        def pwl_costs(f, z: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            """A convex piecewise-linear cost (see :class:`~flexmeasures.data.models.planning.curve_chain.ConvexPWL`) for an array of arguments, and its slope at each (for its rounding error)."""
             xs = np.asarray(f.xs, dtype=float)
             ys = np.asarray(f.ys, dtype=float)
+            # The slope of each piece, with the slopes beyond the ends (0 where the domain ends, as the cost is infinite there anyway).
+            widths = np.diff(xs)
+            pieces = np.divide(
+                np.diff(ys), widths, out=np.zeros_like(widths), where=widths > 0
+            )
+            pieces = np.abs(
+                np.concatenate([[f.left_slope or 0.0], pieces, [f.right_slope or 0.0]])
+            )
+            # Right on a breakpoint, the cost is its value exactly, which no slope multiplies.
+            right_of = np.searchsorted(xs, z, side="right")
+            on_breakpoint = right_of != np.searchsorted(xs, z, side="left")
+            slopes = np.where(on_breakpoint, 0.0, pieces[right_of])
             cost = np.interp(z, xs, ys)
             below, above = z < xs[0], z > xs[-1]
             cost = np.where(
@@ -4318,7 +4359,7 @@ class StorageScheduler(MetaStorageScheduler):
                 ),
                 cost,
             )
-            return cost
+            return cost, slopes
 
         # Per key, the candidate powers that do not depend on the deviation, and the connection powers whose candidates do (shifted by it).
         static_candidates = []
@@ -4345,68 +4386,138 @@ class StorageScheduler(MetaStorageScheduler):
                 )
             )
 
+        # Twice the largest power a cost is computed from (besides the deviation), which sets the size of its rounding errors.
+        power_scale = 2 * max(
+            [abs(p), abs(planned_connection_power)]
+            + [abs(edge) for lo, hi in ranges for edge in (lo, hi)]
+            + [abs(kink[0]) for kink in list(kinks) + list(device_kinks)]
+            + [
+                abs(position)
+                for chain_cost in chain or []
+                for position in chain_cost.xs
+            ]
+        )
+
+        # Breaches of a hard site capacity this close count as equal: float noise, far below the tolerance,
+        # so that a device leaves a mode right where it starts to cross a hard capacity, rather than up to a tolerance past it.
+        breach_noise = 1e-9 * max(1.0, power_scale)
+
         def options_many(
             deviations: np.ndarray,
-        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-            """Per deviation and per range (and combination of the later devices' ranges), its best power, that power's cost, its tie-break and its breach of a hard site capacity, as arrays ``(cost, tie, power, breach)`` of shape (deviations, keys).
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            """Per deviation and per range (and combination of the later devices' ranges), its best power, that power's cost, its tie-break, its breach of a hard site capacity and its cost's rounding error, as arrays ``(cost, tie, power, breach, error)`` of shape (deviations, keys).
 
             The best power crosses a hard site capacity least; among those, the cost is convex and piecewise linear in the device's power,
             so its minimum within a range lies at a range end, at a kink, at a hard capacity, or (where it is flat) nearest the plan.
-            Costs within 1e-9 of each other count as equal, and so do breaches within the tolerance.
+            Costs within their rounding errors of each other count as equal (see `ties_within_error`), and so do breaches within float noise of each other.
             """
             x = np.asarray(deviations, dtype=float)[:, None] + offset
             costs = np.empty((x.shape[0], len(keys)))
             ties = np.empty_like(costs)
             powers = np.empty_like(costs)
             breaches = np.empty_like(costs)
+            errors = np.empty_like(costs)
             rows = np.arange(x.shape[0])
             for key, (i, c) in enumerate(keys):
                 lo, hi = ranges[i]
-                power = np.clip(
-                    np.concatenate(
-                        [
-                            np.broadcast_to(
-                                static_candidates[key],
-                                (x.shape[0], len(static_candidates[key])),
-                            ),
-                            moving_candidates[key][None, :] - x,
-                        ],
-                        axis=1,
-                    ),
-                    lo,
-                    hi,
+                unclipped = np.concatenate(
+                    [
+                        np.broadcast_to(
+                            static_candidates[key],
+                            (x.shape[0], len(static_candidates[key])),
+                        ),
+                        moving_candidates[key][None, :] - x,
+                    ],
+                    axis=1,
                 )
+                power = np.clip(unclipped, lo, hi)
+                # A moving candidate within its range puts the connection exactly on its position, which `x + power` may miss by a rounding error,
+                # and a steep kink there (a breach price, or the sentinel slope of a hard site capacity in the chain's least costs) would multiply that error into the cost.
+                # So either the connection power is exact (for such a candidate) or the device's power is (for the others, which are fixed or clipped to a range end).
+                moving = np.zeros(unclipped.shape, dtype=bool)
+                moving[:, len(static_candidates[key]) :] = True
+                exact = moving & (unclipped == power)
+                connection = np.where(
+                    exact,
+                    np.broadcast_to(
+                        np.concatenate(
+                            [
+                                np.zeros(len(static_candidates[key])),
+                                moving_candidates[key],
+                            ]
+                        ),
+                        unclipped.shape,
+                    ),
+                    x + power,
+                )
+                rounding = np.spacing(np.abs(x) + power_scale)
                 if chain is None:
-                    cost = connection_costs(x + power, planned_connection_power, kinks)
+                    cost, connection_slopes = connection_costs(
+                        connection, planned_connection_power, kinks
+                    )
                 else:
-                    cost = pwl_costs(chain[c], x + power)
-                cost = cost + connection_costs(power, p, device_kinks)
+                    cost, connection_slopes = pwl_costs(chain[c], connection)
+                device_cost, device_slopes = connection_costs(power, p, device_kinks)
+                cost = cost + device_cost
                 if energy_value is not None:
                     cost = (
                         cost
                         + tilt_up * np.maximum(power - p, 0.0)
                         + tilt_down * np.minimum(power - p, 0.0)
                     )
+                    device_slopes = device_slopes + np.where(
+                        power > p,
+                        abs(tilt_up),
+                        np.where(power < p, abs(tilt_down), 0.0),
+                    )
+                # Each slope that adds to a cost multiplies the rounding error of its power, and summing the terms rounds the cost itself.
+                finite = np.isfinite(cost)
+                error = np.where(
+                    finite,
+                    np.where(exact, device_slopes, connection_slopes) * rounding
+                    + np.spacing(np.abs(np.where(finite, cost, 0.0))),
+                    0.0,
+                )
                 tie = np.abs(power - p)
-                breach = hard_breach(x + power, c)
+                breach = hard_breach(connection, c)
                 least = np.min(breach, axis=1, keepdims=True)
-                cost = np.where(breach <= least + tolerance, cost, np.inf)
-                lowest = np.min(cost, axis=1, keepdims=True)
-                j = np.argmin(np.where(cost <= lowest + 1e-9, tie, np.inf), axis=1)
+                cost = np.where(breach <= least + breach_noise, cost, np.inf)
+                j = ties_within_error(cost, error, tie)
                 costs[:, key] = cost[rows, j]
                 ties[:, key] = tie[rows, j]
                 powers[:, key] = power[rows, j]
                 breaches[:, key] = breach[rows, j]
-            return costs, ties, powers, breaches
+                errors[:, key] = error[rows, j]
+            return costs, ties, powers, breaches, errors
+
+        def ties_within_error(
+            costs: np.ndarray, errors: np.ndarray, ties: np.ndarray
+        ) -> np.ndarray:
+            """Per row, the column with the lowest cost, and among the costs that differ from it by no more than their rounding errors, the one with the lowest tie-break (the first on a tie).
+
+            Only a rounding error makes a tie: costs that really differ, however little, are no tie.
+            A fixed tolerance would tie a device that values its energy a hair below the connection's price (as the preference for a full storage sooner leaves it),
+            so that it would keep its plan for small deviations only, and its curve would jump there, the further the smaller the prices.
+            """
+            rows = np.arange(costs.shape[0])
+            lowest = np.argmin(costs, axis=1)
+            # The factor 16 is headroom for the roundings the bound leaves out (summing several terms, interpolating a chain's breakpoints, which carry rounding errors of their own).
+            # It is bounded on both sides: with the segment check on, as in the tests, the curve, reaction and linearity tests pass with any factor from 4 to 1e3;
+            # at 2, a near-tie is missed as a breakpoint, and at 1e4, costs that really differ are tied, and either way a segment is not straight.
+            margin = 16 * (errors + errors[rows, lowest][:, None])
+            within = costs <= costs[rows, lowest][:, None] + margin
+            return np.argmin(np.where(within, ties, np.inf), axis=1)
 
         def best_keys(
-            costs: np.ndarray, ties: np.ndarray, breaches: np.ndarray
+            costs: np.ndarray,
+            ties: np.ndarray,
+            breaches: np.ndarray,
+            errors: np.ndarray,
         ) -> np.ndarray:
-            """Per deviation, among the keys that cross a hard site capacity least, the one with the lowest cost, and among costs within 1e-9 of it the lowest tie-break (the first on a tie)."""
+            """Per deviation, among the keys that cross a hard site capacity least, the one with the lowest cost, and among costs within their rounding errors of it the lowest tie-break (the first on a tie)."""
             least = np.min(breaches, axis=1, keepdims=True)
-            costs = np.where(breaches <= least + tolerance, costs, np.inf)
-            lowest = np.min(costs, axis=1, keepdims=True)
-            return np.argmin(np.where(costs <= lowest + 1e-9, ties, np.inf), axis=1)
+            costs = np.where(breaches <= least + breach_noise, costs, np.inf)
+            return ties_within_error(costs, errors, ties)
 
         # Deviations where a range's best power or cost changes slope: where one of its edges, or the plan, puts the connection on a kink.
         if chain is None:
@@ -4422,25 +4533,28 @@ class StorageScheduler(MetaStorageScheduler):
             for limit in (hard_max - room_down[c], hard_min - room_up[c])
             if np.isfinite(limit)
         ]
-        candidates = {0.0}
-        for position in positions:
-            for value in (
-                [p]
-                + [edge for lo, hi in ranges for edge in (lo, hi)]
-                + [kink[0] for kink in device_kinks]
-            ):
-                candidates.add(position - offset - value)
-        candidates = sorted(candidates)
+        candidates = StorageScheduler._kink_deviations(
+            positions,
+            [p]
+            + [edge for lo, hi in ranges for edge in (lo, hi)]
+            + [kink[0] for kink in device_kinks],
+            offset,
+        )
         # Between candidates every range's power and cost are linear in the deviation, so where two ranges' costs cross, the choice flips.
         span = max(1.0, candidates[-1] - candidates[0])
         grid = [candidates[0] - span] + candidates + [candidates[-1] + span]
+        # Deviations within the tolerance of each other count as one, so the stretches between them leave no gaps.
+        grid = StorageScheduler._merge_close(grid, tolerance)
         points = set(grid)
-        intervals = [(d0, d1) for d0, d1 in zip(grid, grid[1:]) if d1 - d0 > tolerance]
+        intervals = list(zip(grid, grid[1:]))
         if intervals and len(keys) > 1:
             starts = np.array([d0 for d0, _ in intervals])
             ends = np.array([d1 for _, d1 in intervals])
-            c0, _, _, b0 = options_many(starts + 1e-9 * span)
-            c1, _, _, b1 = options_many(ends - 1e-9 * span)
+            # Probed just inside each interval, where no other range ties at an end; a crossing lies on the line through the probes.
+            starts = starts + 1e-9 * span
+            ends = ends - 1e-9 * span
+            c0, _, _, b0, _ = options_many(starts)
+            c1, _, _, b1, _ = options_many(ends)
             # Where two ranges' costs cross, and where two ranges that both cross a hard site capacity cross it equally far.
             for v0, v1 in ((c0, c1), (b0, b1)):
                 for a in range(len(keys)):
@@ -4458,35 +4572,62 @@ class StorageScheduler(MetaStorageScheduler):
                                     / (f0[crossing] - f1[crossing])
                                 ).tolist()
                             )
-        points = sorted(points)
+        points = StorageScheduler._merge_close(sorted(points), tolerance)
+
+        segments = list(zip(points, points[1:]))
+        lefts = np.array([d0 for d0, _ in segments])
+        rights = np.array([d1 for _, d1 in segments])
+        widths = rights - lefts
+        rows = np.arange(len(segments))
+        mid_costs, mid_ties, mid_powers, mid_breaches, mid_errors = options_many(
+            lefts + 0.5 * widths
+        )
+        chosen = best_keys(mid_costs, mid_ties, mid_breaches, mid_errors)
+        # The chosen range's power at two inner points, as right at an end its best power may tie with another.
+        powers_a = options_many(lefts + 0.25 * widths)[2][rows, chosen]
+        powers_b = options_many(lefts + 0.75 * widths)[2][rows, chosen]
+        # The chosen range's power is linear within each segment, as the points above bound every breakpoint of the convex piecewise-linear costs:
+        # extend it to both ends from the inner points, clipped to the range.
+        slopes = (powers_b - powers_a) / (0.5 * widths)
+        bounds = np.array([ranges[key_range[int(i)]] for i in chosen]).reshape(-1, 2)
+        first_powers = np.clip(
+            powers_a - 0.25 * widths * slopes, bounds[:, 0], bounds[:, 1]
+        )
+        last_powers = np.clip(
+            powers_b + 0.25 * widths * slopes, bounds[:, 0], bounds[:, 1]
+        )
+        if StorageScheduler.CHECK_CURVE_SEGMENTS:
+            # Each segment as served must give the best power at its midpoint and just inside both ends, within a few times the tolerance;
+            # otherwise a breakpoint is missing from the ones enumerated above.
+            # Just inside an end means a few times the tolerance in (past a jump that a breach within the tolerance moves by as much),
+            # or a millionth of the segment, past a jump that rounding errors in large costs (such as the sentinel slope of a hard capacity) move by as much.
+            # A segment shorter than four such insets is not checked.
+            inset = np.maximum(4 * tolerance, 1e-6 * widths)
+            checks = [(lefts + 0.5 * widths, chosen, mid_powers)]
+            for at in (lefts + inset, rights - inset):
+                costs, ties, powers_at, breaches, errors = options_many(at)
+                checks.append((at, best_keys(costs, ties, breaches, errors), powers_at))
+            for at, best, powers_at in checks:
+                line = (
+                    first_powers + (last_powers - first_powers) * (at - lefts) / widths
+                )
+                offsets = np.abs(powers_at[rows, best] - line)
+                offsets[widths <= 4 * inset] = 0.0
+                if np.any(offsets > 4 * tolerance):
+                    k = int(np.argmax(offsets))
+                    raise ResponseCurveSegmentError(
+                        f"The response segment from deviation {lefts[k]} to {rights[k]} (setpoints {first_powers[k]} to {last_powers[k]}) is off the best setpoint by {offsets[k]} at deviation {at[k]}: "
+                        f"a breakpoint is missing (ranges {ranges}, plan {p}, planned connection power {planned_connection_power}, kinks {kinks}, device kinks {device_kinks})."
+                    )
 
         deviations: list[float] = []
         powers: list[float] = []
-        segments = [
-            (d0, d1) for d0, d1 in zip(points, points[1:]) if d1 - d0 > tolerance
-        ]
-        lefts = np.array([d0 for d0, _ in segments])
-        rights = np.array([d1 for _, d1 in segments])
-        mid_costs, mid_ties, _, mid_breaches = options_many(0.5 * (lefts + rights))
-        chosen = best_keys(mid_costs, mid_ties, mid_breaches)
-        _, _, powers_a, _ = options_many(lefts + 0.25 * (rights - lefts))
-        _, _, powers_b, _ = options_many(lefts + 0.75 * (rights - lefts))
         for k, (d0, d1) in enumerate(segments):
-            i = int(chosen[k])
-            # The chosen range's power is linear within the segment; extend it to both ends from two inner points, as right at an end its best power may tie with another.
-            da, db = d0 + 0.25 * (d1 - d0), d0 + 0.75 * (d1 - d0)
-            pa = float(powers_a[k, i])
-            pb = float(powers_b[k, i])
-            slope = (pb - pa) / (db - da)
-            lo_i, hi_i = ranges[key_range[i]]
-            p0 = min(max(pa - slope * (da - d0), lo_i), hi_i)
-            p1 = min(max(pb + slope * (d1 - db), lo_i), hi_i)
-            if deviations and abs(deviations[-1] - d0) <= tolerance:
-                # The same point, up to float noise: a jump must repeat its deviation exactly, or a client sees a segment through the hole.
-                d0 = deviations[-1]
-                if abs(powers[-1] - p0) <= tolerance:
-                    deviations.pop()
-                    powers.pop()
+            p0, p1 = float(first_powers[k]), float(last_powers[k])
+            # Each segment starts exactly where the one before it ends (see `_merge_close`), so where their powers differ, the curve repeats that deviation: a jump.
+            if deviations and abs(powers[-1] - p0) <= tolerance:
+                deviations.pop()
+                powers.pop()
             deviations += [d0, d1]
             powers += [p0, p1]
         # Drop interior points on a straight line, and the flat stretches beyond the ends.
@@ -4525,6 +4666,113 @@ class StorageScheduler(MetaStorageScheduler):
                 for lo, hi in ranges
             ), f"A response segment runs through a hole: {pa} to {pb} in {ranges}."
         return deviations, powers
+
+    #: The keys a later device in a chain may have (see :meth:`_response_curve`): its ranges, plan and values of energy, and the kinks of its groups.
+    CURVE_DOWNSTREAM_KEYS = frozenset(
+        {"ranges", "p", "value_up", "value_down", "device_kinks"}
+    )
+
+    @staticmethod
+    def _check_curve_costs(
+        ranges, kinks, device_kinks, energy_value, downstream
+    ) -> None:
+        """Raise a TypeError unless every cost :meth:`_response_curve` gets is one it knows to be convex and piecewise linear, with breakpoints it enumerates (see :meth:`_kink_deviations`).
+
+        Those are kinks, as ``(position, slope)`` or ``(position, slope, side)`` with a side of -1, 0 or 1 (at the connection, or in the device's own power),
+        a device's values of energy, as four numbers,
+        and later devices in a chain, as dicts with only the keys in :attr:`CURVE_DOWNSTREAM_KEYS`, whose least costs are piecewise linear too (see :meth:`_downstream_costs`).
+        A cost of any other form (a callable, a curve of another shape, a new key) needs its breakpoints enumerated before it is declared here.
+        Only checked with :attr:`CHECK_CURVE_SEGMENTS`, as in the tests.
+        """
+
+        def is_number(value) -> bool:
+            return isinstance(
+                value, (int, float, np.integer, np.floating)
+            ) and not isinstance(value, bool)
+
+        def check_ranges(value, what: str):
+            if not all(
+                isinstance(r, (tuple, list))
+                and len(r) == 2
+                and all(is_number(x) for x in r)
+                for r in value
+            ):
+                raise TypeError(f"{what} must be (min, max) pairs of numbers: {value}.")
+
+        def check_kinks(value, what: str):
+            for kink in value:
+                if not (
+                    isinstance(kink, (tuple, list))
+                    and len(kink) in (2, 3)
+                    and all(is_number(x) for x in kink)
+                    and (len(kink) == 2 or kink[2] in (-1, 0, 1))
+                ):
+                    raise TypeError(
+                        f"{what} must be kinks, as (position, slope) or (position, slope, side) with a side of -1, 0 or 1: {kink}."
+                    )
+
+        check_ranges(ranges, "A device's ranges")
+        check_kinks(kinks, "The connection's costs")
+        check_kinks(device_kinks, "The costs on the device's groups")
+        if energy_value is not None and not (
+            isinstance(energy_value, (tuple, list))
+            and len(energy_value) == 4
+            and all(is_number(x) for x in energy_value)
+        ):
+            raise TypeError(
+                f"A device's value of energy must be four numbers (slope_below, slope_above, value_up, value_down): {energy_value}."
+            )
+        for device in downstream:
+            if not isinstance(device, dict):
+                raise TypeError(
+                    f"A later device in the chain must be a dict: {device}."
+                )
+            unknown = set(device) - StorageScheduler.CURVE_DOWNSTREAM_KEYS
+            if unknown:
+                raise TypeError(
+                    f"A later device in the chain has costs the curve does not know to be piecewise linear: {sorted(unknown)}."
+                )
+            check_ranges(device["ranges"], "A later device's ranges")
+            check_kinks(
+                device.get("device_kinks", ()), "The costs on a later device's groups"
+            )
+            if not all(
+                is_number(device[key]) for key in ("p", "value_up", "value_down")
+            ):
+                raise TypeError(
+                    f"A later device's plan and values of energy must be numbers: {device}."
+                )
+
+    @staticmethod
+    def _merge_close(values: list[float], tolerance: float) -> list[float]:
+        """Sorted ``values`` without those within the tolerance of the one kept before them, keeping zero where it is among them.
+
+        Dropping each stretch no longer than the tolerance instead would leave a gap wherever several such stretches follow each other,
+        and the curve would bridge that gap with a sloped segment (through a hole between ranges, at a jump).
+        """
+        kept: list[float] = []
+        for value in values:
+            if kept and value - kept[-1] <= tolerance:
+                if value == 0.0:
+                    kept[-1] = value
+                continue
+            kept.append(value)
+        return kept
+
+    @staticmethod
+    def _kink_deviations(
+        positions: list[float], values: list[float], offset: float
+    ) -> list[float]:
+        """The deviations at which a power among ``values`` puts the connection on one of the ``positions``, and zero deviation, sorted.
+
+        In :meth:`_response_curve`, these bound the stretches over which each range's best power and cost are linear in the deviation
+        (the connection power is the deviation plus ``offset`` plus the device's power).
+        """
+        candidates = {0.0}
+        for position in positions:
+            for value in values:
+                candidates.add(position - offset - value)
+        return sorted(candidates)
 
     @staticmethod
     def _downstream_costs(
@@ -4586,17 +4834,19 @@ class StorageScheduler(MetaStorageScheduler):
         price_kink: dict[str, np.ndarray],
         commitments: list,
         n: int,
+        tolerance: float,
         planned_net: dict[str, np.ndarray] | None = None,
     ) -> dict[str, list[list[tuple[float, float]]]]:
         """Per commodity and slot, the connection's kinks as ``(position, slope)``, for the response curves (see :meth:`_response_curve`).
 
         Capacities, and commitments priced one way only, carry the side beyond which they cost (see :meth:`_connection_cost`);
         a device with a stock drops it, so a capacity at its plan costs both ways for it (see :meth:`_device_kinks_for`).
-        The price kink adds the consumption price less the production price; a hard site capacity adds :attr:`HARD_KINK_PRICE`;
+        The price kink adds the consumption price less the production price; a hard site capacity adds the sentinel slope :attr:`HARD_KINK_PRICE` (it has no price);
         a breach-priced one adds its breach price;
         a custom commitment on the commodity's whole connection (the flex-context's ``commitments``, not scoped to some devices) adds its up price less its down price at its baseline.
         Commitments on groups of devices are kinks in a device's own power (see :meth:`_group_kinks`).
         Given the planned connection power per commodity (``planned_net``), the window's peak breach ("any breach") adds a kink too (see :meth:`_peak_breach_kinks`).
+        Kinks at the same position (within ``tolerance``) that cost on the same side are one kink (see :meth:`_merge_kinks`).
         """
         consumption_prices: dict[str, np.ndarray] = {}
         production_prices: dict[str, np.ndarray] = {}
@@ -4679,8 +4929,32 @@ class StorageScheduler(MetaStorageScheduler):
                     )
                 ):
                     per_slot[t] += kinks
-            slopes[commodity] = per_slot
+            slopes[commodity] = [
+                self._merge_kinks(kinks, tolerance) for kinks in per_slot
+            ]
         return slopes
+
+    @staticmethod
+    def _merge_kinks(
+        kinks: list[tuple[float, ...]], tolerance: float
+    ) -> list[tuple[float, ...]]:
+        """The kinks with those at the same position (within ``tolerance``) that cost on the same side merged into one, with the sum of their slopes, at the position of the first.
+
+        Where no other slot breaches a breach-priced site capacity, the window's peak breach puts its kink at the capacity too (see :meth:`_peak_breach_kinks`),
+        a rounding error apart (such as 0.007 and 0.007000000000000001 MW), which would give the curve two breakpoints where there is one.
+        A kink without a side (or with side 0) costs both ways, so it merges only with another such kink.
+        """
+        merged: list[tuple[float, ...]] = []
+        for kink in kinks:
+            side = kink[2] if len(kink) > 2 else 0
+            for j, other in enumerate(merged):
+                other_side = other[2] if len(other) > 2 else 0
+                if side == other_side and abs(kink[0] - other[0]) <= tolerance:
+                    merged[j] = (other[0], other[1] + kink[1], *other[2:])
+                    break
+            else:
+                merged.append(tuple(kink))
+        return merged
 
     @staticmethod
     def _peak_breach_kinks(
@@ -5454,11 +5728,28 @@ class StorageScheduler(MetaStorageScheduler):
         return g < len(labels) and str(labels[g]).startswith(("asset:", "sensor:"))
 
     @staticmethod
+    def _is_device_commitment(c) -> bool:
+        """Whether a commitment is a device's own, such as its breach-priced consumption or production capacity, rather than one on a connection, a group or a scoped set of devices.
+
+        Only a device's own commitments keep the default device groups (one per device, labelled by number);
+        the others are labelled by their commodity, ``group:...`` or ``scoped-commitment-...`` (see :meth:`_device_group_labels`).
+        """
+        labels = StorageScheduler._device_group_labels(c)
+        return bool(labels) and not any(isinstance(label, str) for label in labels)
+
+    @staticmethod
     def _device_group_labels(c) -> set:
         """The labels of a commitment's device groups: the commodity for a commitment on a whole connection, ``group:...`` for a group, ``scoped-commitment-...`` for a scoped one."""
         if isinstance(c.device_group, pd.Series):
             return set(c.device_group.dropna().values)
         return {c.device_group}
+
+    @staticmethod
+    def _unlabeled_kink(kink: tuple) -> tuple:
+        """A kink of :meth:`_group_kinks` without its group label, as ``(position, slope, side)``, or as given if it has no label (such as a kink of the device's own value of energy)."""
+        if len(kink) > 3:
+            return (kink[0], kink[1], kink[3])
+        return tuple(kink[:2])
 
     def _group_kinks(
         self,
@@ -5469,14 +5760,20 @@ class StorageScheduler(MetaStorageScheduler):
         full_sets: list[set[int]],
         n: int,
         commodity_to_devices_keys=(),
-    ) -> tuple[list[list[tuple[float, float]]], np.ndarray, np.ndarray]:
+    ) -> tuple[
+        list[list[tuple[float, float, str | None, int]]], np.ndarray, np.ndarray
+    ]:
         """Per slot, the kinks of the commitments on groups of devices that device ``d`` belongs to, in its own power, and the room the groups' hard capacities leave it.
 
         A group's flow moves only with the device itself (the other devices are taken to keep their plans), so a kink of the group's flow at ``q``
         lies at ``q - (planned group flow - p)`` in the device's power, with the commitment's up price less its down price as its slope:
         a soft intermediate constraint (a group's consumption or production capacity, at its breach price),
         or a custom commitment scoped to some devices (``sensors`` or ``group``).
+        The device's own breach-priced consumption or production capacity counts as such a kink too (a group of the device alone), even where the device is alone on its connection.
         A group's hard power capacity bounds the device's power to what keeps the group's flow within it.
+        Each kink comes as ``(position, slope, label, side)``, with the label of the commitment's group and the side beyond which it costs:
+        a commitment priced one way only (such as a breach-priced capacity) costs only beyond it, also where the plan sits at it (see :meth:`_connection_cost`),
+        as moving back within a capacity breaches nothing.
 
         :returns: The kinks per slot, and the lowest and highest power the hard group capacities leave the device per slot (MW, -inf and inf where none applies).
         """
@@ -5492,7 +5789,7 @@ class StorageScheduler(MetaStorageScheduler):
                 np.zeros(n),
             )
 
-        kinks: list[list[tuple[float, float]]] = [[] for _ in range(n)]
+        kinks: list[list[tuple[float, float, str | None, int]]] = [[] for _ in range(n)]
         for c in commitments:
             if (
                 not isinstance(c, FlowCommitment)
@@ -5508,19 +5805,24 @@ class StorageScheduler(MetaStorageScheduler):
                     if isinstance(devices, (list, tuple, set))
                     else {devices}
                 )
+                # A commitment on every device of a commodity is one on its connection (see :meth:`_kink_slopes`),
+                # except a device's own, such as its breach-priced consumption or production capacity, which binds the device even where it is alone on its connection.
                 if d not in devices or (
                     not self._is_group_commitment(c)
+                    and not (devices == {d} and self._is_device_commitment(c))
                     and any(devices >= full for full in full_sets)
                 ):
                     continue
-                slope = float(c.upwards_deviation_price.iloc[t]) - float(
-                    c.downwards_deviation_price.iloc[t]
-                )
+                up = float(c.upwards_deviation_price.iloc[t])
+                down = float(c.downwards_deviation_price.iloc[t])
+                slope = up - down
                 position = float(c.quantity.iloc[t])
                 if slope > 0 and np.isfinite(position):
                     others = float(planned(devices)[t]) - p[t]
                     label = next(iter(self._device_group_labels(c)), None)
-                    kinks[t].append((position - others, slope, label))
+                    # A commitment priced one way only is a soft capacity: it costs only beyond it (as on the connection, see :meth:`_custom_connection_kinks`).
+                    side = 1 if down == 0 else (-1 if up == 0 else 0)
+                    kinks[t].append((position - others, slope, label, side))
 
         low = np.full(n, -np.inf)
         high = np.full(n, np.inf)
@@ -5938,6 +6240,8 @@ class StorageScheduler(MetaStorageScheduler):
         All values are in MW (consumption positive).
         Range sides are finite, since the scheduler requires a power capacity for every device.
         Soft (breach-priced) capacities do not narrow the band; only hard bounds do.
+        So a band may reach past the device's own breach-priced consumption or production capacity, up to its power capacity,
+        and it is the curve that weighs the breach price there (see :meth:`_group_kinks`).
         Each entry also carries ``retrigger_on_band_exit``, whether the client should trigger a new schedule when a reaction leaves its band.
         """
         num_flexible = len(sensors)
@@ -6067,6 +6371,7 @@ class StorageScheduler(MetaStorageScheduler):
             price_kink,
             commitments,
             n,
+            tolerance,
             planned_net=planned_net,
         )
 
@@ -6147,7 +6452,8 @@ class StorageScheduler(MetaStorageScheduler):
             }
             # Every kink, the groups' ones included, for the curves of the groups with a breach-priced limit (see :meth:`_group_curves`).
             info["group_kinks_all"] = [
-                [kink[:2] for kink in slot] for slot in info["group_kinks"]
+                [self._unlabeled_kink(kink) for kink in slot]
+                for slot in info["group_kinks"]
             ]
             # The same, with each kink's group label, so that the group curves can move a group's kinks to the room the other members leave.
             info["group_kinks_labeled"] = [
@@ -6156,7 +6462,7 @@ class StorageScheduler(MetaStorageScheduler):
             # Kinks of the device's own value of energy carry no group label, and stay.
             info["group_kinks"] = [
                 [
-                    kink[:2]
+                    self._unlabeled_kink(kink)
                     for kink in slot
                     if len(kink) < 3 or kink[2] not in served_groups
                 ]
@@ -6237,10 +6543,25 @@ class StorageScheduler(MetaStorageScheduler):
             )
             values_up = device_info[d]["values_up"]
             values_down = device_info[d]["values_down"]
+            if not self.CURVE_DEVICE_VALUES:
+                # Without the device's own value of energy, a device with a stock counts its groups' kinks at the plan both ways, as the connection's (see :meth:`_device_kinks_for`).
+                group_kinks = self._device_kinks_for(d, group_kinks)
             if self.CURVE_DEVICE_VALUES:
                 # With the device's own value of energy, every kink at the plan counts one way, measured from the slope below (see :meth:`_response_curve`).
                 device_kink_slopes = kink_slopes.get(commodity, [[]] * n)
                 plan_below, plan_above = plan_slopes[commodity]
+
+            def curve_in_slot(t: int, *args, device: int = d, **kwargs):
+                """The device's response curve in slot ``t`` (see :meth:`_response_curve`), with the device and slot named in any error from checking its segments.
+
+                The device is bound when this is defined, as a group curve may build the curve again later (see :meth:`_group_curves`).
+                """
+                try:
+                    return self._response_curve(*args, **kwargs)
+                except ResponseCurveSegmentError as error:
+                    raise ResponseCurveSegmentError(
+                        f"Device {sensors[device]}, slot {t} ({index[t]}): {error}"
+                    ) from error
 
             def device_value(t: int, curve_connection_power: float):
                 """The device's value of energy in slot ``t``, with the connection's marginal prices just below and above the planned connection power the curve sees."""
@@ -6279,7 +6600,8 @@ class StorageScheduler(MetaStorageScheduler):
                 if not in_soft_group:
                     return None
                 build = functools.partial(
-                    self._response_curve,
+                    curve_in_slot,
+                    t,
                     curve_ranges(t),
                     float(p[t]),
                     curve_connection_power,
@@ -6304,7 +6626,8 @@ class StorageScheduler(MetaStorageScheduler):
                     planned_net[commodity][t] + reference[t] - uncontrolled_plan[t]
                 )
                 responses.append(
-                    self._response_curve(
+                    curve_in_slot(
+                        t,
                         curve_ranges(t),
                         float(p[t]),
                         curve_connection_power,
@@ -6337,7 +6660,8 @@ class StorageScheduler(MetaStorageScheduler):
                     curve_connection_power = float(
                         connection_power + reference[t] - uncontrolled_plan[t]
                     )
-                    responses[-1] = self._response_curve(
+                    responses[-1] = curve_in_slot(
+                        t,
                         curve_ranges(t),
                         float(p[t]),
                         curve_connection_power,
@@ -6481,7 +6805,9 @@ class StorageScheduler(MetaStorageScheduler):
                                     moved_kinks.append((p, kink[1]))
                                     matched = True
                                 else:
-                                    moved_kinks.append(kink[:2])
+                                    moved_kinks.append(
+                                        StorageScheduler._unlabeled_kink(kink)
+                                    )
                             if matched:
                                 # Only a side with a breach-priced limit of this group has a breach to pay.
                                 curve = build(device_kinks=moved_kinks)
@@ -6672,6 +6998,8 @@ class StorageScheduler(MetaStorageScheduler):
         )
         if "infeasible" in (tc := scheduler_results.solver.termination_condition):
             raise InfeasibleProblemException(tc)
+        if tc == "maxTimeLimit":
+            current_app.logger.warning(time_limit_warning(scheduler_results))
         device_constraints = self._apply_stock_delta_slack(
             device_constraints,
             model,

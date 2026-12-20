@@ -154,6 +154,54 @@ def test_no_segment_runs_through_a_hole(seed):
     )
 
 
+@pytest.mark.parametrize("planned_connection_power", [-0.004, 0.002])
+def test_kinks_within_a_few_tolerances_of_the_plan_leave_no_segment_through_a_hole(
+    planned_connection_power,
+):
+    """Kinks a few tolerances either side of the planned connection power (say, breach-priced site capacities the plan reaches up to a rounding error) put several breakpoints within the tolerance of each other.
+
+    The curve counts those as one deviation, so the jump across the hole between idle and the minimum power each way stays a jump.
+    """
+    tolerance = 1e-6
+    ranges = [(-0.0054, -0.0014), (0.0, 0.0), (0.0014, 0.01)]
+    kinks = [
+        (planned_connection_power + 0.5 * tolerance, 1.0),
+        (planned_connection_power - 2 * tolerance, 1000.0),
+    ]
+    curve = StorageScheduler._response_curve(
+        ranges,
+        0.0,
+        planned_connection_power,
+        kinks,
+        tolerance,
+        energy_value=(0.25, 0.5, 0.1, 0.1),
+    )
+    assert_no_segment_in_a_hole(curve, ranges)
+
+
+@pytest.mark.parametrize("p", [0.0014, 0.005, 0.008])
+def test_a_charger_holding_a_relaxed_soc_minimum_jumps_to_idle_below_a_hard_site_capacity(
+    p,
+):
+    """A two-way charger plans to charge, and charging less would breach a relaxed SoC minimum, so it values its planned energy far above the price.
+
+    As the site's consumption rises towards a hard site capacity, the charger gives way down to its minimum charging power, then jumps to idle and on to its minimum discharging power.
+    The costs of its ranges cross within a few tolerances of other breakpoints there, and those breakpoints count as one, so each jump stays a jump.
+    """
+    tolerance = 1e-6
+    ranges = [(-0.0054, -0.0014), (0.0, 0.0), (0.0014, 0.01)]
+    kinks = [(0.01725, HARD, 1), (-0.01725, HARD, -1)]
+    curve = StorageScheduler._response_curve(
+        ranges, p, p, kinks, tolerance, energy_value=(11.15, 11.15, 10.0, 5e5)
+    )
+    assert_no_segment_in_a_hole(curve, ranges)
+    # Once the uncontrolled consumption fills the site capacity, the charger discharges.
+    assert evaluate(curve, 0.01725 + 0.001) < 0
+    # Wherever the charger can keep the connection within the hard capacity (idle up to it, then discharging), it does, not even a tolerance past it.
+    for deviation in np.linspace(0.0158, 0.0187, 2901):
+        assert deviation + evaluate(curve, deviation) <= 0.01725 + 1e-9
+
+
 @pytest.mark.parametrize(
     "site_power_capacity, flex_context_extra",
     [("12 kW", {}), ("100 kW", {"site-production-capacity": "12 kW"})],
@@ -810,10 +858,87 @@ def test_scheduler_counts_the_peak_breach_in_the_curve(app, db, monkeypatch):
         (pytest.approx(0.005, abs=1e-9), pytest.approx(1e6))
     ]
     # In the second hour, which sets the peak alone, moving back saves the peak price down to the capacity: the peak kink lies there, below the plan.
+    # It is one kink with the capacity's own, adding both prices.
     assert peak_planned == pytest.approx(0.005, abs=1e-9)
     assert [k[:2] for k in peak_kinks if k[0] == pytest.approx(0.004, abs=1e-9)] == [
-        (pytest.approx(0.004, abs=1e-9), pytest.approx(1e6))
-    ] * 2
+        (pytest.approx(0.004, abs=1e-9), pytest.approx(2e6))
+    ]
+
+
+def test_kinks_at_the_same_position_are_one_kink(app, db, monkeypatch):
+    """A battery on a site with a breach-priced import capacity of 7 kW (and the window's peak breach, which the flex-context adds by default), over a day of quarter-hours.
+
+    Where no other slot breaches the capacity, the peak breach kink lies at the capacity itself, a rounding error apart.
+    The curve sees the two as one kink with the sum of their slopes, so in no slot do two kinks that cost on the same side share a position.
+    """
+    from datetime import timedelta
+
+    from flexmeasures.data.models.planning.tests.test_reaction import (
+        WINTER_SPOT,
+        _battery_flex_model,
+        _build_site,
+        _compute_reaction,
+    )
+
+    quarter = timedelta(minutes=15)
+    hours = [h for h in range(24) for _ in range(4)]
+    site, battery_power, load_sensor, price_fields, end = _build_site(
+        db,
+        site_name="Response curve (kinks at one position)",
+        consumption_prices=[WINTER_SPOT[h] for h in hours],
+        production_prices=[WINTER_SPOT[h] - 100 for h in hours],
+        load_kw=[
+            round(1.5 + 2.0 * max(0.0, np.sin(np.pi * (q / 4 - 16) / 6)), 3)
+            for q in range(96)
+        ],
+        n_hours=96,
+        resolution=quarter,
+    )
+    seen = []
+    curve = StorageScheduler._response_curve
+
+    def spy(ranges, p, planned, kinks, *args, **kwargs):
+        seen.append(list(kinks))
+        return curve(ranges, p, planned, kinks, *args, **kwargs)
+
+    monkeypatch.setattr(StorageScheduler, "_response_curve", staticmethod(spy))
+    _compute_reaction(
+        site,
+        battery_power,
+        load_sensor,
+        price_fields,
+        end,
+        site_power_capacity=None,
+        flex_model=[
+            _battery_flex_model(
+                battery_power,
+                **{
+                    "power-capacity": "5 kW",
+                    "soc-at-start": "5 kWh",
+                    "soc-min": "1 kWh",
+                    "soc-max": "10 kWh",
+                },
+            )
+        ],
+        flex_context_extra={
+            "site-consumption-capacity": "7 kW",
+            "site-production-capacity": "2 kW",
+        },
+        resolution=quarter,
+    )
+    assert seen, "the battery gets curves"
+    at_the_capacity = []
+    for kinks in seen:
+        sided = [(k[0], k[2] if len(k) > 2 else 0) for k in kinks]
+        for i, (position, side) in enumerate(sided):
+            for other, other_side in sided[i + 1 :]:
+                assert not (
+                    side == other_side and abs(position - other) <= 1e-6
+                ), f"two kinks at {position} MW: {kinks}"
+        at_the_capacity += [k for k in kinks if abs(k[0] - 0.007) <= 1e-6]
+    # The capacity's breach price and the peak breach price, added up.
+    assert at_the_capacity
+    assert all(k[1] > 1e7 for k in at_the_capacity), at_the_capacity
 
 
 def test_float_noise_between_two_points_is_a_jump_not_a_segment():
@@ -1233,7 +1358,7 @@ def test_a_group_curve_holds_the_group_where_breaching_does_not_pay(app, db, mem
         ),
         (
             [-9, 2],
-            [[-54.8, 11.4], [-18.4, 11.4], [-7, 0], [3, 0], [9, -6], [54.8, -6]],
+            [[-46.8, 11.4], [-18.4, 11.4], [-7, 0], [3, 0], [9, -6], [46.8, -6]],
         ),
     ],
     ids=["below the limit (the docs example)", "at the limit"],

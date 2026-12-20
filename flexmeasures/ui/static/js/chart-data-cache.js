@@ -115,6 +115,21 @@ export function clipToWindow(records, start, end, resolutionMs) {
 }
 
 /**
+ * Keep the records that a direct fetch of this window would have returned, at the resolution they are spaced on.
+ *
+ * This is clipToWindow for records whose resolution is not known up front,
+ * such as those held for another window, which the chart shows straight away while the new window's data loads.
+ *
+ * @param {Object[]} records - Belief records, each with an `event_start` in milliseconds.
+ * @param {Date} start - Start of the window.
+ * @param {Date} end - End of the window.
+ * @returns {Object[]} - The records belonging to the window.
+ */
+export function recordsInWindow(records, start, end) {
+  return clipToWindow(records, start, end, effectiveResolutionMs(records));
+}
+
+/**
  * Drop records that describe the same belief twice.
  *
  * Splitting a window can hand back one event on both sides of the seam,
@@ -242,7 +257,7 @@ export function createChartDataCache({ maxAgeMs = DEFAULT_MAX_AGE_MS } = {}) {
         cached = assembled;
       }
 
-      return clipToWindow(assembled.data, start, end, effectiveResolutionMs(assembled.data));
+      return recordsInWindow(assembled.data, start, end);
     },
   };
 }
