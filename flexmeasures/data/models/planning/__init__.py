@@ -191,6 +191,56 @@ def _has_consumption_price_without_production_price(flex_context: dict | list) -
 _DROP = object()
 
 
+def _is_stock_field(key: str) -> bool:
+    """Whether a serialized flex-model field belongs to a stock: the state-of-charge sensor or one of the soc-* fields."""
+    return key == "state-of-charge" or key.startswith("soc-")
+
+
+def _stored_stock_shares(
+    entries: list[dict], asset_ids: list[int | None], db_flex_model: dict[int, dict]
+) -> list[str]:
+    """Decide, per passed flex-model entry, how much of its asset's stored stock it takes.
+
+    An asset stores at most one stock, but a request may hold several entries for that asset.
+    Handing the stored stock to each of them would have several entries define the same stock,
+    so for an asset whose stored flex-model refers to a state-of-charge sensor:
+
+    - An entry that defines its own state-of-charge takes none of the stored stock fields.
+    - Of the other entries, the first that gives soc-* fields of its own (else the first) holds the stored stock: it takes all of it.
+    - Another entry that gives soc-* fields of its own is a stock of its own, such as a second charging session, and takes none of it.
+    - Another entry without soc-* fields of its own shares the stored stock, such as a battery's second power sensor:
+      it takes the state-of-charge sensor, while the soc-* fields stay with the holder.
+
+    :param entries:         The passed (serialized) flex-model entries.
+    :param asset_ids:       The asset ID of each entry, or None if it has none.
+    :param db_flex_model:   The stored (serialized) flex-models, by asset ID.
+    :returns:               Per entry: "all", "sensor" or "none".
+    """
+
+    def gives_soc_fields(entry: dict) -> bool:
+        return any(_is_stock_field(k) and k != "state-of-charge" for k in entry)
+
+    shares = ["all"] * len(entries)
+    for asset_id, stored in db_flex_model.items():
+        stored_soc = stored.get("state-of-charge")
+        if not (isinstance(stored_soc, dict) and "sensor" in stored_soc):
+            # Without a stored state-of-charge sensor, each entry has a stock of its own anyway.
+            continue
+        indices = [i for i, a in enumerate(asset_ids) if a == asset_id]
+        for i in indices:
+            if "state-of-charge" in entries[i]:
+                shares[i] = "none"
+        candidates = [i for i in indices if "state-of-charge" not in entries[i]]
+        if not candidates:
+            continue
+        with_soc_fields = [i for i in candidates if gives_soc_fields(entries[i])]
+        holder = with_soc_fields[0] if with_soc_fields else candidates[0]
+        for i in candidates:
+            if i != holder:
+                shares[i] = "none" if gives_soc_fields(entries[i]) else "sensor"
+    return shares
+
+
 def _refuse_unset_sensor_references(value: Any, config_name: str) -> None:
     """Refuse a sensor reference without a sensor in a passed flex-config.
 
@@ -597,10 +647,23 @@ class Scheduler(DataGenerator):
                         asset_id = self._get_sensor_or_raise(
                             soc_sensor_ref["sensor"]
                         ).asset_id
-            if asset_id in db_flex_model:
-                flex_model_d = {**db_flex_model[asset_id], **flex_model_d}
-            amended_flex_model.append(flex_model_d)
             asset_ids.append(asset_id)
+
+        # Merge each entry with the stored flex-model of its asset, handing out a stored stock as `_stored_stock_shares` decides
+        shares = _stored_stock_shares(flex_model, asset_ids, db_flex_model)
+        for flex_model_d, asset_id, share in zip(flex_model, asset_ids, shares):
+            if asset_id in db_flex_model:
+                stored = db_flex_model[asset_id]
+                if share == "sensor":
+                    stored = {
+                        k: v
+                        for k, v in stored.items()
+                        if not _is_stock_field(k) or k == "state-of-charge"
+                    }
+                elif share == "none":
+                    stored = {k: v for k, v in stored.items() if not _is_stock_field(k)}
+                flex_model_d = {**stored, **flex_model_d}
+            amended_flex_model.append(flex_model_d)
         amended_db_flex_model = [
             {**v, "asset": k} for k, v in db_flex_model.items() if k not in asset_ids
         ]

@@ -650,3 +650,138 @@ def test_collect_flex_config_resolves_references_whose_sensor_was_deleted(fresh_
     )
     with pytest.raises(ValidationError, match="has no sensor"):
         scheduler.collect_flex_config()
+
+
+def _charger_with_stored_stock(fresh_db):
+    """Make a charger asset with two power sensors and a state-of-charge sensor, and store a stock on it."""
+    asset_type = GenericAssetType(name="test-charger-type-stored-stock")
+    asset = GenericAsset(
+        name="test-charger-stored-stock", generic_asset_type=asset_type
+    )
+    fresh_db.session.add_all([asset_type, asset])
+    fresh_db.session.flush()
+    power = Sensor(
+        name="power",
+        unit="kW",
+        event_resolution=timedelta(minutes=15),
+        generic_asset=asset,
+    )
+    power_2 = Sensor(
+        name="power 2",
+        unit="kW",
+        event_resolution=timedelta(minutes=15),
+        generic_asset=asset,
+    )
+    soc = Sensor(
+        name="state of charge",
+        unit="kWh",
+        event_resolution=timedelta(0),
+        generic_asset=asset,
+    )
+    fresh_db.session.add_all([power, power_2, soc])
+    fresh_db.session.flush()
+    asset.flex_model = {
+        "state-of-charge": {"sensor": soc.id},
+        "soc-min": "0 kWh",
+        "soc-max": "60 kWh",
+        "power-capacity": "11 kW",
+    }
+    fresh_db.session.commit()
+    return asset, power, power_2, soc
+
+
+def _deserialized_scheduler(asset, flex_model: list[dict]) -> StorageScheduler:
+    """Make a scheduler for the asset and check its configuration, which classifies its devices into stocks."""
+    start = datetime(2026, 1, 1, tzinfo=ZoneInfo("Europe/Amsterdam"))
+    scheduler = StorageScheduler(
+        asset_or_sensor=asset,
+        start=start,
+        end=start + timedelta(hours=8),
+        resolution=timedelta(minutes=15),
+        flex_model=flex_model,
+        flex_context={"consumption-price": "10 EUR/MWh"},
+    )
+    scheduler.deserialize_config()
+    return scheduler
+
+
+def test_stored_stock_goes_to_one_of_two_charging_sessions(fresh_db):
+    """Two charging sessions on a charger that stores a state-of-charge sensor are two stocks (GH-2980).
+
+    Each session gives SoC fields of its own, so only the first takes the stored stock,
+    rather than both defining the stock of the stored state-of-charge sensor and failing validation.
+    """
+    asset, power, _, soc = _charger_with_stored_stock(fresh_db)
+    scheduler = _deserialized_scheduler(
+        asset,
+        [
+            {
+                "sensor": power.id,
+                "soc-at-start": "10 kWh",
+                "soc-targets": [
+                    {"datetime": "2026-01-01T03:00+01:00", "value": "40 kWh"}
+                ],
+            },
+            {
+                "sensor": power.id,
+                "soc-at-start": "0 kWh",
+                "soc-targets": [
+                    {"datetime": "2026-01-01T07:00+01:00", "value": "30 kWh"}
+                ],
+            },
+        ],
+    )
+    live, expected = scheduler.device_inventory.devices
+    assert live.stock_key == soc.id
+    assert expected.stock_key < 0  # a stock of its own
+    assert "soc_max" in live.flex_model
+    assert "soc_max" not in expected.flex_model
+
+
+def test_stored_stock_is_shared_by_devices_without_soc_fields(fresh_db):
+    """A second device of the asset, giving no SoC fields of its own, shares the stored stock.
+
+    The stored soc-* fields go to one device only, so they do not make two entries define the shared stock.
+    """
+    asset, power, power_2, soc = _charger_with_stored_stock(fresh_db)
+    scheduler = _deserialized_scheduler(
+        asset,
+        [
+            {"sensor": power.id, "soc-at-start": "10 kWh"},
+            {"sensor": power_2.id},
+        ],
+    )
+    assert [device.stock_key for device in scheduler.device_inventory.devices] == [
+        soc.id,
+        soc.id,
+    ]
+    assert scheduler.device_inventory.stock_params(soc.id)["soc_max"] is not None
+
+
+def test_stored_stock_skips_an_entry_with_its_own_state_of_charge(fresh_db):
+    """An entry defining its own state-of-charge takes none of the stored stock, which goes to the next entry instead."""
+    asset, power, power_2, soc = _charger_with_stored_stock(fresh_db)
+    own_soc = Sensor(
+        name="own state of charge",
+        unit="kWh",
+        event_resolution=timedelta(0),
+        generic_asset=asset,
+    )
+    fresh_db.session.add(own_soc)
+    fresh_db.session.commit()
+    scheduler = _deserialized_scheduler(
+        asset,
+        [
+            {
+                "sensor": power.id,
+                "state-of-charge": {"sensor": own_soc.id},
+                "soc-at-start": "5 kWh",
+            },
+            {"sensor": power_2.id, "soc-at-start": "10 kWh"},
+        ],
+    )
+    own, other = scheduler.device_inventory.devices
+    assert own.stock_key == own_soc.id
+    assert "soc_max" not in own.flex_model
+    assert other.stock_key == soc.id
+    assert "soc_max" in other.flex_model

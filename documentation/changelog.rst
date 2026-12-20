@@ -27,6 +27,7 @@ Infrastructure / Support
 
 Bugfixes
 -----------
+* A charger with several charging sessions in one request no longer fails with a conflict over its stored state-of-charge sensor: the stored stock goes to one session only, while a second device of a battery, which gives no state-of-charge fields of its own, still shares it [see `PR #3054 <https://www.github.com/FlexMeasures/flexmeasures/pull/3054>`_]
 * Sensor charts show events that reach past the selected period, such as a monthly or yearly tariff viewed over a few days, rather than leaving them out [see `PR #3044 <https://www.github.com/FlexMeasures/flexmeasures/pull/3044>`_]
 
 
