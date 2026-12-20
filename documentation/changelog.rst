@@ -15,6 +15,7 @@ Infrastructure / Support
 
 Bugfixes
 -----------
+* A charger with several charging sessions in one request no longer fails with a conflict over its stored state-of-charge sensor: the stored stock goes to one session only, while a second device of a battery, which gives no state-of-charge fields of its own, still shares it [see `PR #3054 <https://www.github.com/FlexMeasures/flexmeasures/pull/3054>`_]
 * A committed quantity far beyond the devices' flow limits, or a stock commitment on a storage with losses, no longer makes the scheduling problem infeasible under a non-convex cost curve. Should the bound on commitment deviations turn out too tight, which shows as an infeasible problem or a deviation at that bound, the scheduler solves again under a loose bound and logs an error [see `PR #2411 <https://www.github.com/FlexMeasures/flexmeasures/pull/2411>`_]
 
 
