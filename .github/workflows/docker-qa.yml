@@ -22,9 +22,9 @@ on:
   workflow_dispatch:
     inputs:
       flexmeasures-client-ref:
-        description: "Branch/tag/ref to use from FlexMeasures/flexmeasures-client"
+        description: "Branch/tag/ref to use from FlexMeasures/flexmeasures-client (on 1.0.x, see QA_CLIENT_REF_DEFAULT below)"
         required: false
-        default: "main"
+        default: "v0.9.5"
   push:
     tags:
       - "v*"
@@ -41,7 +41,7 @@ on:
         description: "Branch/tag/ref to use from FlexMeasures/flexmeasures-client"
         type: string
         required: false
-        default: "main"
+        default: "v0.9.5"
 
 permissions:
   contents: read
@@ -56,6 +56,11 @@ env:
   # The stack lives only as long as this job, so these need not be secret.
   FLEXMEASURES_HEMS_EMAIL: admin@admin.com
   FLEXMEASURES_HEMS_PASSWORD: admin-password
+  # On 1.0.x, QA runs the HEMS example of client v0.9.5, also when started by a pushed tag (which passes no inputs).
+  # Clients since v0.9.6 trigger reports through the asset report API, which only exists since FlexMeasures v1.1.0,
+  # so the last client whose HEMS example still reports through the server CLI is v0.9.5.
+  # Its example has credentials built in, with a password 1.0.x refuses, so a step below writes the ones above into it.
+  QA_CLIENT_REF_DEFAULT: v0.9.5
 
 jobs:
   qa:
@@ -75,13 +80,13 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: FlexMeasures/flexmeasures-client
-          ref: ${{ inputs.flexmeasures-client-ref || 'main' }}
+          ref: ${{ inputs.flexmeasures-client-ref || env.QA_CLIENT_REF_DEFAULT }}
           path: flexmeasures-client
 
       - name: Determine client QA capabilities
         id: client-qa
         env:
-          CLIENT_REF: ${{ inputs.flexmeasures-client-ref || 'main' }}
+          CLIENT_REF: ${{ inputs.flexmeasures-client-ref || env.QA_CLIENT_REF_DEFAULT }}
         run: |
           # The ingestion tutorial supports client 0.7.0 or newer. HEMS was
           # introduced in 0.8.0, and release tags should use the matching PyPI
@@ -92,6 +97,7 @@ jobs:
           use_legacy_cli_wrapper=false
           use_legacy_job_responses=false
           adapt_v080_hems_simulation=false
+          patch_hems_credentials=false
           client_version=
           client_source="checked-out project"
 
@@ -130,6 +136,12 @@ jobs:
             # scripts invoke `flexmeasures` directly and need the PATH wrapper.
             if (( major == 0 && (minor < 9 || (minor == 9 && patch < 4)) )); then
               use_legacy_cli_wrapper=true
+            fi
+
+            # Up to client 0.9.5, the HEMS example logs in with a built-in password ("admin"),
+            # which is shorter than the 12 characters FlexMeasures 1.0.x requires.
+            if (( major == 0 && (minor < 9 || (minor == 9 && patch <= 5)) )); then
+              patch_hems_credentials=true
             fi
           else
             # Branches, commits, and main are assumed to contain the current
@@ -188,6 +200,7 @@ jobs:
             'Legacy job responses:' "$use_legacy_job_responses" \
             'Legacy CLI wrapper:' "$use_legacy_cli_wrapper" \
             'v0.8.0 HEMS simulation shim:' "$adapt_v080_hems_simulation" \
+            'HEMS credentials shim:' "$patch_hems_credentials" \
             'Ingestion API support:' "$ingestion_api_support" \
             'Planned client ingestion:' "$ingestion_coverage" \
             'Forecasting API support:' "$forecasting_api_support" \
@@ -206,6 +219,7 @@ jobs:
             echo "use_legacy_cli_wrapper=$use_legacy_cli_wrapper"
             echo "use_legacy_job_responses=$use_legacy_job_responses"
             echo "adapt_v080_hems_simulation=$adapt_v080_hems_simulation"
+            echo "patch_hems_credentials=$patch_hems_credentials"
             echo "client_version=$client_version"
           } >> "$GITHUB_OUTPUT"
 
@@ -321,6 +335,28 @@ jobs:
             fi
             sed -i "s/2026-/${qa_hems_year}-/g" "${dated_hems_files[@]}"
             echo "Shifted v0.8.0 HEMS fixtures from 2026 to $qa_hems_year"
+          fi
+
+          if [[ "${{ steps.client-qa.outputs.patch_hems_credentials }}" == true ]]; then
+            # Write this job's HEMS admin credentials over the ones built into const.py.
+            # Fail loudly if the expected lines are missing, rather than run with credentials the server refuses.
+            python3 - <<'PY'
+          import os
+          import re
+          import sys
+
+          path = "const.py"
+          with open(path) as f:
+              source = f.read()
+          for name, env_var in (("usr", "FLEXMEASURES_HEMS_EMAIL"), ("pwd", "FLEXMEASURES_HEMS_PASSWORD")):
+              pattern = re.compile(rf'^{name} = "[^"]*"', re.MULTILINE)
+              if len(pattern.findall(source)) != 1:
+                  sys.exit(f"Could not find exactly one built-in `{name} = \"...\"` line in examples/HEMS/{path}; the HEMS credentials shim needs updating.")
+              source = pattern.sub(lambda _: f"{name} = {os.environ[env_var]!r}", source)
+          with open(path, "w") as f:
+              f.write(source)
+          print(f"Wrote this job's HEMS admin credentials into examples/HEMS/{path}")
+          PY
           fi
 
           # Older client releases do not support FLEXMEASURES_CLI_CMD. They
