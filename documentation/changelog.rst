@@ -16,6 +16,7 @@ Infrastructure / Support
 Bugfixes
 -----------
 * A fresh ``pip install flexmeasures`` can start the app again: it failed with ``No module named 'six'``, which we used without declaring it, since python-dateutil 4 no longer brings it in [see `PR #3064 <https://www.github.com/FlexMeasures/flexmeasures/pull/3064>`_]
+* With ``SENTRY_DSN`` set, FlexMeasures failed to start when pip installed sentry-sdk 3, which no longer accepts ``send_default_pii``; FlexMeasures 1.2.1 requires sentry-sdk below 3, and support for sentry-sdk 3 follows in v1.3.0 (see issue #3062 on GitHub)
 * A device in a multi-device flex-model can give its ``state-of-charge`` as a time series, instead of crashing the scheduler [see `PR #3055 <https://www.github.com/FlexMeasures/flexmeasures/pull/3055>`_]
 * Sensor charts show events that reach past the selected period, such as a monthly or yearly tariff viewed over a few days, rather than leaving them out [see `PR #3044 <https://www.github.com/FlexMeasures/flexmeasures/pull/3044>`_]
 

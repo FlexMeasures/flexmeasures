@@ -98,7 +98,7 @@ dependencies = [
     # so we declare it rather than lean on it arriving transitively.
     # The floor is Flask-Limiter's own, as we only use the long-standing limits.parse.
     "limits>=3.13",
-    "sentry-sdk[flask]>=2.52.0",
+    "sentry-sdk[flask]>=2.52.0,<3",
     "marshmallow>=3",
     "marshmallow-oneofschema>=3.2.0",
     "marshmallow-polyfield>=5.11",
