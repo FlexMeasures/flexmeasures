@@ -2222,10 +2222,14 @@ class MetaStorageScheduler(Scheduler):
                 self.flex_model
             )
             for d, sensor_flex_model in enumerate(self.flex_model):
+                state_of_charge = sensor_flex_model["sensor_flex_model"].get(
+                    "state-of-charge"
+                )
+                # Only a sensor reference (a dict) carries a sensor id; a time series (a list) does not.
                 soc_sensor_id = (
-                    sensor_flex_model["sensor_flex_model"]
-                    .get("state-of-charge", {})
-                    .get("sensor", None)
+                    state_of_charge.get("sensor")
+                    if isinstance(state_of_charge, dict)
+                    else None
                 )
                 soc_sensor = None
                 if soc_sensor_id is not None:

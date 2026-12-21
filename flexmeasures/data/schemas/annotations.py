@@ -68,7 +68,7 @@ class AnnotationSchema(Schema):
         allow_none=True,
         format="iso",
         metadata={
-            "description": "Time when the annotation was recorded, in ISO 8601 format (default: now).",
+            "description": "Time when the annotation was recorded, in ISO 8601 format. Stays empty if omitted.",
             "example": "2026-02-01T17:43:56+01:00",
         },
     )

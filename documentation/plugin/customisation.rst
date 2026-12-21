@@ -156,7 +156,6 @@ If you also want to install your requirements, you could for instance add these 
 .. note:: No need to install flexmeasures here, as the Docker image we are based on already installed FlexMeasures from code. The FlexMeasures image has a virtual environment at ``/app/.venv`` which is already in the PATH. Using ``pip install`` will add your plugin dependencies to this virtual environment.
 
 
-
 Adding your own style sheets
 ----------------------------
 
@@ -329,6 +328,31 @@ Then the page will show these two breadcrumbs.
 
 In the same way, you can customize the siblings that are shown as drop-down for the current (right-most) breadcrumb.
 For this, the attribute is named "breadcrumb_siblings" and follows the same syntax. One use case might be to set it to empty (``[]``).
+
+
+.. _attribute_namespaces:
+
+Keeping your attributes under a namespace of their own
+---------------------------------------------------------
+
+A plugin or connector that stores its own details on assets or sensors, such as a device's identifier in another system, best keeps them under one attribute named after it.
+That keeps them apart from attributes that FlexMeasures, users and other plugins set, and makes it clear who wrote them.
+For example, a connector speaking S2 could keep a device's details like this:
+
+.. code-block:: python
+
+    my_asset.attributes["s2"] = {
+        "node-id": "e3b0c442",
+        "manufacturer": "Acme",
+        "power-ranges": [["0 kW", "0 kW"], ["0.8 kW", "2.5 kW"]],
+    }
+
+The host lists the namespaces that its connectors write in the :ref:`FLEXMEASURES_ATTRIBUTE_NAMESPACES <attribute-namespaces-config>` setting,
+for example ``FLEXMEASURES_ATTRIBUTE_NAMESPACES = ["s2"]`` for a connector that keeps its details under ``s2``.
+On the asset, sensor and organisation pages, the UI shows each listed namespace as a table of its own, headed by its name.
+The other attributes share one table, where a mapping that is not a listed namespace (such as ``status_specs``) is shown as one row of JSON.
+
+.. note:: Secrets, such as a provider's tokens, do not belong in attributes. See :ref:`storing_connection_secrets`.
 
 
 Creating your own template assets (for scaling setups)
@@ -544,3 +568,33 @@ The sensor page offers it on the sensors it applies to.
 The fast chart (the "Fast chart" toggle) only draws the built-in chart types, so the asset and sensor pages draw your chart types with Vega-Lite.
 
 .. note:: The fields of ``AssetChartType`` and ``SensorChartType`` are provisional, and may still change before plugins can rely on them.
+
+
+Letting admins manage your connector from the UI
+-------------------------------------------------
+
+The :ref:`connectors page <admin_connectors>` manages a connector daemon through a small HTTP admin API which the daemon exposes,
+and which a host lists in :ref:`FLEXMEASURES_CONNECTORS <connectors-config>`.
+FlexMeasures calls it server-side with ``flexmeasures.utils.connector_admin.ConnectorAdminClient``, sending ``Authorization: Bearer <token>``.
+A daemon which answers these routes shows up on the page without any further code in FlexMeasures:
+
+* ``GET /health`` answers ``200`` with ``status`` (``"ok"`` or ``"degraded"``, with a ``detail``), ``connector`` (its kind, such as ``"s2connect"``), ``version``, ``started_at``,
+  ``endpoint_name``, ``node_id``, ``fingerprint`` (``SHA256:...``), ``pairing_url``, ``deployment``, ``devices_paired`` and ``devices_connected``.
+* ``GET /devices`` answers a list of ``{"node_id", "name", "asset_id", "paired_at", "connected", "last_seen", "control_type", "address"}``, where ``asset_id`` is the FlexMeasures asset the device maps to (``null`` until its first connection).
+* ``POST /pairing-code`` (empty body) answers ``201`` with ``code``, ``expires_at``, ``ttl`` (seconds), ``fingerprint``, ``pairing_url`` and ``qr_svg`` (an SVG document, or ``null``),
+  or ``429 {"error": "rate_limited", "retry_after": 5}`` when codes are requested faster than once per 5 seconds.
+* ``DELETE /devices/{node_id}`` answers ``204`` once the device is unpaired (its FlexMeasures asset is kept), or ``404 {"error": "not_found"}``.
+* ``GET /pairing-attempts`` (optional, FlexMeasures tolerates a ``404``) answers a list of ``{"at", "address", "outcome", "detail"}``, with ``outcome`` one of ``paired``, ``rejected`` or ``expired``.
+* ``GET /pairing-candidates`` (optional: on a ``404`` the page leaves out its *Waiting to pair* section) answers a list of the devices which wait to be paired,
+  ``{"node_id", "kind", "name", "brand", "model", "address", "prepared", "error"}``, where ``kind`` is ``"longpolling"`` for a device which waits for a code to be typed in,
+  or ``"prepare"`` for a device which asked the daemon for a code (S2 Connect ``preparePairing``), which the daemon then also lists as ``pairing_code`` (to be accepted on the device).
+* ``POST /pairing-candidates/{node_id}/pair`` with ``{"pairing_code": "..."}``, the code the device shows, answers ``202`` once the daemon starts pairing,
+  ``400 {"error": "invalid_pairing_code"}`` when it refuses the code, or ``404 {"error": "not_found"}`` when the device no longer waits.
+* ``POST /pairing-candidates/{node_id}/prepare`` (empty body) asks the device, on its next poll, to show its own pairing code (S2 Connect ``preparePairing``), for the admin to type in with ``pair``,
+  and ``DELETE /pairing-candidates/{node_id}/prepare`` withdraws a request for a code (S2 Connect ``cancelPreparePairing``), also the code offered to a device of kind ``"prepare"``;
+  both answer ``202`` (the ``DELETE`` also ``204``), or ``404 {"error": "not_found"}`` when the device no longer waits.
+
+Timestamps are RFC 3339 with an offset. A wrong or missing token answers ``401 {"error": "unauthorized"}``;
+a daemon without a token configured should serve loopback peers only and answer ``403`` to others.
+The page shows the QR code SVG as an image (a ``data:`` URI in an ``<img>``), so it runs no scripts and loads no other resources;
+keep it a self-contained SVG document of at most 64 kB, with the SVG namespace (``xmlns="http://www.w3.org/2000/svg"``), without which browsers do not draw an SVG as an image.

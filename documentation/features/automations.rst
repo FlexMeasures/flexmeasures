@@ -357,6 +357,7 @@ Each run of the waiting automation then waits for the latest run of automation 7
 It queues its jobs as soon as that run has ended successfully, and is *skipped* if it failed, so that it never computes on input that was never produced.
 A skipped run says which upstream run it was skipped for, and anything waiting for a skipped run is skipped, too,
 unless a runner's catch-up bound skipped it (see below).
+A user who may not read that upstream automation, as it belongs to another organisation, is not told its name: to them, the run was skipped for an automation of another organisation.
 A job that gets killed cannot report how it ended, so the runner looks that up in Redis on each tick: its run counts as failed, rather than leaving what waits for it waiting forever.
 To have a run go ahead even when the run it waits for failed, also pass ``--allow-failure-of 7``.
 
@@ -461,7 +462,7 @@ Runs and retries
 ----------------
 
 Every scheduled run a runner picks up gets a record in the database, which outlives the jobs it creates (jobs in Redis expire).
-These records expire, too, though much later: once an hour, the runner deletes the runs that are older than their automation type's time-to-live (by default 14 days for ingestion, 90 days for scheduling and 60 days for other types).
+These records expire, too, though much later: once an hour, the runner deletes the runs that are older than their automation type's time-to-live (by default 14 days for types whose jobs go to the ingestion queue, such as those of plugins that import data, 90 days for the scheduling queue and 60 days for other types).
 It always keeps the latest run of each automation, and a failure that monitoring has not reported yet.
 See :ref:`automation_dblogs_ttl`.
 The runner claims the run before doing any work, and the database allows only one record per automation, scheduled time and revision, so two runners started in the same minute cannot both execute it.
