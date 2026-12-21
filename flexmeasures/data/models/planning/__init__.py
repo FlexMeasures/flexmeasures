@@ -593,7 +593,8 @@ class Scheduler(DataGenerator):
                     asset_id = self._get_sensor_or_raise(sensor_id).asset_id
                 else:
                     soc_sensor_ref = flex_model_d.get("state-of-charge")
-                    if soc_sensor_ref is not None:
+                    # Only a sensor reference (a dict) points to an asset; a time series (a list) does not.
+                    if isinstance(soc_sensor_ref, dict):
                         asset_id = self._get_sensor_or_raise(
                             soc_sensor_ref["sensor"]
                         ).asset_id
