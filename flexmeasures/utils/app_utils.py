@@ -200,13 +200,29 @@ def init_sentry(app: Flask):
         ],
         debug=app.debug,
         release=f"flexmeasures@{fm_version}",
-        send_default_pii=send_default_pii,
         environment=app.config.get("FLEXMEASURES_ENV"),
         before_send=before_send if filters else None,
+        **_sentry_personal_data_options(send_default_pii, sentry_config),
         **sentry_config,
     )
     sentry_sdk.set_tag("mode", app.config.get("FLEXMEASURES_MODE"))
     sentry_sdk.set_tag("platform-name", app.config.get("FLEXMEASURES_PLATFORM_NAME"))
+
+
+def _sentry_personal_data_options(send_default_pii: bool, sentry_config: dict) -> dict:
+    """Tell the installed sentry-sdk whether personal data may be sent.
+
+    sentry-sdk 2 takes ``send_default_pii``. sentry-sdk 3 rejects that option (sentry_sdk.init
+    raises a TypeError, so the app would not start) and replaced it with ``data_collection``,
+    whose defaults do collect user info (such as the client's IP address) and cookies.
+    Without the host's opt-in, we switch exactly those off, which is what sentry-sdk 2 left out.
+    A ``data_collection`` set in FLEXMEASURES_SENTRY_CONFIG is passed on as it is.
+    """
+    if "send_default_pii" in sentry_sdk.consts.DEFAULT_OPTIONS:
+        return {"send_default_pii": send_default_pii}
+    if send_default_pii or "data_collection" in sentry_config:
+        return {}
+    return {"data_collection": {"user_info": False, "cookies": {"mode": "off"}}}
 
 
 def root_dispatcher():

@@ -13,7 +13,7 @@ New features
 Infrastructure / Support
 -------------------------
 
-* Upgrade the locked dependencies (which the Docker image installs), notably sentry-sdk to 3, python-dateutil to 4, croniter to 8, flask-security-too to 5.9.4 and highspy to 1.16; logged errors keep reaching Sentry as events and refresh-token retries within the grace period keep returning the same replacement token, as before [see `PR #3043 <https://www.github.com/FlexMeasures/flexmeasures/pull/3043>`_]
+* Upgrade the locked dependencies (which the Docker image installs), notably sentry-sdk to 3, python-dateutil to 4, croniter to 8, flask-security-too to 5.9.4 and highspy to 1.16; logged errors keep reaching Sentry as events and refresh-token retries within the grace period keep returning the same replacement token, as before; with sentry-sdk 3, ``send_default_pii`` in ``FLEXMEASURES_SENTRY_CONFIG`` becomes ``data_collection``, so FlexMeasures still starts with ``SENTRY_DSN`` set and still sends no IP addresses or cookies by default; remove options that sentry-sdk 3 no longer accepts (such as ``profiles_sample_rate`` or ``enable_tracing``) from ``FLEXMEASURES_SENTRY_CONFIG``, or FlexMeasures will not start [see `PR #3043 <https://www.github.com/FlexMeasures/flexmeasures/pull/3043>`_]
 
 Bugfixes
 -----------
