@@ -5502,6 +5502,13 @@ def _run_report_automation(
     def queue_report() -> dict[str, Any]:
         return reporter.compute(as_job=True, parameters=parameters)
 
+    def index_report(job_id: str) -> None:
+        from flexmeasures.data.services.reporting import index_reporting_job
+
+        index_reporting_job(
+            job_id, [sensor.id for sensor in report_sensors["output_sensors"]]
+        )
+
     if automation_run is None:
         return queue_report()
     return queue_single_job_of_run(
@@ -5511,6 +5518,7 @@ def _run_report_automation(
         kind="report",
         queue="reporting",
         payload={"start": parameters["start"], "end": parameters["end"]},
+        index_job=index_report,
     )
 
 
@@ -5640,13 +5648,17 @@ def queue_single_job_of_run(
     kind: str,
     queue: str,
     payload: dict[str, Any] | None = None,
+    index_job: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Queue the one job of a report or plugin run, unless an earlier attempt at the run already did.
 
     The job is recorded before it is queued, so that a second attempt can tell whether the first one got to queue it.
+    An earlier attempt may also have queued the job and then failed to index it,
+    so a second attempt that finds the job indexes it again, which does no harm if it was indexed already.
 
-    :param queue_job:   queues the job, under the ID that `automation_run_job_id` gives it.
+    :param queue_job:   queues the job, under the ID that `automation_run_job_id` gives it, and indexes it.
     :param payload:     what a later attempt needs to queue the same job.
+    :param index_job:   indexes the job under its ID, for the job listings (see `JobMap`).
     """
     job_id = automation_run_job_id(run.id, logical_job_key)
     [intent] = ensure_automation_run_job_intents(
@@ -5661,7 +5673,10 @@ def queue_single_job_of_run(
             }
         ],
     )
-    if not reconcile_automation_job_intent(intent):
+    if reconcile_automation_job_intent(intent):
+        if index_job is not None:
+            index_job(job_id)
+    else:
         try:
             queue_job()
         except Exception:

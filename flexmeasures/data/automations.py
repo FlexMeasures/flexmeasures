@@ -325,13 +325,16 @@ class AutomationHandler:
                 },
             )
             queue.enqueue_job(job)
+            index_job(job.id)
+            return {"job_id": job.id, "n_jobs": 1}
+
+        def index_job(job_id: str) -> None:
             current_app.job_map.add(
                 automation.asset_id,
-                job_id=job.id,
+                job_id=job_id,
                 queue=self.queue,
                 asset_or_sensor_type="asset",
             )
-            return {"job_id": job.id, "n_jobs": 1}
 
         if automation_run is None:
             return queue_job()
@@ -341,6 +344,7 @@ class AutomationHandler:
             logical_job_key=logical_job_key,
             kind=self.type_id,
             queue=self.queue,
+            index_job=index_job,
         )
 
 

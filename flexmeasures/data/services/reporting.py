@@ -112,14 +112,21 @@ def create_reporting_job(reporter: "Reporter", queue: str = "reporting") -> Job:
         meta=job_metadata,
     )
     current_app.queues[queue].enqueue_job(job)
+    index_reporting_job(job.id, output_sensor_ids, queue=queue)
+    return job
+
+
+def index_reporting_job(
+    job_id: str, output_sensor_ids: list[int], queue: str = "reporting"
+) -> None:
+    """Index a report job under each sensor it records on, which is how the job listings of those sensors find it."""
     for sensor_id in output_sensor_ids:
         current_app.job_map.add(
             sensor_id,
-            job_id=job.id,
+            job_id=job_id,
             queue=queue,
             asset_or_sensor_type="sensor",
         )
-    return job
 
 
 def count_persistable_values(data) -> int:

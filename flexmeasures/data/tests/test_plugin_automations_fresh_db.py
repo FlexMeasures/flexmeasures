@@ -762,6 +762,10 @@ def test_a_plugin_run_that_failed_to_be_queued_is_queued_once(
     result = runner.invoke(run_automations)
     assert result.exit_code == 0, result.output
     assert queue.job_ids == [job_id]
+    # The first attempt may have queued the job without indexing it, which the second one makes up for.
+    assert [job.id for job in app.job_map.get(root.id, "ingestion", "asset")] == [
+        job_id
+    ]
     work_on_rq(queue)
 
     fresh_db.session.expire_all()

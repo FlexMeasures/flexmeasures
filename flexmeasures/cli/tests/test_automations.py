@@ -2071,6 +2071,67 @@ def test_a_report_run_that_failed_to_be_queued_keeps_its_window(
     assert window == [due_at - timedelta(hours=10), due_at]
 
 
+def test_a_report_job_queued_by_a_failed_attempt_is_indexed_by_the_next(
+    app,
+    fresh_db,
+    setup_dummy_data_fresh_db,
+    clean_redis,
+    tmp_path,
+    freeze_server_now,
+    monkeypatch,
+):
+    """An attempt that queued the report job but failed to index it leaves the indexing to the next attempt, which finds the job queued.
+
+    Otherwise, the job would run without ever showing in the job listings of the sensor it records on.
+    """
+    from flexmeasures.cli.data_add import add_automation
+    from flexmeasures.cli.jobs import run_automations
+    from flexmeasures.data.models.automations import AutomationRun
+    from flexmeasures.data.models.time_series import Sensor
+
+    sensor1_id, sensor2_id, report_sensor_id, _ = setup_dummy_data_fresh_db
+    report_sensor = fresh_db.session.get(Sensor, report_sensor_id)
+    runner = app.test_cli_runner()
+    cli_input = _report_automation_cli_input(
+        tmp_path,
+        sensor1_id,
+        sensor2_id,
+        report_sensor_id,
+        asset_id=report_sensor.generic_asset_id,
+    )
+    cli_input[cli_input.index("0 1 * * *")] = "0 10 * * *"
+    cli_input += ["--timezone", "UTC"]
+    due_at = datetime(2023, 4, 10, 10, 0, tzinfo=timezone.utc)
+    freeze_server_now(due_at)
+    result = runner.invoke(add_automation, cli_input)
+    assert "Successfully created" in result.output, result.output
+
+    def drop_connection(*args, **kwargs):
+        raise ConnectionError("The connection dropped.")
+
+    queue = app.queues["reporting"]
+    with monkeypatch.context() as patch:
+        patch.setattr(app.job_map, "add", drop_connection)
+        runner.invoke(run_automations)
+    run = fresh_db.session.scalars(select(AutomationRun)).one()
+    job_id = f"automation-run-{run.id}-report"
+    assert run.dispatch_completed_at is None
+    assert queue.job_ids == [job_id]
+    assert app.job_map.get(report_sensor_id, "reporting", "sensor") == []
+
+    freeze_server_now(due_at + timedelta(minutes=1))
+    result = runner.invoke(run_automations)
+    assert result.exit_code == 0, result.output
+
+    fresh_db.session.expire_all()
+    run = fresh_db.session.get(AutomationRun, run.id)
+    assert (run.attempt_count, run.dispatch_state) == (2, "queued")
+    assert queue.job_ids == [job_id]
+    assert [
+        job.id for job in app.job_map.get(report_sensor_id, "reporting", "sensor")
+    ] == [job_id]
+
+
 @pytest.mark.parametrize("edited", ["after queueing", "before dispatching"])
 def test_report_run_planned_before_an_edit_reports_what_it_was_planned_with(
     app,
