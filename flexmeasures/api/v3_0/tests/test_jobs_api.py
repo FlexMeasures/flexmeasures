@@ -230,18 +230,19 @@ def test_get_job_status_deferred(
     deferred_job = create_scheduling_job(
         **scheduler_kwargs, depends_on=first_job, force_new_job_creation=True
     )
-    assert deferred_job.get_status() == JobStatus.DEFERRED
-
-    with app.test_client() as client:
-        job_response = client.get(
-            url_for("JobAPI:get_job_status", uuid=deferred_job.id),
-        )
-        schedule_response = client.get(
-            url_for("SensorAPI:get_schedule", id=sensor.id, uuid=deferred_job.id),
-        )
-    # Emptying the queue (see keep_scheduling_queue_empty) leaves deferred jobs in place, so delete both jobs here
-    deferred_job.delete()
-    first_job.delete()
+    try:
+        assert deferred_job.get_status() == JobStatus.DEFERRED
+        with app.test_client() as client:
+            job_response = client.get(
+                url_for("JobAPI:get_job_status", uuid=deferred_job.id),
+            )
+            schedule_response = client.get(
+                url_for("SensorAPI:get_schedule", id=sensor.id, uuid=deferred_job.id),
+            )
+    finally:
+        # Emptying the queue (see keep_scheduling_queue_empty) leaves deferred jobs in place, so delete both jobs here
+        deferred_job.delete()
+        first_job.delete()
 
     print("Server responded with:\n%s" % job_response.json)
     assert job_response.status_code == 202
