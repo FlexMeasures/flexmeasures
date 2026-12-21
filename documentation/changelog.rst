@@ -4,17 +4,12 @@ FlexMeasures Changelog
 **********************
 
 
-v1.3.0 | January xx, 2027
+v1.2.1 | December xx, 2026
 ============================
-
-New features
--------------
 
 Infrastructure / Support
 -------------------------
-
-Bugfixes
------------
+* The toy tutorials and their scripts all take tomorrow's date in Amsterdam, so the release QA workflow no longer fails when started in the hour or two before midnight UTC [see `PR #3039 <https://www.github.com/FlexMeasures/flexmeasures/pull/3039>`_]
 
 
 v1.2.0 | December 18, 2026
