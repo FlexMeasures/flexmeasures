@@ -28,6 +28,7 @@ Infrastructure / Support
 
 Bugfixes
 -----------
+* Polling a schedule that waits for another job (such as each device's job in a sequential schedule, or a schedule awaiting its nowcasts) tells the client what it waits for, rather than failing with a server error, and the job id returned for a sequential schedule serves each device's schedule [see `PR #XXXX <https://www.github.com/FlexMeasures/flexmeasures/pull/XXXX>`_]
 * Sensor charts show events that reach past the selected period, such as a monthly or yearly tariff viewed over a few days, rather than leaving them out [see `PR #3044 <https://www.github.com/FlexMeasures/flexmeasures/pull/3044>`_]
 
 
