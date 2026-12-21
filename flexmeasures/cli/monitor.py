@@ -23,7 +23,10 @@ from tabulate import tabulate
 from flexmeasures.data import db
 from flexmeasures.data.models.task_runs import LatestTaskRun
 from flexmeasures.auth.policy import user_has_scoped_permission
-from flexmeasures.data.services.automations import UPSTREAM_RUN_FAILED
+from flexmeasures.data.services.automations import (
+    UPSTREAM_RUN_FAILED,
+    upstream_runs_for_reader,
+)
 from flexmeasures.data.services.automation_monitoring import (
     AutomationFailures,
     AutomationSkips,
@@ -611,10 +614,11 @@ def describe_automation_skips(
         f"Automation {automation.id} '{automation.name}' ({automation.type}) on {_describe_where(automation)}:",
         f"  skipped {_times(count)},{first_at} last at {_format_utc(last.run.scheduled_at)} (run {last.run.id})",
     ]
-    if last.run.last_error_message:
-        lines.append(
-            f"  because: {last.run.last_error_message.removeprefix('Skipped: ')}"
-        )
+    # The stored reason names the upstream automations, which the reader may not read (see `upstream_runs_for_reader`).
+    reader_may_read = None if reader is None else may_read
+    _, reason = upstream_runs_for_reader(last.run, reader_may_read)
+    if reason:
+        lines.append(f"  because: {reason.removeprefix('Skipped: ')}")
     for upstream_run in last.upstream_runs:
         upstream = upstream_run.automation
         if not may_read(upstream):
@@ -623,9 +627,10 @@ def describe_automation_skips(
             f"automation {upstream.id} '{upstream.name}' on {_describe_where(upstream)}"
         )
         if upstream_run.last_error_type == UPSTREAM_RUN_FAILED:
-            # Skipped in turn, so it tells what failed further up.
+            # Skipped in turn, so it tells what failed further up, which may be an automation the reader may not read either.
+            _, upstream_reason = upstream_runs_for_reader(upstream_run, reader_may_read)
             lines.append(
-                f"  {upstream_label} was skipped, because: {(upstream_run.last_error_message or '').removeprefix('Skipped: ')}"
+                f"  {upstream_label} was skipped, because: {(upstream_reason or '').removeprefix('Skipped: ')}"
             )
             continue
         error = ": ".join(

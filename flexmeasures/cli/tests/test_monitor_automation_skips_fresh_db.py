@@ -270,7 +270,12 @@ def test_a_skip_is_reported_after_its_upstream_automation_is_deleted(
     assert (
         f"skipped once, last at 2026-08-05 01:00 UTC (run {schedule_run.id})" in section
     )
-    assert "because: Check prices" in section
+    # Of a deleted upstream automation, only the host learns the name, as it is stored in the run (see `upstream_runs_for_reader`).
+    assert (
+        "because: An automation that no longer exists had a run that did not succeed."
+        in section
+    )
+    assert "because: Check prices" in skip_section(host_digest.body)
     assert "error of automation" not in section
     assert run_of(fresh_db, schedule).alerted_at is not None
 
@@ -301,7 +306,12 @@ def test_a_skip_is_reported_after_its_upstream_automations_asset_is_deleted(
     assert (
         f"skipped once, last at 2026-08-05 01:00 UTC (run {schedule_run.id})" in section
     )
-    assert "because: Check prices" in section
+    # Of a deleted upstream automation, only the host learns the name, as it is stored in the run (see `upstream_runs_for_reader`).
+    assert (
+        "because: An automation that no longer exists had a run that did not succeed."
+        in section
+    )
+    assert "because: Check prices" in skip_section(host_digest.body)
     assert "error of automation" not in section
     assert run_of(fresh_db, schedule).alerted_at is not None
 
@@ -338,11 +348,13 @@ def test_a_skip_is_reported_after_its_upstream_automations_organisation_is_delet
     assert (
         f"skipped once, last at 2026-08-05 01:00 UTC (run {schedule_run.id})" in section
     )
-    assert "because: Snap meter readings" in section
-    assert "error of automation" not in section
-    assert skip_section(host_digest.body) == section.replace(
-        "on assets you look after ", ""
+    # Of a deleted upstream automation, only the host learns the name, as it is stored in the run (see `upstream_runs_for_reader`).
+    assert (
+        "because: An automation that no longer exists had a run that did not succeed."
+        in section
     )
+    assert "because: Snap meter readings" in skip_section(host_digest.body)
+    assert "error of automation" not in section
     assert run_of(fresh_db, schedule).alerted_at is not None
 
 
@@ -367,9 +379,10 @@ def test_a_skip_for_another_organisations_automation_reaches_the_skipped_runs_or
         section = skip_section(user_digests[email])
         assert f"Automation {flows.id} 'Compute flows'" in section
         assert (
-            f"because: Snap meter readings (automation {readings.id}, run {run_of(fresh_db, readings).id}) failed."
+            "because: An automation of another organisation had a run that did not succeed."
             in section
         )
+        assert "Snap meter readings" not in user_digests[email]
         assert UPSTREAM_ERROR not in user_digests[email]
         assert user_digests[email].startswith(
             "These automations on assets you look after have runs that were skipped"
@@ -430,7 +443,12 @@ def test_a_skip_reaches_a_consultant_two_levels_up(
     assert (
         f"because: Snap meter readings (automation {readings.id}, run {run_of(fresh_db, readings).id}) failed."
         in section
-    )
+    ) is may_read_upstream
+    assert (
+        "because: An automation of another organisation had a run that did not succeed."
+        in section
+    ) is not may_read_upstream
+    assert ("Snap meter readings" in body) is may_read_upstream
     assert (
         f"error of automation {readings.id} 'Snap meter readings'" in section
     ) is may_read_upstream
@@ -462,10 +480,10 @@ def test_a_chain_crossing_back_into_another_organisation_is_reported_to_each(
     client_section = skip_section(user_digests[CLIENT_ADMIN])
     assert f"Automation {invoice.id} 'Client invoice'" in client_section
     assert (
-        f"because: Battery schedule (automation {schedule.id}, run {run_of(fresh_db, schedule).id}) was skipped."
+        "because: An automation of another organisation had a run that did not succeed."
         in client_section
     )
-    assert "Battery report" not in client_section
+    assert "Battery" not in client_section
     # The client's users may not read the prosumer's automation, while the host sees what failed further up.
     assert "was skipped, because" not in client_section
     assert (
@@ -600,3 +618,4 @@ def test_a_failure_allowed_for_across_organisations_does_not_count(
     assert skip_section(host_digest.body) == ""
     assert skip_section(user_digests[PROSUMER_ADMIN]) == ""
     assert run_of(fresh_db, schedule).alerted_at is None
+
