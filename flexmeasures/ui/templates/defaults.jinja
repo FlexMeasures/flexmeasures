@@ -41,6 +41,9 @@
     {% set is_consultant = True if current_user.has_role(CONSULTANT_ROLE) %}
     {% if has_admin_reader_rights %}
         {% do navigation_bar.append(('tasks', 'tasks', 'Tasks', '', 'tasks')) %}
+        {% if config.FLEXMEASURES_CONNECTORS %}
+            {% do navigation_bar.append(('connectors', 'connectors', 'Connectors', '', 'plug')) %}
+        {% endif %}
     {% endif %}
 
     {% if is_consultant or has_admin_reader_rights %}

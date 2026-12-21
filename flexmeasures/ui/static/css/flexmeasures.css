@@ -154,6 +154,24 @@ p.error {
     padding: 1rem;
     border-radius: 0.375rem;
 }
+.flashes .warning {
+    color: var(--black);
+    background: #fff3cd;
+    padding: 1rem;
+    border-radius: 0.375rem;
+}
+.flashes .danger, .flashes .error {
+    color: var(--black);
+    background: #f8d7da;
+    padding: 1rem;
+    border-radius: 0.375rem;
+}
+.flashes .info {
+    color: var(--black);
+    background: #cff4fc;
+    padding: 1rem;
+    border-radius: 0.375rem;
+}
 /* ---- End errors, alerts and flashes ---- */
 
 
