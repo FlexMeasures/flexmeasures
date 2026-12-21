@@ -5,7 +5,27 @@ API change log
 
 .. note:: The FlexMeasures API follows its own versioning scheme. This is also reflected in the URL (e.g. `/api/v3_0`), allowing developers to upgrade at their own pace.
 
-v3.0-38 | December xx, 2026
+v3.0-41 | January xx, 2027
+""""""""""""""""""""""""""""
+
+- ``GET /api/v3_0/users`` accepts ``id`` as ``sort-by``, and lists users without a last login (or last seen) time last when sorting by it, in either direction. ``GET /api/v3_0/accounts`` sorted by ``assets`` or ``users`` follows that number alone, where each count used to be multiplied by the other. Both endpoints break ties by ID, so pages neither repeat nor skip records.
+- ``GET /api/v3_0/users``, ``GET /api/v3_0/users/<id>`` and the audit logs of users, accounts and assets (``GET /api/v3_0/users/<id>/auditlog``, ``GET /api/v3_0/accounts/<id>/auditlog`` and ``GET /api/v3_0/assets/<id>/auditlog``) return ``last_login_at``, ``last_seen_at`` and ``event_datetime`` timezone-aware, in the timezone of the requesting user, where they used to be naive (in UTC). For ``GET /api/v3_0/accounts/<id>/auditlog`` this also changes the format of ``event_datetime``, from an HTTP date (``Sun, 13 Dec 2026 12:00:00 GMT``) to ISO 8601 (``2026-12-13T13:00:00+01:00``), as the other endpoints already used. [see `PR #3028 <https://www.github.com/FlexMeasures/flexmeasures/pull/3028>`_]
+
+v3.0-40 | January xx, 2027
+""""""""""""""""""""""""""""
+
+**Assets and sensors**
+
+- ``GET /api/v3_0/assets/<id>`` and ``GET /api/v3_0/sensors/<id>`` send an ``ETag`` header, which changes when the asset or sensor changes (anything that ``GET`` returns, its attributes included); ``PATCH`` on them sends the new one.
+- ``PATCH /api/v3_0/assets/<id>`` and ``PATCH /api/v3_0/sensors/<id>`` honour ``If-Match``: with an ETag that no longer matches the stored asset or sensor, the update is refused with ``412`` (``PRECONDITION_FAILED``), so a client does not overwrite what another client changed meanwhile. It can then read the asset or sensor again and retry. The ETag's weak form (``W/"…"``), which a proxy that compresses responses may send on, matches as well. Without ``If-Match`` (or with ``*``), ``PATCH`` works as before. [see `PR #3053 <https://www.github.com/FlexMeasures/flexmeasures/pull/3053>`_]
+- ``GET`` and ``PATCH`` of ``/api/v3_0/assets/<id>`` and ``/api/v3_0/sensors/<id>`` take an optional query parameter ``namespace``, a top-level key of the attributes (e.g. ``?namespace=s2``). ``GET`` then returns only that namespace's contents (``{}`` if it does not exist yet), with an ETag of those contents. ``PATCH`` then takes the namespace's new contents as its body and replaces only that namespace, leaving other namespaces and fields untouched; ``If-Match`` is compared with the namespace's ETag, so a change to another namespace does not make it stale, and the response is the namespace's new contents with their new ETag. An empty namespace is refused with ``422``. [see `PR #3053 <https://www.github.com/FlexMeasures/flexmeasures/pull/3053>`_]
+
+v3.0-39 | January xx, 2027
+""""""""""""""""""""""""""""
+
+- ``POST /api/v3_0/assets/<id>/schedules/trigger``: when a device in the (passed or stored) flex-model has ``react`` set, a nowcast job, queued on the scheduling queue and awaited by the scheduling job, first records a nowcast on each inflexible device in the flex-context whose asset lies in the scheduled asset's tree (itself, its ancestors and descendants) and belongs to the same organisation, under a data source of type ``forecaster`` and model ``PersistenceNowcaster``, and the schedule reads it, also through sensor references with source filters. The response then lists the sensors to be nowcast (with the nowcast job) or why not under ``forecast-refresh``, and the scheduling job's result reports per sensor, under ``forecast-refresh``, whether a nowcast was recorded, or why not, also if the nowcast job failed, in which case the schedule is computed on the forecasts on record. Such a trigger always creates a new scheduling job [see `PR #2960 <https://www.github.com/FlexMeasures/flexmeasures/pull/2960>`_].
+
+v3.0-38 | December 18, 2026
 """"""""""""""""""""""""""""
 
 **Authentication**
@@ -77,6 +97,10 @@ v3.0-38 | December xx, 2026
 - Automation responses include ``runs-as``, the user whose access every run checks (null for an automation set up through the CLI).
 - Automation responses include ``status``, saying whether the automation's runs can start and work: ``{"state": "ok"}``, ``{"state": "runs-refused"}`` with a ``reason`` (``run-user-inactive``, ``run-user-lacks-access``, ``plugin-unavailable`` or ``definition-invalid``) and a ``message``, ``{"state": "runs-failing"}`` with the reason ``jobs-failed`` when the jobs of the latest run failed, or ``{"state": "unknown"}`` until first checked; ``since`` says when it last changed.
 - `GET /assets/(id)/automations/(id) <../api/v3_0.html#get--api-v3_0-assets-id-automations-automation-id>`_ answers anyone who may read the asset, also where the automation involves a sensor they may not read; such a sensor is listed with its ID only, with ``readable`` false.
+
+**Annotations**
+
+- ``POST /api/v3_0/accounts/<id>/annotations``, ``POST /api/v3_0/assets/<id>/annotations`` and ``POST /api/v3_0/sensors/<id>/annotations`` change the ``end`` of an existing annotation (re-posted with the same ``prior``) only if the server sets ``FLEXMEASURES_ALLOW_DATA_OVERWRITE``, and answer ``409`` otherwise. The new end shows everywhere the annotation is linked to, so it also needs permission to annotate every sensor, asset and account the annotation is linked to, or they answer ``403`` and change nothing. Both messages name where else the annotation is shown, as far as the user can read it. [see `PR #3042 <https://www.github.com/FlexMeasures/flexmeasures/pull/3042>`_]
 
 v3.0-37 (FlexMeasures v1.1.4) | December 14, 2026
 """""""""""""""""""""""""""""""""""""""""""""""""

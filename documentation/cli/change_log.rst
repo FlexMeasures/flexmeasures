@@ -4,7 +4,7 @@
 FlexMeasures CLI Changelog
 **************************
 
-since v1.2.0 | December xx, 2026
+since v1.2.0 | December 18, 2026
 =================================
 
 **Automations**
@@ -24,6 +24,8 @@ since v1.2.0 | December xx, 2026
 **Jobs**
 
 * Add ``--direct-run`` to ``flexmeasures jobs run-job``, to perform a job in the CLI process (for debugging), without a worker, timeout or failure callback, leaving the job's status and registries and the jobs that depend on it as they were, while whatever the job saves is still saved. For a job of an automation, a new run on demand of that automation, marked as a direct run of the original run and job, records the direct run's start and outcome, while the original run is left as it was; the new run is not dispatched, and pages nobody when it fails [see `PR #1927 <https://www.github.com/FlexMeasures/flexmeasures/pull/1927>`_]
+
+* ``flexmeasures jobs stats`` computes the utilisation ρ from the average number of busy workers (``ρ = Σ λ·Ws / m``), measures the average waiting time ``Wq`` on recently finished jobs rather than deriving it from the current queue length, and shows the jobs queued right now in a separate snapshot table, with the workers listening to each queue and an estimate of the time they need to clear these jobs; it also reads the jobs' timestamps from Redis in batches, which makes it several times faster on a busy queue [see `PR #3066 <https://www.github.com/FlexMeasures/flexmeasures/pull/3066>`_].
 
 **Sensor data**
 
