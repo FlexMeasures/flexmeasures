@@ -12,13 +12,15 @@ import time
 from datetime import datetime, timedelta
 from traceback import StackSummary
 from types import TracebackType
-from typing import Callable, Type
+from itertools import islice
+from typing import Callable, Iterable, Iterator, Type
 
 import click
 from flask import current_app as app
 from flask.cli import with_appcontext
 from rq import Queue, Worker, SimpleWorker
 from rq.job import Job, JobStatus, NoSuchJobError
+from rq.utils import str_to_date
 from rq.registry import (
     BaseRegistry,
     CanceledJobRegistry,
@@ -29,6 +31,7 @@ from rq.registry import (
     StartedJobRegistry,
 )
 from marshmallow import ValidationError
+from redis import Redis
 from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -100,6 +103,8 @@ QUEUE_EXCEPTION_HANDLERS = dict(
 
 # The largest --max-catchup, which keeps the bound within the range of a datetime.
 MAX_CATCHUP_MINUTES = 60 * 24 * 366
+# Jobs whose timestamps `flexmeasures jobs stats` reads from Redis in one round trip
+JOB_TIMESTAMP_BATCH_SIZE = 500
 
 
 @click.group("jobs", cls=LoggedClickExceptionGroup)
@@ -621,21 +626,13 @@ def _estimate_arrival_rate_all_registries(
             continue
 
         # Scan newest → oldest
-        for job_id in reversed(job_ids):
-            raw = conn.hgetall(f"rq:job:{job_id}")
-            if not raw:
+        for (enqueued_ts,) in _read_job_timestamps(
+            conn, reversed(job_ids), ("enqueued_at",)
+        ):
+            if enqueued_ts is None:
                 continue
 
-            enq = raw.get(b"enqueued_at")
-            if not enq:
-                continue
-
-            try:
-                ts = datetime.fromisoformat(enq.decode("utf-8"))
-            except Exception:
-                continue
-
-            if ts >= cutoff:
+            if enqueued_ts >= cutoff:
                 recent += 1
             else:
                 # Jobs only get older; stop early for this registry
@@ -667,25 +664,10 @@ def _estimate_waiting_and_service_times(
     except Exception:
         return None, None
 
-    for job_id in reversed(job_ids):
-        raw = conn.hgetall(f"rq:job:{job_id}")
-        if not raw:
-            continue
-
-        enqueued = raw.get(b"enqueued_at")
-        started = raw.get(b"started_at")
-        ended = raw.get(b"ended_at")
-
-        if not started or not ended:
-            continue
-
-        try:
-            started_ts = datetime.fromisoformat(started.decode("utf-8"))
-            ended_ts = datetime.fromisoformat(ended.decode("utf-8"))
-            enqueued_ts = (
-                datetime.fromisoformat(enqueued.decode("utf-8")) if enqueued else None
-            )
-        except Exception:
+    for enqueued_ts, started_ts, ended_ts in _read_job_timestamps(
+        conn, reversed(job_ids), ("enqueued_at", "started_at", "ended_at")
+    ):
+        if started_ts is None or ended_ts is None:
             continue
 
         if ended_ts < cutoff:
@@ -704,6 +686,40 @@ def _estimate_waiting_and_service_times(
     Ws = sum(service_times) / len(service_times)
     Wq = sum(waiting_times) / len(waiting_times) if waiting_times else 0.0
     return Wq, Ws
+
+
+def _read_job_timestamps(
+    conn: Redis,
+    job_ids: Iterable[str],
+    fields: tuple[str, ...],
+    batch_size: int = JOB_TIMESTAMP_BATCH_SIZE,
+) -> Iterator[tuple[datetime | None, ...]]:
+    """
+    Yield the given timestamp fields of each job, in the order of the job IDs.
+
+    The fields are read in batches, with one pipeline of HMGET commands per batch,
+    so a long registry costs one round trip to Redis per batch rather than one per job.
+    Each timestamp is parsed as RQ itself parses it when it restores a job (see `rq.job.Job.restore`).
+    A field that is missing, empty or unreadable (as for a job that expired) is yielded as None.
+    The caller may stop early: batches that were not reached yet are not read.
+    """
+    job_ids = iter(job_ids)
+    while batch := list(islice(job_ids, batch_size)):
+        pipe = conn.pipeline(transaction=False)
+        for job_id in batch:
+            pipe.hmget(Job.key_for(job_id), fields)
+        for values in pipe.execute():
+            yield tuple(_parse_rq_timestamp(value) for value in values)
+
+
+def _parse_rq_timestamp(value: bytes | None) -> datetime | None:
+    """Parse a timestamp field of a job hash as RQ does, or return None if it is missing or unreadable."""
+    if not value:
+        return None
+    try:
+        return str_to_date(value)
+    except (ValueError, UnicodeDecodeError):
+        return None
 
 
 @fm_jobs.command("run-job")
