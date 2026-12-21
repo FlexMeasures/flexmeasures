@@ -48,11 +48,7 @@ from flexmeasures.api.common.schemas.assets import (
 from flexmeasures.data.services.job_map import NoRedisConfigured
 from flexmeasures.auth.decorators import permission_required_for_context
 from flexmeasures.data import db
-from flexmeasures.data.models.annotations import (
-    Annotation,
-    AnnotationConflict,
-    get_or_create_annotation,
-)
+from flexmeasures.data.models.annotations import Annotation, get_or_create_annotation
 from flexmeasures.data.automations import RunsRefused
 from flexmeasures.data.models.automations import Automation
 from flexmeasures.data.models.user import Account
@@ -120,15 +116,22 @@ from flexmeasures.data.schemas.utils import SupportsLegacyFieldAliases
 from flexmeasures.data.services.scheduling import (
     create_sequential_scheduling_job,
     create_simultaneous_scheduling_job,
+    find_scheduler_class,
+)
+from flexmeasures.data.services.forecast_refresh import (
+    FORECAST_REFRESH_KEY,
+    dependency_on_nowcast_job,
+    plan_nowcasts,
+    queue_nowcast_job,
 )
 from flexmeasures.api.common.utils.api_utils import (
     get_accessible_accounts,
     copy_asset,
     json_text_response,
+    refuse_annotation_end_change,
 )
 from flexmeasures.api.v3_0.utils import use_legacy_job_responses
 from flexmeasures.api.common.responses import (
-    conflicting_annotation,
     invalid_sender,
     unprocessable_entity,
     request_accepted_for_processing,
@@ -2078,7 +2081,16 @@ class AssetAPI(FlaskView):
             redis_connection_err = (
                 "Redis is unavailable; job statistics could not be loaded."
             )
-        automation_data["run-stats"] = get_automation_run_stats(automation)
+        # A run may wait for another organisation's automation, which a skipped run's error and its upstream runs should not name,
+        # except to a reader who may read every automation, who gets them as stored, also once the upstream automation is deleted.
+        automation_data["run-stats"] = get_automation_run_stats(
+            automation,
+            may_read=(
+                None
+                if user_has_admin_access(current_user, "read")
+                else _may_read_automation
+            ),
+        )
         automation_data["redis-connection-err"] = redis_connection_err
         return automation_data, 200
 
@@ -3270,6 +3282,14 @@ class AssetAPI(FlaskView):
             > (considering previously scheduled sensors as inflexible).
             > To use sequential scheduling, use ``sequential=true`` in the JSON body.
 
+            If a device in the flex-model reacts (``react=true``), FlexMeasures first refreshes the near term of the forecasts of the inflexible devices in the flex-context,
+            fading the level measured over the last minutes into the forecast on record (a nowcast),
+            so that the schedule and its reaction rules start from the latest measurements.
+            This takes place only on sensors of assets in the scheduled asset's tree (the asset, its ancestors and its descendants) that belong to the same organisation,
+            and the response lists, under `forecast-refresh`, which sensors are nowcast, or why not.
+            The result of the scheduling job reports per sensor, under `forecast-refresh`, whether a nowcast was recorded, or why not.
+            [See refreshing forecasts before reacting](https://flexmeasures.readthedocs.io/stable/features/scheduling.html#scheduling-refresh-forecasts).
+
             The length of the schedule can be set explicitly through the 'duration' field.
             Otherwise, it is set by [a config setting](https://flexmeasures.readthedocs.io/stable/configuration.html#flexmeasures-planning-horizon), which defaults to 48 hours.
             If the flex-model contains targets that lie beyond the planning horizon, the length of the schedule is extended to accommodate them.
@@ -3423,6 +3443,23 @@ class AssetAPI(FlaskView):
         else:
             f = create_simultaneous_scheduling_job
         try:
+            nowcast_references, forecast_refresh = plan_nowcasts(
+                asset, find_scheduler_class(asset), scheduler_kwargs
+            )
+            if nowcast_references:
+                nowcast_job = queue_nowcast_job(
+                    asset,
+                    nowcast_references,
+                    start=start_of_schedule,
+                    prior=belief_time,
+                )
+                for entry in forecast_refresh:
+                    if entry["status"] == "pending":
+                        entry["job"] = nowcast_job.id
+                # For a sequential schedule, this is the first device's job, so the nowcasts are made once.
+                scheduler_kwargs["depends_on"] = dependency_on_nowcast_job(nowcast_job)
+                # The same request made earlier may have been answered from the cache, but not with the latest measurements.
+                force_new_job_creation = True
             job = f(
                 asset=asset,
                 enqueue=True,
@@ -3436,11 +3473,14 @@ class AssetAPI(FlaskView):
             return unprocessable_entity(str(err))
 
         # Keep legacy `schedule` key for backward compatibility; prefer `job`.
-        return request_accepted_for_processing(
+        response, status_code = request_accepted_for_processing(
             job.id,
             legacy_key="schedule",
             status_code=200 if use_legacy_job_responses(asset) else 202,
         )
+        if forecast_refresh:
+            response[FORECAST_REFRESH_KEY] = forecast_refresh
+        return response, status_code
 
     @route("/<id>/kpis", methods=["GET"])
     @use_kwargs(
@@ -3602,8 +3642,12 @@ class AssetAPI(FlaskView):
             This endpoint creates a new :ref:`annotation <annotations>` on an asset.
 
             Posting an annotation that already exists (same content, start, prior, type and source) returns it with status 200.
-            With a prior, a different end updates the end of the existing annotation,
-            unless it is also linked to other sensors, assets or organisations: then the request is refused with status 409.
+            With a prior, a different end changes the end of the existing annotation, if this server allows overwriting data (FLEXMEASURES_ALLOW_DATA_OVERWRITE).
+            Otherwise, the request is refused with status 409.
+            Without a prior, a different end creates a separate annotation.
+            An annotation is one event, shared by every organisation, asset and sensor it is linked to, so its new end shows on all of them.
+            Changing its end therefore needs permission to annotate each of them; otherwise, the request is refused with status 403 and nothing changes.
+            To keep separate events apart, give them a distinct content, for example by including the asset name.
 
           security:
             - ApiKeyAuth: []
@@ -3639,10 +3683,12 @@ class AssetAPI(FlaskView):
         """
 
         # Use get_or_create to handle duplicates gracefully
-        try:
-            annotation, is_new = get_or_create_annotation(annotation, annotated=asset)
-        except AnnotationConflict as exc:
-            return conflicting_annotation(str(exc))
+        annotation, is_new = get_or_create_annotation(annotation)
+        if not is_new:
+            refusal = refuse_annotation_end_change(annotation, annotated=asset)
+            if refusal is not None:
+                db.session.rollback()
+                return refusal
 
         # Link annotation to asset
         if annotation not in asset.annotations:

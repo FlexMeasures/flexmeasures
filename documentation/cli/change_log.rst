@@ -4,7 +4,7 @@
 FlexMeasures CLI Changelog
 **************************
 
-since v1.2.0 | December xx, 2026
+since v1.2.0 | December 18, 2026
 =================================
 
 **Automations**

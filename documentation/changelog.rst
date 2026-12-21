@@ -9,6 +9,7 @@ v1.3.0 | January xx, 2027
 
 New features
 -------------
+* A schedule whose devices react to deviations first refreshes the near term of the forecasts of the site's inflexible devices with the latest measurements, holding the measured level and fading it into the forecast on record within the hour, whatever recorded that forecast, on the sensors of the site's own organisation, so that a schedule triggered again starts from where the site is [see `PR #2960 <https://www.github.com/FlexMeasures/flexmeasures/pull/2960>`_]
 * Admins can manage the connector daemons a host lists in ``FLEXMEASURES_CONNECTORS``, such as an S2 Connect CEM, from a **Connectors** page in the UI: each connector's health and paired devices, a one-time pairing code with its QR code and the certificate fingerprint to compare on the device, pairing a device which waits for the connector by typing its code, and unpairing a device while its asset is kept; a daemon with a self-signed certificate is trusted by pinning its fingerprint (``tls_fingerprint``), and plain HTTP is only allowed per connector (``allow_http``) [see `PR #3029 <https://www.github.com/FlexMeasures/flexmeasures/pull/3029>`_]
 
 Infrastructure / Support
@@ -18,8 +19,24 @@ Bugfixes
 -----------
 
 
-v1.2.0 | December xx, 2026
+v1.2.1 | December xx, 2026
 ============================
+
+Infrastructure / Support
+-------------------------
+* CI fetches the UI's third-party libraries before running the tests (cached between runs, and checked against their recorded SHA-256 hashes on every run), so the JavaScript tests that draw charts with ECharts run there instead of skipping themselves; one of them, which still left out the charge point chart names, is fixed [see `PR #3046 <https://www.github.com/FlexMeasures/flexmeasures/pull/3046>`_]
+* The toy tutorials and their scripts all take tomorrow's date in Amsterdam, so the release QA workflow no longer fails when started in the hour or two before midnight UTC [see `PR #3039 <https://www.github.com/FlexMeasures/flexmeasures/pull/3039>`_]
+
+Bugfixes
+-----------
+* A fresh ``pip install flexmeasures`` can start the app again: it failed with ``No module named 'six'``, which we used without declaring it, since python-dateutil 4 no longer brings it in [see `PR #3064 <https://www.github.com/FlexMeasures/flexmeasures/pull/3064>`_]
+* Sensor charts show events that reach past the selected period, such as a monthly or yearly tariff viewed over a few days, rather than leaving them out [see `PR #3044 <https://www.github.com/FlexMeasures/flexmeasures/pull/3044>`_]
+
+
+v1.2.0 | December 18, 2026
+============================
+
+.. note:: Read more on these features on `the FlexMeasures blog <https://flexmeasures.io/v120-easier-access-to-power-user-features/>`_.
 
 .. warning:: Python 3.10 is no longer supported. Upgrade to Python 3.11 or newer (3.11 to 3.14 are supported) before upgrading FlexMeasures.
 
@@ -46,7 +63,7 @@ New features
 
 **Automations**
 
-* An automation can wait for the automations whose results it uses: each of its runs waits for their latest runs due at or before its own scheduled time, also on another schedule, and is skipped if one of them failed; set this up from the CLI (``--depends-on``), the API (``depends-on``) or the *Automations* page, which also draws the chain, and re-run a chain from an automation (``--with-downstream``) or up to it (``--with-upstream``) [see `PR #2706 <https://www.github.com/FlexMeasures/flexmeasures/pull/2706>`_]
+* An automation can wait for the automations whose results it uses: each of its runs waits for their latest runs due at or before its own scheduled time, also on another schedule, and is skipped if one of them failed; set this up from the CLI (``--depends-on``), the API (``depends-on``) or the *Automations* page, which also draws the chain, and re-run a chain from an automation (``--with-downstream``) or up to it (``--with-upstream``) [see `PR #2706 <https://www.github.com/FlexMeasures/flexmeasures/pull/2706>`_ and `PR #3038 <https://www.github.com/FlexMeasures/flexmeasures/pull/3038>`_]
 * A forecast or schedule automation can retry its failed jobs before its next run is due (``max-job-retries`` and ``job-retry-delay``), and set how often and how far apart its runs are queued again (``max-dispatch-attempts`` and ``dispatch-retry-delay``), from the CLI, the API and the *Automations* page; only the failed jobs and the jobs waiting for them run again, and a run waiting for a retry is not reported as failed until its retries run out [see `PR #2958 <https://www.github.com/FlexMeasures/flexmeasures/pull/2958>`_]
 * Hosts can email a digest of the automation runs that failed, got stuck or could not be queued, with ``flexmeasures monitor automations`` run from cron: each run is reported once, repeated failures are collapsed per automation, and with the new ``FLEXMEASURES_BASE_URL`` setting each automation links to its *Automations* page; users subscribe to an organisation's automations in a new *Notifications* dialogue on their user page, after which they receive a digest of the failed runs they may read, and admins can switch an automation's monitoring off [see `PR #2671 <https://www.github.com/FlexMeasures/flexmeasures/pull/2671>`_, `PR #2702 <https://www.github.com/FlexMeasures/flexmeasures/pull/2702>`_, `PR #2703 <https://www.github.com/FlexMeasures/flexmeasures/pull/2703>`_ and `PR #3001 <https://www.github.com/FlexMeasures/flexmeasures/pull/3001>`_]
 * Flag an automation as critical, and implement a hook that acts on its failed runs, such as paging the engineer on duty, from a plugin or by dotted path in the new ``FLEXMEASURES_CRITICAL_AUTOMATION_FAILURE_HOOKS`` setting [see `PR #2856 <https://www.github.com/FlexMeasures/flexmeasures/pull/2856>`_]
@@ -141,7 +158,7 @@ Bugfixes
 * Sensor data posted at another resolution than the sensor's is now recorded in the right amounts: kWh posted to a kW sensor is converted before it is repeated; on sensors with ``cell-method: sum`` (following the CF conventions), energy values are split when posted coarser and summed when posted finer; kW posted to a kWh sensor is converted per interval and summed (refused for sensors with another ``cell-method``); values posted with a horizon at a finer resolution are aggregated; and an unknown ``cell-method`` is refused [see `PR #2841 <https://www.github.com/FlexMeasures/flexmeasures/pull/2841>`_ and `PR #2928 <https://www.github.com/FlexMeasures/flexmeasures/pull/2928>`_]
 * Getting data of a sensor with a non-zero resolution at another resolution (``GET /api/v3_0/sensors/data`` or a chart data request, with ``resolution``) keeps the resampled slots at the edges of the window that overlap it, rather than only those wholly within it, and searching beliefs with a ``resolution`` no longer fails when only one end of the window is given [see `PR #2925 <https://www.github.com/FlexMeasures/flexmeasures/pull/2925>`_]
 * Reading daily sensor data through the API over a daylight saving time change no longer returns ``null`` for every day after the change; the response is now laid out on the sensor's calendar [see `PR #2907 <https://www.github.com/FlexMeasures/flexmeasures/pull/2907>`_]
-* Posting an annotation again with a prior and a different end no longer fails with a server error, but updates the end, or is refused (409) when the annotation is also shown on other sensors, assets or organisations [see `PR #2877 <https://www.github.com/FlexMeasures/flexmeasures/pull/2877>`_]
+* Posting an annotation again with a prior and a different end no longer fails with a server error: with ``FLEXMEASURES_ALLOW_DATA_OVERWRITE`` on, it updates the end everywhere the annotation is shown (if you may annotate all of those places), and otherwise it is refused [see `PR #2877 <https://www.github.com/FlexMeasures/flexmeasures/pull/2877>`_ and `PR #3042 <https://www.github.com/FlexMeasures/flexmeasures/pull/3042>`_]
 
 **Reporting, forecasting and CLI**
 
