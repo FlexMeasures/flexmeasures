@@ -37,6 +37,14 @@ jobs:
       - name: Build release distributions
         run: uv build
 
+      - name: Create the app from the built wheel in a fresh environment, before publishing
+        # pip resolves the dependencies afresh, as `pip install flexmeasures` will, rather than taking them from uv.lock as our other jobs do.
+        # So a dependency we import but do not declare fails here, rather than for the first person who installs this release.
+        run: |
+          python -m venv "$RUNNER_TEMP/fresh-venv"
+          "$RUNNER_TEMP/fresh-venv/bin/pip" install --no-cache-dir dist/*.whl
+          "$RUNNER_TEMP/fresh-venv/bin/python" ci/check_installed_app.py
+
       - name: Upload distributions
         uses: actions/upload-artifact@v4
         with:
@@ -151,12 +159,5 @@ jobs:
           python -m venv /tmp/fm-smoke-venv
           /tmp/fm-smoke-venv/bin/pip install --no-cache-dir "flexmeasures==${VERSION}"
 
-      - name: Verify installed version and importability
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          /tmp/fm-smoke-venv/bin/python -c "
-          from flexmeasures import __version__
-          expected = '${VERSION}'
-          assert __version__ == expected, f'expected {expected}, got {__version__}'
-          print(f'OK: flexmeasures {__version__} importable and version matches')
-          "
+      - name: Verify the installed version, and create the app
+        run: /tmp/fm-smoke-venv/bin/python ci/check_installed_app.py "${GITHUB_REF_NAME#v}"
