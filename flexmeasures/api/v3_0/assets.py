@@ -161,7 +161,10 @@ from flexmeasures.data.schemas.sensors import (
 )
 from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.utils import get_downsample_function_and_value
-from flexmeasures.utils.time_utils import with_epoch_milliseconds
+from flexmeasures.utils.time_utils import (
+    as_user_time_isoformat,
+    with_epoch_milliseconds,
+)
 
 asset_type_schema = AssetTypeSchema()
 asset_schema = AssetSchema()
@@ -1654,7 +1657,7 @@ class AssetAPI(FlaskView):
                         value:
                           data:
                             - event: Asset test asset deleted
-                              event_datetime: "2021-01-01T00:00:00"
+                              event_datetime: "2021-01-01T00:00:00+01:00"
                               active_user_name: 'Test user'
                           num_records: 1,
                           filtered_records: 1
@@ -1704,7 +1707,7 @@ class AssetAPI(FlaskView):
         audit_logs_response: list = [
             {
                 "event": audit_log.event,
-                "event_datetime": audit_log.event_datetime.isoformat(),
+                "event_datetime": as_user_time_isoformat(audit_log.event_datetime),
                 "active_user_name": audit_log.active_user_name,
                 "active_user_id": audit_log.active_user_id,
             }
