@@ -1886,7 +1886,8 @@ class AssetAPI(FlaskView):
             and permission to record data on the sensors it writes to.
 
             Unless you are an admin, the cron expression may not run more often than the minimum interval for the automation's type:
-            by default once every 15 minutes, and once an hour for forecasting automations
+            by default once every 15 minutes, once an hour for automations whose jobs go to the forecasting queue,
+            and once a minute for those whose jobs go to the ingestion queue, such as automations of plugins that import data
             (a host can change this with the `FLEXMEASURES_AUTOMATION_MIN_INTERVAL` setting).
             Creating an automation counts against the trigger rate limit.
           security:
@@ -2001,7 +2002,8 @@ class AssetAPI(FlaskView):
             so runs from before it are not caught up on, while a run due in that very minute still is.
             Other automation fields cannot be updated; instead, create a new automation.
             Unless you are an admin, a new cron expression may not run more often than the minimum interval for the automation's type:
-            by default once every 15 minutes, and once an hour for forecasting automations
+            by default once every 15 minutes, once an hour for automations whose jobs go to the forecasting queue,
+            and once a minute for those whose jobs go to the ingestion queue, such as automations of plugins that import data
             (a host can change this with the `FLEXMEASURES_AUTOMATION_MIN_INTERVAL` setting).
             Requires permission to add data under the asset.
           security:

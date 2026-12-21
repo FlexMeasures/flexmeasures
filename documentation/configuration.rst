@@ -1053,7 +1053,8 @@ The shortest time between two runs of an automation, as set up through the API b
 An automation whose cron expression can run more often (e.g. ``"* * * * *"`` or ``"*/5 * * * *"``) is refused when it is created, or when its cron expression is changed.
 Admins, and automations set up through the CLI, are not held to this.
 
-The setting maps automation types to their minimum interval. Types it does not name (such as automation types added by plugins) get the ``"default"`` interval.
+The setting maps automation types to their minimum interval, or the queue their jobs go to, so that ``"ingestion"`` also holds for automation types added by plugins that import data.
+A type's own key goes before the key of its queue, and types named neither way get the ``"default"`` interval.
 A single ``timedelta`` is also accepted, and then holds for all types.
 
 Default:

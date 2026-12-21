@@ -215,7 +215,7 @@ class Config(object):
     )
     FLEXMEASURES_API_TRIGGER_RATE_LIMIT: str = "10 per 5 minutes"
     # The shortest time between two runs of an automation that non-admins may set up through the API,
-    # per automation type ("default" for types not named), or one timedelta for all types
+    # per automation type or the queue its jobs go to ("default" for types named neither way), or one timedelta for all types
     FLEXMEASURES_AUTOMATION_MIN_INTERVAL: dict[str, timedelta] | timedelta = {
         "default": timedelta(minutes=15),
         "scheduling": timedelta(minutes=15),

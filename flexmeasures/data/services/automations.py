@@ -20,7 +20,7 @@ from croniter.croniter import CroniterError
 import isodate
 import pandas as pd
 from isodate.isoerror import ISO8601Error
-from flask import current_app
+from flask import current_app, has_app_context
 from marshmallow import ValidationError
 from rq import get_current_job
 from rq.job import Job, JobStatus
@@ -784,17 +784,39 @@ def automation_min_interval(
     """The shortest time between two runs that non-admins may set up for automations of this type.
 
     :param setting: FLEXMEASURES_AUTOMATION_MIN_INTERVAL (read from the app config if not given):
-                    a timedelta for all types, or a timedelta per type, with "default" for types not named.
+                    a timedelta for all types, or a timedelta per type or queue, with "default" for types not named.
     """
     if setting is None:
         setting = current_app.config.get(
             "FLEXMEASURES_AUTOMATION_MIN_INTERVAL", DEFAULT_AUTOMATION_MIN_INTERVAL
         )
     if isinstance(setting, dict):
-        return setting.get(
-            automation_type, setting.get("default", DEFAULT_AUTOMATION_MIN_INTERVAL)
+        return setting_for_automation_type(
+            setting, automation_type, DEFAULT_AUTOMATION_MIN_INTERVAL
         )
     return setting
+
+
+def setting_for_automation_type(
+    setting: dict[str, Any], automation_type: str, fallback: Any = None
+) -> Any:
+    """Look up the value of a per-type setting for this automation type.
+
+    A key of the setting names an automation type, or the queue that the jobs of a type go to (such as "ingestion"),
+    and "default" holds for the types named neither way.
+    The key of the type itself goes before the key of its queue.
+
+    :param fallback: The value for the types named neither way, if the setting holds no "default".
+    """
+    if automation_type in setting:
+        return setting[automation_type]
+    handlers = (
+        getattr(current_app, "automation_handlers", {}) if has_app_context() else {}
+    )
+    handler = handlers.get(automation_type)
+    if handler is not None and handler.queue in setting:
+        return setting[handler.queue]
+    return setting.get("default", fallback)
 
 
 def refuse_too_frequent_cron(

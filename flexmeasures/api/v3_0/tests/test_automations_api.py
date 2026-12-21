@@ -1111,6 +1111,26 @@ def test_automation_min_interval_defaults():
     assert automation_min_interval("a-plugin-type", setting) == timedelta(minutes=15)
 
 
+def test_automation_min_interval_of_a_type_follows_its_queue(app, monkeypatch):
+    """A type without a key of its own gets the minimum interval of the queue its jobs go to, before the default."""
+    from flexmeasures.data.services.automations import automation_min_interval
+    from flexmeasures.data.tests.plugins.mock_ingestion import __automation_types__
+    from flexmeasures.utils.config_defaults import Config
+
+    handler = __automation_types__[0]
+    monkeypatch.setattr(
+        app,
+        "automation_handlers",
+        {**app.automation_handlers, handler.type_id: handler},
+    )
+    setting = Config.FLEXMEASURES_AUTOMATION_MIN_INTERVAL
+    assert automation_min_interval(handler.type_id, setting) == timedelta(minutes=1)
+    # The key of the type itself goes before the key of its queue.
+    assert automation_min_interval(
+        handler.type_id, {**setting, handler.type_id: timedelta(minutes=5)}
+    ) == timedelta(minutes=5)
+
+
 @pytest.mark.parametrize(
     "requesting_user", ["test_prosumer_user_2@seita.nl"], indirect=True
 )
