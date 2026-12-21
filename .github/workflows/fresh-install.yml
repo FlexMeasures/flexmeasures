@@ -1,0 +1,49 @@
+name: Fresh install
+
+# Install FlexMeasures from a wheel without uv.lock, as `pip install flexmeasures` does, and create the app.
+# Our other jobs install from uv.lock, so they keep working while a new release of one of our dependencies breaks a fresh install,
+# e.g. python-dateutil 4 no longer pulling in six, which we imported without declaring it.
+# Weekly, this catches such a release between our own releases; on a PR, a dependency change that only works thanks to the lockfile.
+on:
+  schedule:
+    - cron: "0 5 * * 1"  # Mondays, 05:00 UTC
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "pyproject.toml"
+      - "ci/check_installed_app.py"
+      - ".github/workflows/fresh-install.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest and newest Python we support, as they can resolve to different versions of our dependencies.
+        py_version: ["3.10", "3.12"]
+    name: Fresh install (Python ${{ matrix.py_version }})
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0 # full history + tags, required for hatch-vcs to resolve the version
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.py_version }}
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.12.7"
+      - name: Build the wheel
+        run: uv build --wheel
+      - name: Install the wheel in a fresh environment, without uv.lock
+        run: |
+          python -m venv "$RUNNER_TEMP/fresh-venv"
+          "$RUNNER_TEMP/fresh-venv/bin/pip" install --no-cache-dir dist/*.whl
+          "$RUNNER_TEMP/fresh-venv/bin/pip" list
+      - name: Create the app
+        run: '"$RUNNER_TEMP/fresh-venv/bin/python" ci/check_installed_app.py'

@@ -9,6 +9,7 @@ v1.1.5 | December xx, 2026
 
 Infrastructure / Support
 -------------------------
+* Before a release is published, and weekly, CI installs FlexMeasures without its lockfile, as ``pip install flexmeasures`` does, and creates the app, so that a dependency we use but do not declare is caught before users install a release that lacks it [see `PR #3061 <https://www.github.com/FlexMeasures/flexmeasures/pull/3061>`_]
 * The toy tutorial scripts all take tomorrow's date in Amsterdam, so the release QA workflow no longer fails when started in the hour or two before midnight UTC [see `PR #3039 <https://www.github.com/FlexMeasures/flexmeasures/pull/3039>`_]
 
 Bugfixes
