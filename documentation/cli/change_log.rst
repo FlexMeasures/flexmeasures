@@ -4,7 +4,7 @@
 FlexMeasures CLI Changelog
 **************************
 
-since v1.2.1 | December xx, 2026
+since v1.2.1 | December 21, 2026
 =================================
 
 * ``flexmeasures jobs stats`` computes the utilisation ρ from the average number of busy workers (``ρ = Σ λ·Ws / m``), measures the average waiting time ``Wq`` on recently finished jobs rather than deriving it from the current queue length, and shows the jobs queued right now in a separate snapshot table, with the workers listening to each queue and an estimate of the time they need to clear these jobs; it also reads the jobs' timestamps from Redis in batches, which makes it several times faster on a busy queue [see `PR #3066 <https://www.github.com/FlexMeasures/flexmeasures/pull/3066>`_].
