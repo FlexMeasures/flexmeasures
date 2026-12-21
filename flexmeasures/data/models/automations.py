@@ -243,6 +243,64 @@ class Automation(db.Model, AuthModelMixin):
         return get_automation_sensors(self)["output_sensors"]
 
 
+class AutomationMonitoring(db.Model):
+    """A user's explicit choice about the automations of an account.
+
+    When `flexmeasures monitor automations` reports failed runs, each user whose choice says so
+    receives a digest of the failed automations on the account's assets (that they may read).
+
+    A row stores an explicit choice (`subscribed`); without a row, the role decides:
+    account admins are subscribed to their own account and consultants to each client account of theirs.
+    """
+
+    __tablename__ = "automation_monitoring"
+    __table_args__ = (
+        db.UniqueConstraint(
+            "user_id", "account_id", name="automation_monitoring_user_id_account_id_key"
+        ),
+    )
+
+    id = db.Column(db.Integer, autoincrement=True, primary_key=True)
+    user_id = db.Column(
+        db.Integer,
+        db.ForeignKey("fm_user.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    account_id = db.Column(
+        db.Integer,
+        db.ForeignKey("account.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    subscribed = db.Column(db.Boolean, nullable=False, default=True)
+
+    user = db.relationship(
+        "User",
+        backref=db.backref(
+            "automation_monitorings",
+            lazy="dynamic",
+            cascade="all, delete-orphan",
+            order_by="AutomationMonitoring.id",
+        ),
+    )
+    account = db.relationship(
+        "Account",
+        backref=db.backref(
+            "automation_monitorings",
+            lazy="dynamic",
+            cascade="all, delete-orphan",
+            order_by="AutomationMonitoring.id",
+        ),
+    )
+
+    def __repr__(self):
+        return "<AutomationMonitoring: user %s monitors account %s>" % (
+            self.user_id,
+            self.account_id,
+        )
+
+
 class AutomationDependency(db.Model):
     """One automation that another automation's runs wait for.
 
