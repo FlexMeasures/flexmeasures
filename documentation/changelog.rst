@@ -34,6 +34,7 @@ Infrastructure / Support
 
 Bugfixes
 -----------
+* Automation types that import data, such as those of plugins, get the ``"ingestion"`` values of ``FLEXMEASURES_AUTOMATION_DBLOGS_TTL`` and ``FLEXMEASURES_AUTOMATION_MIN_INTERVAL``, as these settings can name the queue an automation type's jobs go to; no type is called ``"ingestion"``, so those values held for no automation, and their runs were kept for 60 days rather than 14 [see `PR #3068 <https://www.github.com/FlexMeasures/flexmeasures/pull/3068>`_]
 * ``flexmeasures jobs stats`` reports the utilisation of the workers from the average load only, and shows the jobs queued right now apart from it, with an estimate of the time to clear them, so that a short burst of queued jobs no longer inflates the utilisation (to over 3000%, for instance) and the average waiting times [see `PR #3066 <https://www.github.com/FlexMeasures/flexmeasures/pull/3066>`_]
 * A fresh ``pip install flexmeasures`` can start the app again: it failed with ``No module named 'six'``, which we used without declaring it, since python-dateutil 4 no longer brings it in [see `PR #3064 <https://www.github.com/FlexMeasures/flexmeasures/pull/3064>`_]
 * A device in a multi-device flex-model can give its ``state-of-charge`` as a time series, instead of crashing the scheduler [see `PR #3055 <https://www.github.com/FlexMeasures/flexmeasures/pull/3055>`_]
