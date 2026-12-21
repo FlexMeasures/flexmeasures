@@ -649,6 +649,122 @@ def test_a_bar_reports_the_event_it_covers(assert_js):
         """)
 
 
+def test_only_events_reaching_past_the_window_draw_bars_over_their_events(assert_js):
+    """Bars are drawn over their events only when an event reaches past the window, which ECharts bars cannot show."""
+    assert_js("""
+        import { barsReachPastWindow, withSegmentEnds } from "/js/fast-chart.js";
+        const hour = 3600000;
+        const day = 24 * hour;
+        const start = Date.UTC(2026, 11, 28);
+        const shownWindow = {start, end: start + 7 * day};
+        const hourly = [[start, 1], [start + 7 * day - hour, 2]];
+        eq("hourly events inside the window fit", barsReachPastWindow(hourly, hour, shownWindow), false);
+        eq("a yearly event starting before the window does not", barsReachPastWindow([[Date.UTC(2026, 0, 1), 1]], 366 * day, shownWindow), true);
+        eq("nor does the last daily event of a window cut short", barsReachPastWindow([[start + 6.5 * day, 1]], day, shownWindow), true);
+        eq("without a window, bars are drawn as before", barsReachPastWindow([[0, 1]], 366 * day, undefined), false);
+        eq("each point carries the x of the next and of the previous, and the last and first their own",
+           withSegmentEnds([[1, 10, 0], [2, 20], [5, 30, 0]]), [[1, 10, 0, 2, 1], [2, 20, null, 5, 1], [5, 30, 0, 5, 2]]);
+        """)
+
+
+# A sensor with yearly events, one starting before the window, viewed over a window crossing into the next event.
+YEARLY_EVENTS = """
+        const day = 24 * 3600000;
+        const first = Date.parse("2026-01-01T00:00:00Z");
+        const second = Date.parse("2027-01-01T00:00:00Z");
+        const shownWindow = {start: Date.parse("2026-12-28T00:00:00Z"), end: Date.parse("2027-01-04T00:00:00Z")};
+        const rows = [[first, 10], [second, 20]].map(([t, value]) => ({
+            event_start: t, event_value: value, belief_horizon: 0, belief_time: t,
+            sensor: {id: 1, name: "Tariff", unit: "EUR/MWh", event_resolution: 366 * 86400},
+            source: {id: 1, name: "Supplier", type: "other"},
+        }));
+        const render = (id, chartType) => {
+            const container = document.createElement("div");
+            container.id = id;
+            container.style.cssText = "width: 1000px; height: 500px;";
+            document.body.appendChild(container);
+            renderFastChart(id, rows, {chartType, groupSpec: [], isSensorPage: true, datasetName: "tariff", timeWindow: shownWindow});
+            return echarts.getInstanceByDom(container);
+        };
+        const zoomTo = async (chart, from, until) => {
+            chart.dispatchAction({type: "dataZoom", dataZoomIndex: 0, startValue: from, endValue: until});
+            await new Promise((resolve) => setTimeout(resolve, 300));
+        };
+        // The event starts left in the data series once the zoom has filtered it.
+        const shownStarts = (chart, offsetMs) => {
+            const data = chart.getModel().getSeriesByIndex(0).getData();
+            const starts = [];
+            for (let i = 0; i < data.count(); i++) starts.push(new Date(data.get(data.mapDimension("x"), i) - offsetMs).toISOString().slice(0, 10));
+            return starts;
+        };
+        const xPixel = (chart, t) => chart.convertToPixel({xAxisIndex: 0}, t);
+"""
+
+
+def test_yearly_bars_crossing_the_window_are_both_drawn(assert_js, echarts_available):
+    """Each yearly bar shows over the part of its event inside the window, also once zoomed into the middle of one.
+
+    An ECharts bar is centred on its x value, so the zoom dropped both bars, whose middles lie months outside the window,
+    and the axis was widened by a bar's width, to a year.
+    """
+    assert_js(
+        LOAD_ECHARTS
+        + """
+        const { renderFastChart } = await import("/js/fast-chart.js?yearly-bars");
+    """
+        + YEARLY_EVENTS
+        + """
+        const chart = render("yearly-bars", "bar-chart");
+        const xExtent = chart.getModel().getComponent("xAxis", 0).axis.scale.getExtent();
+        eq("the axis spans the window, not a year", xExtent, [shownWindow.start, shownWindow.end]);
+        const half = 183 * day;
+        eq("both events are drawn", shownStarts(chart, half), ["2026-01-01", "2027-01-01"]);
+        const data = chart.getModel().getSeriesByIndex(0).getData();
+        const bar = (i) => {
+            const el = data.getItemGraphicEl(i);
+            return el ? [Math.round(el.shape.x), Math.round(el.shape.x + el.shape.width)] : null;
+        };
+        // 366 days from the start of 2026 is the 2nd of January 2027.
+        const [left, right, firstEnd, newYear] = [shownWindow.start, shownWindow.end, first + 366 * day, second].map((t) => Math.round(xPixel(chart, t)));
+        eq("the first bar runs from the window's start to the end of its event", bar(0), [left, firstEnd]);
+        eq("the second bar runs from the new year to the window's end", bar(1), [newYear, right]);
+
+        await zoomTo(chart, Date.parse("2026-12-29T00:00:00Z"), Date.parse("2026-12-30T00:00:00Z"));
+        eq("zoomed into the middle of the first event, it is still drawn", shownStarts(chart, half), ["2026-01-01"]);
+        """
+    )
+
+
+def test_a_step_line_keeps_an_event_starting_before_the_window(
+    assert_js, echarts_available
+):
+    """A step line starts at the window's edge with the event running across it, also once zoomed into the middle of that event.
+
+    The zoom dropped the point the line starts from, whenever that point lies before the view,
+    so the line only began at the next event.
+    """
+    assert_js(
+        LOAD_ECHARTS
+        + """
+        const { renderFastChart } = await import("/js/fast-chart.js?yearly-line");
+    """
+        + YEARLY_EVENTS
+        + """
+        const chart = render("yearly-line", "line");
+        check("the line starts from the first event", shownStarts(chart, 0).includes("2026-01-01"), JSON.stringify(shownStarts(chart, 0)));
+        await zoomTo(chart, Date.parse("2026-12-29T00:00:00Z"), Date.parse("2026-12-30T00:00:00Z"));
+        check("zoomed into the middle of the first event, the line still crosses the view",
+              shownStarts(chart, 0).includes("2026-01-01"), JSON.stringify(shownStarts(chart, 0)));
+        // ECharts draws a line only between points it keeps, so the point ending that stretch must stay too.
+        const kept = chart.getModel().getSeriesByIndex(0).getData();
+        const xs = [...Array(kept.count()).keys()].map((i) => kept.get(kept.mapDimension("x"), i));
+        check("and it is drawn from the left edge to the right edge",
+              xs.length >= 2 && Math.min(...xs) <= Date.parse("2026-12-29T00:00:00Z") && Math.max(...xs) >= Date.parse("2026-12-30T00:00:00Z"),
+              JSON.stringify(xs.map((x) => new Date(x).toISOString())));
+        """
+    )
+
+
 def test_selected_range_from_brush_areas(assert_js):
     """A range drawn with the select tool is read from the brush, in either drawing direction."""
     assert_js("""
@@ -1108,7 +1224,7 @@ def test_the_sensor_chart_types_are_drawn_by_their_public_and_legacy_names(asser
         const start = Date.parse("2026-01-05T00:00:00Z");
         const rows = [...Array(48).keys()].map((hour) => ({
             event_start: start + hour * 3600000, event_value: hour % 7, belief_horizon: 0,
-            sensor: {id: 1, name: "Power", unit: "kW", event_resolution: 3600000},
+            sensor: {id: 1, name: "Power", unit: "kW", event_resolution: 3600},
             source: {id: 1, name: "Meter", type: "other"},
         }));
         const draw = (chartType) => {
