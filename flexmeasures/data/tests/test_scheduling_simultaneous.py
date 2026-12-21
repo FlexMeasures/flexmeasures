@@ -1,3 +1,5 @@
+from importlib.metadata import version as pkg_version
+
 import pytest
 
 import numpy as np
@@ -162,7 +164,14 @@ def test_create_simultaneous_jobs(
     # that semantics is pinned directly by the commitment-cost assertion below, rather than by the split.
     # The highspy 1.16 upgrade (presolve rewrite) moved the vertex in the homogeneous-resolution
     # case to the alternate split named above; the heterogeneous-resolution case still lands on the old one.
-    expected_ev_costs = 2.2375 if use_heterogeneous_resolutions else 2.3125
+    # Older HiGHS versions (which pyproject.toml still allows) land on the old vertex in both cases.
+    if use_heterogeneous_resolutions:
+        expected_ev_costs = 2.2375
+    else:
+        highspy_version = tuple(
+            int(part) for part in pkg_version("highspy").split(".")[:2]
+        )
+        expected_ev_costs = 2.3125 if highspy_version >= (1, 16) else 2.2375
     expected_battery_costs = expected_total_cost - expected_ev_costs
     np.testing.assert_approx_equal(
         ev_costs,
