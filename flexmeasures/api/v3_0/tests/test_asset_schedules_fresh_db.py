@@ -143,6 +143,10 @@ def test_asset_trigger_and_get_schedule(
     assert scheduling_job.kwargs["resolution"] == parse_duration(message["resolution"])
     assert done_job_id == job_id
 
+    assert_polling_returned_job_id_says_to_wait(
+        client, job_id, sensor_1.id, sequential, deferred_jobs
+    )
+
     # process the scheduling queue
     work_on_rq(app.queues["scheduling"], exc_handler=handle_scheduling_exception)
     assert (
@@ -203,6 +207,13 @@ def test_asset_trigger_and_get_schedule(
     expected_uni_schedule[72] = 0.026824
     expected_uni_schedule[73] = 0.026824
 
+    # Each device's own scheduling job (one job for all devices, if not sequential)
+    device_job_ids = (
+        [scheduling_job.id, deferred_jobs[0].id]
+        if sequential
+        else [scheduling_job.id] * 2
+    )
+
     # try to retrieve the schedule for each sensor through the /sensors/<id>/schedules/<job_id> [GET] api endpoint
     for d, (sensor, soc_sensor, flex_model) in enumerate(
         zip(sensors, soc_sensors, message["flex-model"])
@@ -222,6 +233,9 @@ def test_asset_trigger_and_get_schedule(
         # assert get_schedule_response.json["type"] == "GetDeviceMessageResponse"
         power_schedule = get_schedule_response.json["values"]
         assert len(power_schedule) == expected_length_of_schedule[d]
+        assert_same_schedule_for_returned_job_id(
+            client, job_id, sensor_id, get_schedule_response, device_job_ids[d]
+        )
 
         check_constraints(
             sensor=sensor,
@@ -255,6 +269,9 @@ def test_asset_trigger_and_get_schedule(
             get_schedule_response.json["unit"] == "MWh"
         ), "by default, the schedules are expected in the sensor unit"
         soc_schedule = get_schedule_response.json["values"]
+        assert_same_schedule_for_returned_job_id(
+            client, job_id, soc_sensor.id, get_schedule_response
+        )
         assert (
             len(soc_schedule)
             == expected_length_of_schedule[d]
@@ -303,6 +320,83 @@ def test_asset_trigger_and_get_schedule(
                 sum(power_schedule[cheapest_hour * 4 : (cheapest_hour + 1) * 4]) > 0
             ), "we expect to charge in the cheapest hour"
             assert_almost_equal(power_schedule, expected_uni_schedule)
+
+    assert_unknown_schedule_once_device_jobs_expired(
+        app, client, job_id, sensor_1.id, device_job_ids, sequential
+    )
+
+
+def assert_polling_returned_job_id_says_to_wait(
+    client, job_id: str, sensor_id: int, sequential: bool, deferred_jobs: list[Job]
+):
+    """Polling the returned job id before the queue is processed tells the client to wait.
+
+    For a sequential schedule, the job wrapping up the chain waits for the last device's job.
+    """
+    get_schedule_response = client.get(
+        url_for("SensorAPI:get_schedule", id=sensor_id, uuid=job_id),
+        query_string={"duration": "PT48H"},
+    )
+    print("Server responded with:\n%s" % get_schedule_response.json)
+    assert get_schedule_response.status_code == 202
+    if sequential:
+        assert get_schedule_response.json["status"] == "DEFERRED"
+        assert deferred_jobs[-2].id in get_schedule_response.json["message"]
+    else:
+        assert get_schedule_response.json["status"] == "QUEUED"
+
+
+def assert_same_schedule_for_returned_job_id(
+    client, job_id: str, sensor_id: int, response, device_job_id: str | None = None
+):
+    """The job id the trigger endpoint returned serves the same schedule as the device's own scheduling job.
+
+    For a sequential schedule, the returned id is that of the job wrapping up the chain, which computes no schedule itself.
+    The scheduler info may differ, as it comes from the job of the sensor's own device, rather than from the chain's first job.
+    Given that device's job id, the whole response should match the one for that id.
+    """
+    response_for_returned_job_id = client.get(
+        url_for("SensorAPI:get_schedule", id=sensor_id, uuid=job_id),
+        query_string={"duration": "PT48H"},
+    )
+    print("Server responded with:\n%s" % response_for_returned_job_id.json)
+    assert response_for_returned_job_id.status_code == 200
+    assert {
+        k: v
+        for k, v in response_for_returned_job_id.json.items()
+        if k != "scheduler_info"
+    } == {k: v for k, v in response.json.items() if k != "scheduler_info"}
+    if device_job_id is not None:
+        response_for_device_job_id = client.get(
+            url_for("SensorAPI:get_schedule", id=sensor_id, uuid=device_job_id),
+            query_string={"duration": "PT48H"},
+        )
+        assert response_for_returned_job_id.json == response_for_device_job_id.json
+
+
+def assert_unknown_schedule_once_device_jobs_expired(
+    app,
+    client,
+    job_id: str,
+    sensor_id: int,
+    device_job_ids: list[str],
+    sequential: bool,
+):
+    """Once the device jobs have expired, the job wrapping up a sequential schedule's chain has no schedule to point to."""
+    if not sequential:
+        return
+    for device_job_id in device_job_ids:
+        Job.fetch(
+            device_job_id, connection=app.queues["scheduling"].connection
+        ).delete()
+    get_schedule_response = client.get(
+        url_for("SensorAPI:get_schedule", id=sensor_id, uuid=job_id),
+        query_string={"duration": "PT48H"},
+    )
+    print("Server responded with:\n%s" % get_schedule_response.json)
+    assert get_schedule_response.status_code == 400
+    assert get_schedule_response.json["status"] == "UNKNOWN_SCHEDULE"
+    assert "no longer available" in get_schedule_response.json["message"]
 
 
 @pytest.mark.parametrize("define_production_sensor", [True, False])
