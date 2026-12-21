@@ -2221,8 +2221,7 @@ class AssetAPI(FlaskView):
             The automations it waits for can be on any asset you can read, and may recur on another schedule.
 
             Unless you are an admin, the cron expression may not run more often than the minimum interval for the automation's type:
-            by default once every 15 minutes, once an hour for forecasting automations,
-            and once a minute for those whose jobs go to the ingestion queue, such as automations of plugins that import data
+            by default once every 15 minutes, and once an hour for forecasting automations
             (a host can change this with the `FLEXMEASURES_AUTOMATION_MIN_INTERVAL` setting).
             Creating an automation counts against the trigger rate limit.
           security:
@@ -2344,8 +2343,7 @@ class AssetAPI(FlaskView):
             so either side of a dependency can change its recurrence or timezone.
             Flagging an automation as critical, or no longer critical, leaves its cursor as it is, as it does not change which runs are due.
             Unless you are an admin, a new cron expression may not run more often than the minimum interval for the automation's type:
-            by default once every 15 minutes, once an hour for forecasting automations,
-            and once a minute for those whose jobs go to the ingestion queue, such as automations of plugins that import data
+            by default once every 15 minutes, and once an hour for forecasting automations
             (a host can change this with the `FLEXMEASURES_AUTOMATION_MIN_INTERVAL` setting).
 
             New `parameters`, a new `data-generator` or `config`, or another `source` are validated as on creation, including the access checks on the sensors involved.

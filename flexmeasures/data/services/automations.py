@@ -2083,9 +2083,9 @@ def setting_for_automation_type(
 ) -> Any:
     """Look up the value of a per-type setting for this automation type.
 
-    A key of the setting names an automation type, and "default" holds for the types it does not name.
-    A type whose jobs go to the ingestion queue, such as one of a plugin that imports data, gets the value of "ingestion"
-    when the setting does not name the type itself. Types on other queues get "default", even if the setting names their queue.
+    A key of the setting names an automation type, or the queue that the jobs of a type go to (such as "ingestion"),
+    and "default" holds for the types named neither way.
+    The key of the type itself goes before the key of its queue.
 
     :param fallback: The value for the types named neither way, if the setting holds no "default".
     """
@@ -2095,11 +2095,7 @@ def setting_for_automation_type(
         getattr(current_app, "automation_handlers", {}) if has_app_context() else {}
     )
     handler = handlers.get(automation_type)
-    if (
-        handler is not None
-        and handler.queue == "ingestion"
-        and handler.queue in setting
-    ):
+    if handler is not None and handler.queue in setting:
         return setting[handler.queue]
     return setting.get("default", fallback)
 

@@ -238,7 +238,7 @@ class Config(object):
     )
     FLEXMEASURES_API_TRIGGER_RATE_LIMIT: str = "10 per 5 minutes"
     # The shortest time between two runs of an automation that non-admins may set up through the API,
-    # per automation type ("ingestion" also for types whose jobs go to the ingestion queue, "default" for other types not named), or one timedelta for all types
+    # per automation type or the queue its jobs go to ("default" for types named neither way), or one timedelta for all types
     FLEXMEASURES_AUTOMATION_MIN_INTERVAL: dict[str, timedelta] | timedelta = {
         "default": timedelta(minutes=15),
         "scheduling": timedelta(minutes=15),
@@ -246,7 +246,7 @@ class Config(object):
         "reporting": timedelta(minutes=15),
         "ingestion": timedelta(minutes=1),
     }
-    # How long to keep the records of automation runs, per automation type ("ingestion" also for types whose jobs go to the ingestion queue, "default" for other types not named), or one timedelta for all types.
+    # How long to keep the records of automation runs, per automation type or the queue its jobs go to ("default" for types named neither way), or one timedelta for all types.
     # None keeps them forever. `flexmeasures jobs run-automations` deletes older runs once an hour.
     FLEXMEASURES_AUTOMATION_DBLOGS_TTL: (
         dict[str, timedelta | None] | timedelta | None
