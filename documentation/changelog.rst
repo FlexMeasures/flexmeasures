@@ -23,7 +23,7 @@ Bugfixes
 * After saving attributes in the attributes editor, the asset, sensor and organisation pages reload, so they show the saved attributes rather than the ones from before [see `PR #3048 <https://www.github.com/FlexMeasures/flexmeasures/pull/3048>`_]
 
 
-v1.2.1 | December xx, 2026
+v1.2.1 | December 21, 2026
 ============================
 
 Infrastructure / Support
@@ -37,8 +37,38 @@ Bugfixes
 * Automation types that import data, such as those of plugins, get the ``"ingestion"`` values of ``FLEXMEASURES_AUTOMATION_DBLOGS_TTL`` and ``FLEXMEASURES_AUTOMATION_MIN_INTERVAL``, as these settings can name the queue an automation type's jobs go to; no type is called ``"ingestion"``, so those values held for no automation, and their runs were kept for 60 days rather than 14; likewise, plugin types whose jobs go to the scheduling or forecasting queue now get that queue's values (such as runs kept for 90 days, or at least an hour between runs) [see `PR #3068 <https://www.github.com/FlexMeasures/flexmeasures/pull/3068>`_]
 * ``flexmeasures jobs stats`` reports the utilisation of the workers from the average load only, and shows the jobs queued right now apart from it, with an estimate of the time to clear them, so that a short burst of queued jobs no longer inflates the utilisation (to over 3000%, for instance) and the average waiting times [see `PR #3066 <https://www.github.com/FlexMeasures/flexmeasures/pull/3066>`_]
 * A fresh ``pip install flexmeasures`` can start the app again: it failed with ``No module named 'six'``, which we used without declaring it, since python-dateutil 4 no longer brings it in [see `PR #3064 <https://www.github.com/FlexMeasures/flexmeasures/pull/3064>`_]
+* With ``SENTRY_DSN`` set, FlexMeasures failed to start when pip installed sentry-sdk 3, which no longer accepts ``send_default_pii``; FlexMeasures 1.2.1 requires sentry-sdk below 3, and support for sentry-sdk 3 follows in v1.3.0 (see issue #3062 on GitHub)
 * A device in a multi-device flex-model can give its ``state-of-charge`` as a time series, instead of crashing the scheduler [see `PR #3055 <https://www.github.com/FlexMeasures/flexmeasures/pull/3055>`_]
 * Sensor charts show events that reach past the selected period, such as a monthly or yearly tariff viewed over a few days, rather than leaving them out [see `PR #3044 <https://www.github.com/FlexMeasures/flexmeasures/pull/3044>`_]
+
+
+v1.1.5 | December 21, 2026
+============================
+
+Infrastructure / Support
+-------------------------
+* Before a release is published, and weekly, CI installs FlexMeasures without its lockfile, as ``pip install flexmeasures`` does, and creates the app, so that a dependency we use but do not declare is caught before users install a release that lacks it [see `PR #3061 <https://www.github.com/FlexMeasures/flexmeasures/pull/3061>`_]
+* The toy tutorial scripts all take tomorrow's date in Amsterdam, so the release QA workflow no longer fails when started in the hour or two before midnight UTC [see `PR #3039 <https://www.github.com/FlexMeasures/flexmeasures/pull/3039>`_]
+
+Bugfixes
+-----------
+* Automation types that import data, such as those of plugins, get the ``"ingestion"`` value of ``FLEXMEASURES_AUTOMATION_MIN_INTERVAL``, as this setting can name the queue an automation type's jobs go to; no type is called ``"ingestion"``, so that value held for no automation, and non-admins could not set them up to run more often than every 15 minutes rather than every minute; likewise, plugin types whose jobs go to the forecasting queue now get that queue's minimum interval of an hour [see `PR #3068 <https://www.github.com/FlexMeasures/flexmeasures/pull/3068>`_]
+* A fresh ``pip install flexmeasures`` can start the app again: it failed with ``No module named 'six'``, which we used without declaring it, since python-dateutil 4 no longer brings it in [see `PR #3064 <https://www.github.com/FlexMeasures/flexmeasures/pull/3064>`_]
+* With ``SENTRY_DSN`` set, FlexMeasures failed to start when pip installed sentry-sdk 3, which no longer accepts ``send_default_pii``; FlexMeasures 1.1.5 requires sentry-sdk below 3, and the 1.1.x line will not support sentry-sdk 3: for that, upgrade to v1.3.0 (see issue #3062 on GitHub)
+
+
+v1.0.5 | December 21, 2026
+============================
+
+Infrastructure / Support
+-------------------------
+* Before a release is published, and weekly, CI installs FlexMeasures without its lockfile, as ``pip install flexmeasures`` does, and creates the app, so that a dependency we use but do not declare is caught before users install a release that lacks it [see `PR #3061 <https://www.github.com/FlexMeasures/flexmeasures/pull/3061>`_]
+
+Bugfixes
+-----------
+* A fresh ``pip install flexmeasures`` can start the app again: it failed with ``No module named 'six'``, which we used without declaring it, since python-dateutil 4 no longer brings it in [see `PR #3064 <https://www.github.com/FlexMeasures/flexmeasures/pull/3064>`_]
+* With ``SENTRY_DSN`` set, FlexMeasures failed to start when pip installed sentry-sdk 3, which no longer accepts ``send_default_pii``; FlexMeasures 1.0.5 requires sentry-sdk below 3, and the 1.0.x line will not support sentry-sdk 3: for that, upgrade to v1.3.0 (see issue #3062 on GitHub)
+* On Python 3.11 and newer, a fresh ``pip install flexmeasures`` failed to start the app with ``'week' is an invalid keyword argument``, as Flask-Security-Too 5.9 cannot read our default ``SECURITY_TWO_FACTOR_LOGIN_VALIDITY`` of ``"1 week"``; FlexMeasures 1.0.5 requires Flask-Security-Too below 5.9, and v1.1.0 and later work with 5.9
 
 
 v1.2.0 | December 18, 2026
