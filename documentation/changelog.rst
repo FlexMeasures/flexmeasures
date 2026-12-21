@@ -7,6 +7,10 @@ FlexMeasures Changelog
 v1.0.5 | December xx, 2026
 ============================
 
+Infrastructure / Support
+-------------------------
+* Before a release is published, and weekly, CI installs FlexMeasures without its lockfile, as ``pip install flexmeasures`` does, and creates the app, so that a dependency we use but do not declare is caught before users install a release that lacks it [see `PR #3061 <https://www.github.com/FlexMeasures/flexmeasures/pull/3061>`_]
+
 Bugfixes
 -----------
 * A fresh ``pip install flexmeasures`` can start the app again: it failed with ``No module named 'six'``, which we used without declaring it, since python-dateutil 4 no longer brings it in [see `PR #3064 <https://www.github.com/FlexMeasures/flexmeasures/pull/3064>`_]
