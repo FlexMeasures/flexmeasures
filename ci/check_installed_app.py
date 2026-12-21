@@ -13,28 +13,33 @@ import os
 import sys
 import tempfile
 
-# Run from an empty directory, so that a source tree in the current directory cannot shadow the installed package.
-os.chdir(tempfile.mkdtemp())
-sys.path = [
-    p for p in sys.path if p not in ("", os.path.dirname(os.path.abspath(__file__)))
-]
 
-from flexmeasures import __version__  # noqa: E402
-from flexmeasures.app import create  # noqa: E402
+def main():
+    # Run from an empty directory, so that a source tree in the current directory cannot shadow the installed package.
+    os.chdir(tempfile.mkdtemp())
+    sys.path = [
+        p for p in sys.path if p not in ("", os.path.dirname(os.path.abspath(__file__)))
+    ]
 
-import flexmeasures  # noqa: E402
+    import flexmeasures
+    from flexmeasures.app import create
 
-print(
-    f"flexmeasures {__version__} imported from {os.path.dirname(flexmeasures.__file__)}"
-)
-if "site-packages" not in flexmeasures.__file__:
-    sys.exit("flexmeasures was not imported from an installed distribution")
+    print(
+        f"flexmeasures {flexmeasures.__version__} imported from {os.path.dirname(flexmeasures.__file__)}"
+    )
+    if "site-packages" not in flexmeasures.__file__:
+        sys.exit("flexmeasures was not imported from an installed distribution")
 
-if len(sys.argv) > 1 and __version__ != sys.argv[1]:
-    sys.exit(f"expected flexmeasures {sys.argv[1]}, got {__version__}")
+    if len(sys.argv) > 1 and flexmeasures.__version__ != sys.argv[1]:
+        sys.exit(f"expected flexmeasures {sys.argv[1]}, got {flexmeasures.__version__}")
 
-# The documentation environment needs no database, Redis or secrets, as on Read the Docs.
-app = create(env="documentation")
-print(
-    f"OK: created the app, with {len(list(app.url_map.iter_rules()))} routes and {len(app.cli.commands)} CLI groups"
-)
+    # The documentation environment needs no database, Redis or secrets, as on Read the Docs.
+    app = create(env="documentation")
+    print(
+        f"OK: created the app, with {len(list(app.url_map.iter_rules()))} routes and {len(app.cli.commands)} CLI groups"
+    )
+
+
+# Only when run as a script: pytest imports every module for its doctests (--doctest-modules), and this one must not act on import.
+if __name__ == "__main__":
+    main()
