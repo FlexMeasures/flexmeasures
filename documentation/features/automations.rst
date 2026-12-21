@@ -578,6 +578,7 @@ A run skipped because a run it waits for failed (see :ref:`automation_dependenci
 When the failed run belongs to another organisation, or to a public asset, the skipped run is reported, too, as that failure only reaches the other organisation, or you.
 Its entry says which run it was skipped for, with that run's error, and lists the runs of its own organisation that were skipped because of it, which are not reported on their own.
 For example, when a battery schedule waits for a price check on a public asset, and the price check fails, the digest reports the battery schedule as skipped, and lists the battery report waiting for it under it.
+If the battery schedule is not monitored, the battery report is reported on its own, saying that the battery schedule was skipped and why.
 
 Every automation is monitored, unless it opts out, for instance an experiment whose failures nobody needs to hear about.
 Untick *Monitored* on the Automations page, create it with ``flexmeasures add automation --unmonitored``, switch it with ``flexmeasures edit automation --monitored/--unmonitored``, or send ``"monitored": false`` to the API.

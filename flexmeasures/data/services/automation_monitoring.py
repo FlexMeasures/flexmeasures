@@ -32,6 +32,7 @@ from flexmeasures.data.services.automations import (
     AUTOMATION_RUN_RETRIED_TYPES,
     DIRECT_RUN_OF,
     FAILED_UPSTREAMS_ELSEWHERE,
+    SKIPPED_UPSTREAMS_AFTER_FAILURES_ELSEWHERE,
     UPSTREAM_RUN_FAILED,
     max_dispatch_attempts_criterion,
 )
@@ -504,7 +505,8 @@ class SkippedAutomationRun:
     """
 
     run: AutomationRun
-    # The failed runs across the organisation's border that the run was skipped for.
+    # The failed runs across the organisation's border that the run was skipped for,
+    # or the skipped runs of its organisation it was skipped for, when those are not reported along with it.
     upstream_runs: list[AutomationRun]
     skipped_after: list[AutomationRun]
 
@@ -552,15 +554,25 @@ def _skipped_for_another_organisation():
     A run records these upstream automations when it is skipped (see `_failed_upstreams_elsewhere`),
     so that the skip is still found once they are deleted;
     for a run skipped before that was recorded, they are looked up.
+    A run skipped after a run of its own organisation that was skipped for such a failure counts, too (see `_skipped_upstreams_after_failures_elsewhere`),
+    so that it is still reported when that run's automation is not monitored, or was reported before.
     """
     return and_(
         AutomationRun.execution_state == "skipped",
         AutomationRun.last_error_type == UPSTREAM_RUN_FAILED,
         GenericAsset.account_id.is_not(None),
         or_(
-            AutomationRun.plan.has_key(FAILED_UPSTREAMS_ELSEWHERE),
+            _recorded_skip_after_failure_elsewhere(),
             _looked_up_failed_upstream_elsewhere(),
         ),
+    )
+
+
+def _recorded_skip_after_failure_elsewhere():
+    """Return the criterion for a skipped run that recorded a failure in another organisation, or on a public asset, as why it was skipped (see `_skip_automation_run`)."""
+    return or_(
+        AutomationRun.plan.has_key(FAILED_UPSTREAMS_ELSEWHERE),
+        AutomationRun.plan.has_key(SKIPPED_UPSTREAMS_AFTER_FAILURES_ELSEWHERE),
     )
 
 
@@ -593,8 +605,18 @@ def _looked_up_failed_upstream_elsewhere():
 def _failed_upstream_runs_across_organisations(
     run: AutomationRun,
 ) -> list[AutomationRun]:
-    """Return the failed runs in another organisation, or on a public asset, that the run was skipped for (see `_skipped_for_another_organisation`)."""
-    upstream_runs = []
+    """Return the failed runs in another organisation, or on a public asset, that the run was skipped for (see `_skipped_for_another_organisation`).
+
+    For a run skipped after runs of its own organisation that were skipped for such a failure, those runs are returned as well,
+    as the digest tells what became of them.
+    """
+    upstream_runs = [
+        upstream_run
+        for run_id in (run.plan or {}).get(
+            SKIPPED_UPSTREAMS_AFTER_FAILURES_ELSEWHERE, []
+        )
+        if (upstream_run := db.session.get(AutomationRun, run_id)) is not None
+    ]
     for upstream in (run.plan or {}).get("upstream-runs", []):
         if upstream["state"] != "failed" or upstream["allow-failure"]:
             continue
@@ -693,6 +715,8 @@ def get_unreported_cross_organisation_skips() -> list[SkippedAutomationRun]:
     Only the first skipped run of each organisation along a chain is returned,
     with the runs of its organisation skipped because of it, which a skip within one organisation does not get reported for.
     Runs of an automation that opted out of monitoring are left out, as their failures are.
+    A run skipped after such a run is returned in its own right, though, as it is not reported along with it,
+    and so is a run skipped after a run that was reported in an earlier digest.
     """
     runs = db.session.scalars(
         select(AutomationRun)

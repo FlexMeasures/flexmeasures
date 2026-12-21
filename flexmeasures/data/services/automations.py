@@ -88,6 +88,10 @@ AUTOMATION_DEACTIVATED = "AutomationDeactivated"
 UPSTREAM_RUN_FAILED = "UpstreamRunFailed"
 # The plan key of a skipped run under which it records the failed upstream automations in another organisation, or on a public asset (see `_skip_automation_run`).
 FAILED_UPSTREAMS_ELSEWHERE = "failed-upstreams-elsewhere"
+# The plan key of a skipped run under which it records the skipped upstream runs of its own organisation that were, in turn, skipped because of a failure elsewhere (see `_skip_automation_run`).
+SKIPPED_UPSTREAMS_AFTER_FAILURES_ELSEWHERE = (
+    "skipped-upstreams-after-failures-elsewhere"
+)
 # What a runner's tick did beyond claiming runs, while it collects that (see `get_dispatchable_automation_runs`).
 _tick_report: ContextVar[list[dict[str, Any]] | None] = ContextVar(
     "automation_tick_report", default=None
@@ -1005,6 +1009,14 @@ def _skip_automation_run(
             **dict(claimed_run.run.plan or {}),
             FAILED_UPSTREAMS_ELSEWHERE: failed_elsewhere,
         }
+    skipped_after_elsewhere = _skipped_upstreams_after_failures_elsewhere(
+        claimed_run.run, found
+    )
+    if skipped_after_elsewhere:
+        claimed_run.run.plan = {
+            **dict(claimed_run.run.plan or {}),
+            SKIPPED_UPSTREAMS_AFTER_FAILURES_ELSEWHERE: skipped_after_elsewhere,
+        }
     run = _end_skipped_run(claimed_run, UPSTREAM_RUN_FAILED, reason)
     return {
         "run_id": run.id,
@@ -1036,6 +1048,42 @@ def _failed_upstreams_elsewhere(
         ):
             failed_elsewhere.append(upstream_automation.id)
     return failed_elsewhere
+
+
+def _skipped_upstreams_after_failures_elsewhere(
+    run: AutomationRun, found: list[dict[str, Any]]
+) -> list[int]:
+    """Return the skipped upstream runs of the run's own organisation that a run is skipped for, and that were skipped because of a failure elsewhere, too.
+
+    Such a run is skipped because of that failure in another organisation, or on a public asset, as much as its upstream run is.
+    The monitor reports it to the run's organisation along with its upstream run (see `get_unreported_cross_organisation_skips`),
+    or on its own, when that upstream run's automation is not monitored, or was reported before this run was skipped.
+    This is recorded when the run is skipped, so that neither needs to follow the chain up to the failure.
+    """
+    account_id = run.automation.asset.account_id
+    skipped_after_elsewhere = []
+    for upstream in found:
+        if (
+            upstream["state"] != "failed"
+            or upstream["allow-failure"]
+            or upstream["run"] is None
+        ):
+            continue
+        upstream_run = db.session.get(AutomationRun, upstream["run"])
+        if (
+            upstream_run is not None
+            and upstream_run.execution_state == "skipped"
+            and upstream_run.automation.asset.account_id == account_id
+            and any(
+                key in (upstream_run.plan or {})
+                for key in (
+                    FAILED_UPSTREAMS_ELSEWHERE,
+                    SKIPPED_UPSTREAMS_AFTER_FAILURES_ELSEWHERE,
+                )
+            )
+        ):
+            skipped_after_elsewhere.append(upstream_run.id)
+    return skipped_after_elsewhere
 
 
 def release_waiting_automation_run(run: AutomationRun) -> dict[str, Any] | None:

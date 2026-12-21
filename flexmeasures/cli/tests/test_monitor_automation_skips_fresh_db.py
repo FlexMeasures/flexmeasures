@@ -6,7 +6,7 @@ so that the monitor reads what a real skip records.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from rq.job import Job
@@ -618,4 +618,43 @@ def test_a_failure_allowed_for_across_organisations_does_not_count(
     assert skip_section(host_digest.body) == ""
     assert skip_section(user_digests[PROSUMER_ADMIN]) == ""
     assert run_of(fresh_db, schedule).alerted_at is None
+
+
+def test_a_monitored_run_skipped_behind_an_unmonitored_one_is_reported(
+    app, fresh_db, make_automation
+):
+    """A battery report skipped after an unmonitored battery schedule, which a public price check had skipped, is reported on its own,
+    saying why the battery schedule was skipped, while the battery schedule itself is left out.
+    """
+    prices = make_automation("Check prices", "public", value=-1)
+    schedule = make_automation(
+        "Battery schedule", "prosumer", depends_on=[prices], monitored=False
+    )
+    report = make_automation("Battery report", "prosumer", depends_on=[schedule])
+    run_chain(app, fresh_db, prices)
+    assert run_of(fresh_db, report).execution_state == "skipped"
+
+    result, host_digest, user_digests = monitor(app)
+
+    section = skip_section(user_digests[PROSUMER_ADMIN])
+    assert f"Automation {report.id} 'Battery report'" in section
+    assert f"Automation {schedule.id} " not in section
+    assert (
+        f"because: Battery schedule (automation {schedule.id}, run {run_of(fresh_db, schedule).id}) was skipped."
+        in section
+    )
+    assert (
+        f"automation {schedule.id} 'Battery schedule' on asset {schedule.asset_id} 'prosumer site'"
+        f" of organisation 'Test Prosumer Account' (id {schedule.asset.account_id}) was skipped,"
+        f" because: Check prices (automation {prices.id}, run {run_of(fresh_db, prices).id}) failed."
+        in section
+    )
+    assert f"Automation {report.id} 'Battery report'" in skip_section(host_digest.body)
+    assert run_of(fresh_db, report).alerted_at is not None
+    assert run_of(fresh_db, schedule).alerted_at is None
+
+    result, host_digest, user_digests = monitor(app)
+
+    assert host_digest is None
+    assert user_digests == {}
 
