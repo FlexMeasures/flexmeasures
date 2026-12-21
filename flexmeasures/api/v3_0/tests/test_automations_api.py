@@ -1327,6 +1327,29 @@ def test_automation_min_interval_of_a_type_follows_its_queue(app, monkeypatch):
     ) == timedelta(minutes=5)
 
 
+def test_automation_min_interval_of_a_type_on_another_queue_is_the_default(
+    app, monkeypatch
+):
+    """Only the ingestion queue is looked up: a type whose jobs go to another queue gets "default", even if the setting names that queue."""
+    from dataclasses import replace
+
+    from flexmeasures.data.services.automations import automation_min_interval
+    from flexmeasures.data.tests.plugins.mock_ingestion import __automation_types__
+    from flexmeasures.utils.config_defaults import Config
+
+    handler = replace(
+        __automation_types__[0], type_id="mock-forecasting-plugin", queue="forecasting"
+    )
+    monkeypatch.setattr(
+        app,
+        "automation_handlers",
+        {**app.automation_handlers, handler.type_id: handler},
+    )
+    setting = Config.FLEXMEASURES_AUTOMATION_MIN_INTERVAL
+    assert setting["forecasting"] == timedelta(hours=1)
+    assert automation_min_interval(handler.type_id, setting) == timedelta(minutes=15)
+
+
 @pytest.mark.parametrize(
     "requesting_user", ["test_prosumer_user_2@seita.nl"], indirect=True
 )

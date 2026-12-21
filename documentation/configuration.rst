@@ -1178,8 +1178,8 @@ The shortest time between two runs of an automation, as set up through the API b
 An automation whose cron expression can run more often (e.g. ``"* * * * *"`` or ``"*/5 * * * *"``) is refused when it is created, or when its cron expression is changed.
 Admins, and automations set up through the CLI, are not held to this.
 
-The setting maps automation types to their minimum interval, or the queue their jobs go to, so that ``"ingestion"`` also holds for automation types added by plugins that import data.
-A type's own key goes before the key of its queue, and types named neither way get the ``"default"`` interval.
+The setting maps automation types to their minimum interval. ``"ingestion"`` also holds for automation types whose jobs go to the ingestion queue, such as those added by plugins that import data,
+unless the setting names the type itself. Other types it does not name get the ``"default"`` interval (only the ingestion queue is looked up this way).
 A single ``timedelta`` is also accepted, and then holds for all types.
 
 Default:
@@ -1205,8 +1205,8 @@ It keeps the latest run of each automation, any run that is still being dispatch
 and any failed or stuck run of a monitored automation that ``flexmeasures monitor automations`` has not reported yet.
 A run that never finished is deleted once it is older than this, as by then nothing will finish it.
 
-The setting maps automation types to how long their runs are kept, or the queue their jobs go to, so that ``"ingestion"`` also holds for automation types added by plugins that import data.
-A type's own key goes before the key of its queue, and types named neither way get the ``"default"`` time-to-live.
+The setting maps automation types to how long their runs are kept. ``"ingestion"`` also holds for automation types whose jobs go to the ingestion queue, such as those added by plugins that import data,
+unless the setting names the type itself. Other types it does not name get the ``"default"`` time-to-live (only the ingestion queue is looked up this way).
 ``None`` keeps the runs of a type forever, and without a ``"default"``, the runs of types the setting does not name are kept forever, too.
 A single ``timedelta`` is also accepted, and then holds for all types, and ``None`` switches pruning off.
 

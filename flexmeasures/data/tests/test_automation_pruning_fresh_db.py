@@ -203,6 +203,39 @@ def test_a_type_without_a_key_of_its_own_gets_the_time_to_live_of_its_queue(
     assert remaining_run_ids(fresh_db) == kept
 
 
+def test_a_type_on_another_queue_gets_the_default_time_to_live(
+    app, fresh_db, automation, monkeypatch
+):
+    """Only the ingestion queue is looked up: the runs of a plugin type whose jobs go to the scheduling queue get the "default" time-to-live, not that of "scheduling"."""
+    from dataclasses import replace
+
+    from flexmeasures.data.tests.plugins.mock_ingestion import __automation_types__
+    from flexmeasures.utils.config_defaults import Config
+
+    handler = replace(
+        __automation_types__[0], type_id="mock-scheduling-plugin", queue="scheduling"
+    )
+    monkeypatch.setattr(
+        app,
+        "automation_handlers",
+        {**app.automation_handlers, handler.type_id: handler},
+    )
+    ttl_setting = dict(Config.FLEXMEASURES_AUTOMATION_DBLOGS_TTL)
+    assert ttl_setting["scheduling"] > ttl_setting["default"]
+    # Older than the default time-to-live, but younger than the one for "scheduling".
+    add_run(
+        fresh_db,
+        automation,
+        ttl_setting["default"] + timedelta(days=1),
+        automation_type=handler.type_id,
+    )
+    latest = add_run(fresh_db, automation, timedelta(days=1))
+
+    assert prune(ttl_setting=ttl_setting) == 1
+
+    assert remaining_run_ids(fresh_db) == {latest}
+
+
 @pytest.mark.parametrize(
     "ttl_setting",
     [None, {"ingestion": timedelta(days=1)}],

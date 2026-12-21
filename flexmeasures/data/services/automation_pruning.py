@@ -33,14 +33,14 @@ def _expired(
     """Return the criterion for a run scheduled longer ago than the time-to-live of its automation type.
 
     :param ttl_setting: FLEXMEASURES_AUTOMATION_DBLOGS_TTL:
-                        a timedelta for all types, or a timedelta per type or per queue of a type, with "default" for types named neither way.
+                        a timedelta for all types, or a timedelta per type, with "ingestion" also for types whose jobs go to the ingestion queue and "default" for other types not named.
                         None keeps runs forever, whether for all types or for one type.
     """
     if ttl_setting is None:
         return false()
     if isinstance(ttl_setting, timedelta):
         return AutomationRun.scheduled_at < now - ttl_setting
-    # The types named in the setting, and the registered types, which the setting may name by their queue.
+    # The types named in the setting, and the registered types, which may get the value of "ingestion" for their queue.
     listed_types = sorted(
         (set(ttl_setting) - {"default"})
         | set(getattr(current_app, "automation_handlers", {}))
