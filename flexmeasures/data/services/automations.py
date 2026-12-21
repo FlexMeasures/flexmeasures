@@ -454,7 +454,8 @@ def skip_stale_automation_runs(
     and the automation resumes on its next scheduled run.
     A zero ``max_catchup`` skips every missed run, and keeps only the run scheduled for this very minute.
 
-    A run that already queued some of its jobs is left to queue the rest, so that it does not stay half done.
+    A run that already queued some of its jobs is left to queue the rest, so that it does not stay half done,
+    also when only Redis knows of the jobs it queued.
     Runs on demand are asked for, so they are never skipped.
     Neither are the runs of a critical automation, which are caught up however old they are,
     as an organisation counts on what it produces.
@@ -499,6 +500,14 @@ def skip_stale_automation_runs(
         .order_by(AutomationRun.scheduled_at, AutomationRun.id)
     ).all()
     for run in unfinished_runs:
+        # A run records a job as queued only after queueing it, so an attempt that stopped in between left a job in Redis that the run does not know of.
+        # Such a run did queue a job, so it is left to the dispatcher, like any run that did.
+        if [
+            intent
+            for intent in run.job_intents
+            if reconcile_automation_job_intent(intent)
+        ]:
+            continue
         claimed = claim_existing_automation_run(run, owner=owner)
         if claimed is not None:
             skipped.append(_end_skipped_run(claimed, MISSED_RUN_TOO_OLD, reason))
