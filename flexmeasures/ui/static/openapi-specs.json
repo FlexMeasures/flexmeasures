@@ -7,7 +7,7 @@
     },
     "termsOfService": null,
     "title": "FlexMeasures",
-    "version": "1.2.0"
+    "version": "1.2.1"
   },
   "externalDocs": {
     "description": "FlexMeasures runs on the open source FlexMeasures technology. Read the docs here.",
@@ -310,7 +310,7 @@
       },
       "get": {
         "summary": "Fetch a given sensor",
-        "description": "Fetch a given sensor by its ID.",
+        "description": "Fetch a given sensor by its ID.\n\nIts ETag header changes when the sensor changes (anything this endpoint returns, its attributes included).\nSend it back in an If-Match header when you update the sensor, so that you do not overwrite what another client changed meanwhile.\n\nWith the namespace parameter (e.g. ?namespace=s2), only that top-level key of the sensor's attributes is returned, with an ETag of its own.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -324,11 +324,28 @@
               "type": "integer"
             },
             "required": true
+          },
+          {
+            "in": "query",
+            "name": "namespace",
+            "required": false,
+            "description": "A top-level key of the sensor's attributes, such as s2. With it, the response is only that namespace's contents (or {} if it does not exist yet), and the ETag is of those contents.",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
           "200": {
             "description": "One Sensor",
+            "headers": {
+              "ETag": {
+                "description": "The ETag of the sensor, as GET returns it. Send it back in If-Match on PATCH, so that the update is refused (412) if the sensor changed meanwhile.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -396,7 +413,7 @@
       },
       "patch": {
         "summary": "Update a sensor",
-        "description": "This endpoint updates the descriptive data of an existing sensor.\n\nAny subset of sensor fields can be sent.\nHowever, the following fields are not allowed to be updated:\n- id\n- generic_asset_id\n- entity_address\n\nOnly admin users have rights to update the sensor fields. Be aware that changing unit, event resolution and knowledge horizon should currently only be done on sensors without existing belief data (to avoid a serious mismatch), or if you really know what you are doing.\n",
+        "description": "This endpoint updates the descriptive data of an existing sensor.\n\nAny subset of sensor fields can be sent.\nHowever, the following fields are not allowed to be updated:\n- id\n- generic_asset_id\n- entity_address\n\nOnly admin users have rights to update the sensor fields. Be aware that changing unit, event resolution and knowledge horizon should currently only be done on sensors without existing belief data (to avoid a serious mismatch), or if you really know what you are doing.\n\nSend the ETag from GET in an If-Match header to have the update refused (412) if the sensor changed since you read it.\nAttributes are replaced as a whole, so this keeps you from overwriting what another client changed meanwhile.\n\nWith the namespace parameter (e.g. ?namespace=s2), the body holds only that top-level key's new contents, which replace that namespace alone.\nClients that each keep to their own namespace then do not get in each other's way.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -410,6 +427,24 @@
               "type": "integer"
             },
             "required": true
+          },
+          {
+            "in": "query",
+            "name": "namespace",
+            "required": false,
+            "description": "A top-level key of the sensor's attributes, such as s2. With it, the request body is that namespace's new contents, which replace only that namespace (the rest of the sensor is untouched); If-Match is compared with the namespace's ETag (from GET with the same namespace), so a change elsewhere does not make it stale; and the response is the namespace's new contents with their new ETag.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "description": "The ETag of the sensor, as read with GET. If the sensor changed since, the update is refused with 412. Without it, the update is made regardless.",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -433,6 +468,14 @@
         "responses": {
           "200": {
             "description": "Updated Sensor",
+            "headers": {
+              "ETag": {
+                "description": "The ETag of the sensor, as GET returns it. Send it back in If-Match on PATCH, so that the update is refused (412) if the sensor changed meanwhile.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -464,6 +507,9 @@
           },
           "403": {
             "description": "INVALID_SENDER"
+          },
+          "412": {
+            "description": "PRECONDITION_FAILED (the sensor, or with the namespace parameter that namespace, changed since the ETag sent in If-Match)"
           },
           "422": {
             "description": "UNPROCESSABLE_ENTITY"
@@ -2312,7 +2358,7 @@
                       "event_datetime": {
                         "type": "string",
                         "format": "date-time",
-                        "description": "Timestamp when the event occurred."
+                        "description": "Timestamp when the event occurred, in the timezone of the requesting user."
                       },
                       "active_user_id": {
                         "type": "integer",
@@ -2327,12 +2373,12 @@
                     "value": [
                       {
                         "event": "User test user deleted",
-                        "event_datetime": "2021-01-01T00:00:00",
+                        "event_datetime": "2021-01-01T00:00:00+01:00",
                         "active_user_id": 1
                       },
                       {
                         "event": "Account name changed to \"New Corp\"",
-                        "event_datetime": "2021-01-02T10:30:00",
+                        "event_datetime": "2021-01-02T10:30:00+01:00",
                         "active_user_id": 5
                       }
                     ]
@@ -2837,7 +2883,7 @@
                       "data": [
                         {
                           "event": "User test user deleted",
-                          "event_datetime": "2021-01-01T00:00:00",
+                          "event_datetime": "2021-01-01T00:00:00+01:00",
                           "active_user_name": "Test user"
                         }
                       ],
@@ -2912,8 +2958,8 @@
                         "id": 1,
                         "timezone": "Europe/Amsterdam",
                         "username": "Test Prosumer User",
-                        "last_login_at": "2022-05-09T10:47:13.410321",
-                        "last_seen_at": "2022-05-09T10:47:13.410321"
+                        "last_login_at": "2022-05-09T12:47:13.410321+02:00",
+                        "last_seen_at": "2022-05-09T12:47:13.410321+02:00"
                       }
                     }
                   }
@@ -2999,8 +3045,8 @@
                           "id": 1,
                           "timezone": "Europe/Amsterdam",
                           "username": "Test Prosumer User",
-                          "last_login_at": "2022-05-09T10:47:13.410321",
-                          "last_seen_at": "2022-05-09T10:47:13.410321"
+                          "last_login_at": "2022-05-09T12:47:13.410321+02:00",
+                          "last_seen_at": "2022-05-09T12:47:13.410321+02:00"
                         }
                       ]
                     }
@@ -3074,6 +3120,7 @@
             "schema": {
               "type": "string",
               "enum": [
+                "id",
                 "username",
                 "email",
                 "lastLogin",
@@ -3143,8 +3190,8 @@
                           "id": 1,
                           "timezone": "Europe/Amsterdam",
                           "username": "Test Prosumer User",
-                          "last_login_at": "2022-05-09T10:47:13.410321",
-                          "last_seen_at": "2022-05-09T10:47:13.410321"
+                          "last_login_at": "2022-05-09T12:47:13.410321+02:00",
+                          "last_seen_at": "2022-05-09T12:47:13.410321+02:00"
                         }
                       ]
                     }
@@ -3520,7 +3567,7 @@
                         "data": [
                           {
                             "event": "Asset test asset deleted",
-                            "event_datetime": "2021-01-01T00:00:00",
+                            "event_datetime": "2021-01-01T00:00:00+01:00",
                             "active_user_name": "Test user"
                           }
                         ],
@@ -3684,7 +3731,7 @@
       },
       "get": {
         "summary": "Fetch a given asset.",
-        "description": "This endpoint gets an asset.",
+        "description": "This endpoint gets an asset.\n\nIts ETag header changes when the asset changes (anything this endpoint returns, its attributes included).\nSend it back in an If-Match header when you update the asset, so that you do not overwrite what another client changed meanwhile.\n\nWith the namespace parameter (e.g. ?namespace=s2), only that top-level key of the asset's attributes is returned, with an ETag of its own.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -3699,11 +3746,28 @@
               "type": "integer"
             },
             "required": true
+          },
+          {
+            "in": "query",
+            "name": "namespace",
+            "required": false,
+            "description": "A top-level key of the asset's attributes, such as s2. With it, the response is only that namespace's contents (or {} if it does not exist yet), and the ETag is of those contents.",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
           "200": {
             "description": "PROCESSED",
+            "headers": {
+              "ETag": {
+                "description": "The ETag of the asset, as GET returns it. Send it back in If-Match on PATCH, so that the update is refused (412) if the asset changed meanwhile.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
             "content": {
               "application/json": {
                 "examples": {
@@ -3744,7 +3808,7 @@
       },
       "patch": {
         "summary": "Update an asset given its identifier.",
-        "description": "This endpoint sets data for an existing asset.\nAny subset of asset fields can be sent.\n\nThe following fields are not allowed to be updated:\n- id\n\nThe optional `account_id` field is deprecated. If supplied, it must match the asset's current account; it cannot change ownership.\n",
+        "description": "This endpoint sets data for an existing asset.\nAny subset of asset fields can be sent.\n\nThe following fields are not allowed to be updated:\n- id\n\nThe optional `account_id` field is deprecated. If supplied, it must match the asset's current account; it cannot change ownership.\n\nSend the ETag from GET in an If-Match header to have the update refused (412) if the asset changed since you read it.\nAttributes are replaced as a whole, so this keeps you from overwriting what another client changed meanwhile.\n\nWith the namespace parameter (e.g. ?namespace=s2), the body holds only that top-level key's new contents, which replace that namespace alone.\nClients that each keep to their own namespace then do not get in each other's way.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -3759,6 +3823,24 @@
               "type": "integer"
             },
             "required": true
+          },
+          {
+            "in": "query",
+            "name": "namespace",
+            "required": false,
+            "description": "A top-level key of the asset's attributes, such as s2. With it, the request body is that namespace's new contents, which replace only that namespace (the rest of the asset is untouched); If-Match is compared with the namespace's ETag (from GET with the same namespace), so a change elsewhere does not make it stale; and the response is the namespace's new contents with their new ETag.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "description": "The ETag of the asset, as read with GET. If the asset changed since, the update is refused with 412. Without it, the update is made regardless.",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -3782,6 +3864,14 @@
         "responses": {
           "200": {
             "description": "PROCESSED",
+            "headers": {
+              "ETag": {
+                "description": "The ETag of the asset, as GET returns it. Send it back in If-Match on PATCH, so that the update is refused (412) if the asset changed meanwhile.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
             "content": {
               "application/json": {
                 "examples": {
@@ -3809,6 +3899,9 @@
           },
           "403": {
             "description": "INVALID_SENDER"
+          },
+          "412": {
+            "description": "PRECONDITION_FAILED (the asset, or with the namespace parameter that namespace, changed since the ETag sent in If-Match)"
           },
           "422": {
             "description": "UNPROCESSABLE_ENTITY"
@@ -5790,7 +5883,7 @@
     "/api/v3_0/assets/{id}/schedules/trigger": {
       "post": {
         "summary": "Trigger scheduling job for any number of devices",
-        "description": "Trigger FlexMeasures to create a schedule for this asset.\nThe flex-model needs to reference the power sensors of flexible devices, which must belong to the given asset,\neither directly or indirectly, by being assigned to one of the asset's (grand)children.\n\nIn this request, you can describe:\n\n- the schedule's main features (when does it start, what unit should it report, prior to what time can we assume knowledge)\n- the flexibility models for the asset's relevant sensors (state and constraint variables, e.g. current state of charge of a battery, or connection capacity)\n- the flexibility context which the asset operates in (other sensors under the same EMS which are relevant, e.g. prices)\n\nFor details on flexibility model and context, [see describing_flexibility](https://flexmeasures.readthedocs.io/stable/features/scheduling.html#describing-flexibility).\nBelow, we'll also list some examples.\nThe schemas we use in this endpoint documentation do not describe the full flexibility model and context (as the docs do), as these are very flexible (e.g. fixed values or sensors). The examples below illustrate how to describe a flexibility model and context.\n\n> <strong>Note:</strong> This endpoint supports scheduling an EMS with multiple flexible devices at once.\n> It can do so jointly (the default) or sequentially\n> (considering previously scheduled sensors as inflexible).\n> To use sequential scheduling, use <code>sequential=true</code> in the JSON body.\n\nThe length of the schedule can be set explicitly through the 'duration' field.\nOtherwise, it is set by [a config setting](https://flexmeasures.readthedocs.io/stable/configuration.html#flexmeasures-planning-horizon), which defaults to 48 hours.\nIf the flex-model contains targets that lie beyond the planning horizon, the length of the schedule is extended to accommodate them.\nFinally, the schedule length is limited by [a config setting](https://flexmeasures.readthedocs.io/stable/configuration.html#flexmeasures-max-planning-horizon), which defaults to 2520 steps of each sensor's resolution.\nTargets that exceed the max planning horizon are not accepted.\n\nThe 'resolution' field governs how often setpoints are allowed to change.\nNote that the resulting schedule is still saved in the resolution of each individual sensor.\n\nThe appropriate algorithm is chosen by FlexMeasures (based on asset type).\nIt's also possible to use custom schedulers and custom flexibility models, [see plugin_customization](https://flexmeasures.readthedocs.io/stable/plugin/customisation.html#plugin-customization).\n\nIf you have ideas for algorithms that should be part of FlexMeasures, let us know: [https://flexmeasures.io/get-in-touch/](https://flexmeasures.io/get-in-touch/)\n",
+        "description": "Trigger FlexMeasures to create a schedule for this asset.\nThe flex-model needs to reference the power sensors of flexible devices, which must belong to the given asset,\neither directly or indirectly, by being assigned to one of the asset's (grand)children.\n\nIn this request, you can describe:\n\n- the schedule's main features (when does it start, what unit should it report, prior to what time can we assume knowledge)\n- the flexibility models for the asset's relevant sensors (state and constraint variables, e.g. current state of charge of a battery, or connection capacity)\n- the flexibility context which the asset operates in (other sensors under the same EMS which are relevant, e.g. prices)\n\nFor details on flexibility model and context, [see describing_flexibility](https://flexmeasures.readthedocs.io/stable/features/scheduling.html#describing-flexibility).\nBelow, we'll also list some examples.\nThe schemas we use in this endpoint documentation do not describe the full flexibility model and context (as the docs do), as these are very flexible (e.g. fixed values or sensors). The examples below illustrate how to describe a flexibility model and context.\n\n> <strong>Note:</strong> This endpoint supports scheduling an EMS with multiple flexible devices at once.\n> It can do so jointly (the default) or sequentially\n> (considering previously scheduled sensors as inflexible).\n> To use sequential scheduling, use <code>sequential=true</code> in the JSON body.\n\nIf a device in the flex-model reacts (<code>react=true</code>), FlexMeasures first refreshes the near term of the forecasts of the inflexible devices in the flex-context,\nfading the level measured over the last minutes into the forecast on record (a nowcast),\nso that the schedule and its reaction rules start from the latest measurements.\nThis takes place only on sensors of assets in the scheduled asset's tree (the asset, its ancestors and its descendants) that belong to the same organisation,\nand the response lists, under `forecast-refresh`, which sensors are nowcast, or why not.\nThe result of the scheduling job reports per sensor, under `forecast-refresh`, whether a nowcast was recorded, or why not.\n[See refreshing forecasts before reacting](https://flexmeasures.readthedocs.io/stable/features/scheduling.html#scheduling-refresh-forecasts).\n\nThe length of the schedule can be set explicitly through the 'duration' field.\nOtherwise, it is set by [a config setting](https://flexmeasures.readthedocs.io/stable/configuration.html#flexmeasures-planning-horizon), which defaults to 48 hours.\nIf the flex-model contains targets that lie beyond the planning horizon, the length of the schedule is extended to accommodate them.\nFinally, the schedule length is limited by [a config setting](https://flexmeasures.readthedocs.io/stable/configuration.html#flexmeasures-max-planning-horizon), which defaults to 2520 steps of each sensor's resolution.\nTargets that exceed the max planning horizon are not accepted.\n\nThe 'resolution' field governs how often setpoints are allowed to change.\nNote that the resulting schedule is still saved in the resolution of each individual sensor.\n\nThe appropriate algorithm is chosen by FlexMeasures (based on asset type).\nIt's also possible to use custom schedulers and custom flexibility models, [see plugin_customization](https://flexmeasures.readthedocs.io/stable/plugin/customisation.html#plugin-customization).\n\nIf you have ideas for algorithms that should be part of FlexMeasures, let us know: [https://flexmeasures.io/get-in-touch/](https://flexmeasures.io/get-in-touch/)\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -7476,6 +7569,7 @@
           "sort-by": {
             "type": "string",
             "enum": [
+              "id",
               "username",
               "email",
               "lastLogin",

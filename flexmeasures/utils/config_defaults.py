@@ -124,6 +124,8 @@ class Config(object):
     # this can be a dict with all possible options as value per regex, see https://flask-cors.readthedocs.io/en/latest/configuration.html
     CORS_RESOURCES: dict | list | str = [r"/api/*"]
     CORS_SUPPORTS_CREDENTIALS: bool = True
+    # Response headers that JavaScript on an allowed cross-origin may read: the ETag of an asset's or sensor's attributes, for If-Match on PATCH
+    CORS_EXPOSE_HEADERS: list[str] | str = ["ETag"]
 
     MAPBOX_ACCESS_TOKEN: str | None = None
 
@@ -171,6 +173,8 @@ class Config(object):
     FLEXMEASURES_CRITICAL_AUTOMATION_FAILURE_HOOKS: list[str] | str = (
         []
     )  # str will be checked for commas
+    # Connector daemons the UI manages through their admin API, see flexmeasures.utils.connector_admin
+    FLEXMEASURES_CONNECTORS: list[dict] = []
     FLEXMEASURES_PROFILE_REQUESTS: bool = False
     FLEXMEASURES_PROFILER_CONFIG: dict = dict(
         async_mode="disabled",
@@ -181,6 +185,9 @@ class Config(object):
     FLEXMEASURES_MENU_LOGO_PATH: str = ""
     FLEXMEASURES_EXTRA_CSS_PATH: str = ""
     FLEXMEASURES_JSONEDITOR_THEME: str = "spectre"
+    FLEXMEASURES_ATTRIBUTE_NAMESPACES: list[str] = (
+        []
+    )  # attribute keys the UI shows as tables of their own, such as ["s2"]
     FLEXMEASURES_ROOT_VIEW: str | list[str | tuple[str, list[str]]] = []
     FLEXMEASURES_MENU_LISTED_VIEWS: list[str | tuple[str, list[str]]] = [
         "dashboard",

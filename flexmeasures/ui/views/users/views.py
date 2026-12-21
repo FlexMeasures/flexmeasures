@@ -16,6 +16,7 @@ from flexmeasures.data.services.automation_monitoring import (
 from flexmeasures.data.services.users import (
     get_user_by_id_or_raise_notfound,
 )
+from flexmeasures.api.common.utils.api_utils import get_accessible_accounts
 from flexmeasures.ui.utils.view_utils import render_flexmeasures_template
 from flexmeasures.ui.utils.breadcrumb_utils import get_breadcrumb_info
 
@@ -94,6 +95,18 @@ def render_user(user: User | None, msg: str | None = None):
     )
 
 
+def accounts_to_create_users_in() -> list[Account]:
+    """The organisations the current user may create users in, by name."""
+    accounts = []
+    for account in sorted(get_accessible_accounts(), key=lambda a: a.name.lower()):
+        try:
+            check_access(account, "manage-users")
+        except (Forbidden, Unauthorized):
+            continue
+        accounts.append(account)
+    return accounts
+
+
 class UserCrudUI(FlaskView):
     route_base = "/users"
     trailing_slash = False
@@ -102,9 +115,10 @@ class UserCrudUI(FlaskView):
     def index(self):
         """/users"""
         include_inactive = request.args.get("include_inactive", "0") != "0"
-        accounts = db.session.scalars(select(Account).order_by(Account.name)).all()
         return render_flexmeasures_template(
-            "users/users.html", include_inactive=include_inactive, accounts=accounts
+            "users/users.html",
+            include_inactive=include_inactive,
+            accounts_to_create_users_in=accounts_to_create_users_in(),
         )
 
     @login_required

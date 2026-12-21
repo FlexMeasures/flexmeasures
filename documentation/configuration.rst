@@ -72,6 +72,43 @@ Default: ``[]``
 
 .. note:: This setting is also recognized as environment variable (since v0.14, which is also the version required to pass this setting as a string).
 
+.. _connectors-config:
+
+Connectors
+----------
+
+FLEXMEASURES_CONNECTORS
+^^^^^^^^^^^^^^^^^^^^^^^
+
+The connector daemons this server manages from its :ref:`connectors page <admin_connectors>`, as a list of dicts.
+A connector daemon, such as an S2 Connect CEM, runs as its own process next to FlexMeasures, pairs devices over its protocol,
+and exposes a small admin API through which FlexMeasures reads its health and devices, hands out pairing codes and unpairs devices.
+
+.. code-block:: python
+
+    FLEXMEASURES_CONNECTORS = [
+        {"name": "S2 Connect lab", "admin_url": "https://cem.local:8443/admin", "token": "...", "tls_fingerprint": "SHA256:3F:A1:...:9C"},
+    ]
+
+* ``name``: the display name, which also gives the connector its URL slug (lowercase, with dashes); names must be unique.
+* ``admin_url``: the base URL of the daemon's admin API. It must use ``https``, or ``http`` on the loopback interface only, because the admin token travels with every request.
+* ``token``: the daemon's admin token (optional, for a daemon on the loopback interface which does not require one).
+* ``tls_fingerprint``: the SHA-256 fingerprint of the daemon's certificate (optional), as the daemon shows it on its connector page or in its logs (``SHA256:AB:CD:...``), or as plain hex.
+  FlexMeasures then trusts that one certificate and no other, which is the way to talk to a daemon with a self-signed certificate.
+  When the daemon gets a new certificate, update the fingerprint here.
+* ``ca_bundle``: the path of a PEM file (or a directory of them) with the CA certificates to verify the daemon's certificate against, instead of the system's (optional),
+  for a daemon whose certificate an in-house CA signed. Set either ``tls_fingerprint`` or ``ca_bundle``, not both; each needs an ``https`` ``admin_url``.
+* ``verify_tls``: whether to verify the daemon's TLS certificate (optional, default ``True``).
+  Setting it to ``False`` lets anyone between FlexMeasures and the daemon read the admin token, so FlexMeasures logs a warning at startup; pin the certificate with ``tls_fingerprint`` instead.
+* ``allow_http``: whether to accept a plain ``http`` ``admin_url`` on an address other than the loopback interface (optional, default ``False``).
+  Set it to ``True`` only for a daemon on a network you trust, as the admin token then travels unencrypted. FlexMeasures logs a warning at startup for each connector which uses it.
+
+The setting is checked when FlexMeasures starts, which refuses to run on an entry with a problem rather than discovering it on the page.
+FlexMeasures calls the admin API server-side, so the token never reaches a browser.
+
+Default: ``[]``
+
+
 UI
 --
 
@@ -187,6 +224,19 @@ Available values:
      - Plain HTML elements only, no extra classes.
 
 Default: ``"spectre"``
+
+
+.. _attribute-namespaces-config:
+
+FLEXMEASURES_ATTRIBUTE_NAMESPACES
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The attribute keys under which connectors (and plugins) keep their own details, such as ``["s2"]`` for a connector that keeps its details under ``s2``.
+On the asset, sensor and organisation pages, an attribute whose key is listed here and whose value is a mapping is shown as a table of its own, headed by its key.
+Every other attribute shares the first table, and one whose value is a mapping (such as ``status_specs``) is shown there as one row of JSON.
+List the namespaces that the connectors you run write. See :ref:`attribute_namespaces`.
+
+Default: ``[]``
 
 
 FLEXMEASURES_ROOT_VIEW
@@ -776,6 +826,14 @@ Allows users to make authenticated requests. If true, injects the Access-Control
 .. note::  This option cannot be used in conjunction with a “*” origin.
 
 Default: ``True``
+
+CORS_EXPOSE_HEADERS
+^^^^^^^^^^^^^^^^^^^
+
+Response headers which JavaScript on an allowed cross-origin (see ``CORS_ORIGINS``) may read.
+FlexMeasures exposes the ``ETag`` of an asset's or sensor's attributes, which a client sends back in ``If-Match`` when it updates them.
+
+Default: ``["ETag"]``
 
 
 .. _force_https:

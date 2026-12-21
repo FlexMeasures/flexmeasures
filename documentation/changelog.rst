@@ -9,12 +9,18 @@ v1.3.0 | January xx, 2027
 
 New features
 -------------
+* Admins can manage the connector daemons a host lists in ``FLEXMEASURES_CONNECTORS``, such as an S2 Connect CEM, from a **Connectors** page in the UI: each connector's health and paired devices, a one-time pairing code with its QR code and the certificate fingerprint to compare on the device, pairing a device which waits for the connector by typing its code, and unpairing a device while its asset is kept; a daemon with a self-signed certificate is trusted by pinning its fingerprint (``tls_fingerprint``), and plain HTTP is only allowed per connector (``allow_http``) [see `PR #3029 <https://www.github.com/FlexMeasures/flexmeasures/pull/3029>`_]
+* A schedule whose devices react to deviations first refreshes the near term of the forecasts of the site's inflexible devices with the latest measurements, holding the measured level and fading it into the forecast on record within the hour, whatever recorded that forecast, on the sensors of the site's own organisation, so that a schedule triggered again starts from where the site is [see `PR #2960 <https://www.github.com/FlexMeasures/flexmeasures/pull/2960>`_]
+* The asset, sensor and organisation pages show the details a connector (or plugin) keeps under a namespace of its own, such as ``s2``, as a table of their own, for each namespace listed in the new ``FLEXMEASURES_ATTRIBUTE_NAMESPACES`` setting, and show lists and other mappings as JSON [see `PR #3048 <https://www.github.com/FlexMeasures/flexmeasures/pull/3048>`_]
+* Clients can update an asset or sensor without overwriting what another client changed meanwhile: ``GET`` and ``PATCH`` on an asset or sensor send an ``ETag``, and ``PATCH`` with that ETag in ``If-Match`` is refused with ``412`` if the asset or sensor changed since (the new setting ``CORS_EXPOSE_HEADERS`` lets JavaScript on allowed cross-origins read that ETag); with ``?namespace=s2``, ``GET`` and ``PATCH`` work on one namespace of the attributes only, with an ETag of its own, so clients that each keep to their own namespace do not get in each other's way; each change to an asset's or sensor's attributes is audited per namespace (top-level key, such as ``attributes.s2``), with its old and new value [see `PR #3053 <https://www.github.com/FlexMeasures/flexmeasures/pull/3053>`_]
+* The listings of organisations, assets and users share a modern look, with the main button in the same place on each (the user listing now offers "Create user"), a search box next to the filters, avatars, asset type icons, roles in plain words and an ID column, and they sort correctly: organisations by their own number of assets or users, users by ID, and users who never logged in after those who did; every other table in the UI, such as those of an organisation's users and assets, an asset's sensors and child assets, audit logs and jobs, has the same look; login and audit log times show in the right timezone, hovering over a user no longer says "View this asset", and the UI says "organisation" for organisations (the menu says "Organisations", or a member's own organisation by name) [see `PR #3028 <https://www.github.com/FlexMeasures/flexmeasures/pull/3028>`_]
 
 Infrastructure / Support
 -------------------------
 
 Bugfixes
 -----------
+* After saving attributes in the attributes editor, the asset, sensor and organisation pages reload, so they show the saved attributes rather than the ones from before [see `PR #3048 <https://www.github.com/FlexMeasures/flexmeasures/pull/3048>`_]
 
 
 v1.2.1 | December xx, 2026
@@ -22,11 +28,13 @@ v1.2.1 | December xx, 2026
 
 Infrastructure / Support
 -------------------------
+* Before a release is published, and weekly, CI installs FlexMeasures without its lockfile, as ``pip install flexmeasures`` does, and creates the app, so that a dependency we use but do not declare is caught before users install a release that lacks it [see `PR #3061 <https://www.github.com/FlexMeasures/flexmeasures/pull/3061>`_]
 * CI fetches the UI's third-party libraries before running the tests (cached between runs, and checked against their recorded SHA-256 hashes on every run), so the JavaScript tests that draw charts with ECharts run there instead of skipping themselves; one of them, which still left out the charge point chart names, is fixed [see `PR #3046 <https://www.github.com/FlexMeasures/flexmeasures/pull/3046>`_]
 * The toy tutorials and their scripts all take tomorrow's date in Amsterdam, so the release QA workflow no longer fails when started in the hour or two before midnight UTC [see `PR #3039 <https://www.github.com/FlexMeasures/flexmeasures/pull/3039>`_]
 
 Bugfixes
 -----------
+* A fresh ``pip install flexmeasures`` can start the app again: it failed with ``No module named 'six'``, which we used without declaring it, since python-dateutil 4 no longer brings it in [see `PR #3064 <https://www.github.com/FlexMeasures/flexmeasures/pull/3064>`_]
 * A device in a multi-device flex-model can give its ``state-of-charge`` as a time series, instead of crashing the scheduler [see `PR #3055 <https://www.github.com/FlexMeasures/flexmeasures/pull/3055>`_]
 * Sensor charts show events that reach past the selected period, such as a monthly or yearly tariff viewed over a few days, rather than leaving them out [see `PR #3044 <https://www.github.com/FlexMeasures/flexmeasures/pull/3044>`_]
 
@@ -177,6 +185,11 @@ Bugfixes
 v1.1.4 | December 14, 2026
 ============================
 
+.. warning:: FlexMeasures v1.1.0 to v1.1.3, and every release before v1.0.4, do not keep pandas below 3, so a fresh install of one of them on Python 3.11 or newer now gets pandas 3, which they do not support:
+             for instance, a schedule with a flex-config field given as time segments fails.
+             Upgrade to v1.1.4 (or v1.0.4) or later, or install ``pandas<3`` along with them.
+             Separately, with ``SENTRY_DSN`` set, all 1.0.x and 1.1.x releases (v1.0.4 and v1.1.4 too) fail to start if pip installs sentry-sdk 3: install ``sentry-sdk<3`` along with them (see issue #3062 on GitHub).
+
 Bugfixes
 -----------
 * When requesting an API token, an access token sent along no longer counts as a signed-in session, so a user who logs in with a second factor cannot get a token with their password alone [see `GHSA-v959-v38h-wh9r <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-v959-v38h-wh9r>`_]
@@ -191,6 +204,11 @@ Bugfixes
 
 v1.0.4 | December 14, 2026
 ============================
+
+.. warning:: FlexMeasures v1.0.3 and earlier do not keep pandas below 3, so a fresh install of one of them on Python 3.11 or newer now gets pandas 3, which they do not support:
+             for instance, a schedule with a flex-config field given as time segments fails.
+             Upgrade to v1.0.4 or later, or install ``pandas<3`` along with them.
+             Separately, with ``SENTRY_DSN`` set, all 1.0.x and 1.1.x releases (v1.0.4 and v1.1.4 too) fail to start if pip installs sentry-sdk 3: install ``sentry-sdk<3`` along with them (see issue #3062 on GitHub).
 
 Infrastructure / Support
 -------------------------
