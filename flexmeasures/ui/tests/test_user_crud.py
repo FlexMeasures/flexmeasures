@@ -219,7 +219,7 @@ def test_notifications_button_sits_in_the_right_action_column(client, as_admin):
 
     assert 'data-bs-target="#notificationsModal"' not in left_column
     # It comes after both audit log buttons, not between them.
-    assert right_column.index("Account audit log") < right_column.index(
+    assert right_column.index("Organisation audit log") < right_column.index(
         'data-bs-target="#notificationsModal"'
     )
     assert right_column.index("User audit log") < right_column.index(
