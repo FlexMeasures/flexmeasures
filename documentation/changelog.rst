@@ -28,6 +28,7 @@ Infrastructure / Support
 
 Bugfixes
 -----------
+* ``flexmeasures jobs stats`` reports the utilisation of the workers from the average load only, and shows the jobs queued right now apart from it, with an estimate of the time to clear them, so that a short burst of queued jobs no longer inflates the utilisation (to over 3000%, for instance) and the average waiting times [see `PR #3066 <https://www.github.com/FlexMeasures/flexmeasures/pull/3066>`_]
 * A fresh ``pip install flexmeasures`` can start the app again: it failed with ``No module named 'six'``, which we used without declaring it, since python-dateutil 4 no longer brings it in [see `PR #3064 <https://www.github.com/FlexMeasures/flexmeasures/pull/3064>`_]
 * Sensor charts show events that reach past the selected period, such as a monthly or yearly tariff viewed over a few days, rather than leaving them out [see `PR #3044 <https://www.github.com/FlexMeasures/flexmeasures/pull/3044>`_]
 
