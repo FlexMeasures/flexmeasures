@@ -5,6 +5,15 @@ API change log
 
 .. note:: The FlexMeasures API follows its own versioning scheme. This is also reflected in the URL (e.g. `/api/v3_0`), allowing developers to upgrade at their own pace.
 
+v3.0-40 | January xx, 2027
+""""""""""""""""""""""""""""
+
+**Assets and sensors**
+
+- ``GET /api/v3_0/assets/<id>`` and ``GET /api/v3_0/sensors/<id>`` send an ``ETag`` header, which changes when the asset or sensor changes (anything that ``GET`` returns, its attributes included); ``PATCH`` on them sends the new one.
+- ``PATCH /api/v3_0/assets/<id>`` and ``PATCH /api/v3_0/sensors/<id>`` honour ``If-Match``: with an ETag that no longer matches the stored asset or sensor, the update is refused with ``412`` (``PRECONDITION_FAILED``), so a client does not overwrite what another client changed meanwhile. It can then read the asset or sensor again and retry. The ETag's weak form (``W/"…"``), which a proxy that compresses responses may send on, matches as well. Without ``If-Match`` (or with ``*``), ``PATCH`` works as before. [see `PR #3053 <https://www.github.com/FlexMeasures/flexmeasures/pull/3053>`_]
+- ``GET`` and ``PATCH`` of ``/api/v3_0/assets/<id>`` and ``/api/v3_0/sensors/<id>`` take an optional query parameter ``namespace``, a top-level key of the attributes (e.g. ``?namespace=s2``). ``GET`` then returns only that namespace's contents (``{}`` if it does not exist yet), with an ETag of those contents. ``PATCH`` then takes the namespace's new contents as its body and replaces only that namespace, leaving other namespaces and fields untouched; ``If-Match`` is compared with the namespace's ETag, so a change to another namespace does not make it stale, and the response is the namespace's new contents with their new ETag. An empty namespace is refused with ``422``. [see `PR #3053 <https://www.github.com/FlexMeasures/flexmeasures/pull/3053>`_]
+
 v3.0-39 | January xx, 2027
 """"""""""""""""""""""""""""
 

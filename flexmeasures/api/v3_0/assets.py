@@ -136,6 +136,13 @@ from flexmeasures.api.common.responses import (
     unprocessable_entity,
     request_accepted_for_processing,
 )
+from flexmeasures.api.common.utils.attribute_etags import (
+    check_if_match,
+    etag_header,
+    namespace_response,
+    patch_namespace,
+    requested_namespace,
+)
 from flexmeasures.api.common.rate_limiting import limit_triggers
 from flexmeasures.api.common.schemas.users import AccountIdField
 from flexmeasures.api.common.schemas.assets import default_response_fields
@@ -1120,7 +1127,13 @@ class AssetAPI(FlaskView):
         ---
         get:
           summary: Fetch a given asset.
-          description: This endpoint gets an asset.
+          description: |
+            This endpoint gets an asset.
+
+            Its ETag header changes when the asset changes (anything this endpoint returns, its attributes included).
+            Send it back in an If-Match header when you update the asset, so that you do not overwrite what another client changed meanwhile.
+
+            With the namespace parameter (e.g. ?namespace=s2), only that top-level key of the asset's attributes is returned, with an ETag of its own.
           security:
             - ApiKeyAuth: []
           parameters:
@@ -1129,9 +1142,20 @@ class AssetAPI(FlaskView):
               description: ID of the asset to fetch.
               schema:
                 type: integer
+            - in: query
+              name: namespace
+              required: false
+              description: A top-level key of the asset's attributes, such as s2. With it, the response is only that namespace's contents (or {} if it does not exist yet), and the ETag is of those contents.
+              schema:
+                type: string
           responses:
             200:
               description: PROCESSED
+              headers:
+                ETag:
+                  description: The ETag of the asset, as GET returns it. Send it back in If-Match on PATCH, so that the update is refused (412) if the asset changed meanwhile.
+                  schema:
+                    type: string
               content:
                 application/json:
                   examples:
@@ -1155,7 +1179,13 @@ class AssetAPI(FlaskView):
           tags:
             - Assets
         """
-        return asset_schema.dump(asset), 200
+        namespace, invalid = requested_namespace()
+        if invalid is not None:
+            return invalid
+        if namespace is not None:
+            return namespace_response(asset.attributes, namespace)
+        body = asset_schema.dump(asset)
+        return body, 200, etag_header(body)
 
     @route("/<id>", methods=["PATCH"])
     @use_kwargs(
@@ -1182,6 +1212,12 @@ class AssetAPI(FlaskView):
             - id
 
             The optional `account_id` field is deprecated. If supplied, it must match the asset's current account; it cannot change ownership.
+
+            Send the ETag from GET in an If-Match header to have the update refused (412) if the asset changed since you read it.
+            Attributes are replaced as a whole, so this keeps you from overwriting what another client changed meanwhile.
+
+            With the namespace parameter (e.g. ?namespace=s2), the body holds only that top-level key's new contents, which replace that namespace alone.
+            Clients that each keep to their own namespace then do not get in each other's way.
           security:
             - ApiKeyAuth: []
           parameters:
@@ -1190,6 +1226,18 @@ class AssetAPI(FlaskView):
               description: ID of the asset to update.
               schema:
                 type: integer
+            - in: query
+              name: namespace
+              required: false
+              description: A top-level key of the asset's attributes, such as s2. With it, the request body is that namespace's new contents, which replace only that namespace (the rest of the asset is untouched); If-Match is compared with the namespace's ETag (from GET with the same namespace), so a change elsewhere does not make it stale; and the response is the namespace's new contents with their new ETag.
+              schema:
+                type: string
+            - in: header
+              name: If-Match
+              required: false
+              description: The ETag of the asset, as read with GET. If the asset changed since, the update is refused with 412. Without it, the update is made regardless.
+              schema:
+                type: string
           requestBody:
             content:
               application/json:
@@ -1203,6 +1251,11 @@ class AssetAPI(FlaskView):
           responses:
             200:
               description: PROCESSED
+              headers:
+                ETag:
+                  description: The ETag of the asset, as GET returns it. Send it back in If-Match on PATCH, so that the update is refused (412) if the asset changed meanwhile.
+                  schema:
+                    type: string
               content:
                 application/json:
                   examples:
@@ -1222,15 +1275,38 @@ class AssetAPI(FlaskView):
               description: UNAUTHORIZED
             403:
               description: INVALID_SENDER
+            412:
+              description: PRECONDITION_FAILED (the asset, or with the namespace parameter that namespace, changed since the ETag sent in If-Match)
             422:
               description: UNPROCESSABLE_ENTITY
           tags:
             - Assets
         """
+        namespace, invalid = requested_namespace()
+        if invalid is not None:
+            return invalid
+        if namespace is not None:
+
+            def apply(attributes: dict):
+                namespace_schema = AssetSchema(partial=True)
+                namespace_schema.context = {"asset": db_asset}
+                patch_asset(
+                    db_asset,
+                    namespace_schema.load({"attributes": json.dumps(attributes)}),
+                )
+
+            return patch_namespace(db_asset, "asset", namespace, apply)
+
         # For us to be able to add our own context, we need to validate the data ourselves
         asset_data = request.get_json()
         if not asset_data:
             return unprocessable_entity("No JSON data provided.")
+        if (
+            stale := check_if_match(
+                db_asset, "asset", lambda: AssetSchema().dump(db_asset)
+            )
+        ) is not None:
+            return stale
         if {"flex_context", "flex_model"} & asset_data.keys():
             check_access(db_asset, "edit-flex-config")
 
@@ -1257,7 +1333,8 @@ class AssetAPI(FlaskView):
 
         db.session.add(db_asset)
         db.session.commit()
-        return AssetSchema().dump(db_asset), 200
+        body = AssetSchema().dump(db_asset)
+        return body, 200, etag_header(body)
 
     @route("/<id>", methods=["DELETE"])
     @use_kwargs(
