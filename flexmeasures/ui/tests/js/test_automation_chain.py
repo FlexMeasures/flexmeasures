@@ -391,15 +391,17 @@ def test_saving_a_dependency_warns_and_offers_to_run_up_to_here(assert_js):
         const doc = (html) => new DOMParser().parseFromString(html, "text/html");
         const neverRan = {{automation: 4, problem: "never-succeeded", message: "Pull <prices> (automation 4) has not run yet."}};
         const inactive = {{automation: 5, problem: "inactive", message: "Pull meter data (automation 5) is inactive."}};
-        const warned = doc(page.upstreamWarningsHtml(9, [neverRan, inactive]));
-        eq("each upstream automation gets its message, as text",
-           [...warned.querySelectorAll("p")].map((p) => p.textContent), [neverRan.message, inactive.message]);
+        const saved = {{id: 9, name: "Battery <schedule>"}};
+        const warned = doc(page.upstreamWarningsHtml(saved, [neverRan, inactive]));
+        eq("it first names the saved automation, as the alert sits above the listing, and then each upstream automation's message, as text",
+           [...warned.querySelectorAll("p")].map((p) => p.textContent),
+           ["Battery <schedule> (automation 9) was saved, but:", neverRan.message, inactive.message]);
         const button = warned.querySelector("button.run-automation");
-        eq("it offers to run the chain up to the saved automation, through the run plan",
-           [button.textContent, button.dataset.automationId, button.dataset.include], ["Run up to here", "9", "upstream"]);
+        eq("it offers to run the chain up to the saved automation, by name, through the run plan",
+           [button.textContent, button.dataset.automationId, button.dataset.include], ["Run up to Battery <schedule>", "9", "upstream"]);
         eq("an inactive upstream automation alone would not run along, so nothing is offered",
-           doc(page.upstreamWarningsHtml(9, [inactive])).querySelector("button"), null);
+           doc(page.upstreamWarningsHtml(saved, [inactive])).querySelector("button"), null);
         const refused = {{automation: 6, problem: "runs-refused", message: "The runs of Pull weather (automation 6) are refused."}};
         eq("nor for an upstream automation whose runs are refused, which would be refused again",
-           doc(page.upstreamWarningsHtml(9, [refused, inactive])).querySelector("button"), null);
+           doc(page.upstreamWarningsHtml(saved, [refused, inactive])).querySelector("button"), null);
     """)

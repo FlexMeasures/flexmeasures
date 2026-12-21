@@ -734,19 +734,21 @@ An active automation follows its cron recurrence in the timezone shown below. Th
   }
 
   /* Say which of the automations a saved automation waits for do not deliver yet, and offer to run the chain up to it, but never run it unasked.
-     Only one that has yet to succeed, or whose latest run failed, calls for that:
+     The alert names the saved automation, as it sits above the listing rather than next to it.
+     Only an upstream automation that has yet to succeed, or whose latest run failed, calls for running the chain:
      an inactive one would not run along, and one whose runs are refused would be refused again. */
-  function upstreamWarningsHtml(automationId, upstreamWarnings) {
+  function upstreamWarningsHtml(automation, upstreamWarnings) {
+    const saved = `<p class="mb-2 fw-semibold">${esc(automation.name)} (automation ${automation.id}) was saved, but:</p>`;
     const messages = upstreamWarnings.map((warning) => `<p class="mb-2">${esc(warning.message)}</p>`);
     const runnable = upstreamWarnings.some((warning) => ["never-succeeded", "latest-run-failed"].includes(warning.problem));
     const runButton = runnable ? `
-      <button type="button" class="btn btn-sm btn-primary run-automation" data-automation-id="${automationId}" data-include="upstream"
-        title="Run the automations it waits for, directly or through others, and then this one. You get to see what runs first.">Run up to here</button>` : "";
-    return messages.join("") + runButton;
+      <button type="button" class="btn btn-sm btn-primary run-automation" data-automation-id="${automation.id}" data-include="upstream"
+        title="Run the automations it waits for, directly or through others, and then this one. You get to see what runs first.">Run up to ${esc(automation.name)}</button>` : "";
+    return saved + messages.join("") + runButton;
   }
 
-  function showUpstreamWarnings(automationId, upstreamWarnings) {
-    $("#upstreamWarningsBody").html(upstreamWarningsHtml(automationId, upstreamWarnings));
+  function showUpstreamWarnings(automation, upstreamWarnings) {
+    $("#upstreamWarningsBody").html(upstreamWarningsHtml(automation, upstreamWarnings));
     $("#upstreamWarnings").removeClass("d-none");
   }
 
@@ -759,7 +761,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
       return;
     }
     bootstrap.Modal.getOrCreateInstance(document.getElementById(modalId)).hide();
-    showUpstreamWarnings(res.id, upstreamWarnings);
+    showUpstreamWarnings(res, upstreamWarnings);
     // A refresh already under way started before the save, so it would not show it: wait for it, then refresh again.
     const refresh = () => (loadInFlight ? setTimeout(refresh, 300) : loadAutomations({ rebuild: true }));
     refresh();
