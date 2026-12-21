@@ -147,11 +147,19 @@ def job_status_description(job: Job, extra_message: str | None = None):
     elif job_status == JobStatus.DEFERRED:
         try:
             preferred_job = job.dependency
-            description = f'{capitalize(queue_name)} job waiting for {preferred_job.status} job "{preferred_job.id}" to be processed.'
         except NoSuchJobError:
+            preferred_job = None
+        if preferred_job is None:
             description = (
                 f"{capitalize(queue_name)} job waiting for unknown job to be processed."
             )
+        else:
+            # RQ 2 jobs have no status attribute: get_status() reads it (as a JobStatus, whose value is e.g. "queued")
+            preferred_job_status = preferred_job.get_status()
+            preferred_job_status = getattr(
+                preferred_job_status, "value", preferred_job_status
+            )
+            description = f'{capitalize(queue_name)} job waiting for {preferred_job_status} job "{preferred_job.id}" to be processed.'
     elif job_status == JobStatus.SCHEDULED:
         description = (
             f"{capitalize(queue_name)} job is scheduled to run at a later time."

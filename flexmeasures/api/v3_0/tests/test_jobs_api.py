@@ -202,6 +202,65 @@ def test_get_job_status_started(
 @pytest.mark.parametrize(
     "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
 )
+def test_get_job_status_deferred(
+    app,
+    add_market_prices,
+    add_battery_assets,
+    battery_soc_sensor,
+    keep_scheduling_queue_empty,
+    requesting_user,
+):
+    """A job waiting for another job should be reported as DEFERRED, naming the job it waits for and that job's status.
+
+    Both the job endpoint and the sensor's schedule endpoint are polled, since a client may poll either.
+    """
+    sensor = add_battery_assets["Test battery"].sensors[0]
+    timezone = pytz.timezone("Europe/Amsterdam")
+    start = timezone.localize(datetime(2015, 1, 2))
+    end = timezone.localize(datetime(2015, 1, 3))
+    scheduler_kwargs = dict(
+        asset_or_sensor=sensor,
+        start=start,
+        end=end,
+        belief_time=start,
+        resolution=timedelta(minutes=15),
+        flex_model={"roundtrip-efficiency": "98%", "storage-efficiency": 0.999},
+    )
+    first_job = create_scheduling_job(**scheduler_kwargs)
+    deferred_job = create_scheduling_job(
+        **scheduler_kwargs, depends_on=first_job, force_new_job_creation=True
+    )
+    assert deferred_job.get_status() == JobStatus.DEFERRED
+
+    with app.test_client() as client:
+        job_response = client.get(
+            url_for("JobAPI:get_job_status", uuid=deferred_job.id),
+        )
+        schedule_response = client.get(
+            url_for("SensorAPI:get_schedule", id=sensor.id, uuid=deferred_job.id),
+        )
+    # Emptying the queue (see keep_scheduling_queue_empty) leaves deferred jobs in place, so delete both jobs here
+    deferred_job.delete()
+    first_job.delete()
+
+    print("Server responded with:\n%s" % job_response.json)
+    assert job_response.status_code == 202
+    assert job_response.json["status"] == "DEFERRED"
+    assert (
+        job_response.json["message"]
+        == f'Scheduling job waiting for queued job "{first_job.id}" to be processed.'
+    )
+    assert_legacy_job_status_fields(job_response.json)
+
+    print("Server responded with:\n%s" % schedule_response.json)
+    assert schedule_response.status_code == 202
+    assert schedule_response.json["status"] == "DEFERRED"
+    assert first_job.id in schedule_response.json["message"]
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
 def test_get_job_status_finished(
     app,
     add_market_prices,
