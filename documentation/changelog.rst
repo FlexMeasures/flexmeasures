@@ -177,6 +177,10 @@ Bugfixes
 v1.1.4 | December 14, 2026
 ============================
 
+.. warning:: FlexMeasures v1.1.0 to v1.1.3 do not keep pandas below 3, so a fresh install of one of them now gets pandas 3, which they do not support:
+             for instance, a schedule with a flex-config field given as time segments fails.
+             Upgrade to v1.1.4 or later, or install ``pandas<3`` along with them.
+
 Bugfixes
 -----------
 * When requesting an API token, an access token sent along no longer counts as a signed-in session, so a user who logs in with a second factor cannot get a token with their password alone [see `GHSA-v959-v38h-wh9r <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-v959-v38h-wh9r>`_]
