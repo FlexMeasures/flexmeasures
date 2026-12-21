@@ -147,6 +147,53 @@ def test_sentry_filter_drops_flask_404_logging_event():
     assert any("log_record" in hint for hint in hints_seen)
 
 
+@pytest.mark.parametrize("send_default_pii", [False, True])
+def test_init_sentry_starts_the_installed_sentry_sdk_and_sends_personal_data_only_on_opt_in(
+    monkeypatch, send_default_pii
+):
+    """Unlike the tests below, this one lets init_sentry call the real sentry_sdk.init.
+
+    sentry-sdk 3 rejects options sentry-sdk 2 took (such as send_default_pii), so the app
+    would not start; and its defaults collect the client's IP address and cookies.
+    """
+    from fakeredis import FakeStrictRedis
+
+    app = Flask(__name__)
+    add_basic_error_handlers(app)
+    transport = RecordingTransport()
+    app.config.update(
+        SENTRY_DSN="https://public@example.com/1",
+        FLEXMEASURES_SENTRY_CONFIG={
+            "transport": transport,
+            "send_default_pii": send_default_pii,
+        },
+    )
+    monkeypatch.setattr(
+        "flexmeasures.utils.app_utils._make_sentry_redis_connection",
+        lambda _app: FakeStrictRedis(),
+    )
+
+    @app.route("/boom")
+    def boom():
+        raise RuntimeError("boom")
+
+    previous_client = sentry_sdk.get_client()
+    try:
+        init_sentry(app)
+        client = app.test_client()
+        client.set_cookie("probe_cookie", "cookie-value")
+        client.get("/boom", environ_base={"REMOTE_ADDR": "203.0.113.7"})
+    finally:
+        sentry_sdk.flush()
+        sentry_sdk.get_client().close()
+        sentry_sdk.get_global_scope().set_client(previous_client)
+
+    assert len(transport.events) == 1
+    sent = str(transport.events)
+    assert ("203.0.113.7" in sent) is send_default_pii
+    assert ("cookie-value" in sent) is send_default_pii
+
+
 def test_sentry_daily_rate_limiter_drops_events_after_limit(app, clean_redis):
     rate_limit = _make_sentry_daily_rate_limiter(
         app, daily_rate_limit=2, redis_connection=app.redis_connection
