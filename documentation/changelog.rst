@@ -11,6 +11,10 @@ Infrastructure / Support
 -------------------------
 * The toy tutorial scripts all take tomorrow's date in Amsterdam, so the release QA workflow no longer fails when started in the hour or two before midnight UTC [see `PR #3039 <https://www.github.com/FlexMeasures/flexmeasures/pull/3039>`_]
 
+Bugfixes
+-----------
+* A fresh ``pip install flexmeasures`` can start the app again: it failed with ``No module named 'six'``, which we used without declaring it, since python-dateutil 4 no longer brings it in [see `PR #3064 <https://www.github.com/FlexMeasures/flexmeasures/pull/3064>`_]
+
 
 v1.1.4 | December 14, 2026
 ============================
