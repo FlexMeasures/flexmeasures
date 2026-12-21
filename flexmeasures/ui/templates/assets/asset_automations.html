@@ -662,6 +662,8 @@ An active automation follows its cron recurrence in the timezone shown below. Th
   // How often the listing catches up with the server, while the tab is in front and nothing is open.
   const REFRESH_INTERVAL_MS = 60000;
   let loadInFlight = false;
+  // The type whose tab the next refresh brings to the front, such as that of an automation just saved, or null.
+  let typeToShowOnRefresh = null;
   // Which automations to list by their monitoring: "all", "monitored" or "unmonitored".
   let monitoringFilter = "all";
   // The last listing from the server, so that changing the filter does not need another request.
@@ -763,7 +765,15 @@ An active automation follows its cron recurrence in the timezone shown below. Th
     bootstrap.Modal.getOrCreateInstance(document.getElementById(modalId)).hide();
     showUpstreamWarnings(res, upstreamWarnings);
     // A refresh already under way started before the save, so it would not show it: wait for it, then refresh again.
-    const refresh = () => (loadInFlight ? setTimeout(refresh, 300) : loadAutomations({ rebuild: true }));
+    // That refresh brings the tab that lists the saved automation to the front, as the tab of a type the page did not list yet only shows then.
+    const refresh = () => {
+      if (loadInFlight) {
+        setTimeout(refresh, 300);
+        return;
+      }
+      typeToShowOnRefresh = res.type;
+      loadAutomations({ rebuild: true });
+    };
     refresh();
   }
 
@@ -2453,13 +2463,18 @@ An active automation follows its cron recurrence in the timezone shown below. Th
       showAutomationsError(`Automation ${automationId} is not listed here.`);
       return;
     }
-    const tab = document.getElementById(`${automation.type}-tab`);
-    if (tab) {
-      bootstrap.Tab.getOrCreateInstance(tab).show();
-    }
+    showTypeTab(automation.type);
     const modal = document.getElementById(`AutomationInfoModal-${automation.id}`);
     if (modal) {
       bootstrap.Modal.getOrCreateInstance(modal).show();
+    }
+  }
+
+  // Bring the tab of an automation type to the front.
+  function showTypeTab(automationType) {
+    const tab = document.getElementById(`${automationType}-tab`);
+    if (tab) {
+      bootstrap.Tab.getOrCreateInstance(tab).show();
     }
   }
 
@@ -2531,6 +2546,10 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         lastListedAutomations = res.automations;
         renderAutomationsTables({ rebuild });
         markAutomationsRefreshed();
+        if (typeToShowOnRefresh !== null) {
+          showTypeTab(typeToShowOnRefresh);
+          typeToShowOnRefresh = null;
+        }
         // The listing counts the jobs itself, so it is also where it says when Redis could not be reached.
         if (res["redis-connection-err"]) {
           showAutomationsError(res["redis-connection-err"]);
@@ -2544,6 +2563,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
       },
       error: function (xhr) {
         console.error("Error fetching automations:", xhr);
+        typeToShowOnRefresh = null;  // a later refresh, maybe long after, should not move the page by itself
         for (const automationType of AUTOMATION_TYPES) {
           makeAutomationsTable(automationType, []);
           $(`#automationsTable-${automationType}`).hide();
