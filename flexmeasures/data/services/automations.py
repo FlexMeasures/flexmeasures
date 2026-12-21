@@ -166,7 +166,7 @@ AUTOMATION_JOB_DEFAULT_RETRY_DELAY = timedelta(minutes=1)
 # The error type of a run skipped for being older than a runner's catch-up bound (see `skip_stale_automation_runs`).
 MISSED_RUN_TOO_OLD = "MissedRunTooOld"
 # The error types of the runs that do not count as a failed run of their automation: what waits for such a run goes ahead
-# (see `_upstream_run_state`), and it is not warned about as a failed run (see `_get_latest_ended_run`).
+# (see `_upstream_run_state`), and it is not warned about as a failed run (see `_get_latest_waited_for_run`).
 ERROR_TYPES_NOT_COUNTING_AS_FAILED_RUN = (AUTOMATION_DEACTIVATED, MISSED_RUN_TOO_OLD)
 
 
@@ -5229,16 +5229,20 @@ def get_last_succeeded_at(automation: Automation) -> datetime | None:
     )
 
 
-def _get_latest_ended_run(automation: Automation) -> AutomationRun | None:
-    """Return the run of an automation that ended last, scheduled or on demand, leaving out the runs that say nothing about how it does.
+def _get_latest_waited_for_run(automation: Automation) -> AutomationRun | None:
+    """Return the run that ended last among the runs of an automation that scheduled runs waiting for it look at, leaving out the runs that say nothing about how it does.
 
-    These are the runs canceled as it was deactivated, and the runs skipped for being older than a runner's catch-up bound
+    Those are its scheduled runs (see `check_upstream_runs`), of its current revision,
+    as an edit starts a new revision whose runs have yet to show whether the edit fixed things, like its status does (see `flexmeasures.data.services.automation_status`).
+    Left out are the runs canceled as it was deactivated, and the runs skipped for being older than a runner's catch-up bound
     (`ERROR_TYPES_NOT_COUNTING_AS_FAILED_RUN`), which do not stop what waits for them either (see `_upstream_run_state`).
     """
     return db.session.scalars(
         select(AutomationRun)
         .where(
             AutomationRun.automation_id == automation.id,
+            AutomationRun.trigger == "schedule",
+            AutomationRun.revision == automation.revision,
             AutomationRun.execution_completed_at.is_not(None),
             or_(
                 AutomationRun.last_error_type.is_(None),
@@ -5252,6 +5256,27 @@ def _get_latest_ended_run(automation: Automation) -> AutomationRun | None:
     ).first()
 
 
+def _has_ended_run(automation: Automation) -> bool:
+    """Say whether any run of an automation ended, scheduled or on demand, of any revision, leaving out the runs that say nothing about how it does."""
+    return (
+        db.session.scalar(
+            select(AutomationRun.id)
+            .where(
+                AutomationRun.automation_id == automation.id,
+                AutomationRun.execution_completed_at.is_not(None),
+                or_(
+                    AutomationRun.last_error_type.is_(None),
+                    AutomationRun.last_error_type.not_in(
+                        ERROR_TYPES_NOT_COUNTING_AS_FAILED_RUN
+                    ),
+                ),
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
 def get_upstream_warnings(
     automation: Automation, upstream_ids: Collection[int]
 ) -> list[dict[str, Any]]:
@@ -5260,8 +5285,9 @@ def get_upstream_warnings(
     Each of these upstream automations is warned about if:
 
     - it is inactive ('inactive'), so the runs waiting for it go ahead without its results;
-    - its latest run did not succeed ('latest-run-failed'), so the runs waiting for it are skipped until it succeeds,
-      unless the dependency allows for failure;
+    - its latest scheduled run did not succeed ('latest-run-failed'), so the runs waiting for it are skipped until it succeeds,
+      unless the dependency allows for failure; only the scheduled runs of its current revision count, as those are what scheduled runs wait for
+      (see `_get_latest_waited_for_run`), so a failed run on demand is not warned about;
     - it never succeeded ('never-succeeded'), so the runs waiting for it go ahead without its results until it does.
 
     An upstream automation whose failure is allowed for, and which succeeded before, is not warned about,
@@ -5280,7 +5306,7 @@ def get_upstream_warnings(
             continue
         label = f"{upstream.name} (automation {upstream.id})"
         last_succeeded_at = get_last_succeeded_at(upstream)
-        latest_run = _get_latest_ended_run(upstream)
+        latest_run = _get_latest_waited_for_run(upstream)
         if not upstream.active:
             problem = "inactive"
             message = f"{label} is inactive, so this automation's runs go ahead without its results."
@@ -5296,7 +5322,7 @@ def get_upstream_warnings(
             )
         elif last_succeeded_at is None:
             problem = "never-succeeded"
-            if latest_run is None:
+            if not _has_ended_run(upstream):
                 message = f"{label} has not run yet, so this automation's runs go ahead without its results until it first runs."
             else:
                 message = f"{label} has not succeeded yet, so this automation's runs go ahead without its results until it does."

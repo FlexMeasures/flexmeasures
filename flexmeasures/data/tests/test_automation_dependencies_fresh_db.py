@@ -1267,3 +1267,47 @@ def test_no_failed_run_warning_for_a_run_skipped_by_the_catch_up_bound(
     assert [w["problem"] for w in warnings] == (
         [] if prior_success else ["never-succeeded"]
     )
+
+
+def test_no_failed_run_warning_for_a_failed_run_on_demand(
+    fresh_db, app, make_automation, failing_value
+):
+    """A scheduled run waits for the scheduled runs of the automations it depends on, so a failed run on demand of one of those is not warned about."""
+    snapper = make_automation("Snap meter readings")
+    _tick()
+    _work(app, _run_of(fresh_db, snapper))
+    snapper.parameters = {"value": -1}
+    fresh_db.session.commit()
+    _, returns, _ = run_automation_chain(
+        snapper, "downstream", now=TICK + timedelta(minutes=5)
+    )
+    on_demand_run = fresh_db.session.get(AutomationRun, returns["run_id"])
+    _work(app, on_demand_run)
+    assert on_demand_run.trigger == "on-demand"
+    assert on_demand_run.execution_state == "failed"
+    flows = make_automation("Compute flows", depends_on=[snapper])
+
+    assert get_upstream_warnings(flows, [snapper.id]) == []
+
+
+def test_no_failed_run_warning_for_a_run_from_before_an_edit_of_the_upstream_automation(
+    fresh_db, app, make_automation, failing_value
+):
+    """An edit starts a new revision, whose runs have yet to show whether it fixed things, so a failed run from before is not warned about as such."""
+    snapper = make_automation("Snap meter readings", value=-1)
+    _tick()
+    _work(app, _run_of(fresh_db, snapper))
+    assert _run_of(fresh_db, snapper).execution_state == "failed"
+    update_automation(snapper, parameters={"value": 1})
+    fresh_db.session.commit()
+    flows = make_automation("Compute flows", depends_on=[snapper])
+
+    warnings = get_upstream_warnings(flows, [snapper.id])
+
+    assert [(w["problem"], w["message"]) for w in warnings] == [
+        (
+            "never-succeeded",
+            f"Snap meter readings (automation {snapper.id}) has not succeeded yet,"
+            " so this automation's runs go ahead without its results until it does.",
+        )
+    ]
