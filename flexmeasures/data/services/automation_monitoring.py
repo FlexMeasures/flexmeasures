@@ -576,6 +576,21 @@ def _recorded_skip_after_failure_elsewhere():
     )
 
 
+def unreported_skip_criterion():
+    """Return the criterion for a run skipped because of a failed run in another organisation, or on a public asset, and not reported yet.
+
+    Pruning old runs (see `flexmeasures.data.services.automation_pruning`) uses it, so that no such skip is deleted before the monitor reported it.
+    It counts the runs that recorded why they were skipped, which covers the runs skipped after the first one, in its organisation, too.
+    A skip within one organisation is never reported, so it is not kept.
+    """
+    return and_(
+        AutomationRun.alerted_at.is_(None),
+        AutomationRun.execution_state == "skipped",
+        AutomationRun.last_error_type == UPSTREAM_RUN_FAILED,
+        _recorded_skip_after_failure_elsewhere(),
+    )
+
+
 def _looked_up_failed_upstream_elsewhere():
     """Return the criterion for a skipped run that waits for a failed run of an existing automation in another organisation, or on a public asset."""
     upstream = func.jsonb_array_elements(

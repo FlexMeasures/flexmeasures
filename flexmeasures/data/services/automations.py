@@ -1058,6 +1058,7 @@ def _skipped_upstreams_after_failures_elsewhere(
     Such a run is skipped because of that failure in another organisation, or on a public asset, as much as its upstream run is.
     The monitor reports it to the run's organisation along with its upstream run (see `get_unreported_cross_organisation_skips`),
     or on its own, when that upstream run's automation is not monitored, or was reported before this run was skipped.
+    Pruning keeps it until then (see `unreported_skip_criterion`).
     This is recorded when the run is skipped, so that neither needs to follow the chain up to the failure.
     """
     account_id = run.automation.asset.account_id

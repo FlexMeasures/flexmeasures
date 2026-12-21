@@ -16,6 +16,7 @@ from flexmeasures.data import db
 from flexmeasures.data.models.automations import Automation, AutomationRun
 from flexmeasures.data.services.automation_monitoring import (
     unalerted_failure_criterion,
+    unreported_skip_criterion,
 )
 from flexmeasures.data.services.automations import setting_for_automation_type
 from flexmeasures.utils.time_utils import server_now
@@ -76,7 +77,8 @@ def prunable_automation_runs_criterion(
 
     - a run that a runner holds a live claim on, as it is being dispatched;
     - the latest run of its automation, so that every automation that ever ran still shows how it last went;
-    - a failure of a monitored automation that `flexmeasures monitor automations` did not report yet.
+    - a failure of a monitored automation that `flexmeasures monitor automations` did not report yet,
+      or a run of one skipped because of a failure in another organisation, or on a public asset, which it did not report yet either.
 
     A run that never finished, because the worker running its job died for instance, is deleted once it expired, too:
     by then nothing will finish it any more.
@@ -97,7 +99,10 @@ def prunable_automation_runs_criterion(
         not_(
             and_(
                 AutomationRun.automation.has(Automation.monitored.is_(True)),
-                unalerted_failure_criterion(stuck_after, now),
+                or_(
+                    unalerted_failure_criterion(stuck_after, now),
+                    unreported_skip_criterion(),
+                ),
             )
         ),
     )

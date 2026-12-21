@@ -17,6 +17,7 @@ from flexmeasures.data.models.automations import Automation, AutomationRun
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
 from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.models.user import Account, Role, User
+from flexmeasures.data.services.automation_pruning import prune_automation_runs
 from flexmeasures.data.services.automations import (
     create_automation,
     delete_automation,
@@ -658,3 +659,38 @@ def test_a_monitored_run_skipped_behind_an_unmonitored_one_is_reported(
     assert host_digest is None
     assert user_digests == {}
 
+
+def test_pruning_keeps_a_skip_until_it_is_reported(app, fresh_db, make_automation):
+    """A cross-organisation skip, and the run of its organisation skipped after it, outlive their time-to-live until the monitor reported them, as a failure does."""
+    prices = make_automation("Check prices", "public", value=-1)
+    schedule = make_automation("Battery schedule", "prosumer", depends_on=[prices])
+    report = make_automation("Battery report", "prosumer", depends_on=[schedule])
+    run_chain(app, fresh_db, prices)
+    skipped_run_ids = [run_of(fresh_db, schedule).id, run_of(fresh_db, report).id]
+    # The next hour's runs, so that the skipped runs are no longer their automations' latest.
+    for claimed in get_dispatchable_automation_runs(TICK + timedelta(hours=1)):
+        dispatch_automation_run(claimed)
+
+    def prune():
+        prune_automation_runs(
+            now=TICK + timedelta(days=30),
+            ttl_setting=timedelta(days=14),
+            stuck_after=timedelta(hours=6),
+        )
+        fresh_db.session.expire_all()
+
+    prune()
+    for run_id in skipped_run_ids:
+        assert fresh_db.session.get(AutomationRun, run_id) is not None
+
+    result, host_digest, user_digests = monitor(app)
+
+    section = skip_section(user_digests[PROSUMER_ADMIN])
+    assert f"Automation {schedule.id} " in section
+    assert (
+        f"skipped as a result: automation {report.id} 'Battery report' (once)"
+        in section
+    )
+    prune()
+    for run_id in skipped_run_ids:
+        assert fresh_db.session.get(AutomationRun, run_id) is None
