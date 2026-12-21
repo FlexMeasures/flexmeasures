@@ -124,6 +124,8 @@ class Config(object):
     # this can be a dict with all possible options as value per regex, see https://flask-cors.readthedocs.io/en/latest/configuration.html
     CORS_RESOURCES: dict | list | str = [r"/api/*"]
     CORS_SUPPORTS_CREDENTIALS: bool = True
+    # Response headers that JavaScript on an allowed cross-origin may read: the ETag of an asset's or sensor's attributes, for If-Match on PATCH
+    CORS_EXPOSE_HEADERS: list[str] | str = ["ETag"]
 
     MAPBOX_ACCESS_TOKEN: str | None = None
 

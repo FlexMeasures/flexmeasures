@@ -827,6 +827,14 @@ Allows users to make authenticated requests. If true, injects the Access-Control
 
 Default: ``True``
 
+CORS_EXPOSE_HEADERS
+^^^^^^^^^^^^^^^^^^^
+
+Response headers which JavaScript on an allowed cross-origin (see ``CORS_ORIGINS``) may read.
+FlexMeasures exposes the ``ETag`` of an asset's or sensor's attributes, which a client sends back in ``If-Match`` when it updates them.
+
+Default: ``["ETag"]``
+
 
 .. _force_https:
 
