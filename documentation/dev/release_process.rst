@@ -14,7 +14,7 @@ Versioning is derived entirely from git tags via ``hatch-vcs`` (see ``pyproject.
 * ``uv sync --group dev --group test`` and ``uv run poe test``.
 * For MINOR/MAJOR releases, do QA using the Docker Compose stack, and write the accompanying blog post.
 
-  Tutorials 1-5 and the HEMS walkthrough can be run via the manually-triggered ``QA (release)`` GitHub Actions workflow (``.github/workflows/docker-qa.yml``). It spins up the local docker compose stack and runs the tutorial runner scripts from ``documentation/tut/scripts`` and the HEMS example from `FlexMeasures/flexmeasures-client <https://github.com/FlexMeasures/flexmeasures-client/tree/main/examples/HEMS>`_ (kept in its own repo, not duplicated here). Trigger it from the Actions tab; it does not run automatically. This does not replace manual UI login/graph checks or exploratory QA.
+  Tutorials 1-5 and the HEMS walkthrough are run by the ``QA (release)`` GitHub Actions workflow (``.github/workflows/docker-qa.yml``). It spins up the local docker compose stack and runs the tutorial runner scripts from ``documentation/tut/scripts`` and the HEMS example from `FlexMeasures/flexmeasures-client <https://github.com/FlexMeasures/flexmeasures-client/tree/main/examples/HEMS>`_ (kept in its own repo, not duplicated here). It also runs by itself: every night on ``main`` against the client's ``main``, on every pushed ``v*`` tag, and on every version tag of the client (whose release workflow calls it). You can still start it by hand from the Actions tab, for instance on a release branch before tagging, or with a released client (``flexmeasures-client-ref``). This does not replace manual UI login/graph checks or exploratory QA.
 
 2. Assemble the changelog (semi-automated)
 -------------------------------------------
@@ -47,7 +47,7 @@ Then create the GitHub Release from the new tag. This step is intentionally manu
 
 Publishing the GitHub Release (step 3) triggers two workflows:
 
-* ``.github/workflows/pypi-publish.yml`` builds the package and publishes it to PyPI via trusted (OIDC) publishing, then runs a ``pypi-smoke-test`` job that installs the just-published version into a fresh virtual environment and verifies ``flexmeasures.__version__`` matches.
+* ``.github/workflows/pypi-publish.yml`` builds the package and publishes it to PyPI via trusted (OIDC) publishing, after a maintainer approves the ``pypi`` environment. Before it asks for approval, its ``release-checklist`` job waits for the ``QA (release)`` run on the tag, and shows its result and what else to check at the top of the run page, where the approval starts. It then runs a ``pypi-smoke-test`` job that installs the just-published version into a fresh virtual environment and verifies ``flexmeasures.__version__`` matches.
 * ``.github/workflows/docker-publish.yml`` builds and pushes the Docker image to Docker Hub, tagged ``lfenergy/flexmeasures:v<version>``, and additionally as ``lfenergy/flexmeasures:latest`` for stable (non-pre-release) releases.
 
 Check the Actions tab for both workflow runs to confirm they succeeded; also spot-check that the new version shows up on `PyPI <https://pypi.org/project/flexmeasures>`_, `Docker Hub <https://hub.docker.com/r/lfenergy/flexmeasures>`_, and that the ReadTheDocs build for the new tag completed.
