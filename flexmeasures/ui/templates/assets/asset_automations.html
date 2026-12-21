@@ -734,10 +734,11 @@ An active automation follows its cron recurrence in the timezone shown below. Th
   }
 
   /* Say which of the automations a saved automation waits for do not deliver yet, and offer to run the chain up to it, but never run it unasked.
-     An inactive one would not run along, so it alone does not call for that. */
+     Only one that has yet to succeed, or whose latest run failed, calls for that:
+     an inactive one would not run along, and one whose runs are refused would be refused again. */
   function upstreamWarningsHtml(automationId, upstreamWarnings) {
     const messages = upstreamWarnings.map((warning) => `<p class="mb-2">${esc(warning.message)}</p>`);
-    const runnable = upstreamWarnings.some((warning) => warning.problem !== "inactive");
+    const runnable = upstreamWarnings.some((warning) => ["never-succeeded", "latest-run-failed"].includes(warning.problem));
     const runButton = runnable ? `
       <button type="button" class="btn btn-sm btn-primary run-automation" data-automation-id="${automationId}" data-include="upstream"
         title="Run the automations it waits for, directly or through others, and then this one. You get to see what runs first.">Run up to here</button>` : "";

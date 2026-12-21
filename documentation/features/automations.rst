@@ -411,7 +411,7 @@ and ``GET /api/v3_0/assets/<id>/automations/<automation-id>/run-plan?include=ups
 On the *Automations* page, *Run up to here* and *Run from here* show this before anything runs.
 
 When you start a chain, the automation you wait for may not have delivered anything yet.
-So when you save a dependency on an automation that never succeeded, whose latest scheduled run since it was last edited failed, or which is inactive, you are told what that means for the automation that waits for it,
+So when you save a dependency on an automation that never succeeded, whose latest scheduled run since it was last edited failed, whose runs are refused (as its status says), or which is inactive, you are told what that means for the automation that waits for it,
 on the *Automations* page, in the CLI, and under ``upstream-warnings`` in the API response.
 For example, if you let a battery schedule wait for a solar forecast that was created a minute ago and runs daily at 06:00, every battery schedule goes ahead without a solar forecast until then.
 Nothing runs by itself: the page offers *Run up to here*, and the CLI tells the ``--with-upstream`` command to start the chain with.

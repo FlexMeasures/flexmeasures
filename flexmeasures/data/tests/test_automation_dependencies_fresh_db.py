@@ -10,11 +10,13 @@ from redis.exceptions import RedisError
 from rq.job import Job, JobStatus
 from sqlalchemy import select
 
-from flexmeasures.data.automations import register_automation_handler
+from flexmeasures.data.automations import RunsRefused, register_automation_handler
 from flexmeasures.data.models.automations import Automation, AutomationRun
+from flexmeasures.data.models.user import Account, User
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
 from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.services import automations as automation_services
+from flexmeasures.data.services.automation_status import refresh_automation_status
 from flexmeasures.data.services.automations import (
     create_automation,
     dispatch_automation_run,
@@ -1311,3 +1313,98 @@ def test_no_failed_run_warning_for_a_run_from_before_an_edit_of_the_upstream_aut
             " so this automation's runs go ahead without its results until it does.",
         )
     ]
+
+
+def _refuse_runs_of(db, automation: Automation) -> None:
+    """Have an automation run as an inactive user, so that its status says its runs are refused."""
+    user = User(
+        username="Gone",
+        email="gone@seita.nl",
+        password="secret",
+        fs_uniquifier="gone",
+        active=False,
+        account=Account(name="Gone's organisation"),
+    )
+    db.session.add(user)
+    db.session.flush()
+    automation.execution_user_id = user.id
+    refresh_automation_status(automation)
+    db.session.commit()
+    assert automation.status == "runs-refused"
+
+
+@pytest.mark.parametrize(
+    "allow_failure, consequence",
+    [
+        (False, "Until they can start, the runs of this automation are skipped."),
+        (
+            True,
+            "Until they can start, the runs of this automation go ahead without its results.",
+        ),
+    ],
+)
+def test_upstream_warning_for_an_upstream_automation_whose_runs_are_refused(
+    fresh_db, app, make_automation, allow_failure, consequence
+):
+    """An upstream automation whose runs are refused, though it has not run since, is warned about with the reason its status gives."""
+    snapper = make_automation("Snap meter readings")
+    _refuse_runs_of(fresh_db, snapper)
+    flows = make_automation(
+        "Compute flows", depends_on=[snapper], allow_failure=allow_failure
+    )
+
+    warnings = get_upstream_warnings(flows, [snapper.id])
+
+    assert [(w["problem"], w["message"]) for w in warnings] == [
+        (
+            "runs-refused",
+            f"The runs of Snap meter readings (automation {snapper.id}) are refused: {snapper.status_message} {consequence}",
+        )
+    ]
+    assert "missing or inactive" in warnings[0]["message"]
+
+
+@pytest.mark.parametrize("allow_failure", [False, True])
+def test_upstream_warning_for_refused_runs_after_an_upstream_automation_succeeded(
+    fresh_db, app, make_automation, allow_failure
+):
+    """Refused runs are warned about though the latest run succeeded, as the next ones cannot start, unless failure is allowed for, which they then go ahead on."""
+    snapper = make_automation("Snap meter readings")
+    _tick()
+    _work(app, _run_of(fresh_db, snapper))
+    assert _run_of(fresh_db, snapper).execution_state == "succeeded"
+    _refuse_runs_of(fresh_db, snapper)
+    flows = make_automation(
+        "Compute flows", depends_on=[snapper], allow_failure=allow_failure
+    )
+
+    warnings = get_upstream_warnings(flows, [snapper.id])
+
+    assert [w["problem"] for w in warnings] == (
+        [] if allow_failure else ["runs-refused"]
+    )
+
+
+def test_a_run_waiting_for_an_automation_whose_runs_are_refused_is_skipped(
+    fresh_db, app, make_automation
+):
+    """What the warning about refused runs says: the runs waiting for that automation are skipped."""
+    snapper = make_automation("Snap meter readings")
+    _refuse_runs_of(fresh_db, snapper)
+    flows = make_automation("Compute flows", depends_on=[snapper])
+
+    # Like a runner, go on with the other runs when one's dispatch is refused.
+    for claimed in sorted(
+        get_dispatchable_automation_runs(TICK),
+        key=lambda claimed: -claimed.run.automation_id,
+    ):
+        try:
+            dispatch_automation_run(claimed)
+        except RunsRefused:
+            fresh_db.session.rollback()
+    _tick(TICK + timedelta(minutes=1))
+
+    assert _run_of(fresh_db, snapper).dispatch_state == "failed"
+    assert _run_of(fresh_db, snapper).last_error_type == "RunsRefused"
+    assert _run_of(fresh_db, flows).execution_state == "skipped"
+    assert _run_of(fresh_db, flows).last_error_type == "UpstreamRunFailed"

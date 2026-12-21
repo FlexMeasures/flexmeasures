@@ -330,11 +330,15 @@ def echo_upstream_warnings(automation_id: int, upstream_warnings: list[dict]):
     """Print the warnings about the automations an automation waits for (see `get_upstream_warnings`), and how to start the chain.
 
     Running the chain is only suggested, never done, as the user may first want to fix what the warnings point at.
-    An inactive upstream automation would not run along, so it alone does not call for running the chain.
+    Only an upstream automation that has yet to succeed, or whose latest run failed, calls for running the chain:
+    an inactive one would not run along, and one whose runs are refused would be refused again.
     """
     for warning in upstream_warnings:
         click.secho(f"Warning: {warning['message']}", **MsgStyle.WARN)
-    if any(warning["problem"] != "inactive" for warning in upstream_warnings):
+    if any(
+        warning["problem"] in ("never-succeeded", "latest-run-failed")
+        for warning in upstream_warnings
+    ):
         click.secho(
             "To run the chain up to this automation now:"
             f" flexmeasures jobs run-automation --automation {automation_id} --with-upstream",

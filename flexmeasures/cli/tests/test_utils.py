@@ -11,6 +11,7 @@ from flexmeasures.cli.utils import (
     DeprecatedOption,
     DeprecatedOptionsCommand,
     LoggedClickExceptionGroup,
+    echo_upstream_warnings,
 )
 from click.testing import CliRunner
 
@@ -343,3 +344,37 @@ def test_libpq_uri_needs_a_postgresql_uri(sqlalchemy_uri):
 
     with pytest.raises(click.ClickException):
         libpq_uri(sqlalchemy_uri)
+
+
+@pytest.mark.parametrize(
+    "problems, offers_to_run",
+    [
+        (["never-succeeded"], True),
+        (["latest-run-failed"], True),
+        (["inactive"], False),
+        (["runs-refused", "inactive"], False),
+        (["runs-refused", "never-succeeded"], True),
+    ],
+)
+def test_upstream_warnings_offer_to_run_the_chain_only_if_it_could_help(
+    problems, offers_to_run
+):
+    """Running the chain cannot help with an inactive upstream automation, which would not run along, nor with one whose runs are refused."""
+
+    @click.command()
+    def show():
+        echo_upstream_warnings(
+            9,
+            [
+                {"problem": problem, "message": f"Upstream {i} has a problem."}
+                for i, problem in enumerate(problems)
+            ],
+        )
+
+    output = CliRunner().invoke(show).output
+
+    for i in range(len(problems)):
+        assert f"Warning: Upstream {i} has a problem." in output
+    assert (
+        "flexmeasures jobs run-automation --automation 9 --with-upstream" in output
+    ) == offers_to_run

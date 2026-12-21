@@ -399,4 +399,7 @@ def test_saving_a_dependency_warns_and_offers_to_run_up_to_here(assert_js):
            [button.textContent, button.dataset.automationId, button.dataset.include], ["Run up to here", "9", "upstream"]);
         eq("an inactive upstream automation alone would not run along, so nothing is offered",
            doc(page.upstreamWarningsHtml(9, [inactive])).querySelector("button"), null);
+        const refused = {{automation: 6, problem: "runs-refused", message: "The runs of Pull weather (automation 6) are refused."}};
+        eq("nor for an upstream automation whose runs are refused, which would be refused again",
+           doc(page.upstreamWarningsHtml(9, [refused, inactive])).querySelector("button"), null);
     """)

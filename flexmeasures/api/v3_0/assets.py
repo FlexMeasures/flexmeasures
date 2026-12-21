@@ -2223,7 +2223,7 @@ class AssetAPI(FlaskView):
             The automations it waits for can be on any asset you can read, and may recur on another schedule.
             The response warns about each of them that does not deliver what this automation's runs need yet, under `upstream-warnings`,
             with its `automation`, `name`, `asset`, `asset-name`, `last-succeeded-at` (null if never), a `message`,
-            and the `problem`: `never-succeeded`, `latest-run-failed` (and its failure is not allowed for) or `inactive`.
+            and the `problem`: `never-succeeded`, `latest-run-failed` (and its failure is not allowed for), `runs-refused` (as its status says) or `inactive`.
             The messages are also listed under `warnings`.
             Nothing is run for it: to start the chain, trigger this automation with `with-upstream=true`.
 

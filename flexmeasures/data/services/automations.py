@@ -60,6 +60,7 @@ from flexmeasures.data.queries.generic_assets import (
     descendants_cte,
 )
 from flexmeasures.data.services.automation_status import (
+    STATUS_RUNS_REFUSED,
     note_dispatch_failed,
     note_dispatch_queued,
     note_run_executed_and_commit,
@@ -5285,6 +5286,9 @@ def get_upstream_warnings(
     Each of these upstream automations is warned about if:
 
     - it is inactive ('inactive'), so the runs waiting for it go ahead without its results;
+    - its runs are refused, as its status says ('runs-refused'), for instance because the user it runs as is inactive,
+      so the runs waiting for it are skipped until its runs can start, unless the dependency allows for failure;
+      the message gives the reason its status gives;
     - its latest scheduled run did not succeed ('latest-run-failed'), so the runs waiting for it are skipped until it succeeds,
       unless the dependency allows for failure; only the scheduled runs of its current revision count, as those are what scheduled runs wait for
       (see `_get_latest_waited_for_run`), so a failed run on demand is not warned about;
@@ -5310,6 +5314,22 @@ def get_upstream_warnings(
         if not upstream.active:
             problem = "inactive"
             message = f"{label} is inactive, so this automation's runs go ahead without its results."
+        elif upstream.status == STATUS_RUNS_REFUSED and not (
+            dependency.allow_failure and last_succeeded_at is not None
+        ):
+            problem = "runs-refused"
+            # The reason comes from the upstream automation's status, so the warning and the status cannot disagree.
+            reason = (upstream.status_message or "").strip()
+            if reason and reason[-1] not in ".!?":
+                reason += "."
+            message = (
+                f"The runs of {label} are refused{': ' + reason if reason else '.'}"
+            )
+            message += (
+                " Until they can start, the runs of this automation go ahead without its results."
+                if dependency.allow_failure
+                else " Until they can start, the runs of this automation are skipped."
+            )
         elif (
             latest_run is not None
             and latest_run.execution_state != "succeeded"
