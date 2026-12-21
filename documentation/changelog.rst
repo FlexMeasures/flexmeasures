@@ -10,12 +10,14 @@ v1.3.0 | January xx, 2027
 New features
 -------------
 * A schedule whose devices react to deviations first refreshes the near term of the forecasts of the site's inflexible devices with the latest measurements, holding the measured level and fading it into the forecast on record within the hour, whatever recorded that forecast, on the sensors of the site's own organisation, so that a schedule triggered again starts from where the site is [see `PR #2960 <https://www.github.com/FlexMeasures/flexmeasures/pull/2960>`_]
+* The asset, sensor and organisation pages show the details a connector (or plugin) keeps under a namespace of its own, such as ``s2``, as a table of their own, for each namespace listed in the new ``FLEXMEASURES_ATTRIBUTE_NAMESPACES`` setting, and show lists and other mappings as JSON [see `PR #3048 <https://www.github.com/FlexMeasures/flexmeasures/pull/3048>`_]
 
 Infrastructure / Support
 -------------------------
 
 Bugfixes
 -----------
+* After saving attributes in the attributes editor, the asset, sensor and organisation pages reload, so they show the saved attributes rather than the ones from before [see `PR #3048 <https://www.github.com/FlexMeasures/flexmeasures/pull/3048>`_]
 
 
 v1.2.1 | December xx, 2026
