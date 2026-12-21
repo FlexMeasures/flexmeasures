@@ -68,6 +68,14 @@ def _waits_for(response) -> list[dict]:
     ]
 
 
+def _assert_gives_nothing_away(response, unreadable: Automation):
+    """Check that a response names neither an automation its requester may not read, nor its asset, as a warning about it would."""
+    text = response.get_data(as_text=True)
+    assert "upstream-warnings" not in response.json
+    assert unreadable.name not in text
+    assert unreadable.asset.name not in text
+
+
 def _post(client, battery, sensor, depends_on, cron="0 6 * * *"):
     return client.post(
         url_for("AssetAPI:post_automation", id=battery.id),
@@ -166,6 +174,8 @@ def test_post_automation_refuses_to_wait_for_an_unreadable_automation(
     with app.test_client() as client:
         foreign = _post(client, battery, sensor, [{"automation": foreign_id}])
         unknown = _post(client, battery, sensor, [{"automation": unknown_id}])
+    # The access check comes before any warning is built, though this automation never ran, so no warning gives it away.
+    _assert_gives_nothing_away(foreign, upstream["foreign"])
     assert foreign.status_code == unknown.status_code == 422, foreign.json
     assert foreign.get_data(as_text=True).replace(
         str(foreign_id), "<id>"
@@ -312,6 +322,7 @@ def test_patch_automation_refuses_to_wait_for_an_unreadable_automation(
             ),
             json={"depends-on": [{"automation": upstream["foreign"].id}]},
         )
+    _assert_gives_nothing_away(response, upstream["foreign"])
     assert response.status_code == 422, response.json
     fresh_db.session.expire_all()
     assert fresh_db.session.get(Automation, upstream["own"].id).dependencies == []
