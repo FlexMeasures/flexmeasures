@@ -1650,7 +1650,7 @@ requires-dist = [
     { name = "rq-dashboard", specifier = ">=0.8.7" },
     { name = "rq-win", specifier = ">=0.4.2" },
     { name = "rq-win", marker = "os_name == 'nt' or os_name == 'win'" },
-    { name = "sentry-sdk", extras = ["flask"], specifier = ">=2.52.0" },
+    { name = "sentry-sdk", extras = ["flask"], specifier = ">=2.52.0,<3" },
     { name = "setuptools", specifier = ">=84.1.0" },
     { name = "sqlalchemy", specifier = ">=2.0" },
     { name = "tabulate", specifier = ">=0.9.0" },

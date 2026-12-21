@@ -14,6 +14,7 @@ Infrastructure / Support
 Bugfixes
 -----------
 * A fresh ``pip install flexmeasures`` can start the app again: it failed with ``No module named 'six'``, which we used without declaring it, since python-dateutil 4 no longer brings it in [see `PR #3064 <https://www.github.com/FlexMeasures/flexmeasures/pull/3064>`_]
+* With ``SENTRY_DSN`` set, FlexMeasures failed to start when pip installed sentry-sdk 3, which no longer accepts ``send_default_pii``; FlexMeasures 1.1.5 requires sentry-sdk below 3, and the 1.1.x line will not support sentry-sdk 3: for that, upgrade to v1.3.0 (see issue #3062 on GitHub)
 
 
 v1.1.4 | December 14, 2026
