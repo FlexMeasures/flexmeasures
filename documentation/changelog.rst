@@ -7,6 +7,11 @@ FlexMeasures Changelog
 v1.0.4 | December 14, 2026
 ============================
 
+.. warning:: FlexMeasures v1.0.3 and earlier do not keep pandas below 3, so a fresh install of one of them on Python 3.11 or newer now gets pandas 3, which they do not support:
+             for instance, a schedule with a flex-config field given as time segments fails.
+             Upgrade to v1.0.4 or later, or install ``pandas<3`` along with them.
+             Separately, with ``SENTRY_DSN`` set, all 1.0.x and 1.1.x releases (v1.0.4 and v1.1.4 too) fail to start if pip installs sentry-sdk 3: install ``sentry-sdk<3`` along with them (see issue #3062 on GitHub).
+
 Infrastructure / Support
 -------------------------
 * The ``latest`` tag of the FlexMeasures Docker image always points to the newest release, also when a patch release for an older version is published at the same time [see `PR #2895 <https://www.github.com/FlexMeasures/flexmeasures/pull/2895>`_]
