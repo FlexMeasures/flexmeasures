@@ -424,7 +424,11 @@ def add_finished_jobs(
                 "status": "finished",
             },
         )
-        queue.finished_job_registry.add(job, ttl=3600)
+        # As RQ does when a job ends: the registry is ordered by when jobs ended (plus their result TTL)
+        queue.connection.zadd(
+            queue.finished_job_registry.key,
+            {job.id: int(ended_at.timestamp()) + 3600},
+        )
 
 
 def stats_rows(output: str, queue_name: str) -> list[list[str]]:
@@ -483,6 +487,22 @@ def test_jobs_stats_reports_a_burst_apart_from_the_utilisation(app, clean_job_re
     averages, snapshot = stats_rows(result.output, "forecasting")
     assert averages == ["forecasting", "0.0000", "—", "—", "—", "—"]
     assert snapshot == ["forecasting", "1", "0", "0.00"]
+
+
+def test_jobs_stats_averages_over_the_whole_window(app, clean_job_redis):
+    """The average waiting time covers all jobs that finished within the window, not just the most recent ones, such as those of a burst that was just cleared."""
+    from flexmeasures.cli.jobs import fm_jobs
+
+    with app.app_context():
+        ingestion = app.queues["ingestion"]
+        # 300 jobs over the last 50 minutes waited 1 s each, then a burst of 100 jobs in the last minute waited 9 s each
+        add_finished_jobs(ingestion, 300, waiting_time=1, service_time=2, span=50 * 60)
+        add_finished_jobs(ingestion, 100, waiting_time=9, service_time=2, span=60)
+
+    result = app.test_cli_runner().invoke(fm_jobs, ["stats", "--window", "60"])
+    assert result.exit_code == 0, result.output
+    averages, _ = stats_rows(result.output, "ingestion")
+    assert averages[2] == f"{(300 * 1 + 100 * 9) / 400:.2f}"
 
 
 def test_jobs_stats_says_when_no_worker_serves_queued_jobs(app, clean_job_redis):

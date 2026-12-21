@@ -645,14 +645,15 @@ def _estimate_arrival_rate_all_registries(
 
 
 def _estimate_waiting_and_service_times(
-    queue: Queue, cutoff: datetime, max_jobs: int = 200
+    queue: Queue, cutoff: datetime
 ) -> tuple[float, float] | tuple[None, None]:
     """
     Estimate the average waiting time and the average service time (seconds) using recently finished jobs.
 
     A job's waiting time runs from when it was enqueued until a worker started it,
     and its service time from then until it ended.
-    Uses finished_job_registry and processes newest → oldest.
+    Uses finished_job_registry and processes newest → oldest, up to the cutoff,
+    so that the averages cover the whole look-back window, like the arrival rate.
     Returns (None, None) if no job finished since the cutoff.
     """
     reg = queue.finished_job_registry
@@ -696,9 +697,6 @@ def _estimate_waiting_and_service_times(
         service_times.append(service_time)
         if enqueued_ts is not None and enqueued_ts <= started_ts:
             waiting_times.append((started_ts - enqueued_ts).total_seconds())
-
-        if len(service_times) >= max_jobs:
-            break
 
     if not service_times:
         return None, None
