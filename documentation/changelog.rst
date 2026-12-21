@@ -4,6 +4,15 @@ FlexMeasures Changelog
 **********************
 
 
+v1.0.5 | December xx, 2026
+============================
+
+Bugfixes
+-----------
+* A fresh ``pip install flexmeasures`` can start the app again: it failed with ``No module named 'six'``, which we used without declaring it, since python-dateutil 4 no longer brings it in [see `PR #3064 <https://www.github.com/FlexMeasures/flexmeasures/pull/3064>`_]
+
+
+
 v1.0.4 | December 14, 2026
 ============================
 
