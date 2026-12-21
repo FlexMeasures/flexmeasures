@@ -40,10 +40,11 @@ jobs:
       - name: Create the app from the built wheel in a fresh environment, before publishing
         # pip resolves the dependencies afresh, as `pip install flexmeasures` will, rather than taking them from uv.lock as our other jobs do.
         # So a dependency we import but do not declare fails here, rather than for the first person who installs this release.
+        # The version check catches a wheel that did not get its version from the release tag (PyPI would take a .dev version too).
         run: |
           python -m venv "$RUNNER_TEMP/fresh-venv"
           "$RUNNER_TEMP/fresh-venv/bin/pip" install --no-cache-dir dist/*.whl
-          "$RUNNER_TEMP/fresh-venv/bin/python" ci/check_installed_app.py
+          "$RUNNER_TEMP/fresh-venv/bin/python" ci/check_installed_app.py "${GITHUB_REF_NAME#v}"
 
       - name: Upload distributions
         uses: actions/upload-artifact@v4
