@@ -28,7 +28,7 @@ First, we'll create a new CSV file with solar forecasts (kW, see the setup for s
 
 .. code-block:: bash
 
-    $ TOMORROW=$(date --date="next day" '+%Y-%m-%d')
+    $ TOMORROW=$(TZ=Europe/Amsterdam date --date="next day" '+%Y-%m-%d')
     $ echo "Hour,Price
     $ ${TOMORROW}T00:00:00,0
     $ ${TOMORROW}T01:00:00,0

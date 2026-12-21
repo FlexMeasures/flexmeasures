@@ -22,6 +22,13 @@
              data-bs-target="#editUserModal"
              title="Edit user details">Edit</a>
         </div>
+        <div>
+          <button type="button"
+             class="btn btn-sm btn-responsive btn-info nav-button"
+             data-bs-toggle="modal"
+             data-bs-target="#notificationsModal"
+             title="Choose which organisations' automation failures this user wants to be notified about.">Notifications</button>
+        </div>
         {% endif %}
 
         {% if can_reset_password %}
@@ -191,6 +198,17 @@
     </div>
   </div>
 </div>
+
+{% if can_edit_user_details %}
+{% set notifications_user = user %}
+{% set own_page = user.id == current_user.id %}
+{% include "users/notifications_modal.html" %}
+
+<script type="module">
+  import { initNotificationSubscriptions } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
+  document.addEventListener("DOMContentLoaded", initNotificationSubscriptions);
+</script>
+{% endif %}
 {% endif %}
 
 <script>

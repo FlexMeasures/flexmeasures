@@ -469,16 +469,8 @@ For the data, note the following:
                               </tr>
                           </table>
                           {% if sensor.attributes %}
-                              <h5 style="margin-top: 20px;">Attributes</h5>
-
-                              <table class="table fm-table">
-                                  {% for name, value in sensor.attributes.items() %}
-                                  <tr>
-                                      <th>{{ name }}</th>
-                                      <td>{{ value }}</td>
-                                  </tr>
-                                  {% endfor %}
-                              </table>
+                              {% from "_macros.html" import render_attributes %}
+                              {{ render_attributes(sensor.attributes, heading="Attributes", hide_ids=False) }}
                           {% endif %}
                           {% if feeding_automations %}
                               <h5 style="margin-top: 20px;">

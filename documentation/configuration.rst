@@ -189,6 +189,19 @@ Available values:
 Default: ``"spectre"``
 
 
+.. _attribute-namespaces-config:
+
+FLEXMEASURES_ATTRIBUTE_NAMESPACES
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The attribute keys under which connectors (and plugins) keep their own details, such as ``["s2"]`` for a connector that keeps its details under ``s2``.
+On the asset, sensor and organisation pages, an attribute whose key is listed here and whose value is a mapping is shown as a table of its own, headed by its key.
+Every other attribute shares the first table, and one whose value is a mapping (such as ``status_specs``) is shown there as one row of JSON.
+List the namespaces that the connectors you run write. See :ref:`attribute_namespaces`.
+
+Default: ``[]``
+
+
 FLEXMEASURES_ROOT_VIEW
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -440,6 +453,9 @@ Solver options passed to the scheduling solver, overriding the defaults FlexMeas
 
 HiGHS writes its log straight to the console, bypassing FlexMeasures' logging, so FlexMeasures switches it off (``output_flag``) unless ``LOGGING_LEVEL`` is ``DEBUG``.
 Set ``output_flag`` here to override that either way.
+
+Within a job, HiGHS stops before the job times out (see ``FLEXMEASURES_JOB_TIMEOUT``), leaving 10% of the timeout (at least 10 seconds) for the rest of the job, and returns the best schedule it found by then.
+A ``time_limit`` set here applies only where it is shorter.
 
 Under ``appsi_highs`` (and Pyomo's other appsi solvers), FlexMeasures likewise shows the solver's output on stdout without passing it through its log handlers,
 because Pyomo captures that output and log handlers writing to the console would feed it back into the capture, which can hang a worker.
@@ -773,6 +789,14 @@ Allows users to make authenticated requests. If true, injects the Access-Control
 .. note::  This option cannot be used in conjunction with a “*” origin.
 
 Default: ``True``
+
+CORS_EXPOSE_HEADERS
+^^^^^^^^^^^^^^^^^^^
+
+Response headers which JavaScript on an allowed cross-origin (see ``CORS_ORIGINS``) may read.
+FlexMeasures exposes the ``ETag`` of an asset's or sensor's attributes, which a client sends back in ``If-Match`` when it updates them.
+
+Default: ``["ETag"]``
 
 
 .. _force_https:

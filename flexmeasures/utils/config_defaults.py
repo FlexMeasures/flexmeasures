@@ -124,6 +124,8 @@ class Config(object):
     # this can be a dict with all possible options as value per regex, see https://flask-cors.readthedocs.io/en/latest/configuration.html
     CORS_RESOURCES: dict | list | str = [r"/api/*"]
     CORS_SUPPORTS_CREDENTIALS: bool = True
+    # Response headers that JavaScript on an allowed cross-origin may read: the ETag of an asset's or sensor's attributes, for If-Match on PATCH
+    CORS_EXPOSE_HEADERS: list[str] | str = ["ETag"]
 
     MAPBOX_ACCESS_TOKEN: str | None = None
 
@@ -181,6 +183,9 @@ class Config(object):
     FLEXMEASURES_MENU_LOGO_PATH: str = ""
     FLEXMEASURES_EXTRA_CSS_PATH: str = ""
     FLEXMEASURES_JSONEDITOR_THEME: str = "spectre"
+    FLEXMEASURES_ATTRIBUTE_NAMESPACES: list[str] = (
+        []
+    )  # attribute keys the UI shows as tables of their own, such as ["s2"]
     FLEXMEASURES_ROOT_VIEW: str | list[str | tuple[str, list[str]]] = []
     FLEXMEASURES_MENU_LISTED_VIEWS: list[str | tuple[str, list[str]]] = [
         "dashboard",
@@ -281,7 +286,7 @@ class Config(object):
     )
     FLEXMEASURES_API_SUNSET_DATE: str | None = None  # e.g. 2023-05-01
     FLEXMEASURES_API_SUNSET_LINK: str | None = (
-        None  # e.g. https://flexmeasures.readthedocs.io/en/latest/api/introduction.html#deprecation-and-sunset
+        None  # e.g. https://flexmeasures.readthedocs.io/latest/api/introduction.html#deprecation-and-sunset
     )
     FLEXMEASURES_DEPRECATION_AND_SUNSET: dict = dict()
 

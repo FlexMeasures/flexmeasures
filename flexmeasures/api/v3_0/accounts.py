@@ -14,11 +14,7 @@ from flexmeasures.auth.policy import (
     FlexMeasuresPlatform,
 )
 from flexmeasures.auth.decorators import permission_required_for_context
-from flexmeasures.data.models.annotations import (
-    Annotation,
-    AnnotationConflict,
-    get_or_create_annotation,
-)
+from flexmeasures.data.models.annotations import Annotation, get_or_create_annotation
 from flexmeasures.data.models.audit_log import AuditLog, truncate_string
 from flexmeasures.data.models.user import Account, AccountRole, Plan, User
 from flexmeasures.data.models.generic_assets import GenericAsset
@@ -27,10 +23,8 @@ from flexmeasures.data.services.accounts import (
     get_accounts,
     get_audit_log_records,
 )
-from flexmeasures.api.common.responses import (
-    conflicting_annotation,
-    unprocessable_entity,
-)
+from flexmeasures.api.common.responses import unprocessable_entity
+from flexmeasures.api.common.utils.api_utils import refuse_annotation_end_change
 from flexmeasures.api.common.schemas.users import AccountIdField
 from flexmeasures.data.schemas.account import (
     AccountSchema,
@@ -601,8 +595,12 @@ class AccountAPI(FlaskView):
             This endpoint creates a new :ref:`annotation <annotations>` on an account.
 
             Posting an annotation that already exists (same content, start, prior, type and source) returns it with status 200.
-            With a prior, a different end updates the end of the existing annotation,
-            unless it is also linked to other sensors, assets or organisations: then the request is refused with status 409.
+            With a prior, a different end changes the end of the existing annotation, if this server allows overwriting data (FLEXMEASURES_ALLOW_DATA_OVERWRITE).
+            Otherwise, the request is refused with status 409.
+            Without a prior, a different end creates a separate annotation.
+            An annotation is one event, shared by every organisation, asset and sensor it is linked to, so its new end shows on all of them.
+            Changing its end therefore needs permission to annotate each of them; otherwise, the request is refused with status 403 and nothing changes.
+            To keep separate events apart, give them a distinct content, for example by including the asset name.
 
           security:
             - ApiKeyAuth: []
@@ -638,10 +636,12 @@ class AccountAPI(FlaskView):
         """
 
         # Use get_or_create to handle duplicates gracefully
-        try:
-            annotation, is_new = get_or_create_annotation(annotation, annotated=account)
-        except AnnotationConflict as exc:
-            return conflicting_annotation(str(exc))
+        annotation, is_new = get_or_create_annotation(annotation)
+        if not is_new:
+            refusal = refuse_annotation_end_change(annotation, annotated=account)
+            if refusal is not None:
+                db.session.rollback()
+                return refusal
 
         # Link annotation to account
         if annotation not in account.annotations:

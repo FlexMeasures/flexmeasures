@@ -14,6 +14,7 @@ from flexmeasures.data.models.planning import (
     FlowCommitment,
     StockCommitment,
 )
+from flexmeasures.data.models.planning.exceptions import SolverTimeLimitException
 from flexmeasures.data.models.planning.utils import (
     solver_output_kept_off_our_log_handlers,
 )
@@ -852,6 +853,11 @@ def device_scheduler(  # noqa C901
             for c in model.c:
                 model.commitment_big_m[c] = float(Mc[c])
 
+        # A second solve (under the loose Mc) gets only what is left of the job's time, too (see solver_time_limit).
+        time_limit = solver_options(solver_name).get("time_limit")
+        if time_limit is not None:
+            solver.options["time_limit"] = time_limit
+
         # load_solutions=False to avoid a RuntimeError exception in appsi solvers when solving an infeasible problem.
         with solver_output_kept_off_our_log_handlers(solver):
             results = solver.solve(model, load_solutions=False)
@@ -859,6 +865,10 @@ def device_scheduler(  # noqa C901
         # Load the results only if a feasible solution has been found.
         if len(results.solution) > 0:
             model.solutions.load_from(results)
+        elif str(results.solver.termination_condition) == "maxTimeLimit":
+            raise SolverTimeLimitException(
+                f"{solver_name} reached its time limit before it found any feasible schedule."
+            )
 
         return (
             results.solver.termination_condition,

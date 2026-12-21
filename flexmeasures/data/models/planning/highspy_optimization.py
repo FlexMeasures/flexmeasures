@@ -34,6 +34,7 @@ from flexmeasures.data.models.planning import (
     FlowCommitment,
     StockCommitment,
 )
+from flexmeasures.data.models.planning.exceptions import SolverTimeLimitException
 from flexmeasures.data.models.planning.scheduling_problem import (
     aggregate_commodity_costs,
     aggregate_subcommitment_costs,
@@ -62,15 +63,30 @@ class _SolverInformation:
         self.status = status
 
 
+class _ProblemInformation:
+    """Mimics the ``problem`` entry of a Pyomo ``SolverResults`` object: the bounds on the objective (costs) of a minimisation."""
+
+    def __init__(self, lower_bound: float | None, upper_bound: float | None):
+        self.lower_bound = lower_bound
+        self.upper_bound = upper_bound
+
+
 class HighspySolverResults:
     """Small stand-in for Pyomo's ``SolverResults``.
 
-    Callers only consume ``results.solver.termination_condition`` (a string containing "optimal"/"infeasible")
-    and ``results.solver.status``.
+    Callers only consume ``results.solver.termination_condition`` (a string containing "optimal"/"infeasible"),
+    ``results.solver.status`` and, for a schedule cut short by a time limit, ``results.problem``'s bounds.
     """
 
-    def __init__(self, termination_condition: str, status: str):
+    def __init__(
+        self,
+        termination_condition: str,
+        status: str,
+        lower_bound: float | None = None,
+        upper_bound: float | None = None,
+    ):
         self.solver = _SolverInformation(termination_condition, status)
+        self.problem = _ProblemInformation(lower_bound, upper_bound)
 
 
 class _IndexedVarView:
@@ -676,6 +692,10 @@ def device_scheduler_highspy(  # noqa C901
                 h.changeCoeff(down_row, col_csign + c, float(new_Mc[c]))
                 h.changeRowBounds(down_row, -infinity, float(new_Mc[c]))
 
+        # A second solve (under the loose Mc) gets only what is left of the job's time, too (see solver_time_limit).
+        time_limit = solver_options("highspy").get("time_limit")
+        if time_limit is not None:
+            h.setOptionValue("time_limit", time_limit)
         h.run()
 
         status = h.getModelStatus()
@@ -687,12 +707,30 @@ def device_scheduler_highspy(  # noqa C901
             highspy.HighsModelStatus.kTimeLimit: "maxTimeLimit",
             highspy.HighsModelStatus.kIterationLimit: "maxIterations",
         }.get(status, str(status))
+        solution = h.getSolution()
+        info = h.getInfo()
         results = HighspySolverResults(
             termination_condition,
             "ok" if status == highspy.HighsModelStatus.kOptimal else "warning",
+            # bounds on the costs: an optimal schedule meets both; short of that, only a MIP solve with a schedule has a lower bound
+            lower_bound=(
+                info.objective_function_value
+                if status == highspy.HighsModelStatus.kOptimal
+                else (
+                    info.mip_dual_bound
+                    if len(integer_cols) > 0 and solution.value_valid
+                    else None
+                )
+            ),
+            upper_bound=(
+                info.objective_function_value if solution.value_valid else None
+            ),
         )
 
-        solution = h.getSolution()
+        if status == highspy.HighsModelStatus.kTimeLimit and not solution.value_valid:
+            raise SolverTimeLimitException(
+                "HiGHS reached its time limit before it found any feasible schedule."
+            )
         if solution.value_valid:
             col_value = np.asarray(solution.col_value)
         else:

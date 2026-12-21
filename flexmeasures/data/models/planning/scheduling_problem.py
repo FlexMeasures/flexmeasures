@@ -34,6 +34,7 @@ from flexmeasures.data.models.planning import (
     StockCommitment,
 )
 from flexmeasures.data.models.planning.utils import initialize_df, initialize_series
+from flexmeasures.utils.job_utils import solver_time_limit
 
 infinity = float("inf")
 
@@ -76,13 +77,34 @@ def validate_highs_options(options: dict) -> None:
         )
 
 
+def time_limit_warning(results) -> str:
+    """The warning for a schedule the solver cut short at its time limit, saying how far from optimal it may be, where the solver says so.
+
+    Reads the bounds on the costs from ``results.problem`` (Pyomo's ``SolverResults``, or the ``highspy`` backend's stand-in).
+    """
+    warning = "The solver reached its time limit, so the schedule is the best one it found in time, which it did not prove optimal"
+    try:
+        lower = float(results.problem.lower_bound)
+        upper = float(results.problem.upper_bound)
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return warning + "."
+    if not (np.isfinite(lower) and np.isfinite(upper)):
+        return warning + "."
+    gap = max(upper - lower, 0.0)
+    return (
+        warning
+        + f": its costs ({upper:.6g}) may be up to {gap:.6g} above the best possible."
+    )
+
+
 def solver_options(solver_name: str) -> dict:
     """The solver options to apply, for the given solver.
 
     HiGHS (whether reached through Pyomo as ``appsi_highs`` or directly as ``highspy`` -- both match on "highs")
     gets a tight-tolerance profile,
     so the two backends cannot disagree on tolerances and silently produce different schedules.
-    Operator-configured options are applied last, so they win.
+    Operator-configured options are applied last, so they win,
+    except that within a job, HiGHS stops before the job times out (see :func:`~flexmeasures.utils.job_utils.solver_time_limit`), whatever time limit is configured.
     """
     is_highs = "highs" in solver_name.lower()
 
@@ -105,6 +127,15 @@ def solver_options(solver_name: str) -> dict:
     if configured_options and is_highs:
         validate_highs_options(configured_options)
     profile.update(configured_options)
+    if is_highs:
+        time_limit = solver_time_limit()
+        if time_limit is not None:
+            configured_limit = profile.get("time_limit")
+            profile["time_limit"] = (
+                time_limit
+                if configured_limit is None
+                else min(float(configured_limit), time_limit)
+            )
     return profile
 
 

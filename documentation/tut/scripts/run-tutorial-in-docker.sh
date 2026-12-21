@@ -12,7 +12,8 @@ TOY_VARS=$(docker exec -i "$CONTAINER_NAME" flexmeasures add toy-account --kind 
 eval "$TOY_VARS"
 
 echo "[TUTORIAL-RUNNER] loading prices..."
-TOMORROW=$(date --date="next day" '+%Y-%m-%d')
+# Tomorrow in Amsterdam, as in the +01:00 offsets below and in tutorials 4 and 5, so all tutorials agree on the date, whatever the timezone of the machine running them.
+TOMORROW=$(TZ=Europe/Amsterdam date --date="next day" '+%Y-%m-%d')
 echo "Hour,Price
 ${TOMORROW}T00:00:00,10
 ${TOMORROW}T01:00:00,11

@@ -25,6 +25,7 @@ def register_at(app: Flask):
         SensorAPI,
     )
     from flexmeasures.api.ui.session import LegacyV3SessionAPI, SessionAPI
+    from flexmeasures.api.ui.users import UserNotificationsAPI
     from flexmeasures.api.ui.scheduling import AssetSchedulingAPI
 
     SensorAPI.register(app, route_prefix=UI_API_PREFIX)
@@ -32,6 +33,7 @@ def register_at(app: Flask):
     AssetSchedulingAPI.register(app, route_prefix=UI_API_PREFIX)
 
     SessionAPI.register(app, route_prefix=UI_API_PREFIX)
+    UserNotificationsAPI.register(app, route_prefix=UI_API_PREFIX)
 
     LegacyDevSensorAPI.register(app, route_prefix=LEGACY_DEV_API_PREFIX)
     LegacyDevAssetAPI.register(app, route_prefix=LEGACY_DEV_API_PREFIX)
