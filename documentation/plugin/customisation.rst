@@ -462,6 +462,10 @@ A few things to note:
   which lets its automations set ``max-job-retries`` (see :ref:`automation_retry_settings`).
   Leave it out (it is off by default) for a generator that does more than return results, such as one that sends a command to a device,
   as running it again could send that command twice.
+- ``safe_to_requeue=True`` declares that a run of this type can be queued again after queueing it failed,
+  which lets its automations set ``max-dispatch-attempts`` and ``dispatch-retry-delay`` (see :ref:`automation_retry_settings`).
+  A handler that leaves queueing to FlexMeasures, as this one does, can declare that, as each run's job gets an ID derived from the run, so a second attempt queues it only if the first one did not.
+  Leave it out (it is off by default) for a handler that overrides ``run`` to queue its jobs in a way of its own, as a second attempt could queue the same work twice.
 
 The generator's results are recorded under a data source, whose type is ``__data_generator_base__`` and whose version is the generator class's ``__version__``.
 The version is stored when the automation is created, and runs only go ahead while the installed generator has that same version.

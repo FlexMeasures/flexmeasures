@@ -778,19 +778,32 @@ def test_a_plugin_run_that_failed_to_be_queued_is_queued_once(
     assert len(fresh_db.session.scalars(select(TimedBelief)).all()) == 1
 
 
-def test_a_type_that_queues_its_own_jobs_is_not_dispatched_again(app, ingestion_plugin):
-    """FlexMeasures cannot tell which jobs such a handler queued, so a second attempt could queue them twice."""
+def test_only_a_type_declared_safe_to_requeue_is_dispatched_again(
+    app, ingestion_plugin
+):
+    """A handler may queue its jobs in a way of its own, which FlexMeasures cannot tell apart from its own, so a plugin's type says whether a second attempt is safe.
+
+    So a handler overriding ``run``, to log, say, keeps dispatch retries as long as it declares them safe.
+    """
     from flexmeasures.data.services.automations import types_retrying_dispatch
 
-    class OwnQueueingHandler(AutomationHandler):
+    class LoggingHandler(AutomationHandler):
         def run(self, automation, automation_run=None, scheduled_at=None):
-            raise NotImplementedError
+            return super().run(automation, automation_run, scheduled_at)
 
-    assert "mock-ingestion" in types_retrying_dispatch()
-    app.automation_handlers["mock-ingestion"] = OwnQueueingHandler(
-        "mock-ingestion", "Own queueing", generator_class=MockIngestionGenerator
+    assert {"forecasting", "scheduling", "reporting", "mock-ingestion"} <= set(
+        types_retrying_dispatch()
     )
+    handler = app.automation_handlers["mock-ingestion"]
+    app.automation_handlers["mock-ingestion"] = replace(handler, safe_to_requeue=False)
     assert "mock-ingestion" not in types_retrying_dispatch()
+    app.automation_handlers["mock-ingestion"] = LoggingHandler(
+        "mock-ingestion",
+        "Logging",
+        generator_class=MockIngestionGenerator,
+        safe_to_requeue=True,
+    )
+    assert "mock-ingestion" in types_retrying_dispatch()
 
 
 @pytest.mark.parametrize("edited", ["after queueing", "before dispatching"])

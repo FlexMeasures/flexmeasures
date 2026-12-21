@@ -230,15 +230,14 @@ def types_retrying_dispatch() -> list[str]:
     """The automation types whose runs are dispatched again after a failed dispatch.
 
     Their jobs carry IDs derived from the run, so a retry recognises the ones an earlier attempt queued.
-    That goes for the built-in types and for each installed plugin's types,
-    except a type whose handler queues its jobs in a way of its own, as a retry could then queue the same work twice.
+    That goes for the built-in types, and for each installed plugin's type whose handler declares it (see `AutomationHandler.safe_to_requeue`).
     """
-    from flexmeasures.data.automations import AutomationHandler, get_automation_types
+    from flexmeasures.data.automations import get_automation_types
 
     return [
         type_id
         for type_id, handler in get_automation_types().items()
-        if type(handler).run is AutomationHandler.run
+        if handler.safe_to_requeue
     ]
 
 
@@ -4261,7 +4260,7 @@ def validate_retry_settings(automation_type: str, settings: dict[str, Any]) -> N
         if name in DISPATCH_RETRY_SETTINGS:
             if automation_type not in types_retrying_dispatch():
                 refused[name.replace("_", "-")] = [
-                    f"A run of the {automation_type} automation type is not queued again, as its plugin is not installed or queues its jobs in a way of its own, so its automations cannot set this."
+                    f"A run of the {automation_type} automation type is not queued again, as its plugin is not installed or does not declare its runs safe to queue again, so its automations cannot set this."
                 ]
         elif not retries_failed_jobs(automation_type):
             refused[name.replace("_", "-")] = [

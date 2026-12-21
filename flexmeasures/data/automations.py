@@ -43,6 +43,11 @@ class AutomationHandler:
     which lets its automations retry failed jobs (see ``max-job-retries``).
     A job that only fetches data and records it is safe to run again, as its results are saved all together or not at all.
     A job that acts on the outside world, such as by sending a command to a device, may not be, so this is off by default.
+
+    Set ``safe_to_requeue`` if a run of this type can be queued again after queueing it failed,
+    which lets its automations retry that (see ``max-dispatch-attempts``).
+    The handler's own ``run`` queues the run's job under an ID derived from the run, so a second attempt queues it only if the first one did not.
+    A handler that overrides ``run`` to queue its jobs in a way of its own may queue the same work twice, so this is off by default.
     """
 
     type_id: str
@@ -51,6 +56,7 @@ class AutomationHandler:
     queue: str = "ingestion"
     result_noun: str = "result"
     safe_to_retry: bool = False
+    safe_to_requeue: bool = False
 
     def _generator_from_source(
         self, source, check_permissions: bool, config_given: bool
@@ -357,6 +363,7 @@ def initialize_automation_handlers(app):
             queue="forecasting",
             result_noun="forecast",
             safe_to_retry=True,
+            safe_to_requeue=True,
         ),
         "scheduling": AutomationHandler(
             "scheduling",
@@ -364,6 +371,7 @@ def initialize_automation_handlers(app):
             queue="scheduling",
             result_noun="schedule",
             safe_to_retry=True,
+            safe_to_requeue=True,
         ),
         "reporting": AutomationHandler(
             "reporting",
@@ -371,6 +379,7 @@ def initialize_automation_handlers(app):
             queue="reporting",
             result_noun="report",
             safe_to_retry=True,
+            safe_to_requeue=True,
         ),
     }
 
