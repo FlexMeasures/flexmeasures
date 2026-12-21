@@ -1,6 +1,5 @@
 from operator import itemgetter
 import re
-import six
 
 from flask import current_app, request
 from flask_classful import FlaskView, route
@@ -60,7 +59,7 @@ def quickref_directive(content):
     """Adapted from sphinxcontrib/autohttp/flask_base.py:quickref_directive."""
     rcomp = re.compile(r"^\s*.. :quickref:\s*(?P<quick>.*)$")
 
-    if isinstance(content, six.string_types):
+    if isinstance(content, str):
         content = content.splitlines()
     if content is None:
         return ""
