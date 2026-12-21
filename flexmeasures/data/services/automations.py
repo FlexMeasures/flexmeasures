@@ -5291,8 +5291,8 @@ def get_upstream_warnings(
         ):
             problem = "latest-run-failed"
             message = (
-                f"The latest run of {label} {_describe_unsuccessful_run(latest_run)},"
-                " so this automation's runs that wait for it are skipped until it succeeds."
+                f"The latest run of {label} {_describe_unsuccessful_run(latest_run)}."
+                " Until it succeeds, the runs of this automation are skipped."
             )
         elif last_succeeded_at is None:
             problem = "never-succeeded"

@@ -1147,8 +1147,8 @@ def test_upstream_warnings_for_upstream_automations_that_did_not_run(
         (
             False,
             "latest-run-failed",
-            "The latest run of Snap meter readings (automation {id}) failed,"
-            " so this automation's runs that wait for it are skipped until it succeeds.",
+            "The latest run of Snap meter readings (automation {id}) failed."
+            " Until it succeeds, the runs of this automation are skipped.",
         ),
         (
             True,
