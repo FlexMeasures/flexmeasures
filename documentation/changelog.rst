@@ -11,6 +11,7 @@ Bugfixes
 -----------
 * A fresh ``pip install flexmeasures`` can start the app again: it failed with ``No module named 'six'``, which we used without declaring it, since python-dateutil 4 no longer brings it in [see `PR #3064 <https://www.github.com/FlexMeasures/flexmeasures/pull/3064>`_]
 * With ``SENTRY_DSN`` set, FlexMeasures failed to start when pip installed sentry-sdk 3, which no longer accepts ``send_default_pii``; FlexMeasures 1.0.5 requires sentry-sdk below 3, and the 1.0.x line will not support sentry-sdk 3: for that, upgrade to v1.3.0 (see issue #3062 on GitHub)
+* On Python 3.11 and newer, a fresh ``pip install flexmeasures`` failed to start the app with ``'week' is an invalid keyword argument``, as Flask-Security-Too 5.9 cannot read our default ``SECURITY_TWO_FACTOR_LOGIN_VALIDITY`` of ``"1 week"``; FlexMeasures 1.0.5 requires Flask-Security-Too below 5.9, and v1.1.0 and later work with 5.9
 
 
 

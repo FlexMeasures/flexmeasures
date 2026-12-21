@@ -1366,7 +1366,7 @@ requires-dist = [
     { name = "flask-mail", specifier = ">=0.10.0" },
     { name = "flask-marshmallow", specifier = ">=1.4.0" },
     { name = "flask-migrate", specifier = ">=4.1.0" },
-    { name = "flask-security-too", extras = ["fsqla", "mfa"], specifier = ">=5.0" },
+    { name = "flask-security-too", extras = ["fsqla", "mfa"], specifier = ">=5.0,<5.9" },
     { name = "flask-sqlalchemy", specifier = ">=2.5.2" },
     { name = "flask-sslify", specifier = ">=0.1.5" },
     { name = "flask-swagger-ui", specifier = ">=5.21.0" },
