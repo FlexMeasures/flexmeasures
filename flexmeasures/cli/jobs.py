@@ -441,100 +441,130 @@ def _run_automation_chain(
     "--window",
     default=60,
     show_default=True,
-    help="Look-back window (minutes) to estimate per-queue arrival rates.",
+    help="Look-back window (minutes) to estimate per-queue arrival rates, waiting times and service times.",
 )
 def stats(window: int):
     """
     Show estimated live statistics of the queueing system.
 
     Jobs are treated as customers in a multi-server queueing system.
-    This is a snapshot-based, Little’s-law estimate that ignores variability.
+    The averages are estimated from the recent jobs over a look-back window, using Little's law, and ignore variability.
+    The jobs queued right now are shown apart from them, as a snapshot:
+    a short burst of queued jobs says little about the average load, which is what decides whether more workers are needed.
     Future improvements may incorporate distributions and variability corrections for arrival and service rates.
     For example:
     - using Krämer/Langenbach-Belz to better estimate waiting times.
     - using Erlang-C to give a risk-averse overestimate of waiting times.
 
     \b
-    Stats overall:
-    -   ρ = average capacity requirement (consider scaling up the number of workers when close to or higher than 100%)
-    -   L = average number of jobs in the system (being serviced or in queue); i.e. workers required for zero waiting
+    Stats overall (averages over the window):
+    -   ρ = utilisation, i.e. the share of the workers' time spent servicing jobs (consider scaling up the number of workers when close to or higher than 100%)
+    -   L = average number of jobs in the system (being serviced or waiting in queue)
     -   m = total number of available workers (capacity to do work)
 
     \b
-    Stats per queue:
-    -   W = average time until job is finished
-    -   Ws = average time spent being serviced
-    -   Wq = average time spent waiting in queue
-    -   Ls = average number of jobs being worked on at any given time
-    -   Lq = current queue length
-    -   λ = arrival rate (estimated from enqueue timestamps over the most recent window)
+    Stats per queue (averages over the window):
+    -   λ = arrival rate (estimated from enqueue timestamps)
+    -   Wq = average time spent waiting in queue (measured on recently finished jobs)
+    -   Ws = average time spent being serviced (measured on recently finished jobs)
+    -   W = average time until a job is finished (Wq + Ws)
+    -   Ls = average number of jobs being worked on at any given time, i.e. busy workers (λ·Ws)
 
-    Uses Little's-law to compute the average waiting times for each queue:
+    \b
+    Stats per queue (snapshot, now):
+    -   m = number of available workers listening to the queue
+    -   queued = number of jobs waiting in the queue right now
+    -   clear = estimated time for these workers to work through the jobs queued right now (queued·Ws/m), ignoring new arrivals and other queues
 
-        W = L / λ
+    Overall, ρ and L follow from the averages per queue:
+
+        ρ = Σ Ls / m
+
+        L = Σ λ·W
 
     """
     click.echo(
-        f"Estimating arrival rates using a {window}-minute historical window from the recent jobs on all queues & registries...  Use --help to read more."
+        f"Estimating averages using a {window}-minute historical window from the recent jobs on all queues & registries...  Use --help to read more."
     )
 
     now = server_now()
     cutoff = now - timedelta(minutes=window)
 
+    workers = Worker.all(connection=app.redis_connection)
+    m_total = len(workers)
+
     # FlexMeasures makes all queues available under app.queues
+    Ls_i = []
     L_i = []
-    rows = []
+    average_rows = []
+    snapshot_rows = []
     for queue_name, rq_queue in app.queues.items():
-        # Lq = current queue length
-        Lq = rq_queue.count
+        # Snapshot: jobs waiting in the queue right now, and the workers listening to it
+        queued_now = rq_queue.count
+        m_queue = sum(1 for worker in workers if queue_name in worker.queue_names())
 
         # λ = jobs per second
         lambda_rate = _estimate_arrival_rate_all_registries(rq_queue, cutoff, window)
+        # Average times spent waiting in queue and being serviced
+        Wq, Ws = _estimate_waiting_and_service_times(rq_queue, cutoff)
 
-        if lambda_rate <= 0:
-            click.echo(f"{queue_name}: no recent arrivals → cannot estimate timings.")
-            rows.append([queue_name, "—", "—", "—", "—", "—", "—"])
-            continue
+        if lambda_rate > 0 and Wq is not None and Ws is not None:
+            # Total time spent in system (waiting and being serviced)
+            W = Wq + Ws
+            # Ls = average jobs being worked on at any given time
+            Ls = lambda_rate * Ws
+            Ls_i.append(Ls)
+            L_i.append(lambda_rate * W)
+            average_rows.append(
+                [
+                    queue_name,
+                    f"{lambda_rate:.4f}",
+                    f"{Wq:.2f}",
+                    f"{Ws:.2f}",
+                    f"{W:.2f}",
+                    f"{Ls:.2f}",
+                ]
+            )
+        else:
+            reason = (
+                "no recent arrivals"
+                if lambda_rate <= 0
+                else "no recently finished jobs"
+            )
+            click.echo(f"{queue_name}: {reason} → cannot estimate timings.")
+            average_rows.append([queue_name, f"{lambda_rate:.4f}", "—", "—", "—", "—"])
 
-        # Waiting time in queue
-        Wq = Lq / lambda_rate
-        # Time spent being serviced
-        Ws = _estimate_service_time(rq_queue, cutoff)
-        # Total time spent in system (waiting and being serviced)
-        W = Wq + Ws if Ws > 0 else Wq
-
-        # Ls = average jobs being worked on at any given time
-        Ls = lambda_rate * Ws
-        L_i.append(Lq + Ls)
-
-        rows.append(
-            [
-                queue_name,
-                f"{lambda_rate:.4f}",
-                Lq,
-                f"{Ls:.2f}",
-                f"{Wq:.2f}",
-                f"{Ws:.2f}",
-                f"{W:.2f}",
-            ]
-        )
+        if queued_now == 0:
+            clear = f"{0:.2f}"
+        elif m_queue == 0:
+            clear = "no workers"
+        elif Ws is None:
+            clear = "—"
+        else:
+            clear = f"{queued_now * Ws / m_queue:.2f}"
+        snapshot_rows.append([queue_name, str(m_queue), str(queued_now), clear])
 
     # Overall metrics (not per queue)
-    # Total number of workers
-    m_total = len(Worker.all(connection=app.redis_connection))
-    # Required workers
+    # Busy workers, on average
+    Ls_total = sum(Ls_i)
+    # Jobs in the system, on average
     L_total = sum(L_i)
-    # Capacity requirements
-    rho_system = L_total / m_total if m_total > 0 else float("inf")
+    # Utilisation
+    rho_system = Ls_total / m_total if m_total > 0 else float("inf")
 
-    headers = [
+    average_headers = [
         "Queue",
         "λ (/s)\narrivals",
-        "Lq\nqueue",
-        "Ls\nservice",
         "Wq (s)\nwaiting",
         "Ws (s)\nservicing",
         "W (s)\ntotal",
+        "Ls\nbusy workers",
+    ]
+    snapshot_headers = [
+        "Queue",
+        "m\nworkers",
+        "queued\njobs",
+        "clear (s)\nestimate",
     ]
 
     click.secho(
@@ -545,7 +575,27 @@ def stats(window: int):
             else MsgStyle.WARN if rho_system < 0.95 else MsgStyle.ERROR
         ),
     )
-    click.echo(tabulate(rows, headers=headers, tablefmt="simple"))
+    click.echo(f"Averages over the last {window} minutes:\n")
+    # Keep the numbers as formatted above, aligned to the right
+    click.echo(
+        tabulate(
+            average_rows,
+            headers=average_headers,
+            tablefmt="simple",
+            disable_numparse=True,
+            colalign=("left",) + ("right",) * (len(average_headers) - 1),
+        )
+    )
+    click.echo(f"\nSnapshot at {now.isoformat(timespec='seconds')}:\n")
+    click.echo(
+        tabulate(
+            snapshot_rows,
+            headers=snapshot_headers,
+            tablefmt="simple",
+            disable_numparse=True,
+            colalign=("left",) + ("right",) * (len(snapshot_headers) - 1),
+        )
+    )
     click.echo("\n")
 
 
@@ -594,29 +644,34 @@ def _estimate_arrival_rate_all_registries(
     return recent / float(window * 60)
 
 
-def _estimate_service_time(
+def _estimate_waiting_and_service_times(
     queue: Queue, cutoff: datetime, max_jobs: int = 200
-) -> float:
+) -> tuple[float, float] | tuple[None, None]:
     """
-    Estimate average service time (seconds) using recently finished jobs.
+    Estimate the average waiting time and the average service time (seconds) using recently finished jobs.
 
+    A job's waiting time runs from when it was enqueued until a worker started it,
+    and its service time from then until it ended.
     Uses finished_job_registry and processes newest → oldest.
+    Returns (None, None) if no job finished since the cutoff.
     """
     reg = queue.finished_job_registry
     conn = queue.connection
 
-    durations = []
+    waiting_times = []
+    service_times = []
 
     try:
         job_ids = reg.get_job_ids()
     except Exception:
-        return 0.0
+        return None, None
 
     for job_id in reversed(job_ids):
         raw = conn.hgetall(f"rq:job:{job_id}")
         if not raw:
             continue
 
+        enqueued = raw.get(b"enqueued_at")
         started = raw.get(b"started_at")
         ended = raw.get(b"ended_at")
 
@@ -626,23 +681,31 @@ def _estimate_service_time(
         try:
             started_ts = datetime.fromisoformat(started.decode("utf-8"))
             ended_ts = datetime.fromisoformat(ended.decode("utf-8"))
+            enqueued_ts = (
+                datetime.fromisoformat(enqueued.decode("utf-8")) if enqueued else None
+            )
         except Exception:
             continue
 
         if ended_ts < cutoff:
             break
 
-        duration = (ended_ts - started_ts).total_seconds()
-        if duration >= 0:
-            durations.append(duration)
+        service_time = (ended_ts - started_ts).total_seconds()
+        if service_time < 0:
+            continue
+        service_times.append(service_time)
+        if enqueued_ts is not None and enqueued_ts <= started_ts:
+            waiting_times.append((started_ts - enqueued_ts).total_seconds())
 
-        if len(durations) >= max_jobs:
+        if len(service_times) >= max_jobs:
             break
 
-    if not durations:
-        return 0.0
+    if not service_times:
+        return None, None
 
-    return sum(durations) / len(durations)
+    Ws = sum(service_times) / len(service_times)
+    Wq = sum(waiting_times) / len(waiting_times) if waiting_times else 0.0
+    return Wq, Ws
 
 
 @fm_jobs.command("run-job")

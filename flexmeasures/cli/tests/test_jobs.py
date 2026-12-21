@@ -396,6 +396,111 @@ def test_abandoned_scheduling_job_cleanup_uses_exception_handler(app, clean_job_
         assert job.id not in registry
 
 
+def add_finished_jobs(
+    queue,
+    n: int,
+    waiting_time: float,
+    service_time: float,
+    span: float,
+) -> None:
+    """Add n jobs to the queue's finished registry, spread over the last span seconds, each with the given waiting and service times."""
+    from datetime import timedelta
+
+    from rq.utils import now, utcformat
+
+    end = now()
+    for i in range(n):
+        job = queue.enqueue(sum, [1, 2])
+        queue.remove(job)
+        ended_at = end - timedelta(seconds=span * i / n)
+        started_at = ended_at - timedelta(seconds=service_time)
+        enqueued_at = started_at - timedelta(seconds=waiting_time)
+        queue.connection.hset(
+            f"rq:job:{job.id}",
+            mapping={
+                "enqueued_at": utcformat(enqueued_at),
+                "started_at": utcformat(started_at),
+                "ended_at": utcformat(ended_at),
+                "status": "finished",
+            },
+        )
+        queue.finished_job_registry.add(job, ttl=3600)
+
+
+def stats_rows(output: str, queue_name: str) -> list[list[str]]:
+    """Return the rows of a queue in the tables printed by `flexmeasures jobs stats`: first its averages, then its snapshot."""
+    rows = [line.split() for line in output.splitlines()]
+    return [row for row in rows if row and row[0] == queue_name]
+
+
+def test_jobs_stats_reports_a_burst_apart_from_the_utilisation(app, clean_job_redis):
+    """A burst of queued jobs shows up as a backlog to clear, but does not count towards the utilisation, nor the average waiting time."""
+    from flexmeasures.cli.jobs import fm_jobs
+
+    n_finished, n_queued = 360, 20
+    waiting_time, service_time = 3, 10
+    with app.app_context():
+        ingestion = app.queues["ingestion"]
+        add_finished_jobs(
+            ingestion, n_finished, waiting_time, service_time, span=50 * 60
+        )
+        for _ in range(n_queued):
+            ingestion.enqueue(sum, [1, 2])
+        # Two workers serve the ingestion queue, one of which also serves all other queues.
+        SimpleWorker([ingestion], connection=ingestion.connection).register_birth()
+        SimpleWorker(
+            list(app.queues.values()), connection=ingestion.connection
+        ).register_birth()
+
+    result = app.test_cli_runner().invoke(fm_jobs, ["stats", "--window", "60"])
+    assert result.exit_code == 0, result.output
+
+    # The queued jobs did arrive within the window, so they count towards the arrival rate.
+    arrival_rate = (n_finished + n_queued) / 3600
+    busy_workers = arrival_rate * service_time
+    utilisation = busy_workers / 2
+    jobs_in_system = arrival_rate * (waiting_time + service_time)
+    assert f"Overall: m=2, L={jobs_in_system:.2f}, ρ={utilisation:.0%}" in result.output
+
+    averages, snapshot = stats_rows(result.output, "ingestion")
+    assert averages == [
+        "ingestion",
+        f"{arrival_rate:.4f}",
+        f"{waiting_time:.2f}",
+        f"{service_time:.2f}",
+        f"{waiting_time + service_time:.2f}",
+        f"{busy_workers:.2f}",
+    ]
+    # Two workers work through the queued jobs in about half the time one would take.
+    assert snapshot == [
+        "ingestion",
+        "2",
+        str(n_queued),
+        f"{n_queued * service_time / 2:.2f}",
+    ]
+
+    # Queues without recent jobs show no averages, and none of their jobs are queued.
+    averages, snapshot = stats_rows(result.output, "forecasting")
+    assert averages == ["forecasting", "0.0000", "—", "—", "—", "—"]
+    assert snapshot == ["forecasting", "1", "0", "0.00"]
+
+
+def test_jobs_stats_says_when_no_worker_serves_queued_jobs(app, clean_job_redis):
+    """Jobs queued on a queue that no worker listens to cannot be cleared."""
+    from flexmeasures.cli.jobs import fm_jobs
+
+    with app.app_context():
+        scheduling = app.queues["scheduling"]
+        add_finished_jobs(scheduling, 10, waiting_time=1, service_time=2, span=60)
+        scheduling.enqueue(sum, [1, 2])
+
+    result = app.test_cli_runner().invoke(fm_jobs, ["stats"])
+    assert result.exit_code == 0, result.output
+    assert "Overall: m=0" in result.output
+    _, snapshot = stats_rows(result.output, "scheduling")
+    assert snapshot == ["scheduling", "0", "1", "no", "workers"]
+
+
 def test_check_source_references(app, db, clean_job_redis, monkeypatch):
     """Waiting jobs referring to a data source that does not exist, or that a database upgrade will merge, are listed; other jobs are not."""
     from datetime import timedelta
