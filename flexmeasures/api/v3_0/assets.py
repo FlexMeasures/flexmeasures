@@ -116,6 +116,13 @@ from flexmeasures.data.schemas.utils import SupportsLegacyFieldAliases
 from flexmeasures.data.services.scheduling import (
     create_sequential_scheduling_job,
     create_simultaneous_scheduling_job,
+    find_scheduler_class,
+)
+from flexmeasures.data.services.forecast_refresh import (
+    FORECAST_REFRESH_KEY,
+    dependency_on_nowcast_job,
+    plan_nowcasts,
+    queue_nowcast_job,
 )
 from flexmeasures.api.common.utils.api_utils import (
     get_accessible_accounts,
@@ -128,6 +135,13 @@ from flexmeasures.api.common.responses import (
     invalid_sender,
     unprocessable_entity,
     request_accepted_for_processing,
+)
+from flexmeasures.api.common.utils.attribute_etags import (
+    check_if_match,
+    etag_header,
+    namespace_response,
+    patch_namespace,
+    requested_namespace,
 )
 from flexmeasures.api.common.rate_limiting import limit_triggers
 from flexmeasures.api.common.schemas.users import AccountIdField
@@ -1113,7 +1127,13 @@ class AssetAPI(FlaskView):
         ---
         get:
           summary: Fetch a given asset.
-          description: This endpoint gets an asset.
+          description: |
+            This endpoint gets an asset.
+
+            Its ETag header changes when the asset changes (anything this endpoint returns, its attributes included).
+            Send it back in an If-Match header when you update the asset, so that you do not overwrite what another client changed meanwhile.
+
+            With the namespace parameter (e.g. ?namespace=s2), only that top-level key of the asset's attributes is returned, with an ETag of its own.
           security:
             - ApiKeyAuth: []
           parameters:
@@ -1122,9 +1142,20 @@ class AssetAPI(FlaskView):
               description: ID of the asset to fetch.
               schema:
                 type: integer
+            - in: query
+              name: namespace
+              required: false
+              description: A top-level key of the asset's attributes, such as s2. With it, the response is only that namespace's contents (or {} if it does not exist yet), and the ETag is of those contents.
+              schema:
+                type: string
           responses:
             200:
               description: PROCESSED
+              headers:
+                ETag:
+                  description: The ETag of the asset, as GET returns it. Send it back in If-Match on PATCH, so that the update is refused (412) if the asset changed meanwhile.
+                  schema:
+                    type: string
               content:
                 application/json:
                   examples:
@@ -1148,7 +1179,13 @@ class AssetAPI(FlaskView):
           tags:
             - Assets
         """
-        return asset_schema.dump(asset), 200
+        namespace, invalid = requested_namespace()
+        if invalid is not None:
+            return invalid
+        if namespace is not None:
+            return namespace_response(asset.attributes, namespace)
+        body = asset_schema.dump(asset)
+        return body, 200, etag_header(body)
 
     @route("/<id>", methods=["PATCH"])
     @use_kwargs(
@@ -1175,6 +1212,12 @@ class AssetAPI(FlaskView):
             - id
 
             The optional `account_id` field is deprecated. If supplied, it must match the asset's current account; it cannot change ownership.
+
+            Send the ETag from GET in an If-Match header to have the update refused (412) if the asset changed since you read it.
+            Attributes are replaced as a whole, so this keeps you from overwriting what another client changed meanwhile.
+
+            With the namespace parameter (e.g. ?namespace=s2), the body holds only that top-level key's new contents, which replace that namespace alone.
+            Clients that each keep to their own namespace then do not get in each other's way.
           security:
             - ApiKeyAuth: []
           parameters:
@@ -1183,6 +1226,18 @@ class AssetAPI(FlaskView):
               description: ID of the asset to update.
               schema:
                 type: integer
+            - in: query
+              name: namespace
+              required: false
+              description: A top-level key of the asset's attributes, such as s2. With it, the request body is that namespace's new contents, which replace only that namespace (the rest of the asset is untouched); If-Match is compared with the namespace's ETag (from GET with the same namespace), so a change elsewhere does not make it stale; and the response is the namespace's new contents with their new ETag.
+              schema:
+                type: string
+            - in: header
+              name: If-Match
+              required: false
+              description: The ETag of the asset, as read with GET. If the asset changed since, the update is refused with 412. Without it, the update is made regardless.
+              schema:
+                type: string
           requestBody:
             content:
               application/json:
@@ -1196,6 +1251,11 @@ class AssetAPI(FlaskView):
           responses:
             200:
               description: PROCESSED
+              headers:
+                ETag:
+                  description: The ETag of the asset, as GET returns it. Send it back in If-Match on PATCH, so that the update is refused (412) if the asset changed meanwhile.
+                  schema:
+                    type: string
               content:
                 application/json:
                   examples:
@@ -1215,15 +1275,38 @@ class AssetAPI(FlaskView):
               description: UNAUTHORIZED
             403:
               description: INVALID_SENDER
+            412:
+              description: PRECONDITION_FAILED (the asset, or with the namespace parameter that namespace, changed since the ETag sent in If-Match)
             422:
               description: UNPROCESSABLE_ENTITY
           tags:
             - Assets
         """
+        namespace, invalid = requested_namespace()
+        if invalid is not None:
+            return invalid
+        if namespace is not None:
+
+            def apply(attributes: dict):
+                namespace_schema = AssetSchema(partial=True)
+                namespace_schema.context = {"asset": db_asset}
+                patch_asset(
+                    db_asset,
+                    namespace_schema.load({"attributes": json.dumps(attributes)}),
+                )
+
+            return patch_namespace(db_asset, "asset", namespace, apply)
+
         # For us to be able to add our own context, we need to validate the data ourselves
         asset_data = request.get_json()
         if not asset_data:
             return unprocessable_entity("No JSON data provided.")
+        if (
+            stale := check_if_match(
+                db_asset, "asset", lambda: AssetSchema().dump(db_asset)
+            )
+        ) is not None:
+            return stale
         if {"flex_context", "flex_model"} & asset_data.keys():
             check_access(db_asset, "edit-flex-config")
 
@@ -1250,7 +1333,8 @@ class AssetAPI(FlaskView):
 
         db.session.add(db_asset)
         db.session.commit()
-        return AssetSchema().dump(db_asset), 200
+        body = AssetSchema().dump(db_asset)
+        return body, 200, etag_header(body)
 
     @route("/<id>", methods=["DELETE"])
     @use_kwargs(
@@ -3275,6 +3359,14 @@ class AssetAPI(FlaskView):
             > (considering previously scheduled sensors as inflexible).
             > To use sequential scheduling, use ``sequential=true`` in the JSON body.
 
+            If a device in the flex-model reacts (``react=true``), FlexMeasures first refreshes the near term of the forecasts of the inflexible devices in the flex-context,
+            fading the level measured over the last minutes into the forecast on record (a nowcast),
+            so that the schedule and its reaction rules start from the latest measurements.
+            This takes place only on sensors of assets in the scheduled asset's tree (the asset, its ancestors and its descendants) that belong to the same organisation,
+            and the response lists, under `forecast-refresh`, which sensors are nowcast, or why not.
+            The result of the scheduling job reports per sensor, under `forecast-refresh`, whether a nowcast was recorded, or why not.
+            [See refreshing forecasts before reacting](https://flexmeasures.readthedocs.io/stable/features/scheduling.html#scheduling-refresh-forecasts).
+
             The length of the schedule can be set explicitly through the 'duration' field.
             Otherwise, it is set by [a config setting](https://flexmeasures.readthedocs.io/stable/configuration.html#flexmeasures-planning-horizon), which defaults to 48 hours.
             If the flex-model contains targets that lie beyond the planning horizon, the length of the schedule is extended to accommodate them.
@@ -3428,6 +3520,23 @@ class AssetAPI(FlaskView):
         else:
             f = create_simultaneous_scheduling_job
         try:
+            nowcast_references, forecast_refresh = plan_nowcasts(
+                asset, find_scheduler_class(asset), scheduler_kwargs
+            )
+            if nowcast_references:
+                nowcast_job = queue_nowcast_job(
+                    asset,
+                    nowcast_references,
+                    start=start_of_schedule,
+                    prior=belief_time,
+                )
+                for entry in forecast_refresh:
+                    if entry["status"] == "pending":
+                        entry["job"] = nowcast_job.id
+                # For a sequential schedule, this is the first device's job, so the nowcasts are made once.
+                scheduler_kwargs["depends_on"] = dependency_on_nowcast_job(nowcast_job)
+                # The same request made earlier may have been answered from the cache, but not with the latest measurements.
+                force_new_job_creation = True
             job = f(
                 asset=asset,
                 enqueue=True,
@@ -3441,11 +3550,14 @@ class AssetAPI(FlaskView):
             return unprocessable_entity(str(err))
 
         # Keep legacy `schedule` key for backward compatibility; prefer `job`.
-        return request_accepted_for_processing(
+        response, status_code = request_accepted_for_processing(
             job.id,
             legacy_key="schedule",
             status_code=200 if use_legacy_job_responses(asset) else 202,
         )
+        if forecast_refresh:
+            response[FORECAST_REFRESH_KEY] = forecast_refresh
+        return response, status_code
 
     @route("/<id>/kpis", methods=["GET"])
     @use_kwargs(

@@ -189,6 +189,19 @@ Available values:
 Default: ``"spectre"``
 
 
+.. _attribute-namespaces-config:
+
+FLEXMEASURES_ATTRIBUTE_NAMESPACES
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The attribute keys under which connectors (and plugins) keep their own details, such as ``["s2"]`` for a connector that keeps its details under ``s2``.
+On the asset, sensor and organisation pages, an attribute whose key is listed here and whose value is a mapping is shown as a table of its own, headed by its key.
+Every other attribute shares the first table, and one whose value is a mapping (such as ``status_specs``) is shown there as one row of JSON.
+List the namespaces that the connectors you run write. See :ref:`attribute_namespaces`.
+
+Default: ``[]``
+
+
 FLEXMEASURES_ROOT_VIEW
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -776,6 +789,14 @@ Allows users to make authenticated requests. If true, injects the Access-Control
 .. note::  This option cannot be used in conjunction with a “*” origin.
 
 Default: ``True``
+
+CORS_EXPOSE_HEADERS
+^^^^^^^^^^^^^^^^^^^
+
+Response headers which JavaScript on an allowed cross-origin (see ``CORS_ORIGINS``) may read.
+FlexMeasures exposes the ``ETag`` of an asset's or sensor's attributes, which a client sends back in ``If-Match`` when it updates them.
+
+Default: ``["ETag"]``
 
 
 .. _force_https:

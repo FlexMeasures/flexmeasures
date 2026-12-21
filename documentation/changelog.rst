@@ -9,6 +9,9 @@ v1.3.0 | January xx, 2027
 
 New features
 -------------
+* A schedule whose devices react to deviations first refreshes the near term of the forecasts of the site's inflexible devices with the latest measurements, holding the measured level and fading it into the forecast on record within the hour, whatever recorded that forecast, on the sensors of the site's own organisation, so that a schedule triggered again starts from where the site is [see `PR #2960 <https://www.github.com/FlexMeasures/flexmeasures/pull/2960>`_]
+* The asset, sensor and organisation pages show the details a connector (or plugin) keeps under a namespace of its own, such as ``s2``, as a table of their own, for each namespace listed in the new ``FLEXMEASURES_ATTRIBUTE_NAMESPACES`` setting, and show lists and other mappings as JSON [see `PR #3048 <https://www.github.com/FlexMeasures/flexmeasures/pull/3048>`_]
+* Clients can update an asset or sensor without overwriting what another client changed meanwhile: ``GET`` and ``PATCH`` on an asset or sensor send an ``ETag``, and ``PATCH`` with that ETag in ``If-Match`` is refused with ``412`` if the asset or sensor changed since (the new setting ``CORS_EXPOSE_HEADERS`` lets JavaScript on allowed cross-origins read that ETag); with ``?namespace=s2``, ``GET`` and ``PATCH`` work on one namespace of the attributes only, with an ETag of its own, so clients that each keep to their own namespace do not get in each other's way; each change to an asset's or sensor's attributes is audited per namespace (top-level key, such as ``attributes.s2``), with its old and new value [see `PR #3053 <https://www.github.com/FlexMeasures/flexmeasures/pull/3053>`_]
 
 Infrastructure / Support
 -------------------------
@@ -17,6 +20,21 @@ Infrastructure / Support
 
 Bugfixes
 -----------
+* After saving attributes in the attributes editor, the asset, sensor and organisation pages reload, so they show the saved attributes rather than the ones from before [see `PR #3048 <https://www.github.com/FlexMeasures/flexmeasures/pull/3048>`_]
+
+
+v1.2.1 | December xx, 2026
+============================
+
+Infrastructure / Support
+-------------------------
+* CI fetches the UI's third-party libraries before running the tests (cached between runs, and checked against their recorded SHA-256 hashes on every run), so the JavaScript tests that draw charts with ECharts run there instead of skipping themselves; one of them, which still left out the charge point chart names, is fixed [see `PR #3046 <https://www.github.com/FlexMeasures/flexmeasures/pull/3046>`_]
+* The toy tutorials and their scripts all take tomorrow's date in Amsterdam, so the release QA workflow no longer fails when started in the hour or two before midnight UTC [see `PR #3039 <https://www.github.com/FlexMeasures/flexmeasures/pull/3039>`_]
+
+Bugfixes
+-----------
+* A fresh ``pip install flexmeasures`` can start the app again: it failed with ``No module named 'six'``, which we used without declaring it, since python-dateutil 4 no longer brings it in [see `PR #3064 <https://www.github.com/FlexMeasures/flexmeasures/pull/3064>`_]
+* Sensor charts show events that reach past the selected period, such as a monthly or yearly tariff viewed over a few days, rather than leaving them out [see `PR #3044 <https://www.github.com/FlexMeasures/flexmeasures/pull/3044>`_]
 
 
 v1.2.0 | December 18, 2026
