@@ -5,6 +5,11 @@ API change log
 
 .. note:: The FlexMeasures API follows its own versioning scheme. This is also reflected in the URL (e.g. `/api/v3_0`), allowing developers to upgrade at their own pace.
 
+v3.0-42 | January xx, 2027
+""""""""""""""""""""""""""""
+
+- ``POST /api/v3_0/assets``, ``PATCH /api/v3_0/assets/<id>``, ``POST /api/v3_0/sensors``, ``PATCH /api/v3_0/sensors/<id>`` and ``PATCH /api/v3_0/accounts/<id>`` refuse ``attributes`` that are not a JSON object (such as a list or a number, also when sent as a JSON string) with a 422, rather than failing with a 500. ``PATCH /api/v3_0/assets/<id>`` also answers a 422 to a body that is not a JSON object [see `PR #3072 <https://www.github.com/FlexMeasures/flexmeasures/pull/3072>`_].
+
 v3.0-41 | January xx, 2027
 """"""""""""""""""""""""""""
 
@@ -24,7 +29,6 @@ v3.0-39 | January xx, 2027
 """"""""""""""""""""""""""""
 
 - ``POST /api/v3_0/assets/<id>/schedules/trigger``: when a device in the (passed or stored) flex-model has ``react`` set, a nowcast job, queued on the scheduling queue and awaited by the scheduling job, first records a nowcast on each inflexible device in the flex-context whose asset lies in the scheduled asset's tree (itself, its ancestors and descendants) and belongs to the same organisation, under a data source of type ``forecaster`` and model ``PersistenceNowcaster``, and the schedule reads it, also through sensor references with source filters. The response then lists the sensors to be nowcast (with the nowcast job) or why not under ``forecast-refresh``, and the scheduling job's result reports per sensor, under ``forecast-refresh``, whether a nowcast was recorded, or why not, also if the nowcast job failed, in which case the schedule is computed on the forecasts on record. Such a trigger always creates a new scheduling job [see `PR #2960 <https://www.github.com/FlexMeasures/flexmeasures/pull/2960>`_].
-- ``POST /api/v3_0/assets``, ``PATCH /api/v3_0/assets/<id>``, ``POST /api/v3_0/sensors``, ``PATCH /api/v3_0/sensors/<id>`` and ``PATCH /api/v3_0/accounts/<id>`` refuse ``attributes`` that are not a JSON object (such as a list or a number, also when sent as a JSON string) with a 422, rather than failing with a 500. ``PATCH /api/v3_0/assets/<id>`` also answers a 422 to a body that is not a JSON object [see `PR #XXXX <https://www.github.com/FlexMeasures/flexmeasures/pull/XXXX>`_].
 
 v3.0-38 | December 18, 2026
 """"""""""""""""""""""""""""
