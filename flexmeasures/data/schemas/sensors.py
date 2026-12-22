@@ -65,7 +65,10 @@ from flexmeasures.utils.unit_utils import (
     is_currency_unit,
     is_energy_unit,
 )
-from flexmeasures.data.schemas.attributes import JSON, validate_special_attributes
+from flexmeasures.data.schemas.attributes import (
+    JSONObject,
+    validate_special_attributes,
+)
 from flexmeasures.data.schemas.times import (
     DurationField,
     AwareDateTimeField,
@@ -256,7 +259,7 @@ class SensorSchemaMixin(Schema):
             description="Obsolete identifier from [<abbr title='Universal Smart Energy Framework'>USEF</abbr>](https://www.usef.energy/).",
         ),
     )
-    attributes = JSON(
+    attributes = JSONObject(
         required=False,
         metadata=dict(
             description=(

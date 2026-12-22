@@ -403,6 +403,7 @@ def test_get_job_status_failed_custom_scheduler_includes_exc_info(
 )
 def test_get_job_status_failed_infeasible_schedule_includes_exc_info(
     app,
+    setup_roles_users,
     add_market_prices,
     add_charging_station_assets,
     keep_scheduling_queue_empty,

@@ -689,6 +689,7 @@ def test_post_invalid_sensor_data(
 )
 def test_post_sensor_data_rejects_unknown_sensor_before_queueing(
     client,
+    setup_roles_users,
     requesting_user,
     monkeypatch,
 ):
