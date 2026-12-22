@@ -9,13 +9,13 @@ from timely_beliefs.sensors.func_store import knowledge_horizons
 from typing import Sequence
 from datetime import timedelta
 
-from flask import current_app
-from redis.exceptions import ConnectionError as RedisConnectionError
+from flask import Response, current_app
+from redis.exceptions import ConnectionError as RedisConnectionError, RedisError
 from werkzeug.exceptions import Forbidden, Unauthorized
 from numpy import array
 from rq import Queue, Worker
 from rq.job import Job
-from sqlalchemy import select
+from sqlalchemy import inspect as sa_inspect, select
 from sqlalchemy.exc import IntegrityError
 
 from flexmeasures.data import db
@@ -33,6 +33,7 @@ from flexmeasures.data.services.automation_copies import (
     SkippedAutomation,
 )
 from flexmeasures.data.models.time_series import Sensor
+from flexmeasures.data.services.job_map import NoRedisConfigured
 from flexmeasures.data.utils import (
     SAVE_TO_DB_SUCCESS,
     SAVE_TO_DB_SUCCESS_BUT_NOTHING_NEW,
@@ -41,7 +42,9 @@ from flexmeasures.data.utils import (
 )
 from flexmeasures.auth.policy import check_access
 from flexmeasures.api.common.responses import (
+    conflicting_annotation,
     invalid_replacement,
+    invalid_sender,
     ResponseTuple,
     request_processed,
     request_accepted_for_processing,
@@ -195,6 +198,23 @@ def process_sensor_data_ingestion(
                 error,
             )
         else:
+            # Index the job under its sensor, so the status page of the sensor's asset lists it.
+            # The job is queued already, so failing to index it only hides it from that page.
+            # Any Redis error counts, also one after the connection check, such as a failing write of the index.
+            try:
+                current_app.job_map.add(
+                    sensor_id,
+                    job.id,
+                    queue="ingestion",
+                    asset_or_sensor_type="sensor",
+                )
+            except (NoRedisConfigured, RedisError) as error:
+                current_app.logger.warning(
+                    "Unable to index ingestion job %s under sensor %s: %r.",
+                    job.id,
+                    sensor_id,
+                    error,
+                )
             return request_accepted_for_processing(
                 job.id,
                 "Sensor data has been accepted for processing.",
@@ -240,6 +260,91 @@ def catch_timed_belief_replacements(error: IntegrityError):
 def handle_belief_replacement_not_allowed(error: BeliefReplacementNotAllowed):
     """Answer a refused replacement with the INVALID_REPLACEMENT response."""
     return invalid_replacement()
+
+
+ANNOTATION_END_CHANGE_NOT_ALLOWED_MESSAGE = (
+    "Changing the end of an existing annotation is not allowed on this server."
+)
+ANNOTATION_END_CHANGE_CONFLICT_REMEDY = (
+    "To give this item its own end, post it with a distinct content, for example including the asset name. "
+    "A host can allow changing ends with FLEXMEASURES_ALLOW_DATA_OVERWRITE."
+)
+ANNOTATION_END_CHANGE_FORBIDDEN_MESSAGE = "The end of this annotation cannot change, as it would also change where you may not annotate."
+ANNOTATION_END_CHANGE_FORBIDDEN_REMEDY = "To give the items you may annotate their own end, post it to them with a distinct content, for example including the asset name."
+
+
+def _items_annotated_with(annotation, except_for) -> list:
+    """List the sensors, assets and accounts the annotation is linked to, except the given one."""
+    items = [
+        *annotation.sensors.all(),
+        *annotation.assets.all(),
+        *annotation.accounts.all(),
+    ]
+    return [
+        item
+        for item in items
+        if not (type(item) is type(except_for) and item.id == except_for.id)
+    ]
+
+
+def _has_access(item, permission: str) -> bool:
+    try:
+        check_access(item, permission)
+    except (Forbidden, Unauthorized):
+        return False
+    return True
+
+
+def _where_also_shown(items: list, suffix: str = "") -> str:
+    """Say where else the annotation is shown, naming only the items the current user can read.
+
+    The others are only mentioned as "elsewhere", without their ids, kinds or count.
+    """
+    names = {Sensor: "sensor", GenericAsset: "asset", Account: "account"}
+    readable = [
+        f"{names[type(item)]} {item.id}" for item in items if _has_access(item, "read")
+    ]
+    if not readable:
+        return f"This annotation is also shown elsewhere{suffix}."
+    places = ", ".join(readable)
+    if len(readable) < len(items):
+        places += ", and elsewhere"
+    return f"This annotation is also shown on {places}{suffix}."
+
+
+def refuse_annotation_end_change(annotation, annotated) -> ResponseTuple | None:
+    """Refuse changing the end of an existing annotation, unless this server and user may change it everywhere it is shown.
+
+    Call this after get_or_create_annotation found an existing annotation, and before committing.
+    With FLEXMEASURES_ALLOW_DATA_OVERWRITE off, any end change is refused with 409.
+    With it on, an end change needs annotate-permission on every sensor, asset and account the annotation is linked to, or it is refused with 403.
+    The caller should roll back the session when a response is returned, so that nothing changes.
+
+    :param annotation:  the existing annotation, with its end possibly set to a new value.
+    :param annotated:   the sensor, asset or account the annotation is being posted to.
+    :returns:           a refusal response, or None if the end did not change or may change.
+    """
+    end_history = sa_inspect(annotation).attrs.end.history
+    if not end_history.has_changes():
+        return None
+    elsewhere = _items_annotated_with(annotation, except_for=annotated)
+    if not current_app.config.get("FLEXMEASURES_ALLOW_DATA_OVERWRITE", False):
+        message = ANNOTATION_END_CHANGE_NOT_ALLOWED_MESSAGE
+        if elsewhere:
+            message += " " + _where_also_shown(elsewhere)
+        message += " " + ANNOTATION_END_CHANGE_CONFLICT_REMEDY
+        return conflicting_annotation(message)
+    blocking = [item for item in elsewhere if not _has_access(item, "annotate")]
+    if blocking:
+        message = " ".join(
+            [
+                ANNOTATION_END_CHANGE_FORBIDDEN_MESSAGE,
+                _where_also_shown(blocking, suffix=", where you may not annotate"),
+                ANNOTATION_END_CHANGE_FORBIDDEN_REMEDY,
+            ]
+        )
+        return invalid_sender(message=message)
+    return None
 
 
 def get_accessible_accounts() -> list[Account]:
@@ -419,17 +524,47 @@ def _replace_sensor_refs(data, sensor_id_map: dict[int, int]):
     return data
 
 
+def _as_sensor_id(value) -> int | None:
+    """A sensor id given as an int or as a string of digits (as SensorIdField accepts it), or None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def _is_sensor_key(key) -> bool:
+    """``sensor``, and keys like the legacy ``consumption-price-sensor`` (as in flexmeasures.auth.loaders)."""
+    normalized_key = str(key).replace("_", "-")
+    return normalized_key == "sensor" or normalized_key.endswith("-sensor")
+
+
+def _is_sensors_key(key) -> bool:
+    """``sensors``, and keys like ``*-sensors`` (as in flexmeasures.auth.loaders)."""
+    normalized_key = str(key).replace("_", "-")
+    return normalized_key == "sensors" or normalized_key.endswith("-sensors")
+
+
 def _replace_sensor_refs_in_dict(data: dict, sensor_id_map: dict[int, int]):
-    """Handle the dict case for :func:`_replace_sensor_refs`."""
+    """Handle the dict case for :func:`_replace_sensor_refs`.
+
+    Sensor ids under ``sensor`` or ``*-sensor`` keys, and in lists under ``sensors`` or ``*-sensors`` keys,
+    are resolved whether they are given as ints or as strings of digits.
+    """
     result: dict = {}
     for key, value in data.items():
-        if key == "sensor" and isinstance(value, int):
-            resolved = _resolve_sensor_id(value, sensor_id_map)
+        sensor_id = _as_sensor_id(value) if _is_sensor_key(key) else None
+        if sensor_id is not None:
+            resolved = _resolve_sensor_id(sensor_id, sensor_id_map)
             if resolved is _REMOVED:
-                # Private external sensor: signal parent to drop this entry.
-                return _REMOVED
+                if key == "sensor":
+                    # Private external sensor: signal parent to drop this entry.
+                    return _REMOVED
+                continue  # e.g. a legacy "consumption-price-sensor" key: drop just this key
             result[key] = resolved
-        elif key == "sensors" and isinstance(value, list):
+        elif _is_sensors_key(key) and isinstance(value, list):
             result[key] = _replace_sensors_list(value, sensor_id_map)
         else:
             processed = _replace_sensor_refs(value, sensor_id_map)
@@ -443,10 +578,11 @@ def _replace_sensors_list(value: list, sensor_id_map: dict[int, int]) -> list:
     """Replace/filter integer IDs in a ``{"sensors": [...]}`` list."""
     new_list = []
     for v in value:
-        if not isinstance(v, int):
+        sensor_id = _as_sensor_id(v)
+        if sensor_id is None:
             new_list.append(v)
             continue
-        resolved = _resolve_sensor_id(v, sensor_id_map)
+        resolved = _resolve_sensor_id(sensor_id, sensor_id_map)
         if resolved is not _REMOVED:
             new_list.append(resolved)
         # else: private external sensor, skip
@@ -483,6 +619,57 @@ def _update_sensor_refs_in_subtree(
     ).all()
     for child in children:
         _update_sensor_refs_in_subtree(child, sensor_id_map)
+
+
+def _check_copied_flex_config_references(
+    asset: GenericAsset,
+    destination_account_id: int | None,
+    copied_sensor_ids: set[int],
+) -> None:
+    """Check the sensors the copied flex-contexts and flex-models refer to, as storing them through the API would (E2).
+
+    Each reference must be to a copied sensor, a sensor in the destination account, or a public sensor
+    (any other reference is refused with a ValueError, as the destination account cannot read it).
+    The copying user needs create-children access (recording data) on output sensors that were not copied,
+    such as a public sensor.
+    """
+    from flexmeasures.auth.loaders import flex_config_sensor_references
+    from flexmeasures.data.services.data_generators import check_sensor_access
+    from flexmeasures.cli import is_running as running_as_cli
+
+    for field in ("flex_context", "flex_model"):
+        all_sensors, output_sensors = flex_config_sensor_references(
+            getattr(asset, field)
+        )
+        for sensor in all_sensors:
+            if sensor.id in copied_sensor_ids:
+                continue
+            sensor_account_id = sensor.generic_asset.account_id
+            if (
+                sensor_account_id is not None
+                and sensor_account_id != destination_account_id
+            ):
+                raise ValueError(
+                    f"The {field.replace('_', '-')} of asset {asset.id} refers to sensor {sensor.id},"
+                    " which the destination account cannot read."
+                )
+        if not running_as_cli():
+            check_sensor_access(
+                input_sensors=[],
+                output_sensors=[
+                    sensor
+                    for sensor in output_sensors
+                    if sensor.id not in copied_sensor_ids
+                ],
+            )
+
+    children = db.session.scalars(
+        select(GenericAsset).filter(GenericAsset.parent_asset_id == asset.id)
+    ).all()
+    for child in children:
+        _check_copied_flex_config_references(
+            child, destination_account_id, copied_sensor_ids
+        )
 
 
 def _copy_asset_subtree(
@@ -600,6 +787,7 @@ def copy_asset(
     asset: GenericAsset,
     account=None,
     parent_asset=None,
+    execution_user_id: int | None = None,
 ) -> AssetCopy:
     """
     Copy an asset subtree to a target account and/or under a target parent asset.
@@ -624,6 +812,10 @@ def copy_asset(
 
     An automation that cannot be copied safely does not fail the copy:
     it is skipped, and reported in the returned `AssetCopy`.
+
+    :param execution_user_id:   The user the copied automations run as (the user making the copy, if made through the API),
+                                whose permissions are checked again before each run. None leaves them without one,
+                                as automations created through the CLI are.
     """
     try:
         asset_schema = AssetSchema()
@@ -662,13 +854,17 @@ def copy_asset(
             asset_schema=asset_schema,
             add_copy_suffix=True,
         )
-        if sensor_id_map:
-            _update_sensor_refs_in_subtree(copied_root, sensor_id_map)
+        # Always remap: references to private sensors outside the copied subtree are dropped, also without copied sensors
+        _update_sensor_refs_in_subtree(copied_root, sensor_id_map)
+        _check_copied_flex_config_references(
+            copied_root, target_account_id, set(sensor_id_map.values())
+        )
 
         skipped_automations = copy_automations(
             asset_id_map=asset_id_map,
             sensor_id_map=sensor_id_map,
             destination_account_id=target_account_id,
+            execution_user_id=execution_user_id,
         )
 
         audit_message = (
@@ -691,3 +887,12 @@ def copy_asset(
     except Exception:
         db.session.rollback()
         raise
+
+
+def json_text_response(json_text: str) -> Response:
+    """Send an already serialized JSON string with the media type application/json.
+
+    Flask sends a str returned from a view as text/html,
+    so a browser opening the URL directly would render markup found in the JSON (for instance in a sensor name).
+    """
+    return current_app.response_class(json_text, mimetype="application/json")

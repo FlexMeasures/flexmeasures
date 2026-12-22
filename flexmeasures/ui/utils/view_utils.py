@@ -19,6 +19,8 @@ from flexmeasures.utils import time_utils
 from flexmeasures.ui import flexmeasures_ui
 from flexmeasures.data.models.user import User, Account
 from flexmeasures.data.models.time_series import Sensor
+from flexmeasures.data.models.generic_assets import GenericAssetType
+from flexmeasures.data.models.charts.chart_types import DEFAULT_SENSOR_CHART_TYPE
 from flexmeasures.ui.utils.chart_defaults import chart_options
 from flexmeasures.ui.utils.color_defaults import get_color_settings
 
@@ -68,7 +70,10 @@ def render_flexmeasures_template(html_filename: str, **variables):
             value = value.replace(" ", "+")
         variables[key] = value
 
-    variables["chart_type"] = session.get("chart_type", "bar_chart")
+    # The sensor page passes the chart type to start with (see initial_chart_type), checked against the chart types it offers.
+    variables.setdefault(
+        "chart_type", session.get("chart_type", DEFAULT_SENSOR_CHART_TYPE)
+    )
 
     variables["page"] = html_filename.split("/")[-1].replace(".html", "")
 
@@ -278,6 +283,7 @@ SVG_ICON_MAPPING = {
     "wind": "/ui/static/icons/mdi/wind-turbine.svg",
     "process": "/ui/static/icons/mdi/factory.svg",
     "heat-storage": "/ui/static/icons/mdi/storage-tank.svg",
+    "feeder": "/ui/static/icons/material-symbols/graph-2.svg",  # a feeder or sub-panel, also inside a house
     # EV infrastructure, which projects name in a variety of ways
     "chargepoint": CHARGER_ICON,
     "ev": CHARGER_ICON,
@@ -343,6 +349,14 @@ def svg_asset_icon_name(asset_type_name: str) -> str:
     if asset_type_name:
         asset_type_name = normalize_asset_type_name(asset_type_name.split(".")[-1])
     return NORMALIZED_SVG_ICON_MAPPING.get(asset_type_name, FALLBACK_SVG_ICON)
+
+
+def asset_type_icons() -> dict[str, str]:
+    """The icon of each asset type, by its name, as the asset listings show them."""
+    return {
+        asset_type.name: svg_asset_icon_name(asset_type.name)
+        for asset_type in db.session.scalars(select(GenericAssetType))
+    }
 
 
 def username(user_id) -> str:

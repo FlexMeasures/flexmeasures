@@ -2,12 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from functools import cached_property
-from datetime import timedelta
+from datetime import datetime, timedelta
 from difflib import get_close_matches
 import numbers
 import pytz
 from pytz.exceptions import UnknownTimeZoneError
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Sequence
 
 if TYPE_CHECKING:
     from flexmeasures.data.models.data_sources import DataSource
@@ -65,7 +65,10 @@ from flexmeasures.utils.unit_utils import (
     is_currency_unit,
     is_energy_unit,
 )
-from flexmeasures.data.schemas.attributes import JSON
+from flexmeasures.data.schemas.attributes import (
+    JSONObject,
+    validate_special_attributes,
+)
 from flexmeasures.data.schemas.times import (
     DurationField,
     AwareDateTimeField,
@@ -256,7 +259,7 @@ class SensorSchemaMixin(Schema):
             description="Obsolete identifier from [<abbr title='Universal Smart Energy Framework'>USEF</abbr>](https://www.usef.energy/).",
         ),
     )
-    attributes = JSON(
+    attributes = JSONObject(
         required=False,
         metadata=dict(
             description=(
@@ -268,7 +271,14 @@ class SensorSchemaMixin(Schema):
                 "which controls whether off-clock datetimes are floored to a "
                 "non-instantaneous sensor's resolution, and `frequency`, which "
                 "rounds incoming instantaneous measurements to a configured "
-                "Pandas frequency."
+                "Pandas frequency. `cell-method` (`sum`, `mean`, `maximum`, "
+                "`minimum` or `point`, after the cell methods of the CF conventions) "
+                "says how each value relates to its interval, which decides how data "
+                "posted at another resolution is resampled: changes over the interval "
+                "(`sum`) are split and summed, levels, flows and prices (`mean`, the "
+                "default) are repeated and averaged, bounds (`maximum`, `minimum`) are "
+                "repeated and aggregated by maximum or minimum, and instants (`point`) "
+                "are repeated and the last value per interval is kept."
             ),
             example='{"consumption_is_positive": true, "floor_datetimes_to_resolution": true}',
         ),
@@ -278,6 +288,13 @@ class SensorSchemaMixin(Schema):
     def validate_unit(self, unit: str, **kwargs):
         if not is_valid_unit(unit):
             raise ValidationError(f"Unit '{unit}' cannot be handled.")
+
+    @validates("attributes")
+    def validate_attributes(self, attributes, **kwargs):
+        """Validate the attributes with a special meaning, such as `cell-method`."""
+        if isinstance(attributes, dict):
+            for key, value in attributes.items():
+                validate_special_attributes(key, value)
 
     @pre_load
     def set_default_timezone(self, data, **kwargs):
@@ -1065,7 +1082,7 @@ class SensorDataFileSchema(SensorDataFileDescriptionSchema):
         belief_time_measured_instantly = fields.pop("belief_time_measured_instantly")
         belief_time = fields.pop("prior", None)
         if belief_time is None and not belief_time_measured_instantly:
-            belief_time = pd.Timestamp.utcnow()
+            belief_time = pd.Timestamp.now("UTC")
 
         errors = {}
         for i, file in enumerate(files):
@@ -1223,6 +1240,15 @@ class SensorReference:
     lower: Any = field(default=None)
     upper: Any = field(default=None)
     snap: dict = field(default_factory=dict)
+    #: Sources whose beliefs take precedence over what the source filters select, for the events they hold a belief about,
+    #: whether or not they pass those filters.
+    #: Not part of the schema, so not something a flex config can say:
+    #: FlexMeasures sets it, so that a schedule reads the nowcasts it recorded right before (see `let_scheduler_read_nowcasts`).
+    #: Only read for inflexible devices (see `get_power_values`).
+    overriding_sources: list[DataSource] | None = field(default=None)
+    #: Only the beliefs of the overriding sources formed at or after this moment take precedence: the nowcasts recorded right before the schedule.
+    #: An earlier nowcast does not, so that it never outweighs a forecast recorded since, on events the latest nowcast leaves out.
+    overriding_beliefs_after: datetime | None = field(default=None)
 
     @property
     def has_bounds(self) -> bool:
@@ -1465,9 +1491,23 @@ class InflexibleDeviceSchema(SensorReferenceSchema):
 
 
 class SensorIdOrReferenceField(fields.Raw):
-    """Field accepting either a sensor ID or a sensor reference, which may filter by source and carry cleaning bounds."""
+    """Field accepting either a sensor ID or a sensor reference, which may filter by source and carry cleaning bounds.
 
-    def __init__(self, *args, **kwargs):
+    :param reference_fields:    The fields of `SensorReferenceSchema` a reference may carry here, by their attribute names.
+                                By default, all of them.
+    :param always_reference:    If True, a bare sensor ID loads as a `SensorReference` too, and the field always dumps a reference,
+                                leaving out the source filters it does not set,
+                                so that a sensor is dumped the same way, however it was given.
+                                By default, a sensor given without source filters and bounds loads as a `Sensor`, and dumps as its ID.
+    """
+
+    def __init__(
+        self,
+        *args,
+        reference_fields: Sequence[str] | None = None,
+        always_reference: bool = False,
+        **kwargs,
+    ):
         metadata = dict(kwargs.pop("metadata", {}))
         metadata.setdefault(
             "oneOf",
@@ -1479,18 +1519,27 @@ class SensorIdOrReferenceField(fields.Raw):
         kwargs["metadata"] = metadata
         super().__init__(*args, **kwargs)
         self.sensor_id_field = SensorIdField()
-        self.sensor_reference_schema = SensorReferenceSchema()
+        self.sensor_reference_schema = SensorReferenceSchema(only=reference_fields)
+        self.always_reference = always_reference
 
     def _deserialize(
         self, value: Any, attr, data, **kwargs
     ) -> Sensor | SensorReference:
         if not isinstance(value, dict):
-            return self.sensor_id_field.deserialize(value, attr, data, **kwargs)
+            sensor = self.sensor_id_field.deserialize(value, attr, data, **kwargs)
+            return SensorReference(sensor=sensor) if self.always_reference else sensor
 
-        sensor_reference = self.sensor_reference_schema.load(value)
+        try:
+            sensor_reference = self.sensor_reference_schema.load(value)
+        except ValidationError as error:
+            # Pass on the messages only: marshmallow would keep the fields that did load as this field's value,
+            # and hand that dict to the validators of this field, which expect a sensor or a sensor reference.
+            raise ValidationError(error.messages) from error
         # A bare sensor is enough unless the reference asks for filtering or cleaning.
-        if SENSOR_REFERENCE_SOURCE_FILTER_KEYS.isdisjoint(value) and not _sets_bounds(
-            value
+        if (
+            not self.always_reference
+            and SENSOR_REFERENCE_SOURCE_FILTER_KEYS.isdisjoint(value)
+            and not _sets_bounds(value)
         ):
             return sensor_reference["sensor"]
         return SensorReference(**sensor_reference)
@@ -1498,6 +1547,15 @@ class SensorIdOrReferenceField(fields.Raw):
     def _serialize(
         self, value: Sensor | SensorReference, attr, obj, **kwargs
     ) -> int | dict[str, Any]:
+        if self.always_reference:
+            if isinstance(value, Sensor):
+                value = SensorReference(sensor=value)
+            # A filter that is not set is left out, so that a reference without filters is dumped as when it was given as a bare ID.
+            return {
+                key: item
+                for key, item in self.sensor_reference_schema.dump(value).items()
+                if item is not None
+            }
         if isinstance(value, SensorReference):
             return self.sensor_reference_schema.dump(value)
         return self.sensor_id_field._serialize(value, attr, obj, **kwargs)

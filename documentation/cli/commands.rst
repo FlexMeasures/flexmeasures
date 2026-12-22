@@ -60,6 +60,7 @@ of which some are referred to in this documentation.
 ``flexmeasures show data-sources``                List available data sources.
 ``flexmeasures show beliefs``                     Plot time series data.
 ``flexmeasures show reporters``                   List available reporters.
+``flexmeasures show report-templates``            List prepared report templates, or print one in full.
 ``flexmeasures show schedulers``                  List available schedulers.
 ``flexmeasures show chart``                       Export charts to PNG or SVG.
 ``flexmeasures show forecasters``                 List available forecasters.
@@ -78,7 +79,7 @@ of which some are referred to in this documentation.
 ``flexmeasures edit resample-data``               Assign a new event resolution to an existing sensor and resample its data accordingly.
 ``flexmeasures edit transfer-parenthood``         (Re)assign parent assets.
 ``flexmeasures edit transfer-ownership``          Transfer the ownership of an asset and its children to a different account.
-``flexmeasures edit automation``                  Edit an automation's name, recurrence, timezone or activation status.
+``flexmeasures edit automation``                  Edit an automation's name, recurrence, timezone, activation status, parameters, data generator or the user it runs as.
 ================================================= =======================================
 
 ``delete`` - Delete data
@@ -107,6 +108,7 @@ of which some are referred to in this documentation.
 ================================================= =======================================
 ``flexmeasures monitor latest-run``               Check if the given task's last successful execution happened less than the allowed time ago.
 ``flexmeasures monitor last-seen``                Check if given users last contact (via a request) happened less than the allowed time ago.
+``flexmeasures monitor automations``              Email a digest of the automation runs that failed since the last check.
 ================================================= =======================================
 
 

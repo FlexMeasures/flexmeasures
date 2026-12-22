@@ -280,6 +280,13 @@ def fallback_schedule_redirect(message: str, location: str) -> ResponseTuple:
     )
 
 
+def precondition_failed(message: str) -> ResponseTuple:
+    return (
+        dict(result="Rejected", status="PRECONDITION_FAILED", message=message),
+        412,
+    )
+
+
 def unprocessable_entity(message: str) -> ResponseTuple:
     return (
         dict(
@@ -431,3 +438,7 @@ def too_many_requests(message: str) -> ResponseTuple:
 def pluralize(usef_role_name: str) -> str:
     """Adding a trailing 's' works well for USEF roles."""
     return "%ss" % usef_role_name
+
+
+def conflicting_annotation(message: str) -> ResponseTuple:
+    return dict(result="Rejected", status="CONFLICT", message=message), 409

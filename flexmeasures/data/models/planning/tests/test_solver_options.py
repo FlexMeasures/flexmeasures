@@ -1,16 +1,21 @@
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
 
+from flexmeasures.data.models.planning.exceptions import SolverTimeLimitException
 from flexmeasures.data.models.planning.linear_optimization import (
     device_scheduler,
     validate_highs_options,
 )
-from flexmeasures.data.models.planning.scheduling_problem import solver_options
+from flexmeasures.data.models.planning.scheduling_problem import (
+    solver_options,
+    time_limit_warning,
+)
 from flexmeasures.data.models.planning.utils import initialize_df
 
 highspy = pytest.importorskip("highspy")
@@ -137,6 +142,7 @@ def solve_a_tiny_schedule():
         ],
     )
     assert results.solver.termination_condition == "optimal"
+    return results
 
 
 def test_highspy_writes_nothing_to_the_console_outside_debug(
@@ -167,3 +173,92 @@ def test_highspy_writes_its_log_to_the_console_when_debugging(
         solve_a_tiny_schedule()
     out, _ = capfd.readouterr()
     assert "Running HiGHS" in out
+
+
+def fake_job(monkeypatch, timeout: int | None, elapsed: float):
+    """Pretend the code runs in an RQ job with the given timeout, started ``elapsed`` seconds ago."""
+    import flexmeasures.utils.job_utils as job_utils
+
+    job = SimpleNamespace(
+        timeout=timeout,
+        started_at=datetime.now(timezone.utc) - timedelta(seconds=elapsed),
+    )
+    monkeypatch.setattr(job_utils, "get_current_job", lambda: job)
+
+
+def test_highs_gets_no_time_limit_outside_a_job(app):
+    with app.app_context():
+        assert "time_limit" not in solver_options("highspy")
+
+
+@pytest.mark.parametrize(
+    "timeout, elapsed, expected",
+    [
+        (180, 30, 132),  # a margin of 10% of the timeout
+        (60, 0, 50),  # a margin of at least 10 seconds
+        (
+            60,
+            55,
+            1,
+        ),  # at least a second, so the solver still returns what it finds first
+    ],
+)
+def test_highs_stops_before_the_job_times_out(
+    app, monkeypatch, timeout, elapsed, expected
+):
+    """A worker kills a job whose solver overruns the job's timeout, so HiGHS must stop in time, leaving a margin for the rest of the job."""
+    fake_job(monkeypatch, timeout, elapsed)
+    with app.app_context():
+        assert solver_options("highspy")["time_limit"] == pytest.approx(expected, abs=1)
+        assert solver_options("appsi_highs")["time_limit"] == pytest.approx(
+            expected, abs=1
+        )
+
+
+@pytest.mark.parametrize("configured, expected", [(600, 132), (60, 60)])
+def test_a_configured_time_limit_holds_only_within_the_job_timeout(
+    app, monkeypatch, configured, expected
+):
+    fake_job(monkeypatch, 180, 30)
+    monkeypatch.setitem(
+        app.config, "FLEXMEASURES_LP_SOLVER_OPTIONS", {"time_limit": configured}
+    )
+    with app.app_context():
+        assert solver_options("highspy")["time_limit"] == pytest.approx(expected, abs=1)
+
+
+@pytest.mark.parametrize("solver", ["highspy", "appsi_highs"])
+def test_running_out_of_time_without_a_schedule_fails_the_job(app, monkeypatch, solver):
+    """Without any feasible schedule at its time limit, the solver must not hand back a schedule of zeros."""
+    monkeypatch.setitem(app.config, "FLEXMEASURES_LP_SOLVER", solver)
+    monkeypatch.setitem(app.config, "FLEXMEASURES_LP_SOLVER_OPTIONS", {"time_limit": 0})
+    with app.app_context(), pytest.raises(SolverTimeLimitException):
+        solve_a_tiny_schedule()
+
+
+@pytest.mark.parametrize("solver", ["highspy", "appsi_highs"])
+def test_both_backends_report_the_bounds_on_the_costs(app, monkeypatch, solver):
+    """The time-limit warning reads how far from optimal a schedule may be from these bounds."""
+    monkeypatch.setitem(app.config, "FLEXMEASURES_LP_SOLVER", solver)
+    with app.app_context():
+        results = solve_a_tiny_schedule()
+    assert float(results.problem.lower_bound) == pytest.approx(
+        float(results.problem.upper_bound)
+    )
+
+
+@pytest.mark.parametrize(
+    "lower, upper, expected",
+    [
+        (-90, -10, "its costs (-10) may be up to 80 above the best possible."),
+        (95, 100.5, "its costs (100.5) may be up to 5.5 above the best possible."),
+        (100, 100, "its costs (100) may be up to 0 above the best possible."),
+        (None, 100, "did not prove optimal."),
+        (float("-inf"), 100, "did not prove optimal."),
+    ],
+)
+def test_the_time_limit_warning_says_how_far_from_optimal(lower, upper, expected):
+    results = SimpleNamespace(
+        problem=SimpleNamespace(lower_bound=lower, upper_bound=upper)
+    )
+    assert time_limit_warning(results).endswith(expected)

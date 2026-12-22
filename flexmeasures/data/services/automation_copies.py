@@ -29,8 +29,10 @@ from flexmeasures.data.schemas.sources import DataSourceIdField
 from flexmeasures.data.services.automations import (
     WINDOW_FIELDS,
     get_forecast_output_sensor,
+    set_automation_dependencies,
     validate_automation_output_scope,
 )
+from flexmeasures.data.services.automation_status import refresh_automation_statuses
 from flexmeasures.data.services.data_sources import get_or_create_source
 
 # The automation types whose output sensors have to sit in the automation's own asset subtree, as `create_automation` requires.
@@ -85,6 +87,7 @@ def copy_automations(
     asset_id_map: dict[int, int],
     sensor_id_map: dict[int, int],
     destination_account_id: int | None,
+    execution_user_id: int | None = None,
 ) -> list[SkippedAutomation]:
     """Copy the automations of a freshly copied asset subtree, leaving each copy inactive.
 
@@ -92,6 +95,8 @@ def copy_automations(
     with its references to sensors inside the subtree pointed at the new sensors.
     A copy keeps its name, type, cron expression and timezone, but starts inactive and with a fresh cursor,
     so that it inherits neither the original's run history nor its queued jobs.
+    A copy waits for the copies of the automations its original waits for, where those were copied, too,
+    and for the very automations its original waits for otherwise.
 
     An automation that cannot be copied safely is skipped rather than failing the asset copy:
     the copied asset, its sensors and the other automations are kept.
@@ -100,6 +105,8 @@ def copy_automations(
     :param asset_id_map:            Mapping of every original asset ID in the copied subtree to its new asset ID.
     :param sensor_id_map:           Mapping of every original sensor ID in the copied subtree to its new sensor ID.
     :param destination_account_id:  The account the copy belongs to, or None if the copy is public.
+    :param execution_user_id:       The user each copy runs as, whose permissions are checked again before each run
+                                    (see `check_execution_access`). Copies made through the API run as the copying user.
     :returns:                       The automations that were skipped, in the order they were considered.
     """
     if not asset_id_map:
@@ -120,14 +127,16 @@ def copy_automations(
     )
 
     skipped: list[SkippedAutomation] = []
+    copies: dict[int, Automation] = {}
     for automation in source_automations:
         try:
             with db.session.begin_nested():
-                _copy_automation(
+                copies[automation.id] = _copy_automation(
                     automation=automation,
                     asset_id_map=asset_id_map,
                     sensor_id_map=sensor_id_map,
                     destination_account_id=destination_account_id,
+                    execution_user_id=execution_user_id,
                 )
         except Exception as e:
             # Whatever an automation's stored data generator does on the way in, it does not take the asset copy with it.
@@ -148,7 +157,35 @@ def copy_automations(
                     reason=str(e),
                 )
             )
+    _copy_dependencies(source_automations, copies)
     return skipped
+
+
+def _copy_dependencies(
+    source_automations: list[Automation], copies: dict[int, Automation]
+) -> None:
+    """Have each copy wait for what its original waits for, pointing at the copies where there are any.
+
+    This happens once all automations were copied, as an automation may wait for one that was copied after it.
+    The copies recur on the schedules of their originals, and a copied set of dependencies cannot form a cycle the originals did not,
+    so the dependencies need no validation beyond what the originals had.
+    """
+    for automation in source_automations:
+        copied_automation = copies.get(automation.id)
+        if copied_automation is None or not automation.dependencies:
+            continue
+        set_automation_dependencies(
+            copied_automation,
+            [
+                {
+                    "upstream": copies.get(dependency.upstream_id, dependency.upstream),
+                    "allow_failure": dependency.allow_failure,
+                }
+                for dependency in automation.dependencies
+            ],
+            origin="asset copy",
+        )
+    db.session.flush()
 
 
 def _copy_automation(
@@ -156,6 +193,7 @@ def _copy_automation(
     asset_id_map: dict[int, int],
     sensor_id_map: dict[int, int],
     destination_account_id: int | None,
+    execution_user_id: int | None = None,
 ) -> Automation:
     """Copy one automation onto the copy of the asset it belongs to.
 
@@ -164,7 +202,7 @@ def _copy_automation(
     if automation.type not in COPYABLE_AUTOMATION_TYPES:
         raise AutomationNotCopyable(
             f"An automation of type '{automation.type}' cannot be copied yet:"
-            " its parameters hold sensor references that a copy cannot point at the copied sensors."
+            " its flex config can hold sensor references that a copy cannot point at the copied sensors."
         )
     data_generator = _load_data_generator(automation)
     remapper = _ReferenceRemapper(
@@ -197,13 +235,22 @@ def _copy_automation(
         timezone=automation.timezone,
         # A copy starts inactive, so that it can be inspected and tested before it runs.
         active=False,
+        # Criticality is inherited: a variation on a critical automation is critical until said otherwise.
+        critical=automation.critical,
+        monitored=automation.monitored,
+        max_dispatch_attempts=automation.max_dispatch_attempts,
+        dispatch_retry_delay=automation.dispatch_retry_delay,
+        max_job_retries=automation.max_job_retries,
+        job_retry_delay=automation.job_retry_delay,
         generator_id=generator.id,
         parameters=parameters,
         # A fresh cursor, so that the copy does not inherit the original's run history.
         cursor=get_initial_cursor(),
+        execution_user_id=execution_user_id,
     )
     db.session.add(copied_automation)
     db.session.flush()
+    refresh_automation_statuses([copied_automation])
     return copied_automation
 
 
@@ -387,7 +434,10 @@ def _account_can_read(
     if owner_account_id == destination_account_id:
         return True
     owner = db.session.get(Account, owner_account_id)
-    return owner is not None and owner.consultancy_account_id == destination_account_id
+    return owner is not None and any(
+        ancestor.id == destination_account_id
+        for ancestor in owner.get_consultancy_ancestors()
+    )
 
 
 def _output_sensors(automation_type: str, parameters: dict) -> list[Sensor]:
@@ -480,11 +530,20 @@ class _ReferenceRemapper:
         :raises AutomationNotCopyable: if a reference can be neither remapped nor safely kept.
         """
         remapped = deepcopy(data)
+        # A field may also be stored under a legacy spelling its schema still accepts,
+        # such as `user_source_ids` for `user-source-ids` in a reporter's input.
+        legacy_keys: dict[str, list[str]] = {}
+        for legacy_key, canonical_key in getattr(
+            schema, "legacy_field_aliases", {}
+        ).items():
+            legacy_keys.setdefault(canonical_key, []).append(legacy_key)
         for field_name, field in schema.fields.items():
             key = field.data_key or field_name
-            if key not in remapped:
-                continue
-            remapped[key] = self._remap_value(remapped[key], field)
+            for stored_key in [key, *legacy_keys.get(key, [])]:
+                if stored_key in remapped:
+                    remapped[stored_key] = self._remap_value(
+                        remapped[stored_key], field
+                    )
         return remapped
 
     def _remap_value(self, value, field: fields.Field):

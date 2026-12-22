@@ -1,4 +1,5 @@
 import re
+from datetime import datetime, timezone
 
 import pytest
 
@@ -7,7 +8,7 @@ from flask_login import current_user
 from sqlalchemy import select
 
 from flexmeasures.data.models.audit_log import AuditLog
-from flexmeasures.data.models.user import AccountRole, Plan
+from flexmeasures.data.models.user import Account, AccountRole, Plan
 from flexmeasures.data.services.users import find_user_by_email
 from flexmeasures.auth.policy import CONSULTANCY_ACCOUNT_ROLE
 from flexmeasures.utils.time_utils import server_now
@@ -35,8 +36,10 @@ def test_account_page(db, client, as_prosumer_user1):
         follow_redirects=True,
     )
     assert account_page.status_code == 200
-    assert str(f"Account: {current_user.account.name}") in str(account_page.data)
-    assert b"All users" in account_page.data
+    assert f"<h3>{current_user.account.name}</h3>" in account_page.data.decode()
+    assert '<div class="fm-subtitle">Organisation</div>' in account_page.data.decode()
+    assert b'<h3 class="fm-listing-title">Users</h3>' in account_page.data
+    assert b'<h3 class="fm-listing-title">Assets</h3>' in account_page.data
     assert str(current_user.username) in str(account_page.data)
 
 
@@ -84,7 +87,9 @@ def test_account_page_lets_admin_change_the_plan(
 ):
     """Admins get a dropdown of the plans they can put the account on."""
     prosumer_account = setup_accounts["Prosumer"]
-    db.session.add(Plan(name="Enterprise"))
+    db.session.add(Plan(name="Enterprise", max_users=1, max_assets=12, max_clients=0))
+    # The UI fixture adds a site admin to the three prosumer users.
+    db.session.add(Plan(name="At user quota", max_users=4))
     db.session.add(Plan(name="Retired plan", legacy=True))
     db.session.commit()
 
@@ -95,6 +100,19 @@ def test_account_page_lets_admin_change_the_plan(
     assert account_page.status_code == 200
     assert b'name="plan_id"' in account_page.data
     assert b"Enterprise" in account_page.data
+    assert (
+        b'data-quota-warning="The selected plan allows at most 1 active user. The organisation has 4.'
+        in account_page.data
+    )
+    # The prosumer serves no clients, so a plan without clients takes nothing away
+    assert b"The selected plan allows no client organisations." not in account_page.data
+    assert b"The selected plan allows at most 4 active users." in account_page.data
+    assert b"The selected plan allows at most 12 assets." not in account_page.data
+    assert (
+        b"FlexMeasures refuses additions or reactivations that would exceed a quota."
+        in account_page.data
+    )
+    assert b'id="plan-quota-warning"' in account_page.data
     # A plan we no longer hand out is not on offer
     assert b"Retired plan" not in account_page.data
 
@@ -173,9 +191,9 @@ def test_accounts_index_create_account_button_visibility(
     account_page = client.get(url_for("AccountCrudUI:index"), follow_redirects=True)
     assert account_page.status_code == 200
     if expect_create_button:
-        assert b"Create account" in account_page.data
+        assert b"Create organisation" in account_page.data
     else:
-        assert b"Create account" not in account_page.data
+        assert b"Create organisation" not in account_page.data
 
 
 def test_accounts_index_role_filter_lists_accessible_roles(db, client, as_admin):
@@ -187,8 +205,8 @@ def test_accounts_index_role_filter_lists_accessible_roles(db, client, as_admin)
     assert b'<option value="">All roles</option>' in account_page.data
     assert b'<option value="Prosumer">Prosumer</option>' in account_page.data
     assert b'<option value="Supplier">Supplier</option>' in account_page.data
-    assert b"role=${encodeURIComponent(selectedRole)}" in account_page.data
-    assert b"table.api().ajax.reload()" in account_page.data
+    assert b'role: $("#accountRoleFilter").val()' in account_page.data
+    assert b"table.ajax.reload()" in account_page.data
 
 
 def test_accounts_index_role_filter_hides_inaccessible_roles(
@@ -233,7 +251,7 @@ def test_create_account_page_shows_default_consultancy_for_non_admin(
     response = client.get(url_for("AccountCrudUI:new"), follow_redirects=True)
 
     assert response.status_code == 200
-    assert b"Consultancy account" in response.data
+    assert b"Consultancy organisation" in response.data
     assert b"Test Consultancy Account" in response.data
     assert b"The new account will be linked as a client account" in response.data
 
@@ -249,7 +267,7 @@ def test_account_page_add_client_account_button_for_consultancy_account(
         follow_redirects=True,
     )
     assert account_page.status_code == 200
-    assert b"Add client account" in account_page.data
+    assert b"Add client organisation" in account_page.data
 
 
 def test_account_page_no_add_client_account_button_for_client_account(
@@ -264,7 +282,7 @@ def test_account_page_no_add_client_account_button_for_client_account(
     )
 
     assert account_page.status_code == 200
-    assert b"Add client account" not in account_page.data
+    assert b"Add client organisation" not in account_page.data
 
 
 def test_account_page_shows_consultancy_account_for_client_account(
@@ -293,8 +311,61 @@ def test_account_page_lists_client_accounts_for_consultancy_account(
     )
 
     assert account_page.status_code == 200
-    assert b"Client accounts" in account_page.data
+    assert b"Client organisations" in account_page.data
     assert b"Test ConsultancyClient Account" in account_page.data
+
+
+@pytest.fixture
+def client_of_client_account(db):
+    """An organisation served by the consultancy's client, so two levels below the consultancy."""
+    client_account = find_user_by_email("test_consultant_client@seita.nl").account
+    client_of_client = Account(
+        name="Test ClientOfClient Account", consultancy_account=client_account
+    )
+    db.session.add(client_of_client)
+    db.session.flush()
+    yield client_of_client
+    db.session.delete(client_of_client)
+    db.session.flush()
+
+
+def _client_organisations_row(account_page) -> str:
+    """The text of the account page's "Client organisations" row (the breadcrumb lists accounts, too)."""
+    row = re.search(
+        r"<td>Client organisations</td>\s*<td>(.*?)</td>",
+        account_page.get_data(as_text=True),
+        re.DOTALL,
+    )
+    assert row is not None
+    return row.group(1)
+
+
+def test_account_page_lists_only_direct_client_accounts(
+    db, client, client_of_client_account, as_consultant
+):
+    """A client's own clients are listed on the client's page, not on the consultancy's page."""
+    consultancy_account_id = find_user_by_email("test_consultant@seita.nl").account.id
+
+    account_page = client.get(
+        url_for("AccountCrudUI:get", account_id=consultancy_account_id),
+        follow_redirects=True,
+    )
+    assert account_page.status_code == 200
+    listed_clients = _client_organisations_row(account_page)
+    assert "Test ConsultancyClient Account" in listed_clients
+    assert "Test ClientOfClient Account" not in listed_clients
+
+    client_account_page = client.get(
+        url_for(
+            "AccountCrudUI:get",
+            account_id=client_of_client_account.consultancy_account_id,
+        ),
+        follow_redirects=True,
+    )
+    assert client_account_page.status_code == 200
+    assert "Test ClientOfClient Account" in _client_organisations_row(
+        client_account_page
+    )
 
 
 def test_account_page_shows_no_client_accounts_for_non_consultancy_account(
@@ -308,7 +379,7 @@ def test_account_page_shows_no_client_accounts_for_non_consultancy_account(
     )
 
     assert account_page.status_code == 200
-    assert b"Client accounts" in account_page.data
+    assert b"Client organisations" in account_page.data
     assert b"None" in account_page.data
 
 
@@ -325,7 +396,7 @@ def test_account_page_no_add_client_account_button_for_non_consultancy_account(
         follow_redirects=True,
     )
     assert account_page.status_code == 200
-    assert b"Add client account" not in account_page.data
+    assert b"Add client organisation" not in account_page.data
 
 
 def test_account_page_add_client_account_button_for_site_admin(db, client, as_admin):
@@ -336,7 +407,7 @@ def test_account_page_add_client_account_button_for_site_admin(db, client, as_ad
         follow_redirects=True,
     )
     assert account_page.status_code == 200
-    assert b"Add client account" in account_page.data
+    assert b"Add client organisation" in account_page.data
 
 
 def test_account_page_account_roles_are_editable_for_site_admin(db, client, as_admin):
@@ -371,12 +442,18 @@ def test_account_audit_log_shows_acting_user_name_and_id(db, client, as_admin):
     )
 
     assert audit_log_page.status_code == 200
-    assert b"Acting User" in audit_log_page.data
-    assert f"{user.username} (Id: {user.id})".encode() in audit_log_page.data
-    assert (
-        f'data-event-datetime="{audit_log.event_datetime.isoformat()}"'.encode()
-        in audit_log_page.data
-    )
+    assert b"<th>By</th>" in audit_log_page.data
+    assert f"{user.username} (ID {user.id})".encode() in audit_log_page.data
+    # The time is stored in UTC without a timezone, and the page gives it with the user's offset.
+    shown = [
+        datetime.fromisoformat(value.decode())
+        for value in re.findall(rb'data-event-datetime="([^"]+)"', audit_log_page.data)
+    ]
+    assert shown and all(time.tzinfo is not None for time in shown)
+    stored = audit_log.event_datetime
+    if stored.tzinfo is None:
+        stored = stored.replace(tzinfo=timezone.utc)
+    assert stored in shown
     assert re.search(
         rb'<span class="audit-log-datetime"[^>]*>[^<\s][^<]*</span>',
         audit_log_page.data,
@@ -451,3 +528,25 @@ def test_account_page_forbidden_for_different_account_user(
         follow_redirects=True,
     )
     assert account_page.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "login_fixture, expect_edit_panel",
+    [
+        ("as_prosumer_user1", False),
+        ("as_prosumer_account_admin", True),
+        ("as_admin", True),
+    ],
+)
+def test_account_page_offers_editing_to_account_admins(
+    db, client, request, login_fixture, expect_edit_panel
+):
+    """Only those who may edit the organisation get the edit panel and the attributes editor."""
+    request.getfixturevalue(login_fixture)
+    account = find_user_by_email("test_prosumer_user@seita.nl").account
+    account_page = client.get(
+        url_for("AccountCrudUI:get", account_id=account.id), follow_redirects=True
+    )
+    assert account_page.status_code == 200
+    assert (b"Edit organisation" in account_page.data) == expect_edit_panel
+    assert (b'id="editaccount"' in account_page.data) == expect_edit_panel

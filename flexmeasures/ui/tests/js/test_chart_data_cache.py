@@ -95,6 +95,22 @@ def test_clip_to_window_keeps_events_overlapping_the_window(assert_js):
         """)
 
 
+def test_records_in_window_keeps_long_events_crossing_the_window(assert_js):
+    """A yearly event that started before the window still belongs in it, next to the one starting inside it.
+
+    The Vega-Lite chart shows the records held for a window straight away, through this function,
+    so dropping the first event here made it vanish from that chart.
+    """
+    assert_js("""
+        import { recordsInWindow } from "/js/chart-data-cache.js";
+        const yearly = (iso) => ({event_start: Date.parse(iso), sensor: {event_resolution: 366 * 86400}});
+        const records = [yearly("2025-01-01T00:00:00Z"), yearly("2026-01-01T00:00:00Z"), yearly("2027-01-01T00:00:00Z")];
+        const kept = recordsInWindow(records, new Date("2026-12-28T00:00:00Z"), new Date("2027-01-04T00:00:00Z"));
+        eq("both events overlapping the window are kept, and only those",
+           kept.map((r) => new Date(r.event_start).toISOString()), ["2026-01-01T00:00:00.000Z", "2027-01-01T00:00:00.000Z"]);
+        """)
+
+
 def test_dedupe_records(assert_js):
     assert_js("""
         import { dedupeRecords } from "/js/chart-data-cache.js";
@@ -127,8 +143,8 @@ def test_build_chart_data_url(assert_js):
         check("the default leaves it to the API",
               !buildChartDataUrl("/x", {start, end, mostRecentBeliefsOnly: true}).includes("most_recent_beliefs_only"));
         check("a chart type asks for only the data that chart draws",
-              buildChartDataUrl("/x", {start, end, chartType: "chart_for_chargepoint_sessions"})
-                  .includes("&chart-type=chart_for_chargepoint_sessions"));
+              buildChartDataUrl("/x", {start, end, chartType: "charge-point-sessions"})
+                  .includes("&chart-type=charge-point-sessions"));
         check("without one, the API returns every sensor's data",
               !buildChartDataUrl("/x", {start, end}).includes("chart-type"));
         """)
@@ -139,12 +155,12 @@ def test_cache_does_not_reuse_records_loaded_for_another_chart_type(assert_js):
     assert_js(FAKE_API + """
         import { createChartDataCache } from "/js/chart-data-cache.js";
         const cache = createChartDataCache();
-        await cache.load("/a", {start: day(10), end: day(17), chartType: "chart_for_multiple_sensors"});
-        await cache.load("/a", {start: day(11), end: day(12), chartType: "chart_for_multiple_sensors"});
+        await cache.load("/a", {start: day(10), end: day(17), chartType: "default"});
+        await cache.load("/a", {start: day(11), end: day(12), chartType: "default"});
         eq("the same chart type is answered from memory", requests.length, 1);
-        await cache.load("/a", {start: day(11), end: day(12), chartType: "chart_for_chargepoint_sessions"});
+        await cache.load("/a", {start: day(11), end: day(12), chartType: "charge-point-sessions"});
         eq("another chart type fetches its own data", requests.length, 2);
-        check("naming that chart type", requests[1].includes("chart-type=chart_for_chargepoint_sessions"), requests[1]);
+        check("naming that chart type", requests[1].includes("chart-type=charge-point-sessions"), requests[1]);
         """)
 
 

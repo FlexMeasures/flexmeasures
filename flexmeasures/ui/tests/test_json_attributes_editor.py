@@ -205,8 +205,8 @@ def test_asset_properties_page_omits_expires_column_without_expiry_metadata(
 # ---------------------------------------------------------------------------
 
 
-def test_account_page_shows_attributes_editor(db, client, as_prosumer_user1):
-    """The account page shows the 'Edit attributes' button for a logged-in user."""
+def test_account_page_shows_attributes_editor(db, client, as_prosumer_account_admin):
+    """The account page shows the 'Edit attributes' button to an account-admin."""
     response = client.get(
         url_for("AccountCrudUI:get", account_id=current_user.account_id),
         follow_redirects=True,
@@ -214,6 +214,19 @@ def test_account_page_shows_attributes_editor(db, client, as_prosumer_user1):
     assert response.status_code == 200
     assert EDITOR_BUTTON_MARKER in response.data
     assert EDITOR_MODAL_MARKER in response.data
+
+
+def test_account_page_hides_attributes_editor_from_members(
+    db, client, as_prosumer_user1
+):
+    """Plain members may not edit their organisation, so they get no attributes editor."""
+    response = client.get(
+        url_for("AccountCrudUI:get", account_id=current_user.account_id),
+        follow_redirects=True,
+    )
+    assert response.status_code == 200
+    assert EDITOR_BUTTON_MARKER not in response.data
+    assert EDITOR_MODAL_MARKER not in response.data
 
 
 def test_account_page_shows_secret_paths_without_values(db, client, as_prosumer_user1):
@@ -235,3 +248,36 @@ def test_account_page_shows_secret_paths_without_values(db, client, as_prosumer_
     finally:
         account.secrets = original_secrets
         db.session.commit()
+
+
+# ---------------------------------------------------------------------------
+# Saving
+# ---------------------------------------------------------------------------
+
+
+def test_saving_attributes_reloads_the_page_to_show_them(app):
+    """After a successful save, the page reloads, so its attribute tables show what was saved.
+
+    The success toast would vanish with the reload, so it waits in session storage,
+    where base.html picks it up on the reloaded page.
+    """
+    with app.test_request_context():
+        macros = app.jinja_env.get_template("_macros.html").module
+        modal = str(
+            macros.json_attributes_editor_modal(
+                api_url="/api/v3_0/assets/1",
+                initial_attributes={"s2": {"node-id": "n"}},
+            )
+        )
+    success_branch = re.search(
+        r"if \(resp\.id !== undefined\) \{([\s\S]*?)\} else \{", modal
+    )
+    assert success_branch is not None
+    success_branch = success_branch.group(1)
+    assert "window.location.reload()" in success_branch
+    assert (
+        'sessionStorage.setItem("flexmeasures-toast-after-redirect"' in success_branch
+    )
+    assert success_branch.index("sessionStorage.setItem") < success_branch.index(
+        "window.location.reload()"
+    )

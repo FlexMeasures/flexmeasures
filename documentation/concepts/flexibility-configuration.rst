@@ -193,6 +193,10 @@ The flex-context
 The ``flex-context`` is independent of the type of flexible device that is optimized, or which scheduler is used.
 With the flexibility context, we aim to describe the system in which the flexible assets operate, such as its physical and contractual limitations.
 For multi-commodity scheduling problems, the flex-context can be defined separately per commodity (e.g. electricity and gas). See :ref:`tut_multi_commodity` for a hands-on example.
+Each of these commodity contexts describes all that applies to the devices of its commodity, including how their constraints are relaxed, and at what breach prices.
+Fields at the top level of a flex-context describe electricity, so when scheduling, they count as part of the electricity context, whose own fields take precedence.
+They keep their meaning there: a top-level consumption price without a production price also serves as the electricity context's production price, as it does at the top level (unlike in a commodity context, see :ref:`commodity_context_defaults`).
+The flex-context stored on an asset is combined with the one passed to the scheduler per commodity in the same way, with the passed fields taking precedence.
 
 A *non-electricity* commodity that defines no energy prices and no capacity (grid-connection) fields in the flex-context (e.g. a heat or steam network without a grid connection) is treated as an internal node:
 its devices must balance each other at every time step, so everything produced into the node is consumed from it within the same time step.
@@ -285,6 +289,12 @@ And if the asset belongs to a larger system (a hierarchy of assets), the schedul
    * - ``soc-maxima-breach-price``
      - |SOC_MAXIMA_BREACH_PRICE.example|
      - .. include:: ../_autodoc/SOC_MAXIMA_BREACH_PRICE.rst
+   * - ``priorities``
+     - |PRIORITIES.example|
+     - .. include:: ../_autodoc/PRIORITIES.rst
+   * - ``soc-delta-breach-price``
+     - |SOC_DELTA_BREACH_PRICE.example|
+     - .. include:: ../_autodoc/SOC_DELTA_BREACH_PRICE.rst
    * - ``consumption-breach-price``
      - |CONSUMPTION_BREACH_PRICE.example|
      - .. include:: ../_autodoc/CONSUMPTION_BREACH_PRICE.rst
@@ -343,6 +353,9 @@ Giving all capacity fields is perfectly valid, too: the directional capacities t
 As a safety net, ``consumption-price`` still defaults to zero if it remains unset after applying the rules above, since the scheduler requires a resolvable consumption price.
 
 .. note:: Setting ``relax-constraints`` to ``False`` on a commodity context that ends up with a smart-defaulted 0 hard capacity can make the schedule infeasible; FlexMeasures logs a warning in that case.
+
+.. note:: These defaults also apply to an electricity context listed in ``commodities``, but not to the fields at the top level of a flex-context, where the production price falls back to the consumption price, and production is limited only by the site capacities given.
+          So when rewriting a flex-context describing only electricity as a list of commodity contexts, also give the electricity context a ``production-price`` (e.g. the same as its ``consumption-price``), to keep allowing the site to produce.
 
 
 .. _flex_models_and_schedulers:
@@ -403,6 +416,9 @@ For more details on the possible formats for field values, see :ref:`variable_qu
    * - ``coupling-coefficient``
      - |COUPLING_COEFFICIENT.example|
      - .. include:: ../_autodoc/COUPLING_COEFFICIENT.rst
+   * - ``priority``
+     - |PRIORITY.example|
+     - .. include:: ../_autodoc/PRIORITY.rst
    * - ``consumption``
      - |CONSUMPTION.example|
      - .. include:: ../_autodoc/CONSUMPTION.rst
@@ -469,6 +485,9 @@ For more details on the possible formats for field values, see :ref:`variable_qu
    * - ``operation-modes``
      - |OPERATION_MODES.example|
      - .. include:: ../_autodoc/OPERATION_MODES.rst
+   * - ``react``
+     - |REACT.example|
+     - .. include:: ../_autodoc/REACT.rst
    * - ``group``
      - |GROUP.example|
      - .. include:: ../_autodoc/GROUP.rst
@@ -493,6 +512,16 @@ For more details on the possible formats for field values, see :ref:`variable_qu
 
 For more details on the possible formats for field values, see :ref:`variable_quantities`.
 
+
+Reaction rules
+^^^^^^^^^^^^^^
+
+A device whose flex-model sets ``react`` to true gets reaction rules with its schedule,
+with which it follows a surprise at the connection locally, within seconds, as far as that pays and the plan allows.
+See :ref:`reaction_rules` for what FlexMeasures serves, and how a controller applies it.
+
+
+.. _intermediate_power_constraints:
 
 Intermediate power constraints
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

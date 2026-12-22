@@ -20,7 +20,7 @@ from flexmeasures.data.schemas.sensors import SensorSchema
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.tests.utils import QueryCounter
 from flexmeasures.utils.time_utils import server_now
-from flexmeasures.utils.unit_utils import is_valid_unit
+from flexmeasures.utils.unit_utils import is_valid_unit, unit_fits
 
 sensor_schema = SensorSchema()
 
@@ -222,6 +222,50 @@ def test_fetch_sensors(
 
             if search_by == "unit":
                 assert response.json[0]["unit"] == search_value
+
+
+@pytest.mark.parametrize(
+    "requesting_user, unit_filter",
+    [
+        ("test_prosumer_user@seita.nl", {"compatible-unit": "kW"}),
+        ("test_prosumer_user@seita.nl", {"unit-dimension": "energy price"}),
+        ("test_supplier_user_4@seita.nl", {"unit-dimension": "temperature"}),
+    ],
+    indirect=["requesting_user"],
+)
+def test_fetch_sensors_in_a_fitting_unit(
+    client, setup_api_test_data, add_battery_assets, requesting_user, unit_filter
+):
+    """Narrowing the sensors to a compatible unit or a unit dimension returns exactly the sensors whose unit fits, from those listed without it."""
+    all_sensors = client.get(url_for("SensorAPI:index")).json
+    response = client.get(url_for("SensorAPI:index"), query_string=unit_filter)
+    assert response.status_code == 200, response.json
+
+    expected = [
+        sensor["id"]
+        for sensor in all_sensors
+        if unit_fits(
+            sensor["unit"],
+            compatible_unit=unit_filter.get("compatible-unit"),
+            dimension=unit_filter.get("unit-dimension"),
+        )
+    ]
+    assert [sensor["id"] for sensor in response.json] == expected
+    assert (
+        0 < len(expected) < len(all_sensors)
+    ), "the filter is meant to leave some sensors out, and keep others"
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_fetch_sensors_refuses_an_unknown_compatible_unit(
+    client, setup_api_test_data, requesting_user
+):
+    response = client.get(
+        url_for("SensorAPI:index"), query_string={"compatible-unit": "not a unit"}
+    )
+    assert response.status_code == 422, response.json
 
 
 @pytest.mark.parametrize(
@@ -589,7 +633,7 @@ def test_upload_csv_file_measured_instantly_with_resampling(
 
 
 @pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
-def test_upload_excel_file(client, requesting_user):
+def test_upload_excel_file(client, setup_api_test_data, requesting_user):
     import openpyxl
 
     auth_token = get_auth_token(client, "test_admin_user@seita.nl", "testtest")
@@ -673,10 +717,13 @@ def test_patch_sensor(client, setup_api_test_data, requesting_user, db):
 
     check_audit_log_event(
         db=db,
-        event=(
-            f"Updated sensor 'some gas sensor': {sensor.id}. Updated fields: Field name: name, Old value: some gas sensor, New value: Changed name; Field name: attributes, "
-            + "Old value: {}, New value: {'test_attribute': 'test_attribute_value'}"
-        ),
+        event=f"Updated sensor 'some gas sensor': {sensor.id}. Updated fields: Field name: name, Old value: some gas sensor, New value: Changed name",
+        user=requesting_user,
+        asset=sensor.generic_asset,
+    )
+    check_audit_log_event(
+        db=db,
+        event=f"Updated sensor 'some gas sensor': {sensor.id}. Updated attributes.test_attribute, From: None, To: test_attribute_value",
         user=requesting_user,
         asset=sensor.generic_asset,
     )
@@ -1084,3 +1131,26 @@ def test_sensor_status_reports_relation_to_the_given_asset(
         other.json["sensors_data"][0]["relation"]
         == f"sensor belongs to asset '{sensor.generic_asset.name}'"
     )
+
+
+@pytest.mark.parametrize("attributes", [[1, 2], 5, "[1, 2]", '"text"'])
+@pytest.mark.parametrize("method", ["post", "patch"])
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_sensor_attributes_must_be_a_json_object(
+    client, setup_api_test_data, requesting_user, db, method, attributes
+):
+    """Attributes that are not a JSON object are refused with a 422 that says so, rather than a 500."""
+    if method == "post":
+        post_data = get_sensor_post_data()
+        post_data["attributes"] = attributes
+        response = client.post(url_for("SensorAPI:post"), json=post_data)
+    else:
+        sensor = db.session.execute(
+            select(Sensor).order_by(Sensor.id).limit(1)
+        ).scalar_one()
+        response = client.patch(
+            url_for("SensorAPI:patch", id=sensor.id), json={"attributes": attributes}
+        )
+    print(f"Response: {response.json}")
+    assert response.status_code == 422
+    assert "Must be a JSON object" in response.json["message"]["json"]["attributes"][0]
