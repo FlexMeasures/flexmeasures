@@ -351,6 +351,15 @@ Just to be clear that the ``db init`` command is needed only at the beginning - 
    $ flexmeasures db upgrade
 
 
+When your branch and ``main`` each added a migration on top of the same one, the migrations have two heads once they are merged,
+and ``flexmeasures db upgrade`` refuses to run.
+The pre-commit hook ``check-migration-graph`` (``ci/check_migration_graph.py``) catches this, and names the heads to merge:
+
+.. code-block:: bash
+
+   $ flexmeasures db merge --message "Merge migration heads" <head> <other head>
+
+
 Get database structure updated
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
