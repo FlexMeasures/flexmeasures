@@ -10,6 +10,10 @@ A user then has one source per type, which the unique constraint on `data_source
 The type is already part of what identifies a source (see `DATA_SOURCE_IDENTITY_EXPRESSIONS`),
 so the unique index over a source's identity still refuses two sources of the same type for one user.
 The constraint is replaced by a plain index, to keep looking up a user's sources fast.
+
+This ends the one-to-one relationship between users and data sources that the constraint enforced since 2018.
+The downgrade recreates the constraint, so it fails while any user has more than one data source:
+it refuses with a count of such users, whose data should first be moved to one source and their other sources deleted.
 """
 
 from alembic import op

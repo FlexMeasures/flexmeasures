@@ -484,6 +484,7 @@ class DataSource(db.Model, tb.BeliefSourceDBMixin):
     # No DB-level FK so that deleting a user preserves the lineage reference in this column.
     # Not unique, as a user may record data under sources of several types, such as a user source and a forecaster source.
     user_id = db.Column(db.Integer, nullable=True, index=True)
+    # So `User.data_source` lists all of a user's sources, oldest first; look up the one of a given type, rather than taking the first.
     user = db.relationship(
         "User",
         primaryjoin="DataSource.user_id == User.id",
