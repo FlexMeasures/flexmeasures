@@ -691,6 +691,54 @@ def test_build_asset_jobs_data_reports_current_status(
     app.queues["scheduling"].empty()
 
 
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+@pytest.mark.parametrize("page", [None, 1])
+def test_build_asset_jobs_data_takes_a_fixed_number_of_round_trips(
+    db, app, add_battery_assets, clean_redis, requesting_user, page
+):
+    """Listing the jobs of an asset tree costs as many Redis round trips as listing those of its top asset alone.
+
+    The indexes of every asset and sensor in every queue are read at once, rather than a few round trips each.
+    Commands sent in a pipeline share one round trip, so only direct commands and pipelines are counted.
+    """
+    battery_asset = add_battery_assets["Test battery"]
+    building_asset = battery_asset.parent_asset
+    assert (
+        battery_asset.sensors
+    ), "the child asset has sensors whose indexes are read too"
+    for asset_with_job in (building_asset, battery_asset):
+        job = app.queues["scheduling"].enqueue(sum, [1, 2])
+        app.job_map.add(asset_with_job.id, job.id, "scheduling", "asset")
+
+    def count_round_trips(include_child_assets: bool) -> tuple[int, list[str]]:
+        connection = app.job_map.connection
+        with (
+            mock.patch.object(
+                connection, "execute_command", wraps=connection.execute_command
+            ) as direct_commands,
+            mock.patch.object(
+                connection, "pipeline", wraps=connection.pipeline
+            ) as pipelines,
+        ):
+            result = build_asset_jobs_data(
+                building_asset, include_child_assets=include_child_assets, page=page
+            )
+        jobs_data = result if page is None else result[0]
+        return direct_commands.call_count + pipelines.call_count, sorted(
+            job_data["job_id"] for job_data in jobs_data
+        )
+
+    own_round_trips, own_jobs = count_round_trips(include_child_assets=False)
+    tree_round_trips, tree_jobs = count_round_trips(include_child_assets=True)
+
+    assert len(own_jobs) == 1 and len(tree_jobs) == 2
+    assert tree_round_trips == own_round_trips
+
+    app.queues["scheduling"].empty()
+
+
 def _sensor(unit: str, resolution: timedelta, cell_method: str | None):
     """A sensor stand-in, with the attribute `cell-method` only if given."""
     return SimpleNamespace(
