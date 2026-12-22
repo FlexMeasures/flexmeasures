@@ -3481,7 +3481,7 @@ def _prepare_report_automation(
     return reporter, deserialized_parameters, warnings
 
 
-def via(origin: str) -> str:
+def _via(origin: str) -> str:
     """Name an origin in an audit message: the UI makes its changes through the API, so "API" cannot tell them apart."""
     return "the API or UI" if origin == "API" else origin
 
@@ -3895,7 +3895,7 @@ def _create_builtin_automation(
     db.session.add(automation)
     db.session.flush()
     AssetAuditLog.add_record(
-        asset, f"Created automation '{name}' ({automation.id}) via {via(origin)}."
+        asset, f"Created automation '{name}' ({automation.id}) via {_via(origin)}."
     )
     if automation_type == "reporting":
         from flexmeasures.data.services.group_membership_audit import (
@@ -4441,7 +4441,7 @@ def update_automation(
     if changes:
         AssetAuditLog.add_record(
             automation.asset,
-            f"Updated automation '{automation.name}' ({automation.id}): {'; '.join(changes)}. Via {via(origin)}.",
+            f"Updated automation '{automation.name}' ({automation.id}): {'; '.join(changes)}. Via {_via(origin)}.",
         )
     # An edit is also how a refused automation gets fixed (say, by taking over its runs), so its status is worked out anew.
     refresh_automation_status(automation)
@@ -4592,7 +4592,7 @@ def set_automation_dependencies(
     if automation.id is not None:
         AssetAuditLog.add_record(
             automation.asset,
-            f"Updated automation '{automation.name}' ({automation.id}): {change}. Via {via(origin)}.",
+            f"Updated automation '{automation.name}' ({automation.id}): {change}. Via {_via(origin)}.",
         )
     return [change]
 
@@ -4721,7 +4721,7 @@ def delete_automation(automation: Automation, origin: str = "API"):
 
     AssetAuditLog.add_record(
         automation.asset,
-        f"Deleted automation '{automation.name}' ({automation.id}) via {via(origin)}.",
+        f"Deleted automation '{automation.name}' ({automation.id}) via {_via(origin)}.",
     )
     db.session.delete(automation)
 
