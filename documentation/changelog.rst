@@ -28,6 +28,7 @@ Bugfixes
 * The toy tutorial's setup on your own PC gives its database user the rights to create tables (needed from PostgreSQL 15 on), as does the database setup in the hosting docs, and the toy tutorial and the quickstart quote ``SECURITY_TOTP_SECRETS`` for the shell [see `PR #3075 <https://www.github.com/FlexMeasures/flexmeasures/pull/3075>`_]
 * The API refuses attributes of an asset, sensor or organisation that are not a JSON object (such as a list) with a message saying so, rather than failing with a server error [see `PR #3072 <https://www.github.com/FlexMeasures/flexmeasures/pull/3072>`_]
 * Posting sensor data with an empty or missing list of values, or with a request body that is not a JSON object, is refused with a message on what to send, rather than failing with a server error [see `PR #3073 <https://www.github.com/FlexMeasures/flexmeasures/pull/3073>`_]
+* On asset and user pages, users whose menu has no *Assets* or *Users* item, such as users without admin rights, see *My Account* highlighted, as they reach those pages through it [see `PR #3025 <https://www.github.com/FlexMeasures/flexmeasures/pull/3025>`_]
 
 
 v1.2.1 | December 21, 2026
