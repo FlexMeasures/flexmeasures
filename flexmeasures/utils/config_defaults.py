@@ -185,8 +185,15 @@ class Config(object):
     FLEXMEASURES_MENU_LOGO_PATH: str = ""
     FLEXMEASURES_EXTRA_CSS_PATH: str = ""
     FLEXMEASURES_JSONEDITOR_THEME: str = "spectre"
-    # Attribute keys the UI shows as tables of their own; plugins add theirs (__attribute_namespaces__).
-    FLEXMEASURES_ATTRIBUTE_NAMESPACES: list[str] = ["s2"]
+    # Attribute keys the UI shows as tables of their own: by default, those of connectors named after the device protocol they speak.
+    # Plugins add theirs (__attribute_namespaces__).
+    FLEXMEASURES_ATTRIBUTE_NAMESPACES: list[str] = [
+        "s2",
+        "ocpp",
+        "matter",
+        "eebus",
+        "modbus",
+    ]
     FLEXMEASURES_ROOT_VIEW: str | list[str | tuple[str, list[str]]] = []
     FLEXMEASURES_MENU_LISTED_VIEWS: list[str | tuple[str, list[str]]] = [
         "dashboard",

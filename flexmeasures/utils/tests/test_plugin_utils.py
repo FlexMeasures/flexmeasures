@@ -443,8 +443,21 @@ def test_a_plugin_adds_its_attribute_namespaces(
     )
     register_plugins(app)
 
-    assert app.config["FLEXMEASURES_ATTRIBUTE_NAMESPACES"] == ["s2", "ven_client"]
-    assert Config.FLEXMEASURES_ATTRIBUTE_NAMESPACES == ["s2"]
+    assert app.config["FLEXMEASURES_ATTRIBUTE_NAMESPACES"] == [
+        "s2",
+        "ocpp",
+        "matter",
+        "eebus",
+        "modbus",
+        "ven_client",
+    ]
+    assert Config.FLEXMEASURES_ATTRIBUTE_NAMESPACES == [
+        "s2",
+        "ocpp",
+        "matter",
+        "eebus",
+        "modbus",
+    ]
 
 
 def test_attribute_namespaces_that_are_not_a_list_of_strings_are_reported(

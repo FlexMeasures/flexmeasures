@@ -172,9 +172,15 @@ def test_values_are_shown_as_json_people_can_read(app, declared_namespaces):
     assert ">True<" not in text and ">None<" not in text
 
 
-def test_s2_is_a_namespace_by_default(app):
-    """S2 connectors write from outside FlexMeasures, so the host need not list their namespace itself."""
-    assert app.config.get("FLEXMEASURES_ATTRIBUTE_NAMESPACES") == ["s2"]
+def test_device_protocols_are_namespaces_by_default(app):
+    """Connectors for device protocols write from outside FlexMeasures, so the host need not list their namespaces itself."""
+    assert app.config.get("FLEXMEASURES_ATTRIBUTE_NAMESPACES") == [
+        "s2",
+        "ocpp",
+        "matter",
+        "eebus",
+        "modbus",
+    ]
     page = render_attributes(app, {"a": 1, "s2": {"node-id": "n"}})
     assert page.count("<table") == 2
     assert 'data-namespace="s2"' in page

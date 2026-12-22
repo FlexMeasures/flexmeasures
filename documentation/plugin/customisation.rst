@@ -354,7 +354,7 @@ A plugin lists the namespaces it writes on its module, and FlexMeasures adds the
     __attribute_namespaces__ = ["my_plugin"]
 
 A connector that writes through the API from outside FlexMeasures cannot do that, so the host lists its namespace in that setting itself.
-``s2`` is listed there by default.
+The namespaces of connectors for the device protocols ``s2``, ``ocpp``, ``matter``, ``eebus`` and ``modbus`` are listed there by default.
 On the asset, sensor and organisation pages, the UI shows each listed namespace as a table of its own, headed by its name.
 The other attributes share one table, where a mapping that is not a listed namespace (such as ``status_specs``) is shown as one row of JSON.
 
