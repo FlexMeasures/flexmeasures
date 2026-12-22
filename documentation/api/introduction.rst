@@ -311,7 +311,7 @@ Here is a client-side code example in Python for handling 303 redirects (this me
 
         Reference
         ---------
-        https://flexmeasures.readthedocs.io/en/latest/api/introduction.html#see-other-303
+        https://flexmeasures.readthedocs.io/latest/api/introduction.html#see-other-303
         """
         response = requests.get(url, params=params)
         if response.status_code == 303:
@@ -465,7 +465,7 @@ Here is a client-side code example in Python (this merely prints out the depreca
 
         Reference
         ---------
-        https://flexmeasures.readthedocs.io/en/latest/api/introduction.html#deprecation-and-sunset
+        https://flexmeasures.readthedocs.io/latest/api/introduction.html#deprecation-and-sunset
         """
         # Go through the response headers in their given order
         for header, content in response.headers:
