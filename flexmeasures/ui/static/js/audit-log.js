@@ -1,3 +1,5 @@
+import { timeAgoHtml } from "./listing-table.js";
+
 /**
  * The audit-log tables on the asset and user pages.
  *
@@ -10,16 +12,16 @@
  * One row of an audit-log table.
  *
  * @param {object} element - An entry from the audit-log API.
- * @returns {object} - The row, with the event time as HTML and the other cells as plain text.
+ * @returns {object} - The row, with the event time as HTML and the other cells as plain text (rendered as text by auditLogColumns).
  */
 export function auditLogRow(element) {
-  const naturalDateTime = new Date(element["event_datetime"]);
-  const naturalDate = naturalDateTime.toLocaleDateString(undefined, { day: "2-digit", month: "short" });
   return {
-    // Built from a parsed date only, so it holds no text from the API response.
-    event_datetime: `<span title="${naturalDateTime}">${naturalDate}</span>`,
+    // How long ago, with the full local time on hover (escaped, see timeAgoHtml).
+    event_datetime: timeAgoHtml(element["event_datetime"]),
     event: element["event"],
-    acting_user_name: `${element["active_user_name"]} (Id: ${element["active_user_id"]})`,
+    acting_user_name: element["active_user_id"] == null
+      ? "System"
+      : `${element["active_user_name"]} (ID ${element["active_user_id"]})`,
   };
 }
 
@@ -32,9 +34,9 @@ export function auditLogRow(element) {
 export function auditLogColumns(DataTable = window.DataTable) {
   const asText = DataTable.render.text();
   return [
-    { data: "event_datetime", title: "Event Datetime", orderable: true },
-    { data: "event", title: "Event Name", orderable: false, width: "80%", render: asText },
-    { data: "acting_user_name", title: "Acting User", orderable: false, render: asText },
+    { data: "event_datetime", title: "Time", orderable: true, className: "text-nowrap" },
+    { data: "event", title: "Event", orderable: false, width: "70%", render: asText },
+    { data: "acting_user_name", title: "By", orderable: false, render: asText },
   ];
 }
 
