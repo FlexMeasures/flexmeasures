@@ -48,3 +48,6 @@ jobs:
           "$RUNNER_TEMP/fresh-venv/bin/pip" list
       - name: Create the app
         run: '"$RUNNER_TEMP/fresh-venv/bin/python" ci/check_installed_app.py'
+      - name: Create the app as a production server with Sentry does
+        if: ${{ !cancelled() }}
+        run: '"$RUNNER_TEMP/fresh-venv/bin/python" ci/check_installed_app.py --production'
