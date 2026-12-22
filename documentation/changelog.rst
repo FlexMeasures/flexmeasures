@@ -22,12 +22,14 @@ Infrastructure / Support
 
 Bugfixes
 -----------
+* A ``PandasReporter`` converting power to energy (e.g. kW to kWh) for an input sensor whose resolution differs from the report's now uses the report's resolution, rather than reporting too little or too much energy [see `PR #2876 <https://www.github.com/FlexMeasures/flexmeasures/pull/2876>`_]
 * After saving attributes in the attributes editor, the asset, sensor and organisation pages reload, so they show the saved attributes rather than the ones from before [see `PR #3048 <https://www.github.com/FlexMeasures/flexmeasures/pull/3048>`_]
 * An organisation page lists its own client organisations again, rather than also their clients [see `PR #3071 <https://www.github.com/FlexMeasures/flexmeasures/pull/3071>`_]
 * A schedule indexed in a region's timezone (as the process scheduler returns for a start in one, and custom schedulers may) is recorded with the belief time it was given for all of its values, also across a daylight saving time change, where part of them used to get a belief time an hour off [see `PR #3077 <https://www.github.com/FlexMeasures/flexmeasures/pull/3077>`_]
 * The toy tutorial's setup on your own PC gives its database user the rights to create tables (needed from PostgreSQL 15 on), as does the database setup in the hosting docs, and the toy tutorial and the quickstart quote ``SECURITY_TOTP_SECRETS`` for the shell [see `PR #3075 <https://www.github.com/FlexMeasures/flexmeasures/pull/3075>`_]
 * The API refuses attributes of an asset, sensor or organisation that are not a JSON object (such as a list) with a message saying so, rather than failing with a server error [see `PR #3072 <https://www.github.com/FlexMeasures/flexmeasures/pull/3072>`_]
 * Posting sensor data with an empty or missing list of values, or with a request body that is not a JSON object, is refused with a message on what to send, rather than failing with a server error [see `PR #3073 <https://www.github.com/FlexMeasures/flexmeasures/pull/3073>`_]
+* On asset and user pages, users whose menu has no *Assets* or *Users* item, such as users without admin rights, see *My Account* highlighted, as they reach those pages through it [see `PR #3025 <https://www.github.com/FlexMeasures/flexmeasures/pull/3025>`_]
 * The audit log no longer says a change to an organisation or an automation was made "via API" when it may have been made in the UI, which makes its changes through the API, too; it now says "via the API or UI" [see `PR #3024 <https://www.github.com/FlexMeasures/flexmeasures/pull/3024>`_]
 
 
