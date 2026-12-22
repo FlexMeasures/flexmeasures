@@ -20,31 +20,31 @@ form:
     - parameters.input[0].sensor
     - parameters.output[0].sensor
 config:
-  required_input:
+  required-input:
     # The meter readings should be taken at the resolution of the output sensor, such as every 15 minutes.
     # For irregular readings, put them on a regular grid first, with the regularise template.
     - name: readings
-  required_output:
+  required-output:
     - name: flow
   transformations:
     # What flowed between each reading and the next ...
-    - df_input: readings
-      df_output: flow
+    - df-input: readings
+      df-output: flow
       method: diff
     # ... recorded at the start of the interval in which it flowed, rather than at its end.
     - method: shift
       args: [-1]
     # The lowest plausible flow per interval, such as 0, as a meter that is reset or replaced appears to run backwards.
-    - df_input: flow
-      df_output: above-lower
+    - df-input: flow
+      df-output: above-lower
       method: ge
       args: [FILL_IN]
     # The highest plausible flow per interval, such as the most the connection can deliver in one interval.
-    - df_input: flow
-      df_output: below-upper
+    - df-input: flow
+      df-output: below-upper
       method: le
       args: [FILL_IN]
-    - df_input: flow
+    - df-input: flow
       method: where
       args: ["@above-lower"]
     - method: where
@@ -62,7 +62,7 @@ parameters:
       sensor: FILL_IN
   # Meter readings are usually instantaneous (an event resolution of 0), and so is the flow computed from them,
   # so its resolution is not checked against the output sensor's.
-  check_output_resolution: false
+  check-output-resolution: false
   # Rolling reporting window, which a report automation needs, as it refuses a fixed period:
   # each run reports on the previous day.
   # The window ends one reading after midnight (edit "15min" to match the event resolution of the output sensor),

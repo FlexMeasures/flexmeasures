@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 from isodate import duration_isoformat as original_duration_isoformat
 import pandas as pd
+from pandas.tseries.frequencies import to_offset
 import pytz
 import pytest
 
@@ -15,6 +16,7 @@ from flexmeasures.utils.time_utils import (
     naturalized_datetime_str,
     get_most_recent_clocktime_window,
     apply_offset_chain,
+    parse_offset,
     to_calendar_offset,
     to_utc_timestamp,
 )
@@ -285,6 +287,32 @@ def test_recent_clocktime_window_invalid_window():
             "HB",
             pd.Timestamp("2026-10-25T01:00", tz="UTC"),
         ),
+        # Offsets spelled as before pandas 3, which pandas 3 refuses, keep their meaning.
+        (
+            pd.Timestamp("2026-12-14T23:03", tz="Europe/Amsterdam"),
+            "HB,-3H",
+            pd.Timestamp("2026-12-14T20:00", tz="Europe/Amsterdam"),
+        ),
+        (
+            pd.Timestamp("2026-12-14T23:03", tz="Europe/Amsterdam"),
+            "-15T,-30S",
+            pd.Timestamp("2026-12-14T22:47:30", tz="Europe/Amsterdam"),
+        ),
+        (
+            pd.Timestamp("2026-11-14T12:00", tz="Europe/Amsterdam"),
+            "1M,DB",
+            pd.Timestamp("2026-11-30", tz="Europe/Amsterdam"),
+        ),
+        (
+            pd.Timestamp("2026-02-14T12:00", tz="Europe/Amsterdam"),
+            "-1Q-JAN,DB",
+            pd.Timestamp("2026-01-31", tz="Europe/Amsterdam"),
+        ),
+        (
+            pd.Timestamp("2026-02-14T12:00", tz="Europe/Amsterdam"),
+            "1A,DB",
+            pd.Timestamp("2026-12-31", tz="Europe/Amsterdam"),
+        ),
         # In Santiago, clocks go forward at midnight, so that day begins at 01:00.
         (
             pd.Timestamp("2026-09-06T12:00", tz="America/Santiago"),
@@ -299,6 +327,34 @@ def test_apply_offset_chain(
     output_date: pd.Timestamp | datetime,
 ):
     assert apply_offset_chain(input_date, offset_chain) == output_date
+
+
+@pytest.mark.parametrize(
+    "old_spelling, new_spelling",
+    [
+        ("1H30T", "1h30min"),
+        ("-1.5H", "-1.5h"),
+        ("-1Q-jan", "-1QE-JAN"),
+        ("W-mon", "W-MON"),
+        ("CBM", "CBME"),
+        # The "N" here is an option of the offset, not the nanosecond alias.
+        ("RE-N-DEC-MON", "RE-N-DEC-MON"),
+    ],
+)
+def test_parse_offset_reads_other_spellings_from_before_pandas_3(
+    old_spelling: str, new_spelling: str
+):
+    """Pandas 2 also read the renamed aliases in compounds and fractions, anchors in lowercase, and "CBM"."""
+    assert parse_offset(old_spelling) == to_offset(new_spelling)
+
+
+@pytest.mark.parametrize("offset_chain", ["HB,-3X", "-PT3H", "1D,day"])
+def test_apply_offset_chain_refuses_what_it_cannot_apply(offset_chain: str):
+    """An offset that is none of the ones it knows is refused, rather than skipped, which would silently move the result."""
+    with pytest.raises(ValueError, match="is not a valid Pandas offset string"):
+        apply_offset_chain(
+            pd.Timestamp("2026-12-14T23:03", tz="Europe/Amsterdam"), offset_chain
+        )
 
 
 @pytest.mark.parametrize(

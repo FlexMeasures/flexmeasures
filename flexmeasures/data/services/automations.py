@@ -25,7 +25,7 @@ import humanize
 import isodate
 import pandas as pd
 from isodate.isoerror import ISO8601Error
-from flask import current_app
+from flask import current_app, has_app_context
 from marshmallow import ValidationError
 from rq import get_current_job
 from redis.exceptions import RedisError
@@ -74,11 +74,18 @@ from flexmeasures.data.services.data_generators import (
     resolve_data_generator_sensors,
 )
 from flexmeasures.utils.flexmeasures_inflection import pluralize
-from flexmeasures.utils.time_utils import apply_offset_chain, get_timezone, server_now
+from flexmeasures.utils.time_utils import (
+    apply_offset_chain,
+    get_timezone,
+    parse_offset,
+    server_now,
+)
 
 AUTOMATION_RUN_CLAIM_LEASE = timedelta(minutes=10)
 # The error type recorded on a waiting run canceled as its automation was deactivated (see `_cancel_waiting_scheduled_runs`).
 AUTOMATION_DEACTIVATED = "AutomationDeactivated"
+# The error type recorded on a run skipped as an upstream run it waits for did not succeed (see `_skip_automation_run`).
+UPSTREAM_RUN_FAILED = "UpstreamRunFailed"
 # What a runner's tick did beyond claiming runs, while it collects that (see `get_dispatchable_automation_runs`).
 _tick_report: ContextVar[list[dict[str, Any]] | None] = ContextVar(
     "automation_tick_report", default=None
@@ -868,6 +875,77 @@ def _describe_upstream_runs(
     )
 
 
+def _describe_skip(found: list[dict[str, Any]]) -> str:
+    """Say why a run is skipped, given what it found of its upstream runs (see `check_upstream_runs`)."""
+    # Only the upstream runs whose failure is not allowed for are why the run is skipped.
+    return f"Skipped: {_describe_upstream_runs([upstream for upstream in found if not upstream['allow-failure']], ('failed', 'passed-over'))}"
+
+
+def _describe_unreadable_upstream_run(upstream: Automation | None, state: str) -> str:
+    """Say what became of an upstream run, in a sentence that does not name its automation (see `_summarize_upstream_run`)."""
+    subject = (
+        "An automation that no longer exists"
+        if upstream is None
+        else "An automation of another organisation"
+    )
+    if state == "failed":
+        return f"{subject} had a run that did not succeed."
+    if state == "passed-over":
+        return f"{subject} did not run."
+    if state == "pending":
+        return f"{subject} has a run that has yet to end."
+    if state == "succeeded":
+        return f"{subject} had a run that succeeded."
+    return f"{subject} is not waited for."
+
+
+def upstream_runs_for_reader(
+    run: AutomationRun, may_read: Callable[[Automation], bool] | None = None
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Tell what a run found of its upstream runs, and why it was skipped, if it was, as far as the reader may know.
+
+    The run records both with the names of the upstream automations (see `check_upstream_runs` and `_skip_automation_run`),
+    but those may belong to another organisation, whose automations the reader of this run may not read.
+    Of such an upstream automation, or one that no longer exists, the reader learns its ID alone,
+    as the automation's dependencies show that anyway.
+
+    :param run:         the run, which may wait for other automations.
+    :param may_read:    whether the reader may read an automation, or None for the host and for a reader who may read every automation (admin, admin-reader),
+                        who therefore also get the stored sentence, and the upstream run and its due time, for an upstream automation that was deleted.
+    :returns:           the upstream runs (see `serialize_automation_run`), and the run's error message.
+    """
+    found = list((run.plan or {}).get("upstream-runs", []))
+    if may_read is None:
+        return found, run.last_error_message
+    readable_found = []
+    hidden = False
+    for upstream in found:
+        automation = db.session.get(Automation, upstream["automation"])
+        if automation is not None and may_read(automation):
+            readable_found.append(upstream)
+            continue
+        hidden = True
+        readable_found.append(
+            {
+                **upstream,
+                # When its run was due tells about the upstream automation's schedule, and its run ID about its history.
+                "due-at": None,
+                "run": None,
+                "summary": _describe_unreadable_upstream_run(
+                    automation, upstream["state"]
+                ),
+            }
+        )
+    message = run.last_error_message
+    if run.last_error_type == UPSTREAM_RUN_FAILED:
+        if not found:
+            # Without what the run found, there is no telling whose automation it was skipped for.
+            message = "Skipped: a run it waits for did not succeed."
+        elif hidden:
+            message = _describe_skip(readable_found)
+    return readable_found, message
+
+
 def _hold_automation_run(
     claimed_run: ClaimedAutomationRun, found: list[dict[str, Any]]
 ) -> dict[str, Any]:
@@ -918,9 +996,8 @@ def _skip_automation_run(
     claimed_run: ClaimedAutomationRun, found: list[dict[str, Any]]
 ) -> dict[str, Any]:
     """End a run without queueing any jobs, as an upstream run it waits for did not succeed."""
-    # Only the upstream runs whose failure is not allowed for are why the run is skipped.
-    reason = f"Skipped: {_describe_upstream_runs([upstream for upstream in found if not upstream['allow-failure']], ('failed', 'passed-over'))}"
-    run = _end_skipped_run(claimed_run, "UpstreamRunFailed", reason)
+    reason = _describe_skip(found)
+    run = _end_skipped_run(claimed_run, UPSTREAM_RUN_FAILED, reason)
     return {
         "run_id": run.id,
         "job_id": None,
@@ -1988,17 +2065,39 @@ def automation_min_interval(
     """The shortest time between two runs that non-admins may set up for automations of this type.
 
     :param setting: FLEXMEASURES_AUTOMATION_MIN_INTERVAL (read from the app config if not given):
-                    a timedelta for all types, or a timedelta per type, with "default" for types not named.
+                    a timedelta for all types, or a timedelta per type or queue, with "default" for types not named.
     """
     if setting is None:
         setting = current_app.config.get(
             "FLEXMEASURES_AUTOMATION_MIN_INTERVAL", DEFAULT_AUTOMATION_MIN_INTERVAL
         )
     if isinstance(setting, dict):
-        return setting.get(
-            automation_type, setting.get("default", DEFAULT_AUTOMATION_MIN_INTERVAL)
+        return setting_for_automation_type(
+            setting, automation_type, DEFAULT_AUTOMATION_MIN_INTERVAL
         )
     return setting
+
+
+def setting_for_automation_type(
+    setting: dict[str, Any], automation_type: str, fallback: Any = None
+) -> Any:
+    """Look up the value of a per-type setting for this automation type.
+
+    A key of the setting names an automation type, or the queue that the jobs of a type go to (such as "ingestion"),
+    and "default" holds for the types named neither way.
+    The key of the type itself goes before the key of its queue.
+
+    :param fallback: The value for the types named neither way, if the setting holds no "default".
+    """
+    if automation_type in setting:
+        return setting[automation_type]
+    handlers = (
+        getattr(current_app, "automation_handlers", {}) if has_app_context() else {}
+    )
+    handler = handlers.get(automation_type)
+    if handler is not None and handler.queue in setting:
+        return setting[handler.queue]
+    return setting.get("default", fallback)
 
 
 def refuse_too_frequent_cron(
@@ -2371,6 +2470,14 @@ def _check_window_is_positive(start: pd.Timestamp, end: pd.Timestamp) -> None:
         )
 
 
+def _apply_offsets(moment: pd.Timestamp, offset_chain: str, field: str) -> pd.Timestamp:
+    """Apply an automation's offset chain, refusing one it cannot apply as invalid parameters, as on creation (see `validate_automation_window`)."""
+    try:
+        return apply_offset_chain(moment, offset_chain)
+    except ValueError as e:
+        raise ValidationError(f"Invalid {field}: {e}") from e
+
+
 def _window_anchor(
     automation_timezone: str, scheduled_at: datetime | None
 ) -> pd.Timestamp:
@@ -2433,12 +2540,12 @@ def resolve_automation_window(
     # As Timestamps, which count real time when subtracted, rather than as datetimes,
     # which count wall-clock time when they share a timezone, so that the day the clocks go forward lasts 23 hours.
     end = (
-        pd.Timestamp(apply_offset_chain(anchor, end_offset))
+        pd.Timestamp(_apply_offsets(anchor, end_offset, "end-offset"))
         if end_offset is not None
         else None
     )
     if start_offset is not None:
-        start = pd.Timestamp(apply_offset_chain(anchor, start_offset))
+        start = pd.Timestamp(_apply_offsets(anchor, start_offset, "start-offset"))
     elif "duration" in message:
         start = _add_duration(end, message["duration"], sign=-1)
     else:
@@ -2806,22 +2913,15 @@ def prepare_schedule_trigger_message(
 
 
 def validate_offset_chain(offset_chain: str):
-    """Raise a ValueError on any offset that apply_offset_chain would silently skip.
+    """Raise a ValueError on any offset that apply_offset_chain cannot apply.
 
-    Valid offsets are Pandas offset strings, plus "DB" (day begin) and "HB" (hour begin).
+    Valid offsets are Pandas offset strings, also as spelled before pandas 3, plus "DB" (day begin) and "HB" (hour begin).
     """
-    from pandas.tseries.frequencies import to_offset
-
     for offset in str(offset_chain).split(","):
         offset = offset.strip()
         if offset.lower() in ("db", "hb"):
             continue
-        try:
-            to_offset(offset)
-        except ValueError:
-            raise ValueError(
-                f"'{offset}' is not a valid Pandas offset string (nor 'DB'/'HB')."
-            )
+        parse_offset(offset)
 
 
 def _last_run_redis_key(automation_id: int) -> str:
@@ -2915,12 +3015,12 @@ def prepare_report_parameters(
     end_offset = message.pop("end-offset", None)
     duration = message.pop("duration", None)
     start = (
-        apply_offset_chain(pd.Timestamp(now), start_offset)
+        _apply_offsets(pd.Timestamp(now), start_offset, "start-offset")
         if start_offset is not None
         else None
     )
     end = (
-        apply_offset_chain(pd.Timestamp(now), end_offset)
+        _apply_offsets(pd.Timestamp(now), end_offset, "end-offset")
         if end_offset is not None
         else None
     )
@@ -4621,9 +4721,16 @@ def delete_automation(automation: Automation, origin: str = "API"):
     db.session.delete(automation)
 
 
-def serialize_automation_run(run: AutomationRun) -> dict[str, Any]:
-    """Return operator-facing durable status for one automation run."""
+def serialize_automation_run(
+    run: AutomationRun, may_read: Callable[[Automation], bool] | None = None
+) -> dict[str, Any]:
+    """Return operator-facing durable status for one automation run.
+
+    :param may_read:    whether the reader may read an automation, so that they learn nothing about an upstream automation they may not read,
+                        or None for a reader who may read every one, such as the host (see `upstream_runs_for_reader`).
+    """
     latest_attempt = run.attempts[-1] if run.attempts else None
+    upstream_runs, error_message = upstream_runs_for_reader(run, may_read)
     return {
         "id": run.id,
         "scheduled-at": run.scheduled_at.isoformat(),
@@ -4651,7 +4758,7 @@ def serialize_automation_run(run: AutomationRun) -> dict[str, Any]:
             else None
         ),
         # What the run found of the upstream runs it waits for, when it last looked (see `check_upstream_runs`).
-        "upstream-runs": list((run.plan or {}).get("upstream-runs", [])),
+        "upstream-runs": upstream_runs,
         # The run and job this run performed directly, if it is a direct run (see `direct_run_of_automation_job`).
         "direct-run-of": (run.plan or {}).get(DIRECT_RUN_OF),
         "claim-owner": run.claim_owner,
@@ -4661,7 +4768,7 @@ def serialize_automation_run(run: AutomationRun) -> dict[str, Any]:
         "last-error": (
             {
                 "type": run.last_error_type,
-                "message": run.last_error_message,
+                "message": error_message,
             }
             if run.last_error_type or run.last_error_message
             else None
@@ -4738,12 +4845,16 @@ def _count_automation_runs_per_state(
     return {state: count for state, count in rows}
 
 
-def get_automation_run_stats(automation: Automation) -> dict[str, Any]:
+def get_automation_run_stats(
+    automation: Automation, may_read: Callable[[Automation], bool] | None = None
+) -> dict[str, Any]:
     """Summarize durable automation runs for API and UI status displays.
 
     An automation keeps a run record per scheduled run, so its history grows without bound,
     while this summary only ever shows counts and the most recent few.
     Count in the database and read only those few in full, rather than loading a year of runs to render a panel.
+
+    :param may_read:    whether the reader may read an automation, or None for a reader who may read every one (see `serialize_automation_run`).
     """
     dispatch_counts = _count_automation_runs_per_state(
         automation.id, AutomationRun.dispatch_state
@@ -4762,7 +4873,7 @@ def get_automation_run_stats(automation: Automation) -> dict[str, Any]:
             selectinload(AutomationRun.job_intents),
         )
     ).all()
-    serialized_runs = [serialize_automation_run(run) for run in recent_runs]
+    serialized_runs = [serialize_automation_run(run, may_read) for run in recent_runs]
     return {
         "total": sum(dispatch_counts.values()),
         "dispatch": dispatch_counts,

@@ -5,6 +5,7 @@ Logic around scheduling (jobs)
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import math
 import os
 import sys
 import importlib.util
@@ -41,6 +42,11 @@ from flexmeasures.data.models.planning.exceptions import (
 )
 from flexmeasures.data.models.planning.process import ProcessScheduler
 from flexmeasures.data.services.scheduling_result import SchedulingJobResult
+from flexmeasures.data.services.forecast_refresh import (
+    FORECAST_REFRESH_KEY,
+    let_scheduler_read_nowcasts,
+    settle_nowcasts,
+)
 from flexmeasures.data.services.automations import (
     record_automation_job_failed_without_running,
     record_outcome_on_automation_run,
@@ -64,6 +70,12 @@ from flexmeasures.data.services.utils import (
     get_scheduler_instance,
     store_job_exception,
 )
+
+
+def _group_reference(label: str) -> dict:
+    """A group's label, such as ``"asset:8"``, as the flex-model's ``group`` field references it: ``{"asset": 8}``."""
+    kind, _, group_id = label.partition(":")
+    return {kind: int(group_id)} if group_id.isdigit() else {kind: group_id}
 
 
 def load_custom_scheduler(scheduler_specs: dict | str) -> type:
@@ -530,7 +542,15 @@ def cb_done_sequential_scheduling_job(jobs_ids: list[str]):
         current_app.logger.info(
             "Sequential scheduling job finished its chain of subjobs."
         )
-        return
+        # The first subjob is the one that refreshed any forecasts, so pass on what it said about them.
+        forecast_refresh = [
+            entry
+            for job_id in succeeded_job_ids
+            for entry in Job.fetch(job_id, connection=connection).meta.get(
+                FORECAST_REFRESH_KEY, []
+            )
+        ]
+        return {FORECAST_REFRESH_KEY: forecast_refresh} if forecast_refresh else None
 
     complaints = []
     if failed_devices:
@@ -1201,7 +1221,11 @@ def make_schedule(  # noqa: C901
     In that case, it will probably run on a different FlexMeasures node than where the job is created.
     In any case, this function expects flex_model and flex_context to not have been deserialized yet.
 
+    If the job depends on a nowcast job (see `queue_nowcast_job`), the schedule reads the nowcasts it recorded,
+    and the dict reports on each of its sensors under ``forecast-refresh``.
+
     This is what this function does:
+    - Settle the nowcasts the job waited for, if any
     - Find out which scheduler should be used & compute the schedule
     - Turn scheduled values into beliefs
     - Save the beliefs to the database, unless dry_run is False
@@ -1253,6 +1277,14 @@ def make_schedule(  # noqa: C901
 
     if flex_config_has_been_deserialized:
         scheduler.config_deserialized = True
+
+    # A job that waited for nowcasts says how they went, and has the scheduler read them.
+    forecast_refresh, nowcast_sources = settle_nowcasts(rq_job)
+    if nowcast_sources and not let_scheduler_read_nowcasts(scheduler, nowcast_sources):
+        current_app.logger.warning(
+            f"{scheduler_class.__name__} lists no inflexible devices to point at the nowcasts,"
+            " so it reads them only where no source filter hides them."
+        )
 
     # we get the default scheduler info in case it fails in the compute step
     if rq_job:
@@ -1357,6 +1389,58 @@ def make_schedule(  # noqa: C901
                     ]
                     for power_ranges in df["band"]
                 ],
+                # The response curve per slot, as [deviation, setpoint] pairs, or None where the device does not react.
+                "curve": (
+                    [
+                        (
+                            None
+                            if curve is None
+                            else [
+                                [float(deviation), float(setpoint)]
+                                for deviation, setpoint in zip(*curve)
+                            ]
+                        )
+                        for curve in df["curve"]
+                    ]
+                    if "curve" in df
+                    else None
+                ),
+                # The groups of devices the device belongs to, per slot: each referenced as in the flex-model's `group` field, with its members as sensor references,
+                # its reference (its planned flow), and the range its flow may deviate within, a side without a limit being None (JSON null).
+                # A group with a breach-priced limit also gets a curve of how far its flow pays to deviate past that range, never past its hard power capacity.
+                "groups": (
+                    [
+                        [
+                            {
+                                "group": _group_reference(group["group"]),
+                                "members": [
+                                    {"sensor": sensor.id}
+                                    for sensor in group["members"]
+                                    if sensor is not None
+                                ],
+                                "reference": float(group["reference"]),
+                                "range": [
+                                    float(side) if math.isfinite(side) else None
+                                    for side in group["range"]
+                                ],
+                                **(
+                                    {
+                                        "curve": [
+                                            [float(x), float(y)]
+                                            for x, y in group["curve"]
+                                        ],
+                                    }
+                                    if group.get("curve")
+                                    else {}
+                                ),
+                            }
+                            for group in (groups or [])
+                        ]
+                        for groups in df["groups"]
+                    ]
+                    if "groups" in df
+                    else None
+                ),
             }
             continue
         if "sensor" not in result:
@@ -1418,6 +1502,9 @@ def make_schedule(  # noqa: C901
     scheduling_result_dict["num-beliefs"] = sum(
         output["num-computed-beliefs"] for output in outputs
     )
+
+    if forecast_refresh is not None:
+        scheduling_result_dict[FORECAST_REFRESH_KEY] = forecast_refresh
 
     if rq_job and reaction_rules:
         rq_job.meta["reaction_rules"] = reaction_rules

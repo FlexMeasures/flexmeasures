@@ -37,16 +37,83 @@ jobs:
       - name: Build release distributions
         run: uv build
 
+      - name: Create the app from the built wheel in a fresh environment, before publishing
+        # pip resolves the dependencies afresh, as `pip install flexmeasures` will, rather than taking them from uv.lock as our other jobs do.
+        # So a dependency we import but do not declare fails here, rather than for the first person who installs this release.
+        # The version check catches a wheel that did not get its version from the release tag (PyPI would take a .dev version too).
+        run: |
+          python -m venv "$RUNNER_TEMP/fresh-venv"
+          "$RUNNER_TEMP/fresh-venv/bin/pip" install --no-cache-dir dist/*.whl
+          "$RUNNER_TEMP/fresh-venv/bin/python" ci/check_installed_app.py "${GITHUB_REF_NAME#v}"
+
       - name: Upload distributions
         uses: actions/upload-artifact@v4
         with:
           name: release-dists
           path: dist/
 
+  release-checklist:
+    # Runs before pypi-publish asks for approval, so that the run page shows the QA result and a reminder while the maintainer decides.
+    # GitHub's approval dialogue itself shows no custom text, but the annotations and summary of this job are on the page that opens it.
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      actions: read
+
+    steps:
+      - name: Wait for QA (release) on this tag, and remind what to check before approving
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # Pushing the tag started QA (release) on it (see docker-qa.yml), which takes about ten minutes.
+          # Wait up to 45 minutes for it to finish, or 5 minutes for it to show up at all.
+          run="[]"
+          for attempt in $(seq 1 90); do
+            run=$(gh run list -R "$REPO" --workflow docker-qa.yml --branch "$TAG" --event push --limit 1 --json status,conclusion,url)
+            status=$(jq -r '.[0].status // "missing"' <<<"$run")
+            if [[ "$status" == completed ]] || [[ "$status" == missing && $attempt -ge 10 ]]; then
+              break
+            fi
+            sleep 30
+          done
+          conclusion=$(jq -r '.[0].conclusion // ""' <<<"$run")
+          url=$(jq -r '.[0].url // ""' <<<"$run")
+
+          if [[ "$status" == missing ]]; then
+            qa="No QA (release) run was found for $TAG. Start one by hand on $TAG before approving."
+            echo "::warning title=No QA (release) run for $TAG::$qa"
+          elif [[ "$status" != completed ]]; then
+            qa="QA (release) on $TAG has not finished yet: $url"
+            echo "::warning title=QA (release) still running on $TAG::Wait for its result before approving: $url"
+          elif [[ "$conclusion" == success ]]; then
+            qa="QA (release) passed on $TAG: $url"
+            echo "::notice title=QA (release) passed on $TAG::$url"
+          else
+            qa="QA (release) ended in $conclusion on $TAG: $url"
+            echo "::error title=QA (release) $conclusion on $TAG::Look into it before approving: $url"
+          fi
+
+          reminder="Approving publishes $TAG to PyPI, which cannot be undone: PyPI never accepts a version number again. Before approving, check the QA result, that the milestone is complete and the changelog is dated, and, for a minor or major release, log in to the UI and look at graphs."
+          echo "::notice title=Before approving the PyPI release of $TAG::$reminder"
+          {
+            echo "## Before approving the PyPI release of $TAG"
+            echo
+            echo "- $qa"
+            echo "- The milestone is complete, and the changelog is dated."
+            echo "- For a minor or major release: log in to the UI, look at graphs, and do exploratory QA."
+            echo
+            echo "Approving publishes $TAG to PyPI, which cannot be undone: PyPI never accepts a version number again."
+            echo "See documentation/dev/release_process.rst."
+          } >> "$GITHUB_STEP_SUMMARY"
+
   pypi-publish:
     runs-on: ubuntu-latest
     needs:
       - release-build
+      - release-checklist
     permissions:
       # IMPORTANT: this permission is mandatory for trusted publishing
       id-token: write
@@ -93,12 +160,5 @@ jobs:
           python -m venv /tmp/fm-smoke-venv
           /tmp/fm-smoke-venv/bin/pip install --no-cache-dir "flexmeasures==${VERSION}"
 
-      - name: Verify installed version and importability
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          /tmp/fm-smoke-venv/bin/python -c "
-          from flexmeasures import __version__
-          expected = '${VERSION}'
-          assert __version__ == expected, f'expected {expected}, got {__version__}'
-          print(f'OK: flexmeasures {__version__} importable and version matches')
-          "
+      - name: Verify the installed version, and create the app
+        run: /tmp/fm-smoke-venv/bin/python ci/check_installed_app.py "${GITHUB_REF_NAME#v}"

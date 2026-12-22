@@ -687,6 +687,74 @@ def test_a_report_automation_is_copied(fresh_db, automated_site):
 
 
 @pytest.mark.parametrize(
+    "stored_price",
+    [
+        lambda sensor_id: {"consumption-price": {"sensor": sensor_id}},
+        lambda sensor_id: {"consumption_price_sensor": sensor_id},
+    ],
+    ids=["reference", "legacy spelling"],
+)
+def test_a_copied_report_automation_points_its_price_reference_at_the_copied_sensor(
+    fresh_db, automated_site, stored_price
+):
+    """The price a ProfitOrLossReporter reads is remapped inside its sensor reference, and under the legacy spelling a stored config may still have."""
+    site = automated_site["site"]
+    price, costs = (
+        Sensor(name, generic_asset=site, event_resolution=resolution, unit=unit)
+        for name, resolution, unit in [
+            ("site price", timedelta(minutes=15), "EUR/MWh"),
+            ("site costs", timedelta(days=1), "EUR"),
+        ]
+    )
+    fresh_db.session.add_all([price, costs])
+    fresh_db.session.flush()
+    generator = DataSource(
+        "Seita",
+        type="reporter",
+        model="ProfitOrLossReporter",
+        attributes={
+            "data_generator": {
+                "config": {**stored_price(price.id), "loss-is-positive": True}
+            }
+        },
+    )
+    fresh_db.session.add(generator)
+    automation = Automation(
+        asset=site,
+        generator=generator,
+        type="reporting",
+        name="Daily costs",
+        cronstr="0 1 * * *",
+        timezone="UTC",
+        active=True,
+        cursor=OLD_CURSOR,
+        parameters={
+            "input": [{"sensor": automated_site["power"].id}],
+            "output": [{"sensor": costs.id}],
+            "start-offset": "-1D,DB",
+            "end-offset": "DB",
+        },
+    )
+    fresh_db.session.add(automation)
+    fresh_db.session.commit()
+
+    asset_copy = copy_asset(site)
+
+    assert asset_copy.skipped_automations == []
+    copied = [
+        copied_automation
+        for copied_automation in _automations_of(fresh_db, asset_copy.asset)
+        if copied_automation.name == automation.name
+    ][0]
+    copied_price = _sensor_named(fresh_db, asset_copy.asset, "site price")
+    assert copied.generator.id != generator.id
+    assert copied.generator.attributes["data_generator"]["config"] == {
+        **stored_price(copied_price.id),
+        "loss-is-positive": True,
+    }
+
+
+@pytest.mark.parametrize(
     "key, reference",
     [
         ("user-source-ids", "data source"),

@@ -26,10 +26,10 @@
     import { apiBasePath, pollJobStatus, escapeHtml } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
     import { subtract, computeSimulationRanges, lastNMonths, encodeUrlQuery, getOffsetBetweenTimezonesForDate, toIsoStringWithOffset } from "{{ url_for('flexmeasures_ui.static', filename='js/daterange-utils.js') }}?v={{ flexmeasures_version }}";
     import { BeliefTimeline, ReplayClock, BASE_REPLAY_RATE, DEFAULT_REPLAY_STEP_MS, REPLAY_PAUSE_GLIDE_MS, RedrawDurations, inferReplayStep, formatReplayStep, replayDataTime, stepBefore, stepFloor } from "{{ url_for('flexmeasures_ui.static', filename='js/replay-utils.js') }}?v={{ flexmeasures_version }}";
-    import { checkDSTTransitions, checkSourceMasking, checkStrictYAxisRanges, snapSelection, selectionStepMs } from "{{ url_for('flexmeasures_ui.static', filename='js/chart-data-utils.js') }}?v={{ flexmeasures_version }}";
+    import { checkDSTTransitions, checkSourceMasking, checkStrictYAxisRanges, checkMissingKpiDays, snapSelection, selectionStepMs } from "{{ url_for('flexmeasures_ui.static', filename='js/chart-data-utils.js') }}?v={{ flexmeasures_version }}";
     import { fetchChartData, fetchChartAnnotations } from "{{ url_for('flexmeasures_ui.static', filename='js/chart-data-fetch.js') }}?v={{ flexmeasures_version }}";
     import { restoreChartDateRange, rememberChartDateRange } from "{{ url_for('flexmeasures_ui.static', filename='js/chart-date-range.js') }}?v={{ flexmeasures_version }}";
-    import { createChartDataCache } from "{{ url_for('flexmeasures_ui.static', filename='js/chart-data-cache.js') }}?v={{ flexmeasures_version }}";
+    import { createChartDataCache, recordsInWindow } from "{{ url_for('flexmeasures_ui.static', filename='js/chart-data-cache.js') }}?v={{ flexmeasures_version }}";
     import { renderFastChart, fastChartDrawsChartType, disposeFastChart, setFastChartReplayTime, setFastChartFullBeliefInfo, getFastChartVisibleTimeRange, refreshFastChartAnnotations, setFastChartSelection, setFastChartSelectMode, setFastChartDrawMode, setFastChartDrawScale, getFastChartYAxisMax, getFastChartYAxisMin, refreshFastChartDraftValues, refreshFastChartPreview, isChargePointCompanionTitle } from "{{ url_for('flexmeasures_ui.static', filename='js/fast-chart.js') }}?v={{ flexmeasures_version }}";
     import { wireDraftValuesPanel } from "{{ url_for('flexmeasures_ui.static', filename='js/draft-values.js') }}?v={{ flexmeasures_version }}";
     import { wirePreviewStep, panelStepSwitcher, requestJson } from "{{ url_for('flexmeasures_ui.static', filename='js/draft-values-preview.js') }}?v={{ flexmeasures_version }}";
@@ -1295,9 +1295,8 @@
             vegaView = result.view;
             if (previousResult) {
                 checkSourceMasking(previousResult.data);
-                var slicedPreviousData = previousResult.data.filter(item => {
-                    return item.event_start >= startDate.getTime() && item.event_start < endDate.getTime();
-                })
+                // Events overlapping the window belong in it, also those starting before it, such as a yearly tariff seen over a week.
+                var slicedPreviousData = recordsInWindow(previousResult.data, startDate, endDate);
                 vegaView.change(datasetName, vega.changeset().remove(vega.truthy).insert(slicedPreviousData)).resize().run();
                 if (chartSupportsAnnotations() && previousResult.annotations) {
                     vegaView.change(datasetName + '_annotations', vega.changeset().remove(vega.truthy).insert(previousResult.annotations)).resize().run();
@@ -1593,6 +1592,7 @@
 
                 // Create card for each KPI object
                 const data = response.data;
+                checkMissingKpiDays(response.has_missing_kpi_days);
                 // Set kpiCards to empty
                 kpiCards.innerHTML = '';
                 data.forEach(kpi => {
