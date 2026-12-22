@@ -26,6 +26,7 @@ Bugfixes
 * An organisation page lists its own client organisations again, rather than also their clients [see `PR #3071 <https://www.github.com/FlexMeasures/flexmeasures/pull/3071>`_]
 * A schedule indexed in a region's timezone (as the process scheduler returns for a start in one, and custom schedulers may) is recorded with the belief time it was given for all of its values, also across a daylight saving time change, where part of them used to get a belief time an hour off [see `PR #3077 <https://www.github.com/FlexMeasures/flexmeasures/pull/3077>`_]
 * The toy tutorial's setup on your own PC gives its database user the rights to create tables (needed from PostgreSQL 15 on), as does the database setup in the hosting docs, and the toy tutorial and the quickstart quote ``SECURITY_TOTP_SECRETS`` for the shell [see `PR #3075 <https://www.github.com/FlexMeasures/flexmeasures/pull/3075>`_]
+* The API refuses attributes of an asset, sensor or organisation that are not a JSON object (such as a list) with a message saying so, rather than failing with a server error [see `PR #3072 <https://www.github.com/FlexMeasures/flexmeasures/pull/3072>`_]
 
 
 v1.2.1 | December 21, 2026

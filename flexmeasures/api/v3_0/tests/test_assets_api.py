@@ -2989,3 +2989,42 @@ def test_get_jobs_filtered_by_queue(
 
     app.queues["scheduling"].empty()
     app.queues["forecasting"].empty()
+
+
+@pytest.mark.parametrize("attributes", [[1, 2], 5, "[1, 2]", '"text"'])
+@pytest.mark.parametrize("method", ["post", "patch"])
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_asset_attributes_must_be_a_json_object(
+    client, setup_api_test_data, requesting_user, db, method, attributes
+):
+    """Attributes that are not a JSON object are refused with a 422 that says so, rather than a 500."""
+    if method == "post":
+        post_data = get_asset_post_data()
+        post_data["name"] = "Asset with list attributes"
+        post_data["attributes"] = attributes
+        response = client.post(url_for("AssetAPI:post"), json=post_data)
+    else:
+        asset = db.session.execute(
+            select(GenericAsset).order_by(GenericAsset.id).limit(1)
+        ).scalar_one()
+        response = client.patch(
+            url_for("AssetAPI:patch", id=asset.id), json={"attributes": attributes}
+        )
+    print(f"Response: {response.json}")
+    assert response.status_code == 422
+    assert "Must be a JSON object" in response.json["message"]["json"]["attributes"][0]
+
+
+@pytest.mark.parametrize("body", [[1, 2], "text", 5])
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_patch_an_asset_with_a_body_that_is_not_an_object(
+    client, setup_api_test_data, requesting_user, db, body
+):
+    """A PATCH body that is valid JSON, but not a JSON object, is refused with a 422 rather than a 500."""
+    asset = db.session.execute(
+        select(GenericAsset).order_by(GenericAsset.id).limit(1)
+    ).scalar_one()
+    response = client.patch(url_for("AssetAPI:patch", id=asset.id), json=body)
+    print(f"Response: {response.json}")
+    assert response.status_code == 422
+    assert "JSON object" in str(response.json["message"])
