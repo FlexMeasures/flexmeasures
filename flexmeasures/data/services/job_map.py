@@ -67,6 +67,34 @@ class JobMap:
         )
         self.connection.sadd(index_key, job_id)
 
+    def _read_indexes(
+        self, entries: Iterable[tuple[int, str, str]]
+    ) -> dict[tuple[int, str, str], list[str]]:
+        """Read the job IDs indexed under each entry, in one Redis round trip."""
+        entries = list(dict.fromkeys(entries))
+        with self.connection.pipeline(transaction=False) as pipeline:
+            for entry in entries:
+                pipeline.smembers(self._redis_index_key(*entry))
+            return {
+                entry: [job_id.decode("utf-8") for job_id in job_ids]
+                for entry, job_ids in zip(entries, pipeline.execute())
+            }
+
+    def _remove_from_indexes(
+        self,
+        job_ids_per_entry: dict[tuple[int, str, str], list[str]],
+        expired_ids: set[str],
+    ):
+        """Remove the IDs of expired jobs from the indexes they were read from, in one Redis round trip (none if no job expired)."""
+        if not expired_ids:
+            return
+        with self.connection.pipeline(transaction=False) as pipeline:
+            for entry, job_ids in job_ids_per_entry.items():
+                expired = [job_id for job_id in job_ids if job_id in expired_ids]
+                if expired:
+                    pipeline.srem(self._redis_index_key(*entry), *expired)
+            pipeline.execute()
+
     def get(
         self, asset_or_sensor_id: int, queue: str, asset_or_sensor_type: str
     ) -> list[Job]:
@@ -85,19 +113,11 @@ class JobMap:
         A job indexed under several entries is fetched once.
         An ID whose job can no longer be found, because its RQ job expired, is removed from its index.
         """
-        entries = list(dict.fromkeys(entries))
         self._check_redis_connection()
-        index_keys = [self._redis_index_key(*entry) for entry in entries]
-
-        with self.connection.pipeline(transaction=False) as pipeline:
-            for index_key in index_keys:
-                pipeline.smembers(index_key)
-            job_ids_per_entry = [
-                [job_id.decode("utf-8") for job_id in job_ids]
-                for job_ids in pipeline.execute()
-            ]
-
-        unique_job_ids = list(dict.fromkeys(chain.from_iterable(job_ids_per_entry)))
+        job_ids_per_entry = self._read_indexes(entries)
+        unique_job_ids = list(
+            dict.fromkeys(chain.from_iterable(job_ids_per_entry.values()))
+        )
         jobs_by_id = (
             dict(
                 zip(
@@ -109,23 +129,18 @@ class JobMap:
             else {}
         )
 
-        jobs: dict[tuple[int, str, str], list[Job]] = {}
-        expired_job_ids: dict[str, list[str]] = {}
-        for entry, index_key, job_ids in zip(entries, index_keys, job_ids_per_entry):
-            jobs[entry] = [
+        self._remove_from_indexes(
+            job_ids_per_entry,
+            {job_id for job_id, job in jobs_by_id.items() if job is None},
+        )
+        return {
+            entry: [
                 jobs_by_id[job_id]
                 for job_id in job_ids
                 if jobs_by_id[job_id] is not None
             ]
-            expired = [job_id for job_id in job_ids if jobs_by_id[job_id] is None]
-            if expired:
-                expired_job_ids[index_key] = expired
-        if expired_job_ids:
-            with self.connection.pipeline(transaction=False) as pipeline:
-                for index_key, job_ids in expired_job_ids.items():
-                    pipeline.srem(index_key, *job_ids)
-                pipeline.execute()
-        return jobs
+            for entry, job_ids in job_ids_per_entry.items()
+        }
 
     def get_enqueued_at(
         self, asset_or_sensor_id: int, queue: str, asset_or_sensor_type: str
@@ -149,19 +164,11 @@ class JobMap:
         A job indexed under several entries is read once.
         An ID whose job can no longer be found, because its RQ job expired, is removed from its index.
         """
-        entries = list(dict.fromkeys(entries))
         self._check_redis_connection()
-        index_keys = [self._redis_index_key(*entry) for entry in entries]
-
-        with self.connection.pipeline(transaction=False) as pipeline:
-            for index_key in index_keys:
-                pipeline.smembers(index_key)
-            job_ids_per_entry = [
-                [job_id.decode("utf-8") for job_id in job_ids]
-                for job_ids in pipeline.execute()
-            ]
-
-        unique_job_ids = list(dict.fromkeys(chain.from_iterable(job_ids_per_entry)))
+        job_ids_per_entry = self._read_indexes(entries)
+        unique_job_ids = list(
+            dict.fromkeys(chain.from_iterable(job_ids_per_entry.values()))
+        )
         enqueued_at_by_id: dict[str, datetime | None] = {}
         expired_ids: set[str] = set()
         if unique_job_ids:
@@ -178,23 +185,15 @@ class JobMap:
                     str_to_date(enqueued_at) if enqueued_at else None
                 )
 
-        enqueued_ats: dict[tuple[int, str, str], list[tuple[str, datetime | None]]] = {}
-        expired_job_ids: dict[str, list[str]] = {}
-        for entry, index_key, job_ids in zip(entries, index_keys, job_ids_per_entry):
-            enqueued_ats[entry] = [
+        self._remove_from_indexes(job_ids_per_entry, expired_ids)
+        return {
+            entry: [
                 (job_id, enqueued_at_by_id[job_id])
                 for job_id in job_ids
                 if job_id not in expired_ids
             ]
-            expired = [job_id for job_id in job_ids if job_id in expired_ids]
-            if expired:
-                expired_job_ids[index_key] = expired
-        if expired_job_ids:
-            with self.connection.pipeline(transaction=False) as pipeline:
-                for index_key, job_ids in expired_job_ids.items():
-                    pipeline.srem(index_key, *job_ids)
-                pipeline.execute()
-        return enqueued_ats
+            for entry, job_ids in job_ids_per_entry.items()
+        }
 
     def fetch_jobs(self, job_ids: list[str]) -> list[Job | None]:
         """Fetch the given jobs, in order, with None for each job that has expired meanwhile."""
