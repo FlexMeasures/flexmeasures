@@ -298,8 +298,8 @@ export async function renderSensorCard(
   );
   infoDiv.appendChild(document.createTextNode(", "));
   addInfo(
-    "Account",
-    Account?.name ? Account.name : "PUBLIC",
+    "Organisation",
+    Account?.name ? Account.name : "Public",
     infoDiv,
     Account || {},
   );

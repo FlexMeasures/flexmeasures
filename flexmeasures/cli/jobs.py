@@ -12,13 +12,15 @@ import time
 from datetime import datetime, timedelta
 from traceback import StackSummary
 from types import TracebackType
-from typing import Callable, Type
+from itertools import islice
+from typing import Callable, Iterable, Iterator, Type
 
 import click
 from flask import current_app as app
 from flask.cli import with_appcontext
 from rq import Queue, Worker, SimpleWorker
 from rq.job import Job, JobStatus, NoSuchJobError
+from rq.utils import str_to_date
 from rq.registry import (
     BaseRegistry,
     CanceledJobRegistry,
@@ -29,6 +31,7 @@ from rq.registry import (
     StartedJobRegistry,
 )
 from marshmallow import ValidationError
+from redis import Redis
 from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -100,6 +103,8 @@ QUEUE_EXCEPTION_HANDLERS = dict(
 
 # The largest --max-catchup, which keeps the bound within the range of a datetime.
 MAX_CATCHUP_MINUTES = 60 * 24 * 366
+# Jobs whose timestamps `flexmeasures jobs stats` reads from Redis in one round trip
+JOB_TIMESTAMP_BATCH_SIZE = 500
 
 
 @click.group("jobs", cls=LoggedClickExceptionGroup)
@@ -441,100 +446,130 @@ def _run_automation_chain(
     "--window",
     default=60,
     show_default=True,
-    help="Look-back window (minutes) to estimate per-queue arrival rates.",
+    help="Look-back window (minutes) to estimate per-queue arrival rates, waiting times and service times.",
 )
 def stats(window: int):
     """
     Show estimated live statistics of the queueing system.
 
     Jobs are treated as customers in a multi-server queueing system.
-    This is a snapshot-based, Little’s-law estimate that ignores variability.
+    The averages are estimated from the recent jobs over a look-back window, using Little's law, and ignore variability.
+    The jobs queued right now are shown apart from them, as a snapshot:
+    a short burst of queued jobs says little about the average load, which is what decides whether more workers are needed.
     Future improvements may incorporate distributions and variability corrections for arrival and service rates.
     For example:
     - using Krämer/Langenbach-Belz to better estimate waiting times.
     - using Erlang-C to give a risk-averse overestimate of waiting times.
 
     \b
-    Stats overall:
-    -   ρ = average capacity requirement (consider scaling up the number of workers when close to or higher than 100%)
-    -   L = average number of jobs in the system (being serviced or in queue); i.e. workers required for zero waiting
+    Stats overall (averages over the window):
+    -   ρ = utilisation, i.e. the share of the workers' time spent servicing jobs (consider scaling up the number of workers when close to or higher than 100%)
+    -   L = average number of jobs in the system (being serviced or waiting in queue)
     -   m = total number of available workers (capacity to do work)
 
     \b
-    Stats per queue:
-    -   W = average time until job is finished
-    -   Ws = average time spent being serviced
-    -   Wq = average time spent waiting in queue
-    -   Ls = average number of jobs being worked on at any given time
-    -   Lq = current queue length
-    -   λ = arrival rate (estimated from enqueue timestamps over the most recent window)
+    Stats per queue (averages over the window):
+    -   λ = arrival rate (estimated from enqueue timestamps)
+    -   Wq = average time spent waiting in queue (measured on recently finished jobs)
+    -   Ws = average time spent being serviced (measured on recently finished jobs)
+    -   W = average time until a job is finished (Wq + Ws)
+    -   Ls = average number of jobs being worked on at any given time, i.e. busy workers (λ·Ws)
 
-    Uses Little's-law to compute the average waiting times for each queue:
+    \b
+    Stats per queue (snapshot, now):
+    -   m = number of available workers listening to the queue
+    -   queued = number of jobs waiting in the queue right now
+    -   clear = estimated time for these workers to work through the jobs queued right now (queued·Ws/m), ignoring new arrivals and other queues
 
-        W = L / λ
+    Overall, ρ and L follow from the averages per queue:
+
+        ρ = Σ Ls / m
+
+        L = Σ λ·W
 
     """
     click.echo(
-        f"Estimating arrival rates using a {window}-minute historical window from the recent jobs on all queues & registries...  Use --help to read more."
+        f"Estimating averages using a {window}-minute historical window from the recent jobs on all queues & registries...  Use --help to read more."
     )
 
     now = server_now()
     cutoff = now - timedelta(minutes=window)
 
+    workers = Worker.all(connection=app.redis_connection)
+    m_total = len(workers)
+
     # FlexMeasures makes all queues available under app.queues
+    Ls_i = []
     L_i = []
-    rows = []
+    average_rows = []
+    snapshot_rows = []
     for queue_name, rq_queue in app.queues.items():
-        # Lq = current queue length
-        Lq = rq_queue.count
+        # Snapshot: jobs waiting in the queue right now, and the workers listening to it
+        queued_now = rq_queue.count
+        m_queue = sum(1 for worker in workers if queue_name in worker.queue_names())
 
         # λ = jobs per second
         lambda_rate = _estimate_arrival_rate_all_registries(rq_queue, cutoff, window)
+        # Average times spent waiting in queue and being serviced
+        Wq, Ws = _estimate_waiting_and_service_times(rq_queue, cutoff)
 
-        if lambda_rate <= 0:
-            click.echo(f"{queue_name}: no recent arrivals → cannot estimate timings.")
-            rows.append([queue_name, "—", "—", "—", "—", "—", "—"])
-            continue
+        if lambda_rate > 0 and Wq is not None and Ws is not None:
+            # Total time spent in system (waiting and being serviced)
+            W = Wq + Ws
+            # Ls = average jobs being worked on at any given time
+            Ls = lambda_rate * Ws
+            Ls_i.append(Ls)
+            L_i.append(lambda_rate * W)
+            average_rows.append(
+                [
+                    queue_name,
+                    f"{lambda_rate:.4f}",
+                    f"{Wq:.2f}",
+                    f"{Ws:.2f}",
+                    f"{W:.2f}",
+                    f"{Ls:.2f}",
+                ]
+            )
+        else:
+            reason = (
+                "no recent arrivals"
+                if lambda_rate <= 0
+                else "no recently finished jobs"
+            )
+            click.echo(f"{queue_name}: {reason} → cannot estimate timings.")
+            average_rows.append([queue_name, f"{lambda_rate:.4f}", "—", "—", "—", "—"])
 
-        # Waiting time in queue
-        Wq = Lq / lambda_rate
-        # Time spent being serviced
-        Ws = _estimate_service_time(rq_queue, cutoff)
-        # Total time spent in system (waiting and being serviced)
-        W = Wq + Ws if Ws > 0 else Wq
-
-        # Ls = average jobs being worked on at any given time
-        Ls = lambda_rate * Ws
-        L_i.append(Lq + Ls)
-
-        rows.append(
-            [
-                queue_name,
-                f"{lambda_rate:.4f}",
-                Lq,
-                f"{Ls:.2f}",
-                f"{Wq:.2f}",
-                f"{Ws:.2f}",
-                f"{W:.2f}",
-            ]
-        )
+        if queued_now == 0:
+            clear = f"{0:.2f}"
+        elif m_queue == 0:
+            clear = "no workers"
+        elif Ws is None:
+            clear = "—"
+        else:
+            clear = f"{queued_now * Ws / m_queue:.2f}"
+        snapshot_rows.append([queue_name, str(m_queue), str(queued_now), clear])
 
     # Overall metrics (not per queue)
-    # Total number of workers
-    m_total = len(Worker.all(connection=app.redis_connection))
-    # Required workers
+    # Busy workers, on average
+    Ls_total = sum(Ls_i)
+    # Jobs in the system, on average
     L_total = sum(L_i)
-    # Capacity requirements
-    rho_system = L_total / m_total if m_total > 0 else float("inf")
+    # Utilisation
+    rho_system = Ls_total / m_total if m_total > 0 else float("inf")
 
-    headers = [
+    average_headers = [
         "Queue",
         "λ (/s)\narrivals",
-        "Lq\nqueue",
-        "Ls\nservice",
         "Wq (s)\nwaiting",
         "Ws (s)\nservicing",
         "W (s)\ntotal",
+        "Ls\nbusy workers",
+    ]
+    snapshot_headers = [
+        "Queue",
+        "m\nworkers",
+        "queued\njobs",
+        "clear (s)\nestimate",
     ]
 
     click.secho(
@@ -545,7 +580,27 @@ def stats(window: int):
             else MsgStyle.WARN if rho_system < 0.95 else MsgStyle.ERROR
         ),
     )
-    click.echo(tabulate(rows, headers=headers, tablefmt="simple"))
+    click.echo(f"Averages over the last {window} minutes:\n")
+    # Keep the numbers as formatted above, aligned to the right
+    click.echo(
+        tabulate(
+            average_rows,
+            headers=average_headers,
+            tablefmt="simple",
+            disable_numparse=True,
+            colalign=("left",) + ("right",) * (len(average_headers) - 1),
+        )
+    )
+    click.echo(f"\nSnapshot at {now.isoformat(timespec='seconds')}:\n")
+    click.echo(
+        tabulate(
+            snapshot_rows,
+            headers=snapshot_headers,
+            tablefmt="simple",
+            disable_numparse=True,
+            colalign=("left",) + ("right",) * (len(snapshot_headers) - 1),
+        )
+    )
     click.echo("\n")
 
 
@@ -571,21 +626,13 @@ def _estimate_arrival_rate_all_registries(
             continue
 
         # Scan newest → oldest
-        for job_id in reversed(job_ids):
-            raw = conn.hgetall(f"rq:job:{job_id}")
-            if not raw:
+        for (enqueued_ts,) in _read_job_timestamps(
+            conn, reversed(job_ids), ("enqueued_at",)
+        ):
+            if enqueued_ts is None:
                 continue
 
-            enq = raw.get(b"enqueued_at")
-            if not enq:
-                continue
-
-            try:
-                ts = datetime.fromisoformat(enq.decode("utf-8"))
-            except Exception:
-                continue
-
-            if ts >= cutoff:
+            if enqueued_ts >= cutoff:
                 recent += 1
             else:
                 # Jobs only get older; stop early for this registry
@@ -594,55 +641,85 @@ def _estimate_arrival_rate_all_registries(
     return recent / float(window * 60)
 
 
-def _estimate_service_time(
-    queue: Queue, cutoff: datetime, max_jobs: int = 200
-) -> float:
+def _estimate_waiting_and_service_times(
+    queue: Queue, cutoff: datetime
+) -> tuple[float, float] | tuple[None, None]:
     """
-    Estimate average service time (seconds) using recently finished jobs.
+    Estimate the average waiting time and the average service time (seconds) using recently finished jobs.
 
-    Uses finished_job_registry and processes newest → oldest.
+    A job's waiting time runs from when it was enqueued until a worker started it,
+    and its service time from then until it ended.
+    Uses finished_job_registry and processes newest → oldest, up to the cutoff,
+    so that the averages cover the whole look-back window, like the arrival rate.
+    Returns (None, None) if no job finished since the cutoff.
     """
     reg = queue.finished_job_registry
     conn = queue.connection
 
-    durations = []
+    waiting_times = []
+    service_times = []
 
     try:
         job_ids = reg.get_job_ids()
     except Exception:
-        return 0.0
+        return None, None
 
-    for job_id in reversed(job_ids):
-        raw = conn.hgetall(f"rq:job:{job_id}")
-        if not raw:
-            continue
-
-        started = raw.get(b"started_at")
-        ended = raw.get(b"ended_at")
-
-        if not started or not ended:
-            continue
-
-        try:
-            started_ts = datetime.fromisoformat(started.decode("utf-8"))
-            ended_ts = datetime.fromisoformat(ended.decode("utf-8"))
-        except Exception:
+    for enqueued_ts, started_ts, ended_ts in _read_job_timestamps(
+        conn, reversed(job_ids), ("enqueued_at", "started_at", "ended_at")
+    ):
+        if started_ts is None or ended_ts is None:
             continue
 
         if ended_ts < cutoff:
             break
 
-        duration = (ended_ts - started_ts).total_seconds()
-        if duration >= 0:
-            durations.append(duration)
+        service_time = (ended_ts - started_ts).total_seconds()
+        if service_time < 0:
+            continue
+        service_times.append(service_time)
+        if enqueued_ts is not None and enqueued_ts <= started_ts:
+            waiting_times.append((started_ts - enqueued_ts).total_seconds())
 
-        if len(durations) >= max_jobs:
-            break
+    if not service_times:
+        return None, None
 
-    if not durations:
-        return 0.0
+    Ws = sum(service_times) / len(service_times)
+    Wq = sum(waiting_times) / len(waiting_times) if waiting_times else 0.0
+    return Wq, Ws
 
-    return sum(durations) / len(durations)
+
+def _read_job_timestamps(
+    conn: Redis,
+    job_ids: Iterable[str],
+    fields: tuple[str, ...],
+    batch_size: int = JOB_TIMESTAMP_BATCH_SIZE,
+) -> Iterator[tuple[datetime | None, ...]]:
+    """
+    Yield the given timestamp fields of each job, in the order of the job IDs.
+
+    The fields are read in batches, with one pipeline of HMGET commands per batch,
+    so a long registry costs one round trip to Redis per batch rather than one per job.
+    Each timestamp is parsed as RQ itself parses it when it restores a job (see `rq.job.Job.restore`).
+    A field that is missing, empty or unreadable (as for a job that expired) is yielded as None.
+    The caller may stop early: batches that were not reached yet are not read.
+    """
+    job_ids = iter(job_ids)
+    while batch := list(islice(job_ids, batch_size)):
+        pipe = conn.pipeline(transaction=False)
+        for job_id in batch:
+            pipe.hmget(Job.key_for(job_id), fields)
+        for values in pipe.execute():
+            yield tuple(_parse_rq_timestamp(value) for value in values)
+
+
+def _parse_rq_timestamp(value: bytes | None) -> datetime | None:
+    """Parse a timestamp field of a job hash as RQ does, or return None if it is missing or unreadable."""
+    if not value:
+        return None
+    try:
+        return str_to_date(value)
+    except (ValueError, UnicodeDecodeError):
+        return None
 
 
 @fm_jobs.command("run-job")
@@ -1096,12 +1173,12 @@ def check_source_references(queue: str | None):
     Jobs can refer to data sources by ID, for instance where a sensor reference in a flex-context filters on its sources.
     Such a job fails once the data source it refers to is gone.
     Upgrading to FlexMeasures v1.1 merges each group of identical data sources into one of them,
-    so run this before `flexmeasures db upgrade` to see which jobs that affects, and again after,
-    to find the jobs that still refer to a merged data source.
+    and upgrading to v1.2 merges the reporter data sources that respelling their configs in kebab-case makes identical.
+    Run this before `flexmeasures db upgrade` to see which jobs the v1.1 merges affect, and after it,
+    to find the jobs that still refer to a merged data source (only after it for the v1.2 merges, which it cannot foresee).
     Queued, deferred, scheduled and started jobs are checked.
 
-    This command exists for that one upgrade, so it is expected to be dropped again in v1.2:
-    from v1.1 on, the database refuses duplicate data sources, so there are no further merges to prepare for.
+    This command exists for those upgrades, so it is expected to be dropped once upgrading no longer merges data sources.
     """
     q_list = parse_queue_list(queue) if queue else list(app.queues.values())
     configure_mappers()

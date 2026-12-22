@@ -63,15 +63,15 @@ class ReportTemplateAPI(FlaskView):
                         description: Daily energy total from a single power or energy sensor.
                         reporter: PandasReporter
                         config:
-                          required_input:
+                          required-input:
                             - name: energy
                               unit: kWh
-                          required_output:
+                          required-output:
                             - name: daily-energy
                               unit: kWh
                           transformations:
-                            - df_input: energy
-                              df_output: daily-energy
+                            - df-input: energy
+                              df-output: daily-energy
                               method: resample_events
                               args: ["1D"]
                               kwargs:

@@ -310,7 +310,7 @@
       },
       "get": {
         "summary": "Fetch a given sensor",
-        "description": "Fetch a given sensor by its ID.",
+        "description": "Fetch a given sensor by its ID.\n\nIts ETag header changes when the sensor changes (anything this endpoint returns, its attributes included).\nSend it back in an If-Match header when you update the sensor, so that you do not overwrite what another client changed meanwhile.\n\nWith the namespace parameter (e.g. ?namespace=s2), only that top-level key of the sensor's attributes is returned, with an ETag of its own.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -324,11 +324,28 @@
               "type": "integer"
             },
             "required": true
+          },
+          {
+            "in": "query",
+            "name": "namespace",
+            "required": false,
+            "description": "A top-level key of the sensor's attributes, such as s2. With it, the response is only that namespace's contents (or {} if it does not exist yet), and the ETag is of those contents.",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
           "200": {
             "description": "One Sensor",
+            "headers": {
+              "ETag": {
+                "description": "The ETag of the sensor, as GET returns it. Send it back in If-Match on PATCH, so that the update is refused (412) if the sensor changed meanwhile.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -396,7 +413,7 @@
       },
       "patch": {
         "summary": "Update a sensor",
-        "description": "This endpoint updates the descriptive data of an existing sensor.\n\nAny subset of sensor fields can be sent.\nHowever, the following fields are not allowed to be updated:\n- id\n- generic_asset_id\n- entity_address\n\nOnly admin users have rights to update the sensor fields. Be aware that changing unit, event resolution and knowledge horizon should currently only be done on sensors without existing belief data (to avoid a serious mismatch), or if you really know what you are doing.\n",
+        "description": "This endpoint updates the descriptive data of an existing sensor.\n\nAny subset of sensor fields can be sent.\nHowever, the following fields are not allowed to be updated:\n- id\n- generic_asset_id\n- entity_address\n\nOnly admin users have rights to update the sensor fields. Be aware that changing unit, event resolution and knowledge horizon should currently only be done on sensors without existing belief data (to avoid a serious mismatch), or if you really know what you are doing.\n\nSend the ETag from GET in an If-Match header to have the update refused (412) if the sensor changed since you read it.\nAttributes are replaced as a whole, so this keeps you from overwriting what another client changed meanwhile.\n\nWith the namespace parameter (e.g. ?namespace=s2), the body holds only that top-level key's new contents, which replace that namespace alone.\nClients that each keep to their own namespace then do not get in each other's way.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -410,6 +427,24 @@
               "type": "integer"
             },
             "required": true
+          },
+          {
+            "in": "query",
+            "name": "namespace",
+            "required": false,
+            "description": "A top-level key of the sensor's attributes, such as s2. With it, the request body is that namespace's new contents, which replace only that namespace (the rest of the sensor is untouched); If-Match is compared with the namespace's ETag (from GET with the same namespace), so a change elsewhere does not make it stale; and the response is the namespace's new contents with their new ETag.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "description": "The ETag of the sensor, as read with GET. If the sensor changed since, the update is refused with 412. Without it, the update is made regardless.",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -433,6 +468,14 @@
         "responses": {
           "200": {
             "description": "Updated Sensor",
+            "headers": {
+              "ETag": {
+                "description": "The ETag of the sensor, as GET returns it. Send it back in If-Match on PATCH, so that the update is refused (412) if the sensor changed meanwhile.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -464,6 +507,9 @@
           },
           "403": {
             "description": "INVALID_SENDER"
+          },
+          "412": {
+            "description": "PRECONDITION_FAILED (the sensor, or with the namespace parameter that namespace, changed since the ETag sent in If-Match)"
           },
           "422": {
             "description": "UNPROCESSABLE_ENTITY"
@@ -553,7 +599,7 @@
       },
       "post": {
         "summary": "Creates a new sensor annotation.",
-        "description": "This endpoint creates a new <a href=\"/ui/static/documentation/html/search.html?q=annotation\" target=\"_blank\" rel=\"noopener noreferrer\">annotation</a> on a sensor.\n\nPosting an annotation that already exists (same content, start, prior, type and source) returns it with status 200.\nWith a prior, a different end updates the end of the existing annotation,\nunless it is also linked to other sensors, assets or organisations: then the request is refused with status 409.\n",
+        "description": "This endpoint creates a new <a href=\"/ui/static/documentation/html/search.html?q=annotation\" target=\"_blank\" rel=\"noopener noreferrer\">annotation</a> on a sensor.\n\nPosting an annotation that already exists (same content, start, prior, type and source) returns it with status 200.\nWith a prior, a different end changes the end of the existing annotation, if this server allows overwriting data (FLEXMEASURES_ALLOW_DATA_OVERWRITE).\nOtherwise, the request is refused with status 409.\nWithout a prior, a different end creates a separate annotation.\nAn annotation is one event, shared by every organisation, asset and sensor it is linked to, so its new end shows on all of them.\nChanging its end therefore needs permission to annotate each of them; otherwise, the request is refused with status 403 and nothing changes.\nTo keep separate events apart, give them a distinct content, for example by including the asset name.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -1186,27 +1232,79 @@
                       "type": "string",
                       "description": "Unit of the schedule's values."
                     },
+                    "sign-convention": {
+                      "type": "string",
+                      "enum": [
+                        "consumption-positive",
+                        "production-positive"
+                      ],
+                      "description": "The sign convention of the schedule's values, and of any <code>reaction</code> objects, always stated, also where the request left it at the default.\nFor a <code>wysiwyg</code> request, it is the convention in which the sensor stores its values (consumption-positive where its <code>consumption_is_positive</code> attribute is true).\n"
+                    },
                     "reaction": {
                       "type": "array",
-                      "description": "Per-slot reaction rules, only present when the device's flex-model set <code>react</code> to true.\nEach object corresponds to one schedule value and describes how the device should react locally to a deviation at the connection.\nThe price kink is the bend in the cost of the connection as a function of its net power, at 0 kW where importing costs the consumption price and exporting earns only the lower production price, or at a capacity that binds; the plan sits there, so a deviation there is best absorbed by the device.\nThe client evaluates <code>setpoint = clip(p - react * (m_uncontrolled - reference), band)</code>, with <code>p</code> the scheduled value and <code>m_uncontrolled = meter - sum of the reacting devices' power</code>;\n<code>m_uncontrolled - reference</code> is the deviation from the balance point.\nAbsorbing a deviation costs the device energy that nothing in the rules makes up for, so a controller following the rules must trigger a new schedule after absorbing, once the state of charge has drifted by a set amount from the plan, and in any case before a target.\nOn a sensor coarser than the scheduling resolution, a slot whose sub-slot rules disagree, or whose value lies outside their band, gets react 0, the mean of the sub-slot references, and the value as its band.\nValues share the schedule's unit and sign convention, and every value is a finite number.\n",
+                      "description": "Per-slot reaction curves, only present when the device's flex-model set <code>react</code> to true.\nExperimental: not part of the stable API v3, and its design may still change, without a deprecation period.\nEach object corresponds to one schedule value and describes how the device should react locally to a deviation at the connection.\nThe client sets the device to the curve's value at <code>m_uncontrolled - reference</code>, with <code>m_uncontrolled = meter - sum of the power of the devices that set react</code> (measured where a device's curve is not flat, planned where it is), in the order of the flex-model, each device taking the deviation left by the devices before it.\nAbsorbing a deviation costs the device energy that nothing in the rules makes up for, so a controller following the rules must trigger a new schedule after absorbing, once the state of charge has drifted by a set amount from the plan, and in any case before a target, and when a deviation goes beyond the curve's ends.\nOn a sensor coarser than the scheduling resolution, a slot whose sub-slot curves disagree gets the mean of the sub-slot references, and a single point at the value as its curve.\nValues share the schedule's unit and its <code>sign-convention</code>, and every value is a finite number:\nthe schedule values, <code>reference</code>, both axes of <code>curve</code> and each group's <code>reference</code> and <code>range</code>.\nA deviation is the uncontrolled power minus the reference in that convention (consumption-positive: a positive deviation is more uncontrolled consumption),\nso a device absorbing a deviation one to one has a slope of -1 in either convention.\n",
                       "items": {
                         "type": "object",
                         "properties": {
                           "reference": {
                             "type": "number",
-                            "description": "The uncontrolled power the plan is balanced against. Usually the uncontrolled forecast the plan assumed; where a device's operation modes make the plan miss the price kink, the balance point, being the forecast shifted by the plan's miss (the negative of the planned device power where the plan holds the connection at zero, the capacity minus the planned device power where a capacity binds)."
+                            "description": "The uncontrolled power the plan is balanced against, uncontrolled as the client sees it, i.e. everything at the connection but the devices that set react. Usually the uncontrolled forecast the plan assumed plus the plans of the flexible devices that did not set react; where a device's operation modes make the plan miss the price kink, the balance point, being the forecast shifted by the plan's miss (the negative of the planned device power where the plan holds the connection at zero, the capacity minus the planned device power where a capacity binds)."
                           },
-                          "react": {
-                            "type": "number",
-                            "description": "The share of the deviation from the balance point the device absorbs, from 0 (follow the plan) to 1 (absorb it one to one); 1 where the price kink is within the device's reach and its band is more than a single point. In a slot where the operation modes shape the plan, the deviation is non-zero even for a house exactly as forecast, and rounding the setpoint into the band brings it back to the plan. This version emits 0 or 1, shares in between are reserved for a later version."
-                          },
-                          "band": {
+                          "curve": {
                             "type": "array",
-                            "description": "The power ranges the device may move within during this slot, as [min, max] pairs, being every range the plan leaves feasible, narrowed by the device's state-of-charge limits, hard and soft alike.\nWhether and when the device changes mode is the controller's policy; a reacting device rounds a value in a hole between two ranges to the edge on the side of its current mode.\nOff the kink (the plan's connection power is not at the kink, the plan's miss is not shaped by operation modes, and no capacity binds), the band only extends from the plan to the side that absorbs deviations towards the kink,\nso the device absorbs deviations that would push the connection across the kink, and follows the plan against deviations that push it further away.\nA deviation away from the kink then leaves a residual outside the band, which a controller may treat as a reason to re-plan (an expected band exit, not a failed rule).\nA band of a single point gives react 0, and a device with react 0 gets the single range [p, p].\n",
+                            "description": "The device's setpoint for each deviation from the reference, as [deviation, setpoint] pairs with ascending deviations.\nLinear between two points and flat beyond the first and last; a repeated deviation is a jump between two operation modes, and right at a jump the setpoint on the side of zero deviation applies. At a jump at exactly zero deviation, the device keeps its scheduled value.\nEach setpoint minimises the cost of every commitment the device moves at the connection: the price kink, site capacities, and custom commitments.\nThe capacities of groups the device belongs to are left to the client, by way of <code>groups</code>.\nWhether and when the device changes mode near a jump is the client's policy. Clients must evaluate curves of any number of points.\nA slot where the device does not react gets a single point at the scheduled value.\n",
                             "items": {
                               "type": "array",
                               "items": {
                                 "type": "number"
+                              },
+                              "minItems": 2,
+                              "maxItems": 2
+                            }
+                          },
+                          "groups": {
+                            "type": "array",
+                            "description": "Only present where the device belongs to a group of devices with its own capacities, such as a feeder or a hybrid inverter.\nPer group, its own reference (its planned flow) and the range within which its flow may deviate from it.\nThe client caps the device's setpoint so that the group's flow stays within <code>reference + range</code>,\ngiven what the group's other members (<code>members</code>, by power sensor) run at that moment, and their plans for those it does not know;\nwhat the cap leaves of the deviation passes to the devices after it in the order of the flex-model, as any deviation a device does not absorb.\n",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "group": {
+                                  "type": "object",
+                                  "description": "The group, referenced as in the flex-model's <code>group</code> field, such as <code>{\"asset\": 8}</code>."
+                                },
+                                "members": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object"
+                                  },
+                                  "description": "The power sensors of the group's devices, as sensor references, such as <code>{\"sensor\": 15}</code>."
+                                },
+                                "reference": {
+                                  "type": "number",
+                                  "description": "The group's planned flow."
+                                },
+                                "range": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "number",
+                                    "nullable": true
+                                  },
+                                  "minItems": 2,
+                                  "maxItems": 2,
+                                  "description": "The lowest and highest deviation of the group's flow from its reference, <code>null</code> on a side without a limit. Hard and breach-priced capacities alike; a breach-priced one the plan already crosses is left out."
+                                },
+                                "curve": {
+                                  "type": "array",
+                                  "description": "Only present where a breach-priced capacity narrows the range: how far the group's flow pays to deviate, per deviation of the uncontrolled power,\nas [deviation, group deviation] pairs, read like the device's curve. The client widens the range towards the curve's value at the deviation it sees.\nThe curve never goes past the group's hard power capacity.\n",
+                                  "items": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "number"
+                                    },
+                                    "minItems": 2,
+                                    "maxItems": 2
+                                  }
+                                }
                               }
                             }
                           }
@@ -2260,7 +2358,7 @@
                       "event_datetime": {
                         "type": "string",
                         "format": "date-time",
-                        "description": "Timestamp when the event occurred."
+                        "description": "Timestamp when the event occurred, in the timezone of the requesting user."
                       },
                       "active_user_id": {
                         "type": "integer",
@@ -2275,12 +2373,12 @@
                     "value": [
                       {
                         "event": "User test user deleted",
-                        "event_datetime": "2021-01-01T00:00:00",
+                        "event_datetime": "2021-01-01T00:00:00+01:00",
                         "active_user_id": 1
                       },
                       {
                         "event": "Account name changed to \"New Corp\"",
-                        "event_datetime": "2021-01-02T10:30:00",
+                        "event_datetime": "2021-01-02T10:30:00+01:00",
                         "active_user_id": 5
                       }
                     ]
@@ -2641,7 +2739,7 @@
     "/api/v3_0/accounts/{id}/annotations": {
       "post": {
         "summary": "Creates a new account annotation.",
-        "description": "This endpoint creates a new <a href=\"/ui/static/documentation/html/search.html?q=annotation\" target=\"_blank\" rel=\"noopener noreferrer\">annotation</a> on an account.\n\nPosting an annotation that already exists (same content, start, prior, type and source) returns it with status 200.\nWith a prior, a different end updates the end of the existing annotation,\nunless it is also linked to other sensors, assets or organisations: then the request is refused with status 409.\n",
+        "description": "This endpoint creates a new <a href=\"/ui/static/documentation/html/search.html?q=annotation\" target=\"_blank\" rel=\"noopener noreferrer\">annotation</a> on an account.\n\nPosting an annotation that already exists (same content, start, prior, type and source) returns it with status 200.\nWith a prior, a different end changes the end of the existing annotation, if this server allows overwriting data (FLEXMEASURES_ALLOW_DATA_OVERWRITE).\nOtherwise, the request is refused with status 409.\nWithout a prior, a different end creates a separate annotation.\nAn annotation is one event, shared by every organisation, asset and sensor it is linked to, so its new end shows on all of them.\nChanging its end therefore needs permission to annotate each of them; otherwise, the request is refused with status 403 and nothing changes.\nTo keep separate events apart, give them a distinct content, for example by including the asset name.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -2785,7 +2883,7 @@
                       "data": [
                         {
                           "event": "User test user deleted",
-                          "event_datetime": "2021-01-01T00:00:00",
+                          "event_datetime": "2021-01-01T00:00:00+01:00",
                           "active_user_name": "Test user"
                         }
                       ],
@@ -2860,8 +2958,8 @@
                         "id": 1,
                         "timezone": "Europe/Amsterdam",
                         "username": "Test Prosumer User",
-                        "last_login_at": "2022-05-09T10:47:13.410321",
-                        "last_seen_at": "2022-05-09T10:47:13.410321"
+                        "last_login_at": "2022-05-09T12:47:13.410321+02:00",
+                        "last_seen_at": "2022-05-09T12:47:13.410321+02:00"
                       }
                     }
                   }
@@ -2947,8 +3045,8 @@
                           "id": 1,
                           "timezone": "Europe/Amsterdam",
                           "username": "Test Prosumer User",
-                          "last_login_at": "2022-05-09T10:47:13.410321",
-                          "last_seen_at": "2022-05-09T10:47:13.410321"
+                          "last_login_at": "2022-05-09T12:47:13.410321+02:00",
+                          "last_seen_at": "2022-05-09T12:47:13.410321+02:00"
                         }
                       ]
                     }
@@ -3022,6 +3120,7 @@
             "schema": {
               "type": "string",
               "enum": [
+                "id",
                 "username",
                 "email",
                 "lastLogin",
@@ -3091,8 +3190,8 @@
                           "id": 1,
                           "timezone": "Europe/Amsterdam",
                           "username": "Test Prosumer User",
-                          "last_login_at": "2022-05-09T10:47:13.410321",
-                          "last_seen_at": "2022-05-09T10:47:13.410321"
+                          "last_login_at": "2022-05-09T12:47:13.410321+02:00",
+                          "last_seen_at": "2022-05-09T12:47:13.410321+02:00"
                         }
                       ]
                     }
@@ -3468,7 +3567,7 @@
                         "data": [
                           {
                             "event": "Asset test asset deleted",
-                            "event_datetime": "2021-01-01T00:00:00",
+                            "event_datetime": "2021-01-01T00:00:00+01:00",
                             "active_user_name": "Test user"
                           }
                         ],
@@ -3632,7 +3731,7 @@
       },
       "get": {
         "summary": "Fetch a given asset.",
-        "description": "This endpoint gets an asset.",
+        "description": "This endpoint gets an asset.\n\nIts ETag header changes when the asset changes (anything this endpoint returns, its attributes included).\nSend it back in an If-Match header when you update the asset, so that you do not overwrite what another client changed meanwhile.\n\nWith the namespace parameter (e.g. ?namespace=s2), only that top-level key of the asset's attributes is returned, with an ETag of its own.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -3647,11 +3746,28 @@
               "type": "integer"
             },
             "required": true
+          },
+          {
+            "in": "query",
+            "name": "namespace",
+            "required": false,
+            "description": "A top-level key of the asset's attributes, such as s2. With it, the response is only that namespace's contents (or {} if it does not exist yet), and the ETag is of those contents.",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
           "200": {
             "description": "PROCESSED",
+            "headers": {
+              "ETag": {
+                "description": "The ETag of the asset, as GET returns it. Send it back in If-Match on PATCH, so that the update is refused (412) if the asset changed meanwhile.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
             "content": {
               "application/json": {
                 "examples": {
@@ -3692,7 +3808,7 @@
       },
       "patch": {
         "summary": "Update an asset given its identifier.",
-        "description": "This endpoint sets data for an existing asset.\nAny subset of asset fields can be sent.\n\nThe following fields are not allowed to be updated:\n- id\n\nThe optional `account_id` field is deprecated. If supplied, it must match the asset's current account; it cannot change ownership.\n",
+        "description": "This endpoint sets data for an existing asset.\nAny subset of asset fields can be sent.\n\nThe following fields are not allowed to be updated:\n- id\n\nThe optional `account_id` field is deprecated. If supplied, it must match the asset's current account; it cannot change ownership.\n\nSend the ETag from GET in an If-Match header to have the update refused (412) if the asset changed since you read it.\nAttributes are replaced as a whole, so this keeps you from overwriting what another client changed meanwhile.\n\nWith the namespace parameter (e.g. ?namespace=s2), the body holds only that top-level key's new contents, which replace that namespace alone.\nClients that each keep to their own namespace then do not get in each other's way.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -3707,6 +3823,24 @@
               "type": "integer"
             },
             "required": true
+          },
+          {
+            "in": "query",
+            "name": "namespace",
+            "required": false,
+            "description": "A top-level key of the asset's attributes, such as s2. With it, the request body is that namespace's new contents, which replace only that namespace (the rest of the asset is untouched); If-Match is compared with the namespace's ETag (from GET with the same namespace), so a change elsewhere does not make it stale; and the response is the namespace's new contents with their new ETag.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "description": "The ETag of the asset, as read with GET. If the asset changed since, the update is refused with 412. Without it, the update is made regardless.",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -3730,6 +3864,14 @@
         "responses": {
           "200": {
             "description": "PROCESSED",
+            "headers": {
+              "ETag": {
+                "description": "The ETag of the asset, as GET returns it. Send it back in If-Match on PATCH, so that the update is refused (412) if the asset changed meanwhile.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
             "content": {
               "application/json": {
                 "examples": {
@@ -3757,6 +3899,9 @@
           },
           "403": {
             "description": "INVALID_SENDER"
+          },
+          "412": {
+            "description": "PRECONDITION_FAILED (the asset, or with the namespace parameter that namespace, changed since the ETag sent in If-Match)"
           },
           "422": {
             "description": "UNPROCESSABLE_ENTITY"
@@ -3973,7 +4118,7 @@
       },
       "patch": {
         "summary": "Update an automation.",
-        "description": "Any subset of the fields can be sent.\n\nChanging the recurrence or the timezone, or reactivating the automation, resets its cursor to just before the minute of the change,\nso runs from before it are not caught up on, while a run due in that very minute still is.\nAn automation's runs wait for the latest runs of the automations in `depends-on` that are due at or before their own scheduled time,\nso either side of a dependency can change its recurrence or timezone.\nFlagging an automation as critical, or no longer critical, leaves its cursor as it is, as it does not change which runs are due.\nUnless you are an admin, a new cron expression may not run more often than the minimum interval for the automation's type:\nby default once every 15 minutes, and once an hour for forecasting automations\n(a host can change this with the `FLEXMEASURES_AUTOMATION_MIN_INTERVAL` setting).\n\nNew `parameters`, a new `data-generator` or `config`, or another `source` are validated as on creation, including the access checks on the sensors involved.\nEvery run of the automation checks the access of the user it runs as (`runs-as`: its creator, at first), who stays the same,\nso the sensors involved are checked against the access of both the user making the change and that user.\nWhen that user may not run the edited automation, the 403 response carries `reason: run-user-inactive` (they are missing or inactive) or `reason: run-user-lacks-access` (their access falls short).\nSet `run-as-me` to have the automation run as the user making the change from then on, instead;\nthe sensors are then checked against that user's access only, and the switch is written to the asset's audit log.\nUse this to take over an automation whose runs are refused, for instance because that user's account was deactivated, or they no longer have access to one of its sensors.\nAdmins, the account admins of the asset's organisation and its consultants can instead hand the automation to someone else, by sending that user's ID as `run-as` (for instance, before a colleague leaves).\nThe change is refused (403, with `reason: named-run-user-lacks-access` and the `refusal`) when that user could not run the automation, as every run would then be refused,\nand a user who does not exist, is inactive, or is not one you may see, is refused alike (422, under `run-as`).\nAn automation set up through the CLI runs as nobody, as the CLI is trusted:\nan edit of it is checked against the access of the user making the change only, and its runs stay unchecked.\nA new `config` replaces the current one as a whole, so it has to repeat any setting to keep.\nIt moves the automation to the data source storing that config, and the old data source is left as it is,\nbecause other automations may share it, and what was computed under it was computed with its config.\nSending a `data-generator` without a `config`, or the other way round, keeps the one left out.\nRuns before and after such a change are kept apart, while which runs are due stays the same.\nA schedule automation's data source follows from the asset, so it accepts new `parameters` only.\n\nRequires permission to add data under the asset.\n",
+        "description": "Any subset of the fields can be sent.\n\nChanging the recurrence or the timezone, or reactivating the automation, resets its cursor to just before the minute of the change,\nso runs from before it are not caught up on, while a run due in that very minute still is.\nAn automation's runs wait for the latest runs of the automations in `depends-on` that are due at or before their own scheduled time,\nso either side of a dependency can change its recurrence or timezone.\nFlagging an automation as critical, or no longer critical, leaves its cursor as it is, as it does not change which runs are due.\nUnless you are an admin, a new cron expression may not run more often than the minimum interval for the automation's type:\nby default once every 15 minutes, once an hour for automations whose jobs go to the forecasting queue,\nand once a minute for those whose jobs go to the ingestion queue, such as automations of plugins that import data\n(a host can change this with the `FLEXMEASURES_AUTOMATION_MIN_INTERVAL` setting).\n\nNew `parameters`, a new `data-generator` or `config`, or another `source` are validated as on creation, including the access checks on the sensors involved.\nEvery run of the automation checks the access of the user it runs as (`runs-as`: its creator, at first), who stays the same,\nso the sensors involved are checked against the access of both the user making the change and that user.\nWhen that user may not run the edited automation, the 403 response carries `reason: run-user-inactive` (they are missing or inactive) or `reason: run-user-lacks-access` (their access falls short).\nSet `run-as-me` to have the automation run as the user making the change from then on, instead;\nthe sensors are then checked against that user's access only, and the switch is written to the asset's audit log.\nUse this to take over an automation whose runs are refused, for instance because that user's account was deactivated, or they no longer have access to one of its sensors.\nAdmins, the account admins of the asset's organisation and its consultants can instead hand the automation to someone else, by sending that user's ID as `run-as` (for instance, before a colleague leaves).\nThe change is refused (403, with `reason: named-run-user-lacks-access` and the `refusal`) when that user could not run the automation, as every run would then be refused,\nand a user who does not exist, is inactive, or is not one you may see, is refused alike (422, under `run-as`).\nAn automation set up through the CLI runs as nobody, as the CLI is trusted:\nan edit of it is checked against the access of the user making the change only, and its runs stay unchecked.\nA new `config` replaces the current one as a whole, so it has to repeat any setting to keep.\nIt moves the automation to the data source storing that config, and the old data source is left as it is,\nbecause other automations may share it, and what was computed under it was computed with its config.\nSending a `data-generator` without a `config`, or the other way round, keeps the one left out.\nRuns before and after such a change are kept apart, while which runs are due stays the same.\nA schedule automation's data source follows from the asset, so it accepts new `parameters` only.\n\nRequires permission to add data under the asset.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -4292,7 +4437,7 @@
       },
       "post": {
         "summary": "Create an automation on an asset.",
-        "description": "Create a recurring forecasting, scheduling, reporting or plugin-defined task on the asset.\nThe parameters are validated by the schema matching the automation type:\nforecast parameters for type `forecasting`,\na schedule trigger message (without the asset id) for type `scheduling`,\nreport parameters for type `reporting`, or the registered plugin schema.\nRequires permission to add data under the asset.\n\nAn automation runs again and again, so its parameters cannot fix a moment in time:\na `start`, `end` or `prior` among them is refused.\nSay instead how the period each run covers relates to that run,\nwith two of `start-offset`, `end-offset` and `duration`.\nThe offsets are chains of comma-separated Pandas offsets, plus `DB` (day begin) and `HB` (hour begin),\napplied to the time the run was due, on the automation's own clock.\nLeave the timing out to start at the time of each run,\nor, for a report, to cover the period since the last successful report.\n\nThe automation can only involve sensors that you have access to yourself:\nread access to the sensors it reads data from,\nand permission to record data on the sensors it writes to.\n\nAn automation can wait for other automations that it consumes the results of, listed in `depends-on`.\nEach of its runs then waits for their latest runs due at or before its own scheduled time, and queues its jobs once those ended,\nor is skipped if one of them failed, unless that dependency has `allow-failure` set.\nThe automations it waits for can be on any asset you can read, and may recur on another schedule.\n\nUnless you are an admin, the cron expression may not run more often than the minimum interval for the automation's type:\nby default once every 15 minutes, and once an hour for forecasting automations\n(a host can change this with the `FLEXMEASURES_AUTOMATION_MIN_INTERVAL` setting).\nCreating an automation counts against the trigger rate limit.\n",
+        "description": "Create a recurring forecasting, scheduling, reporting or plugin-defined task on the asset.\nThe parameters are validated by the schema matching the automation type:\nforecast parameters for type `forecasting`,\na schedule trigger message (without the asset id) for type `scheduling`,\nreport parameters for type `reporting`, or the registered plugin schema.\nRequires permission to add data under the asset.\n\nAn automation runs again and again, so its parameters cannot fix a moment in time:\na `start`, `end` or `prior` among them is refused.\nSay instead how the period each run covers relates to that run,\nwith two of `start-offset`, `end-offset` and `duration`.\nThe offsets are chains of comma-separated Pandas offsets, plus `DB` (day begin) and `HB` (hour begin),\napplied to the time the run was due, on the automation's own clock.\nLeave the timing out to start at the time of each run,\nor, for a report, to cover the period since the last successful report.\n\nThe automation can only involve sensors that you have access to yourself:\nread access to the sensors it reads data from,\nand permission to record data on the sensors it writes to.\n\nAn automation can wait for other automations that it consumes the results of, listed in `depends-on`.\nEach of its runs then waits for their latest runs due at or before its own scheduled time, and queues its jobs once those ended,\nor is skipped if one of them failed, unless that dependency has `allow-failure` set.\nThe automations it waits for can be on any asset you can read, and may recur on another schedule.\n\nUnless you are an admin, the cron expression may not run more often than the minimum interval for the automation's type:\nby default once every 15 minutes, once an hour for automations whose jobs go to the forecasting queue,\nand once a minute for those whose jobs go to the ingestion queue, such as automations of plugins that import data\n(a host can change this with the `FLEXMEASURES_AUTOMATION_MIN_INTERVAL` setting).\nCreating an automation counts against the trigger rate limit.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -4993,7 +5138,7 @@
     "/api/v3_0/assets/{id}/kpis": {
       "get": {
         "summary": "Get daily KPIs for an asset.",
-        "description": "Gets statistics for sensors for the given time range.\nThe asset attribute `sensors_to_show_as_kpis` determines which sensors are considered.\nRead more [here](https://flexmeasures.readthedocs.io/latest/views/asset-data.html#showing-daily-kpis).\n\nThe sensors are expected to have a daily resolution, suitable for KPIs.\nEach sensor has a preferred function to downsample the daily values to the KPI value.\n\nThis endpoint returns a list of KPIs for the asset.\n",
+        "description": "Gets statistics for sensors for the given time range.\nThe asset attribute `sensors_to_show_as_kpis` determines which sensors are considered.\nRead more [here](https://flexmeasures.readthedocs.io/latest/views/asset-data.html#showing-daily-kpis).\n\nThe sensors are expected to have a daily resolution, suitable for KPIs.\nEach sensor has a preferred function to downsample the daily values to the KPI value.\n\nThis endpoint returns a list of KPIs for the asset. The `has_missing_kpi_days`\nfield indicates whether a daily KPI has no usable result for one or more calendar\ndays in the requested range.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -5038,6 +5183,7 @@
                   "kpi_response": {
                     "summary": "KPI response",
                     "value": {
+                      "has_missing_kpi_days": false,
                       "data": [
                         {
                           "sensor": 145046,
@@ -5389,7 +5535,7 @@
     "/api/v3_0/assets/{id}/annotations": {
       "post": {
         "summary": "Creates a new asset annotation.",
-        "description": "This endpoint creates a new <a href=\"/ui/static/documentation/html/search.html?q=annotation\" target=\"_blank\" rel=\"noopener noreferrer\">annotation</a> on an asset.\n\nPosting an annotation that already exists (same content, start, prior, type and source) returns it with status 200.\nWith a prior, a different end updates the end of the existing annotation,\nunless it is also linked to other sensors, assets or organisations: then the request is refused with status 409.\n",
+        "description": "This endpoint creates a new <a href=\"/ui/static/documentation/html/search.html?q=annotation\" target=\"_blank\" rel=\"noopener noreferrer\">annotation</a> on an asset.\n\nPosting an annotation that already exists (same content, start, prior, type and source) returns it with status 200.\nWith a prior, a different end changes the end of the existing annotation, if this server allows overwriting data (FLEXMEASURES_ALLOW_DATA_OVERWRITE).\nOtherwise, the request is refused with status 409.\nWithout a prior, a different end creates a separate annotation.\nAn annotation is one event, shared by every organisation, asset and sensor it is linked to, so its new end shows on all of them.\nChanging its end therefore needs permission to annotate each of them; otherwise, the request is refused with status 403 and nothing changes.\nTo keep separate events apart, give them a distinct content, for example by including the asset name.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -5737,7 +5883,7 @@
     "/api/v3_0/assets/{id}/schedules/trigger": {
       "post": {
         "summary": "Trigger scheduling job for any number of devices",
-        "description": "Trigger FlexMeasures to create a schedule for this asset.\nThe flex-model needs to reference the power sensors of flexible devices, which must belong to the given asset,\neither directly or indirectly, by being assigned to one of the asset's (grand)children.\n\nIn this request, you can describe:\n\n- the schedule's main features (when does it start, what unit should it report, prior to what time can we assume knowledge)\n- the flexibility models for the asset's relevant sensors (state and constraint variables, e.g. current state of charge of a battery, or connection capacity)\n- the flexibility context which the asset operates in (other sensors under the same EMS which are relevant, e.g. prices)\n\nFor details on flexibility model and context, [see describing_flexibility](https://flexmeasures.readthedocs.io/stable/features/scheduling.html#describing-flexibility).\nBelow, we'll also list some examples.\nThe schemas we use in this endpoint documentation do not describe the full flexibility model and context (as the docs do), as these are very flexible (e.g. fixed values or sensors). The examples below illustrate how to describe a flexibility model and context.\n\n> <strong>Note:</strong> This endpoint supports scheduling an EMS with multiple flexible devices at once.\n> It can do so jointly (the default) or sequentially\n> (considering previously scheduled sensors as inflexible).\n> To use sequential scheduling, use <code>sequential=true</code> in the JSON body.\n\nThe length of the schedule can be set explicitly through the 'duration' field.\nOtherwise, it is set by [a config setting](https://flexmeasures.readthedocs.io/stable/configuration.html#flexmeasures-planning-horizon), which defaults to 48 hours.\nIf the flex-model contains targets that lie beyond the planning horizon, the length of the schedule is extended to accommodate them.\nFinally, the schedule length is limited by [a config setting](https://flexmeasures.readthedocs.io/stable/configuration.html#flexmeasures-max-planning-horizon), which defaults to 2520 steps of each sensor's resolution.\nTargets that exceed the max planning horizon are not accepted.\n\nThe 'resolution' field governs how often setpoints are allowed to change.\nNote that the resulting schedule is still saved in the resolution of each individual sensor.\n\nThe appropriate algorithm is chosen by FlexMeasures (based on asset type).\nIt's also possible to use custom schedulers and custom flexibility models, [see plugin_customization](https://flexmeasures.readthedocs.io/stable/plugin/customisation.html#plugin-customization).\n\nIf you have ideas for algorithms that should be part of FlexMeasures, let us know: [https://flexmeasures.io/get-in-touch/](https://flexmeasures.io/get-in-touch/)\n",
+        "description": "Trigger FlexMeasures to create a schedule for this asset.\nThe flex-model needs to reference the power sensors of flexible devices, which must belong to the given asset,\neither directly or indirectly, by being assigned to one of the asset's (grand)children.\n\nIn this request, you can describe:\n\n- the schedule's main features (when does it start, what unit should it report, prior to what time can we assume knowledge)\n- the flexibility models for the asset's relevant sensors (state and constraint variables, e.g. current state of charge of a battery, or connection capacity)\n- the flexibility context which the asset operates in (other sensors under the same EMS which are relevant, e.g. prices)\n\nFor details on flexibility model and context, [see describing_flexibility](https://flexmeasures.readthedocs.io/stable/features/scheduling.html#describing-flexibility).\nBelow, we'll also list some examples.\nThe schemas we use in this endpoint documentation do not describe the full flexibility model and context (as the docs do), as these are very flexible (e.g. fixed values or sensors). The examples below illustrate how to describe a flexibility model and context.\n\n> <strong>Note:</strong> This endpoint supports scheduling an EMS with multiple flexible devices at once.\n> It can do so jointly (the default) or sequentially\n> (considering previously scheduled sensors as inflexible).\n> To use sequential scheduling, use <code>sequential=true</code> in the JSON body.\n\nIf a device in the flex-model reacts (<code>react=true</code>), FlexMeasures first refreshes the near term of the forecasts of the inflexible devices in the flex-context,\nfading the level measured over the last minutes into the forecast on record (a nowcast),\nso that the schedule and its reaction rules start from the latest measurements.\nThis takes place only on sensors of assets in the scheduled asset's tree (the asset, its ancestors and its descendants) that belong to the same organisation,\nand the response lists, under `forecast-refresh`, which sensors are nowcast, or why not.\nThe result of the scheduling job reports per sensor, under `forecast-refresh`, whether a nowcast was recorded, or why not.\n[See refreshing forecasts before reacting](https://flexmeasures.readthedocs.io/stable/features/scheduling.html#scheduling-refresh-forecasts).\n\nThe length of the schedule can be set explicitly through the 'duration' field.\nOtherwise, it is set by [a config setting](https://flexmeasures.readthedocs.io/stable/configuration.html#flexmeasures-planning-horizon), which defaults to 48 hours.\nIf the flex-model contains targets that lie beyond the planning horizon, the length of the schedule is extended to accommodate them.\nFinally, the schedule length is limited by [a config setting](https://flexmeasures.readthedocs.io/stable/configuration.html#flexmeasures-max-planning-horizon), which defaults to 2520 steps of each sensor's resolution.\nTargets that exceed the max planning horizon are not accepted.\n\nThe 'resolution' field governs how often setpoints are allowed to change.\nNote that the resulting schedule is still saved in the resolution of each individual sensor.\n\nThe appropriate algorithm is chosen by FlexMeasures (based on asset type).\nIt's also possible to use custom schedulers and custom flexibility models, [see plugin_customization](https://flexmeasures.readthedocs.io/stable/plugin/customisation.html#plugin-customization).\n\nIf you have ideas for algorithms that should be part of FlexMeasures, let us know: [https://flexmeasures.io/get-in-touch/](https://flexmeasures.io/get-in-touch/)\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -6522,13 +6668,13 @@
                       "description": "Daily energy total from a single power or energy sensor.",
                       "reporter": "PandasReporter",
                       "config": {
-                        "required_input": [
+                        "required-input": [
                           {
                             "name": "energy",
                             "unit": "kWh"
                           }
                         ],
-                        "required_output": [
+                        "required-output": [
                           {
                             "name": "daily-energy",
                             "unit": "kWh"
@@ -6536,8 +6682,8 @@
                         ],
                         "transformations": [
                           {
-                            "df_input": "energy",
-                            "df_output": "daily-energy",
+                            "df-input": "energy",
+                            "df-output": "daily-energy",
                             "method": "resample_events",
                             "args": [
                               "1D"
@@ -7423,6 +7569,7 @@
           "sort-by": {
             "type": "string",
             "enum": [
+              "id",
               "username",
               "email",
               "lastLogin",
@@ -7745,7 +7892,7 @@
               "null"
             ],
             "format": "date-time",
-            "description": "Time when the annotation was recorded, in ISO 8601 format (default: now).",
+            "description": "Time when the annotation was recorded, in ISO 8601 format. Stays empty if omitted.",
             "example": "2026-02-01T17:43:56+01:00"
           }
         },
