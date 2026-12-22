@@ -17,7 +17,7 @@ New features
 
 Infrastructure / Support
 -------------------------
-* Speed up the paths that look up all assets below an asset (such as the *Automations* page and automations listing of an asset with its child assets, checking the sensors of a schedule trigger, and deleting an asset), by fetching the whole asset tree with one database query instead of one query per asset in it [see `PR #XXXX <https://www.github.com/FlexMeasures/flexmeasures/pull/XXXX>`_]
+* Speed up the paths that look up all assets below an asset (such as the *Automations* page and automations listing of an asset with its child assets, checking the sensors of a schedule trigger, and deleting an asset), by fetching the whole asset tree with one database query instead of one query per asset in it [see `PR #3080 <https://www.github.com/FlexMeasures/flexmeasures/pull/3080>`_]
 
 Bugfixes
 -----------
