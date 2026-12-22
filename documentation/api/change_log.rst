@@ -5,6 +5,11 @@ API change log
 
 .. note:: The FlexMeasures API follows its own versioning scheme. This is also reflected in the URL (e.g. `/api/v3_0`), allowing developers to upgrade at their own pace.
 
+v3.0-43 | January xx, 2027
+""""""""""""""""""""""""""""
+
+- ``POST /api/v3_0/sensors/<id>/data`` refuses an empty or missing ``values`` list, and a request body that is not a JSON object (such as an array), with a 422 that says what to send, rather than failing with a 500 [see `PR #3073 <https://www.github.com/FlexMeasures/flexmeasures/pull/3073>`_].
+
 v3.0-42 | January xx, 2027
 """"""""""""""""""""""""""""
 
