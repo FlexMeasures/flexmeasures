@@ -254,6 +254,8 @@ dev = [
     "poethepoet>=0.41.0",
     # pre-commit runs the hooks in CI, so keep it locked rather than resolved at run time.
     "pre-commit>=4.6",
+    # Finds imports of packages we do not declare, see [tool.deptry].
+    "deptry>=0.25.1",
     # Type checking
     "mypy>=0.902",
     "types-pytz>=2025.2.0.20251108",
@@ -315,6 +317,22 @@ addopts = "--strict-markers --ignore=docker-compose-data"
 markers = [
     "skip_github: skip test in GitHub Actions. Useful in case the test passes, but breaks the test suite on GH Actions."
 ]
+
+# `uv run deptry .` fails on an import of a package that is not in our dependencies (also run in CI).
+# It looks up which package a module comes from in the environment, so run it with the dev and test groups installed.
+[tool.deptry]
+# Tests run from the lockfile, with the test group installed, so a package they lack shows right away.
+extend_exclude = [".*/tests/.*", ".*conftest\\.py", "documentation/"]
+# DEP002 (declared, but never imported) does not fit us: we declare database drivers, pandas' Excel readers, hashing backends and security floors.
+ignore = ["DEP002"]
+
+[tool.deptry.package_module_name_map]
+# From 1.9.5 on, libpass is an alias which has no modules itself, but installs passlib.
+libpass = ["passlib"]
+
+[tool.deptry.per_rule_ignores]
+# Optional tools for developers, only imported when used.
+DEP004 = ["pyinstrument", "sqlalchemy_schemadisplay"]
 
 # Restrict uv's dependency resolution to the three real target platforms.
 # Without this, uv generates fork markers for impossible platform combinations
