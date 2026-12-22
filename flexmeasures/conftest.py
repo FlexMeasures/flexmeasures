@@ -2444,3 +2444,11 @@ def plugin_sensor_chart_type(app):
     finally:
         SENSOR_CHART_TYPES.pop(chart_type.name, None)
         LEGACY_SENSOR_CHART_TYPE_NAMES.pop(chart_type.legacy_name, None)
+
+
+@pytest.fixture
+def fake_connector_admin(requests_mock):
+    """A fake connector daemon implementing the admin API contract, reachable through ``requests`` at its ``base_url``."""
+    from flexmeasures.tests.fake_connector_admin import FakeConnectorAdmin
+
+    return FakeConnectorAdmin(requests_mock)

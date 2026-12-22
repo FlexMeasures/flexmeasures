@@ -190,9 +190,32 @@ def register_plugins(app: Flask):  # noqa: C901
         for hook in getattr(module, "__automation_failure_hooks__", []):
             register_automation_failure_hook(app, hook)
 
+        add_attribute_namespaces(
+            app, plugin_name, getattr(module, "__attribute_namespaces__", [])
+        )
+
         app.config["LOADED_PLUGINS"][plugin_name] = plugin_version
     app.logger.info(f"Loaded plugins: {app.config['LOADED_PLUGINS']}")
     sentry_sdk.set_context("plugins", app.config.get("LOADED_PLUGINS", {}))
+
+
+def add_attribute_namespaces(app: Flask, plugin_name: str, namespaces) -> None:
+    """Add the attribute namespaces a plugin writes to the FLEXMEASURES_ATTRIBUTE_NAMESPACES setting, so the UI shows each as a table of its own.
+
+    A plugin lists them in its (optional) ``__attribute_namespaces__``, such as ``["ven_client"]``.
+    Namespaces the setting already lists are not added again, and the setting is replaced rather than changed in place,
+    so that the list in the config defaults stays as it is.
+    """
+    if isinstance(namespaces, str) or not all(
+        isinstance(namespace, str) for namespace in namespaces
+    ):
+        app.logger.error(
+            f"Plugin {plugin_name} lists its attribute namespaces as {namespaces!r}, but they should be a list of strings, such as ['{plugin_name}']. They are not shown as tables of their own."
+        )
+        return
+    listed = list(app.config.get("FLEXMEASURES_ATTRIBUTE_NAMESPACES") or [])
+    listed += [namespace for namespace in namespaces if namespace not in listed]
+    app.config["FLEXMEASURES_ATTRIBUTE_NAMESPACES"] = listed
 
 
 def check_config_settings(app, settings: dict[str, dict]):
