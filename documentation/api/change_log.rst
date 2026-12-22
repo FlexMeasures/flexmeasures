@@ -5,6 +5,11 @@ API change log
 
 .. note:: The FlexMeasures API follows its own versioning scheme. This is also reflected in the URL (e.g. `/api/v3_0`), allowing developers to upgrade at their own pace.
 
+v3.0-44 | January xx, 2027
+""""""""""""""""""""""""""""
+
+- ``POST /api/v3_0/sensors/<id>/data/upload`` refuses a file it cannot read with a 422 that names the file and the reason (under ``uploaded-files``, by the position of the file), rather than failing with a 500. ``POST /api/v3_0/sensors/<id>/data`` does the same for data that turns out invalid only when it is processed (meter data in the future, or a prognosis of the past). With a worker on the ingestion queue, the request is still accepted first, and the status of the job gives the reason [see `PR #3082 <https://www.github.com/FlexMeasures/flexmeasures/pull/3082>`_].
+
 v3.0-43 | January xx, 2027
 """"""""""""""""""""""""""""
 

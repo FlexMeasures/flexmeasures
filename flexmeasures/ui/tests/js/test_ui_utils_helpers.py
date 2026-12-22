@@ -185,6 +185,11 @@ def test_poll_job_status_reports_failure(assert_js):
         eq("a failure answered with 422 is passed on", failedWith422 && failedWith422.message, "Bad data in row 4");
         eq("and shown too", toasts.at(-1), {message: "Bad data in row 4", type: "error"});
 
+        // A reason may quote the user's data, such as an uploaded file
+        window.fetch = async () => ({ok: false, status: 422, statusText: "UNPROCESSABLE ENTITY", json: async () => ({status: "FAILED", message: "Not a time: <i>now</i>"})});
+        await new Promise((resolve) => pollJobStatus("x", {intervalMs: 5, onFailed: resolve}));
+        eq("markup in a reason is shown as text", toasts.at(-1), {message: "Not a time: &lt;i&gt;now&lt;/i&gt;", type: "error"});
+
         // A job that is gone is answered with 404 and a status that is not a job's, which must end the polling rather than keep it going
         window.fetch = async () => ({ok: false, status: 404, statusText: "NOT FOUND", json: async () => ({status: "ERROR", message: "Job x not found."})});
         const gone = await Promise.race([

@@ -702,33 +702,35 @@
                     }
                 } else {
                     const data = await response.json();
+                    // The messages may quote the uploaded file, and toasts render HTML
+                    const showUploadError = (message) => showToast(escapeHtml(message), "error");
                     if (typeof data.message === "string") {
-                        showToast(data.message, "error");
+                        showUploadError(data.message);
                     } else {
                         const messageKeys = Object.keys(data.message);
                         messageKeys.forEach(mKey => {
                             if (data.message[mKey] === undefined) {
-                                showToast(data.message, "error");
+                                showUploadError(data.message);
                             }
                             else {
                                 for (const [key, value] of Object.entries(data.message[mKey])) {
                                     if (typeof value === 'string') {
-                                        showToast(value, "error");
+                                        showUploadError(value);
                                     } else if (Array.isArray(value)) {
                                         value.forEach(element => {
-                                            showToast(element, "error");
+                                            showUploadError(element);
                                         });
                                     } else if (typeof value === 'object' && value !== null) {
                                         Object.values(value).forEach(element => {
                                             if (Array.isArray(element)) {
-                                                element.forEach(item => showToast(item, "error"));
+                                                element.forEach(item => showUploadError(item));
                                             } else {
-                                                showToast(element, "error");
+                                                showUploadError(element);
                                             }
                                         });
                                     } else {
                                         // fallback for unexpected types
-                                        showToast(String(value), "error");
+                                        showUploadError(String(value));
                                     }
                                 }
                             }
