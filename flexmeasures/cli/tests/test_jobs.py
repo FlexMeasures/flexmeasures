@@ -396,6 +396,314 @@ def test_abandoned_scheduling_job_cleanup_uses_exception_handler(app, clean_job_
         assert job.id not in registry
 
 
+def add_finished_jobs(
+    queue,
+    n: int,
+    waiting_time: float,
+    service_time: float,
+    span: float,
+) -> None:
+    """Add n jobs to the queue's finished registry, spread over the last span seconds, each with the given waiting and service times."""
+    from datetime import timedelta
+
+    from rq.utils import now, utcformat
+
+    end = now()
+    for i in range(n):
+        job = queue.enqueue(sum, [1, 2])
+        queue.remove(job)
+        ended_at = end - timedelta(seconds=span * i / n)
+        started_at = ended_at - timedelta(seconds=service_time)
+        enqueued_at = started_at - timedelta(seconds=waiting_time)
+        queue.connection.hset(
+            f"rq:job:{job.id}",
+            mapping={
+                "enqueued_at": utcformat(enqueued_at),
+                "started_at": utcformat(started_at),
+                "ended_at": utcformat(ended_at),
+                "status": "finished",
+            },
+        )
+        # As RQ does when a job ends: the registry is ordered by when jobs ended (plus their result TTL)
+        queue.connection.zadd(
+            queue.finished_job_registry.key,
+            {job.id: int(ended_at.timestamp()) + 3600},
+        )
+
+
+def stats_rows(output: str, queue_name: str) -> list[list[str]]:
+    """Return the rows of a queue in the tables printed by `flexmeasures jobs stats`: first its averages, then its snapshot."""
+    rows = [line.split() for line in output.splitlines()]
+    return [row for row in rows if row and row[0] == queue_name]
+
+
+def test_jobs_stats_reports_a_burst_apart_from_the_utilisation(app, clean_job_redis):
+    """A burst of queued jobs shows up as a backlog to clear, but does not count towards the utilisation, nor the average waiting time."""
+    from flexmeasures.cli.jobs import fm_jobs
+
+    n_finished, n_queued = 360, 20
+    waiting_time, service_time = 3, 10
+    with app.app_context():
+        ingestion = app.queues["ingestion"]
+        add_finished_jobs(
+            ingestion, n_finished, waiting_time, service_time, span=50 * 60
+        )
+        for _ in range(n_queued):
+            ingestion.enqueue(sum, [1, 2])
+        # Two workers serve the ingestion queue, one of which also serves all other queues.
+        SimpleWorker([ingestion], connection=ingestion.connection).register_birth()
+        SimpleWorker(
+            list(app.queues.values()), connection=ingestion.connection
+        ).register_birth()
+
+    result = app.test_cli_runner().invoke(fm_jobs, ["stats", "--window", "60"])
+    assert result.exit_code == 0, result.output
+
+    # The queued jobs did arrive within the window, so they count towards the arrival rate.
+    arrival_rate = (n_finished + n_queued) / 3600
+    busy_workers = arrival_rate * service_time
+    utilisation = busy_workers / 2
+    jobs_in_system = arrival_rate * (waiting_time + service_time)
+    assert f"Overall: m=2, L={jobs_in_system:.2f}, ρ={utilisation:.0%}" in result.output
+
+    averages, snapshot = stats_rows(result.output, "ingestion")
+    assert averages == [
+        "ingestion",
+        f"{arrival_rate:.4f}",
+        f"{waiting_time:.2f}",
+        f"{service_time:.2f}",
+        f"{waiting_time + service_time:.2f}",
+        f"{busy_workers:.2f}",
+    ]
+    # Two workers work through the queued jobs in about half the time one would take.
+    assert snapshot == [
+        "ingestion",
+        "2",
+        str(n_queued),
+        f"{n_queued * service_time / 2:.2f}",
+    ]
+
+    # Queues without recent jobs show no averages, and none of their jobs are queued.
+    averages, snapshot = stats_rows(result.output, "forecasting")
+    assert averages == ["forecasting", "0.0000", "—", "—", "—", "—"]
+    assert snapshot == ["forecasting", "1", "0", "0.00"]
+
+
+def test_jobs_stats_averages_over_the_whole_window(app, clean_job_redis):
+    """The average waiting time covers all jobs that finished within the window, not just the most recent ones, such as those of a burst that was just cleared."""
+    from flexmeasures.cli.jobs import fm_jobs
+
+    with app.app_context():
+        ingestion = app.queues["ingestion"]
+        # 300 jobs over the last 50 minutes waited 1 s each, then a burst of 100 jobs in the last minute waited 9 s each
+        add_finished_jobs(ingestion, 300, waiting_time=1, service_time=2, span=50 * 60)
+        add_finished_jobs(ingestion, 100, waiting_time=9, service_time=2, span=60)
+
+    result = app.test_cli_runner().invoke(fm_jobs, ["stats", "--window", "60"])
+    assert result.exit_code == 0, result.output
+    averages, _ = stats_rows(result.output, "ingestion")
+    assert averages[2] == f"{(300 * 1 + 100 * 9) / 400:.2f}"
+
+
+def count_round_trips(connection, monkeypatch) -> list[str]:
+    """Record each round trip to Redis on this connection: a command sent on its own, or a pipeline of commands."""
+    round_trips = []
+    send_command = connection.execute_command
+    make_pipeline = connection.pipeline
+
+    def execute_command(*args, **kwargs):
+        round_trips.append(str(args[0]))
+        return send_command(*args, **kwargs)
+
+    def pipeline(*args, **kwargs):
+        pipe = make_pipeline(*args, **kwargs)
+        execute = pipe.execute
+
+        def execute_pipeline(*a, **kw):
+            round_trips.append("pipeline")
+            return execute(*a, **kw)
+
+        pipe.execute = execute_pipeline
+        return pipe
+
+    monkeypatch.setattr(connection, "execute_command", execute_command)
+    monkeypatch.setattr(connection, "pipeline", pipeline)
+    return round_trips
+
+
+def test_jobs_stats_reads_the_jobs_in_batches(app, clean_job_redis, monkeypatch):
+    """On a busy queue, the jobs' timestamps are read from Redis in a few round trips, rather than one or two per job."""
+    from flexmeasures.cli.jobs import fm_jobs
+
+    n_finished = 1200
+    with app.app_context():
+        ingestion = app.queues["ingestion"]
+        add_finished_jobs(
+            ingestion, n_finished, waiting_time=1, service_time=2, span=50 * 60
+        )
+        round_trips = count_round_trips(ingestion.connection, monkeypatch)
+
+    result = app.test_cli_runner().invoke(fm_jobs, ["stats", "--window", "60"])
+    assert result.exit_code == 0, result.output
+    averages, _ = stats_rows(result.output, "ingestion")
+    assert averages[1:4] == [f"{n_finished / 3600:.4f}", "1.00", "2.00"]
+
+    # Both scans read the finished jobs in batches of 500: 3 pipelines each
+    assert round_trips.count("pipeline") == 6
+    # The other round trips do not depend on the number of jobs (they look up workers and registries)
+    assert not any(command in ("HGETALL", "HGET", "HMGET") for command in round_trips)
+    assert len(round_trips) < n_finished / 10
+
+
+def read_each_job(queue, cutoff) -> tuple[int, list[float], list[float]]:
+    """
+    Scan the queue's jobs as `flexmeasures jobs stats` does, but fetch each job on its own, as RQ does (one HGETALL per job).
+
+    Returns the number of jobs that arrived since the cutoff, and the waiting and service times of the jobs that finished since then.
+    """
+    from rq.job import Job, NoSuchJobError
+
+    from flexmeasures.cli.jobs import get_all_registries
+
+    def fetch_each(job_ids):
+        for job_id in reversed(job_ids):
+            try:
+                yield Job.fetch(job_id, connection=queue.connection)
+            except NoSuchJobError:
+                continue
+
+    recent = 0
+    for registry in get_all_registries(queue):
+        for job in fetch_each(registry.get_job_ids()):
+            if job.enqueued_at is None:
+                continue
+            if job.enqueued_at < cutoff:
+                break
+            recent += 1
+    waiting_times, service_times = [], []
+    for job in fetch_each(queue.finished_job_registry.get_job_ids()):
+        if job.started_at is None or job.ended_at is None:
+            continue
+        if job.ended_at < cutoff:
+            break
+        service_times.append((job.ended_at - job.started_at).total_seconds())
+        if job.enqueued_at is not None and job.enqueued_at <= job.started_at:
+            waiting_times.append((job.started_at - job.enqueued_at).total_seconds())
+    return recent, waiting_times, service_times
+
+
+def test_jobs_stats_batched_reads_give_the_averages_of_per_job_reads(
+    app, clean_job_redis
+):
+    """
+    The batched reads give the same arrival rate, waiting time and service time as reading each job on its own.
+
+    The jobs span several batches, several registries and the cutoff,
+    and include jobs RQ reads with care: one whose hash expired, one that never started, and one stored in RQ's old timestamp format.
+    Reading each job on its own is done as RQ does, with `Job.fetch` (one HGETALL per job), so the timestamps are parsed as RQ parses them.
+    """
+    from datetime import timedelta
+
+    from rq.job import Job
+    from rq.utils import now
+
+    from flexmeasures.cli.jobs import (
+        JOB_TIMESTAMP_BATCH_SIZE,
+        _estimate_arrival_rate_all_registries,
+        _estimate_waiting_and_service_times,
+    )
+
+    window = 60
+    with app.app_context():
+        ingestion = app.queues["ingestion"]
+        conn = ingestion.connection
+        # Finished jobs over the last two hours (half of them before the window), then within it, spanning more than two batches
+        add_finished_jobs(
+            ingestion, 300, waiting_time=4, service_time=1.5, span=120 * 60
+        )
+        add_finished_jobs(
+            ingestion, 1100, waiting_time=0.25, service_time=3.75, span=55 * 60
+        )
+        assert len(ingestion.finished_job_registry) > 2 * JOB_TIMESTAMP_BATCH_SIZE
+        finished_ids = ingestion.finished_job_registry.get_job_ids()
+        # One job's hash expired, while the registry still lists it
+        conn.delete(Job.key_for(finished_ids[-3]))
+        # One job never started
+        conn.hset(Job.key_for(finished_ids[-5]), "started_at", "")
+        # One job was stored in RQ's old timestamp format, without microseconds
+        old_format = now() - timedelta(seconds=7)
+        conn.hset(
+            Job.key_for(finished_ids[-7]),
+            mapping={
+                "enqueued_at": (old_format - timedelta(seconds=5)).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                ),
+                "started_at": (old_format - timedelta(seconds=2)).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                ),
+                "ended_at": old_format.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            },
+        )
+        # Jobs queued right now, in another registry
+        for _ in range(30):
+            ingestion.enqueue(sum, [1, 2])
+        cutoff = now() - timedelta(minutes=window)
+
+        # The arrival rate and the averages, reading each job on its own
+        recent, waiting_times, service_times = read_each_job(ingestion, cutoff)
+
+        assert _estimate_arrival_rate_all_registries(
+            ingestion, cutoff, window
+        ) == recent / (window * 60)
+        assert _estimate_waiting_and_service_times(ingestion, cutoff) == (
+            sum(waiting_times) / len(waiting_times),
+            sum(service_times) / len(service_times),
+        )
+        # The cutoff splits the older jobs, and leaves out the jobs that expired or never started
+        assert 1100 + 30 - 1 < recent < 1400 + 30 - 1
+        assert 1100 - 2 < len(service_times) < 1400 - 2
+
+
+def test_jobs_stats_reads_the_timestamps_rq_stores(app, clean_job_redis):
+    """The batched reads return the very bytes RQ stored for a job, and parse them into the datetimes RQ restores from them."""
+    from rq.job import Job
+
+    from flexmeasures.cli.jobs import _read_job_timestamps
+
+    fields = ("enqueued_at", "started_at", "ended_at")
+    with app.app_context():
+        ingestion = app.queues["ingestion"]
+        conn = ingestion.connection
+        job = ingestion.enqueue(sum, [1, 2])
+        SimpleWorker([ingestion], connection=conn).work(burst=True)
+        stored = conn.hgetall(Job.key_for(job.id))
+        assert conn.hmget(Job.key_for(job.id), fields) == [
+            stored[field.encode()] for field in fields
+        ]
+
+        restored = Job.fetch(job.id, connection=conn)
+        assert list(_read_job_timestamps(conn, [job.id], fields)) == [
+            (restored.enqueued_at, restored.started_at, restored.ended_at)
+        ]
+        assert restored.ended_at is not None and restored.ended_at.tzinfo is not None
+
+
+def test_jobs_stats_says_when_no_worker_serves_queued_jobs(app, clean_job_redis):
+    """Jobs queued on a queue that no worker listens to cannot be cleared."""
+    from flexmeasures.cli.jobs import fm_jobs
+
+    with app.app_context():
+        scheduling = app.queues["scheduling"]
+        add_finished_jobs(scheduling, 10, waiting_time=1, service_time=2, span=60)
+        scheduling.enqueue(sum, [1, 2])
+
+    result = app.test_cli_runner().invoke(fm_jobs, ["stats"])
+    assert result.exit_code == 0, result.output
+    assert "Overall: m=0" in result.output
+    _, snapshot = stats_rows(result.output, "scheduling")
+    assert snapshot == ["scheduling", "0", "1", "no", "workers"]
+
+
 def test_check_source_references(app, db, clean_job_redis, monkeypatch):
     """Waiting jobs referring to a data source that does not exist, or that a database upgrade will merge, are listed; other jobs are not."""
     from datetime import timedelta

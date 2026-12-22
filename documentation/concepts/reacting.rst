@@ -324,6 +324,7 @@ the group gives way where breaching its limit costs less than what the connectio
 The curve never goes past the group's hard ``power-capacity``, so it holds all a client needs of it.
 The curve counts each device's value of energy and the breach price, and walks the chain as the client does; it is exact, with a point wherever the chain has a kink, and a repeated deviation where it jumps.
 Each member moves freely within the room the members before it leave, and past it where breaching pays to it, so the curve reaches what all members can take together, whatever their order.
+How far a member goes past that room is worked out by a shortcut that is exact for devices whose cost grows ever steeper the further they move; for a device with a hole between its operation modes (a charger with a minimum power, say), it is so far checked on examples only.
 For example, take a charger (idle, or charging between 1.4 and 7.4 kW) and a 10 kW battery, both empty, behind a feeder with a physical ``power-capacity`` of 100 kW and a breach-priced ``consumption-capacity`` of 6 kW,
 at a site with a hard export limit of 10 kW and 2 kW of surplus sun, which the plan stores in the battery while the charger idles (the charger comes first in the flex-model).
 The feeder then gets
@@ -365,6 +366,7 @@ so a controller that follows the rules must trigger a new schedule after absorbi
 once the state of charge has drifted by a set amount from the plan, and in any case before a target.
 Likewise, when a deviation goes beyond the curve's ends (the band exit), trigger a new schedule.
 Keep one request in flight at a time, whichever of the two reasons comes first.
+Such a new schedule starts from the latest measurements, as FlexMeasures first refreshes the near term of the forecasts of the inflexible devices (see :ref:`scheduling_refresh_forecasts`).
 
 A deviation beyond a curve's end that lasts only a moment, such as a kettle, is usually not worth a new schedule,
 so a controller asks for one only once enough energy has gone past the curve's end, for long enough.

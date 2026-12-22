@@ -280,6 +280,13 @@ def fallback_schedule_redirect(message: str, location: str) -> ResponseTuple:
     )
 
 
+def precondition_failed(message: str) -> ResponseTuple:
+    return (
+        dict(result="Rejected", status="PRECONDITION_FAILED", message=message),
+        412,
+    )
+
+
 def unprocessable_entity(message: str) -> ResponseTuple:
     return (
         dict(

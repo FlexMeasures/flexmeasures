@@ -717,10 +717,13 @@ def test_patch_sensor(client, setup_api_test_data, requesting_user, db):
 
     check_audit_log_event(
         db=db,
-        event=(
-            f"Updated sensor 'some gas sensor': {sensor.id}. Updated fields: Field name: name, Old value: some gas sensor, New value: Changed name; Field name: attributes, "
-            + "Old value: {}, New value: {'test_attribute': 'test_attribute_value'}"
-        ),
+        event=f"Updated sensor 'some gas sensor': {sensor.id}. Updated fields: Field name: name, Old value: some gas sensor, New value: Changed name",
+        user=requesting_user,
+        asset=sensor.generic_asset,
+    )
+    check_audit_log_event(
+        db=db,
+        event=f"Updated sensor 'some gas sensor': {sensor.id}. Updated attributes.test_attribute, From: None, To: test_attribute_value",
         user=requesting_user,
         asset=sensor.generic_asset,
     )
