@@ -136,6 +136,13 @@ from flexmeasures.api.common.responses import (
     unprocessable_entity,
     request_accepted_for_processing,
 )
+from flexmeasures.api.common.utils.attribute_etags import (
+    check_if_match,
+    etag_header,
+    namespace_response,
+    patch_namespace,
+    requested_namespace,
+)
 from flexmeasures.api.common.rate_limiting import limit_triggers
 from flexmeasures.api.common.schemas.users import AccountIdField
 from flexmeasures.api.common.schemas.assets import default_response_fields
@@ -154,7 +161,10 @@ from flexmeasures.data.schemas.sensors import (
 )
 from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.utils import get_downsample_function_and_value
-from flexmeasures.utils.time_utils import with_epoch_milliseconds
+from flexmeasures.utils.time_utils import (
+    as_user_time_isoformat,
+    with_epoch_milliseconds,
+)
 
 asset_type_schema = AssetTypeSchema()
 asset_schema = AssetSchema()
@@ -1120,7 +1130,13 @@ class AssetAPI(FlaskView):
         ---
         get:
           summary: Fetch a given asset.
-          description: This endpoint gets an asset.
+          description: |
+            This endpoint gets an asset.
+
+            Its ETag header changes when the asset changes (anything this endpoint returns, its attributes included).
+            Send it back in an If-Match header when you update the asset, so that you do not overwrite what another client changed meanwhile.
+
+            With the namespace parameter (e.g. ?namespace=s2), only that top-level key of the asset's attributes is returned, with an ETag of its own.
           security:
             - ApiKeyAuth: []
           parameters:
@@ -1129,9 +1145,20 @@ class AssetAPI(FlaskView):
               description: ID of the asset to fetch.
               schema:
                 type: integer
+            - in: query
+              name: namespace
+              required: false
+              description: A top-level key of the asset's attributes, such as s2. With it, the response is only that namespace's contents (or {} if it does not exist yet), and the ETag is of those contents.
+              schema:
+                type: string
           responses:
             200:
               description: PROCESSED
+              headers:
+                ETag:
+                  description: The ETag of the asset, as GET returns it. Send it back in If-Match on PATCH, so that the update is refused (412) if the asset changed meanwhile.
+                  schema:
+                    type: string
               content:
                 application/json:
                   examples:
@@ -1155,7 +1182,13 @@ class AssetAPI(FlaskView):
           tags:
             - Assets
         """
-        return asset_schema.dump(asset), 200
+        namespace, invalid = requested_namespace()
+        if invalid is not None:
+            return invalid
+        if namespace is not None:
+            return namespace_response(asset.attributes, namespace)
+        body = asset_schema.dump(asset)
+        return body, 200, etag_header(body)
 
     @route("/<id>", methods=["PATCH"])
     @use_kwargs(
@@ -1182,6 +1215,12 @@ class AssetAPI(FlaskView):
             - id
 
             The optional `account_id` field is deprecated. If supplied, it must match the asset's current account; it cannot change ownership.
+
+            Send the ETag from GET in an If-Match header to have the update refused (412) if the asset changed since you read it.
+            Attributes are replaced as a whole, so this keeps you from overwriting what another client changed meanwhile.
+
+            With the namespace parameter (e.g. ?namespace=s2), the body holds only that top-level key's new contents, which replace that namespace alone.
+            Clients that each keep to their own namespace then do not get in each other's way.
           security:
             - ApiKeyAuth: []
           parameters:
@@ -1190,6 +1229,18 @@ class AssetAPI(FlaskView):
               description: ID of the asset to update.
               schema:
                 type: integer
+            - in: query
+              name: namespace
+              required: false
+              description: A top-level key of the asset's attributes, such as s2. With it, the request body is that namespace's new contents, which replace only that namespace (the rest of the asset is untouched); If-Match is compared with the namespace's ETag (from GET with the same namespace), so a change elsewhere does not make it stale; and the response is the namespace's new contents with their new ETag.
+              schema:
+                type: string
+            - in: header
+              name: If-Match
+              required: false
+              description: The ETag of the asset, as read with GET. If the asset changed since, the update is refused with 412. Without it, the update is made regardless.
+              schema:
+                type: string
           requestBody:
             content:
               application/json:
@@ -1203,6 +1254,11 @@ class AssetAPI(FlaskView):
           responses:
             200:
               description: PROCESSED
+              headers:
+                ETag:
+                  description: The ETag of the asset, as GET returns it. Send it back in If-Match on PATCH, so that the update is refused (412) if the asset changed meanwhile.
+                  schema:
+                    type: string
               content:
                 application/json:
                   examples:
@@ -1222,19 +1278,43 @@ class AssetAPI(FlaskView):
               description: UNAUTHORIZED
             403:
               description: INVALID_SENDER
+            412:
+              description: PRECONDITION_FAILED (the asset, or with the namespace parameter that namespace, changed since the ETag sent in If-Match)
             422:
               description: UNPROCESSABLE_ENTITY
           tags:
             - Assets
         """
+        namespace, invalid = requested_namespace()
+        if invalid is not None:
+            return invalid
+        if namespace is not None:
+
+            def apply(attributes: dict):
+                namespace_schema = AssetSchema(partial=True)
+                namespace_schema.context = {"asset": db_asset}
+                patch_asset(
+                    db_asset,
+                    namespace_schema.load({"attributes": json.dumps(attributes)}),
+                )
+
+            return patch_namespace(db_asset, "asset", namespace, apply)
+
         # For us to be able to add our own context, we need to validate the data ourselves
         asset_data = request.get_json()
-        if not asset_data:
-            return unprocessable_entity("No JSON data provided.")
-        if not isinstance(asset_data, dict):
+        if not asset_data or not isinstance(asset_data, dict):
+            # One branch for both, which keeps this method within flake8's complexity limit.
             return unprocessable_entity(
                 'The request body must be a JSON object, such as {"name": "my asset"}.'
+                if asset_data
+                else "No JSON data provided."
             )
+        if (
+            stale := check_if_match(
+                db_asset, "asset", lambda: AssetSchema().dump(db_asset)
+            )
+        ) is not None:
+            return stale
         if {"flex_context", "flex_model"} & asset_data.keys():
             check_access(db_asset, "edit-flex-config")
 
@@ -1261,7 +1341,8 @@ class AssetAPI(FlaskView):
 
         db.session.add(db_asset)
         db.session.commit()
-        return AssetSchema().dump(db_asset), 200
+        body = AssetSchema().dump(db_asset)
+        return body, 200, etag_header(body)
 
     @route("/<id>", methods=["DELETE"])
     @use_kwargs(
@@ -1581,7 +1662,7 @@ class AssetAPI(FlaskView):
                         value:
                           data:
                             - event: Asset test asset deleted
-                              event_datetime: "2021-01-01T00:00:00"
+                              event_datetime: "2021-01-01T00:00:00+01:00"
                               active_user_name: 'Test user'
                           num_records: 1,
                           filtered_records: 1
@@ -1631,7 +1712,7 @@ class AssetAPI(FlaskView):
         audit_logs_response: list = [
             {
                 "event": audit_log.event,
-                "event_datetime": audit_log.event_datetime.isoformat(),
+                "event_datetime": as_user_time_isoformat(audit_log.event_datetime),
                 "active_user_name": audit_log.active_user_name,
                 "active_user_id": audit_log.active_user_id,
             }
@@ -2145,7 +2226,8 @@ class AssetAPI(FlaskView):
             The automations it waits for can be on any asset you can read, and may recur on another schedule.
 
             Unless you are an admin, the cron expression may not run more often than the minimum interval for the automation's type:
-            by default once every 15 minutes, and once an hour for forecasting automations
+            by default once every 15 minutes, once an hour for automations whose jobs go to the forecasting queue,
+            and once a minute for those whose jobs go to the ingestion queue, such as automations of plugins that import data
             (a host can change this with the `FLEXMEASURES_AUTOMATION_MIN_INTERVAL` setting).
             Creating an automation counts against the trigger rate limit.
           security:
@@ -2267,7 +2349,8 @@ class AssetAPI(FlaskView):
             so either side of a dependency can change its recurrence or timezone.
             Flagging an automation as critical, or no longer critical, leaves its cursor as it is, as it does not change which runs are due.
             Unless you are an admin, a new cron expression may not run more often than the minimum interval for the automation's type:
-            by default once every 15 minutes, and once an hour for forecasting automations
+            by default once every 15 minutes, once an hour for automations whose jobs go to the forecasting queue,
+            and once a minute for those whose jobs go to the ingestion queue, such as automations of plugins that import data
             (a host can change this with the `FLEXMEASURES_AUTOMATION_MIN_INTERVAL` setting).
 
             New `parameters`, a new `data-generator` or `config`, or another `source` are validated as on creation, including the access checks on the sensors involved.

@@ -209,6 +209,7 @@ def read_config(app: Flask, custom_path_to_config: str | None):
     check_rate_limit_settings(app)
     check_refresh_token_family_limit(app)
     check_refresh_token_reuse_grace_period(app)
+    check_connectors(app)
 
     # Check for missing values.
     # Again, tests and documentation run fine without them.
@@ -493,6 +494,21 @@ def check_rate_limit_settings(app: Flask) -> None:
             validate_rate_limit(app.config.get(setting))
         except ValueError as exc:
             raise ValueError(f"{setting}: {exc}") from exc
+
+
+def check_connectors(app: Flask) -> None:
+    """Refuse to start on an invalid ``FLEXMEASURES_CONNECTORS`` setting, naming the entry and the problem.
+
+    A misspelled key or a plain-http URL to a remote host would otherwise only show once an admin opens the connectors page,
+    or worse, send the admin token in the clear.
+    """
+    from flexmeasures.utils.connector_admin import validate_connectors
+
+    try:
+        validate_connectors(app)
+    except ValueError as exc:
+        print(f"Invalid FLEXMEASURES_CONNECTORS setting: {exc}")
+        sys.exit(2)
 
 
 def get_config_warnings(app) -> tuple[list[str], list[str]]:

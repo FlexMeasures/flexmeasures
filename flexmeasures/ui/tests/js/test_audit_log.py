@@ -51,8 +51,8 @@ def test_audit_log_shows_events_and_users_as_text(assert_js, datatables_paths):
 
         const cells = [...table.querySelectorAll("tbody td")].map((td) => td.textContent);
         eq("the row shows the event text as given", cells[1], event);
-        eq("the row shows the acting user as given", cells[2], `${{userName}} (Id: 7)`);
+        eq("the row shows the acting user as given", cells[2], `${{userName}} (ID 7)`);
         eq("no element is created from the event or user name", table.querySelectorAll("tbody img").length, 0);
         eq("no event handler from the data ran", window.__ran, undefined);
-        check("the event time is still shown as a date", table.querySelector("tbody td span[title]") !== null);
+        check("the event time is shown, with the full time on hover", table.querySelector("tbody td span[title]") !== null);
         """)
