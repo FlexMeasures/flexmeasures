@@ -28,6 +28,7 @@ Bugfixes
 * The toy tutorial's setup on your own PC gives its database user the rights to create tables (needed from PostgreSQL 15 on), as does the database setup in the hosting docs, and the toy tutorial and the quickstart quote ``SECURITY_TOTP_SECRETS`` for the shell [see `PR #3075 <https://www.github.com/FlexMeasures/flexmeasures/pull/3075>`_]
 * The API refuses attributes of an asset, sensor or organisation that are not a JSON object (such as a list) with a message saying so, rather than failing with a server error [see `PR #3072 <https://www.github.com/FlexMeasures/flexmeasures/pull/3072>`_]
 * Posting sensor data with an empty or missing list of values, or with a request body that is not a JSON object, is refused with a message on what to send, rather than failing with a server error [see `PR #3073 <https://www.github.com/FlexMeasures/flexmeasures/pull/3073>`_]
+* The audit log no longer says a change to an organisation or an automation was made "via API" when it may have been made in the UI, which makes its changes through the API, too; it now says "via the API or UI" [see `PR #3024 <https://www.github.com/FlexMeasures/flexmeasures/pull/3024>`_]
 
 
 v1.2.1 | December 21, 2026
@@ -219,7 +220,6 @@ Bugfixes
 * In the Charge Points chart, a Power flow by type graph now shows only the charge points power also when its title starts with a lowercase letter [see `PR #2803 <https://www.github.com/FlexMeasures/flexmeasures/pull/2803>`_]
 * An asset's properties page no longer suggests setting ``group`` to the parent asset when the asset's flex-model references that parent as its group already [see `PR #2959 <https://www.github.com/FlexMeasures/flexmeasures/pull/2959>`_]
 * Pages for recovering a password or entering a two-factor login code show each message once, rather than twice, such as "Instructions to reset your password have been sent to ..." [see `PR #3020 <https://www.github.com/FlexMeasures/flexmeasures/pull/3020>`_]
-* The audit log no longer says a change to an organisation or an automation was made "via API" when it may have been made in the UI, which makes its changes through the API, too; it now says "via the API or UI" [see `PR #3024 <https://www.github.com/FlexMeasures/flexmeasures/pull/3024>`_]
 
 
 v1.1.4 | December 14, 2026
