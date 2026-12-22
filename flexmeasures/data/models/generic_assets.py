@@ -7,7 +7,7 @@ import json
 from flask import current_app
 from flask_security import current_user
 import pandas as pd
-from sqlalchemy import select, and_, inspect
+from sqlalchemy import select, and_
 from sqlalchemy.orm import object_session
 from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.ext.hybrid import hybrid_method
@@ -714,6 +714,12 @@ class GenericAsset(db.Model, AuthModelMixin):
         else:
             return f"{self.owner.get_path(separator=separator)}{separator}{self.name}"
 
+    def _subtree_is_loaded(self) -> bool:
+        """Whether the child assets of this asset and of all its offspring are loaded already, which this looks up without any query."""
+        return "child_assets" in self.__dict__ and all(
+            child._subtree_is_loaded() for child in self.child_assets
+        )
+
     def _load_subtree(self) -> None:
         """Load the child assets of this asset and of all its offspring with one recursive query.
 
@@ -721,15 +727,7 @@ class GenericAsset(db.Model, AuthModelMixin):
         Does nothing when the whole subtree is already loaded, or when this asset is not in a session (then its child assets are whatever was assigned to it).
         """
         session = object_session(self)
-        if session is None or self.id is None:
-            return
-        to_check = [self]
-        while to_check:
-            asset = to_check.pop()
-            if "child_assets" in inspect(asset).unloaded:
-                break
-            to_check.extend(asset.child_assets)
-        else:
+        if session is None or self.id is None or self._subtree_is_loaded():
             return
 
         subtree = (
@@ -737,22 +735,22 @@ class GenericAsset(db.Model, AuthModelMixin):
             .where(GenericAsset.parent_asset_id == self.id)
             .cte(recursive=True)
         )
-        subtree = subtree.union_all(
+        # Not union_all, with which the query would never end if the assets' parents form a cycle.
+        subtree = subtree.union(
             select(GenericAsset.id).where(GenericAsset.parent_asset_id == subtree.c.id)
         )
-        descendants = session.scalars(
-            select(GenericAsset)
+        # The parent ID is selected separately, as the asset itself may hold a new parent ID that is not flushed yet.
+        rows = session.execute(
+            select(GenericAsset, GenericAsset.parent_asset_id)
             .where(GenericAsset.id.in_(select(subtree.c.id)))
             .order_by(GenericAsset.id)
         ).all()
         children_by_parent_id: dict[int, list[GenericAsset]] = {}
-        for descendant in descendants:
-            children_by_parent_id.setdefault(descendant.parent_asset_id, []).append(
-                descendant
-            )
-        for asset in [self, *descendants]:
+        for descendant, parent_id in rows:
+            children_by_parent_id.setdefault(parent_id, []).append(descendant)
+        for asset in [self, *(descendant for descendant, _ in rows)]:
             # Leave collections alone that are already loaded: they may hold changes that are not flushed yet.
-            if "child_assets" in inspect(asset).unloaded:
+            if "child_assets" not in asset.__dict__:
                 set_committed_value(
                     asset, "child_assets", children_by_parent_id.get(asset.id, [])
                 )

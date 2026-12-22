@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from marshmallow import ValidationError
-from sqlalchemy import event
+from sqlalchemy import event, text, update
 from sqlalchemy.exc import IntegrityError
 
 from flexmeasures.data.services.generic_assets import (
@@ -606,6 +606,41 @@ def test_offspring_includes_child_assets_not_yet_flushed(
         name="transient root", generic_asset_type=asset_type, child_assets=[child]
     )
     assert transient_root.offspring == [grandchild, child]
+
+
+def test_offspring_of_an_unflushed_move(fresh_db, setup_generic_asset_types_fresh_db):
+    """Without autoflush, a new parent ID counts from the flush on, just as it does for a child_assets relationship loaded by itself."""
+    assets = _asset_tree(fresh_db, setup_generic_asset_types_fresh_db, "move")
+    fresh_db.session.expire_all()
+    with fresh_db.session.no_autoflush:
+        assets["a1"].parent_asset_id = assets["b"].id
+        assert assets["root"].offspring == [
+            assets[name] for name in ("a1x", "a1", "a2", "b1", "a", "b")
+        ]
+    fresh_db.session.flush()
+    fresh_db.session.expire_all()
+    assert assets["root"].offspring == [
+        assets[name] for name in ("a2", "a1x", "a1", "b1", "a", "b")
+    ]
+
+
+def test_offspring_of_a_cycle_fails_rather_than_running_forever(
+    fresh_db, setup_generic_asset_types_fresh_db
+):
+    """Parents that form a cycle are refused nowadays, but a database may still hold one."""
+    assets = _asset_tree(fresh_db, setup_generic_asset_types_fresh_db, "cycle")
+    fresh_db.session.execute(
+        update(GenericAsset)
+        .where(GenericAsset.id == assets["root"].id)
+        .values(parent_asset_id=assets["a1x"].id)
+    )
+    fresh_db.session.expire_all()
+    fresh_db.session.execute(text("SET LOCAL statement_timeout = '10s'"))
+    with pytest.raises(RecursionError):
+        assets["root"].offspring
+    # The second time, the whole cycle is already loaded.
+    with pytest.raises(RecursionError):
+        assets["root"].offspring
 
 
 def test_patch_asset_refuses_a_parent_in_another_account(
