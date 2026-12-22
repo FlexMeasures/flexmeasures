@@ -347,8 +347,14 @@ For example, a connector speaking S2 could keep a device's details like this:
         "power-ranges": [["0 kW", "0 kW"], ["0.8 kW", "2.5 kW"]],
     }
 
-The host lists the namespaces that its connectors write in the :ref:`FLEXMEASURES_ATTRIBUTE_NAMESPACES <attribute-namespaces-config>` setting,
-for example ``FLEXMEASURES_ATTRIBUTE_NAMESPACES = ["s2"]`` for a connector that keeps its details under ``s2``.
+A plugin lists the namespaces it writes on its module, and FlexMeasures adds them to the :ref:`FLEXMEASURES_ATTRIBUTE_NAMESPACES <attribute-namespaces-config>` setting when it loads the plugin:
+
+.. code-block:: python
+
+    __attribute_namespaces__ = ["my_plugin"]
+
+A connector that writes through the API from outside FlexMeasures cannot do that, so the host lists its namespace in that setting itself.
+``s2`` is listed there by default.
 On the asset, sensor and organisation pages, the UI shows each listed namespace as a table of its own, headed by its name.
 The other attributes share one table, where a mapping that is not a listed namespace (such as ``status_specs``) is shown as one row of JSON.
 

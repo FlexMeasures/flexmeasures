@@ -172,8 +172,9 @@ def test_values_are_shown_as_json_people_can_read(app, declared_namespaces):
     assert ">True<" not in text and ">None<" not in text
 
 
-def test_a_declared_namespace_gets_a_table_of_its_own(app, monkeypatch):
-    monkeypatch.setitem(app.config, "FLEXMEASURES_ATTRIBUTE_NAMESPACES", ["s2"])
+def test_s2_is_a_namespace_by_default(app):
+    """S2 connectors write from outside FlexMeasures, so the host need not list their namespace itself."""
+    assert app.config.get("FLEXMEASURES_ATTRIBUTE_NAMESPACES") == ["s2"]
     page = render_attributes(app, {"a": 1, "s2": {"node-id": "n"}})
     assert page.count("<table") == 2
     assert 'data-namespace="s2"' in page
@@ -205,9 +206,9 @@ def test_an_undeclared_mapping_stays_one_row_of_json(app, declared_namespaces):
     assert '{"setting": 1}' in html.unescape(page)
 
 
-def test_no_namespaces_by_default(app):
-    """Without FLEXMEASURES_ATTRIBUTE_NAMESPACES, every attribute shares one table, mappings included."""
-    assert app.config.get("FLEXMEASURES_ATTRIBUTE_NAMESPACES") == []
+def test_no_namespaces_when_the_host_lists_none(app, monkeypatch):
+    """With FLEXMEASURES_ATTRIBUTE_NAMESPACES empty, every attribute shares one table, mappings included."""
+    monkeypatch.setitem(app.config, "FLEXMEASURES_ATTRIBUTE_NAMESPACES", [])
     page = render_attributes(app, {"a": 1, "s2": {"node-id": "n"}})
     assert page.count("<table") == 1
     assert "data-namespace" not in page

@@ -424,3 +424,40 @@ def test_default_does_not_override_a_set_value(bare_app, monkeypatch, caplog):
         check_config_settings(bare_app, {"MY_PLUGIN_COUNTRY": {"default": "NL"}})
     assert bare_app.config["MY_PLUGIN_COUNTRY"] == "BE"
     assert caplog.text == ""
+
+
+def test_a_plugin_adds_its_attribute_namespaces(
+    tmp_path, monkeypatch, clean_import_state
+):
+    """A plugin's __attribute_namespaces__ are added to those the host lists, once each, without changing the config defaults."""
+    from flexmeasures.utils.config_defaults import Config
+
+    write_plugin(tmp_path, "fm_ns_plugin", marker="ns")
+    with open(tmp_path / "fm_ns_plugin" / "__init__.py", "a") as init:
+        init.write("__attribute_namespaces__ = ['ven_client', 's2']\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    app = make_app(["fm_ns_plugin"])
+    app.config["FLEXMEASURES_ATTRIBUTE_NAMESPACES"] = (
+        Config.FLEXMEASURES_ATTRIBUTE_NAMESPACES
+    )
+    register_plugins(app)
+
+    assert app.config["FLEXMEASURES_ATTRIBUTE_NAMESPACES"] == ["s2", "ven_client"]
+    assert Config.FLEXMEASURES_ATTRIBUTE_NAMESPACES == ["s2"]
+
+
+def test_attribute_namespaces_that_are_not_a_list_of_strings_are_reported(
+    tmp_path, monkeypatch, clean_import_state, caplog
+):
+    write_plugin(tmp_path, "fm_bad_ns_plugin", marker="badns")
+    with open(tmp_path / "fm_bad_ns_plugin" / "__init__.py", "a") as init:
+        init.write("__attribute_namespaces__ = 'ven_client'\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    app = make_app(["fm_bad_ns_plugin"])
+    with caplog.at_level(logging.ERROR):
+        register_plugins(app)
+
+    assert app.config.get("FLEXMEASURES_ATTRIBUTE_NAMESPACES") is None
+    assert "should be a list of strings" in caplog.text

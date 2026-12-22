@@ -234,9 +234,11 @@ FLEXMEASURES_ATTRIBUTE_NAMESPACES
 The attribute keys under which connectors (and plugins) keep their own details, such as ``["s2"]`` for a connector that keeps its details under ``s2``.
 On the asset, sensor and organisation pages, an attribute whose key is listed here and whose value is a mapping is shown as a table of its own, headed by its key.
 Every other attribute shares the first table, and one whose value is a mapping (such as ``status_specs``) is shown there as one row of JSON.
-List the namespaces that the connectors you run write. See :ref:`attribute_namespaces`.
+``s2`` is listed by default, as S2 connectors write from outside FlexMeasures.
+List the namespaces that the other connectors you run write; a plugin adds its own (see :ref:`attribute_namespaces`), so it need not be listed here.
+To show every attribute in one table, set it to ``[]``.
 
-Default: ``[]``
+Default: ``["s2"]``
 
 
 FLEXMEASURES_ROOT_VIEW
