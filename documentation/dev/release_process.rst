@@ -70,3 +70,17 @@ Publish the blog post (MINOR/MAJOR only), and announce on Mastodon, the mailing 
 * Open a dependency-upgrade PR tagged ``dependency-hygiene``.
 
 These are infrequent, low-risk manual steps and involve a judgment call (what the next version number should be), so they are not automated.
+
+7. Between releases: keep released lines working (automated check)
+---------------------------------------------------------------------
+
+A new release of one of our dependencies can break FlexMeasures releases that are already on PyPI, as ``pip install flexmeasures`` does not use our lockfile (our Docker images do, so they keep working).
+Every Monday, the ``Released lines`` workflow (``.github/workflows/released-lines.yml``) therefore installs the latest release of each supported line (1.0.x and newer) from PyPI, on the oldest and the newest Python that release supports.
+It then creates the app, both without settings and as a production server with Sentry. You can also start it by hand from the Actions tab.
+
+**A red run means that the line needs a patch release.** The workflow opens an issue for each line that fails, with the error and the packages that changed since the line last passed. It updates that issue weekly, and closes it once the line passes again.
+On the line's release branch, work with the new version of the dependency or put an upper bound on it in ``pyproject.toml``, and release as described above.
+Check whether ``main`` has the same problem: the ``Fresh install`` workflow creates the app from a fresh install of the code on ``main``.
+
+To check a release on your own computer, run for instance ``python ci/check_released_lines.py check 1.2.1 /tmp/results``.
+When we stop supporting a line, raise ``OLDEST_SUPPORTED_LINE`` in ``ci/check_released_lines.py``.

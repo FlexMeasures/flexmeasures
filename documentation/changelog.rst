@@ -17,6 +17,7 @@ New features
 
 Infrastructure / Support
 -------------------------
+* Every week, CI installs the latest release of each supported release line (1.0.x and newer) from PyPI, as ``pip install flexmeasures`` does, and starts the app, also as a production server with Sentry, and opens an issue for a line that no longer works because of a new release of a dependency, so that it gets a patch release soon [see `PR #3082 <https://www.github.com/FlexMeasures/flexmeasures/pull/3082>`_]
 * Five API tests that passed only after an earlier test had created the user they log in as now set up that user themselves, so each of them also passes when run on its own [see `PR #3079 <https://www.github.com/FlexMeasures/flexmeasures/pull/3079>`_]
 * A pre-commit hook (also run in CI) catches database migrations with more than one head, such as after merging two branches that each added a migration, and names the ``flexmeasures db merge`` command that joins them [see `PR #3078 <https://www.github.com/FlexMeasures/flexmeasures/pull/3078>`_]
 
