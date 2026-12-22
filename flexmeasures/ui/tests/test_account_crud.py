@@ -8,7 +8,7 @@ from flask_login import current_user
 from sqlalchemy import select
 
 from flexmeasures.data.models.audit_log import AuditLog
-from flexmeasures.data.models.user import AccountRole, Plan
+from flexmeasures.data.models.user import Account, AccountRole, Plan
 from flexmeasures.data.services.users import find_user_by_email
 from flexmeasures.auth.policy import CONSULTANCY_ACCOUNT_ROLE
 from flexmeasures.utils.time_utils import server_now
@@ -313,6 +313,59 @@ def test_account_page_lists_client_accounts_for_consultancy_account(
     assert account_page.status_code == 200
     assert b"Client organisations" in account_page.data
     assert b"Test ConsultancyClient Account" in account_page.data
+
+
+@pytest.fixture
+def client_of_client_account(db):
+    """An organisation served by the consultancy's client, so two levels below the consultancy."""
+    client_account = find_user_by_email("test_consultant_client@seita.nl").account
+    client_of_client = Account(
+        name="Test ClientOfClient Account", consultancy_account=client_account
+    )
+    db.session.add(client_of_client)
+    db.session.flush()
+    yield client_of_client
+    db.session.delete(client_of_client)
+    db.session.flush()
+
+
+def _client_organisations_row(account_page) -> str:
+    """The text of the account page's "Client organisations" row (the breadcrumb lists accounts, too)."""
+    row = re.search(
+        r"<td>Client organisations</td>\s*<td>(.*?)</td>",
+        account_page.get_data(as_text=True),
+        re.DOTALL,
+    )
+    assert row is not None
+    return row.group(1)
+
+
+def test_account_page_lists_only_direct_client_accounts(
+    db, client, client_of_client_account, as_consultant
+):
+    """A client's own clients are listed on the client's page, not on the consultancy's page."""
+    consultancy_account_id = find_user_by_email("test_consultant@seita.nl").account.id
+
+    account_page = client.get(
+        url_for("AccountCrudUI:get", account_id=consultancy_account_id),
+        follow_redirects=True,
+    )
+    assert account_page.status_code == 200
+    listed_clients = _client_organisations_row(account_page)
+    assert "Test ConsultancyClient Account" in listed_clients
+    assert "Test ClientOfClient Account" not in listed_clients
+
+    client_account_page = client.get(
+        url_for(
+            "AccountCrudUI:get",
+            account_id=client_of_client_account.consultancy_account_id,
+        ),
+        follow_redirects=True,
+    )
+    assert client_account_page.status_code == 200
+    assert "Test ClientOfClient Account" in _client_organisations_row(
+        client_account_page
+    )
 
 
 def test_account_page_shows_no_client_accounts_for_non_consultancy_account(
