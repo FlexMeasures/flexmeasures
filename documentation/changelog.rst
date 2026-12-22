@@ -7,8 +7,12 @@ FlexMeasures Changelog
 v1.3.0 | January xx, 2027
 ============================
 
+.. warning:: Upgrading to this version requires running ``flexmeasures db upgrade`` (you can create a backup first with ``flexmeasures db-ops dump``).
+             The migration lets a user have a data source for each type of data they record, such as a forecaster source next to their user source.
+
 New features
 -------------
+* Data posted to a sensor through the API can say it is a forecast (``"source-type": "forecaster"``), so that a client can record its measurements and its own forecasts on one sensor and read them apart by source type; such data is recorded under a forecaster source of the posting user, which keeps it traceable to who posted it [see `PR #3083 <https://www.github.com/FlexMeasures/flexmeasures/pull/3083>`_]
 * Admins can manage the connector daemons a host lists in ``FLEXMEASURES_CONNECTORS``, such as an S2 Connect CEM, from a **Connectors** page in the UI: each connector's health and paired devices, a one-time pairing code with its QR code and the certificate fingerprint to compare on the device, pairing a device which waits for the connector by typing its code, and unpairing a device while its asset is kept; a daemon with a self-signed certificate is trusted by pinning its fingerprint (``tls_fingerprint``), and plain HTTP is only allowed per connector (``allow_http``) [see `PR #3029 <https://www.github.com/FlexMeasures/flexmeasures/pull/3029>`_]
 * A schedule whose devices react to deviations first refreshes the near term of the forecasts of the site's inflexible devices with the latest measurements, holding the measured level and fading it into the forecast on record within the hour, whatever recorded that forecast, on the sensors of the site's own organisation, so that a schedule triggered again starts from where the site is [see `PR #2960 <https://www.github.com/FlexMeasures/flexmeasures/pull/2960>`_]
 * The asset, sensor and organisation pages show the details a connector (or plugin) keeps under a namespace of its own, such as ``s2``, as a table of their own, for each namespace listed in the new ``FLEXMEASURES_ATTRIBUTE_NAMESPACES`` setting (by default ``s2``, ``ocpp``, ``matter``, ``eebus`` and ``modbus``) or in a plugin's ``__attribute_namespaces__``, and show lists and other mappings as JSON [see `PR #3048 <https://www.github.com/FlexMeasures/flexmeasures/pull/3048>`_ and `PR #3076 <https://www.github.com/FlexMeasures/flexmeasures/pull/3076>`_]

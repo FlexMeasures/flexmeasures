@@ -5,6 +5,11 @@ API change log
 
 .. note:: The FlexMeasures API follows its own versioning scheme. This is also reflected in the URL (e.g. `/api/v3_0`), allowing developers to upgrade at their own pace.
 
+v3.0-44 | January xx, 2027
+""""""""""""""""""""""""""""
+
+- ``POST /api/v3_0/sensors/<id>/data`` accepts an optional ``source-type``, to record the data under a data source of that type: ``user`` (the default, as before) or ``forecaster``. Other types are refused with a 422 that names the accepted ones. The data source is the posting user's own whatever its type, with the user's ID and organisation, and each type is a separate data source of that user, so ``GET /api/v3_0/sensors/<id>/data`` with ``source-type=forecaster`` returns what a user posted as ``forecaster``, and not what they posted as ``user`` [see `PR #3083 <https://www.github.com/FlexMeasures/flexmeasures/pull/3083>`_].
+
 v3.0-43 | January xx, 2027
 """"""""""""""""""""""""""""
 
