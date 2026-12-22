@@ -1376,6 +1376,7 @@ wheels = [
 name = "flexmeasures"
 source = { editable = "." }
 dependencies = [
+    { name = "alembic" },
     { name = "altair" },
     { name = "apispec" },
     { name = "apispec-oneofschema" },
@@ -1410,12 +1411,18 @@ dependencies = [
     { name = "inflection" },
     { name = "iso8601" },
     { name = "isodate" },
+    { name = "jinja2" },
+    { name = "libpass" },
     { name = "lightgbm" },
     { name = "limits" },
+    { name = "markupsafe" },
     { name = "marshmallow" },
     { name = "marshmallow-oneofschema" },
     { name = "marshmallow-polyfield" },
     { name = "marshmallow-sqlalchemy" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and os_name != 'nt' and platform_machine == 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "os_name == 'nt' or (platform_machine != 'x86_64' and sys_platform != 'linux' and sys_platform != 'win32') or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "openpyxl" },
     { name = "packaging" },
     { name = "pandas" },
@@ -1427,6 +1434,7 @@ dependencies = [
     { name = "py-moneyed" },
     { name = "pydantic" },
     { name = "pyomo" },
+    { name = "python-dateutil" },
     { name = "python-dotenv" },
     { name = "pytz" },
     { name = "pyyaml" },
@@ -1447,6 +1455,7 @@ dependencies = [
     { name = "webargs" },
     { name = "werkzeug" },
     { name = "workalendar" },
+    { name = "wtforms" },
     { name = "xlrd" },
 ]
 
@@ -1504,6 +1513,7 @@ visualize-data-model = [
 
 [package.metadata]
 requires-dist = [
+    { name = "alembic", specifier = ">=1.9.0" },
     { name = "altair", specifier = ">=6.0.0" },
     { name = "apispec", specifier = ">=6.9.0" },
     { name = "apispec-oneofschema", specifier = ">=3.0.2" },
@@ -1538,12 +1548,16 @@ requires-dist = [
     { name = "inflection", specifier = ">=0.5.1" },
     { name = "iso8601", specifier = ">=2.1.0" },
     { name = "isodate", specifier = ">=0.7.2" },
+    { name = "jinja2", specifier = ">=3.1.2" },
+    { name = "libpass", specifier = ">=1.9.3" },
     { name = "lightgbm", specifier = ">=4.6.0" },
     { name = "limits", specifier = ">=3.13" },
+    { name = "markupsafe", specifier = ">=2.1.1" },
     { name = "marshmallow", specifier = ">=3" },
     { name = "marshmallow-oneofschema", specifier = ">=3.2.0" },
     { name = "marshmallow-polyfield", specifier = ">=5.11" },
     { name = "marshmallow-sqlalchemy", specifier = ">=0.23.1" },
+    { name = "numpy", specifier = ">=2.0" },
     { name = "openpyxl", specifier = ">=3.1.5" },
     { name = "packaging", specifier = ">=26.2" },
     { name = "pandas", specifier = ">=2.2.1" },
@@ -1554,6 +1568,7 @@ requires-dist = [
     { name = "py-moneyed", specifier = ">=3.0" },
     { name = "pydantic", specifier = ">=2.12.5" },
     { name = "pyomo", specifier = ">=5.6,<6.9" },
+    { name = "python-dateutil", specifier = ">=2.9.0" },
     { name = "python-dotenv", specifier = ">=1.2.1" },
     { name = "pytz", specifier = ">=2025.2" },
     { name = "pyyaml", specifier = ">=6.0.3" },
@@ -1575,6 +1590,7 @@ requires-dist = [
     { name = "webargs", specifier = ">=8.7.1" },
     { name = "werkzeug", specifier = ">=3.1.9" },
     { name = "workalendar", specifier = ">=17.0.0" },
+    { name = "wtforms", specifier = ">=3.2.1" },
     { name = "xlrd", specifier = ">=2.0.2" },
 ]
 
