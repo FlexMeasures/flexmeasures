@@ -859,11 +859,15 @@ def test_delete_sensor_annotations_refuses_until(
     assert "until" in response.json["message"]["json"]
 
 
-def test_post_annotation_with_prior_updates_end_unless_shared(
-    client, setup_api_test_data
+def test_post_annotation_with_prior_updates_end_everywhere_it_is_shared(
+    client, setup_api_test_data, monkeypatch
 ):
-    """Re-posting with a later end updates the annotation, unless another sensor shows it too."""
+    """With data overwrites allowed, re-posting with a later end updates the annotation, also on other sensors showing it."""
     from flexmeasures.api.tests.utils import get_auth_token
+
+    monkeypatch.setitem(
+        client.application.config, "FLEXMEASURES_ALLOW_DATA_OVERWRITE", True
+    )
 
     auth_token = get_auth_token(client, "test_admin_user@seita.nl", "testtest")
     db = client.application.db
@@ -891,14 +895,210 @@ def test_post_annotation_with_prior_updates_end_unless_shared(
         "2024-12-03T08:15:00+01:00"
     )
 
-    # Reusing it on another sensor with the same end links it there, too.
+    # Reusing it on another sensor links the same annotation there, too.
     shared = post(other_sensor.id, "2024-12-03T08:15:00+01:00")
     assert shared.status_code == 200, shared.json
     assert shared.json["id"] == first.json["id"]
 
-    # Changing its end from the other sensor would move it on the first sensor, so it is refused.
-    conflict = post(other_sensor.id, "2024-12-03T09:00:00+01:00")
-    assert conflict.status_code == 409, conflict.json
+    # Changing its end from the other sensor changes it for both sensors.
+    moved = post(other_sensor.id, "2024-12-03T09:00:00+01:00")
+    assert moved.status_code == 200, moved.json
+    db.session.expire_all()
+    for s in (sensor, other_sensor):
+        ends = [
+            a.end
+            for a in db.session.get(Sensor, s.id).annotations
+            if a.id == first.json["id"]
+        ]
+        assert ends == [pd.Timestamp("2024-12-03T09:00:00+01:00")]
+
+
+def test_post_annotation_without_prior_makes_a_new_annotation_for_a_new_end(
+    client, setup_api_test_data
+):
+    """Without a prior, the prior stays empty and a different end makes a separate annotation, as the API docs say."""
+    import json
+    from pathlib import Path
+
+    import flexmeasures
+    from flexmeasures.api.tests.utils import get_auth_token
+
+    auth_token = get_auth_token(client, "test_admin_user@seita.nl", "testtest")
+    sensor = client.application.db.session.scalars(select(Sensor).limit(1)).first()
+
+    def post(end):
+        return client.post(
+            url_for("SensorAPI:post_annotation", id=sensor.id),
+            json={
+                "content": "EV target without prior",
+                "start": "2024-12-04T07:45:00+01:00",
+                "end": end,
+            },
+            headers={"Authorization": auth_token},
+        )
+
+    first = post("2024-12-04T08:00:00+01:00")
+    assert first.status_code == 201, first.json
+    assert first.json["prior"] is None
+    other_end = post("2024-12-04T08:15:00+01:00")
+    assert other_end.status_code == 201, other_end.json
+    assert other_end.json["id"] != first.json["id"]
+
+    # The published OpenAPI spec says the same.
+    spec_path = (
+        Path(flexmeasures.__file__).parent / "ui" / "static" / "openapi-specs.json"
+    )
+    spec = json.loads(spec_path.read_text())
+    post_descriptions = [
+        operation["post"]["description"]
+        for path, operation in spec["paths"].items()
+        if path.endswith("/annotations") and "post" in operation
+    ]
+    assert len(post_descriptions) == 3
+    for description in post_descriptions:
+        assert (
+            "Without a prior, a different end creates a separate annotation."
+            in description
+        )
+    prior = spec["components"]["schemas"]["AnnotationSchema"]["properties"]["prior"]
+    assert "Stays empty if omitted." in prior["description"]
+    assert "default: now" not in prior["description"]
+
+
+def test_post_annotation_end_change_refused_without_data_overwrite(
+    client, setup_api_test_data, monkeypatch
+):
+    """With data overwrites not allowed, an end change is refused with 409, shared or not, and nothing moves."""
+    from flexmeasures.api.tests.utils import get_auth_token
+
+    monkeypatch.setitem(
+        client.application.config, "FLEXMEASURES_ALLOW_DATA_OVERWRITE", False
+    )
+    auth_token = get_auth_token(client, "test_admin_user@seita.nl", "testtest")
+    db = client.application.db
+    sensor, other_sensor = db.session.scalars(select(Sensor).limit(2)).all()
+    annotation_data = {
+        "content": "EV target, overwrite off",
+        "start": "2024-12-05T07:45:00+01:00",
+        "prior": "2024-12-04T12:00:00+01:00",
+    }
+
+    def post(sensor_id, end):
+        return client.post(
+            url_for("SensorAPI:post_annotation", id=sensor_id),
+            json=dict(annotation_data, end=end),
+            headers={"Authorization": auth_token},
+        )
+
+    first = post(sensor.id, "2024-12-05T08:00:00+01:00")
+    assert first.status_code == 201, first.json
+
+    # Not shared: refused, pointing to the setting.
+    moved = post(sensor.id, "2024-12-05T08:15:00+01:00")
+    assert moved.status_code == 409, moved.json
+    assert "FLEXMEASURES_ALLOW_DATA_OVERWRITE" in moved.json["message"]
+    assert "also shown" not in moved.json["message"]
+
+    # A new end posted through another sensor is refused, too, and does not link it there.
+    linked = post(other_sensor.id, "2024-12-05T08:15:00+01:00")
+    assert linked.status_code == 409, linked.json
+    db.session.expire_all()
+    assert first.json["id"] not in [
+        a.id for a in db.session.get(Sensor, other_sensor.id).annotations
+    ]
+
+    # An identical re-post through another sensor still links it there.
+    shared = post(other_sensor.id, "2024-12-05T08:00:00+01:00")
+    assert shared.status_code == 200, shared.json
+    assert shared.json["id"] == first.json["id"]
+
+    # Shared: refused, naming where else it is shown, and suggesting a remedy.
+    moved = post(other_sensor.id, "2024-12-05T09:00:00+01:00")
+    assert moved.status_code == 409, moved.json
+    assert (
+        f"This annotation is also shown on sensor {sensor.id}." in moved.json["message"]
+    )
+    assert "post it with a distinct content" in moved.json["message"]
+
     db.session.expire_all()
     annotation = db.session.get(Annotation, first.json["id"])
-    assert annotation.end == pd.Timestamp("2024-12-03T08:15:00+01:00")
+    assert annotation.end == pd.Timestamp("2024-12-05T08:00:00+01:00")
+
+
+def test_post_annotation_end_change_refused_without_annotate_permission_everywhere(
+    client, setup_api_test_data, monkeypatch
+):
+    """With data overwrites allowed, moving the end of a shared annotation needs annotate-permission on every item it is linked to.
+
+    Otherwise, it is refused with 403, nothing moves, and the message names only the items the user can read.
+    """
+    from flexmeasures.api.tests.utils import get_auth_token
+    from flexmeasures.auth.policy import ACCOUNT_ADMIN_ROLE
+
+    monkeypatch.setitem(
+        client.application.config, "FLEXMEASURES_ALLOW_DATA_OVERWRITE", True
+    )
+    db = client.application.db
+    user = find_user_by_email("test_prosumer_user_2@seita.nl")
+    account = user.account
+    asset = db.session.scalars(
+        select(GenericAsset).filter(GenericAsset.account_id == account.id).limit(1)
+    ).one()
+    sensor_elsewhere = db.session.scalars(
+        select(Sensor)
+        .join(GenericAsset)
+        .filter(GenericAsset.account_id != account.id)
+        .limit(1)
+    ).one()
+    auth_token = get_auth_token(client, user.email, "testtest")
+    annotation_data = {
+        "content": "Offline, shared with the organisation",
+        "start": "2024-12-06T07:45:00+01:00",
+        "end": "2024-12-06T08:00:00+01:00",
+        "prior": "2024-12-05T12:00:00+01:00",
+    }
+
+    # The account admin annotates both their organisation and one of its assets.
+    on_account = client.post(
+        url_for("AccountAPI:post_annotation", id=account.id),
+        json=annotation_data,
+        headers={"Authorization": auth_token},
+    )
+    assert on_account.status_code == 201, on_account.json
+    on_asset = client.post(
+        url_for("AssetAPI:post_annotation", id=asset.id),
+        json=annotation_data,
+        headers={"Authorization": auth_token},
+    )
+    assert on_asset.status_code == 200, on_asset.json
+    annotation_id = on_account.json["id"]
+    # It is also shown on a sensor of another organisation, which the user cannot read.
+    sensor_elsewhere.annotations.append(db.session.get(Annotation, annotation_id))
+    # The user is no longer an account admin, so they may still read their organisation, but no longer annotate it.
+    admin_role = next(role for role in user.roles if role.name == ACCOUNT_ADMIN_ROLE)
+    user.roles.remove(admin_role)
+    db.session.commit()
+    try:
+        moved = client.post(
+            url_for("AssetAPI:post_annotation", id=asset.id),
+            json=dict(annotation_data, end="2024-12-06T09:00:00+01:00"),
+            headers={"Authorization": auth_token},
+        )
+        assert moved.status_code == 403, moved.json
+        assert (
+            f"This annotation is also shown on account {account.id}, and elsewhere, where you may not annotate."
+            in moved.json["message"]
+        )
+        assert f"sensor {sensor_elsewhere.id}" not in moved.json["message"]
+        assert "post it to them with a distinct content" in moved.json["message"]
+
+        db.session.expire_all()
+        annotation = db.session.get(Annotation, annotation_id)
+        assert annotation.end == pd.Timestamp("2024-12-06T08:00:00+01:00")
+        assert [a.id for a in db.session.get(Account, account.id).annotations].count(
+            annotation_id
+        ) == 1
+    finally:
+        user = find_user_by_email("test_prosumer_user_2@seita.nl")
+        user.roles.append(admin_role)
+        db.session.commit()

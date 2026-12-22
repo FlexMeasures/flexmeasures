@@ -476,6 +476,66 @@ export function barWidthPx(intervalMs, spanMs, gridWidthPx) {
   return Math.max(1, (gridWidthPx * intervalMs) / (spanMs + intervalMs)); // at least a pixel, so a bar never vanishes
 }
 
+// Whether any of a series' events reaches past the edges of the shown window, [window.start, window.end).
+// Such an event cannot be drawn as an ECharts bar:
+// a bar is centred on its x value, so it is dropped by the zoom once its middle lies outside the window,
+// and the axis is widened by the width of the widest bar, which for a yearly event is a year.
+// The bars of such a series are drawn over their events instead (see intervalBarSeries).
+export function barsReachPastWindow(points, intervalMs, window) {
+  if (!window || !isFinite(window.start) || !isFinite(window.end) || !(intervalMs > 0)) return false;
+  return points.some((p) => p[0] < window.start || p[0] + intervalMs > window.end);
+}
+
+// The x-dimension that holds the end of a line segment or of a bar's event, in the data of line and interval-bar series.
+// The zoom filters weakly (filterMode "weakFilter"), dropping a data item only when all of its x-dimensions lie out of view on the same side,
+// so an item that spans the view is kept, where a plain point would be dropped and take the stretch it starts with it.
+const SEGMENT_END_DIM = 3;
+
+// The x-dimension that holds the start of the line segment ending at a point, in the data of line series.
+const SEGMENT_START_DIM = 4;
+
+// A line's data, each point carrying the x values of the points after and before it (see SEGMENT_END_DIM and SEGMENT_START_DIM).
+// That keeps both points of a stretch that only reaches into view,
+// such as the start of a yearly event that began before the window, or the points just left and right of a zoomed-in view:
+// ECharts draws a line between kept points only, so a stretch needs both its ends to be drawn.
+// The belief horizon stays in the third slot (rounded step corners have none).
+export function withSegmentEnds(data) {
+  return data.map((p, k) => [
+    p[0],
+    p[1],
+    p.length > 2 ? p[2] : null,
+    k + 1 < data.length ? data[k + 1][0] : p[0],
+    k > 0 ? data[k - 1][0] : p[0],
+  ]);
+}
+
+// A bar series drawn as a custom series, each bar spanning exactly the event it stands for, [start, start + interval).
+// Used when an event reaches past the window (see barsReachPastWindow).
+// Each item keeps its x value in the middle of its event, where an ECharts bar would be centred,
+// so the ruler snaps to it and the tooltip reads its event back the same way (see nearestRealPoint),
+// and it carries its event's start and end as further x-dimensions, which keep it through the zoom (see SEGMENT_END_DIM).
+function intervalBarSeries(entry, points, intervalMs) {
+  const half = intervalMs / 2;
+  return Object.assign(entry, {
+    type: "custom",
+    itemStyle: { opacity: 0.7 },
+    clip: true,
+    encode: { x: [0, SEGMENT_END_DIM, SEGMENT_END_DIM + 1], y: 1 },
+    data: points.map((p) => [p[0] + half, p[1], p[2], p[0], p[0] + intervalMs]),
+    renderItem: (params, api) => {
+      const value = api.value(1);
+      if (typeof value !== "number" || !isFinite(value)) return null;
+      const from = api.coord([api.value(SEGMENT_END_DIM), value]);
+      const to = api.coord([api.value(SEGMENT_END_DIM + 1), 0]);
+      const shape = echarts.graphic.clipRectByRect(
+        { x: from[0], y: Math.min(from[1], to[1]), width: to[0] - from[0], height: Math.abs(to[1] - from[1]) },
+        { x: params.coordSys.x, y: params.coordSys.y, width: params.coordSys.width, height: params.coordSys.height }
+      );
+      return shape ? { type: "rect", shape: shape, style: api.style() } : null;
+    },
+  });
+}
+
 /* ============================== chart parts ============================== */
 
 function yAxisTitle(sensorType, units) {
@@ -610,7 +670,7 @@ function refreshRoundedSteps(instance) {
     if (!pp) continue;
     dataByIndex.set(
       r.seriesIndex,
-      roundedStepDataPx(r.points, STEP_ROUND_RADIUS_PX * pp.rx, STEP_ROUND_RADIUS_PX * pp.ry)
+      withSegmentEnds(roundedStepDataPx(r.points, STEP_ROUND_RADIUS_PX * pp.rx, STEP_ROUND_RADIUS_PX * pp.ry))
     );
     if (r.seriesIndex > maxIdx) maxIdx = r.seriesIndex;
   }
@@ -644,7 +704,7 @@ function preRoundSteps(instance, option) {
   for (const r of instance._roundedSeries || []) {
     const pp = scale.get(r.gridIndex);
     if (!pp || !series[r.seriesIndex]) continue;
-    series[r.seriesIndex].data = roundedStepDataPx(r.points, STEP_ROUND_RADIUS_PX * pp.rx, STEP_ROUND_RADIUS_PX * pp.ry);
+    series[r.seriesIndex].data = withSegmentEnds(roundedStepDataPx(r.points, STEP_ROUND_RADIUS_PX * pp.rx, STEP_ROUND_RADIUS_PX * pp.ry));
   }
 }
 
@@ -1918,8 +1978,10 @@ function buildLineBarOption(elementId, groups, opts) {
       series.push(carrier);
       seriesMeta.push(null); // keep series/meta aligned for the tooltip formatter
     }
+    const isBar = opts.chartType === "bar-chart";
+    // One event reaching past the window draws the whole subplot's bars over their events, so they all sit on the same, unwidened axis.
+    const barsOverEvents = isBar && group.series.some((s) => barsReachPastWindow(s.points, barIntervalMs(s), opts.timeWindow));
     group.series.forEach((s) => {
-      const isBar = opts.chartType === "bar-chart";
       const entry = {
         name: s.name,
         type: isBar ? "bar" : "line",
@@ -1944,7 +2006,11 @@ function buildLineBarOption(elementId, groups, opts) {
       }
       let rounded = false;
       let barInterval = 0;
-      if (isBar) {
+      if (isBar && barsOverEvents) {
+        barInterval = barIntervalMs(s);
+        s.xOffsetMs = barInterval / 2;
+        intervalBarSeries(entry, s.points, barInterval);
+      } else if (isBar) {
         Object.assign(entry, {
           barGap: "-100%", // overlay sources, as in the Vega-Lite bar chart
           large: true,
@@ -1972,13 +2038,16 @@ function buildLineBarOption(elementId, groups, opts) {
         if (!groupIsInstantaneous && s.points.length <= STEP_ROUND_MAX_POINTS && s.points.length >= 2) {
           rounded = true;
           Object.assign(entry, {
-            data: roundedStepData(s.points, STEP_ROUND_FRACTION),
+            data: withSegmentEnds(roundedStepData(s.points, STEP_ROUND_FRACTION)),
+            encode: { x: [0, SEGMENT_END_DIM, SEGMENT_START_DIM], y: 1 },
             smooth: 0.6, // arc the cut corners; straight runs stay straight (collinear)
             showSymbol: false,
             lineStyle: lineStyle,
           });
         } else {
           Object.assign(entry, {
+            data: withSegmentEnds(s.points),
+            encode: { x: [0, SEGMENT_END_DIM, SEGMENT_START_DIM], y: 1 },
             ...(groupIsInstantaneous ? {} : { step: "end" }), // step-after for interval data
             showSymbol: false,
             sampling: "lttb", // downsample to the available pixels, preserving peaks
@@ -2058,6 +2127,9 @@ function buildLineBarOption(elementId, groups, opts) {
   const allAxisIndices = xAxes.map((_, i) => i);
   const toolbox = toolboxFeatures(elementId, opts.datasetName, opts.isSensorPage, true);
   if (toolbox.feature.dataZoom) toolbox.feature.dataZoom.xAxisIndex = allAxisIndices; // absent on touch
+  // Keep a line segment or a bar that reaches into view from outside it (see SEGMENT_END_DIM).
+  // A series with one x-dimension is filtered as before.
+  if (toolbox.feature.dataZoom) toolbox.feature.dataZoom.filterMode = "weakFilter";
   toolbox.top = TOOLBOX_TOP; // drop the buttons below the (now higher) subplot title
 
   // Record the rounded series for pixel-space corner recompute. Skip when this call
@@ -2110,6 +2182,7 @@ function buildLineBarOption(elementId, groups, opts) {
       {
         type: "inside",
         xAxisIndex: allAxisIndices,
+        filterMode: "weakFilter", // see the toolbox zoom above
         throttle: 80,
         zoomOnMouseWheel: true, // desktop wheel zoom; touch pinch zoom is always on
         moveOnMouseWheel: false,
