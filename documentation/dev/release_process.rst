@@ -50,7 +50,9 @@ Publishing the GitHub Release (step 3) triggers two workflows:
 * ``.github/workflows/pypi-publish.yml`` builds the package and publishes it to PyPI via trusted (OIDC) publishing, after a maintainer approves the ``pypi`` environment. Before it asks for approval, its ``release-checklist`` job waits for the ``QA (release)`` run on the tag, and shows its result and what else to check at the top of the run page, where the approval starts. It then runs a ``pypi-smoke-test`` job that installs the just-published version into a fresh virtual environment and verifies ``flexmeasures.__version__`` matches.
 * ``.github/workflows/docker-publish.yml`` builds and pushes the Docker image to Docker Hub, tagged ``lfenergy/flexmeasures:v<version>``, and additionally as ``lfenergy/flexmeasures:latest`` for stable (non-pre-release) releases.
 
-Check the Actions tab for both workflow runs to confirm they succeeded; also spot-check that the new version shows up on `PyPI <https://pypi.org/project/flexmeasures>`_, `Docker Hub <https://hub.docker.com/r/lfenergy/flexmeasures>`_, and that the ReadTheDocs build for the new tag completed.
+Once ``pypi-publish.yml`` succeeds for a stable release, ``.github/workflows/test-plugin-template.yml`` runs the CI of `flexmeasures-plugin-template <https://github.com/FlexMeasures/flexmeasures-plugin-template>`_, which generates plugins and runs their tests against the latest release on PyPI. If it fails, newly generated plugins are broken: fix the template, or FlexMeasures in a patch release.
+
+Check the Actions tab for all three workflow runs to confirm they succeeded; also spot-check that the new version shows up on `PyPI <https://pypi.org/project/flexmeasures>`_, `Docker Hub <https://hub.docker.com/r/lfenergy/flexmeasures>`_, and that the ReadTheDocs build for the new tag completed.
 
 .. note::
    The ``docker-publish.yml`` workflow can also be run manually (``workflow_dispatch``, with a ``tag`` input) if a run needs to be retried, or to build an image from a tag that has no GitHub Release (e.g. a pre-release image for a downstream plugin).
