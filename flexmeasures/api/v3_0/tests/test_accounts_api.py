@@ -86,6 +86,32 @@ def test_get_accounts(
         assert accounts[0]["name"] == expected_name_of_first_account
 
 
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+@pytest.mark.parametrize(
+    "sort_by, count_field", [("assets", "asset_count"), ("users", "user_count")]
+)
+@pytest.mark.parametrize("sort_dir", ["asc", "desc"])
+def test_get_accounts_sorted_by_counts(
+    client, setup_api_test_data, requesting_user, sort_by, count_field, sort_dir
+):
+    """Sorting accounts by their number of assets or users follows that number alone, with the account ID breaking ties."""
+    response = client.get(
+        url_for("AccountAPI:index"),
+        query_string={
+            "page": 1,
+            "per-page": 100,
+            "sort-by": sort_by,
+            "sort-dir": sort_dir,
+        },
+    )
+    assert response.status_code == 200, response.json
+    accounts = response.json["data"]
+    assert len({a[count_field] for a in accounts}) > 1, "the test needs varying counts"
+    keys = [(a[count_field], a["id"]) for a in accounts]
+    expected = sorted(keys, key=lambda k: (-k[0] if sort_dir == "desc" else k[0], k[1]))
+    assert keys == expected
+
+
 @pytest.mark.parametrize(
     "requesting_user, role, expected_names",
     [
@@ -733,3 +759,18 @@ def test_patch_account_needs_account_admin(
     else:
         assert account.name == original_name
         assert account.attributes == original_attributes
+
+
+@pytest.mark.parametrize("attributes", [[1, 2], 5, "[1, 2]", '"text"'])
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_account_attributes_must_be_a_json_object(
+    client, setup_api_test_data, requesting_user, attributes
+):
+    """Attributes that are not a JSON object are refused with a 422 that says so, rather than a 500."""
+    response = client.patch(
+        url_for("AccountAPI:patch", id=requesting_user.account_id),
+        json={"attributes": attributes},
+    )
+    print(f"Response: {response.json}")
+    assert response.status_code == 422
+    assert "Must be a JSON object" in response.json["message"]["json"]["attributes"][0]

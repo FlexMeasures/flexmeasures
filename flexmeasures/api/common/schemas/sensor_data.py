@@ -90,7 +90,10 @@ def select_schema_to_ensure_list_of_floats(
     This ensures that we are not requiring the same flexibility from users who are retrieving data.
     """
     if isinstance(values, list):
-        return fields.List(fields.Float(allow_none=True), validate=Length(min=1))
+        return fields.List(
+            fields.Float(allow_none=True),
+            validate=Length(min=1, error="Send at least one value."),
+        )
     else:
         return SingleValueField()
 
@@ -442,6 +445,7 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
         deserialization_schema_selector=select_schema_to_ensure_list_of_floats,
         serialization_schema_selector=select_schema_to_ensure_list_of_floats,
         many=False,
+        required=True,
         metadata=dict(
             description="The event values.",
             example=[2.2, 2.6, 2.6, 2.7],

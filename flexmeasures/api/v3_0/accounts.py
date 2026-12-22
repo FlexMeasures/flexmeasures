@@ -14,11 +14,7 @@ from flexmeasures.auth.policy import (
     FlexMeasuresPlatform,
 )
 from flexmeasures.auth.decorators import permission_required_for_context
-from flexmeasures.data.models.annotations import (
-    Annotation,
-    AnnotationConflict,
-    get_or_create_annotation,
-)
+from flexmeasures.data.models.annotations import Annotation, get_or_create_annotation
 from flexmeasures.data.models.audit_log import AuditLog, truncate_string
 from flexmeasures.data.models.user import Account, AccountRole, Plan, User
 from flexmeasures.data.models.generic_assets import GenericAsset
@@ -27,10 +23,8 @@ from flexmeasures.data.services.accounts import (
     get_accounts,
     get_audit_log_records,
 )
-from flexmeasures.api.common.responses import (
-    conflicting_annotation,
-    unprocessable_entity,
-)
+from flexmeasures.api.common.responses import unprocessable_entity
+from flexmeasures.api.common.utils.api_utils import refuse_annotation_end_change
 from flexmeasures.api.common.schemas.users import AccountIdField
 from flexmeasures.data.schemas.account import (
     AccountSchema,
@@ -38,7 +32,7 @@ from flexmeasures.data.schemas.account import (
     AccountPatchSchema,
 )
 from flexmeasures.data.schemas.annotations import AnnotationSchema
-from flexmeasures.utils.time_utils import server_now
+from flexmeasures.utils.time_utils import as_user_time_isoformat, server_now
 from flexmeasures.api.common.schemas.users import AccountAPIQuerySchema
 
 """
@@ -182,18 +176,21 @@ class AccountAPI(FlaskView):
             )
 
         if sort_by is not None and sort_dir is not None:
+            # Joining both assets and users yields a row per asset-user pair,
+            # so count distinct IDs, or each count would be multiplied by the other.
             valid_sort_columns = {
                 "id": Account.id,
                 "name": Account.name,
-                "assets": func.count(GenericAsset.id),
-                "users": func.count(User.id),
+                "assets": func.count(GenericAsset.id.distinct()),
+                "users": func.count(User.id.distinct()),
             }
+            sort_column = valid_sort_columns[sort_by]
 
             query = query.join(GenericAsset, isouter=True).join(User, isouter=True)
+            # The account ID breaks ties, so pages neither repeat nor skip accounts.
             query = query.group_by(Account.id).order_by(
-                valid_sort_columns[sort_by].asc()
-                if sort_dir == "asc"
-                else valid_sort_columns[sort_by].desc()
+                sort_column.asc() if sort_dir == "asc" else sort_column.desc(),
+                Account.id,
             )
 
         if page:
@@ -548,7 +545,7 @@ class AccountAPI(FlaskView):
                         event_datetime:
                           type: string
                           format: date-time
-                          description: Timestamp when the event occurred.
+                          description: Timestamp when the event occurred, in the timezone of the requesting user.
                         active_user_id:
                           type: integer
                           description: The ID of the user who performed the action.
@@ -557,10 +554,10 @@ class AccountAPI(FlaskView):
                       summary: A list of account history events
                       value:
                         - event: 'User test user deleted'
-                          event_datetime: '2021-01-01T00:00:00'
+                          event_datetime: '2021-01-01T00:00:00+01:00'
                           active_user_id: 1
                         - event: 'Account name changed to "New Corp"'
-                          event_datetime: '2021-01-02T10:30:00'
+                          event_datetime: '2021-01-02T10:30:00+01:00'
                           active_user_id: 5
             400:
               description: INVALID_REQUEST, REQUIRED_INFO_MISSING, or UNEXPECTED_PARAMS
@@ -575,7 +572,11 @@ class AccountAPI(FlaskView):
         """
         audit_logs = get_audit_log_records(account)
         audit_logs = [
-            {k: getattr(log, k) for k in ("event", "event_datetime", "active_user_id")}
+            {
+                "event": log.event,
+                "event_datetime": as_user_time_isoformat(log.event_datetime),
+                "active_user_id": log.active_user_id,
+            }
             for log in audit_logs
         ]
         return audit_logs, 200
@@ -594,8 +595,12 @@ class AccountAPI(FlaskView):
             This endpoint creates a new :ref:`annotation <annotations>` on an account.
 
             Posting an annotation that already exists (same content, start, prior, type and source) returns it with status 200.
-            With a prior, a different end updates the end of the existing annotation,
-            unless it is also linked to other sensors, assets or organisations: then the request is refused with status 409.
+            With a prior, a different end changes the end of the existing annotation, if this server allows overwriting data (FLEXMEASURES_ALLOW_DATA_OVERWRITE).
+            Otherwise, the request is refused with status 409.
+            Without a prior, a different end creates a separate annotation.
+            An annotation is one event, shared by every organisation, asset and sensor it is linked to, so its new end shows on all of them.
+            Changing its end therefore needs permission to annotate each of them; otherwise, the request is refused with status 403 and nothing changes.
+            To keep separate events apart, give them a distinct content, for example by including the asset name.
 
           security:
             - ApiKeyAuth: []
@@ -631,10 +636,12 @@ class AccountAPI(FlaskView):
         """
 
         # Use get_or_create to handle duplicates gracefully
-        try:
-            annotation, is_new = get_or_create_annotation(annotation, annotated=account)
-        except AnnotationConflict as exc:
-            return conflicting_annotation(str(exc))
+        annotation, is_new = get_or_create_annotation(annotation)
+        if not is_new:
+            refusal = refuse_annotation_end_change(annotation, annotated=account)
+            if refusal is not None:
+                db.session.rollback()
+                return refusal
 
         # Link annotation to account
         if annotation not in account.annotations:
