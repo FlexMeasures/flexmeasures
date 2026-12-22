@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from unittest.mock import patch
 
 from flask import url_for
 import pytest
@@ -12,6 +13,7 @@ from rq.job import Job, JobStatus
 
 from flexmeasures import Sensor
 from flexmeasures.api.v3_0.tests.utils import message_for_trigger_schedule
+from flexmeasures.data.models.planning.exceptions import InfeasibleProblemException
 from flexmeasures.data.models.planning.tests.utils import check_constraints
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.models.time_series import TimedBelief
@@ -1253,6 +1255,97 @@ def test_asset_trigger_with_group_referencing_sensor_outside_asset_tree(
 
     # No scheduling job should have been queued
     assert len(app.queues["scheduling"]) == 0
+
+
+@pytest.mark.parametrize("infeasible_device", [0, 1])
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_returned_job_id_serves_schedules_of_a_chain_with_a_fallback(
+    app,
+    add_market_prices_fresh_db,
+    setup_roles_users_fresh_db,
+    add_charging_station_assets_fresh_db,
+    keep_scheduling_queue_empty,
+    requesting_user,
+    infeasible_device,
+):
+    """The job id returned for a sequential schedule also serves each device's state of charge if one device needed its fallback.
+
+    The fallback job records its schedule under a data source of its own, so the chain's first job cannot stand in for the other device's job.
+    No scheduler ships with a fallback since PR #2252, so the storage scheduler stands in as its own, as for a custom scheduler that defines one.
+    """
+    assets = add_charging_station_assets_fresh_db
+    price_sensor_id = add_market_prices_fresh_db["epex_da"].id
+    message = message_for_trigger_schedule(resolution="PT30M")
+    message["flex-context"] = {
+        "consumption-price": {"sensor": price_sensor_id},
+        "production-price": {"sensor": price_sensor_id},
+        "site-power-capacity": "1 TW",
+    }
+    power_sensors = [
+        assets["Test charging station (bidirectional)"].sensors[0],
+        assets["Test charging station"].sensors[0],
+    ]
+    soc_sensors = [assets["bi-soc"], assets["uni-soc"]]
+    message["flex-model"] = [
+        {
+            **message["flex-model"],
+            "sensor": power_sensor.id,
+            "state-of-charge": {"sensor": soc_sensor.id},
+        }
+        for power_sensor, soc_sensor in zip(power_sensors, soc_sensors)
+    ]
+    message["sequential"] = True
+    message["force-new-job-creation"] = True
+
+    compute = StorageScheduler.compute
+    n_calls = 0
+
+    def compute_unless_infeasible(self, *args, **kwargs):
+        nonlocal n_calls
+        n_calls += 1
+        if n_calls == infeasible_device + 1:
+            raise InfeasibleProblemException()
+        return compute(self, *args, **kwargs)
+
+    with app.test_client() as client:
+        trigger_schedule_response = client.post(
+            url_for(
+                "AssetAPI:trigger_schedule",
+                id=power_sensors[0].generic_asset.parent_asset.id,
+            ),
+            json=message,
+        )
+        assert trigger_schedule_response.status_code == 202
+        job_id = trigger_schedule_response.json["job"]
+        with (
+            patch.object(
+                StorageScheduler, "fallback_scheduler_class", StorageScheduler
+            ),
+            patch.object(StorageScheduler, "compute", compute_unless_infeasible),
+        ):
+            work_on_rq(
+                app.queues["scheduling"], exc_handler=handle_scheduling_exception
+            )
+
+        connection = app.queues["scheduling"].connection
+        device_job_ids = Job.fetch(job_id, connection=connection).args[0]
+        assert [
+            "fallback_job_id" in Job.fetch(device_job_id, connection=connection).meta
+            for device_job_id in device_job_ids
+        ] == [d == infeasible_device for d in range(2)]
+
+        for sensor, device_job_id in zip(
+            [*power_sensors, *soc_sensors], [*device_job_ids, *device_job_ids]
+        ):
+            responses = [
+                client.get(url_for("SensorAPI:get_schedule", id=sensor.id, uuid=uuid))
+                for uuid in (job_id, device_job_id)
+            ]
+            print("Server responded with:\n%s" % responses[0].json)
+            assert responses[0].status_code == 200
+            assert responses[0].json == responses[1].json
 
 
 @pytest.mark.parametrize(

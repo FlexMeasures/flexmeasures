@@ -595,9 +595,10 @@ def is_sequential_wrap_up_job(job: Job) -> bool:
 def find_sequential_subjob(wrap_up_job: Job, sensor: Sensor) -> Job | None:
     """Find the job in a sequential schedule's chain that computed the schedule for the given sensor.
 
-    That is the job of the device with this sensor, if there is one.
-    Otherwise (for instance, for a device's state-of-charge sensor), it is the chain's first job that is still available:
+    That is the job of the device with this sensor, or else of the device whose flex-model refers to it (for instance, as its state-of-charge sensor).
+    Otherwise, it is the chain's first job that is still available:
     all device jobs of one request record their schedules under one data source and share the schedule's start (see create_sequential_scheduling_job).
+    A fallback job records its schedule under a data source of its own, though, so the device's own job is to be preferred.
 
     :param wrap_up_job: The job wrapping up the chain, whose only argument is the list of its device jobs' ids.
     :param sensor:      The sensor whose schedule is asked for.
@@ -612,6 +613,12 @@ def find_sequential_subjob(wrap_up_job: Job, sensor: Sensor) -> Job | None:
     sensor_ref = get_asset_or_sensor_ref(sensor)
     for subjob in subjobs:
         if subjob.meta.get("asset_or_sensor") == sensor_ref:
+            return subjob
+    for subjob in subjobs:
+        if any(
+            isinstance(value, dict) and value.get("sensor") == sensor.id
+            for value in (subjob.kwargs.get("flex_model") or {}).values()
+        ):
             return subjob
     return subjobs[0] if subjobs else None
 
