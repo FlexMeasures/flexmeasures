@@ -95,6 +95,22 @@ def test_clip_to_window_keeps_events_overlapping_the_window(assert_js):
         """)
 
 
+def test_records_in_window_keeps_long_events_crossing_the_window(assert_js):
+    """A yearly event that started before the window still belongs in it, next to the one starting inside it.
+
+    The Vega-Lite chart shows the records held for a window straight away, through this function,
+    so dropping the first event here made it vanish from that chart.
+    """
+    assert_js("""
+        import { recordsInWindow } from "/js/chart-data-cache.js";
+        const yearly = (iso) => ({event_start: Date.parse(iso), sensor: {event_resolution: 366 * 86400}});
+        const records = [yearly("2025-01-01T00:00:00Z"), yearly("2026-01-01T00:00:00Z"), yearly("2027-01-01T00:00:00Z")];
+        const kept = recordsInWindow(records, new Date("2026-12-28T00:00:00Z"), new Date("2027-01-04T00:00:00Z"));
+        eq("both events overlapping the window are kept, and only those",
+           kept.map((r) => new Date(r.event_start).toISOString()), ["2026-01-01T00:00:00.000Z", "2027-01-01T00:00:00.000Z"]);
+        """)
+
+
 def test_dedupe_records(assert_js):
     assert_js("""
         import { dedupeRecords } from "/js/chart-data-cache.js";

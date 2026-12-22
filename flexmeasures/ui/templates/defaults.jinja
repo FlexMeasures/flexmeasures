@@ -41,14 +41,18 @@
     {% set is_consultant = True if current_user.has_role(CONSULTANT_ROLE) %}
     {% if has_admin_reader_rights %}
         {% do navigation_bar.append(('tasks', 'tasks', 'Tasks', '', 'tasks')) %}
+        {% if config.FLEXMEASURES_CONNECTORS %}
+            {% do navigation_bar.append(('connectors', 'connectors', 'Connectors', '', 'plug')) %}
+        {% endif %}
     {% endif %}
 
     {% if is_consultant or has_admin_reader_rights %}
-        {% do navigation_bar.append(('accounts', 'accounts', 'Accounts', '', 'cubes')) %}
+        {% do navigation_bar.append(('accounts', 'accounts', 'Organisations', '', 'cubes')) %}
         {% do navigation_bar.append(('assets', 'assets', 'Assets', '', 'list-ul'))  %}
         {% do navigation_bar.append(('users', 'users', 'Users', '', 'users')) %}
     {% else %}
-        {% do navigation_bar.append(("accounts/{}".format(current_user.account.id), 'accounts', 'My Account', '', 'cubes')) %}
+        {#- A user who sees only their own organisation finds it under its own name. -#}
+        {% do navigation_bar.append(("accounts/{}".format(current_user.account.id), 'accounts', current_user.account.name | truncate(28, true, '…', 0), current_user.account.name, 'cubes')) %}
     {% endif %}
 
     {% do navigation_bar.append(('logged-in-user', 'logged-in-user', '', user_name, 'user')) %}

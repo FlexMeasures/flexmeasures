@@ -19,7 +19,7 @@ from sqlalchemy import select, delete
 
 from flexmeasures.data import db
 from flexmeasures.data.models.data_sources import DataSource
-from flexmeasures.data.models.audit_log import AuditLog
+from flexmeasures.data.models.audit_log import AuditLog, truncate_string
 from flexmeasures.data.models.user import User, Role, Account
 from flexmeasures.auth.policy import (
     ACCOUNT_DATA_INTEGRATOR_ROLE,
@@ -288,3 +288,24 @@ def delete_user(user: User):
         affected_account_id=user.account_id,
     )
     db.session.add(user_audit_log)
+
+
+def create_user_audit_log(audit_event: str, user: User) -> AuditLog:
+    """Create an audit log entry for a change on the user, visible in the organisation's audit log as well."""
+    active_user_id, active_user_name = None, None
+    if hasattr(current_user, "id"):
+        active_user_id, active_user_name = (
+            current_user.id,
+            current_user.username,
+        )
+    return AuditLog(
+        event_datetime=server_now(),
+        event=truncate_string(
+            f"Updated user {user.username!r} (ID: {user.id}): {audit_event.strip()}",
+            500,
+        ),
+        active_user_id=active_user_id,
+        active_user_name=active_user_name,
+        affected_user_id=user.id,
+        affected_account_id=user.account_id,
+    )

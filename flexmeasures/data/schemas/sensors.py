@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from functools import cached_property
-from datetime import timedelta
+from datetime import datetime, timedelta
 from difflib import get_close_matches
 import numbers
 import pytz
@@ -65,7 +65,10 @@ from flexmeasures.utils.unit_utils import (
     is_currency_unit,
     is_energy_unit,
 )
-from flexmeasures.data.schemas.attributes import JSON, validate_special_attributes
+from flexmeasures.data.schemas.attributes import (
+    JSONObject,
+    validate_special_attributes,
+)
 from flexmeasures.data.schemas.times import (
     DurationField,
     AwareDateTimeField,
@@ -256,7 +259,7 @@ class SensorSchemaMixin(Schema):
             description="Obsolete identifier from [<abbr title='Universal Smart Energy Framework'>USEF</abbr>](https://www.usef.energy/).",
         ),
     )
-    attributes = JSON(
+    attributes = JSONObject(
         required=False,
         metadata=dict(
             description=(
@@ -1237,6 +1240,15 @@ class SensorReference:
     lower: Any = field(default=None)
     upper: Any = field(default=None)
     snap: dict = field(default_factory=dict)
+    #: Sources whose beliefs take precedence over what the source filters select, for the events they hold a belief about,
+    #: whether or not they pass those filters.
+    #: Not part of the schema, so not something a flex config can say:
+    #: FlexMeasures sets it, so that a schedule reads the nowcasts it recorded right before (see `let_scheduler_read_nowcasts`).
+    #: Only read for inflexible devices (see `get_power_values`).
+    overriding_sources: list[DataSource] | None = field(default=None)
+    #: Only the beliefs of the overriding sources formed at or after this moment take precedence: the nowcasts recorded right before the schedule.
+    #: An earlier nowcast does not, so that it never outweighs a forecast recorded since, on events the latest nowcast leaves out.
+    overriding_beliefs_after: datetime | None = field(default=None)
 
     @property
     def has_bounds(self) -> bool:
