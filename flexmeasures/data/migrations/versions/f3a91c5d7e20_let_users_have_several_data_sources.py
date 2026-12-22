@@ -25,7 +25,7 @@ down_revision = "e872b1143fef"
 branch_labels = None
 depends_on = None
 
-INDEX_NAME = "ix_data_source_user_id"
+INDEX_NAME = "data_source_user_id_idx"
 CONSTRAINT_NAME = "data_source_user_id_key"
 
 
