@@ -28,6 +28,7 @@ Bugfixes
 * The toy tutorial's setup on your own PC gives its database user the rights to create tables (needed from PostgreSQL 15 on), as does the database setup in the hosting docs, and the toy tutorial and the quickstart quote ``SECURITY_TOTP_SECRETS`` for the shell [see `PR #3075 <https://www.github.com/FlexMeasures/flexmeasures/pull/3075>`_]
 * The API refuses attributes of an asset, sensor or organisation that are not a JSON object (such as a list) with a message saying so, rather than failing with a server error [see `PR #3072 <https://www.github.com/FlexMeasures/flexmeasures/pull/3072>`_]
 * Posting sensor data with an empty or missing list of values, or with a request body that is not a JSON object, is refused with a message on what to send, rather than failing with a server error [see `PR #3073 <https://www.github.com/FlexMeasures/flexmeasures/pull/3073>`_]
+* A scheduler started from Python code, such as a plugin, with a start, end or belief time in a region's timezone (as a plain ``datetime`` with a ``zoneinfo`` or ``dateutil`` timezone) no longer looks for a state-of-charge reading in a window that is an hour off, nor refuses a valid period, around a daylight saving time change [see `PR #3082 <https://www.github.com/FlexMeasures/flexmeasures/pull/3082>`_]
 
 
 v1.2.1 | December 21, 2026
