@@ -10,6 +10,11 @@ v3.0-43 | January xx, 2027
 
 - ``POST /api/v3_0/sensors/<id>/data`` refuses an empty or missing ``values`` list, and a request body that is not a JSON object (such as an array), with a 422 that says what to send, rather than failing with a 500 [see `PR #3073 <https://www.github.com/FlexMeasures/flexmeasures/pull/3073>`_].
 
+v3.0-42 | January xx, 2027
+""""""""""""""""""""""""""""
+
+- ``POST /api/v3_0/assets``, ``PATCH /api/v3_0/assets/<id>``, ``POST /api/v3_0/sensors``, ``PATCH /api/v3_0/sensors/<id>`` and ``PATCH /api/v3_0/accounts/<id>`` refuse ``attributes`` that are not a JSON object (such as a list or a number, also when sent as a JSON string) with a 422, rather than failing with a 500. ``PATCH /api/v3_0/assets/<id>`` also answers a 422 to a body that is not a JSON object [see `PR #3072 <https://www.github.com/FlexMeasures/flexmeasures/pull/3072>`_].
+
 v3.0-41 | January xx, 2027
 """"""""""""""""""""""""""""
 

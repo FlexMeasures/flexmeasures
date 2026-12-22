@@ -765,6 +765,7 @@ def test_post_sensor_data_refuses_a_body_that_is_not_an_object(
 )
 def test_post_sensor_data_rejects_unknown_sensor_before_queueing(
     client,
+    setup_roles_users,
     requesting_user,
     monkeypatch,
 ):

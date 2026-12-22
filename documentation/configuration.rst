@@ -234,9 +234,12 @@ FLEXMEASURES_ATTRIBUTE_NAMESPACES
 The attribute keys under which connectors (and plugins) keep their own details, such as ``["s2"]`` for a connector that keeps its details under ``s2``.
 On the asset, sensor and organisation pages, an attribute whose key is listed here and whose value is a mapping is shown as a table of its own, headed by its key.
 Every other attribute shares the first table, and one whose value is a mapping (such as ``status_specs``) is shown there as one row of JSON.
-List the namespaces that the connectors you run write. See :ref:`attribute_namespaces`.
+By default, it lists the namespaces of connectors for the device protocols ``s2``, ``ocpp``, ``matter``, ``eebus`` and ``modbus``,
+as such connectors write through the API from outside FlexMeasures, and are named after the protocol they speak.
+List the namespaces that the other connectors you run write; a plugin adds its own (see :ref:`attribute_namespaces`), so it need not be listed here.
+To show every attribute in one table, set it to ``[]``.
 
-Default: ``[]``
+Default: ``["s2", "ocpp", "matter", "eebus", "modbus"]``
 
 
 FLEXMEASURES_ROOT_VIEW
