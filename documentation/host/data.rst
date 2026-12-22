@@ -137,10 +137,10 @@ Proceed to create a database as the postgres superuser (using your postgres user
 .. code-block:: bash
 
    $ sudo -i -u postgres
-   $ createdb -U postgres flexmeasures
-   $ createdb -U postgres flexmeasures_test
    $ createuser --pwprompt -U postgres flexmeasures      # enter your password
    $ createuser --pwprompt -U postgres flexmeasures_test  # enter "flexmeasures_test" as password
+   $ createdb -U postgres --owner flexmeasures flexmeasures  # as owner, the user may create tables
+   $ createdb -U postgres --owner flexmeasures_test flexmeasures_test
    $ exit
 
 .. note:: In case you encounter the following "FAILS: sudo: unknown user postgres" you need to create "postgres" OS user with sudo rights first - better done via System preferences -> Users & Groups.

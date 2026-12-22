@@ -25,6 +25,7 @@ Bugfixes
 * After saving attributes in the attributes editor, the asset, sensor and organisation pages reload, so they show the saved attributes rather than the ones from before [see `PR #3048 <https://www.github.com/FlexMeasures/flexmeasures/pull/3048>`_]
 * An organisation page lists its own client organisations again, rather than also their clients [see `PR #3071 <https://www.github.com/FlexMeasures/flexmeasures/pull/3071>`_]
 * A schedule indexed in a region's timezone (as the process scheduler returns for a start in one, and custom schedulers may) is recorded with the belief time it was given for all of its values, also across a daylight saving time change, where part of them used to get a belief time an hour off [see `PR #3077 <https://www.github.com/FlexMeasures/flexmeasures/pull/3077>`_]
+* The toy tutorial's setup on your own PC gives its database user the rights to create tables (needed from PostgreSQL 15 on), as does the database setup in the hosting docs, and the toy tutorial and the quickstart quote ``SECURITY_TOTP_SECRETS`` for the shell [see `PR #3075 <https://www.github.com/FlexMeasures/flexmeasures/pull/3075>`_]
 
 
 v1.2.1 | December 21, 2026
