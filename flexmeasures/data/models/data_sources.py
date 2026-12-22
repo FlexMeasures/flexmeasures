@@ -482,7 +482,8 @@ class DataSource(db.Model, tb.BeliefSourceDBMixin):
 
     # The id of the user source (can link e.g. to fm_user table).
     # No DB-level FK so that deleting a user preserves the lineage reference in this column.
-    user_id = db.Column(db.Integer, nullable=True, unique=True)
+    # Not unique, as a user may record data under sources of several types, such as a user source and a forecaster source.
+    user_id = db.Column(db.Integer, nullable=True, index=True)
     user = db.relationship(
         "User",
         primaryjoin="DataSource.user_id == User.id",
@@ -552,7 +553,8 @@ class DataSource(db.Model, tb.BeliefSourceDBMixin):
     ):
         if user is not None:
             name = user.username
-            type = "user"
+            # A user's source is of type user, unless it says what kind of data the user records under it, such as forecasts.
+            type = type or "user"
             self.user = user
             # Prefer the FK column directly (avoids triggering a lazy load/autoflush).
             # Fall back to the account relationship for users not yet flushed to the DB

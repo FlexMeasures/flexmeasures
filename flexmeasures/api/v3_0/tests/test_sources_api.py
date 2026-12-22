@@ -246,9 +246,9 @@ def test_get_sources_user_id_rule(client, setup_api_test_data, requesting_user, 
     therefore be hidden from callers who do not belong to that user's account.
     """
     # Create a source with user_id set but no account affiliation.
-    # Since every real user already has a DataSource (unique constraint on user_id),
-    # we use a sentinel id far outside the range of real test users.  There is no
-    # DB-level FK on user_id, so this is safe.
+    # We use a sentinel id far outside the range of real test users,
+    # so that the source belongs to no user of the test organisations.
+    # There is no DB-level FK on user_id, so this is safe.
     _FAKE_USER_ID = 99_999
     user_owned_source = DataSource(
         name="UserOwnedSource",
