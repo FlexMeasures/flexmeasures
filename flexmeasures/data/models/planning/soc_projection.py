@@ -14,6 +14,7 @@ import pandas as pd
 from flexmeasures.data.models.planning.scheduling_problem import PowerBand
 from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.schemas.scheduling.utils import is_on_schedule_tick
+from flexmeasures.utils.time_utils import ceil_to_resolution, floor_to_resolution
 from flexmeasures.utils.unit_utils import ur
 
 logger = logging.getLogger(__name__)
@@ -164,7 +165,7 @@ def _reachable_energy(
     """
     if end <= start:
         return 0
-    tick = start.floor(resolution)
+    tick = floor_to_resolution(start, resolution)
     if capacity.index.tz is not None:
         tick = tick.tz_convert(capacity.index.tz)
     capacity_in_mw = capacity.get(tick)
@@ -332,8 +333,8 @@ class _SocProjection:
         SoC limits, and merges it into the projected minima or maxima (keeping
         the stricter bound if one already exists on the same tick).
         """
-        previous_tick = event_time.floor(self.resolution)
-        next_tick = event_time.ceil(self.resolution)
+        previous_tick = floor_to_resolution(event_time, self.resolution)
+        next_tick = ceil_to_resolution(event_time, self.resolution)
         if rule.tick == "previous":
             tick, period = previous_tick, (previous_tick, event_time)
         else:
@@ -449,7 +450,7 @@ def project_off_tick_soc_constraints(
             projected_targets.append(
                 _soc_event_at(
                     soc_target,
-                    target_time.ceil(resolution),
+                    ceil_to_resolution(target_time, resolution),
                     _soc_value_in_mwh(soc_target["value"]),
                 )
             )
