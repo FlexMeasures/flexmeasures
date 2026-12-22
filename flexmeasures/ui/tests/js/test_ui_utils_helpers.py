@@ -545,3 +545,88 @@ def test_the_deleted_sensor_references_warning(assert_js):
            "2 fields refer to a sensor that has been deleted. Changes can only be saved once each of them has a new sensor or a fixed value, or is removed.");
         eq("as an alert", deletedSensorReferencesWarning(1).getAttribute("role"), "alert");
         """)
+
+
+STUB_NOTIFICATIONS = CAPTURE_TOASTS + """
+import { initNotificationSubscriptions } from "/js/ui-utils.js";
+
+const modal = document.createElement("div");
+modal.className = "modal";
+const form = document.createElement("form");
+form.className = "js-notifications-form";
+form.dataset.userId = "7";
+modal.appendChild(form);
+document.body.appendChild(modal);
+
+function addBox(value, checked, disabled) {
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.name = "account_id";
+    box.value = value;
+    box.checked = checked;
+    box.disabled = disabled;
+    form.appendChild(box);
+    return box;
+}
+
+let modalHidden = false;
+window.bootstrap = { Modal: { getOrCreateInstance: () => ({ hide: () => { modalHidden = true; } }) } };
+
+function stubFetch(response) {
+    const calls = [];
+    window.fetch = (url, options) => {
+        calls.push({url, options});
+        return Promise.resolve(response);
+    };
+    return calls;
+}
+
+async function flush() {
+    for (let i = 0; i < 10; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+initNotificationSubscriptions();
+"""
+
+
+def test_saving_subscriptions_sends_only_the_ticked_enabled_boxes(assert_js):
+    assert_js(STUB_NOTIFICATIONS + """
+        addBox("1", true, false);
+        const stale = addBox("2", true, true); // ticked, but takes no effect, so not submitted
+        const unticked = addBox("3", false, false);
+        const calls = stubFetch(new Response(JSON.stringify([
+            {"account": 1, "subscribed": true, "effective": true},
+            {"account": 2, "subscribed": true, "effective": false},
+            {"account": 3, "subscribed": true, "effective": true},
+        ]), {status: 200, headers: {"content-type": "application/json"}}));
+        form.dispatchEvent(new Event("submit", {cancelable: true}));
+        await flush();
+
+        eq("one call is made", calls.length, 1);
+        check("the call goes to the user's notifications endpoint", calls[0].url.endsWith("/api/ui/users/7/notifications"), calls[0].url);
+        eq("as a PATCH", calls[0].options.method, "PATCH");
+        eq("only the ticked, enabled boxes are sent", JSON.parse(calls[0].options.body), {"accounts": [1]});
+        check("the modal closes once the save is confirmed", modalHidden === true);
+        eq("a success toast is shown", toasts, [{message: "Subscriptions saved.", type: "success"}]);
+        check("the stale tick stays ticked and disabled, as the server answered", stale.checked === true && stale.disabled === true);
+        check("the newly subscribed box is ticked, as the server answered", unticked.checked === true);
+        """)
+
+
+def test_a_refused_save_is_reported_and_the_dialogue_stays_as_it_was(assert_js):
+    assert_js(STUB_NOTIFICATIONS + """
+        const box = addBox("1", true, false);
+        const calls = stubFetch(new Response(
+            JSON.stringify({message: "User 7 may not monitor account(s) [3]."}),
+            {status: 422, statusText: "UNPROCESSABLE ENTITY", headers: {"content-type": "application/json"}},
+        ));
+        form.dispatchEvent(new Event("submit", {cancelable: true}));
+        await flush();
+
+        eq("the save was attempted", calls.length, 1);
+        check("the modal stays open, so the ticks can be fixed", modalHidden === false);
+        eq("one error toast is shown", toasts.length, 1);
+        eq("the toast is an error", toasts[0].type, "error");
+        check("the server's own reason reaches the user", toasts[0].message.includes("may not monitor account(s) [3]"), toasts[0].message);
+        check("the tick is left in place", box.checked === true);
+        """)

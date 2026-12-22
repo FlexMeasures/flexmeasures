@@ -7,7 +7,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta, timezone
 
-from flask import current_app
+from flask import current_app, has_request_context
 from flask_security.core import current_user
 from humanize import naturaldate, naturaltime
 import numpy as np
@@ -43,6 +43,25 @@ def as_server_time(dt: datetime) -> datetime:
     If dt is naive, we assume it is UTC time.
     """
     return naive_utc_from(dt).replace(tzinfo=pytz.utc).astimezone(get_timezone())
+
+
+def as_user_time(dt: datetime | None) -> datetime | None:
+    """The datetime represented in the timezone of the user making the request.
+
+    If dt is naive, we assume it is UTC time, as columns without a timezone store it.
+    Outside a request (such as in the CLI), or for a user without a known timezone,
+    this is the timezone of the FlexMeasures platform.
+    """
+    if dt is None:
+        return None
+    timezone = get_timezone(of_user=has_request_context())
+    return naive_utc_from(dt).replace(tzinfo=pytz.utc).astimezone(timezone)
+
+
+def as_user_time_isoformat(dt: datetime | None) -> str | None:
+    """An ISO-formatted string of the datetime in the timezone of the user making the request (see as_user_time)."""
+    user_time = as_user_time(dt)
+    return user_time.isoformat() if user_time is not None else None
 
 
 def localized_datetime(dt: datetime) -> datetime:
@@ -412,6 +431,61 @@ def to_calendar_offset(resolution: timedelta | str | pd.DateOffset) -> pd.DateOf
     return offset
 
 
+# Offset aliases that pandas 3 no longer accepts, with the aliases that pandas 2.2 introduced to replace them.
+# Offset chains stored or scripted before pandas 3, such as an automation's "start-offset", may still use them.
+PANDAS_2_OFFSET_ALIASES = {
+    "H": "h",
+    "BH": "bh",
+    "CBH": "cbh",
+    "T": "min",
+    "S": "s",
+    "L": "ms",
+    "U": "us",
+    "N": "ns",
+    "M": "ME",
+    "BM": "BME",
+    "SM": "SME",
+    "Q": "QE",
+    "BQ": "BQE",
+    "A": "YE",
+    "Y": "YE",
+    "BA": "BYE",
+    "BY": "BYE",
+    "AS": "YS",
+    "BAS": "BYS",
+    "CBM": "CBME",
+}
+# A renamed alias wherever it stands on its own: after a number or a sign, in a compound such as "1H30T", or before an anchor such as "-JAN";
+# not inside another alias, nor where it is part of an offset's options, such as the "N" in "RE-N-DEC-MON".
+_PANDAS_2_OFFSET_ALIAS = re.compile(
+    r"(?<![A-Za-z])(?<![A-Za-z]-)("
+    + "|".join(sorted(PANDAS_2_OFFSET_ALIASES, key=len, reverse=True))
+    + r")(?![A-Za-z])"
+)
+# Pandas 2 also read anchors in lowercase, such as "Q-jan"; pandas 3 refuses them.
+_LOWERCASE_ANCHOR = re.compile(r"(?<=[A-Za-z])-([a-z]{3})$")
+
+
+def parse_offset(offset: str) -> pd.DateOffset:
+    """Read a single Pandas offset string, such as "-1h", also where it is spelled as before pandas 3, such as "-1H".
+
+    Pandas 3 refuses the aliases it renamed, so "-1H" reads as "-1h", "1M" as "1ME", "1H30T" as "1h30min" and "Q-jan" as "QE-JAN".
+
+    :raises ValueError: if the string is no Pandas offset in either spelling.
+    """
+    given = offset.strip()
+    offset = _PANDAS_2_OFFSET_ALIAS.sub(
+        lambda match: PANDAS_2_OFFSET_ALIASES[match.group(1)], given
+    )
+    offset = _LOWERCASE_ANCHOR.sub(lambda match: "-" + match.group(1).upper(), offset)
+    try:
+        return to_offset(offset)
+    except ValueError:
+        raise ValueError(
+            f"'{given}' is not a valid Pandas offset string (nor 'DB'/'HB')."
+        ) from None
+
+
 def apply_offset_chain(
     dt: pd.Timestamp | datetime, offset_chain: str
 ) -> pd.Timestamp | datetime:
@@ -425,12 +499,17 @@ def apply_offset_chain(
     so "1D,DB" is the start of the next local day, also across a DST transition.
     Where the same wall-clock time a day later is ambiguous or does not exist, a day is exactly 24 hours.
 
+    Offsets may also be spelled as before pandas 3, such as "-1H" (see `parse_offset`).
+
     Args:
         dt (pd.Timestamp | datetime)
         offset_chain (str)
 
     Returns:
         pd.Timestamp | datetime (same type as given dt)
+
+    Raises:
+        ValueError: if an offset is none of these, rather than skip it, which would silently move the result (empty ones are skipped).
     """
 
     if len(offset_chain) == 0:
@@ -446,14 +525,16 @@ def apply_offset_chain(
 
     # Apply the offsets
     for offset in offset_chain.split(","):
-        try:
-            pandas_offset = to_offset(offset.strip())
-        except ValueError:
-            if offset.strip().lower() == "db":  # db = day begin
-                _dt = _floor_on_wall_clock(_dt, "D")
-            elif offset.strip().lower() == "hb":  # hb = hour begin
-                _dt = _floor_on_wall_clock(_dt, "h")
+        offset = offset.strip()
+        if offset == "":
             continue
+        if offset.lower() == "db":  # db = day begin
+            _dt = _floor_on_wall_clock(_dt, "D")
+            continue
+        if offset.lower() == "hb":  # hb = hour begin
+            _dt = _floor_on_wall_clock(_dt, "h")
+            continue
+        pandas_offset = parse_offset(offset)
         if isinstance(pandas_offset, pd.offsets.Day):
             # Before Pandas 3, a Day offset is a fixed 24 hours
             _dt = _add_calendar_days(_dt, pandas_offset)

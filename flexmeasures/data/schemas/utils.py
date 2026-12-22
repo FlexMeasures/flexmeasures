@@ -184,12 +184,19 @@ class SupportsLegacyFieldAliases:
         if not any(legacy_key in data for legacy_key in self.legacy_field_aliases):
             return data
         if self.refuse_both_spellings:
+            # The spellings each field is given in, the canonical one first; a field may have several legacy spellings.
+            given: dict[str, list[str]] = {}
+            for legacy_key, canonical_key in self.legacy_field_aliases.items():
+                if legacy_key in data:
+                    given.setdefault(
+                        canonical_key, [canonical_key] if canonical_key in data else []
+                    ).append(legacy_key)
             errors = {
                 canonical_key: [
-                    f"Given as both '{canonical_key}' and '{legacy_key}'. Use only '{canonical_key}'."
+                    f"Given as both '{spellings[0]}' and '{spellings[1]}'. Use only '{canonical_key}'."
                 ]
-                for legacy_key, canonical_key in self.legacy_field_aliases.items()
-                if legacy_key in data and canonical_key in data
+                for canonical_key, spellings in given.items()
+                if len(spellings) > 1
             }
             if errors:
                 raise ma.ValidationError(errors)
