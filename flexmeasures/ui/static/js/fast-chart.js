@@ -2229,9 +2229,11 @@ function buildHistogramOption(elementId, data, opts) {
   const sensorType = (opts.groupSpec && opts.groupSpec[0] && opts.groupSpec[0].sensorType) || "";
 
   // Count values per bin, per source
+  const sourceLabels = computeSourceLabels(rows.map((row) => row.source));
   const sources = new Map(); // label -> counts array
   for (const row of rows) {
-    const label = sourceLabel(row.source || {});
+    const source = row.source || {};
+    const label = sourceLabels.get(source.id) || sourceLabel(source);
     if (!sources.has(label)) {
       sources.set(label, new Array(numBins).fill(0));
     }
