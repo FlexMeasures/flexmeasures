@@ -45,9 +45,10 @@ TIMED_BELIEF = TimedBelief.__table__
 TABLE = TIMED_BELIEF.name
 PARTITION_COLUMN = TIMED_BELIEF.c.event_start
 
-#: The sensor_data_source trigger on timed_belief reads the inserted rows from a transition table (REFERENCING NEW TABLE),
-#: which hypertables only accept from TimescaleDB 2.18 on.
-MINIMUM_VERSION = (2, 18)
+#: Migrations that rebuild the primary key of timed_belief need to add it to a hypertable with compressed chunks,
+#: which TimescaleDB only supports from version 2.19 on.
+#: (The sensor_data_source trigger on timed_belief, which reads the inserted rows from a transition table, needs 2.18.)
+MINIMUM_VERSION = (2, 19)
 
 #: Chunks this long keep the number of chunks low (a query without a time range is planned against all of them),
 #: while the most recent chunk, with its indexes, still fits in memory on most hosts.
@@ -168,8 +169,8 @@ def ensure_extension(session: Session) -> str:
     if _parse_version(version) < MINIMUM_VERSION:
         raise TimescaleDBUnavailable(
             f"TimescaleDB {version} is installed, but at least {'.'.join(map(str, MINIMUM_VERSION))} is needed,"
-            f" because {TABLE} has a trigger that reads the inserted rows from a transition table,"
-            " which older versions do not support on hypertables."
+            f" because migrations may rebuild the primary key of {TABLE},"
+            " which older versions do not support on hypertables with compressed data."
         )
     return version
 

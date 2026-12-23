@@ -237,17 +237,17 @@ def test_enable_timescaledb_without_timescaledb(
     assert len(_search(setup_dummy_data_fresh_db[0])) == 200
 
 
-def test_enable_timescaledb_needs_2_18(app, fresh_db, monkeypatch):
-    """Hypertables accept the transition table of the sensor_data_source trigger only from TimescaleDB 2.18 on."""
+def test_enable_timescaledb_needs_2_19(app, fresh_db, monkeypatch):
+    """Migrations can rebuild the primary key of a compressed hypertable only from TimescaleDB 2.19 on."""
     from flexmeasures.cli.db_ops import enable_timescaledb
 
-    monkeypatch.setattr(timescaledb, "installed_version", lambda session: "2.17.2")
+    monkeypatch.setattr(timescaledb, "installed_version", lambda session: "2.18.2")
 
     result = app.test_cli_runner().invoke(enable_timescaledb, ["--force"])
 
     assert result.exit_code != 0
     assert (
-        "TimescaleDB 2.17.2 is installed, but at least 2.18 is needed" in result.output
+        "TimescaleDB 2.18.2 is installed, but at least 2.19 is needed" in result.output
     )
 
 

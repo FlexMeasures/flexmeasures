@@ -304,13 +304,13 @@ Optional: store time series data with TimescaleDB
 --------------------------------------------------
 
 FlexMeasures keeps all time series data in one table, ``timed_belief``.
-If your PostgreSQL server provides the `TimescaleDB <https://docs.timescale.com>`_ extension (version 2.18 or later),
+If your PostgreSQL server provides the `TimescaleDB <https://docs.timescale.com>`_ extension (version 2.19 or later),
 you can turn that table into a compressed TimescaleDB *hypertable*:
 the same table to FlexMeasures, but stored in chunks by event time,
 of which the ones with events older than a given age are compressed.
 FlexMeasures does not need this, and its queries do not change.
-(Version 2.18 is the first whose hypertables support the trigger FlexMeasures keeps on ``timed_belief``,
-which records which data sources have data on which sensors.)
+(Version 2.19 is the first that can add a primary key to a hypertable with compressed chunks,
+which FlexMeasures' migrations need when they rebuild the one on ``timed_belief``.)
 
 .. code-block:: bash
 

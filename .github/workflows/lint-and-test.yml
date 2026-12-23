@@ -128,7 +128,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        timescaledb: [ "2.18.0-pg17", "2.22.1-pg17" ]
+        timescaledb: [ "2.19.0-pg17", "2.22.1-pg17" ]
     name: "Test on TimescaleDB ${{ matrix.timescaledb }}"
     steps:
       - name: Check out src from Git
