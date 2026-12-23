@@ -5,6 +5,36 @@ API change log
 
 .. note:: The FlexMeasures API follows its own versioning scheme. This is also reflected in the URL (e.g. `/api/v3_0`), allowing developers to upgrade at their own pace.
 
+v3.0-43 | January xx, 2027
+""""""""""""""""""""""""""""
+
+- ``POST /api/v3_0/sensors/<id>/data`` refuses an empty or missing ``values`` list, and a request body that is not a JSON object (such as an array), with a 422 that says what to send, rather than failing with a 500 [see `PR #3073 <https://www.github.com/FlexMeasures/flexmeasures/pull/3073>`_].
+
+v3.0-42 | January xx, 2027
+""""""""""""""""""""""""""""
+
+- ``POST /api/v3_0/assets``, ``PATCH /api/v3_0/assets/<id>``, ``POST /api/v3_0/sensors``, ``PATCH /api/v3_0/sensors/<id>`` and ``PATCH /api/v3_0/accounts/<id>`` refuse ``attributes`` that are not a JSON object (such as a list or a number, also when sent as a JSON string) with a 422, rather than failing with a 500. ``PATCH /api/v3_0/assets/<id>`` also answers a 422 to a body that is not a JSON object [see `PR #3072 <https://www.github.com/FlexMeasures/flexmeasures/pull/3072>`_].
+
+v3.0-41 | January xx, 2027
+""""""""""""""""""""""""""""
+
+- ``GET /api/v3_0/users`` accepts ``id`` as ``sort-by``, and lists users without a last login (or last seen) time last when sorting by it, in either direction. ``GET /api/v3_0/accounts`` sorted by ``assets`` or ``users`` follows that number alone, where each count used to be multiplied by the other. Both endpoints break ties by ID, so pages neither repeat nor skip records.
+- ``GET /api/v3_0/users``, ``GET /api/v3_0/users/<id>`` and the audit logs of users, accounts and assets (``GET /api/v3_0/users/<id>/auditlog``, ``GET /api/v3_0/accounts/<id>/auditlog`` and ``GET /api/v3_0/assets/<id>/auditlog``) return ``last_login_at``, ``last_seen_at`` and ``event_datetime`` timezone-aware, in the timezone of the requesting user, where they used to be naive (in UTC). For ``GET /api/v3_0/accounts/<id>/auditlog`` this also changes the format of ``event_datetime``, from an HTTP date (``Sun, 13 Dec 2026 12:00:00 GMT``) to ISO 8601 (``2026-12-13T13:00:00+01:00``), as the other endpoints already used. [see `PR #3028 <https://www.github.com/FlexMeasures/flexmeasures/pull/3028>`_]
+
+v3.0-40 | January xx, 2027
+""""""""""""""""""""""""""""
+
+**Assets and sensors**
+
+- ``GET /api/v3_0/assets/<id>`` and ``GET /api/v3_0/sensors/<id>`` send an ``ETag`` header, which changes when the asset or sensor changes (anything that ``GET`` returns, its attributes included); ``PATCH`` on them sends the new one.
+- ``PATCH /api/v3_0/assets/<id>`` and ``PATCH /api/v3_0/sensors/<id>`` honour ``If-Match``: with an ETag that no longer matches the stored asset or sensor, the update is refused with ``412`` (``PRECONDITION_FAILED``), so a client does not overwrite what another client changed meanwhile. It can then read the asset or sensor again and retry. The ETag's weak form (``W/"…"``), which a proxy that compresses responses may send on, matches as well. Without ``If-Match`` (or with ``*``), ``PATCH`` works as before. [see `PR #3053 <https://www.github.com/FlexMeasures/flexmeasures/pull/3053>`_]
+- ``GET`` and ``PATCH`` of ``/api/v3_0/assets/<id>`` and ``/api/v3_0/sensors/<id>`` take an optional query parameter ``namespace``, a top-level key of the attributes (e.g. ``?namespace=s2``). ``GET`` then returns only that namespace's contents (``{}`` if it does not exist yet), with an ETag of those contents. ``PATCH`` then takes the namespace's new contents as its body and replaces only that namespace, leaving other namespaces and fields untouched; ``If-Match`` is compared with the namespace's ETag, so a change to another namespace does not make it stale, and the response is the namespace's new contents with their new ETag. An empty namespace is refused with ``422``. [see `PR #3053 <https://www.github.com/FlexMeasures/flexmeasures/pull/3053>`_]
+
+v3.0-39 | January xx, 2027
+""""""""""""""""""""""""""""
+
+- ``POST /api/v3_0/assets/<id>/schedules/trigger``: when a device in the (passed or stored) flex-model has ``react`` set, a nowcast job, queued on the scheduling queue and awaited by the scheduling job, first records a nowcast on each inflexible device in the flex-context whose asset lies in the scheduled asset's tree (itself, its ancestors and descendants) and belongs to the same organisation, under a data source of type ``forecaster`` and model ``PersistenceNowcaster``, and the schedule reads it, also through sensor references with source filters. The response then lists the sensors to be nowcast (with the nowcast job) or why not under ``forecast-refresh``, and the scheduling job's result reports per sensor, under ``forecast-refresh``, whether a nowcast was recorded, or why not, also if the nowcast job failed, in which case the schedule is computed on the forecasts on record. Such a trigger always creates a new scheduling job [see `PR #2960 <https://www.github.com/FlexMeasures/flexmeasures/pull/2960>`_].
+
 v3.0-38 | December 18, 2026
 """"""""""""""""""""""""""""
 
