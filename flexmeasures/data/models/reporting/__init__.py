@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from contextlib import contextmanager
 from typing import Any
 
@@ -87,6 +88,19 @@ class Reporter(DataGenerator):
             yield
         finally:
             self._event_source_type, self._data_source = previous
+
+    @classmethod
+    def _inherited_source_type(cls, source_types: Iterable[str]) -> str:
+        """Tell the type of source a report derived from beliefs of the given source types is saved under.
+
+        Any forecaster among them makes it a forecast, otherwise any scheduler makes it a schedule,
+        and otherwise it is a report, which is the reporter's own type (see `INHERITED_SOURCE_TYPES`).
+        """
+        source_types = set(source_types)
+        for source_type in cls.INHERITED_SOURCE_TYPES:
+            if source_type in source_types:
+                return source_type
+        return cls.__data_generator_base__
 
     @property
     def input_sensors(self) -> list:

@@ -7,9 +7,11 @@ from copy import deepcopy, copy
 from flask import current_app
 from flexmeasures.utils.unit_utils import convert_units
 import timely_beliefs as tb
+import numpy as np
 import pandas as pd
 from flexmeasures.data.models.reporting import Reporter, read_input_beliefs
 from flexmeasures.data.schemas.reporting.pandas_reporter import (
+    DERIVE_SOURCE_TYPE_DEFAULT,
     PandasReporterConfigSchema,
     PandasReporterParametersSchema,
     pseudo_methods,
@@ -69,7 +71,14 @@ def check_transformation_argument(value: Any) -> None:
 
 
 class PandasReporter(Reporter):
-    """This reporter applies a series of pandas methods on"""
+    """This reporter applies a series of pandas methods on the beliefs it reads, and saves the frames they result in.
+
+    A report is saved under a reporter-type source, unless its config says to take the type from its inputs, with `derive-source-type`:
+    then any input read from a forecaster-type source makes the whole report a forecast, saved under a forecaster-type source,
+    otherwise any input read from a scheduler-type source makes it a schedule, and otherwise it is a report (see `INHERITED_SOURCE_TYPES`).
+    That is judged by the sources of the beliefs actually read, whatever the transformations make of them,
+    as a report computed from a forecast is a prediction, and must not be taken for what actually happened, for instance by a forecaster training on it.
+    """
 
     __version__ = "1"
     __author__ = "Seita"
@@ -82,6 +91,12 @@ class PandasReporter(Reporter):
     final_df_output: str = None
 
     data: dict[str, tb.BeliefsDataFrame | pd.DataFrame] = None
+
+    #: The types of the sources of the beliefs the last report read, whatever its transformations made of them.
+    _loaded_source_types: set[str] = None
+
+    #: The key under which a result carries the source type of each of its beliefs, from `_compute_report` to `_assign_sensors_and_source`.
+    _SOURCE_TYPES_KEY = "_source_types"
 
     def _get_input_target_unit(self, name: str) -> str | None:
         for required_input in self._config["required_input"]:
@@ -117,6 +132,7 @@ class PandasReporter(Reporter):
         droplevels = self._config.get("droplevels", False)
 
         self.data = {}
+        self._loaded_source_types = set()
         for input_search_parameters in input:
             _input_search_parameters = input_search_parameters.copy()
 
@@ -158,6 +174,7 @@ class PandasReporter(Reporter):
             # store data source as local variable
             for source in bdf.sources.unique():
                 self.data[f"source_{source.id}"] = source
+                self._loaded_source_types.add(source.type)
 
             unit = self._get_input_target_unit(name)
             if unit is not None:
@@ -214,42 +231,93 @@ class PandasReporter(Reporter):
         # apply pandas transformations to the dataframes in `self.data`
         self._apply_transformations()
 
-        results = []
-
-        for output_description in output:
-            result = copy(output_description)
-
-            name = output_description["name"]
-
-            output_data = self.data[name]
-
-            if isinstance(output_data, tb.BeliefsDataFrame):
-                # if column is missing, use the first column
-                column = output_description.get("column", output_data.columns[0])
-                output_data = output_data.rename(columns={column: "event_value"})[
-                    ["event_value"]
-                ]
-                output_data = self._clean_belief_dataframe(
-                    output_data, belief_time, belief_horizon
+        report_source_type = self._report_source_type()
+        with self._saving_as(report_source_type):
+            return [
+                self._output_result(
+                    output_description,
+                    report_source_type,
+                    belief_time,
+                    belief_horizon,
                 )
+                for output_description in output
+            ]
 
-            elif isinstance(output_data, tb.BeliefsSeries):
-                output_data = self._clean_belief_series(
-                    output_data, belief_time, belief_horizon
-                )
-            output_unit = self._get_output_target_unit(name)
-            if output_unit is not None:
-                output_data *= convert_units(
-                    1,
-                    from_unit=output_unit,
-                    to_unit=output_description["sensor"].unit,
-                    event_resolution=output_description["sensor"].event_resolution,
-                )
+    def _report_source_type(self) -> str:
+        """Tell the type of source the report is saved under, as a whole: its inputs' if its config says to derive it, and otherwise the reporter's own."""
+        if self._config.get("derive_source_type", DERIVE_SOURCE_TYPE_DEFAULT):
+            return self._inherited_source_type(self._loaded_source_types or set())
+        return self.__data_generator_base__
 
-            result["data"] = output_data
+    def _output_result(
+        self,
+        output_description: dict[str, Any],
+        report_source_type: str,
+        belief_time: datetime,
+        belief_horizon: timedelta | None,
+    ) -> dict[str, Any]:
+        """Turn the frame an output names into the result to record on its sensor, telling the type of source each of its beliefs is saved under."""
+        result = copy(output_description)
 
-            results.append(result)
+        name = output_description["name"]
 
+        output_data = self.data[name]
+
+        if isinstance(output_data, tb.BeliefsDataFrame):
+            # if column is missing, use the first column
+            column = output_description.get("column", output_data.columns[0])
+            output_data = output_data.rename(columns={column: "event_value"})[
+                ["event_value"]
+            ]
+            output_data = self._clean_belief_dataframe(
+                output_data, belief_time, belief_horizon
+            )
+
+        elif isinstance(output_data, tb.BeliefsSeries):
+            output_data = self._clean_belief_series(
+                output_data, belief_time, belief_horizon
+            )
+        output_unit = self._get_output_target_unit(name)
+        if output_unit is not None:
+            output_data *= convert_units(
+                1,
+                from_unit=output_unit,
+                to_unit=output_description["sensor"].unit,
+                event_resolution=output_description["sensor"].event_resolution,
+            )
+
+        result["data"] = output_data
+        result[self._SOURCE_TYPES_KEY] = np.full(
+            len(output_data), report_source_type, dtype=object
+        )
+        return result
+
+    def _assign_sensors_and_source(
+        self, results: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Assign each result its sensor, and each of its beliefs this report's source of the type `_compute_report` told for it.
+
+        A result without such types, such as one from a subclass computing its own report, gets the reporter's own source throughout, as any data generator's results do.
+        """
+        for result in results:
+            source_types = result.pop(self._SOURCE_TYPES_KEY, None)
+            if source_types is None:
+                super()._assign_sensors_and_source([result])
+                continue
+            data = result["data"]
+            data.sensor = result["sensor"]
+            sources = np.empty(len(data), dtype=object)
+            for source_type in pd.unique(source_types):
+                with self._saving_as(source_type):
+                    sources[source_types == source_type] = self.data_source
+            index = data.index
+            data.index = pd.MultiIndex.from_arrays(
+                [
+                    sources if name == "source" else index.get_level_values(name)
+                    for name in index.names
+                ],
+                names=index.names,
+            )
         return results
 
     def _clean_belief_series(
