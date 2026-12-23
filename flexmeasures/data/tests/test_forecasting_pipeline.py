@@ -2063,6 +2063,78 @@ def test_past_regressor_split_selects_latest_known_value_per_regressor(monkeypat
     )
 
 
+def test_past_regressor_known_until_before_the_predictions_is_delayed_not_held_flat(
+    monkeypatch,
+):
+    """A past regressor whose last known value ends 3 hours before the predictions start is shifted 3 hours later, rather than held flat over those hours (#3013).
+
+    For example, load published with a delay, in a price forecast made the day before the day it forecasts.
+    A regressor known up to the predictions' start keeps its timing.
+    """
+    target_sensor = type(
+        "SensorStub",
+        (),
+        {"name": "target", "id": 1, "event_resolution": timedelta(hours=1)},
+    )()
+    load = type(
+        "SensorStub",
+        (),
+        {"name": "load", "id": 2, "event_resolution": timedelta(hours=1)},
+    )()
+    meter = type(
+        "SensorStub",
+        (),
+        {"name": "meter", "id": 3, "event_resolution": timedelta(hours=1)},
+    )()
+
+    pipeline = BasePipeline(
+        target_sensor=target_sensor,
+        future_regressors=[],
+        past_regressors=[load, meter],
+        n_steps_to_predict=1,
+        max_forecast_horizon=1,
+        forecast_frequency=1,
+        event_starts_after=datetime(2025, 1, 8, 0),
+        event_ends_before=datetime(2025, 1, 8, 10),
+    )
+    load_column, meter_column = pipeline.past_regressors
+    hours = pd.date_range("2025-01-08T00:00:00", "2025-01-08T09:00:00", freq="h")
+    belief_time = pd.Timestamp("2025-01-08T10:00:00")
+    df = pd.DataFrame(
+        {
+            "event_start": hours,
+            "belief_time": belief_time,
+            pipeline.target: np.arange(10.0),
+            # Load is known up to the 06:00 event, so 3 hours before the predictions start at 10:00.
+            load_column: [100.0 + h for h in range(7)] + [np.nan] * 3,
+            meter_column: [200.0 + h for h in range(10)],
+        }
+    )
+
+    captured_past_frames = []
+
+    def capture_frame(self, df, sensors, sensor_names, start, end, **kwargs):
+        if sensor_names == self.past_regressors:
+            captured_past_frames.append(df.copy())
+        return df
+
+    monkeypatch.setattr(BasePipeline, "detect_and_fill_missing_values", capture_frame)
+
+    pipeline.split_data_all_beliefs(df)
+
+    (past,) = captured_past_frames
+    past = past.set_index("event_start")
+    # The latest known load (106 at 06:00) sits right before the predictions, and the hours before it keep their own values.
+    assert past.loc[pd.Timestamp("2025-01-08T09:00:00"), load_column] == 106.0
+    assert past.loc[pd.Timestamp("2025-01-08T08:00:00"), load_column] == 105.0
+    assert past.loc[pd.Timestamp("2025-01-08T03:00:00"), load_column] == 100.0
+    # No hour carries a made-up copy of the last known load.
+    assert (past[load_column] == 106.0).sum() == 1
+    # The meter, known up to the predictions, is not shifted.
+    assert past.loc[pd.Timestamp("2025-01-08T09:00:00"), meter_column] == 209.0
+    assert past.loc[pd.Timestamp("2025-01-08T00:00:00"), meter_column] == 200.0
+
+
 def test_future_regressor_splits_use_only_beliefs_known_at_forecast_belief_time(
     monkeypatch,
 ):
