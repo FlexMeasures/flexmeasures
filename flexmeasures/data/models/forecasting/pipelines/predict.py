@@ -50,6 +50,7 @@ class PredictPipeline(BasePipeline):
         post_processing_config: dict | None = None,
         dry_run: bool = False,
         model: BaseModel | None = None,
+        fill_target_gaps: bool = True,
     ) -> None:
         """
         Initialize the PredictPipeline.
@@ -76,6 +77,7 @@ class PredictPipeline(BasePipeline):
         :param post_processing_config: Optional clipping and snapping configuration for forecast values.
         :param dry_run: If True, compute the forecast but do not save it to the database.
         :param model: The trained model, handed over in memory, so that no file needs to be read.
+        :param fill_target_gaps: Whether to fill gaps in the target's history, or to leave them as NaN for a model that reads missing values itself.
         """
         super().__init__(
             future_regressors=future_regressors,
@@ -92,6 +94,7 @@ class PredictPipeline(BasePipeline):
             save_belief_time=save_belief_time,
             beliefs_before=beliefs_before,
             annotation_regressors=annotation_regressors,
+            fill_target_gaps=fill_target_gaps,
         )
         self.model_path = model_path
         self.model = model

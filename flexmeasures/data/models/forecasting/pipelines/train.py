@@ -47,6 +47,7 @@ class TrainPipeline(BasePipeline):
         annotation_regressors: list[dict] | None = None,
         model_params: dict | None = None,
         model: str = DEFAULT_MODEL,
+        fill_target_gaps: bool = True,
     ) -> None:
         """
         Initialize the TrainPipeline.
@@ -66,6 +67,7 @@ class TrainPipeline(BasePipeline):
         :param missing_threshold: Max fraction of missing data allowed before failure. Missing data under the threshold will be filled with our interpolation methods.
         :param model_params: Parameters for the model, e.g. LightGBM parameter overrides, merged over the model's defaults.
         :param model: Name of the model to train, as registered in ``custom_models.MODEL_REGISTRY``.
+        :param fill_target_gaps: Whether to fill gaps in the target's history, or to leave them as NaN for a model that reads missing values itself.
         """
         self.model_save_dir = model_save_dir
         self.probabilistic = probabilistic
@@ -92,6 +94,7 @@ class TrainPipeline(BasePipeline):
             forecast_frequency=forecast_frequency,
             missing_threshold=missing_threshold,
             annotation_regressors=annotation_regressors,
+            fill_target_gaps=fill_target_gaps,
         )
 
     def train_model(

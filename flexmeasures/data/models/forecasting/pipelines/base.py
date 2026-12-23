@@ -250,6 +250,7 @@ class BasePipeline:
         predict_end: datetime | None = None,
         missing_threshold: float = 1.0,
         annotation_regressors: list[dict] | None = None,
+        fill_target_gaps: bool = True,
     ) -> None:
         self.future = future_regressors
         self.past = past_regressors
@@ -286,6 +287,8 @@ class BasePipeline:
         )  # convert max_forecast_horizon to hours
         self.forecast_frequency = forecast_frequency
         self.missing_threshold = missing_threshold
+        # A model that reads missing values itself (see BaseModel.reads_missing_values) is better off with the target's gaps left as they are.
+        self.fill_target_gaps = fill_target_gaps
         self.annotation_regressors = annotation_regressors or []
         # Build column names and proxy objects for annotation regressors
         # Use `or` so that None or empty-string names fall back to the default.
@@ -1098,6 +1101,7 @@ class BasePipeline:
                     sensor_names=[self.target],
                     start=target_start,
                     end=target_end,
+                    fill_gaps=self.fill_target_gaps,
                 )
 
                 # Past covariates split
@@ -1109,19 +1113,25 @@ class BasePipeline:
                         realized_only=True,
                     )
                     past_slice = _slice_closed(past_known, target_start, target_end)
-                    if index_offset == 0:
-                        past_delays = _past_regressor_delays(past_slice, target_end)
-                    past_slice = _slice_closed(
-                        _delay_past_regressors(past_slice, past_delays),
-                        target_start,
-                        target_end,
-                    )
+                    # A model that reads missing values gets a past regressor's values only up to its last known one;
+                    # other models get it shifted, so that its last known value lines up with the predictions' start (#3013).
+                    if self.fill_target_gaps:
+                        if index_offset == 0:
+                            past_delays = _past_regressor_delays(past_slice, target_end)
+                        past_slice = _slice_closed(
+                            _delay_past_regressors(past_slice, past_delays),
+                            target_start,
+                            target_end,
+                        )
                     past_covariates = self.detect_and_fill_missing_values(
                         df=past_slice,
                         sensors=self.past,
                         sensor_names=self.past_regressors,
                         start=target_start,
                         end=target_end,
+                        interpolate_kwargs=(
+                            None if self.fill_target_gaps else {"limit_area": "inside"}
+                        ),
                     )
                 else:
                     past_covariates = None
@@ -1269,6 +1279,7 @@ class BasePipeline:
         end: datetime,
         interpolate_kwargs: dict = None,
         fill: float = 0.0,
+        fill_gaps: bool = True,
     ) -> TimeSeries:
         """
         Detects and fills missing values in a time series.
@@ -1282,6 +1293,7 @@ class BasePipeline:
         - end (datetime): The desired end time of the time series.
         - interpolate_kwargs (dict, optional): Additional keyword arguments passed to `pd.Series.interpolate()`.
         - fill (float): value used to fill gaps in case there is no data at all.
+        - fill_gaps (bool): whether to fill gaps at all; if not, they are left as NaN, though their share is still checked against the missing threshold.
         Returns:
         - TimeSeries: The time series with missing values filled.
 
@@ -1337,7 +1349,14 @@ class BasePipeline:
             end = end.tz_localize(None)
 
             data_darts = self._fill_missing_values(
-                data, sensor, sensor_name, start, end, constant_fill, interpolate_kwargs
+                data,
+                sensor,
+                sensor_name,
+                start,
+                end,
+                constant_fill,
+                interpolate_kwargs,
+                fill_gaps=fill_gaps,
             )
 
             data_darts = _bound_input_series(data_darts, sensor)
@@ -1362,6 +1381,7 @@ class BasePipeline:
         end: pd.Timestamp,
         constant_fill: float | None,
         interpolate_kwargs: dict | None,
+        fill_gaps: bool = True,
     ) -> TimeSeries:
         """Pad one sensor's column to the expected window, check its share of missing rows and fill its gaps.
 
@@ -1374,6 +1394,7 @@ class BasePipeline:
         :param end:                 Naive UTC end of the expected window.
         :param constant_fill:       Value to fill all gaps with, or None to interpolate.
         :param interpolate_kwargs:  Keyword arguments for ``pd.Series.interpolate()`` when interpolating.
+        :param fill_gaps:           Whether to fill the gaps at all, or to leave them as NaN.
         :raises ValueError:             If the "event_start" column contains missing timestamps.
         :raises NotEnoughDataException: If the fraction of missing rows exceeds the threshold.
         """
@@ -1429,7 +1450,7 @@ class BasePipeline:
                 f"Sensor {sensor_name} has {missing_rows_fraction * 100:.1f}% missing values "
                 f"which exceeds the allowed threshold of {self.missing_threshold * 100:.1f}%"
             )
-        if len(gap_starts):
+        if len(gap_starts) and fill_gaps:
             if constant_fill is not None:
                 values = np.where(is_missing, constant_fill, values)
             else:

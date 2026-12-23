@@ -67,6 +67,10 @@ class BaseModel(ABC):
     # Short name used in the file name of a model kept with model-save-dir.
     file_tag: str = "model"
 
+    # Whether the model reads gaps (NaN) in the target's history itself; if not, the pipeline fills them (by interpolation) before handing the history over.
+    # Such a model also gets a past regressor's values only up to its last known one, rather than shifted to line up with the predictions.
+    reads_missing_values: bool = False
+
     @classmethod
     def from_pipeline(
         cls,
