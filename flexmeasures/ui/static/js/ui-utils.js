@@ -685,6 +685,40 @@ export function extractApiErrorMessage(errorData, fallbackMessage) {
   return fallbackMessage || "Unknown error";
 }
 
+/**
+ * The same message as `extractApiErrorMessage`, as plain text on one line.
+ *
+ * `extractApiErrorMessage` marks field names up in HTML, but leaves the API's own words, which may repeat what a user typed, unescaped.
+ * Use this one to set as textContent, or to pass through `escapeHtml` into markup.
+ *
+ * @param {any} errorData - The error response data object.
+ * @param {string} fallbackMessage - Message to return if no error found (e.g., response.statusText).
+ * @returns {string} Readable error message, without markup.
+ */
+export function apiErrorText(errorData, fallbackMessage) {
+  return extractApiErrorMessage(errorData, fallbackMessage)
+    .replace(/<\/?b>/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Whether a text is an ISO 8601 duration of a fixed length, such as PT15M, PT1H or P1D.
+ *
+ * Months and years are not, because their length depends on the date, and a sensor cannot be stored with such a resolution.
+ * Neither is a negative duration.
+ * Any further limits, such as whole minutes only, are left to the API.
+ *
+ * @param {string} text - What the user typed.
+ * @returns {boolean} - Whether it is a fixed duration (zero included, for instantaneous sensors).
+ */
+export function isFixedDuration(text) {
+  const number = "\\d+(?:[.,]\\d+)?";
+  const date = `(?:${number}W)?(?:${number}D)?`;
+  const time = `(?:T(?=\\d)(?:${number}H)?(?:${number}M)?(?:${number}S)?)?`;
+  return new RegExp(`^P(?=.)${date}${time}$`).test(text);
+}
+
 /** Append the local retry time from an HTTP Retry-After header, if available. */
 export function errorWithRetryAfter(message, retryAfter) {
   if (!retryAfter) return message;

@@ -1,5 +1,12 @@
 """Tests for the helpers in flexmeasures/ui/static/js/ui-utils.js that need no page around them."""
 
+from datetime import timedelta
+import json
+
+import pytest
+
+from flexmeasures.data.schemas.times import DurationField, DurationValidationError
+
 CAPTURE_TOASTS = """
 const toasts = [];
 window.showToast = (message, type) => toasts.push({message, type});
@@ -79,6 +86,75 @@ def test_reactive_state(assert_js):
         setQuiet("b");
         eq("a render function is optional", getQuiet(), "b");
         """)
+
+
+def test_api_error_text(assert_js):
+    """Unlike extractApiErrorMessage, this gives no markup, so that it can be escaped as a whole."""
+    assert_js("""
+        import { apiErrorText } from "/js/ui-utils.js";
+        eq("a refused field is named, without markup",
+           apiErrorText({message: {json: {event_resolution: ["FlexMeasures only support multiples of 1 minute."]}}}),
+           "event_resolution: FlexMeasures only support multiples of 1 minute.");
+        eq("several fields fit on one line",
+           apiErrorText({message: {json: {name: ["Too long."], unit: ["Unknown."]}}}), "name: Too long.; unit: Unknown.");
+        eq("a message about the whole request stays as it is", apiErrorText({message: "Not allowed."}), "Not allowed.");
+        eq("without a JSON answer, the fallback is used", apiErrorText(null, "Bad Gateway"), "Bad Gateway");
+        """)
+
+
+FIXED_DURATIONS = [
+    "PT0M",
+    "PT15M",
+    "PT24H",
+    "PT36H",
+    "PT1.5H",
+    "PT1,5H",
+    "PT1H30M",
+    "PT60S",
+    "P1D",
+    "P7D",
+    "P1W",
+    "P1W2D",
+    "P1DT12H",
+]
+OTHER_TEXTS = [
+    "P1M",
+    "P1Y",
+    "P1Y2M",
+    "-PT1H",
+    "-P1D",
+    "P",
+    "PT",
+    "P1DT",
+    "P0001-00-00T00:00:00",
+    "pt15m",
+    "15",
+    "1 day",
+    "",
+]
+
+
+def test_is_fixed_duration(assert_js):
+    """The New sensor form lets fixed durations through to the API, and refuses the rest itself."""
+    assert_js(f"""
+        import {{ isFixedDuration }} from "/js/ui-utils.js";
+        for (const text of {json.dumps(FIXED_DURATIONS)}) eq(`${{text}} is a fixed duration`, isFixedDuration(text), true);
+        for (const text of {json.dumps(OTHER_TEXTS)}) eq(`"${{text}}" is not`, isFixedDuration(text), false);
+        eq("seconds are left to the API to refuse", isFixedDuration("PT30S"), true);
+        """)
+
+
+@pytest.mark.parametrize("text", FIXED_DURATIONS)
+def test_api_accepts_the_fixed_durations(text):
+    """What the form lets through has a fixed, non-negative length for the API, too."""
+    duration = DurationField().deserialize(text)
+    assert isinstance(duration, timedelta)
+    assert duration >= timedelta(0)
+
+
+def test_api_refuses_seconds():
+    with pytest.raises(DurationValidationError, match="multiples of 1 minute"):
+        DurationField().deserialize("PT30S")
 
 
 def test_convert_html_to_element(assert_js):
