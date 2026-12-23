@@ -30,10 +30,18 @@ def assert_asset_listing_filter_row(page_data: bytes):
 
     The checkboxes share one flex row because a Bootstrap card is itself a flex column: a direct child of it is blockified, so two `form-check-inline` divs would stack and eat vertical space.
     """
-    row = re.search(
-        rb'<div class="d-flex flex-wrap">(.*?)<div class="table-responsive">',
-        page_data,
-        re.S,
+    # A page may hold several listings, such as an organisation's users and assets, so look for the row of the asset filters.
+    row = next(
+        (
+            match
+            for match in re.finditer(
+                rb'<div class="d-flex flex-wrap">(.*?)<div class="table-responsive">',
+                page_data,
+                re.S,
+            )
+            if b"topLevelAssetsOnlyCheckbox" in match.group(1)
+        ),
+        None,
     )
     assert row is not None, "no filter row precedes the asset table"
     top_level = re.search(

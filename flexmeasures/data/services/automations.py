@@ -25,7 +25,7 @@ import humanize
 import isodate
 import pandas as pd
 from isodate.isoerror import ISO8601Error
-from flask import current_app
+from flask import current_app, has_app_context
 from marshmallow import ValidationError
 from rq import get_current_job
 from redis.exceptions import RedisError
@@ -2065,17 +2065,39 @@ def automation_min_interval(
     """The shortest time between two runs that non-admins may set up for automations of this type.
 
     :param setting: FLEXMEASURES_AUTOMATION_MIN_INTERVAL (read from the app config if not given):
-                    a timedelta for all types, or a timedelta per type, with "default" for types not named.
+                    a timedelta for all types, or a timedelta per type or queue, with "default" for types not named.
     """
     if setting is None:
         setting = current_app.config.get(
             "FLEXMEASURES_AUTOMATION_MIN_INTERVAL", DEFAULT_AUTOMATION_MIN_INTERVAL
         )
     if isinstance(setting, dict):
-        return setting.get(
-            automation_type, setting.get("default", DEFAULT_AUTOMATION_MIN_INTERVAL)
+        return setting_for_automation_type(
+            setting, automation_type, DEFAULT_AUTOMATION_MIN_INTERVAL
         )
     return setting
+
+
+def setting_for_automation_type(
+    setting: dict[str, Any], automation_type: str, fallback: Any = None
+) -> Any:
+    """Look up the value of a per-type setting for this automation type.
+
+    A key of the setting names an automation type, or the queue that the jobs of a type go to (such as "ingestion"),
+    and "default" holds for the types named neither way.
+    The key of the type itself goes before the key of its queue.
+
+    :param fallback: The value for the types named neither way, if the setting holds no "default".
+    """
+    if automation_type in setting:
+        return setting[automation_type]
+    handlers = (
+        getattr(current_app, "automation_handlers", {}) if has_app_context() else {}
+    )
+    handler = handlers.get(automation_type)
+    if handler is not None and handler.queue in setting:
+        return setting[handler.queue]
+    return setting.get("default", fallback)
 
 
 def refuse_too_frequent_cron(
@@ -3459,6 +3481,11 @@ def _prepare_report_automation(
     return reporter, deserialized_parameters, warnings
 
 
+def _via(origin: str) -> str:
+    """Name an origin in an audit message: the UI makes its changes through the API, so "API" cannot tell them apart."""
+    return "the API or UI" if origin == "API" else origin
+
+
 def create_automation(
     asset,
     name: str,
@@ -3868,7 +3895,7 @@ def _create_builtin_automation(
     db.session.add(automation)
     db.session.flush()
     AssetAuditLog.add_record(
-        asset, f"Created automation '{name}' ({automation.id}) via {origin}."
+        asset, f"Created automation '{name}' ({automation.id}) via {_via(origin)}."
     )
     if automation_type == "reporting":
         from flexmeasures.data.services.group_membership_audit import (
@@ -4414,7 +4441,7 @@ def update_automation(
     if changes:
         AssetAuditLog.add_record(
             automation.asset,
-            f"Updated automation '{automation.name}' ({automation.id}): {'; '.join(changes)}. Via {origin}.",
+            f"Updated automation '{automation.name}' ({automation.id}): {'; '.join(changes)}. Via {_via(origin)}.",
         )
     # An edit is also how a refused automation gets fixed (say, by taking over its runs), so its status is worked out anew.
     refresh_automation_status(automation)
@@ -4565,7 +4592,7 @@ def set_automation_dependencies(
     if automation.id is not None:
         AssetAuditLog.add_record(
             automation.asset,
-            f"Updated automation '{automation.name}' ({automation.id}): {change}. Via {origin}.",
+            f"Updated automation '{automation.name}' ({automation.id}): {change}. Via {_via(origin)}.",
         )
     return [change]
 
@@ -4694,7 +4721,7 @@ def delete_automation(automation: Automation, origin: str = "API"):
 
     AssetAuditLog.add_record(
         automation.asset,
-        f"Deleted automation '{automation.name}' ({automation.id}) via {origin}.",
+        f"Deleted automation '{automation.name}' ({automation.id}) via {_via(origin)}.",
     )
     db.session.delete(automation)
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from http import HTTPStatus
+import json
 import math
 
 import isodate
@@ -8,6 +9,7 @@ import numpy as np
 import pandas as pd
 from datetime import datetime, timedelta
 
+from flexmeasures.data.services.attribute_namespaces import attribute_namespace_changes
 from flexmeasures.data.services.sensors import (
     serialize_sensor_status_data,
 )
@@ -46,6 +48,13 @@ from flexmeasures.api.common.schemas.sensor_data import (  # noqa F401
 from flexmeasures.api.common.schemas.sensors import SensorId  # noqa F401
 from flexmeasures.api.common.schemas.users import AccountIdField
 from flexmeasures.api.common.rate_limiting import limit_triggers
+from flexmeasures.api.common.utils.attribute_etags import (
+    check_if_match,
+    etag_header,
+    namespace_response,
+    patch_namespace,
+    requested_namespace,
+)
 from flexmeasures.api.common.utils.api_utils import (
     process_sensor_data_ingestion,
     refuse_annotation_end_change,
@@ -773,6 +782,37 @@ def _only_sensors_in_fitting_units(
         if unit_fits(unit, compatible_unit=compatible_unit, dimension=unit_dimension)
     ]
     return sensor_query.filter(Sensor.unit.in_(fitting_units))
+
+
+def update_sensor(sensor: Sensor, sensor_data: dict):
+    """Set the sensor's new field values, auditing each change (changes to its attributes per namespace).
+
+    Does not commit the session.
+    """
+    audit_log_data = list()
+    attribute_changes = list()
+    for k, v in sensor_data.items():
+        if getattr(sensor, k) == v:
+            continue
+        if k == "attributes":
+            # One entry per namespace (top-level key) added, changed or removed
+            attribute_changes = attribute_namespace_changes(sensor.attributes, v)
+            continue
+        audit_log_data.append(
+            f"Field name: {k}, Old value: {getattr(sensor, k)}, New value: {v}"
+        )
+    prefix = f"Updated sensor '{sensor.name}': {sensor.id}."
+    if audit_log_data or not attribute_changes:
+        AssetAuditLog.add_record(
+            sensor.generic_asset,
+            f"{prefix} Updated fields: {'; '.join(audit_log_data)}",
+        )
+    for change in attribute_changes:
+        AssetAuditLog.add_record(sensor.generic_asset, f"{prefix} {change}")
+
+    for k, v in sensor_data.items():
+        setattr(sensor, k, v)
+    db.session.add(sensor)
 
 
 class SensorAPI(FlaskView):
@@ -2129,7 +2169,13 @@ class SensorAPI(FlaskView):
         ---
         get:
           summary: Fetch a given sensor
-          description: Fetch a given sensor by its ID.
+          description: |
+            Fetch a given sensor by its ID.
+
+            Its ETag header changes when the sensor changes (anything this endpoint returns, its attributes included).
+            Send it back in an If-Match header when you update the sensor, so that you do not overwrite what another client changed meanwhile.
+
+            With the namespace parameter (e.g. ?namespace=s2), only that top-level key of the sensor's attributes is returned, with an ETag of its own.
           security:
             - ApiKeyAuth: []
           parameters:
@@ -2137,9 +2183,20 @@ class SensorAPI(FlaskView):
               name: id
               description: ID of the sensor to fetch.
               schema: SensorId
+            - in: query
+              name: namespace
+              required: false
+              description: A top-level key of the sensor's attributes, such as s2. With it, the response is only that namespace's contents (or {} if it does not exist yet), and the ETag is of those contents.
+              schema:
+                type: string
           responses:
             200:
               description: One Sensor
+              headers:
+                ETag:
+                  description: The ETag of the sensor, as GET returns it. Send it back in If-Match on PATCH, so that the update is refused (412) if the sensor changed meanwhile.
+                  schema:
+                    type: string
               content:
                 application/json:
                   schema: SensorSchema
@@ -2191,7 +2248,13 @@ class SensorAPI(FlaskView):
             - Sensors
         """
 
-        return sensor_schema.dump(sensor), 200
+        namespace, invalid = requested_namespace()
+        if invalid is not None:
+            return invalid
+        if namespace is not None:
+            return namespace_response(sensor.attributes, namespace)
+        body = sensor_schema.dump(sensor)
+        return body, 200, etag_header(body)
 
     @route("", methods=["POST"])
     @use_args(sensor_schema)
@@ -2266,7 +2329,7 @@ class SensorAPI(FlaskView):
         return sensor_schema.dump(sensor), 201
 
     @route("/<id>", methods=["PATCH"])
-    @use_args(partial_sensor_schema)
+    @use_args(partial_sensor_schema, location="json_unless_namespace")
     @use_kwargs({"sensor": SensorIdField(data_key="id")}, location="path")
     @permission_required_for_context("edit-sensors", ctx_arg_name="sensor")
     @as_json
@@ -2286,6 +2349,12 @@ class SensorAPI(FlaskView):
             - entity_address
 
             Only admin users have rights to update the sensor fields. Be aware that changing unit, event resolution and knowledge horizon should currently only be done on sensors without existing belief data (to avoid a serious mismatch), or if you really know what you are doing.
+
+            Send the ETag from GET in an If-Match header to have the update refused (412) if the sensor changed since you read it.
+            Attributes are replaced as a whole, so this keeps you from overwriting what another client changed meanwhile.
+
+            With the namespace parameter (e.g. ?namespace=s2), the body holds only that top-level key's new contents, which replace that namespace alone.
+            Clients that each keep to their own namespace then do not get in each other's way.
           security:
             - ApiKeyAuth: []
           parameters:
@@ -2293,6 +2362,18 @@ class SensorAPI(FlaskView):
               name: id
               description: ID of the sensor to update.
               schema: SensorId
+            - in: query
+              name: namespace
+              required: false
+              description: A top-level key of the sensor's attributes, such as s2. With it, the request body is that namespace's new contents, which replace only that namespace (the rest of the sensor is untouched); If-Match is compared with the namespace's ETag (from GET with the same namespace), so a change elsewhere does not make it stale; and the response is the namespace's new contents with their new ETag.
+              schema:
+                type: string
+            - in: header
+              name: If-Match
+              required: false
+              description: The ETag of the sensor, as read with GET. If the sensor changed since, the update is refused with 412. Without it, the update is made regardless.
+              schema:
+                type: string
           requestBody:
             content:
               application/json:
@@ -2306,6 +2387,11 @@ class SensorAPI(FlaskView):
           responses:
             200:
               description: Updated Sensor
+              headers:
+                ETag:
+                  description: The ETag of the sensor, as GET returns it. Send it back in If-Match on PATCH, so that the update is refused (412) if the sensor changed meanwhile.
+                  schema:
+                    type: string
               content:
                 application/json:
                   schema: SensorSchema
@@ -2327,26 +2413,35 @@ class SensorAPI(FlaskView):
               description: UNAUTHORIZED
             403:
               description: INVALID_SENDER
+            412:
+              description: PRECONDITION_FAILED (the sensor, or with the namespace parameter that namespace, changed since the ETag sent in If-Match)
             422:
               description: UNPROCESSABLE_ENTITY
           tags:
             - Sensors
         """
-        audit_log_data = list()
-        for k, v in sensor_data.items():
-            if getattr(sensor, k) != v:
-                audit_log_data.append(
-                    f"Field name: {k}, Old value: {getattr(sensor, k)}, New value: {v}"
+        namespace, invalid = requested_namespace()
+        if invalid is not None:
+            return invalid
+        if namespace is not None:
+
+            def apply(attributes: dict):
+                update_sensor(
+                    sensor,
+                    partial_sensor_schema.load({"attributes": json.dumps(attributes)}),
                 )
-        audit_log_event = f"Updated sensor '{sensor.name}': {sensor.id}. Updated fields: {'; '.join(audit_log_data)}"
 
-        AssetAuditLog.add_record(sensor.generic_asset, audit_log_event)
-
-        for k, v in sensor_data.items():
-            setattr(sensor, k, v)
-        db.session.add(sensor)
+            return patch_namespace(sensor, "sensor", namespace, apply)
+        if (
+            stale := check_if_match(
+                sensor, "sensor", lambda: sensor_schema.dump(sensor)
+            )
+        ) is not None:
+            return stale
+        update_sensor(sensor, sensor_data)
         db.session.commit()
-        return sensor_schema.dump(sensor), 200
+        body = sensor_schema.dump(sensor)
+        return body, 200, etag_header(body)
 
     @route("/<id>", methods=["DELETE"])
     @use_kwargs({"sensor": SensorIdField(data_key="id")}, location="path")
