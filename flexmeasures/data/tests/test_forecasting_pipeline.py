@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 
 from darts import TimeSeries
 from marshmallow import ValidationError
-from sqlalchemy import inspect as sa_inspect, select
+from sqlalchemy import func, inspect as sa_inspect, select
 from timely_beliefs.sensors.func_store.knowledge_horizons import x_days_ago_at_y_oclock
 
 from flexmeasures.data.models.forecasting.custom_models import (
@@ -2213,6 +2213,65 @@ def test_past_regressor_known_until_before_the_predictions_is_delayed_not_held_f
     assert past.loc[pd.Timestamp("2025-01-08T00:00:00"), meter_column] == 200.0
 
 
+def test_a_target_known_until_before_the_predictions_is_forecast_from_its_last_known_value(
+    app, fresh_db, setup_fresh_test_forecast_data, monkeypatch
+):
+    """A target known until a day before the predictions start is not filled flat over that day, but forecast from its last known value (#3013).
+
+    For example, day-ahead prices forecast before their auction for the day after tomorrow.
+    The forecasts still cover exactly the requested window.
+    """
+    target = setup_fresh_test_forecast_data["solar-sensor"]
+    last_known = pd.Timestamp(
+        fresh_db.session.scalar(
+            select(func.max(TimedBelief.event_start)).filter_by(sensor_id=target.id)
+        )
+    )
+
+    target_ends = []
+    detect_and_fill_missing_values = BasePipeline.detect_and_fill_missing_values
+
+    def record_target_end(self, df, sensors, sensor_names, start, end, **kwargs):
+        if sensor_names == [self.target]:
+            target_ends.append(pd.Timestamp(end, tz="UTC"))
+        return detect_and_fill_missing_values(
+            self, df, sensors, sensor_names, start, end, **kwargs
+        )
+
+    monkeypatch.setattr(
+        BasePipeline, "detect_and_fill_missing_values", record_target_end
+    )
+
+    returns = TrainPredictPipeline(
+        config={"train-start": "2025-01-01T00:00+01:00"}
+    ).compute(
+        parameters={
+            "sensor": target.id,
+            "output-path": None,
+            # The target is known up to the end of 7 January, a day before the predictions start
+            "start": "2025-01-09T00:00+01:00",
+            "end": "2025-01-10T00:00+01:00",
+            "max-forecast-horizon": "PT24H",
+            "forecast-frequency": "PT24H",
+            "probabilistic": False,
+        }
+    )
+
+    # Neither training nor prediction reads the target past its last known value.
+    assert target_ends
+    assert max(target_ends) <= last_known, (
+        "Expected the target's series to end at its last known value, "
+        "rather than run on to the predictions' start over a made-up day."
+    )
+    # The forecasts cover the requested day, and nothing of the day before it.
+    event_starts = pd.DatetimeIndex(
+        returns[0]["data"].index.get_level_values("event_start")
+    )
+    assert event_starts.min() == pd.Timestamp("2025-01-09T00:00+01:00")
+    assert event_starts.max() == pd.Timestamp("2025-01-09T23:00+01:00")
+    assert len(event_starts.unique()) == 24
+
+
 def test_future_regressor_splits_use_only_beliefs_known_at_forecast_belief_time(
     monkeypatch,
 ):
@@ -2500,7 +2559,9 @@ def test_future_regressor_beliefs_after_gate_closure_are_realized_without_fall_b
 
     def capture_loaded_frame(self):
         df = load_data_all_beliefs(self)
-        loaded_frames.append((self.future_regressors[0], df.copy()))
+        # Skip the probe that only looks up how far the target reaches
+        if self.future_regressors:
+            loaded_frames.append((self.future_regressors[0], df.copy()))
         return df
 
     future_values = []
