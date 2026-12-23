@@ -7,6 +7,7 @@ FlexMeasures CLI Changelog
 since v1.2.1 | December 21, 2026
 =================================
 
+* ``flexmeasures monitor automations`` also lists, under "Runs not dispatched", the active automations with a run that no runner dispatched for too long (``--not-dispatched-after-minutes``), once per outage, and reports a run whose jobs no worker started for too long (``--not-started-after-minutes``), naming the queues its jobs wait in [see `PR #3088 <https://www.github.com/FlexMeasures/flexmeasures/pull/3088>`_].
 * ``flexmeasures jobs stats`` computes the utilisation ρ from the average number of busy workers (``ρ = Σ λ·Ws / m``), measures the average waiting time ``Wq`` on recently finished jobs rather than deriving it from the current queue length, and shows the jobs queued right now in a separate snapshot table, with the workers listening to each queue and an estimate of the time they need to clear these jobs; it also reads the jobs' timestamps from Redis in batches, which makes it several times faster on a busy queue [see `PR #3066 <https://www.github.com/FlexMeasures/flexmeasures/pull/3066>`_].
 
 since v1.2.0 | December 18, 2026
