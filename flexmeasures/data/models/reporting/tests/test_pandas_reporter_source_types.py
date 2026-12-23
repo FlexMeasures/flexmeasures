@@ -240,3 +240,222 @@ def test_a_reporter_set_up_from_its_forecaster_source_saves_under_the_types_its_
     assert reporter_source.model == "PandasReporter"
     assert reporter_source.attributes_hash == forecaster_source.attributes_hash
     assert reporter.data_source is forecaster_source
+
+
+def _tariff_config(**config) -> dict:
+    """A tariff of known prices filled with forecasts, with VAT, marking the events that have no known price as derived from forecasts."""
+    return {
+        "required-input": [{"name": "known_price"}, {"name": "price_forecast"}],
+        "required-output": [{"name": "tariff", "source-type-from": "is_forecast"}],
+        "transformations": [
+            {
+                "df-input": "known_price",
+                "df-output": "tariff",
+                "method": "combine_first",
+                "args": ["@price_forecast"],
+            },
+            {"df-input": "tariff", "df-output": "tariff", "method": "mul", "args": [2]},
+            # the known prices only cover the events that have one, so they are reindexed like the tariff first
+            {
+                "df-input": "known_price",
+                "df-output": "is_forecast",
+                "method": "reindex_like",
+                "args": ["@tariff"],
+            },
+            {"df-input": "is_forecast", "df-output": "is_forecast", "method": "isna"},
+        ],
+        "droplevels": True,
+        **config,
+    }
+
+
+def _tariff_parameters(price_sensors: dict) -> dict:
+    """Read the known prices from the market, and the price forecasts from forecasters."""
+    return dict(
+        start=START.isoformat(),
+        end=END.isoformat(),
+        input=[
+            {
+                "name": "known_price",
+                "sensor": price_sensors["price"].id,
+                "source-types": ["market", "user"],
+            },
+            {
+                "name": "price_forecast",
+                "sensor": price_sensors["price"].id,
+                "source-types": ["forecaster"],
+            },
+        ],
+        output=[{"name": "tariff", "sensor": price_sensors["tariff"].id}],
+        **{"belief-horizon": "PT0H"},
+    )
+
+
+@pytest.mark.parametrize("derive", [None, True, False])
+def test_a_tariff_saves_its_events_with_a_known_price_as_a_report_and_the_others_as_a_forecast(
+    price_sensors, derive
+):
+    """An output naming a boolean frame in `source-type-from` saves the events where it is true under a forecaster-type source, and the others under the reporter-type source.
+
+    This needs no flag, and overrides the type the whole report would get from `derive-source-type`, which would make all of it a forecast.
+    """
+    config = {} if derive is None else {"derive-source-type": derive}
+    reporter = PandasReporter(config=_tariff_config(**config))
+    result = reporter.compute(parameters=_tariff_parameters(price_sensors))[0]["data"]
+
+    types = _source_types_of(result)
+    assert len(types) == 48
+    assert (types.iloc[:24] == "reporter").all()
+    assert (types.iloc[24:] == "forecaster").all()
+    # known prices where there are any, and forecasts for the rest
+    assert list(result["event_value"].iloc[[0, 23, 24, 47]]) == [0, 46, 248, 294]
+
+    sources = {source.type: source for source in result.lineage.sources}
+    assert sources["forecaster"].label.startswith("forecast by")
+    assert sources["reporter"].label.startswith("report by")
+    # one report, one config: the sources differ in their type only
+    assert {source.model for source in sources.values()} == {"PandasReporter"}
+    assert len({source.attributes_hash for source in sources.values()}) == 1
+    assert reporter.data_source.type == "reporter"
+
+
+def test_a_tariff_report_set_up_again_from_its_forecaster_source_saves_the_same(
+    price_sensors, db
+):
+    """Both sources of a tariff are tied to the same reporter and config, so the report can be set up again from either, and saves under both as before."""
+    from flexmeasures.data.services.reporting import compute_and_save_report
+
+    parameters = _tariff_parameters(price_sensors)
+    results, saved = compute_and_save_report(
+        PandasReporter(config=_tariff_config()), parameters
+    )
+    db.session.commit()
+    assert saved[0]["n_rows"] == 48
+    sources = set(results[0]["data"].lineage.sources)
+    forecaster_source = next(
+        source for source in sources if source.type == "forecaster"
+    )
+
+    stored = price_sensors["tariff"].search_beliefs(
+        event_starts_after=START, event_ends_before=END, most_recent_beliefs_only=False
+    )
+    assert set(stored.lineage.sources) == sources
+    assert list(_source_types_of(stored).value_counts().sort_index().items()) == [
+        ("forecaster", 24),
+        ("reporter", 24),
+    ]
+
+    reporter = forecaster_source.data_generator
+    assert isinstance(reporter, PandasReporter)
+    again = reporter.compute(parameters=parameters)[0]["data"]
+    assert set(again.lineage.sources) == sources
+
+
+def test_a_tariff_report_job_saves_each_event_under_its_own_source(
+    app, price_sensors, db, clean_redis
+):
+    """A report queued as a job, as report automations queue theirs, saves each event under the source its marker gives it."""
+    from flexmeasures.data.services.reporting import run_report_job
+
+    tariff = Sensor(
+        "retail tariff, by job",
+        generic_asset=price_sensors["tariff"].generic_asset,
+        event_resolution=timedelta(hours=1),
+        unit="EUR/MWh",
+        timezone="Europe/Amsterdam",
+    )
+    db.session.add(tariff)
+    db.session.commit()
+    parameters = _tariff_parameters(price_sensors)
+    parameters["output"] = [{"name": "tariff", "sensor": tariff.id}]
+
+    reporter = PandasReporter(config=_tariff_config(**{"derive-source-type": True}))
+    reporter.compute(parameters=parameters, as_job=True)
+    job = app.queues["reporting"].jobs[0]
+    run_report_job(**job.kwargs)
+
+    stored = tariff.search_beliefs(event_starts_after=START, event_ends_before=END)
+    types = _source_types_of(stored)
+    assert (types.iloc[:24] == "reporter").all()
+    assert (types.iloc[24:] == "forecaster").all()
+
+
+def test_add_report_saves_each_event_under_its_own_source(
+    app, price_sensors, db, tmp_path
+):
+    """`flexmeasures add report` saves each event under the source the marker gives it, as the report automations do."""
+    import json
+
+    from flexmeasures.cli.data_add import add_report
+    from flexmeasures.cli.tests.utils import check_command_ran_without_error
+
+    tariff = Sensor(
+        "retail tariff, by CLI",
+        generic_asset=price_sensors["tariff"].generic_asset,
+        event_resolution=timedelta(hours=1),
+        unit="EUR/MWh",
+        timezone="Europe/Amsterdam",
+    )
+    db.session.add(tariff)
+    db.session.commit()
+    parameters = _tariff_parameters(price_sensors)
+    parameters["output"] = [{"name": "tariff", "sensor": tariff.id}]
+    config_file = tmp_path / "tariff-config.json"
+    config_file.write_text(json.dumps(_tariff_config()))
+    parameters_file = tmp_path / "tariff-parameters.json"
+    parameters_file.write_text(json.dumps(parameters))
+
+    result = app.test_cli_runner().invoke(
+        add_report,
+        [
+            "--reporter",
+            "PandasReporter",
+            "--config",
+            str(config_file),
+            "--parameters",
+            str(parameters_file),
+            "--start",
+            START.isoformat(),
+            "--end",
+            END.isoformat(),
+        ],
+    )
+    check_command_ran_without_error(result)
+
+    stored = tariff.search_beliefs(event_starts_after=START, event_ends_before=END)
+    types = _source_types_of(stored)
+    assert len(types) == 48
+    assert (types.iloc[:24] == "reporter").all()
+    assert (types.iloc[24:] == "forecaster").all()
+
+
+def test_a_marker_has_to_say_something_about_every_event(price_sensors):
+    """A marker that leaves out events of its output is refused, as such an event could be taken for one derived from firm data only."""
+    config = _tariff_config()
+    # leave out the reindexing, so the marker only covers the events with a known price
+    config["transformations"] = [
+        step for step in config["transformations"] if step["method"] != "reindex_like"
+    ]
+    config["transformations"][-1]["df-input"] = "known_price"
+    reporter = PandasReporter(config=config)
+    with pytest.raises(ValueError, match="says nothing about 24 of its 48 events"):
+        reporter.compute(parameters=_tariff_parameters(price_sensors))
+
+
+def test_a_marker_has_to_hold_booleans(price_sensors):
+    """A marker that holds prices rather than booleans is refused."""
+    config = _tariff_config()
+    config["required-output"] = [{"name": "tariff", "source-type-from": "tariff"}]
+    reporter = PandasReporter(config=config)
+    with pytest.raises(ValueError, match="does not hold booleans"):
+        reporter.compute(parameters=_tariff_parameters(price_sensors))
+
+
+def test_a_marker_has_to_be_computed(app):
+    """A marker naming a frame the transformations do not compute is refused with the config."""
+    from marshmallow import ValidationError
+
+    config = _tariff_config()
+    config["required-output"] = [{"name": "tariff", "source-type-from": "is_firm"}]
+    with pytest.raises(ValidationError, match="Cannot find `is_firm`"):
+        PandasReporter(config=config)

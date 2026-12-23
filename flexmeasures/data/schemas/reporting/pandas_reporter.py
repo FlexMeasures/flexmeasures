@@ -339,6 +339,20 @@ class Transformation(SupportsLegacyFieldAliases, Schema):
             raise ValidationError(f"Bad arguments for method '{method}'.")
 
 
+class PandasRequiredOutput(RequiredOutput):
+    """An output of a PandasReporter, which may name the frame that says which of its events are derived from forecasts.
+
+    Example:
+
+        {"name": "tariff", "source-type-from": "is_forecast"}
+
+    Events where the frame named by `source-type-from` is true are saved under a forecaster-type source, the others under the reporter-type source.
+    The frame is computed by the transformations, holds one boolean per event of the output, and is matched to the output by event start.
+    """
+
+    source_type_from = fields.Str(required=False, data_key="source-type-from")
+
+
 class PandasReporterConfigSchema(SupportsLegacyFieldAliases, ReporterConfigSchema):
     """
     This schema lists fields that can be used to describe sensors in the optimised portfolio
@@ -386,7 +400,7 @@ class PandasReporterConfigSchema(SupportsLegacyFieldAliases, ReporterConfigSchem
         data_key="required-input",
     )
     required_output = fields.List(
-        fields.Nested(RequiredOutput()),
+        fields.Nested(PandasRequiredOutput()),
         validate=validate.Length(min=1),
         data_key="required-output",
     )
@@ -452,6 +466,13 @@ class PandasReporterConfigSchema(SupportsLegacyFieldAliases, ReporterConfigSchem
             ):
                 raise ValidationError(
                     f"Final output (`{_output}`) type cannot by of type `Resampler` or `DataFrameGroupBy`"
+                )
+
+        for _output in data.get("required_output"):
+            marker = _output.get("source_type_from")
+            if marker is not None and marker not in fake_data:
+                raise ValidationError(
+                    f"Cannot find `{marker}`, which output `{_output['name']}` takes its source types from (in `source-type-from`), among the resulting DataFrames."
                 )
 
 
