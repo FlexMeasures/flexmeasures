@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import timedelta
 import pytest
 import math
 import io
@@ -366,6 +367,20 @@ def test_post_a_sensor(client, setup_api_test_data, requesting_user, db):
         user=requesting_user,
         asset=sensor.generic_asset,
     )
+
+
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_post_a_daily_sensor(client, setup_api_test_data, requesting_user, db):
+    post_data = get_sensor_post_data()
+    post_data["name"] = "daily energy"
+    post_data["event_resolution"] = "P1D"
+    del post_data["attributes"]
+    response = client.post(url_for("SensorAPI:post"), json=post_data)
+    print("Server responded with:\n%s" % response.json)
+    assert response.status_code == 201
+    assert response.json["event_resolution"] == "P1D"
+    sensor = db.session.get(Sensor, response.json["id"])
+    assert sensor.event_resolution == timedelta(days=1)
 
 
 @pytest.mark.parametrize(
