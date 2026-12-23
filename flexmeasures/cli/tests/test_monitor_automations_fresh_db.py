@@ -1063,7 +1063,7 @@ def test_a_runner_outage_is_reported_once_per_automation(
         f"Automation {forecast_automation.id} 'Monitored forecasts' (forecasting)"
         in body
     )
-    assert "not dispatched since 2026-08-05 01:00 UTC" in body
+    assert "not dispatched: its runs due from 2026-08-05 01:00 UTC on" in body
     assert "check that `flexmeasures jobs run-automations` runs every minute" in body
     assert "check the logs" not in body
     assert "1 automation(s) not dispatched" in result.output
@@ -1094,8 +1094,7 @@ def test_a_runner_outage_is_reported_once_per_automation(
     result, outbox = monitor(app, "--not-started-after-minutes", "6000")
     assert result.exit_code == 0, result.output
     assert len(outbox) == 1
-    assert "not dispatched since 2026-08-07 01:00 UTC" in outbox[0].body
-    assert "after the run due at 2026-08-06 01:00 UTC" in outbox[0].body
+    assert "not dispatched: its runs due from 2026-08-07 01:00 UTC on" in outbox[0].body
 
 
 def test_a_frequent_automation_is_reported_from_its_first_missed_run(
@@ -1110,7 +1109,7 @@ def test_a_frequent_automation_is_reported_from_its_first_missed_run(
 
     assert result.exit_code == 0, result.output
     assert len(outbox) == 1
-    assert "not dispatched since 2026-08-05 01:00 UTC" in outbox[0].body
+    assert "not dispatched: its runs due from 2026-08-05 01:00 UTC on" in outbox[0].body
 
 
 def test_a_run_skipped_as_too_old_to_catch_up_counts_as_dispatched(

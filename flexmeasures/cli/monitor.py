@@ -597,8 +597,8 @@ def describe_undispatched_automation(undispatched: UndispatchedAutomation) -> st
     automation = undispatched.automation
     lines = [
         _describe_automation(automation),
-        f"  not dispatched since {_format_utc(undispatched.first_missed_at)},"
-        f" after the run due at {_format_utc(undispatched.dispatched_through)}",
+        # Not the cursor: for an automation that was never dispatched, that is just the minute before its creation.
+        f"  not dispatched: its runs due from {_format_utc(undispatched.first_missed_at)} on",
     ]
     url = automation_page_url(automation)
     if url:
