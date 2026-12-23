@@ -44,8 +44,13 @@ Run the command below to show the values for our newly-created `grid connection 
 
 .. code-block:: bash
 
-    $ TOMORROW=$(date --date="next day" '+%Y-%m-%d')
-    $ flexmeasures show beliefs --sensor ${FM_TOY_GRID_CAPACITY_SENSOR_ID} --start ${TOMORROW}T00:00:00+02:00 --duration PT24H --resolution PT1H
+    $ TOMORROW=$(TZ=Europe/Amsterdam date --date="next day" '+%Y-%m-%d')
+    $ DAY_AFTER=$(TZ=Europe/Amsterdam date --date="${TOMORROW} + 1 day" '+%Y-%m-%d')
+    $ START=$(TZ=Europe/Amsterdam date --date="${TOMORROW} 00:00" '+%Y-%m-%dT%H:%M:%S%:z')
+    $ START_SECONDS=$(TZ=Europe/Amsterdam date --date="${TOMORROW} 00:00" '+%s')
+    $ END_SECONDS=$(TZ=Europe/Amsterdam date --date="${DAY_AFTER} 00:00" '+%s')
+    $ DURATION="PT$(( (END_SECONDS - START_SECONDS) / 3600 ))H"
+    $ flexmeasures show beliefs --sensor ${FM_TOY_GRID_CAPACITY_SENSOR_ID} --start ${START} --duration ${DURATION} --resolution PT1H
       
       Beliefs for Sensor 'grid connection capacity' (ID 13).
       Data spans a day and starts at 2025-06-13 00:00:00+02:00.
@@ -73,24 +78,28 @@ Run the command below to show the values for our newly-created `grid connection 
               ██ grid connection capacity (toy-building)
 
 
-Moreover, we can check the freshly created source `<Source id=3>`, which defines the `ProfitOrLossReporter` with the required configuration.
+Moreover, we can check the freshly created data source, which defines the `ProfitOrLossReporter` with the required configuration.
+Its ID depends on the data sources made before; the command above stored it in ``FM_TOY_PROFIT_OR_LOSS_REPORTER_SOURCE_ID``,
+just as it stored the IDs of the three cost sensors we use below (``FM_TOY_PROCESS_INFLEXIBLE_COST_SENSOR_ID`` and so on).
 You'll notice that the `config` is under the `data_generator` field.
 That's because reporters belong to a bigger category of classes that also contains the `Schedulers` and `Forecasters`.
 
 .. code-block:: bash
 
-    $ flexmeasures show data-sources --show-attributes --id 3
+    $ flexmeasures show data-sources --show-attributes --id ${FM_TOY_PROFIT_OR_LOSS_REPORTER_SOURCE_ID}
 
     type: reporter
     ========
 
      ID  Name          User ID    Model                 Version    Attributes
    ----  ------------  ---------  --------------------  ---------  ------------------------------------------
-      3  FlexMeasures             ProfitOrLossReporter             {
+     12  FlexMeasures             ProfitOrLossReporter             {
                                                                        "data_generator": {
                                                                            "config": {
-                                                                               "consumption_price_sensor": 7,
-                                                                               "loss_is_positive": true
+                                                                               "consumption-price": {
+                                                                                   "sensor": 7
+                                                                               },
+                                                                               "loss-is-positive": true
                                                                            }
                                                                        }
                                                                    }
@@ -120,7 +129,7 @@ In practice, we need to create the `config` and `parameters`:
     $ echo "
     $ {
     $     'input': [{'name': 'grid connection capacity', 'sensor': ${FM_TOY_GRID_CAPACITY_SENSOR_ID}},
-    $                {'name': 'PV', 'sensor': ${FM_TOY_SOLAR_SENSOR_ID}, 'source_types': ['forecaster']}],
+    $                {'name': 'PV', 'sensor': ${FM_TOY_SOLAR_SENSOR_ID}, 'source-types': ['forecaster']}],
     $     'output': [{'sensor': ${FM_TOY_HEADROOM_SENSOR_ID}}]
     $ }" > headroom-parameters.json
 
@@ -181,14 +190,14 @@ Define parameters in a JSON file:
     $ echo "
     $ {
     $     'input': [{'sensor': ${FM_TOY_PROCESS_INFLEXIBLE_SENSOR_ID}}],
-    $     'output': [{'sensor': 15}]
+    $     'output': [{'sensor': ${FM_TOY_PROCESS_INFLEXIBLE_COST_SENSOR_ID}}]
     $ }" > inflexible-parameters.json
 
 Create report:
 
 .. code-block:: bash
 
-    $ flexmeasures add report --source 3 \
+    $ flexmeasures add report --source ${FM_TOY_PROFIT_OR_LOSS_REPORTER_SOURCE_ID} \
        --parameters inflexible-parameters.json \
        --start-offset DB,1D --end-offset DB,2D
 
@@ -210,14 +219,14 @@ Define parameters in a JSON file:
     $ echo "
     $ {
     $     'input': [{'sensor': ${FM_TOY_PROCESS_BREAKABLE_SENSOR_ID}}],
-    $     'output': [{'sensor': 16}]
+    $     'output': [{'sensor': ${FM_TOY_PROCESS_BREAKABLE_COST_SENSOR_ID}}]
     $ }" > breakable-parameters.json
 
 Create report:
 
 .. code-block:: bash
 
-    $ flexmeasures add report --source 3 \
+    $ flexmeasures add report --source ${FM_TOY_PROFIT_OR_LOSS_REPORTER_SOURCE_ID} \
        --parameters breakable-parameters.json \
        --start-offset DB,1D --end-offset DB,2D
 
@@ -239,14 +248,14 @@ Define parameters in a JSON file:
     $ echo "
     $ {
     $     'input': [{'sensor': ${FM_TOY_PROCESS_SHIFTABLE_SENSOR_ID}}],
-    $     'output': [{'sensor': 17}]
+    $     'output': [{'sensor': ${FM_TOY_PROCESS_SHIFTABLE_COST_SENSOR_ID}}]
     $ }" > shiftable-parameters.json
 
 Create report:
 
 .. code-block:: bash
 
-    $ flexmeasures add report --source 3 \
+    $ flexmeasures add report --source ${FM_TOY_PROFIT_OR_LOSS_REPORTER_SOURCE_ID} \
        --parameters shiftable-parameters.json \
        --start-offset DB,1D --end-offset DB,2D
 

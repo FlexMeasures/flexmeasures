@@ -28,6 +28,7 @@ from flexmeasures.utils.time_utils import (
     localized_datetime_str,
     naturalized_datetime_str,
     to_utc_timestamp,
+    as_user_time_isoformat,
 )
 from flexmeasures.utils.app_utils import (
     parse_config_entry_by_account_roles,
@@ -82,12 +83,14 @@ def register_at(app: Flask):
     from flexmeasures.ui.views.users.views import UserCrudUI
     from flexmeasures.ui.views.accounts import AccountCrudUI
     from flexmeasures.ui.views.sensors import SensorUI
+    from flexmeasures.ui.views.connectors import ConnectorUI
     from flexmeasures.ui.utils.color_defaults import get_color_settings
 
     AssetCrudUI.register(app)
     UserCrudUI.register(app)
     SensorUI.register(app)
     AccountCrudUI.register(app)
+    ConnectorUI.register(app)
 
     import flexmeasures.ui.views  # noqa: F401 this is necessary to load the views
 
@@ -297,7 +300,13 @@ def add_jinja_filters(app):
     app.jinja_env.filters["localized_datetime"] = localized_datetime_str
     app.jinja_env.filters["naturalized_datetime"] = naturalized_datetime_str
     app.jinja_env.filters["to_utc_timestamp"] = to_utc_timestamp
+    app.jinja_env.filters["user_time_isoformat"] = as_user_time_isoformat
     app.jinja_env.filters["naturalized_timedelta"] = naturaldelta
+    # Show an attribute's value as JSON, as people edit it, keeping text such as "°C" or "Müller & Söhne" readable
+    # (tojson writes it as "\u00b0C" and "M\u00fcller \u0026 S\u00f6hne", for embedding in scripts). Text stays as it is.
+    app.jinja_env.filters["attribute_json"] = lambda value: (
+        value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    )
     app.jinja_env.filters["capitalize"] = capitalize
     app.jinja_env.filters["pluralize"] = pluralize
     app.jinja_env.filters["parameterize"] = parameterize
@@ -321,7 +330,7 @@ def add_jinja_filters(app):
 
 
 def add_jinja_variables(app):
-    from flexmeasures.data.models.charts.belief_charts import CHARGE_POINT_CHART_NAMES
+    from flexmeasures.data.models.charts.chart_types import CHARGE_POINT_CHART_NAMES
 
     # Set variables for Jinja template context
     for v, d in (

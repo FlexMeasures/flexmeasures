@@ -154,6 +154,24 @@ p.error {
     padding: 1rem;
     border-radius: 0.375rem;
 }
+.flashes .warning {
+    color: var(--black);
+    background: #fff3cd;
+    padding: 1rem;
+    border-radius: 0.375rem;
+}
+.flashes .danger, .flashes .error {
+    color: var(--black);
+    background: #f8d7da;
+    padding: 1rem;
+    border-radius: 0.375rem;
+}
+.flashes .info {
+    color: var(--black);
+    background: #cff4fc;
+    padding: 1rem;
+    border-radius: 0.375rem;
+}
 /* ---- End errors, alerts and flashes ---- */
 
 
@@ -872,45 +890,7 @@ table.dataTable.no-footer {
     outline: none;
 }
 
-body .dataTables_wrapper .dataTables_paginate .paginate_button {
-    color: var(--nav-default-color) !important;
-    background: var(--nav-default-background-color);
-    border: none !important;
-    border-radius: 4px !important;
-    transition: .3s;
-    -webkit-transition: .3s;
-    -moz-transition: .3s;
-    -ms-transition: .3s;
-    -o-transition: .3s;
-    -webkit-border-radius: 4px !important;
-    -moz-border-radius: 4px !important;
-    -ms-border-radius: 4px !important;
-    -o-border-radius: 4px !important;
-}
-
-body .dataTables_wrapper .dataTables_paginate .paginate_button:not(.disabled, .current):hover {
-    color: var(--nav-hover-color) !important;
-    background: var(--nav-hover-background-color) !important;
-}
-
-.dataTables_wrapper .dataTables_paginate .paginate_button.disabled,
-.dataTables_wrapper .dataTables_paginate .paginate_button.disabled:hover,
-.dataTables_wrapper .dataTables_paginate .paginate_button.disabled:active {
-    color: var(--gray) !important;
-    background: var(--light-gray) !important;
-    box-shadow: none;
-}
-
-body .dataTables_wrapper .dataTables_paginate .paginate_button.current {
-    color: var(--nav-current-color) !important;
-    background: var(--nav-current-background-color);
-    box-shadow: none !important;
-}
-body .dataTables_wrapper .dataTables_paginate .paginate_button.current:hover {
-    color: var(--nav-current-hover-color) !important;
-    background: var(--nav-current-hover-background-color);
-    box-shadow: none !important;
-}
+/* The pagination buttons of every table are styled with the table look further below (see .fm-table). */
 
 @media screen and (max-width: 640px) {
     .dataTables_wrapper .dataTables_filter {
@@ -1046,6 +1026,12 @@ body .dataTables_wrapper .dataTables_paginate .paginate_button.current:hover {
             /* opening: reveal immediately, then slide in */
             transition: transform 0.3s, visibility 0s;
         }
+    }
+    /* Kept open while the user works on the chart, e.g. comparing a preview with the data, whatever the pointer. */
+    .sidepanel-container.sidepanel-pinned > .sidepanel-content {
+        transform: translateX(0);
+        visibility: visible;
+        transition: transform 0.3s, visibility 0s;
     }
     @media (hover: none) {
         .sidepanel-container > .sidepanel-content.sidepanel-show {
@@ -1603,41 +1589,7 @@ body .dataTables_wrapper .dataTables_paginate .paginate_button.current:hover {
 /* ---- Sensors on asset page ---- */
 /* [id^=DataTables_Table] [id$=filter] matches all the ids starting with DataTables_Table and ending with filter */
 
-.sensors-asset .dataTables_wrapper {
-    margin-top: 30px;
-}
-
-.sensors-asset .dataTables_filter input {
-    border: var(--light-gray) 1px solid;
-    padding: 10px;
-    outline: none;
-    transition: .4s;
-    -webkit-transition: .4s;
-    -moz-transition: .4s;
-    -ms-transition: .4s;
-    -o-transition: .4s;
-}
-
-.sensors-asset .dataTables_filter input:focus {
-    box-shadow: 0 0 10px rgba(0,0,0,.1);
-    border-color: var(--secondary-color);
-}
-
-.sensors-asset .dataTables_length select {
-    border: var(--light-gray) 1px solid !important;
-    padding: 10px !important;
-    outline: none !important;
-    transition: .4s;
-    -webkit-transition: .4s;
-    -moz-transition: .4s;
-    -ms-transition: .4s;
-    -o-transition: .4s;
-}
-
-.sensors-asset .dataTables_length select:focus {
-    box-shadow: 0 0 10px rgba(0,0,0,.1);
-    border-color: var(--secondary-color) !important;
-}
+/* Their search box, rows-per-page select and spacing come with the table look (see .fm-table). */
 
 .sensors-asset td a {
     padding: 10px 20px;
@@ -2229,3 +2181,589 @@ body.touched [title]:hover:after {
   width: 100% !important;
   box-sizing: border-box;
 }
+
+/* ---- Draft values panel: the Draw on chart toggle while drawing ---- *
+ * Highlighted in the secondary colour (FlexMeasures mango by default),  *
+ * with a soft pulse, so it is clear the chart is in drawing mode.       */
+[data-draft-draw][aria-pressed="true"] {
+  background: var(--secondary-color);
+  color: var(--black) !important;
+  border-radius: 4px;
+  padding: 0 6px;
+  margin: 0 -6px;
+  text-decoration: none;
+  animation: draft-draw-pulse 1.6s ease-out infinite;
+}
+
+@keyframes draft-draw-pulse {
+  0% { box-shadow: 0 0 0 0 var(--secondary-color); }
+  70% { box-shadow: 0 0 0 6px var(--secondary-transparent); }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-draft-draw][aria-pressed="true"] {
+    animation: none;
+  }
+}
+
+#runScheduleModal label {
+  color: var(--primary-color);
+  font-size: 1.1rem;
+  font-weight: 600;
+}
+
+#runScheduleModal label.form-check-label {
+  color: inherit;
+  font-size: 1rem;
+  font-weight: 400;
+}
+
+#runScheduleModal .run-schedule-button-wrapper button:disabled {
+  pointer-events: none;
+}
+
+/* "Run schedule" is a submit button: undo the site-wide `button[type="submit"]` sizing, so it looks like "Close" next to it. */
+#runScheduleModal .modal-footer button[type="submit"] {
+  padding: var(--bs-btn-padding-y) var(--bs-btn-padding-x);
+  font-size: var(--bs-btn-font-size);
+  line-height: var(--bs-btn-line-height);
+  border: var(--bs-btn-border-width) solid var(--bs-btn-border-color);
+  margin-top: 0;
+}
+
+
+/* ---- Listings and tables (see includes/listing.html and js/listing-table.js) ---- */
+/* The .fm-listing classes lay out a page or section around a listing; the .fm-table class gives any table the same look. */
+
+:root {
+    --fm-border: #e4e7ec;
+    --fm-border-light: #eef0f3;
+    --fm-text: #1d2939;
+    --fm-muted: #667085;
+    --fm-subtle-bg: #f8f9fb;
+    --fm-row-hover: #f3f6fa;
+}
+
+.fm-listing {
+    box-sizing: border-box;
+    width: 100%;
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 8px 24px 48px;
+}
+
+/* A listing that is a section of a larger page, such as an organisation's users, lines up with the page's cards. */
+.fm-listing.fm-listing-embedded {
+    width: auto;
+    max-width: none;
+    margin: 15px;
+    padding: 8px 0 0;
+}
+.fm-listing-embedded .fm-listing-header {
+    margin: 8px 0 12px;
+}
+.fm-listing.fm-listing-embedded .fm-listing-title {
+    font-size: 22px;
+}
+
+.fm-listing-header {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    margin: 16px 0 20px;
+}
+.fm-listing .fm-listing-title {
+    font-size: 28px;
+    line-height: 1.2;
+    margin: 0;
+    padding: 0;
+}
+/* What kind of thing a page is about, below its name, such as "Organisation" below an organisation's name. */
+.fm-subtitle {
+    color: var(--fm-muted);
+    font-size: 14px;
+    margin-top: 2px;
+}
+
+.fm-listing-count {
+    color: var(--fm-muted);
+    font-size: 14px;
+    margin-top: 4px;
+}
+
+/* The main action of a listing, the same on each: a filled button on the right of the title. */
+.fm-listing-action,
+.fm-listing-action:visited {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 16px;
+    border-radius: 8px;
+    background: var(--primary-color);
+    color: var(--white);
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 20px;
+    text-decoration: none;
+    border: none;
+    box-shadow: 0 1px 2px rgba(16, 24, 40, .08);
+    transition: background-color .15s;
+}
+.fm-listing-action:hover,
+.fm-listing-action:focus {
+    background: var(--primary-hover-color);
+    color: var(--white);
+    text-decoration: none;
+}
+
+.fm-listing-card {
+    background: var(--white);
+    border: 1px solid var(--fm-border);
+    border-radius: 12px;
+    box-shadow: 0 1px 3px rgba(16, 24, 40, .06), 0 1px 2px rgba(16, 24, 40, .04);
+    overflow: hidden;
+}
+
+.fm-listing-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 12px 20px;
+    flex-wrap: wrap;
+    padding: 16px 20px;
+    border-bottom: 1px solid var(--fm-border-light);
+}
+.fm-listing-toolbar .d-flex {
+    align-items: center;
+    gap: 8px 20px;
+}
+.fm-listing-toolbar label {
+    color: var(--fm-text);
+    font-size: 14px;
+}
+
+.fm-listing-search {
+    position: relative;
+    flex: 0 1 340px;
+    min-width: 220px;
+}
+.fm-listing-search .fa {
+    position: absolute;
+    left: 13px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--fm-muted);
+    pointer-events: none;
+}
+.fm-listing .fm-listing-search input,
+.fm-listing .fm-listing-filter select {
+    height: 40px;
+    border-radius: 8px;
+    border-color: #d0d5dd;
+    font-size: 14px;
+    box-shadow: none;
+}
+.fm-listing .fm-listing-search input {
+    padding-left: 36px;
+}
+.fm-listing-filter {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+.fm-listing-filter label {
+    color: var(--fm-muted);
+    white-space: nowrap;
+    margin: 0;
+}
+.fm-listing-filter select {
+    min-width: 160px;
+}
+.fm-listing-switch {
+    margin: 0;
+    min-height: 0;
+}
+.fm-listing-switch .form-check-input {
+    cursor: pointer;
+}
+.fm-listing-switch .form-check-input:checked {
+    background-color: var(--primary-color);
+    border-color: var(--primary-color);
+}
+.fm-listing-switch .form-check-label {
+    cursor: pointer;
+    user-select: none;
+}
+
+/* The table: no stripes, light row lines, quiet headers, and a subtle highlight for the row under the pointer. */
+.fm-listing-card .table-responsive {
+    margin: 0;
+    padding: 0;
+}
+table.fm-table:not(.dataTable) {
+    margin: 16px 0;
+}
+/* Plain tables mostly pair a label with a value: keep labels on one line, and let long values, such as tokens, wrap. */
+table.fm-table:not(.dataTable) > tbody > tr > :first-child {
+    white-space: nowrap;
+    width: 1%;
+}
+table.fm-table:not(.dataTable) > tbody > tr > td {
+    overflow-wrap: anywhere;
+}
+table.fm-table.dataTable {
+    margin: 0 !important;
+}
+table.fm-table {
+    width: 100% !important;
+    border-collapse: collapse;
+    color: var(--fm-text);
+    font-size: 14px;
+}
+table.fm-table thead th {
+    background: var(--fm-subtle-bg);
+    color: var(--fm-muted);
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: .04em;
+    text-transform: uppercase;
+    vertical-align: middle;
+    line-height: 18px;
+    /* !important, to override the site-wide padding of table headers, which is itself !important. */
+    padding: 12px 16px !important;
+    border-top: none;
+    border-bottom: 1px solid var(--fm-border) !important;
+}
+table.fm-table thead th.sorting,
+table.fm-table thead th.sorting_asc,
+table.fm-table thead th.sorting_desc {
+    padding-right: 28px !important;
+}
+table.fm-table thead th.sorting_asc,
+table.fm-table thead th.sorting_desc {
+    color: var(--fm-text);
+}
+/* DataTables draws the sorting arrows; keep them on the right, as people expect in a modern table. */
+table.fm-table thead > tr > th:not(.text-right).sorting:before,
+table.fm-table thead > tr > th:not(.text-right).sorting:after {
+    left: auto;
+    right: 10px;
+}
+table.fm-table thead > tr > th.sorting_asc:not(.sorting_disabled):before,
+table.fm-table thead > tr > th.sorting_desc:not(.sorting_disabled):after {
+    color: var(--primary-color);
+}
+table.fm-table tbody td {
+    padding: 12px 16px;
+    border-top: 1px solid var(--fm-border-light);
+    vertical-align: middle;
+    background: transparent;
+    box-shadow: none;
+}
+table.fm-table tbody tr:first-child td {
+    border-top: none;
+}
+/* Undo the site-wide darker row lines of tables, and Bootstrap's own, in favour of the light line above each cell. */
+table.fm-table > tbody > tr,
+table.fm-table > tbody > tr > td {
+    border-color: var(--fm-border-light);
+    border-bottom-width: 0;
+}
+/* In a listing's card, headers stay on one line; the card scrolls sideways if needed. Elsewhere, they wrap, to stay within their card. */
+.fm-listing-card table.fm-table thead th {
+    white-space: nowrap;
+}
+
+/* Columns that take no more room than their content needs. */
+table.fm-table th.fm-id,
+table.fm-table th.fm-shrink {
+    width: 1%;
+    white-space: nowrap;
+}
+table.fm-table.nav-on-click tbody tr:hover {
+    background-color: var(--fm-row-hover) !important;
+}
+table.fm-table tbody td.dataTables_empty {
+    padding: 48px 16px;
+    color: var(--fm-muted);
+    text-align: center;
+    cursor: default;
+}
+.fm-table .text-end {
+    text-align: right;
+}
+
+/* Cells */
+.fm-table .fm-id {
+    color: var(--fm-muted);
+    font-variant-numeric: tabular-nums;
+    font-size: 13px;
+}
+.fm-table .fm-num {
+    font-variant-numeric: tabular-nums;
+}
+.fm-muted {
+    color: var(--fm-muted);
+}
+.fm-name-cell {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+}
+.fm-name-cell .fm-name {
+    font-weight: 600;
+    color: var(--fm-text);
+}
+.fm-name-cell .fm-subtext {
+    display: block;
+    color: var(--fm-muted);
+    font-size: 13px;
+}
+.fm-name-cell .fm-subtext a {
+    color: inherit;
+    text-decoration: none;
+}
+.fm-name-cell .fm-subtext a:hover {
+    color: var(--primary-color);
+}
+
+.fm-avatar {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    background: hsl(var(--fm-avatar-hue, 210) 70% 93%);
+    color: hsl(var(--fm-avatar-hue, 210) 45% 30%);
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: .02em;
+}
+.fm-avatar.fm-avatar-sm {
+    width: 24px;
+    height: 24px;
+    font-size: 10px;
+    letter-spacing: 0;
+}
+.fm-asset-icon {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    height: 36px;
+    border-radius: 8px;
+    background: #f2f4f7;
+}
+.fm-asset-icon img {
+    width: 20px;
+    height: 20px;
+    opacity: .8;
+}
+
+.fm-org-link,
+.fm-org-link:visited {
+    display: inline-flex;
+    white-space: nowrap;
+    align-items: center;
+    gap: 8px;
+    color: var(--fm-text);
+    text-decoration: none;
+}
+.fm-org-link:hover span {
+    color: var(--primary-color);
+    text-decoration: underline;
+}
+
+.fm-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 8px;
+    margin: 1px 0;
+    border-radius: 999px;
+    background: #f2f4f7;
+    color: #344054;
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 18px;
+    white-space: nowrap;
+}
+.fm-badge-public {
+    background: #eff8ff;
+    color: #175cd3;
+}
+.fm-badge-active {
+    background: #ecfdf3;
+    color: #027a48;
+}
+.fm-badge-inactive {
+    background: #f2f4f7;
+    color: var(--fm-muted);
+}
+.fm-badge-active::before,
+.fm-badge-inactive::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+}
+
+.fm-location {
+    color: var(--fm-muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+.fm-location .fa {
+    margin-right: 4px;
+}
+
+/* A secondary action in a row, such as an asset's status page. */
+.fm-row-action,
+.fm-row-action:visited {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 12px;
+    border: 1px solid #d0d5dd;
+    border-radius: 8px;
+    background: var(--white);
+    color: #344054;
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 18px;
+    text-decoration: none;
+    white-space: nowrap;
+}
+.fm-row-action:hover,
+.fm-row-action:focus {
+    background: var(--fm-subtle-bg);
+    border-color: var(--primary-color);
+    color: var(--primary-color);
+    text-decoration: none;
+}
+
+/* The footer: rows per page, the record range and the pages. */
+.fm-listing-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px 24px;
+    flex-wrap: wrap;
+    padding: 12px 20px;
+    border-top: 1px solid var(--fm-border-light);
+    color: var(--fm-muted);
+    font-size: 13px;
+}
+.fm-listing-footer .dataTables_length,
+.fm-listing-footer .dataTables_info,
+.fm-listing-footer .dataTables_paginate {
+    float: none;
+    padding: 0;
+    margin: 0;
+    color: var(--fm-muted);
+}
+.fm-listing-info {
+    margin-right: auto;
+}
+/* A table inside a card of its own page keeps the card's padding, so its footer needs no side padding. */
+.dataTables_wrapper:not(.fm-listing-card *) .fm-listing-footer {
+    padding-left: 0;
+    padding-right: 0;
+}
+/* Tables that show all their rows at once have no footer to show. */
+.fm-listing-footer:not(:has(.dataTables_length, .dataTables_info, .dataTables_paginate)) {
+    display: none;
+}
+
+/* DataTables' own search box, above tables that search among the rows they hold. */
+.fm-table-toolbar {
+    display: flex;
+    justify-content: flex-end;
+    margin-bottom: 12px;
+}
+.fm-table-toolbar:not(:has(.dataTables_filter)) {
+    display: none;
+}
+.fm-table-toolbar .dataTables_filter {
+    float: none;
+    text-align: left;
+}
+.fm-table-toolbar .dataTables_filter label {
+    position: relative;
+    margin: 0;
+}
+.fm-table-toolbar .dataTables_filter label::before {
+    content: "\f002";  /* Font Awesome's search icon */
+    font-family: FontAwesome;
+    position: absolute;
+    left: 12px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--fm-muted);
+    pointer-events: none;
+}
+.dataTables_wrapper .fm-table-toolbar .dataTables_filter input {
+    width: 260px;
+    height: 36px;
+    margin: 0;
+    padding: 0 12px 0 34px;
+    border: 1px solid #d0d5dd;
+    border-radius: 8px;
+    font-size: 14px;
+}
+.dataTables_wrapper .fm-listing-footer .dataTables_length select {
+    height: 32px;
+    line-height: 30px;
+    margin: 0 0 0 8px;
+    padding: 0 28px 0 10px;
+    border: 1px solid #d0d5dd;
+    border-radius: 8px;
+    background-color: var(--white);
+    color: var(--fm-text);
+    font-size: 13px;
+}
+body .dataTables_wrapper .dataTables_paginate .paginate_button {
+    min-width: 32px;
+    height: 32px;
+    margin-left: 4px;
+    padding: 5px 10px;
+    border: 1px solid #d0d5dd !important;
+    border-radius: 8px !important;
+    background: var(--white);
+    color: #344054 !important;
+    font-size: 13px;
+    line-height: 20px;
+}
+body .dataTables_wrapper .dataTables_paginate .paginate_button:not(.disabled, .current):hover {
+    background: var(--fm-subtle-bg) !important;
+    color: var(--primary-color) !important;
+}
+body .dataTables_wrapper .dataTables_paginate .paginate_button.current,
+body .dataTables_wrapper .dataTables_paginate .paginate_button.current:hover {
+    border-color: var(--primary-color) !important;
+    background: var(--primary-color);
+    color: var(--white) !important;
+}
+body .dataTables_wrapper .dataTables_paginate .paginate_button.disabled,
+body .dataTables_wrapper .dataTables_paginate .paginate_button.disabled:hover {
+    background: var(--white) !important;
+    color: #d0d5dd !important;
+}
+
+@media (max-width: 767px) {
+    .fm-listing {
+        padding: 0 12px 32px;
+    }
+    .fm-listing-search {
+        flex-basis: 100%;
+    }
+}
+
+/* ---- End listings ---- */

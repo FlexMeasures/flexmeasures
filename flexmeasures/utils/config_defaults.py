@@ -72,6 +72,9 @@ class Config(object):
     SECURITY_RESET_PASSWORD_TEMPLATE: str = "admin/reset_password.html"
     SECURITY_TOKEN_AUTHENTICATION_HEADER: str = "Authorization"
     SECURITY_TOKEN_MAX_AGE: int = 60 * 60 * 6  # six hours
+    FLEXMEASURES_REFRESH_TOKEN_FAMILY_LIMIT: int = 1000
+    # Seconds after a rotation in which the previous refresh token is accepted once more (0 disables this)
+    FLEXMEASURES_REFRESH_TOKEN_REUSE_GRACE_PERIOD: int = 60
     # Browser cookies for UI sessions: not sent along with requests that other sites start (SameSite),
     # not readable by scripts (HttpOnly), and "remember me" lasts two weeks rather than Flask-Login's year.
     # Unless set by the host, they are Secure (HTTPS only) when FLEXMEASURES_FORCE_HTTPS is on (see resolve_cookie_security).
@@ -121,6 +124,8 @@ class Config(object):
     # this can be a dict with all possible options as value per regex, see https://flask-cors.readthedocs.io/en/latest/configuration.html
     CORS_RESOURCES: dict | list | str = [r"/api/*"]
     CORS_SUPPORTS_CREDENTIALS: bool = True
+    # Response headers that JavaScript on an allowed cross-origin may read: the ETag of an asset's or sensor's attributes, for If-Match on PATCH
+    CORS_EXPOSE_HEADERS: list[str] | str = ["ETag"]
 
     MAPBOX_ACCESS_TOKEN: str | None = None
 
@@ -168,6 +173,8 @@ class Config(object):
     FLEXMEASURES_CRITICAL_AUTOMATION_FAILURE_HOOKS: list[str] | str = (
         []
     )  # str will be checked for commas
+    # Connector daemons the UI manages through their admin API, see flexmeasures.utils.connector_admin
+    FLEXMEASURES_CONNECTORS: list[dict] = []
     FLEXMEASURES_PROFILE_REQUESTS: bool = False
     FLEXMEASURES_PROFILER_CONFIG: dict = dict(
         async_mode="disabled",
@@ -178,6 +185,15 @@ class Config(object):
     FLEXMEASURES_MENU_LOGO_PATH: str = ""
     FLEXMEASURES_EXTRA_CSS_PATH: str = ""
     FLEXMEASURES_JSONEDITOR_THEME: str = "spectre"
+    # Attribute keys the UI shows as tables of their own: by default, those of connectors named after the device protocol they speak.
+    # Plugins add theirs (__attribute_namespaces__).
+    FLEXMEASURES_ATTRIBUTE_NAMESPACES: list[str] = [
+        "s2",
+        "ocpp",
+        "matter",
+        "eebus",
+        "modbus",
+    ]
     FLEXMEASURES_ROOT_VIEW: str | list[str | tuple[str, list[str]]] = []
     FLEXMEASURES_MENU_LISTED_VIEWS: list[str | tuple[str, list[str]]] = [
         "dashboard",
@@ -210,6 +226,9 @@ class Config(object):
     )  # up to 3MB are allowed per request
     # Flask's limit on the body of any request (MAX_CONTENT_LENGTH) is not set here:
     # unless the host sets it, it is FLEXMEASURES_MAX_SENSOR_DATA_INGESTION_BYTES (see resolve_max_content_length).
+    FLEXMEASURES_MAX_REPEATED_SENSOR_VALUES: int | None = (
+        100_000  # values that one request to repeat sensor data may expand to, such as a year of 15-minute values (about 35,000)
+    )
     FLEXMEASURES_TASK_CHECK_AUTH_TOKEN: str | None = None
     FLEXMEASURES_REDIS_URL: str = "localhost"
     FLEXMEASURES_REDIS_PORT: int = 6379
@@ -225,13 +244,24 @@ class Config(object):
     )
     FLEXMEASURES_API_TRIGGER_RATE_LIMIT: str = "10 per 5 minutes"
     # The shortest time between two runs of an automation that non-admins may set up through the API,
-    # per automation type ("default" for types not named), or one timedelta for all types
+    # per automation type or the queue its jobs go to ("default" for types named neither way), or one timedelta for all types
     FLEXMEASURES_AUTOMATION_MIN_INTERVAL: dict[str, timedelta] | timedelta = {
         "default": timedelta(minutes=15),
         "scheduling": timedelta(minutes=15),
         "forecasting": timedelta(hours=1),
         "reporting": timedelta(minutes=15),
         "ingestion": timedelta(minutes=1),
+    }
+    # How long to keep the records of automation runs, per automation type or the queue its jobs go to ("default" for types named neither way), or one timedelta for all types.
+    # None keeps them forever. `flexmeasures jobs run-automations` deletes older runs once an hour.
+    FLEXMEASURES_AUTOMATION_DBLOGS_TTL: (
+        dict[str, timedelta | None] | timedelta | None
+    ) = {
+        "default": timedelta(days=60),
+        "scheduling": timedelta(days=90),
+        "forecasting": timedelta(days=60),
+        "reporting": timedelta(days=60),
+        "ingestion": timedelta(days=14),
     }
     # Failed attempts to authenticate (wrong password or two-factor code) allowed per email address and client address (see flexmeasures.auth.login_throttling)
     FLEXMEASURES_AUTHENTICATION_FAILURE_LIMIT: str = "10 per 15 minutes"
@@ -264,7 +294,7 @@ class Config(object):
     )
     FLEXMEASURES_API_SUNSET_DATE: str | None = None  # e.g. 2023-05-01
     FLEXMEASURES_API_SUNSET_LINK: str | None = (
-        None  # e.g. https://flexmeasures.readthedocs.io/en/latest/api/introduction.html#deprecation-and-sunset
+        None  # e.g. https://flexmeasures.readthedocs.io/latest/api/introduction.html#deprecation-and-sunset
     )
     FLEXMEASURES_DEPRECATION_AND_SUNSET: dict = dict()
 

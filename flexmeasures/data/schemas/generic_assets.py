@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 from flexmeasures.data import ma, db
 from flexmeasures.data.models.user import Account
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
-from flexmeasures.data.schemas.attributes import JSON
+from flexmeasures.data.schemas.attributes import JSON, JSONObject
 from flexmeasures.data.schemas.locations import LatitudeField, LongitudeField
 from flexmeasures.data.schemas.sensors import SensorIdField
 from flexmeasures.data.schemas.utils import (
@@ -425,7 +425,7 @@ class GenericAssetSchema(ma.SQLAlchemySchema):
     generic_asset_type = ma.Nested(
         "GenericAssetTypeSchema", dump_only=True, only=("id", "name")
     )
-    attributes = JSON(required=False)
+    attributes = JSONObject(required=False)
     parent_asset_id = fields.Int(required=False, allow_none=True)
     child_assets = ma.Nested(
         "GenericAssetSchema",
@@ -434,7 +434,13 @@ class GenericAssetSchema(ma.SQLAlchemySchema):
         only=("id", "name", "account_id", "generic_asset_type"),
     )
     sensors = ma.Nested("SensorSchema", many=True, dump_only=True, only=("id", "name"))
-    sensors_to_show = JSON(required=False)
+    sensors_to_show = JSON(
+        required=False,
+        allow_none=True,
+        metadata=dict(
+            description="The graphs to show for this asset. Set it to null (the default for a new asset) to show suggested graphs, which are two of the asset's sensors, or to an empty list to show no graphs.",
+        ),
+    )
     flex_context = JSON(required=False)
     flex_model = JSON(required=False)
     sensors_to_show_as_kpis = JSON(required=False)

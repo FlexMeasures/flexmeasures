@@ -2,7 +2,9 @@
 
 import json
 
-from flexmeasures.data.models.charts.belief_charts import CHARGE_POINT_CHART_NAMES
+import pytest
+
+from flexmeasures.data.models.charts.chart_types import CHARGE_POINT_CHART_NAMES
 
 
 def test_visible_time_range_tracks_mouse_zoom(assert_js):
@@ -206,7 +208,7 @@ def test_charge_point_sessions_keep_their_own_tooltip(assert_js):
         const option = buildChargePointSessionsOption("sessions-chart", [
             {sensor: sensor("arrival"), event_start: eventStart, event_value: eventStart},
             {sensor: sensor("departure"), event_start: eventStart, event_value: eventStart + 3600000},
-        ], {groupSpec: [], datasetName: "sessions", isSensorPage: false});
+        ], {groupSpec: [], datasetName: "sessions", isSensorPage: false, chargePointChart: CHARGE_POINT_CHART_NAMES});
 
         check("the session chart renders", option.series.length >= 2);
         const session = option.series.find((series) => series.tooltip && series.tooltip.formatter);
@@ -214,7 +216,7 @@ def test_charge_point_sessions_keep_their_own_tooltip(assert_js):
         check("session start stays visible", tooltip.includes("Arrival"));
         check("session end stays visible", tooltip.includes("Departure"));
         check("session asset stays visible", tooltip.includes("Charger 4"));
-        """)
+        """.replace("CHARGE_POINT_CHART_NAMES", json.dumps(CHARGE_POINT_CHART_NAMES)))
 
 
 # Loads the vendored ECharts library into a JS test page, as the app does before fast-chart.js renders.
@@ -252,7 +254,7 @@ def test_hovering_anywhere_over_a_session_shows_its_tooltip(
         ].map(([name, offset], i) => ({sensor: sensor(name, i + 1), event_start: start, event_value: start + offset * hour}));
         renderFastChart("sessions-hover", rows, {
             groupSpec: [], datasetName: "sessions", isSensorPage: false,
-            chartType: "chart_for_chargepoint_sessions", chargePointChart: {sessionsTitle: "Sessions"},
+            chartType: "charge-point-sessions", chargePointChart: {sessionsTitle: "Sessions"},
         });
         const chart = echarts.getInstanceByDom(container);
 
@@ -317,7 +319,7 @@ def test_zooming_keeps_sessions_and_rescales_the_companion_subplots(
         const names = {sessionsTitle: "Sessions", companionTitles: ["Power flow by type"], powerFlowTitle: "Power flow by type", powerSensorName: "charge points power"};
         renderFastChart("sessions-zoom", rows, {
             groupSpec: [{title: "Power flow by type", sensorIds: [99]}], datasetName: "sessions", isSensorPage: false,
-            chartType: "chart_for_chargepoint_sessions", chargePointChart: names,
+            chartType: "charge-point-sessions", chargePointChart: names,
         });
         const chart = echarts.getInstanceByDom(container);
         const zoomTo = async (fromHour, toHour) => {
@@ -375,7 +377,7 @@ def test_hovering_a_session_highlights_no_other_charger(assert_js, echarts_avail
         const names = {sessionsTitle: "Sessions", companionTitles: ["Power flow by type"], powerFlowTitle: "Power flow by type", powerSensorName: "charge points power"};
         renderFastChart("sessions-emphasis", rows, {
             groupSpec: [{title: "Power flow by type", sensorIds: [99]}], datasetName: "sessions", isSensorPage: false,
-            chartType: "chart_for_chargepoint_sessions", chargePointChart: names,
+            chartType: "charge-point-sessions", chargePointChart: names,
         });
         const chart = echarts.getInstanceByDom(container);
         const series = chart.getOption().series;
@@ -428,7 +430,7 @@ def test_a_tooltip_describes_only_the_subplot_under_the_pointer(
         const names = {sessionsTitle: "Sessions", companionTitles: ["Power flow by type"], powerFlowTitle: "Power flow by type", powerSensorName: "charge points power"};
         renderFastChart("subplot-tooltip", rows, {
             groupSpec: [{title: "Power flow by type", sensorIds: [99]}], datasetName: "sessions", isSensorPage: false,
-            chartType: "chart_for_chargepoint_sessions", chargePointChart: names,
+            chartType: "charge-point-sessions", chargePointChart: names,
         });
         const chart = echarts.getInstanceByDom(container);
         const formatter = chart.getOption().tooltip[0].formatter;
@@ -647,6 +649,122 @@ def test_a_bar_reports_the_event_it_covers(assert_js):
         """)
 
 
+def test_only_events_reaching_past_the_window_draw_bars_over_their_events(assert_js):
+    """Bars are drawn over their events only when an event reaches past the window, which ECharts bars cannot show."""
+    assert_js("""
+        import { barsReachPastWindow, withSegmentEnds } from "/js/fast-chart.js";
+        const hour = 3600000;
+        const day = 24 * hour;
+        const start = Date.UTC(2026, 11, 28);
+        const shownWindow = {start, end: start + 7 * day};
+        const hourly = [[start, 1], [start + 7 * day - hour, 2]];
+        eq("hourly events inside the window fit", barsReachPastWindow(hourly, hour, shownWindow), false);
+        eq("a yearly event starting before the window does not", barsReachPastWindow([[Date.UTC(2026, 0, 1), 1]], 366 * day, shownWindow), true);
+        eq("nor does the last daily event of a window cut short", barsReachPastWindow([[start + 6.5 * day, 1]], day, shownWindow), true);
+        eq("without a window, bars are drawn as before", barsReachPastWindow([[0, 1]], 366 * day, undefined), false);
+        eq("each point carries the x of the next and of the previous, and the last and first their own",
+           withSegmentEnds([[1, 10, 0], [2, 20], [5, 30, 0]]), [[1, 10, 0, 2, 1], [2, 20, null, 5, 1], [5, 30, 0, 5, 2]]);
+        """)
+
+
+# A sensor with yearly events, one starting before the window, viewed over a window crossing into the next event.
+YEARLY_EVENTS = """
+        const day = 24 * 3600000;
+        const first = Date.parse("2026-01-01T00:00:00Z");
+        const second = Date.parse("2027-01-01T00:00:00Z");
+        const shownWindow = {start: Date.parse("2026-12-28T00:00:00Z"), end: Date.parse("2027-01-04T00:00:00Z")};
+        const rows = [[first, 10], [second, 20]].map(([t, value]) => ({
+            event_start: t, event_value: value, belief_horizon: 0, belief_time: t,
+            sensor: {id: 1, name: "Tariff", unit: "EUR/MWh", event_resolution: 366 * 86400},
+            source: {id: 1, name: "Supplier", type: "other"},
+        }));
+        const render = (id, chartType) => {
+            const container = document.createElement("div");
+            container.id = id;
+            container.style.cssText = "width: 1000px; height: 500px;";
+            document.body.appendChild(container);
+            renderFastChart(id, rows, {chartType, groupSpec: [], isSensorPage: true, datasetName: "tariff", timeWindow: shownWindow});
+            return echarts.getInstanceByDom(container);
+        };
+        const zoomTo = async (chart, from, until) => {
+            chart.dispatchAction({type: "dataZoom", dataZoomIndex: 0, startValue: from, endValue: until});
+            await new Promise((resolve) => setTimeout(resolve, 300));
+        };
+        // The event starts left in the data series once the zoom has filtered it.
+        const shownStarts = (chart, offsetMs) => {
+            const data = chart.getModel().getSeriesByIndex(0).getData();
+            const starts = [];
+            for (let i = 0; i < data.count(); i++) starts.push(new Date(data.get(data.mapDimension("x"), i) - offsetMs).toISOString().slice(0, 10));
+            return starts;
+        };
+        const xPixel = (chart, t) => chart.convertToPixel({xAxisIndex: 0}, t);
+"""
+
+
+def test_yearly_bars_crossing_the_window_are_both_drawn(assert_js, echarts_available):
+    """Each yearly bar shows over the part of its event inside the window, also once zoomed into the middle of one.
+
+    An ECharts bar is centred on its x value, so the zoom dropped both bars, whose middles lie months outside the window,
+    and the axis was widened by a bar's width, to a year.
+    """
+    assert_js(
+        LOAD_ECHARTS
+        + """
+        const { renderFastChart } = await import("/js/fast-chart.js?yearly-bars");
+    """
+        + YEARLY_EVENTS
+        + """
+        const chart = render("yearly-bars", "bar-chart");
+        const xExtent = chart.getModel().getComponent("xAxis", 0).axis.scale.getExtent();
+        eq("the axis spans the window, not a year", xExtent, [shownWindow.start, shownWindow.end]);
+        const half = 183 * day;
+        eq("both events are drawn", shownStarts(chart, half), ["2026-01-01", "2027-01-01"]);
+        const data = chart.getModel().getSeriesByIndex(0).getData();
+        const bar = (i) => {
+            const el = data.getItemGraphicEl(i);
+            return el ? [Math.round(el.shape.x), Math.round(el.shape.x + el.shape.width)] : null;
+        };
+        // 366 days from the start of 2026 is the 2nd of January 2027.
+        const [left, right, firstEnd, newYear] = [shownWindow.start, shownWindow.end, first + 366 * day, second].map((t) => Math.round(xPixel(chart, t)));
+        eq("the first bar runs from the window's start to the end of its event", bar(0), [left, firstEnd]);
+        eq("the second bar runs from the new year to the window's end", bar(1), [newYear, right]);
+
+        await zoomTo(chart, Date.parse("2026-12-29T00:00:00Z"), Date.parse("2026-12-30T00:00:00Z"));
+        eq("zoomed into the middle of the first event, it is still drawn", shownStarts(chart, half), ["2026-01-01"]);
+        """
+    )
+
+
+def test_a_step_line_keeps_an_event_starting_before_the_window(
+    assert_js, echarts_available
+):
+    """A step line starts at the window's edge with the event running across it, also once zoomed into the middle of that event.
+
+    The zoom dropped the point the line starts from, whenever that point lies before the view,
+    so the line only began at the next event.
+    """
+    assert_js(
+        LOAD_ECHARTS
+        + """
+        const { renderFastChart } = await import("/js/fast-chart.js?yearly-line");
+    """
+        + YEARLY_EVENTS
+        + """
+        const chart = render("yearly-line", "line");
+        check("the line starts from the first event", shownStarts(chart, 0).includes("2026-01-01"), JSON.stringify(shownStarts(chart, 0)));
+        await zoomTo(chart, Date.parse("2026-12-29T00:00:00Z"), Date.parse("2026-12-30T00:00:00Z"));
+        check("zoomed into the middle of the first event, the line still crosses the view",
+              shownStarts(chart, 0).includes("2026-01-01"), JSON.stringify(shownStarts(chart, 0)));
+        // ECharts draws a line only between points it keeps, so the point ending that stretch must stay too.
+        const kept = chart.getModel().getSeriesByIndex(0).getData();
+        const xs = [...Array(kept.count()).keys()].map((i) => kept.get(kept.mapDimension("x"), i));
+        check("and it is drawn from the left edge to the right edge",
+              xs.length >= 2 && Math.min(...xs) <= Date.parse("2026-12-29T00:00:00Z") && Math.max(...xs) >= Date.parse("2026-12-30T00:00:00Z"),
+              JSON.stringify(xs.map((x) => new Date(x).toISOString())));
+        """
+    )
+
+
 def test_selected_range_from_brush_areas(assert_js):
     """A range drawn with the select tool is read from the brush, in either drawing direction."""
     assert_js("""
@@ -744,6 +862,167 @@ def test_shift_click_pins_several_annotations(assert_js):
         """)
 
 
+def test_draft_values_overlay_a_level_line_per_slot(assert_js):
+    """Neighbouring slots join with a step, and a gap between slots breaks the line."""
+    assert_js("""
+        import { buildDraftValuesSeries } from "/js/fast-chart.js";
+        const HOUR = 3600 * 1000;
+        const draft = (h, value) => ({ start: new Date(h * HOUR), end: new Date((h + 1) * HOUR), value });
+        const series = buildDraftValuesSeries([draft(0, 1), draft(1, 2), draft(3, 4)], 0);
+        eq("each slot is drawn from its start to its end, with a break before the gap", series.data, [
+            [0, 1], [HOUR, 1],
+            [HOUR, 2], [2 * HOUR, 2],
+            [3 * HOUR, null],
+            [3 * HOUR, 4], [4 * HOUR, 4],
+        ]);
+        eq("draft values have their own legend entry", series.name, "Draft values");
+        eq("and a dashed line", series.lineStyle.type, "dashed");
+        eq("a gap is not bridged", series.connectNulls, false);
+        """)
+
+
+def test_draft_value_tooltip_reads_the_slot_under_the_pointer(assert_js):
+    assert_js("""
+        import { draftValueAt } from "/js/fast-chart.js";
+        const HOUR = 3600 * 1000;
+        const drafts = [
+            { start: new Date(0), end: new Date(HOUR), value: 1 },
+            { start: new Date(HOUR), end: new Date(2 * HOUR), value: 2 },
+        ];
+        eq("inside a slot, that slot's value", draftValueAt(drafts, HOUR / 2).value, 1);
+        eq("where two slots meet, the later slot's value", draftValueAt(drafts, HOUR).value, 2);
+        eq("at the end of the last slot, its value", draftValueAt(drafts, 2 * HOUR).value, 2);
+        eq("outside the draft values, none", draftValueAt(drafts, 3 * HOUR), null);
+        """)
+
+
+def test_a_preview_overlays_the_values_to_save_and_rings_what_they_supersede(assert_js):
+    assert_js("""
+        import { buildPreviewValuesSeries, buildSupersededValuesSeries } from "/js/fast-chart.js";
+        const HOUR = 3600 * 1000;
+        const slot = (h, value) => ({ start: new Date(h * HOUR), end: new Date((h + 1) * HOUR), value });
+        const values = buildPreviewValuesSeries([slot(0, 1), slot(24, 1)], 0);
+        eq("the values to save are drawn like draft values, broken between repeats", values.data, [
+            [0, 1], [HOUR, 1], [24 * HOUR, null], [24 * HOUR, 1], [25 * HOUR, 1],
+        ]);
+        eq("as a solid line, with their own legend entry", [values.name, values.lineStyle.type], ["Values to save", undefined]);
+        const superseded = buildSupersededValuesSeries([{ start: new Date(0), end: new Date(HOUR), existing: 5, proposed: 1 }], 0);
+        eq("a superseded value is ringed at its existing value, in the middle of its slot", superseded.data, [[HOUR / 2, 5]]);
+        eq("with its own legend entry", superseded.name, "Superseded values");
+        eq("as a ring", superseded.symbol, "emptyCircle");
+        """)
+
+
+def test_the_hover_marker_goes_to_the_draft_point_nearest_the_pointer(assert_js):
+    """The index is that of the point in the draft values series, counting the null that breaks the line at a gap."""
+    assert_js("""
+        import { buildDraftValuesSeries, draftPointIndex } from "/js/fast-chart.js";
+        const HOUR = 3600 * 1000;
+        const draft = (h, value) => ({ start: new Date(h * HOUR), end: new Date((h + 1) * HOUR), value });
+        const drafts = [draft(0, 1), draft(1, 2), draft(3, 4)];
+        const data = buildDraftValuesSeries(drafts, 0).data;
+        const pointAt = (k, time) => data[draftPointIndex(drafts, drafts[k], time)];
+        eq("in the first half of a slot, its start", pointAt(0, HOUR * 0.2), [0, 1]);
+        eq("in the second half, its end", pointAt(0, HOUR * 0.8), [HOUR, 1]);
+        eq("a later slot is counted past the earlier ones", pointAt(1, HOUR * 1.8), [2 * HOUR, 2]);
+        eq("and past the null that breaks the line at a gap", pointAt(2, HOUR * 3.2), [3 * HOUR, 4]);
+        eq("also at its end", pointAt(2, HOUR * 3.9), [4 * HOUR, 4]);
+        """)
+
+
+def test_one_hover_marker_shows_while_moving_along_the_draft_values(
+    assert_js, echarts_available
+):
+    """Moving the pointer along the dashed draft values line moves its hover marker, rather than leaving a trail of markers until the pointer leaves the chart.
+
+    The draft values line has no symbols of its own, so ECharts adds one for each highlighted point, which only a downplay of that point removes.
+    """
+    assert_js(LOAD_ECHARTS + """
+        const { renderFastChart } = await import("/js/fast-chart.js?draft-hover-trail");
+        const container = document.createElement("div");
+        container.id = "draft-hover-trail";
+        container.style.cssText = "width: 1000px; height: 500px;";
+        document.body.appendChild(container);
+        const start = Date.parse("2026-01-01T00:00:00Z");
+        const hour = 3600000;
+        const rows = [0, 1, 2, 3, 4, 5, 6, 7].map((i) => ({
+            event_start: start + i * hour, event_value: 10, belief_horizon: 0,
+            sensor: {id: 1, name: "Power", unit: "kW", event_resolution: hour},
+            source: {id: 1, name: "Meter"},
+        }));
+        const draftValues = [1, 2, 3, 4, 5, 6].map((h) => ({start: new Date(start + h * hour), end: new Date(start + (h + 1) * hour), value: 50}));
+        renderFastChart(container.id, rows, {
+            chartType: "line", groupSpec: [{title: "One", sensorIds: [1]}], timeWindow: {start, end: start + 8 * hour}, draftValues,
+            chargePointChart: CHARGE_POINT_CHART_NAMES,
+        });
+        const chart = echarts.getInstanceByDom(container);
+        const draftIndex = chart.getOption().series.findIndex((s) => s.name === "Draft values");
+        check("the chart draws the draft values", draftIndex >= 0, draftIndex);
+        const markers = () => {
+            const data = chart.getModel().getSeriesByIndex(draftIndex).getData();
+            let n = 0;
+            for (let i = 0; i < data.count(); i++) if (data.getItemGraphicEl(i)) n++;
+            return n;
+        };
+        const target = container.querySelector("canvas");
+        const rect = container.getBoundingClientRect();
+        const moveTo = async (hours) => {
+            const [x, y] = chart.convertToPixel({xAxisIndex: 0, yAxisIndex: 0}, [start + hours * hour, 50]);
+            target.dispatchEvent(new MouseEvent("mousemove", {clientX: rect.left + x, clientY: rect.top + y, bubbles: true}));
+            await new Promise((resolve) => setTimeout(resolve, 150));
+        };
+        await moveTo(1.2);
+        eq("hovering a draft value shows its marker", markers(), 1);
+        for (const hours of [1.8, 2.2, 3.2, 4.8, 5.2]) await moveTo(hours);
+        eq("moving along the line keeps one marker", markers(), 1);
+    """.replace("CHARGE_POINT_CHART_NAMES", json.dumps(CHARGE_POINT_CHART_NAMES)))
+
+
+def test_drawing_room_reaches_an_empty_plot(assert_js):
+    """The room to draw in stretches the y-axis, also on a plot without any values yet, where ECharts ignores function-valued bounds."""
+    assert_js("""
+        import { fitYAxisToDraw } from "/js/fast-chart.js";
+        const empty = { yAxis: [{ type: "value" }], series: [{ yAxisIndex: 0, data: [] }] };
+        fitYAxisToDraw(empty, 50, null);
+        eq("an empty plot gets fixed bounds from 0 up to the highest value", [empty.yAxis[0].min, empty.yAxis[0].max], [0, 50]);
+        const negative = { yAxis: [{ type: "value" }], series: [] };
+        fitYAxisToDraw(negative, null, -20);
+        eq("and from the lowest value up to 0", [negative.yAxis[0].min, negative.yAxis[0].max], [-20, 0]);
+        const both = { yAxis: [{ type: "value" }], series: [] };
+        fitYAxisToDraw(both, 30, -10);
+        eq("or between both", [both.yAxis[0].min, both.yAxis[0].max], [-10, 30]);
+        const swapped = { yAxis: [{ type: "value" }], series: [] };
+        fitYAxisToDraw(swapped, -10, 30);
+        eq("a lowest value above the highest is read the other way round", [swapped.yAxis[0].min, swapped.yAxis[0].max], [-10, 30]);
+        """)
+
+
+def test_drawing_room_stretches_a_plot_with_values(assert_js):
+    """With values, the axis follows them where they reach further, and the room to draw in where they do not."""
+    assert_js("""
+        import { fitYAxisToDraw } from "/js/fast-chart.js";
+        const withData = () => ({ yAxis: [{ type: "value" }], series: [{ yAxisIndex: 0, data: [[0, 70]] }] });
+        const up = withData();
+        fitYAxisToDraw(up, 50, null);
+        eq("the values reach higher", up.yAxis[0].max({ min: 5, max: 70 }), 70);
+        eq("they do not", up.yAxis[0].max({ min: 5, max: 10 }), 50);
+        eq("the bottom is left to the axis", up.yAxis[0].min, undefined);
+        const down = withData();
+        fitYAxisToDraw(down, null, -40);
+        eq("the room reaches lower", down.yAxis[0].min({ min: 5, max: 70 }), -40);
+        eq("the values reach lower", down.yAxis[0].min({ min: -90, max: 70 }), -90);
+        const zero = withData();
+        fitYAxisToDraw(zero, null, 10);
+        eq("an axis that includes zero keeps it", zero.yAxis[0].min({ min: 20, max: 70 }), 0);
+        const fitted = { yAxis: [{ type: "value", scale: true }], series: [{ yAxisIndex: 0, data: [[0, 70]] }] };
+        fitYAxisToDraw(fitted, null, 10);
+        eq("one fitted to the data need not", fitted.yAxis[0].min({ min: 20, max: 70 }), 10);
+        const floor = { yAxis: [{ type: "value", min: (v) => Math.min(v.min, -5) }], series: [{ yAxisIndex: 0, data: [[0, 70]] }] };
+        fitYAxisToDraw(floor, null, -2);
+        eq("its own bound still applies", floor.yAxis[0].min({ min: 20, max: 70 }), -5);
+        """)
+
+
 def test_image_exports_show_the_replay_ruler(assert_js):
     """On screen, the ruler is drawn outside the chart option, so the export has to add it back."""
     assert_js("""
@@ -795,6 +1074,7 @@ def test_replay_ruler_moves_by_itself(assert_js, echarts_available):
                 chartType,
                 groupSpec: [{title: "One", sensorIds: [1]}, {title: "Two", sensorIds: [2]}],
                 timeWindow: {start, end: start + 24 * hour},
+                chargePointChart: CHARGE_POINT_CHART_NAMES,
             };
             renderFastChart(container.id, rows, opts);
             const chart = echarts.getInstanceByDom(container);
@@ -858,6 +1138,118 @@ def test_replay_ruler_moves_by_itself(assert_js, echarts_available):
             eq("stopping replay clears the ruler", container.querySelectorAll(".replay-ruler").length, 0);
             disposeFastChart(container.id);
         }
+        container.remove();
+        """.replace("CHARGE_POINT_CHART_NAMES", json.dumps(CHARGE_POINT_CHART_NAMES)))
+
+
+def test_the_charge_point_sessions_chart_type_draws_the_sessions(assert_js):
+    """The asset page asks for the Charge Points chart by its public name (issue #2795)."""
+    assert_js("""
+        import { renderFastChart, disposeFastChart } from "/js/fast-chart.js";
+        const container = document.createElement("div");
+        container.id = "charge-point-sessions-chart";
+        container.style.width = "800px";
+        document.body.appendChild(container);
+        let option;
+        const zr = {on() {}, off() {}};
+        window.echarts = {init: () => ({
+            isDisposed: () => false, resize() {}, dispose() {},
+            setOption(value, opts) { if (opts?.notMerge) option = value; },
+            getOption: () => option,
+            getDom: () => container, getZr: () => zr,
+            getModel: () => ({getSeriesByIndex: () => null}),
+            on() {}, off() {}, dispatchAction() {},
+        })};
+        const eventStart = Date.parse("2026-09-21T10:00:00Z");
+        const sensor = (name) => ({
+            id: name === "arrival" ? 1 : 2,
+            name,
+            unit: "s",
+            asset_id: 4,
+            asset_description: "Charger 4",
+        });
+        const rows = [
+            {sensor: sensor("arrival"), event_start: eventStart, event_value: eventStart},
+            {sensor: sensor("departure"), event_start: eventStart, event_value: eventStart + 3600000},
+        ];
+        renderFastChart(container.id, rows, {
+            chartType: "charge-point-sessions", groupSpec: [], datasetName: "asset_4", isSensorPage: false,
+            chargePointChart: CHARGE_POINT_CHART_NAMES,
+        });
+        const titles = [].concat(option.title || []).map((title) => title.text);
+        check("the sessions are drawn", titles.includes("Charge Point sessions"), JSON.stringify(titles));
+        disposeFastChart(container.id);
+        container.remove();
+        """.replace("CHARGE_POINT_CHART_NAMES", json.dumps(CHARGE_POINT_CHART_NAMES)))
+
+
+def test_the_fast_chart_draws_the_built_in_chart_types_only(assert_js):
+    """The fast chart knows the built-in chart types, by their public and legacy names, and not those registered by plugins (issue #2795)."""
+    assert_js("""
+        import { fastChartDrawsChartType, publicChartTypeName } from "/js/fast-chart.js";
+        for (const chartType of [
+            "line", "default", "charge-point-sessions",
+            "bar-chart", "histogram", "daily-heatmap", "weekly-heatmap",
+            "bar_chart", "daily_heatmap", "weekly_heatmap",
+        ]) {
+            check(`the fast chart draws ${chartType}`, fastChartDrawsChartType(chartType));
+        }
+        for (const chartType of ["test-plugin-sensor-chart", "heatmap", "constructor", "chart_for_multiple_sensors", ""]) {
+            check(`the fast chart leaves ${chartType} to Vega-Lite`, !fastChartDrawsChartType(chartType));
+        }
+        eq("a legacy name maps to its public name", publicChartTypeName("daily_heatmap"), "daily-heatmap");
+        eq("a public name stays as it is", publicChartTypeName("histogram"), "histogram");
+        eq("an unknown name stays as it is", publicChartTypeName("constructor"), "constructor");
+        """)
+
+
+def test_the_sensor_chart_types_are_drawn_by_their_public_and_legacy_names(assert_js):
+    """The sensor page asks for the chart types by their public names; the legacy names still draw the same charts."""
+    assert_js("""
+        import { renderFastChart, disposeFastChart } from "/js/fast-chart.js";
+        const container = document.createElement("div");
+        container.id = "sensor-chart-types";
+        container.style.width = "800px";
+        document.body.appendChild(container);
+        let option;
+        const zr = {on() {}, off() {}};
+        window.echarts = {init: () => ({
+            isDisposed: () => false, resize() {}, dispose() {},
+            setOption(value, opts) { if (opts?.notMerge) option = value; },
+            getOption: () => option,
+            getDom: () => container, getZr: () => zr,
+            getModel: () => ({getSeriesByIndex: () => null}),
+            on() {}, off() {}, dispatchAction() {},
+        })};
+        const start = Date.parse("2026-01-05T00:00:00Z");
+        const rows = [...Array(48).keys()].map((hour) => ({
+            event_start: start + hour * 3600000, event_value: hour % 7, belief_horizon: 0,
+            sensor: {id: 1, name: "Power", unit: "kW", event_resolution: 3600},
+            source: {id: 1, name: "Meter", type: "other"},
+        }));
+        const draw = (chartType) => {
+            option = undefined;
+            renderFastChart(container.id, rows, {
+                chartType, isSensorPage: true,
+                groupSpec: [{title: "Power", sensorIds: [1]}],
+                timeWindow: {start, end: start + 2 * 86400000},
+            });
+            return JSON.stringify(option);
+        };
+        const seriesTypes = () => [...new Set([].concat(option.series || []).map((s) => s.type))];
+        draw("bar-chart");
+        check("bar-chart draws bars", seriesTypes().includes("bar"), JSON.stringify(seriesTypes()));
+        draw("daily-heatmap");
+        check("daily-heatmap draws a heatmap", seriesTypes().includes("heatmap"), JSON.stringify(seriesTypes()));
+        draw("weekly-heatmap");
+        check("weekly-heatmap draws a heatmap", seriesTypes().includes("heatmap"), JSON.stringify(seriesTypes()));
+        check("the daily and weekly heatmaps differ", draw("daily-heatmap") !== draw("weekly-heatmap"));
+        draw("histogram");
+        check("histogram draws binned bars", seriesTypes().includes("bar") && !seriesTypes().includes("line"), JSON.stringify(seriesTypes()));
+        for (const [legacy, publicName] of [["bar_chart", "bar-chart"], ["daily_heatmap", "daily-heatmap"], ["weekly_heatmap", "weekly-heatmap"]]) {
+            eq(`${legacy} draws the same chart as ${publicName}`, draw(legacy), draw(publicName));
+        }
+        disposeFastChart(container.id);
         container.remove();
         """)
 
@@ -932,6 +1324,115 @@ def test_charge_point_companion_titles_match_whatever_the_case_of_their_first_le
         """.replace("CHARGE_POINT_CHART_NAMES", json.dumps(CHARGE_POINT_CHART_NAMES)))
 
 
+def test_a_preview_takes_the_place_of_the_draft_values(assert_js):
+    """The values to save include the draft values, so during a preview the draft values are not drawn, and the legend names them once."""
+    assert_js("""
+        import { showsDraftValues } from "/js/fast-chart.js";
+        const drafts = [{ start: new Date(0), end: new Date(3600 * 1000), value: 1 }];
+        eq("draft values are drawn", showsDraftValues({ draftValues: drafts }), true);
+        eq("but not during a preview", showsDraftValues({ draftValues: drafts, previewValues: { points: drafts, superseded: [] } }), false);
+        eq("nor without any", showsDraftValues({ draftValues: [] }), false);
+        """)
+
+
+def test_the_charge_point_chart_names_passed_in_drive_the_sessions_chart(assert_js):
+    """The fast chart takes its titles and power sensor from the names it is handed, not from copies of its own."""
+    assert_js("""
+        import { renderFastChart, disposeFastChart } from "/js/fast-chart.js";
+        const names = {
+            sessionsTitle: "Renamed sessions",
+            companionTitles: ["Renamed prices", "Renamed flows"],
+            powerFlowTitle: "Renamed flows",
+            powerSensorName: "renamed power",
+        };
+        const container = document.createElement("div");
+        container.id = "renamed-sessions-chart";
+        container.style.width = "800px";
+        document.body.appendChild(container);
+        let option;
+        const zr = {on() {}, off() {}};
+        window.echarts = {init: () => ({
+            isDisposed: () => false, resize() {}, dispose() {},
+            setOption(value, opts) { if (opts?.notMerge) option = value; },
+            getOption: () => option,
+            getDom: () => container, getZr: () => zr,
+            getModel: () => ({getSeriesByIndex: () => null}),
+            on() {}, off() {}, dispatchAction() {},
+        })};
+        const eventStart = Date.parse("2026-09-21T10:00:00Z");
+        const charger = {asset_id: 4, asset_description: "Charger 4"};
+        const reading = (id, name, unit, value) => ({
+            sensor: {id, name, unit, ...charger}, source: {id: 1}, event_start: eventStart, event_value: value,
+        });
+        const rows = [
+            {sensor: {id: 1, name: "arrival", unit: "s", ...charger}, event_start: eventStart, event_value: eventStart},
+            {sensor: {id: 2, name: "departure", unit: "s", ...charger}, event_start: eventStart, event_value: eventStart + 3600000},
+            reading(10, "tariff", "EUR/MWh", 50),
+            reading(11, "renamed power", "kW", 3),
+            reading(12, "charge points power", "kW", 4),
+            reading(13, "price", "EUR/MWh", 60),
+        ];
+        renderFastChart(container.id, rows, {
+            chartType: "charge-point-sessions",
+            groupSpec: [
+                {title: "Renamed prices", sensorIds: [10]},
+                {title: "Renamed flows", sensorIds: [11, 12]},
+                {title: "Prices", sensorIds: [13]},
+            ],
+            datasetName: "asset_4", isSensorPage: false, chargePointChart: names,
+        });
+        const titles = [].concat(option.title || []).map((title) => title.text);
+        eq("the graphs are titled by the names passed in", JSON.stringify(titles),
+           JSON.stringify(["Renamed sessions", "Renamed prices", "Renamed flows"]));
+        const seriesNames = option.series.map((series) => series.name);
+        check("the power flows show the power sensor named", seriesNames.some((name) => String(name).includes("renamed power")),
+              JSON.stringify(seriesNames));
+        check("and no other power sensor", !seriesNames.some((name) => String(name).includes("charge points power")),
+              JSON.stringify(seriesNames));
+        disposeFastChart(container.id);
+        container.remove();
+        """)
+
+
+@pytest.mark.parametrize("chart_type", ["line", "charge-point-sessions"])
+def test_an_asset_chart_without_the_charge_point_chart_names_fails_loudly(
+    assert_js, chart_type
+):
+    """Without the names, the fast chart cannot tell the asset's graphs apart, and should say so rather than draw the wrong graphs."""
+    assert_js("""
+        import { renderFastChart, disposeFastChart } from "/js/fast-chart.js";
+        const container = document.createElement("div");
+        container.id = "nameless-chart";
+        container.style.width = "800px";
+        document.body.appendChild(container);
+        let option;
+        const zr = {on() {}, off() {}};
+        window.echarts = {init: () => ({
+            isDisposed: () => false, resize() {}, dispose() {},
+            setOption(value, opts) { if (opts?.notMerge) option = value; },
+            getOption: () => option,
+            getDom: () => container, getZr: () => zr,
+            getModel: () => ({getSeriesByIndex: () => null}),
+            on() {}, off() {}, dispatchAction() {},
+        })};
+        const eventStart = Date.parse("2026-09-21T10:00:00Z");
+        const rows = [{
+            sensor: {id: 1, name: "arrival", unit: "s", asset_id: 4, asset_description: "Charger 4"},
+            event_start: eventStart, event_value: eventStart,
+        }];
+        let error = null;
+        try {
+            renderFastChart(container.id, rows, {chartType: "CHART_TYPE", groupSpec: [], datasetName: "asset_4", isSensorPage: false});
+        } catch (e) {
+            error = e;
+        }
+        check("the chart refuses to render", error !== null);
+        check("and names what is missing", String(error).includes("chargePointChart"), String(error));
+        disposeFastChart(container.id);
+        container.remove();
+        """.replace("CHART_TYPE", chart_type))
+
+
 def test_a_re_render_takes_one_pass_where_it_can(assert_js, echarts_available):
     """A re-render settles its gridlines, rounded corners and button colours in the render itself,
     rather than in extra passes over the rendered chart, each about as costly as the render,
@@ -950,7 +1451,7 @@ def test_a_re_render_takes_one_pass_where_it_can(assert_js, echarts_available):
             sensor: {id: 1, name: "Power", unit: "kW", event_resolution: hour},
             source: {id: 1, name: "Meter"},
         }));
-        const opts = {chartType: "line", groupSpec: [{title: "One", sensorIds: [1]}], timeWindow: {start, end: start + 48 * hour}};
+        const opts = {chartType: "line", groupSpec: [{title: "One", sensorIds: [1]}], timeWindow: {start, end: start + 48 * hour}, chargePointChart: CHARGE_POINT_CHART_NAMES};
         renderFastChart(container.id, rows([0, 5, 10, 5, 0, 5, 10]), opts);
         const chart = echarts.getInstanceByDom(container);
         let passes = 0;
@@ -990,4 +1491,4 @@ def test_a_re_render_takes_one_pass_where_it_can(assert_js, echarts_available):
         const panning = drawn();
         eq("in Pan mode, a re-render lights the Pan button", [panning.zoomButton, panning.panButton], ["#666", "#4e91fc"]);
         check("with the marquee off", panning.marquee !== "emphasis", panning.marquee);
-        """)
+        """.replace("CHARGE_POINT_CHART_NAMES", json.dumps(CHARGE_POINT_CHART_NAMES)))

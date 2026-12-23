@@ -165,7 +165,11 @@ class PandasReporter(Reporter):
                     1,
                     from_unit=sensor.unit,
                     to_unit=unit,
-                    event_resolution=sensor.event_resolution,
+                    event_resolution=(
+                        bdf.event_resolution
+                        if not bdf.empty
+                        else sensor.event_resolution
+                    ),
                 )
             if droplevels:
                 # dropping belief_time, source and cumulative_probability columns
@@ -366,7 +370,7 @@ class PandasReporter(Reporter):
 
         All data exchange is made through the dictionary `self.data`. The superclass Reporter already fetches BeliefsDataFrames of
         the sensors and saves them in the self.data dictionary fields  `sensor_<sensor_id>`. In case you need to perform complex operations on dataframes, you can
-        split the operations in several steps and saving the intermediate results using the parameters `df_input` and `df_output` for the
+        split the operations in several steps and saving the intermediate results using the fields `df-input` and `df-output` for the
         input and output dataframes, respectively.
 
         Example:

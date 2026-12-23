@@ -257,9 +257,21 @@ Specifying a frequency and resolution is redundant for POST requests that contai
 
 When POSTing data, FlexMeasures checks this inferred resolution against the required resolution of the sensors that are posted to.
 If these can't be matched through upsampling or downsampling, an error will occur.
-Off-clock event starts for non-instantaneous sensors are floored to the sensor's resolution by default.
-The sensor attribute ``floor_datetimes_to_resolution`` can be set to ``false`` to keep incoming datetimes unchanged.
-This flooring behaviour is distinct from the existing ``frequency`` sensor attribute, which rounds incoming instantaneous measurements to a configured Pandas frequency.
+
+.. _cell_method:
+
+Values are first converted to the sensor's unit, and then resampled, depending on how each value relates to its interval.
+The sensor attribute ``cell-method`` says so. Its values are the method names for the time axis of the CF Conventions (the NetCDF Climate and Forecast metadata conventions), section `7.3 Cell Methods <https://cfconventions.org/Data/cf-conventions/cf-conventions-1.11/cf-conventions.html#cell-methods>`_, which lists all method names in `Appendix E <https://cfconventions.org/Data/cf-conventions/cf-conventions-1.11/cf-conventions.html#appendix-cell-methods>`_ (CF writes them as ``time: sum``, ``time: mean`` and so on):
+
+- ``sum``: a change over the interval, such as a meter's consumption per quarter-hour in kWh (or m³), a ramp in kW, a price change in EUR/MWh or a temperature change in °C. Split when upsampled (4 kWh posted for an hour is 1 kWh in each quarter-hour) and summed when downsampled (1 kWh in each quarter-hour is 4 kWh in the hour).
+- ``mean`` (the default): a level, such as state-of-charge targets in kWh or a price in EUR/MWh, or a flow, such as power in kW or a gas flow in m³/h. Repeated when upsampled and averaged when downsampled.
+- ``maximum`` and ``minimum``: bounds over the interval, such as the highest wind gust in m/s or the lowest temperature in °C. Repeated when upsampled, as bounds for each shorter interval (an hourly maximum bounds each quarter-hour, but is not that quarter-hour's own maximum), and the maximum or minimum when downsampled.
+- ``point``: an instant, such as a temperature reading in °C. Repeated when upsampled (interpolating between instants may be offered later), and the last value in each interval when downsampled. That is the value of the last shorter interval (for an hour of quarter-hourly values, the quarter-hour starting at :45, as events are labelled by their start), not a reading at the end of the hour.
+
+Values in a power unit (such as kW) posted to a sensor in an energy unit (such as kWh) are a change over each interval: each is converted over the posted resolution, and then split or summed (4 kW posted per quarter-hour to an hourly sensor is 4 kWh in the hour).
+That is refused for a sensor whose values are not changes over the interval (such as a state of charge in kWh, ``cell-method: mean``).
+Values in an energy unit (such as kWh) posted to a sensor in a power unit (such as kW) are converted over the posted resolution before they are repeated (4 kWh in an hour is 4 kW in each quarter-hour).
+An unknown value of ``cell-method`` is refused when data is posted to the sensor.
 
 GET requests (such as */sensors/data*) return data with a frequency either equal to the resolution that the sensor is configured for (for non-instantaneous sensors), or a default frequency befitting (in our opinion) the requested time interval.
 A "resolution" may be specified explicitly to obtain the data in downsampled form, which can be very beneficial for download speed.
