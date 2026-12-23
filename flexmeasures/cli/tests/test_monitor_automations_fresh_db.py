@@ -1010,6 +1010,39 @@ def test_jobs_that_no_worker_started_are_reported_once_with_their_queue(
     assert outbox == []
 
 
+def test_a_run_reported_as_not_started_is_reported_again_if_it_fails_once_a_worker_took_it(
+    app, fresh_db, forecast_automation, freeze_server_now
+):
+    """A run reported because no worker started its jobs, whose jobs a worker takes later, and which then fails, is reported again, for that failure."""
+    run_automations(app)
+    run = fresh_db.session.scalars(select(AutomationRun)).one()
+    freeze_server_now(DUE_AT + timedelta(minutes=30))
+    result, outbox = monitor(app)
+    assert result.exit_code == 0, result.output
+    assert "jobs not started: 1" in outbox[0].body
+
+    # A worker is back, and the wrap-up job fails, as one of the cycle jobs it reports on is gone.
+    freeze_server_now(DUE_AT + timedelta(minutes=40))
+    queue = app.queues["forecasting"]
+    wrap_up = next(i for i in run.job_intents if i.kind == "forecast-wrap-up")
+    cycle = next(i for i in run.job_intents if i.kind == "forecast-cycle")
+    queue.fetch_job(cycle.rq_job_id).delete()
+    perform_job(app, wrap_up)
+    fresh_db.session.refresh(run)
+    assert run.execution_state == "failed"
+
+    freeze_server_now(DUE_AT + timedelta(minutes=41))
+    result, outbox = monitor(app)
+    assert result.exit_code == 0, result.output
+    assert len(outbox) == 1
+    assert "failed once (execution failed: 1)" in outbox[0].body
+    assert "no worker took the jobs" not in outbox[0].body
+
+    result, outbox = monitor(app)
+    assert result.exit_code == 0, result.output
+    assert outbox == []
+
+
 def test_a_job_that_started_before_its_run_recorded_it_counts_as_started(
     app, fresh_db, forecast_automation, freeze_server_now
 ):
