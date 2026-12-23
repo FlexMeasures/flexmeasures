@@ -243,26 +243,34 @@ def test_a_reporter_set_up_from_its_forecaster_source_saves_under_the_types_its_
 
 
 def _tariff_config(**config) -> dict:
-    """A tariff of known prices filled with forecasts, with VAT, marking the events that have no known price as derived from forecasts."""
+    """A tariff of known prices filled with forecasts, with VAT, marking the events that have no known price as derived from forecasts.
+
+    This is the example in the reporting docs (see `pandas_reporter_source_types`).
+    """
     return {
-        "required-input": [{"name": "known_price"}, {"name": "price_forecast"}],
-        "required-output": [{"name": "tariff", "source-type-from": "is_forecast"}],
+        "required-input": [{"name": "known-price"}, {"name": "price-forecast"}],
+        "required-output": [{"name": "tariff", "source-type-from": "is-forecast"}],
         "transformations": [
             {
-                "df-input": "known_price",
+                "df-input": "known-price",
                 "df-output": "tariff",
                 "method": "combine_first",
-                "args": ["@price_forecast"],
+                "args": ["@price-forecast"],
             },
-            {"df-input": "tariff", "df-output": "tariff", "method": "mul", "args": [2]},
+            {
+                "df-input": "tariff",
+                "df-output": "tariff",
+                "method": "multiply",
+                "args": [1.21],
+            },
             # the known prices only cover the events that have one, so they are reindexed like the tariff first
             {
-                "df-input": "known_price",
-                "df-output": "is_forecast",
+                "df-input": "known-price",
+                "df-output": "is-forecast",
                 "method": "reindex_like",
                 "args": ["@tariff"],
             },
-            {"df-input": "is_forecast", "df-output": "is_forecast", "method": "isna"},
+            {"df-input": "is-forecast", "df-output": "is-forecast", "method": "isna"},
         ],
         "droplevels": True,
         **config,
@@ -276,12 +284,12 @@ def _tariff_parameters(price_sensors: dict) -> dict:
         end=END.isoformat(),
         input=[
             {
-                "name": "known_price",
+                "name": "known-price",
                 "sensor": price_sensors["price"].id,
                 "source-types": ["market", "user"],
             },
             {
-                "name": "price_forecast",
+                "name": "price-forecast",
                 "sensor": price_sensors["price"].id,
                 "source-types": ["forecaster"],
             },
@@ -308,7 +316,9 @@ def test_a_tariff_saves_its_events_with_a_known_price_as_a_report_and_the_others
     assert (types.iloc[:24] == "reporter").all()
     assert (types.iloc[24:] == "forecaster").all()
     # known prices where there are any, and forecasts for the rest
-    assert list(result["event_value"].iloc[[0, 23, 24, 47]]) == [0, 46, 248, 294]
+    assert list(result["event_value"].iloc[[0, 23, 24, 47]]) == pytest.approx(
+        [0, 23 * 1.21, 124 * 1.21, 147 * 1.21]
+    )
 
     sources = {source.type: source for source in result.lineage.sources}
     assert sources["forecaster"].label.startswith("forecast by")
@@ -436,7 +446,7 @@ def test_a_marker_has_to_say_something_about_every_event(price_sensors):
     config["transformations"] = [
         step for step in config["transformations"] if step["method"] != "reindex_like"
     ]
-    config["transformations"][-1]["df-input"] = "known_price"
+    config["transformations"][-1]["df-input"] = "known-price"
     reporter = PandasReporter(config=config)
     with pytest.raises(ValueError, match="says nothing about 24 of its 48 events"):
         reporter.compute(parameters=_tariff_parameters(price_sensors))
