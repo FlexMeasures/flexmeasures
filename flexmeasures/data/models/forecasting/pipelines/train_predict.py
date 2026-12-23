@@ -20,9 +20,16 @@ from flask import current_app
 from flexmeasures.data import db
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.forecasting import Forecaster
+from flexmeasures.data.models.forecasting.custom_models import (
+    DEFAULT_MODEL,
+    get_model_class,
+)
 from flexmeasures.data.models.forecasting.pipelines.base import BasePipeline
 from flexmeasures.data.models.forecasting.pipelines.predict import PredictPipeline
-from flexmeasures.data.models.forecasting.pipelines.train import TrainPipeline
+from flexmeasures.data.models.forecasting.pipelines.train import (
+    TrainPipeline,
+    model_file_name,
+)
 from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.schemas.forecasting.pipeline import (
     ForecasterParametersSchema,
@@ -373,6 +380,10 @@ class TrainPredictPipeline(Forecaster):
         """
         # A target known only up to some time before the predictions start (e.g. day-ahead prices before their auction)
         # is forecast from its last known value, so that no stretch of it is made up for training or for the model's lags (#3013).
+        # A model that reads missing values itself (e.g. one a plugin registers) gets the target's gaps as NaN.
+        fill_target_gaps = not get_model_class(
+            self._config.get("model", DEFAULT_MODEL)
+        ).reads_missing_values
         requested_predict_start = predict_start
         lead = self._target_lead(train_start, predict_start)
         if lead:
@@ -402,6 +413,8 @@ class TrainPredictPipeline(Forecaster):
             missing_threshold=self._config.get("missing_threshold"),
             annotation_regressors=self._config.get("annotation_regressors", []),
             model_params=self._config.get("model_params"),
+            model=self._config.get("model", DEFAULT_MODEL),
+            fill_target_gaps=fill_target_gaps,
         )
         logging.info(f"Training cycle from {train_start} to {train_end} started ...")
         train_start_time = time.time()
@@ -418,7 +431,11 @@ class TrainPredictPipeline(Forecaster):
             model_path=(
                 os.path.join(
                     self._parameters["model_save_dir"],
-                    f"sensor_{self._parameters['sensor'].id}-cycle_{counter}-lgbm.pkl",
+                    model_file_name(
+                        self._parameters["sensor"].id,
+                        counter,
+                        self._config.get("model", DEFAULT_MODEL),
+                    ),
                 )
                 if self._parameters["model_save_dir"] is not None
                 else None
@@ -448,6 +465,7 @@ class TrainPredictPipeline(Forecaster):
             data_source=self.forecast_source(),
             missing_threshold=self._config.get("missing_threshold"),
             annotation_regressors=self._config.get("annotation_regressors", []),
+            fill_target_gaps=fill_target_gaps,
             post_processing_config={
                 "lower": self._config.get("lower"),
                 "upper": self._config.get("upper"),

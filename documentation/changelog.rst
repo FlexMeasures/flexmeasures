@@ -19,6 +19,7 @@ Infrastructure / Support
 -------------------------
 * Five API tests that passed only after an earlier test had created the user they log in as now set up that user themselves, so each of them also passes when run on its own [see `PR #3079 <https://www.github.com/FlexMeasures/flexmeasures/pull/3079>`_]
 * A pre-commit hook (also run in CI) catches database migrations with more than one head, such as after merging two branches that each added a migration, and names the ``flexmeasures db merge`` command that joins them [see `PR #3078 <https://www.github.com/FlexMeasures/flexmeasures/pull/3078>`_]
+* The forecaster config's ``model`` field now chooses the model to forecast with, and plugins can add their own models with ``register_model``, including models that read gaps in the data themselves, such as pretrained time-series models [see `PR #3092 <https://www.github.com/FlexMeasures/flexmeasures/pull/3092>`_]
 
 Bugfixes
 -----------
