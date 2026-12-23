@@ -84,6 +84,8 @@ class Reporter(DataGenerator):
 
         :param check_output_resolution: If True, checks each output for whether the event_resolution
                                         matches that of the sensor it is supposed to be recorded on.
+                                        If False, each output takes the event_resolution of its sensor,
+                                        so that its belief times are recorded as computed.
         :param as_job:                  If True, queue a reporting job instead of computing immediately.
         :returns:                       A dictionary with ``job_id`` and ``n_jobs`` when queued,
                                         otherwise the computed report results.
@@ -101,6 +103,11 @@ class Reporter(DataGenerator):
             assert not check_output_resolution or (
                 result["sensor"].event_resolution == result["data"].event_resolution
             ), f"The resolution of the results ({result['data'].event_resolution}) should match that of the output sensor ({result['sensor'].event_resolution}, ID {result['sensor'].id})."
+            # Without the check, the results are recorded as events of the output sensor.
+            # Their belief horizons are saved from this resolution and read back with the sensor's,
+            # so keeping another one here would move each belief time by the difference.
+            if isinstance(result["data"], tb.BeliefsDataFrame):
+                result["data"].event_resolution = result["sensor"].event_resolution
 
         return results
 
