@@ -283,7 +283,7 @@ class DataGenerator:
     def source_type(self) -> str | None:
         """The type of data source this data generator saves its data under.
 
-        It is the kind of data generator it is, unless the data it computes says otherwise (see `AggregatorReporter.source_type`).
+        It is the kind of data generator it is, unless the data it computes says otherwise (see `Reporter.source_type`).
         `get_data_source_info` answers for the class, so the source of a data generator at work takes its type from here.
         """
         return self.__data_generator_base__
@@ -600,7 +600,7 @@ class DataSource(db.Model, tb.BeliefSourceDBMixin):
             )
         generator_class = current_app.data_generators[self.type].get(self.model)
         if generator_class is None:
-            # A data generator can save under a source of another type than its own kind (see `AggregatorReporter.source_type`),
+            # A data generator can save under a source of another type than its own kind (see `Reporter.source_type`),
             # so it is looked for among the other kinds of data generator, too.
             generator_types = [
                 generator_type

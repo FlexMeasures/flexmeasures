@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import Any
 
 import timely_beliefs as tb
@@ -58,6 +59,34 @@ class Reporter(DataGenerator):
 
     _parameters_schema = ReporterParametersSchema()
     _config_schema = ReporterConfigSchema()
+
+    #: The source type the events being labelled are saved under, if not the reporter's own (see `_saving_as`).
+    _event_source_type: str | None = None
+
+    #: The source types a report takes over from its inputs, ranked from the claim that weighs most to the one that weighs least.
+    #: A forecaster predicts and a scheduler prescribes, while a reporter only derives, so a report makes the claim of its inputs.
+    #: Any other type, such as a user's or a script's, counts as a measurement, which the reporter's own type stands for.
+    INHERITED_SOURCE_TYPES = ("forecaster", "scheduler")
+
+    @property
+    def source_type(self) -> str | None:
+        """The type of source the events being labelled are saved under, which a reporter may take from its inputs, and otherwise 'reporter'."""
+        return self._event_source_type or super().source_type
+
+    @contextmanager
+    def _saving_as(self, source_type: str):
+        """Let `data_source` be this report's source of the given type, and give back the source it was before afterwards.
+
+        A reporter set up again from a source of another type keeps that source as its own, so a cached source of another type is set aside, too.
+        """
+        previous = (self._event_source_type, self._data_source)
+        self._event_source_type = source_type
+        if self._data_source is not None and self._data_source.type != source_type:
+            self._data_source = None
+        try:
+            yield
+        finally:
+            self._event_source_type, self._data_source = previous
 
     @property
     def input_sensors(self) -> list:
