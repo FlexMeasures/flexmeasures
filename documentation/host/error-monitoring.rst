@@ -40,6 +40,7 @@ Monitoring automations
 -----------------------
 
 The CLI task ``flexmeasures monitor automations`` emails a digest of the automation runs that failed since its last check, with repeated failures collapsed per automation.
+It also reports the runs whose jobs no worker started, and the automations whose runs were not dispatched, which tells you that ``flexmeasures jobs run-automations`` is not running.
 Run it from cron, for instance every hour; see :ref:`monitoring_automations` for what it reports.
 
 .. code-block:: bash
