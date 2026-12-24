@@ -41,6 +41,7 @@ class TrainPipeline(BasePipeline):
         event_ends_before: datetime | None = None,
         save_belief_time: datetime | None = None,
         beliefs_before: datetime | None = None,
+        regressors_known_until: datetime | None = None,
         probabilistic: bool = False,
         ensure_positive: bool = False,
         missing_threshold: float = 1.0,
@@ -62,6 +63,7 @@ class TrainPipeline(BasePipeline):
         :param event_starts_after: Only consider events starting after this time.
         :param event_ends_before: Only consider events ending before this time.
         :param forecast_frequency: Frequency of the forecast in hours.
+        :param regressors_known_until: Up to when the first viewpoint may read beliefs about its regressors. Defaults to where its target's history ends.
         :param probabilistic: Whether to use a probabilistic model.
         :param ensure_positive: Whether to ensure that predictions are positive.
         :param missing_threshold: Max fraction of missing data allowed before failure. Missing data under the threshold will be filled with our interpolation methods.
@@ -91,6 +93,7 @@ class TrainPipeline(BasePipeline):
             event_ends_before=event_ends_before,
             save_belief_time=save_belief_time,
             beliefs_before=beliefs_before,
+            regressors_known_until=regressors_known_until,
             forecast_frequency=forecast_frequency,
             missing_threshold=missing_threshold,
             annotation_regressors=annotation_regressors,

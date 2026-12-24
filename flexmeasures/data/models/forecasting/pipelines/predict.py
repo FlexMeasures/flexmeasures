@@ -42,6 +42,7 @@ class PredictPipeline(BasePipeline):
         event_ends_before: datetime | None = None,
         save_belief_time: datetime | None = None,
         beliefs_before: datetime | None = None,
+        regressors_known_until: datetime | None = None,
         predict_start: datetime | None = None,
         predict_end: datetime | None = None,
         data_source: Source = None,
@@ -71,6 +72,7 @@ class PredictPipeline(BasePipeline):
         :param predict_end: Only save events ending before this time.
         :param forecast_frequency: Create a forecast every Nth interval.
         :param data_source: Data source to attribute the forecasts to.
+        :param regressors_known_until: Up to when the first viewpoint may read beliefs about its regressors. Defaults to where its target's history ends.
         :param probabilistic: Whether to use a probabilistic model.
         :param sensor_to_save: Sensor to which the predictions will be attributed.
         :param missing_threshold: Max fraction of missing data allowed before failure. Missing data under the threshold will be filled with our interpolation methods.
@@ -93,6 +95,7 @@ class PredictPipeline(BasePipeline):
             missing_threshold=missing_threshold,
             save_belief_time=save_belief_time,
             beliefs_before=beliefs_before,
+            regressors_known_until=regressors_known_until,
             annotation_regressors=annotation_regressors,
             fill_target_gaps=fill_target_gaps,
         )

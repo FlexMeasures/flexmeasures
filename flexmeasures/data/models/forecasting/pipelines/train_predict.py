@@ -380,6 +380,7 @@ class TrainPredictPipeline(Forecaster):
         """
         # A target known only up to some time before the predictions start (e.g. day-ahead prices before their auction)
         # is forecast from its last known value, so that no stretch of it is made up for training or for the model's lags (#3013).
+        # The regressors are still read as known at the requested start, so a meter that reports late does not cost us the latest weather forecast.
         # A model that reads missing values itself (e.g. one a plugin registers) gets the target's gaps as NaN.
         fill_target_gaps = not get_model_class(
             self._config.get("model", DEFAULT_MODEL)
@@ -408,6 +409,7 @@ class TrainPredictPipeline(Forecaster):
             event_ends_before=train_end,
             save_belief_time=self._parameters["save_belief_time"],
             beliefs_before=self._parameters.get("beliefs_before"),
+            regressors_known_until=requested_predict_start,
             probabilistic=self._parameters["probabilistic"],
             ensure_positive=self._config["ensure_positive"],
             missing_threshold=self._config.get("missing_threshold"),
@@ -459,6 +461,7 @@ class TrainPredictPipeline(Forecaster):
             event_ends_before=predict_end,  # ignore any beliefs about events beyond the end of the predict period
             save_belief_time=self._parameters["save_belief_time"],
             beliefs_before=self._parameters.get("beliefs_before"),
+            regressors_known_until=requested_predict_start,
             predict_start=predict_start,
             predict_end=predict_end,
             sensor_to_save=self._parameters["sensor_to_save"],

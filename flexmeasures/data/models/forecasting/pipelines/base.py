@@ -246,6 +246,7 @@ class BasePipeline:
         event_ends_before: datetime | None = None,
         save_belief_time: datetime | None = None,
         beliefs_before: datetime | None = None,
+        regressors_known_until: datetime | None = None,
         predict_start: datetime | None = None,
         predict_end: datetime | None = None,
         missing_threshold: float = 1.0,
@@ -268,6 +269,9 @@ class BasePipeline:
         self.beliefs_before = (
             beliefs_before  # restrict input data to beliefs recorded before this time
         )
+        # Up to when the first viewpoint may read beliefs about its regressors, which defaults to where its target's history ends.
+        # The two differ if the target lags behind, as a meter that reports late does.
+        self.regressors_known_until = regressors_known_until
         self.target_sensor = target_sensor
         self.target = f"{target_sensor.name} (ID: {target_sensor.id})_target"
         self.future_regressors = [
@@ -866,6 +870,10 @@ class BasePipeline:
                 ).tz_localize(None)
                 first_belief_time = pd.to_datetime(
                     self.event_ends_before, utc=True
+                ).tz_localize(None)
+            if self.regressors_known_until:
+                first_belief_time = pd.to_datetime(
+                    self.regressors_known_until, utc=True
                 ).tz_localize(None)
 
             # The forecast window ends at target_end + max_forecast_horizon (+ 1 resolution).
