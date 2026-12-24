@@ -51,7 +51,7 @@ from flexmeasures.data.services.automations import (
     record_automation_job_failed_without_running,
     record_outcome_on_automation_run,
 )
-from flexmeasures.data.models.time_series import Sensor, TimedBelief
+from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.models.generic_assets import GenericAsset as Asset
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.schemas.scheduling import MultiSensorFlexModelSchema
@@ -1446,17 +1446,16 @@ def make_schedule(  # noqa: C901
 
         sign = _resolve_schedule_output_sign(result, asset_or_sensor)
 
-        ts_value_schedule = [
-            TimedBelief(
-                event_start=dt,
-                belief_time=belief_time,
-                event_value=sign * value,
-                sensor=result["sensor"],
-                source=data_source,
-            )
-            for dt, value in result["data"].items()
-        ]  # For consumption schedules, positive values denote consumption. For the db, consumption is negative
-        bdf = tb.BeliefsDataFrame(ts_value_schedule)
+        # For consumption schedules, positive values denote consumption. For the db, consumption is negative.
+        # The beliefs are built from the schedule as a whole, so that pandas works out the belief horizons, in absolute time.
+        # One TimedBelief per value works them out on the wall clock where the schedule is indexed in a region's timezone,
+        # which recorded belief times an hour off for the events on the other side of a DST transition.
+        bdf = tb.BeliefsDataFrame(
+            (sign * result["data"]).rename("event_value").rename_axis("event_start"),
+            belief_time=belief_time,
+            sensor=result["sensor"],
+            source=data_source,
+        )
 
         # Set the correct event resolution
         if resolution is not None and bdf.event_resolution != timedelta(0):
