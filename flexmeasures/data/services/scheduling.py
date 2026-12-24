@@ -1380,15 +1380,7 @@ def make_schedule(  # noqa: C901
                 "resolution": duration_isoformat(pd.to_timedelta(df.index.freq)),
                 "unit": result.get("unit", "MW"),
                 "retrigger-on-band-exit": result.get("retrigger_on_band_exit", True),
-                "react": df["react"].tolist(),
                 "reference": df["reference"].tolist(),
-                "band": [
-                    [
-                        [float(side) for side in power_range]
-                        for power_range in power_ranges
-                    ]
-                    for power_ranges in df["band"]
-                ],
                 # The response curve per slot, as [deviation, setpoint] pairs, or None where the device does not react.
                 "curve": (
                     [

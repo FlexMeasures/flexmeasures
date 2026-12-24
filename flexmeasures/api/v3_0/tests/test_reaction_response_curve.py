@@ -1,4 +1,4 @@
-"""Serving a reaction curve, in the served unit and sign, with the deprecated fields derived from it."""
+"""Serving a reaction curve, in the served unit and sign."""
 
 from datetime import timedelta
 
@@ -35,9 +35,7 @@ def _meta(curves, references=None, resolution="PT15M"):
         "start": START.isoformat(),
         "resolution": resolution,
         "unit": "MW",
-        "react": [1] * len(curves),
         "reference": references or [-0.0075] * len(curves),
-        "band": [[[0.0, 0.0]]] * len(curves),
         "curve": curves,
     }
 
@@ -63,7 +61,7 @@ def test_curve_is_served_as_pairs_in_kw_with_ascending_deviations(sign):
     expected = [[sign * 1000 * d, sign * 1000 * s] for d, s in CHARGER_CURVE]
     if sign < 0:
         expected = expected[::-1]
-    assert set(reaction) == {"reference", "curve", "react", "band"}
+    assert set(reaction) == {"reference", "curve"}
     assert reaction["curve"] == [pytest.approx(point) for point in expected]
     deviations = [d for d, _ in reaction["curve"]]
     assert deviations == sorted(deviations)
@@ -82,7 +80,6 @@ def test_a_jump_at_zero_deviation_is_served_under_either_sign(sign):
     reaction = _serve(
         _meta([jump_at_zero], references=[0.007]), [sign * 3.0], sign=sign
     )[0]
-    assert reaction["react"] == 1
     assert len(reaction["curve"]) == 2
     assert evaluate_curve(reaction["curve"], 0.0, plan=sign * 3.0) == pytest.approx(
         sign * 3.0
@@ -92,32 +89,8 @@ def test_a_jump_at_zero_deviation_is_served_under_either_sign(sign):
     assert evaluate_curve(reaction["curve"], sign * -1.0) == pytest.approx(sign * 3.0)
 
 
-def test_deprecated_fields_are_derived_from_the_curve():
-    """The band is every setpoint the curve reaches, react is 1 where it moves; no headroom is served."""
-    reaction = _serve(_meta([CHARGER_CURVE]), [0.0])[0]
-    assert reaction["react"] == 1
-    assert reaction["band"] == [
-        [0.0, 0.0],
-        pytest.approx([1.4, 7.4]),
-        pytest.approx([9.0, 11.0]),
-    ]
-    assert "headroom" not in reaction
-
-
-@pytest.mark.parametrize("sign", [1, -1])
-def test_deprecated_fields_of_a_flat_stored_curve(sign):
-    """A curve stored flat (one setpoint for every deviation, as where nothing makes moving pay) is served with react 0 and a one-point band at that setpoint.
-
-    Clients of the release candidates, which follow react and band, then keep the device at its plan.
-    """
-    flat = [[-0.005, 0.003], [0.005, 0.003]]
-    reaction = _serve(_meta([flat]), [sign * 3.0], sign=sign)[0]
-    assert reaction["react"] == 0
-    assert reaction["band"] == [pytest.approx([sign * 3.0, sign * 3.0])]
-
-
-def test_deprecated_fields_are_served_but_not_documented():
-    """``react`` and ``band`` are still served for clients of the release candidates, but the published specs document only the curve (they go before v1.2.0)."""
+def test_the_deprecated_react_and_band_are_neither_served_nor_documented():
+    """The ``react`` and ``band`` of the release candidates were due for removal before v1.2.0: a reaction object holds only the curve and its reference."""
     import json
     from importlib.resources import files
 
@@ -132,11 +105,22 @@ def test_deprecated_fields_are_served_but_not_documented():
     assert "curve" in documented
     assert "react" not in documented
     assert "band" not in documented
-    assert "react" in _serve(_meta([CHARGER_CURVE]), [0.0])[0]
+    flat = [[-0.005, 0.003], [0.005, 0.003]]
+    for curve in (CHARGER_CURVE, flat, None):
+        assert set(_serve(_meta([curve]), [0.0])[0]) == {"reference", "curve"}
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+def test_a_flat_stored_curve_is_served_flat_at_the_plan(sign):
+    """A curve stored flat (one setpoint for every deviation, as where nothing makes moving pay) keeps the device at its plan, whatever the deviation."""
+    flat = [[-0.005, 0.003], [0.005, 0.003]]
+    reaction = _serve(_meta([flat]), [sign * 3.0], sign=sign)[0]
+    for deviation in (-10.0, 0.0, 10.0):
+        assert evaluate_curve(reaction["curve"], deviation) == pytest.approx(sign * 3.0)
 
 
 def test_a_curve_beyond_react_band_and_headroom_is_served_as_is():
-    """A slope that changes within the band is served point by point; the derived band still covers it."""
+    """A slope that changes within the reach of the curve is served point by point."""
     reaction = _serve(
         _meta([BATTERY_CURVE], references=[0.012]),
         [0.0],
@@ -146,15 +130,12 @@ def test_a_curve_beyond_react_band_and_headroom_is_served_as_is():
     ]
     assert evaluate_curve(reaction["curve"], -3.0) == pytest.approx(2.5)
     assert evaluate_curve(reaction["curve"], -1.5) == pytest.approx(1.0)
-    assert reaction["band"] == [pytest.approx([-5.0, 3.0])]
 
 
 def test_a_slot_without_a_curve_gets_a_flat_curve_at_the_served_value():
-    """Where the device does not react, the curve is flat at the plan, and react is 0."""
+    """Where the device does not react, the curve is flat at the plan."""
     reaction = _serve(_meta([None]), [3.2])[0]
     assert reaction["curve"] == [[0.0, 3.2]]
-    assert reaction["react"] == 0
-    assert reaction["band"] == [[3.2, 3.2]]
 
 
 def test_coarser_sensor_gets_the_curve_only_where_the_sub_slots_agree():
@@ -169,7 +150,6 @@ def test_coarser_sensor_gets_the_curve_only_where_the_sub_slots_agree():
     assert served[0]["curve"][0] == pytest.approx([-13.5, 11.0])
     assert served[0]["reference"] == pytest.approx(-7.5)
     assert served[1]["curve"] == [[0.0, 0.0]]
-    assert served[1]["react"] == 0
     assert served[1]["reference"] == pytest.approx((-7.5 - 7.5 - 6.5) / 3)
 
 
@@ -178,14 +158,6 @@ def test_rounded_plan_is_snapped_onto_the_curve():
     curve = [[-0.002, 0.0030000004], [0.002, 0.0030000004]]
     reaction = _serve(_meta([curve]), [3.0])[0]
     assert evaluate_curve(reaction["curve"], 0.0) == 3.0
-
-
-def test_legacy_rules_without_a_curve_are_served_as_before():
-    """Rules stored before the curve existed keep their react and band, as the release candidates served them."""
-    meta = _meta([CHARGER_CURVE])
-    del meta["curve"]
-    reaction = _serve(meta, [0.0])[0]
-    assert set(reaction) == {"reference", "react", "band"}
 
 
 @pytest.mark.parametrize("sign", [1, -1])

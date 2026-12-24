@@ -33,6 +33,14 @@ Bugfixes
 * The audit log no longer says a change to an organisation or an automation was made "via API" when it may have been made in the UI, which makes its changes through the API, too; it now says "via the API or UI" [see `PR #3024 <https://www.github.com/FlexMeasures/flexmeasures/pull/3024>`_]
 
 
+v1.2.2 | January xx, 2027
+============================
+
+Infrastructure / Support
+-------------------------
+* Schedules with reaction rules no longer serve the undocumented ``react`` and ``band`` of the v1.2.0 release candidates: each reaction object holds the ``reference`` and ``curve`` (and any ``groups``), from which clients can derive both [see `PR #3097 <https://www.github.com/FlexMeasures/flexmeasures/pull/3097>`_]
+
+
 v1.2.1 | December 21, 2026
 ============================
 
