@@ -13,6 +13,7 @@ from rq.job import Job, JobStatus
 from flexmeasures import Sensor
 from flexmeasures.api.v3_0.tests.utils import message_for_trigger_schedule
 from flexmeasures.data.models.planning.tests.utils import check_constraints
+from flexmeasures.data.models.planning.utils import evaluate_curve
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.models.time_series import TimedBelief
 from flexmeasures.utils.job_utils import work_on_rq
@@ -1381,10 +1382,10 @@ def test_reaction_on_a_sensor_coarser_than_the_scheduling_resolution(
     keep_scheduling_queue_empty,
     requesting_user,
 ):
-    """A 5-minute schedule served on a 15-minute sensor keeps every value within its band.
+    """A 5-minute schedule served on a 15-minute sensor keeps every value on its curve.
 
     The 5-minute resolution is set by a 5-minute device;
-    every served value lies within its band, and the slots whose sub-slots agree keep their reaction.
+    every served curve gives the served value at zero deviation, and the slots whose sub-slots agree keep their reaction.
 
     A site with 6 kW of surplus sun all day and a feed-in price below the import price holds its connection at zero
     by charging a 15-minute battery, which reacts; a second, 5-minute battery is full and idles.
@@ -1486,9 +1487,11 @@ def test_reaction_on_a_sensor_coarser_than_the_scheduling_resolution(
         ).json
     assert len(schedule["reaction"]) == len(schedule["values"]) == 24
     for value, reaction in zip(schedule["values"], schedule["reaction"]):
-        assert any(
-            lower - 1e-6 <= value <= upper + 1e-6 for lower, upper in reaction["band"]
+        assert set(reaction) == {"reference", "curve"}, reaction
+        assert evaluate_curve(reaction["curve"], 0.0, plan=value) == pytest.approx(
+            value, abs=1e-6
         ), (value, reaction)
     assert any(
-        reaction["react"] == 1 for reaction in schedule["reaction"]
+        len({setpoint for _, setpoint in reaction["curve"]}) > 1
+        for reaction in schedule["reaction"]
     ), "agreeing slots keep their reaction"
