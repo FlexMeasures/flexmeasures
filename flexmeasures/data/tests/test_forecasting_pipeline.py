@@ -3999,3 +3999,50 @@ def test_a_model_a_plugin_registers_can_read_gaps_as_missing(
         "Expected the model that reads missing values to get the 6-hour gap as NaN, "
         "and any other model to get it filled."
     )
+
+
+@pytest.mark.parametrize(
+    "fill_target_gaps, expected_tail",
+    [(False, [104.0, np.nan, np.nan]), (True, [102.0, 103.0, 104.0])],
+)
+def test_a_past_regressor_is_not_extended_for_a_model_that_reads_gaps(
+    fill_target_gaps, expected_tail
+):
+    """A past regressor that ends 2 hours before the predictions has those hours missing for a model that reads missing values, and is delayed for any other model.
+
+    Either way, a gap within its history is interpolated.
+    """
+    target_sensor, load = (
+        type(
+            "SensorStub",
+            (),
+            {"name": name, "id": i, "event_resolution": timedelta(hours=1)},
+        )()
+        for i, name in enumerate(("target", "load"), start=1)
+    )
+    pipeline = BasePipeline(
+        target_sensor=target_sensor,
+        future_regressors=[],
+        past_regressors=[load],
+        n_steps_to_predict=1,
+        max_forecast_horizon=1,
+        forecast_frequency=1,
+        event_starts_after=datetime(2025, 1, 8, 0),
+        event_ends_before=datetime(2025, 1, 8, 7),
+        fill_target_gaps=fill_target_gaps,
+    )
+    (load_column,) = pipeline.past_regressors
+    df = pd.DataFrame(
+        {
+            "event_start": pd.date_range("2025-01-08T00:00:00", periods=7, freq="h"),
+            "belief_time": pd.Timestamp("2025-01-08T07:00:00"),
+            pipeline.target: np.arange(7.0),
+            load_column: [100.0, 101.0, np.nan, 103.0, 104.0, np.nan, np.nan],
+        }
+    )
+
+    past_covariates, _, _, _ = pipeline.split_data_all_beliefs(df)
+
+    values = past_covariates[0].values()[:, 0]
+    np.testing.assert_array_equal(values[-3:], expected_tail)
+    assert not np.isnan(values[:-2]).any()

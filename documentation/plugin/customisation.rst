@@ -129,6 +129,31 @@ which ``flexmeasures.data.services.forecasting`` sees to.
 What each of these methods returns is described in its docstring.
 
 
+.. _plugin_forecasting_models:
+
+Adding your own forecasting model
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+If you only want another model than LightGBM, you can keep the built-in ``TrainPredictPipeline``, with its regressors, training periods and automations, and register your model from your plugin's ``__init__.py``:
+
+.. code-block:: python
+
+    from flexmeasures.data.models.forecasting.custom_models import register_model
+
+    register_model("MyModel", "my_plugin.models:MyModel")
+
+The model is named by its import path, so its dependencies are only imported when a forecast uses it.
+A forecaster config then chooses it with ``{"model": "MyModel"}``. A config that names a model nobody registered is refused.
+
+Your class inherits from ``flexmeasures.data.models.forecasting.custom_models.base_model.BaseModel``:
+
+- ``_setup`` prepares the model. If you fill ``self.models`` with one Darts model per forecast horizon, the inherited ``fit`` and ``predict`` use them. Otherwise, override both; ``predict`` returns a Darts ``TimeSeries`` with the next ``self.max_forecast_horizon`` values, with samples if ``self.probabilistic`` is set.
+- ``from_pipeline`` creates the model from the pipeline's arguments. By default, it passes the config's ``model-params`` to ``__init__`` as keyword arguments. Override it if your model needs anything else, such as the sensor's resolution.
+- Set ``reads_missing_values = True`` if your model handles gaps itself. It then gets gaps in the history of the sensor being forecast as NaN, rather than interpolated.
+
+.. note:: The API only accepts the ``model-params`` that tune LightGBM. Set those of your own model through the CLI, or give them defaults in your class.
+
+
 Deploying your plugin via Docker
 ----------------------------------
 
