@@ -1,7 +1,6 @@
 from marshmallow import (
     Schema,
     fields,
-    post_dump,
     ValidationError,
     validates_schema,
     validate,
@@ -22,7 +21,7 @@ from timely_beliefs import BeliefsDataFrame, BeliefsSeries
 from pandas.core.resample import Resampler
 from pandas.core.groupby.grouper import Grouper
 
-# Whether a PandasReporter saves its report under a source of the type its inputs give it, if its config does not say.
+# Whether a PandasReporter saves its report under a source of the type its inputs give it, if its parameters do not say.
 # Off in v1.3, and announced to be on by default from v1.4.
 DERIVE_SOURCE_TYPE_DEFAULT = False
 
@@ -408,21 +407,6 @@ class PandasReporterConfigSchema(SupportsLegacyFieldAliases, ReporterConfigSchem
 
     droplevels = fields.Bool(required=False, load_default=False)
 
-    #: Save the report under a source of the type its inputs give it, rather than always under a reporter-type source (see `PandasReporter`).
-    #: Left out, it takes `DERIVE_SOURCE_TYPE_DEFAULT`.
-    derive_source_type = fields.Bool(required=False, data_key="derive-source-type")
-
-    @post_dump
-    def drop_the_default_derive_source_type(self, data: dict, **kwargs) -> dict:
-        """Leave out a `derive-source-type` that says what the default says anyway, as it says nothing new.
-
-        A reporter's config is part of its source's attributes, so a config with the default spelled out dumps as though it said nothing,
-        and keeps the source (and its hash) that the same config without it has, as existing configs do.
-        """
-        if data.get("derive-source-type") == DERIVE_SOURCE_TYPE_DEFAULT:
-            del data["derive-source-type"]
-        return data
-
     @validates_schema
     def validate_chaining(self, data, **kwargs):
         """
@@ -484,6 +468,12 @@ class PandasReporterParametersSchema(ReporterParametersSchema):
     use_latest_version_only = fields.Bool(
         required=False, data_key="use-latest-version-only"
     )
+
+    #: Save the report under a source of the type its inputs give it, rather than always under a reporter-type source (see `PandasReporter`).
+    #: Left out, it takes `DERIVE_SOURCE_TYPE_DEFAULT`.
+    #: This is a parameter rather than part of the config, as a source is looked up by the hash of its config:
+    #: switching it for an existing report then takes effect, and keeps the report's sources.
+    derive_source_type = fields.Bool(required=False, data_key="derive-source-type")
 
     legacy_field_aliases = {
         **ReporterParametersSchema.legacy_field_aliases,

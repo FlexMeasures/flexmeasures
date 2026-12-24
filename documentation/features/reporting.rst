@@ -304,10 +304,10 @@ the forecasting CLI, API and automations don't accept it.
 Example: a retail tariff from known prices, filled with forecasts
 --------------------------------------------------------------------
 
-The ``PandasReporter`` saves its report under a ``reporter``-type source, whatever it read, unless its configuration says otherwise.
-It can say so in two ways.
+The ``PandasReporter`` saves its report under a ``reporter``-type source, whatever it read, unless it is told otherwise.
+There are two ways to do so.
 
-**Per report.** With ``"derive-source-type": true``, the type follows the inputs, as for the ``AggregatorReporter``, but for the report as a whole:
+**Per report.** With ``"derive-source-type": true`` in the report's parameters, the type follows the inputs, as for the ``AggregatorReporter``, but for the report as a whole:
 
 - if any input read beliefs from a ``forecaster``-type source, the report is a forecast, saved under a ``forecaster``-type source;
 - otherwise, if any input read beliefs from a ``scheduler``-type source, it is a schedule, saved under a ``scheduler``-type source;
@@ -321,16 +321,17 @@ an input asking for forecasts in a period that has none does not make the report
    ``derive-source-type`` is off by default in FlexMeasures v1.3, and will be on by default from v1.4.
    A report computed from forecasts then starts being saved under a ``forecaster``-type source,
    so flex-contexts and sensor references filtering on ``"source-types": ["reporter"]`` would stop finding it.
-   To keep a report under its ``reporter``-type source, set ``"derive-source-type": false`` in its configuration.
-   In v1.3, leaving the flag out, or setting it to ``false``, keeps the report's source as it was,
-   while turning it on starts the sources the report is saved under from then on, and the earlier reports stay under the old source.
+   To keep a report under its ``reporter``-type source, set ``"derive-source-type": false`` in its parameters.
+   The flag is a parameter, not part of the reporter's configuration, so switching it does not change which reporter computed the report:
+   reports saved under a ``reporter``-type source stay under the same source as before,
+   those derived from forecasts or schedules are saved under a source of that type with the same configuration, and earlier reports stay where they are.
 
 **Per event.** A report that combines firm and forecast inputs per event is a forecast only where it took a forecast.
 Take a retail tariff, which fills the gaps in the known day-ahead prices with price forecasts, so that one sensor holds the best tariff available for every hour:
 tomorrow's tariff comes from known prices, and the days after from forecasts.
 The forecasts are read for all of these days, so judging by what was read would make all of it a forecast.
 Which events took a forecast can't be told in general, as transformations can shift, resample and mask their data,
-so the configuration says it, with a boolean frame of its own, named in the output's ``source-type-from``:
+so the reporter's configuration says it, with a boolean frame of its own, named in the output's ``source-type-from``:
 
 .. code-block:: json
 

@@ -73,7 +73,7 @@ def check_transformation_argument(value: Any) -> None:
 class PandasReporter(Reporter):
     """This reporter applies a series of pandas methods on the beliefs it reads, and saves the frames they result in.
 
-    A report is saved under a reporter-type source, unless its config says to take the type from its inputs, with `derive-source-type`:
+    A report is saved under a reporter-type source, unless its parameters say to take the type from its inputs, with `derive-source-type`:
     then any input read from a forecaster-type source makes the whole report a forecast, saved under a forecaster-type source,
     otherwise any input read from a scheduler-type source makes it a schedule, and otherwise it is a report (see `INHERITED_SOURCE_TYPES`).
     That is judged by the sources of the beliefs actually read, whatever the transformations make of them,
@@ -235,7 +235,9 @@ class PandasReporter(Reporter):
         # apply pandas transformations to the dataframes in `self.data`
         self._apply_transformations()
 
-        report_source_type = self._report_source_type()
+        report_source_type = self._report_source_type(
+            kwargs.get("derive_source_type", DERIVE_SOURCE_TYPE_DEFAULT)
+        )
         with self._saving_as(report_source_type):
             return [
                 self._output_result(
@@ -247,9 +249,9 @@ class PandasReporter(Reporter):
                 for output_description in output
             ]
 
-    def _report_source_type(self) -> str:
-        """Tell the type of source the report is saved under, as a whole: its inputs' if its config says to derive it, and otherwise the reporter's own."""
-        if self._config.get("derive_source_type", DERIVE_SOURCE_TYPE_DEFAULT):
+    def _report_source_type(self, derive_source_type: bool) -> str:
+        """Tell the type of source the report is saved under, as a whole: its inputs' if it is to be derived, and otherwise the reporter's own."""
+        if derive_source_type:
             return self._inherited_source_type(self._loaded_source_types or set())
         return self.__data_generator_base__
 

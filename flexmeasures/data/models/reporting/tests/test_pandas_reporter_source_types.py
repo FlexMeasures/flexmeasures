@@ -6,6 +6,7 @@ from datetime import timedelta
 
 import pandas as pd
 import pytest
+from marshmallow import ValidationError
 
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
@@ -78,7 +79,7 @@ def price_sensors(db, app):
     )
 
 
-def _combining_config(**config) -> dict:
+def _combining_config() -> dict:
     """A config filling the gaps in one price frame with another, as a tariff fills known prices with forecasts."""
     return {
         "required-input": [{"name": "first"}, {"name": "second"}],
@@ -92,7 +93,6 @@ def _combining_config(**config) -> dict:
             },
         ],
         "droplevels": True,
-        **config,
     }
 
 
@@ -104,8 +104,18 @@ def _source_types_of(result: pd.DataFrame) -> pd.Series:
     )
 
 
-def _compute(reporter: PandasReporter, price_sensors: dict, first: dict, second: dict):
-    """Compute the combining report from two inputs on the price sensor, each narrowed down by its own filters."""
+def _compute(
+    reporter: PandasReporter,
+    price_sensors: dict,
+    first: dict,
+    second: dict,
+    derive: bool | None = None,
+):
+    """Compute the combining report from two inputs on the price sensor, each narrowed down by its own filters.
+
+    :param derive: The `derive-source-type` parameter, left out if None.
+    """
+    flag = {} if derive is None else {"derive_source_type": derive}
     return reporter.compute(
         start=START,
         end=END,
@@ -115,6 +125,7 @@ def _compute(reporter: PandasReporter, price_sensors: dict, first: dict, second:
         ],
         output=[dict(name="combined", sensor=price_sensors["tariff"])],
         belief_horizon=timedelta(0),
+        **flag,
     )[0]["data"]
 
 
@@ -136,80 +147,97 @@ def test_derive_source_type_saves_a_report_under_the_type_its_inputs_give(
     price_sensors, first, second, derived_type
 ):
     """With `derive-source-type`, a report read from forecasts is a forecast, otherwise one read from schedules is a schedule, and otherwise it is a report."""
-    reporter = PandasReporter(config=_combining_config(**{"derive-source-type": True}))
+    reporter = PandasReporter(config=_combining_config())
     result = _compute(
         reporter,
         price_sensors,
         dict(source_types=first),
         dict(source_types=second),
+        derive=True,
     )
 
     assert not result.empty
     assert set(_source_types_of(result)) == {derived_type}
     source = result.lineage.sources[0]
     assert source.model == "PandasReporter"
-    assert source.attributes["data_generator"]["config"]["derive-source-type"] is True
     # the reporter's own source is still a reporter-type source, once the report is done
     assert reporter.data_source.type == "reporter"
 
 
-@pytest.mark.parametrize("config", [{}, {"derive-source-type": False}])
+@pytest.mark.parametrize("derive", [None, False])
 def test_a_report_read_from_forecasts_is_saved_as_a_report_by_default(
-    price_sensors, config
+    price_sensors, derive
 ):
     """Without `derive-source-type` (off by default in v1.3), a report keeps its reporter-type source, whatever it read."""
     result = _compute(
-        PandasReporter(config=_combining_config(**config)),
+        PandasReporter(config=_combining_config()),
         price_sensors,
         dict(source_types=["market"]),
         dict(source_types=["forecaster"]),
+        derive=derive,
     )
     assert set(_source_types_of(result)) == {"reporter"}
 
 
 def test_an_input_that_read_no_forecast_has_no_say_in_the_type(price_sensors):
     """The type is judged by the sources of the beliefs read, not by the filters: an input filtering on a forecaster that has no data reads no forecast."""
-    reporter = PandasReporter(config=_combining_config(**{"derive-source-type": True}))
+    reporter = PandasReporter(config=_combining_config())
     result = _compute(
         reporter,
         price_sensors,
         dict(source_types=["market"]),
         dict(source=price_sensors["idle_forecaster"]),
+        derive=True,
     )
     assert len(result) == 24
     assert set(_source_types_of(result)) == {"reporter"}
 
 
-def test_derive_source_type_left_at_its_default_keeps_the_source(price_sensors, db):
-    """Spelling out the default says nothing new, so the config dumps as though it said nothing, and keeps the source (and its hash) of the config without it."""
-    without = PandasReporter(config=_combining_config())
-    spelled_out = PandasReporter(
-        config=_combining_config(**{"derive-source-type": False})
-    )
-    derived = PandasReporter(config=_combining_config(**{"derive-source-type": True}))
+def test_switching_derive_source_type_for_an_existing_report_takes_effect(
+    price_sensors, db
+):
+    """The flag is a parameter, so switching it takes effect on a report whose source is on record already, and does not start another reporter-type source.
 
-    stored = without.data_source.attributes["data_generator"]["config"]
-    assert "derive-source-type" not in stored
-    assert spelled_out.data_source.attributes["data_generator"]["config"] == stored
-    assert spelled_out.data_source == without.data_source
-    # turning it on is another config, with sources of its own
-    assert derived.data_source != without.data_source
-    assert (
-        derived.data_source.attributes["data_generator"]["config"]["derive-source-type"]
-        is True
-    )
+    Were it part of the config but left out of its hash, the source on record would be found with the flag it was first saved with.
+    """
+    inputs = (dict(source_types=["market"]), dict(source_types=["forecaster"]))
+    source = PandasReporter(config=_combining_config()).data_source
+    db.session.flush()
+
+    sources = {}
+    for derive, expected_type in [
+        (None, "reporter"),
+        (True, "forecaster"),
+        (False, "reporter"),
+    ]:
+        reporter = source.data_generator
+        reporter._parameters = None  # as report jobs do
+        result = _compute(reporter, price_sensors, *inputs, derive=derive)
+        assert set(_source_types_of(result)) == {expected_type}
+        (sources[derive],) = result.lineage.sources
+
+    assert sources[None] == sources[False] == source
+    assert sources[True].attributes == source.attributes
+    assert sources[True].attributes_hash == source.attributes_hash
+    assert "derive-source-type" not in source.attributes["data_generator"]["config"]
+
+
+def test_derive_source_type_is_refused_in_the_config():
+    """The config does not take the flag, so that it can't be set where switching it would change which source a report has."""
+    with pytest.raises(ValidationError, match="derive-source-type"):
+        PandasReporter(config={**_combining_config(), "derive-source-type": True})
 
 
 def test_a_reporter_set_up_from_its_forecaster_source_saves_under_the_types_its_inputs_give(
     price_sensors, db
 ):
     """A reporter set up again from the forecaster-type source of an earlier report saves under the types its inputs give then, not under that source's type."""
-    config = _combining_config(**{"derive-source-type": True})
     forecast = _compute(
-        PandasReporter(config=config),
+        PandasReporter(config=_combining_config()),
         price_sensors,
         dict(source_types=["market"]),
         dict(source_types=["forecaster"]),
+        derive=True,
     )
     forecaster_source = forecast.lineage.sources[0]
     assert forecaster_source.type == "forecaster"
@@ -225,6 +253,7 @@ def test_a_reporter_set_up_from_its_forecaster_source_saves_under_the_types_its_
         price_sensors,
         dict(source_types=["market"]),
         dict(source_types=["forecaster"]),
+        derive=True,
     )
     assert set(again.lineage.sources) == {forecaster_source}
 
@@ -234,6 +263,7 @@ def test_a_reporter_set_up_from_its_forecaster_source_saves_under_the_types_its_
         price_sensors,
         dict(source_types=["market"]),
         dict(source_types=["market"]),
+        derive=True,
     )
     (reporter_source,) = report.lineage.sources
     assert reporter_source.type == "reporter"
@@ -242,7 +272,7 @@ def test_a_reporter_set_up_from_its_forecaster_source_saves_under_the_types_its_
     assert reporter.data_source is forecaster_source
 
 
-def _tariff_config(**config) -> dict:
+def _tariff_config() -> dict:
     """A tariff of known prices filled with forecasts, with VAT, marking the events that have no known price as derived from forecasts.
 
     This is the example in the reporting docs (see `pandas_reporter_source_types`).
@@ -273,11 +303,10 @@ def _tariff_config(**config) -> dict:
             {"df-input": "is-forecast", "df-output": "is-forecast", "method": "isna"},
         ],
         "droplevels": True,
-        **config,
     }
 
 
-def _tariff_parameters(price_sensors: dict) -> dict:
+def _tariff_parameters(price_sensors: dict, **parameters) -> dict:
     """Read the known prices from the market, and the price forecasts from forecasters."""
     return dict(
         start=START.isoformat(),
@@ -296,6 +325,7 @@ def _tariff_parameters(price_sensors: dict) -> dict:
         ],
         output=[{"name": "tariff", "sensor": price_sensors["tariff"].id}],
         **{"belief-horizon": "PT0H"},
+        **parameters,
     )
 
 
@@ -307,9 +337,10 @@ def test_a_tariff_saves_its_events_with_a_known_price_as_a_report_and_the_others
 
     This needs no flag, and overrides the type the whole report would get from `derive-source-type`, which would make all of it a forecast.
     """
-    config = {} if derive is None else {"derive-source-type": derive}
-    reporter = PandasReporter(config=_tariff_config(**config))
-    result = reporter.compute(parameters=_tariff_parameters(price_sensors))[0]["data"]
+    flag = {} if derive is None else {"derive-source-type": derive}
+    reporter = PandasReporter(config=_tariff_config())
+    parameters = _tariff_parameters(price_sensors, **flag)
+    result = reporter.compute(parameters=parameters)[0]["data"]
 
     types = _source_types_of(result)
     assert len(types) == 48
@@ -376,10 +407,10 @@ def test_a_tariff_report_job_saves_each_event_under_its_own_source(
     )
     db.session.add(tariff)
     db.session.commit()
-    parameters = _tariff_parameters(price_sensors)
+    parameters = _tariff_parameters(price_sensors, **{"derive-source-type": True})
     parameters["output"] = [{"name": "tariff", "sensor": tariff.id}]
 
-    reporter = PandasReporter(config=_tariff_config(**{"derive-source-type": True}))
+    reporter = PandasReporter(config=_tariff_config())
     reporter.compute(parameters=parameters, as_job=True)
     job = app.queues["reporting"].jobs[0]
     run_report_job(**job.kwargs)
