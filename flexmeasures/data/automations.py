@@ -41,6 +41,16 @@ class AutomationHandler:
     Plugins expose instances in ``__automation_types__``.
     Generator sensor properties must enumerate every sensor read or written by the computation.
     Credentials belong in server settings, never configuration or parameters persisted by this handler.
+
+    Set ``safe_to_retry`` if a job of this type that failed can be run again without harm, also when it failed halfway,
+    which lets its automations retry failed jobs (see ``max-job-retries``).
+    A job that only fetches data and records it is safe to run again, as its results are saved all together or not at all.
+    A job that acts on the outside world, such as by sending a command to a device, may not be, so this is off by default.
+
+    Set ``safe_to_requeue`` if a run of this type can be queued again after queueing it failed,
+    which lets its automations retry that (see ``max-dispatch-attempts``).
+    The handler's own ``run`` queues the run's job under an ID derived from the run, so a second attempt queues it only if the first one did not.
+    A handler that overrides ``run`` to queue its jobs in a way of its own may queue the same work twice, so this is off by default.
     """
 
     type_id: str
@@ -48,6 +58,8 @@ class AutomationHandler:
     generator_class: type[DataGenerator] | None = None
     queue: str = "ingestion"
     result_noun: str = "result"
+    safe_to_retry: bool = False
+    safe_to_requeue: bool = False
 
     def _generator_from_source(
         self, source, check_permissions: bool, config_given: bool
@@ -248,7 +260,7 @@ class AutomationHandler:
         A durable run (see `dispatch_automation_run`) carries the parameters and the jobs its run was planned with,
         which the built-in types read to pick up where an earlier attempt at the same run stopped.
         A plugin type's run is dispatched with the parameters its run was planned with,
-        and records its one job once queued, so that the run follows how the job ends.
+        and records its one job before queueing it, so that a later attempt does not queue it again, and the run follows how the job ends.
         """
         if self.generator_class is None:
             from flexmeasures.data.services.automations import (
@@ -271,7 +283,11 @@ class AutomationHandler:
             if automation_run is not None
             else dict(automation.parameters or {})
         )
-        from flexmeasures.data.services.automations import generator_of_run
+        from flexmeasures.data.services.automations import (
+            automation_run_job_id,
+            generator_of_run,
+            queue_single_job_of_run,
+        )
 
         generator, sensors = resolve_plugin_generator(
             automation,
@@ -287,55 +303,86 @@ class AutomationHandler:
         trigger = {"origin": "automation", "automation_id": automation.id}
         if automation_run is not None:
             trigger["automation_run_id"] = automation_run.id
-        job = Job.create(
-            execute_automation_job,
-            kwargs={
-                "automation_id": automation.id,
-                "data_source_id": source_id,
-                "parameters": parameters,
-            },
-            connection=queue.connection,
-            timeout=queue._default_timeout,
-            ttl=int(
-                current_app.config.get(
-                    "FLEXMEASURES_JOB_TTL", timedelta(-1)
-                ).total_seconds()
-            ),
-            result_ttl=job_result_ttl(self.queue),
-            meta={
-                "trigger": trigger,
-                "data_source_info": {"id": source_id},
-                "asset_id": automation.asset_id,
-                "asset_or_sensor": {"class": "Asset", "id": automation.asset_id},
-            },
-        )
-        queue.enqueue_job(job)
-        current_app.job_map.add(
-            automation.asset_id,
-            job_id=job.id,
-            queue=self.queue,
-            asset_or_sensor_type="asset",
-        )
-        if automation_run is not None:
-            from flexmeasures.data.services.automations import (
-                record_automation_run_jobs,
+        logical_job_key = "job"
+
+        def queue_job() -> dict:
+            job = Job.create(
+                execute_automation_job,
+                id=(
+                    automation_run_job_id(automation_run.id, logical_job_key)
+                    if automation_run is not None
+                    else None
+                ),
+                kwargs={
+                    "automation_id": automation.id,
+                    "data_source_id": source_id,
+                    "parameters": parameters,
+                },
+                connection=queue.connection,
+                timeout=queue._default_timeout,
+                ttl=int(
+                    current_app.config.get(
+                        "FLEXMEASURES_JOB_TTL", timedelta(-1)
+                    ).total_seconds()
+                ),
+                result_ttl=job_result_ttl(self.queue),
+                meta={
+                    "trigger": trigger,
+                    "data_source_info": {"id": source_id},
+                    "asset_id": automation.asset_id,
+                    "asset_or_sensor": {"class": "Asset", "id": automation.asset_id},
+                },
+            )
+            queue.enqueue_job(job)
+            index_job(job.id)
+            return {"job_id": job.id, "n_jobs": 1}
+
+        def index_job(job_id: str) -> None:
+            current_app.job_map.add(
+                automation.asset_id,
+                job_id=job_id,
+                queue=self.queue,
+                asset_or_sensor_type="asset",
             )
 
-            record_automation_run_jobs(automation_run.id, [("job", self.type_id, job)])
-        return {"job_id": job.id, "n_jobs": 1}
+        if automation_run is None:
+            return queue_job()
+        return queue_single_job_of_run(
+            automation_run,
+            queue_job,
+            logical_job_key=logical_job_key,
+            kind=self.type_id,
+            queue=self.queue,
+            index_job=index_job,
+        )
 
 
 def initialize_automation_handlers(app):
     """Install built-in handlers in this application's registry."""
     app.automation_handlers = {
         "forecasting": AutomationHandler(
-            "forecasting", "Forecasts", queue="forecasting", result_noun="forecast"
+            "forecasting",
+            "Forecasts",
+            queue="forecasting",
+            result_noun="forecast",
+            safe_to_retry=True,
+            safe_to_requeue=True,
         ),
         "scheduling": AutomationHandler(
-            "scheduling", "Schedules", queue="scheduling", result_noun="schedule"
+            "scheduling",
+            "Schedules",
+            queue="scheduling",
+            result_noun="schedule",
+            safe_to_retry=True,
+            safe_to_requeue=True,
         ),
         "reporting": AutomationHandler(
-            "reporting", "Reports", queue="reporting", result_noun="report"
+            "reporting",
+            "Reports",
+            queue="reporting",
+            result_noun="report",
+            safe_to_retry=True,
+            safe_to_requeue=True,
         ),
     }
 

@@ -61,5 +61,9 @@ __automation_types__ = [
         generator_class=MockIngestionGenerator,
         queue="ingestion",
         result_noun="measurement",
+        # Fetching the same measurements twice does no harm, so a failed job may be run again.
+        safe_to_retry=True,
+        # This handler leaves queueing to FlexMeasures, so a run that failed to be queued may be queued again.
+        safe_to_requeue=True,
     )
 ]

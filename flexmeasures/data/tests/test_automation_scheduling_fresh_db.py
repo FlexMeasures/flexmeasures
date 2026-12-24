@@ -223,6 +223,64 @@ def test_stale_unfinished_runs_are_skipped(
         assert run.dispatch_completed_at is None
 
 
+def test_a_run_whose_job_is_in_redis_is_not_skipped(
+    fresh_db, automation_factory, clean_redis
+):
+    """A runner that queued a run's job but stopped before recording that leaves the job in Redis, so the run is not skipped, as the job will run.
+
+    Skipping it would release whatever waits for the run, before the job delivers.
+    """
+    from rq.job import Job
+
+    from flexmeasures.data.services.automations import (
+        automation_run_job_id,
+        ensure_automation_run_job_intents,
+    )
+
+    automation = automation_factory(
+        name="Queued, unrecorded",
+        cronstr="0 8 * * *",
+        timezone_name="UTC",
+        cursor=datetime(2026, 1, 31, 8, 0, tzinfo=timezone.utc),
+    )
+    run = claim_due_automation_run(
+        DueAutomation(
+            automation=automation,
+            scheduled_at=datetime(2026, 2, 1, 8, 0, tzinfo=timezone.utc),
+            expected_cursor=automation.cursor,
+            expected_cronstr=automation.cronstr,
+            expected_timezone=automation.timezone,
+        )
+    ).run
+    job_id = automation_run_job_id(run.id, "job")
+    ensure_automation_run_job_intents(
+        run.id,
+        [
+            {
+                "logical_job_key": "job",
+                "rq_job_id": job_id,
+                "queue": "forecasting",
+                "kind": "forecast",
+                "payload": {},
+            }
+        ],
+    )
+    queue = current_app.queues["forecasting"]
+    queue.enqueue_job(Job.create(print, id=job_id, connection=queue.connection))
+    run.claim_expires_at = datetime(2026, 2, 1, 8, 5, tzinfo=timezone.utc)
+    fresh_db.session.commit()
+    assert run.first_enqueued_at is None
+    now = datetime(2026, 2, 1, 11, 0, tzinfo=timezone.utc)
+
+    skipped = skip_stale_automation_runs(timedelta(minutes=60), now)
+
+    fresh_db.session.refresh(run)
+    assert skipped == []
+    assert run.execution_state == "pending"
+    assert run.first_enqueued_at is not None
+    assert [intent.status for intent in run.job_intents] == ["queued"]
+
+
 @pytest.mark.parametrize("critical", (False, True))
 def test_critical_automations_are_always_caught_up(
     fresh_db, automation_factory, critical

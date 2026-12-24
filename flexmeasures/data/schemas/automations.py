@@ -55,14 +55,13 @@ class RetryDelayField(DurationField):
 
 RETRY_SETTING_DESCRIPTIONS = {
     "max_dispatch_attempts": "How often a runner may try to queue the jobs of one scheduled run, the first try included,"
-    f" before giving up on it (1 to {MAX_DISPATCH_ATTEMPTS}). Null keeps the default of 5."
-    " Only forecast and schedule automations retry; for other types, leave it null.",
+    f" before giving up on it (1 to {MAX_DISPATCH_ATTEMPTS}). Null keeps the default of 5.",
     "dispatch_retry_delay": "How long to wait before trying again to queue the jobs of a run, after a try that failed, as an ISO 8601 duration of at most a day, such as PT10M."
     " Null waits longer after each try: not at all after the first, then 1, 2, 4 minutes, and so on, up to an hour.",
     "max_job_retries": "How often a failed job of a scheduled run is queued again, before the run counts as failed"
     f" (0 to {MAX_JOB_RETRIES}). Defaults to 0, which does not retry failed jobs."
     " Only failed jobs and the jobs waiting for them are queued again, and only until the automation's next run is due."
-    " Only forecast and schedule automations retry; for other types, leave it 0.",
+    " An automation of a plugin's type can only set this if the plugin declares its jobs safe to retry.",
     "job_retry_delay": "How long a failed job waits before it is queued again, as an ISO 8601 duration of at most a day, such as PT10M."
     " Null waits 1 minute.",
 }

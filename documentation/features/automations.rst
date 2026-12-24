@@ -481,12 +481,16 @@ A dispatch that keeps failing usually fails for a reason no retry fixes, such as
 and the run's record says what went wrong on each attempt.
 An automation can set both itself (see :ref:`automation_retry_settings`).
 
-A forecast run and a schedule run are both retried this way.
+The runs of the built-in automation types are retried this way, and those of a plugin's type if its plugin declares that safe (see :ref:`plugin_automation_types`).
+A plugin that queues its jobs in a way of its own, rather than leaving that to FlexMeasures, does not, as a second attempt could queue the same work twice.
+Neither are the runs of a type whose plugin is no longer installed.
 Each names its jobs after the run it belongs to, rather than letting them take a fresh identity on every dispatch,
 which is what lets a second attempt tell the jobs the first one queued from the ones it still owes:
 a schedule run that queued two of its three devices queues the third, and schedules no device twice.
 A schedule start the automation left to the run time is resolved on the first attempt and stored with the run's parameters,
 so the devices a resumed run still owes are scheduled for the same window as the devices it already queued.
+A report run and the run of a plugin's type have one job each, so a second attempt queues it only if the first one did not,
+and a report covers the window that was resolved when its job was first planned.
 
 A run also records each job it created, and how that job ended, which is what its *execution* state describes.
 This holds for every type of automation: a schedule run records its scheduling job (or, for a sequential schedule, each device job and the job wrapping them up),
@@ -508,7 +512,7 @@ Retrying failed jobs
 ^^^^^^^^^^^^^^^^^^^^
 
 A job can fail for a passing reason after it was queued, such as an API call that timed out, or a worker that restarted during a deploy.
-A forecast or schedule automation can retry such jobs, so that the work is not missing until its next run.
+An automation can retry such jobs, so that the work is not missing until its next run.
 For example, an automation that computes a schedule every hour, with ``max-job-retries`` set to 2 and ``job-retry-delay`` set to ``PT10M``,
 queues a failed scheduling job again at least 10 minutes after it failed, and once more at least 10 minutes after that, should it fail again.
 
@@ -524,8 +528,9 @@ queues a failed scheduling job again at least 10 minutes after it failed, and on
   and the runs that wait for it keep waiting, until its retries succeed, or run out.
   Only a runner queues a retry, though, so a run whose retry has been due for longer than the monitor's ``--stuck-after-minutes`` is reported as stuck, as no runner came to queue it.
   A run whose retries made up for every failure has succeeded, and each of its jobs records how often it was retried.
-- Runs on demand, and report and plugin runs, are not retried: their jobs take a fresh ID on each dispatch,
-  and running them twice may not be safe.
+- Forecast, schedule and report automations can retry their failed jobs.
+  An automation of a plugin's type can, too, if the plugin declares that running its jobs again does no harm (see :ref:`plugin_automation_types`).
+- Runs on demand are not retried.
 
 The runner (``flexmeasures jobs run-automations``) queues the retries on its tick, and a job that succeeds queues the jobs that waited for it right away.
 Several runners may tick at once: each retry is claimed in the database first, so only one of them queues it.
@@ -552,6 +557,8 @@ Each automation has four settings for this, in the API, in ``flexmeasures add au
      - growing
      - How long to wait between two tries to queue a run's jobs. By default, the wait grows after each try: none after the first, then 1, 2, 4 minutes, and so on, up to an hour.
 
+``max-dispatch-attempts`` and ``dispatch-retry-delay`` apply to a plugin's type that declares its runs safe to queue again, also when it does not declare its jobs safe to retry, as queueing a run again never queues a job twice.
+
 A delay that is set is waited before every retry, so that ``PT10M`` retries at least 10 minutes apart.
 In ``flexmeasures edit automation``, pass ``default`` to put a setting back to its default.
 
@@ -567,7 +574,7 @@ As a host, you can have FlexMeasures email you a digest of the automation runs t
     0 * * * * flexmeasures monitor automations
 
 A run is reported when its execution failed, when it has been executing for longer than six hours, or when its dispatch failed and will not be attempted again.
-A forecast run therefore counts once its five dispatch attempts are used up, and a run of any other type after its first failed attempt.
+A scheduled run therefore counts once its dispatch attempts are used up (five, unless its automation sets another number), and a run on demand after its first failed attempt.
 The six hours are set by :ref:`monitor_automations_stuck_after`, and ``--stuck-after-minutes`` overrides that setting.
 
 Each run is reported once, so if one monitoring run is missed, the next one still reports what failed in the meantime.
