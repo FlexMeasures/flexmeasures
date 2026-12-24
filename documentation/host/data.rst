@@ -335,6 +335,21 @@ Measured on 2.24 million beliefs on an SSD, with the table three times larger th
 - **Writes into compressed periods are slower**: late data took 1.2 times as long, and overwriting beliefs (upserts) 2.6 times as long. Deleting beliefs there costs a decompression, too. Pick a ``--compress-after`` beyond which data is rarely rewritten.
 - **Converting takes minutes for a large host**: 94 seconds for 2.24 million beliefs on 2 CPUs, then 14 seconds of compression.
 
+On a copy of a production database with data since 2019, the table and its indexes went from 33.5 GiB to 3.8 GiB, almost 9 times smaller.
+Of what is left, 2.5 GiB is not compressed, nearly all of it from the last two months:
+the most recent chunks stay uncompressed until all their events are older than ``--compress-after``.
+
+Look for the difference in the size of the database on disk, not in the size of a dump:
+``pg_dump`` compresses its custom format already, and leaves out the contents of indexes, so a dump stays about as large as it was.
+To see what compression saves on your database (counting only the chunks that are compressed), run:
+
+.. code-block:: sql
+
+   SELECT pg_size_pretty(before_compression_total_bytes) AS before,
+          pg_size_pretty(after_compression_total_bytes) AS after,
+          number_compressed_chunks, total_chunks
+   FROM hypertable_compression_stats('timed_belief');
+
 A hypertable without compression was slower than the plain table on every read and no smaller,
 so the command always compresses,
 and refuses to run on TimescaleDB's Apache-licensed edition (offered by some managed services), which cannot compress.
