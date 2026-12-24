@@ -148,6 +148,7 @@
             syncFullBeliefInfoToggle();
         }).catch(function (error) {
             // Handled here, so that a failure does not keep the data from being drawn.
+            if (thisRefresh !== fastChartGroupSpecRefresh) { return; }
             showToast('Could not refresh the layout of the graphs (' + error.message + '). Reload the page to see it.', 'error');
         });
         fastChartGroupSpecRefresh = thisRefresh;

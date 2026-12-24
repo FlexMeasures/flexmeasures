@@ -87,6 +87,21 @@ def test_a_failure_to_get_the_graphs_is_reported(assert_js, page_script):
         """)
 
 
+def test_a_failure_for_the_first_of_two_saves_is_not_reported(assert_js, page_script):
+    """The second save gets the subplots anew, so there is no need to reload the page."""
+    assert_js(page_script + """
+        refreshFastChartGroupSpec();
+        const firstRefresh = fastChartGroupSpecRefresh;
+        refreshFastChartGroupSpec();
+        requests[0].answer(500, {message: "Internal server error"});
+        await firstRefresh;
+        requests[1].answer(200, [{title: "Second save", sensorIds: [5]}]);
+        await fastChartGroupSpecRefresh;
+        eq("the graphs are those of the second save", fastChartGroupSpec.map((group) => group.title), ["Second save"]);
+        eq("nothing is reported", toasts, []);
+        """)
+
+
 def test_charts_wait_for_the_subplots_of_the_last_save():
     """Both a reload of the data and a newly selected date range draw only once the subplots match the last save."""
     source = (TEMPLATES / "includes/graphs.html").read_text()
