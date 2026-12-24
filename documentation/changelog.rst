@@ -31,6 +31,7 @@ Bugfixes
 * Posting sensor data with an empty or missing list of values, or with a request body that is not a JSON object, is refused with a message on what to send, rather than failing with a server error [see `PR #3073 <https://www.github.com/FlexMeasures/flexmeasures/pull/3073>`_]
 * On asset and user pages, users whose menu has no *Assets* or *Users* item, such as users without admin rights, see *My Account* highlighted, as they reach those pages through it [see `PR #3025 <https://www.github.com/FlexMeasures/flexmeasures/pull/3025>`_]
 * The audit log no longer says a change to an organisation or an automation was made "via API" when it may have been made in the UI, which makes its changes through the API, too; it now says "via the API or UI" [see `PR #3024 <https://www.github.com/FlexMeasures/flexmeasures/pull/3024>`_]
+* Forecasts use a regressor with a coarser resolution than the sensor being forecast as it was recorded, with each reading holding for the whole time it covers (such as a daily value for every quarter-hour of its day), rather than sliding from one reading to the next [see `PR #3096 <https://www.github.com/FlexMeasures/flexmeasures/pull/3096>`_]
 
 
 v1.2.1 | December 21, 2026

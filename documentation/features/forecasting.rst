@@ -205,6 +205,9 @@ If you want to take regressors into account, in addition to merely past measurem
 - future regressors : sensors that only have forecasts (e.g. weather forecasts).
 - regressors : sensors that have both historical data and forecasts (e.g. weather forecasts).
 
+A regressor may have a coarser resolution than the sensor being forecast: each of its readings then holds for the whole time it covers, so a daily value applies to every quarter-hour of its day.
+Readings of an instantaneous sensor are interpolated instead.
+
 Including regressors can significantly improve forecasting accuracy, especially when they are highly correlated with the target variable. For example, using irradiation forecasts as regressors can substantially improve solar production predictions.
 In `this weather forecast plugin <https://github.com/flexmeasures/flexmeasures-weather>`_, we enable you to collect regressor data for ``["temperature", "wind speed", "cloud cover", "irradiance"]``, at a location you select.
 
