@@ -29,6 +29,7 @@ from flexmeasures.data.schemas.charts import (
 )
 from flexmeasures.data.services.annotations import prepare_annotations_for_chart
 from flexmeasures.utils.time_utils import with_epoch_milliseconds
+from flexmeasures.ui.utils.chart_groups import chart_groups
 from flexmeasures.ui.utils.view_utils import set_session_variables
 
 
@@ -305,6 +306,22 @@ class AssetAPI(FlaskView):
         attributes = ["name", "timezone", "timerange_of_sensors_to_show"]
         return {attr: getattr(asset, attr) for attr in attributes}
 
+    @route("/<id>/chart_groups", strict_slashes=False)
+    @use_kwargs(
+        {"asset": AssetIdField(data_key="id")},
+        location="path",
+    )
+    @permission_required_for_context("read", ctx_arg_name="asset")
+    def get_chart_groups(self, id: int, asset: GenericAsset):
+        """GET from /asset/<id>/chart_groups
+
+        .. :quickref: Chart; Download the subplot structure of an asset's chart
+
+        Lists the subplots of the asset's chart, in order, each with its title, sensor IDs, sensor type and y-axis mode.
+        Fixed values from a flex-config have the same negative sensor IDs here as in the chart data.
+        """
+        return json_text_response(json.dumps(chart_groups(asset)))
+
 
 class LegacyDevSensorAPI(SensorAPI):
     """The endpoints of `SensorAPI`, also served under their former /api/dev prefix, until FlexMeasures v2 (see `flexmeasures.api.ui`)."""
@@ -312,6 +329,9 @@ class LegacyDevSensorAPI(SensorAPI):
 
 class LegacyDevAssetAPI(AssetAPI):
     """The endpoint of `AssetAPI`, also served under its former /api/dev prefix, until FlexMeasures v2 (see `flexmeasures.api.ui`)."""
+
+    # Added after the move to /api/ui, so nothing calls it under the former prefix.
+    excluded_methods = ["get_chart_groups"]
 
 
 def get_sensor_or_abort(id: int) -> Sensor:

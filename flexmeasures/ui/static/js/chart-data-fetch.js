@@ -80,3 +80,24 @@ export function fetchChartAnnotations(dataPath, { start, end, signal }) {
     signal: signal,
   }).then((response) => response.json());
 }
+
+/**
+ * Fetch the subplot structure of an asset's chart, as the server makes it from the saved sensors_to_show.
+ *
+ * Only the server can tell which sensor IDs a plot of a flex-config field stands for:
+ * that of a referenced sensor, or a negative one made up for a fixed value.
+ *
+ * @param {string} assetPath - Path of the asset among the UI-support endpoints, e.g. '/api/ui/asset/1'.
+ * @returns {Promise<Object[]>} - The subplots, in the form that groupData in fast-chart.js takes as its groupSpec.
+ */
+export async function fetchChartGroups(assetPath) {
+  const response = await fetch(assetPath + "/chart_groups", {
+    method: "GET",
+    headers: { "Content-Type": "application/json" },
+  });
+  // An error response is JSON, too, but no list of subplots.
+  if (!response.ok) {
+    throw new Error("the server answered with status " + response.status);
+  }
+  return response.json();
+}

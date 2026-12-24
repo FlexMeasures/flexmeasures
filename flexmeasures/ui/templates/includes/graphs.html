@@ -27,7 +27,7 @@
     import { subtract, computeSimulationRanges, lastNMonths, encodeUrlQuery, getOffsetBetweenTimezonesForDate, toIsoStringWithOffset } from "{{ url_for('flexmeasures_ui.static', filename='js/daterange-utils.js') }}?v={{ flexmeasures_version }}";
     import { BeliefTimeline, ReplayClock, BASE_REPLAY_RATE, DEFAULT_REPLAY_STEP_MS, REPLAY_PAUSE_GLIDE_MS, RedrawDurations, inferReplayStep, formatReplayStep, replayDataTime, stepBefore, stepFloor } from "{{ url_for('flexmeasures_ui.static', filename='js/replay-utils.js') }}?v={{ flexmeasures_version }}";
     import { checkDSTTransitions, checkSourceMasking, checkStrictYAxisRanges, checkMissingKpiDays, snapSelection, selectionStepMs } from "{{ url_for('flexmeasures_ui.static', filename='js/chart-data-utils.js') }}?v={{ flexmeasures_version }}";
-    import { fetchChartData, fetchChartAnnotations } from "{{ url_for('flexmeasures_ui.static', filename='js/chart-data-fetch.js') }}?v={{ flexmeasures_version }}";
+    import { fetchChartData, fetchChartAnnotations, fetchChartGroups } from "{{ url_for('flexmeasures_ui.static', filename='js/chart-data-fetch.js') }}?v={{ flexmeasures_version }}";
     import { restoreChartDateRange, rememberChartDateRange } from "{{ url_for('flexmeasures_ui.static', filename='js/chart-date-range.js') }}?v={{ flexmeasures_version }}";
     import { createChartDataCache, recordsInWindow } from "{{ url_for('flexmeasures_ui.static', filename='js/chart-data-cache.js') }}?v={{ flexmeasures_version }}";
     import { renderFastChart, fastChartDrawsChartType, disposeFastChart, setFastChartReplayTime, setFastChartFullBeliefInfo, getFastChartVisibleTimeRange, refreshFastChartAnnotations, setFastChartSelection, setFastChartSelectMode, setFastChartDrawMode, setFastChartDrawScale, getFastChartYAxisMax, getFastChartYAxisMin, refreshFastChartDraftValues, refreshFastChartPreview, isChargePointCompanionTitle } from "{{ url_for('flexmeasures_ui.static', filename='js/fast-chart.js') }}?v={{ flexmeasures_version }}";
@@ -89,10 +89,8 @@
     // The graph titles and sensor name the Charge Points chart goes by, as the registry of asset chart types names them.
     const chargePointChartNames = {{ charge_point_chart_names | tojson }};
     let fastChartGroupSpec = null;  // subplot structure (titles + sensor groupings), mirroring the Vega-Lite chart
-    // sensor id -> sensor type, seeded from the server-computed groupSpec, so we can
-    // rebuild the groupSpec client-side (with y-axis titles) after an in-browser
-    // sensors_to_show save without a page reload.
-    let sensorTypeById = new Map();
+    // Settles once fastChartGroupSpec matches the sensors_to_show saved last, so whoever draws newly loaded data waits for it.
+    let fastChartGroupSpecRefresh = Promise.resolve();
     // The current query window as plain epoch-ms {start, end},
     // captured so that later changes to the shared Date objects cannot move it.
     // Used as the fast chart's fixed x-axis domain (matches Vega-Lite).
@@ -114,45 +112,7 @@
     dataPath = '/api/v3_0/assets/' + {{ asset.id }};
     chartAttributesPath = '/api/ui/asset/' + {{ asset.id }};
     datasetName = 'asset_' + {{ asset.id }};
-    // Mirror the Vega-Lite chart's subplot structure (one entry per subplot, in order).
-    // Entries from validate_sensors_to_show() hold their sensors in a "plots" list (suggested graphs too).
-    fastChartGroupSpec = [
-        {% for item in asset.validate_sensors_to_show() %}
-        {% set entry = namespace(sensors=[]) %}
-        {% if item.plots is defined and item.plots %}
-        {% for plot in item.plots %}
-        {% if plot.sensors is defined and plot.sensors %}
-        {% set entry.sensors = entry.sensors + plot.sensors|list %}
-        {% elif plot.sensor is defined and plot.sensor %}
-        {% set entry.sensors = entry.sensors + [plot.sensor] %}
-        {% endif %}
-        {% endfor %}
-        {% elif item.sensors is defined and item.sensors %}
-        {% set entry.sensors = item.sensors|list %}
-        {% elif item.sensor is defined and item.sensor %}
-        {% set entry.sensors = [item.sensor] %}
-        {% endif %}
-        {# y-axis title source: shared sensor type of the real (DB-backed) sensors. #}
-        {# If they don't share one type, derive the dimension from the shared unit #}
-        {# (e.g. a group of kW sensors becomes "power"), matching the Vega-Lite charts. #}
-        {# Fixed-value sensors (negative ids) only have a name. #}
-        {% set real_sensors = entry.sensors | selectattr("id", "gt", 0) | list %}
-        {% if real_sensors %}
-        {% set entry_sensor_type = real_sensors | shared_sensor_type %}
-        {% elif entry.sensors %}
-        {% set entry_sensor_type = entry.sensors[0].name %}
-        {% else %}
-        {% set entry_sensor_type = "" %}
-        {% endif %}
-        {
-            title: {{ (item.title or "") | tojson }},
-            sensorIds: {{ entry.sensors | map(attribute="id") | list | tojson }},
-            sensorType: {{ entry_sensor_type | tojson }},
-            {# Per-sub-chart y-axis mode (PR #2244): "zero"/"data"/[min,max]/{min,max} #}
-            yAxis: {{ item.get("y-axis") | tojson }}
-        }{% if not loop.last %},{% endif %}
-        {% endfor %}
-    ];
+    fastChartGroupSpec = {{ asset | chart_groups | tojson }};
     {% set total_sensors = (asset.sensors_to_show or []) | map(attribute = 'sensors') | map('length') | sum %}
     {% if total_sensors > 7 %}
     {% if session.get("keep_legends_below_graphs") %}
@@ -177,51 +137,22 @@
         }
     ];
     {% endif %}
-    // Seed the sensor-type lookup from the server-computed groupSpec.
-    if (fastChartGroupSpec) {
-        fastChartGroupSpec.forEach(function (g) {
-            (g.sensorIds || []).forEach(function (id) { sensorTypeById.set(id, g.sensorType); });
+    {% if active_page == "assets" %}
+    // Get the subplot structure anew after a save in the graph editor (which changes titles, groupings and y-axis modes),
+    // so the save takes effect without a page reload.
+    function refreshFastChartGroupSpec() {
+        const thisRefresh = fetchChartGroups(chartAttributesPath).then(function (groupSpec) {
+            // Another save came after this one, whose answer is the one to use.
+            if (thisRefresh !== fastChartGroupSpecRefresh) { return; }
+            fastChartGroupSpec = groupSpec;
+            syncFullBeliefInfoToggle();
+        }).catch(function (error) {
+            // Handled here, so that a failure does not keep the data from being drawn.
+            showToast('Could not refresh the layout of the graphs (' + error.message + '). Reload the page to see it.', 'error');
         });
+        fastChartGroupSpecRefresh = thisRefresh;
     }
-
-    // Extract a sensor id from a sensors_to_show reference (a bare id or a {id: ...} object).
-    function fastChartSensorId(ref) {
-        return (ref && typeof ref === "object") ? ref.id : ref;
-    }
-
-    // Rebuild the fast chart's groupSpec from a raw sensors_to_show config, so a save
-    // in the graph editor (which changes titles, groupings and per-sub-chart y-axis)
-    // takes effect immediately. Sensor types come from sensorTypeById (a fresh sensor
-    // gets no type until the next page load, then falls back to its name in groupData).
-    function rebuildFastChartGroupSpec(sensorsToShow) {
-        return (sensorsToShow || []).map(function (item) {
-            var sensorIds = [];
-            if (Array.isArray(item.plots) && item.plots.length) {
-                item.plots.forEach(function (plot) {
-                    if (Array.isArray(plot.sensors) && plot.sensors.length) {
-                        plot.sensors.forEach(function (s) { sensorIds.push(fastChartSensorId(s)); });
-                    } else if (plot.sensor != null) {
-                        sensorIds.push(fastChartSensorId(plot.sensor));
-                    }
-                });
-            } else if (Array.isArray(item.sensors) && item.sensors.length) {
-                item.sensors.forEach(function (s) { sensorIds.push(fastChartSensorId(s)); });
-            } else if (item.sensor != null) {
-                sensorIds.push(fastChartSensorId(item.sensor));
-            }
-            sensorIds = sensorIds.filter(function (id) { return id != null; });
-            var sensorType = "";
-            for (var i = 0; i < sensorIds.length; i++) {
-                if (sensorTypeById.has(sensorIds[i])) { sensorType = sensorTypeById.get(sensorIds[i]); break; }
-            }
-            return {
-                title: item.title || "",
-                sensorIds: sensorIds,
-                sensorType: sensorType,
-                yAxis: (item["y-axis"] !== undefined ? item["y-axis"] : null),
-            };
-        });
-    }
+    {% endif %}
 
     chartSpecsPath = dataPath + '/chart?';
 
@@ -863,10 +794,7 @@
         // the page's initial load, not this in-browser edit.
         if (event && event.detail && event.detail.sensorsToShow) {
             sensorsToShowForYAxisCheck = event.detail.sensorsToShow;
-            // Rebuild the fast chart's groupSpec so the just-saved titles, groupings
-            // and per-sub-chart y-axis modes take effect without a page reload.
-            fastChartGroupSpec = rebuildFastChartGroupSpec(event.detail.sensorsToShow);
-            syncFullBeliefInfoToggle();
+            refreshFastChartGroupSpec();
         }
         {% endif %}
         $("#spinner").show();
@@ -880,6 +808,7 @@
             chartDataCache.load(dataPath, { start: storeStartDate, end: storeEndDate, chartType: chartDataChartType(), signal: signal }),
             fetchChartAnnotations(dataPath, { start: storeStartDate, end: storeEndDate, signal: signal }),
             embedAndLoad(chartSpecsPath + 'event_starts_after=' + storeStartDate.toISOString() + '&event_ends_before=' + storeEndDate.toISOString() + '&', elementId, datasetName, previousResult, storeStartDate, storeEndDate),
+            fastChartGroupSpecRefresh,
         ]).catch(console.error);
         $("#spinner").hide();
         if (!reloaded) return;
@@ -1142,6 +1071,9 @@
 
         // Embed chart
         embedAndLoad(chartSpecsPath + 'event_starts_after=' + queryStartDate + '&event_ends_before=' + queryEndDate + '&', elementId, datasetName, previousResult, startDate, endDate),
+
+        // Have the chart's subplots match a save made just before this selection
+        fastChartGroupSpecRefresh,
     ]).then(function (result) {
         $("#spinner").hide();
         // Another window has been shown since this one was asked for, so this answer is stale.
