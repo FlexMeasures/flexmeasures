@@ -2272,6 +2272,65 @@ def test_a_target_known_until_before_the_predictions_is_forecast_from_its_last_k
     assert len(event_starts.unique()) == 24
 
 
+def test_a_target_that_lags_behind_still_reads_the_latest_regressor_forecast(
+    app, fresh_db, setup_fresh_test_forecast_data, monkeypatch
+):
+    """A meter that reports hours late does not keep the model from reading a weather forecast recorded in those hours.
+
+    The forecast starts from the meter's last known value, but is made at the requested start, with what is known then.
+    """
+    target = setup_fresh_test_forecast_data["solar-sensor"]
+    weather = setup_fresh_test_forecast_data["irradiance-sensor"]
+    # The target is known up to 8 January, 00:00, which is 8 hours before the predictions start.
+    start = pd.Timestamp("2025-01-08T08:00+00:00")
+    source = fresh_db.session.scalar(select(DataSource).filter_by(name="Seita"))
+    for recorded_at, value in (
+        (pd.Timestamp("2025-01-07T18:00+00:00"), 100.0),
+        (pd.Timestamp("2025-01-08T06:00+00:00"), 200.0),
+        (pd.Timestamp("2025-01-08T09:00+00:00"), 300.0),  # after the start
+    ):
+        fresh_db.session.add_all(
+            TimedBelief(
+                sensor=weather,
+                source=source,
+                event_start=start + pd.Timedelta(hours=h),
+                belief_time=recorded_at,
+                event_value=value,
+            )
+            for h in range(2, 6)
+        )
+    fresh_db.session.flush()
+
+    read = []
+    predict = CustomLGBM.predict
+
+    def record_regressors(self, series, past_covariates, future_covariates, **kwargs):
+        read.append(future_covariates.to_series())
+        return predict(self, series, past_covariates, future_covariates, **kwargs)
+
+    monkeypatch.setattr(CustomLGBM, "predict", record_regressors)
+    TrainPredictPipeline(
+        config={
+            "train-start": "2025-01-01T00:00+00:00",
+            "future-regressors": [weather.id],
+        }
+    ).compute(
+        parameters={
+            "sensor": target.id,
+            "output-path": None,
+            "start": start.isoformat(),
+            "duration": "PT12H",
+            "probabilistic": False,
+        }
+    )
+
+    (regressor,) = read
+    assert regressor[pd.Timestamp("2025-01-08T10:00")] == 200.0, (
+        "Expected the latest weather forecast known at the requested start, "
+        "rather than the latest one known when the target's history ends."
+    )
+
+
 def test_future_regressor_splits_use_only_beliefs_known_at_forecast_belief_time(
     monkeypatch,
 ):
