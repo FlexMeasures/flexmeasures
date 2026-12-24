@@ -226,6 +226,13 @@ class DataGenerator:
             if legacy_key in parameters or canonical_key in parameters:
                 self._parameters.pop(legacy_key, None)
                 self._parameters.pop(canonical_key, None)
+        # The previous run left its parameters deserialized, so under their field names,
+        # while the schema loads them by their data keys, and refuses a field name it does not know as a (legacy) spelling.
+        for field_name, field in self._parameters_schema.fields.items():
+            if field.data_key not in (None, field_name) and (
+                field_name in self._parameters
+            ):
+                self._parameters[field.data_key] = self._parameters.pop(field_name)
         self._parameters.update(parameters)
 
         self._parameters = self._parameters_schema.load(self._parameters)
