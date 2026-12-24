@@ -662,6 +662,11 @@ def test_regularise_template_interpolates_onto_a_grid(
 
 
 @pytest.mark.parametrize(
+    "timing",
+    [{"prior": "2023-04-11T02:00:00+00:00"}, {"belief-horizon": "PT0H"}],
+    ids=["prior", "belief-horizon"],
+)
+@pytest.mark.parametrize(
     "template_name, output_resolution",
     [
         ("regularise", timedelta(0)),
@@ -671,9 +676,14 @@ def test_regularise_template_interpolates_onto_a_grid(
     ],
 )
 def test_templates_without_resolution_check_record_the_report_belief_time(
-    app, fresh_db, setup_dummy_asset_fresh_db, template_name, output_resolution
+    app,
+    fresh_db,
+    setup_dummy_asset_fresh_db,
+    template_name,
+    output_resolution,
+    timing,
 ):
-    """A template that does not check the output resolution records its results as believed at the time of the report, on an instantaneous or an interval sensor.
+    """A template that does not check the output resolution records its results as believed at the time of the report, or at the belief horizon it asks for, on an instantaneous or an interval sensor.
 
     The belief horizon is saved from the frame's resolution and read back with the sensor's,
     so a frame keeping the resolution of its instantaneous input would be recorded as believed one interval later,
@@ -710,7 +720,7 @@ def test_templates_without_resolution_check_record_the_report_belief_time(
             },
             "start": "2023-04-10T00:00:00+00:00",
             "end": "2023-04-10T01:00:00+00:00",
-            "prior": belief_time.isoformat(),
+            **timing,
         }
     )
     save_generator_results(results)
@@ -718,7 +728,14 @@ def test_templates_without_resolution_check_record_the_report_belief_time(
 
     stored = output.search_beliefs(most_recent_beliefs_only=False)
     assert not stored.empty
-    assert set(stored.belief_times) == {pd.Timestamp(belief_time)}
+    if "prior" in timing:
+        assert set(stored.belief_times) == {pd.Timestamp(belief_time)}
+    else:
+        # a horizon of 0 means known at the end of each event, as the output sensor defines it
+        assert set(stored.belief_horizons) == {timedelta(0)}
+
+
+def test_show_report_templates(app):
     """The show command lists all packaged templates, and prints a single template in full."""
     from flexmeasures.cli.data_show import show_report_templates
 
