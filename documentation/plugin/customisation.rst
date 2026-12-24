@@ -469,6 +469,22 @@ The generator's results are recorded under a data source, whose type is ``__data
 The version is stored when the automation is created, and runs only go ahead while the installed generator has that same version.
 So raising that ``__version__`` means existing automations need to be recreated (the module's ``__version__`` is the plugin's own version, and does not affect them).
 
+The data source belongs to the organisation that owns the automation's asset.
+On a public asset it belongs to no organisation, unless the sensors written to belong to one.
+A plugin that imports data of an outside party, such as a market or weather service, can name that party's organisation for this case,
+so that the ``source-account`` filter (see :ref:`sources`) finds the imported data.
+To do so, overwrite ``get_provider_account`` in the generator:
+
+.. code-block:: python
+
+    def get_provider_account(self):
+        return db.session.scalar(select(Account).filter_by(name="My weather service"))
+
+FlexMeasures calls it when it looks up or creates a data source, so existing data sources keep the organisation they have.
+The organisation is part of what identifies a data source.
+So once the plugin names one, a new automation, or an existing one given a new configuration, no longer finds the data source it made before without an organisation, and gets a new one.
+To prevent that, set the organisation on the existing data source.
+
 Make sure the plugin is listed in ``FLEXMEASURES_PLUGINS`` (see :ref:`plugin-config`) for the web app, the automation dispatcher and the worker alike,
 and run a worker for the handler's queue (here ``flexmeasures jobs run-worker --queue ingestion``).
 

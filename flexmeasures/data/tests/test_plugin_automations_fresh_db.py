@@ -689,3 +689,64 @@ def test_a_run_planned_before_an_edit_computes_what_it_was_planned_with(
     ]
     fresh_db.session.expire_all()
     assert fresh_db.session.get(AutomationRun, run_id).execution_state == "succeeded"
+
+
+@pytest.mark.parametrize(
+    "asset_is_public, meter_is_public, plugin_names_provider, expected_account",
+    [
+        (False, False, True, "Ingestion organisation"),
+        (False, True, True, "Ingestion organisation"),
+        (True, False, True, "Ingestion organisation"),
+        (True, True, True, "Market data provider"),
+        (True, True, False, None),
+    ],
+)
+def test_the_provider_a_plugin_names_owns_the_source_only_on_public_assets(
+    fresh_db,
+    monkeypatch,
+    ingestion_plugin,
+    ingestion_assets,
+    asset_is_public,
+    meter_is_public,
+    plugin_names_provider,
+    expected_account,
+):
+    """The source goes to the organisation owning the asset, then to the one owning the sensor's asset, and only then to the provider."""
+    root, sensors = ingestion_assets
+    meter = sensors[1]
+    if asset_is_public:
+        root.owner = None
+    if meter_is_public:
+        meter.generic_asset.owner = None
+    provider = Account(name="Market data provider")
+    fresh_db.session.add(provider)
+    fresh_db.session.commit()
+    if plugin_names_provider:
+        monkeypatch.setattr(
+            MockIngestionGenerator, "get_provider_account", lambda self: provider
+        )
+
+    automation = make_automation(fresh_db, root, meter)
+
+    account = automation.generator.account
+    assert (account.name if account else None) == expected_account
+    # The same configuration finds the same source again.
+    assert make_automation(fresh_db, root, meter).generator is automation.generator
+
+
+def test_a_generator_run_outside_an_automation_records_under_the_provider_too(
+    fresh_db, monkeypatch, ingestion_plugin, ingestion_assets
+):
+    """A generator that looks up its own source follows the same order as an automation does."""
+    _, sensors = ingestion_assets
+    provider = Account(name="Market data provider")
+    fresh_db.session.add(provider)
+    fresh_db.session.commit()
+    monkeypatch.setattr(
+        MockIngestionGenerator, "get_provider_account", lambda self: provider
+    )
+    generator = MockIngestionGenerator(config={"sensor": sensors[0].id})
+    assert generator.source_account.name == "Ingestion organisation"
+
+    sensors[0].generic_asset.owner = None
+    assert generator.source_account == provider
