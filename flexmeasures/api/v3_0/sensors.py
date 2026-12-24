@@ -1994,9 +1994,9 @@ class SensorAPI(FlaskView):
         # aligned with the served schedule values.
         reaction_meta = (job.meta or {}).get("reaction_rules", {}).get(sensor.id)
         if reaction_meta is not None and reaction_meta.get("curve") is None:
-            # Rules without a curve were stored by a release candidate of v1.2.0, whose react and band are no longer served.
+            # A custom scheduler, or a release candidate of v1.2.0, may have stored rules without a curve, which leaves nothing for a client to follow.
             return unknown_schedule(
-                f"The reaction rules of job {job.id} were stored without a curve, by a release candidate of FlexMeasures v1.2.0, and can no longer be served. Trigger a new schedule."
+                f"The reaction rules of job {job.id} have no curve, so they cannot be served. Trigger a new schedule, with a scheduler that computes a curve for each device that sets `react`."
             )
         if reaction_meta is not None:
             response_sign = 1

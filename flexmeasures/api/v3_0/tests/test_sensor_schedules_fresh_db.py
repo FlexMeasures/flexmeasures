@@ -1289,7 +1289,7 @@ def test_trigger_and_get_schedule_with_reaction(
     assert "curve" in stored
     assert "react" not in stored and "band" not in stored
 
-    # Rules stored without a curve, as by a release candidate of v1.2.0, are refused with a clear message, rather than served without a curve.
+    # Rules stored without a curve, as by a custom scheduler that computes none, are refused with a clear message, rather than served without a curve.
     del stored["curve"]
     stored["react"] = [0.0] * len(stored["reference"])
     job.save_meta()
@@ -1300,3 +1300,4 @@ def test_trigger_and_get_schedule_with_reaction(
     assert get_schedule_response.status_code == 400, get_schedule_response.json
     assert get_schedule_response.json["status"] == "UNKNOWN_SCHEDULE"
     assert "Trigger a new schedule" in get_schedule_response.json["message"]
+    assert "have no curve" in get_schedule_response.json["message"]
