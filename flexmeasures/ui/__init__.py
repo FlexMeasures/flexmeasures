@@ -6,6 +6,7 @@ import json
 import os
 import threading
 from datetime import date, datetime
+from urllib.parse import quote
 
 from flask import current_app, Flask, Blueprint, send_from_directory, request
 from flask_security import login_required, roles_accepted
@@ -250,7 +251,8 @@ def register_rq_dashboard(app):
         RQ_DASHBOARD_REDIS_URL=[
             "redis://:%s@%s:%s/%s"
             % (
-                app.config.get("FLEXMEASURES_REDIS_PASSWORD", ""),
+                # No password is None in the config, which should not end up in the URL as text.
+                quote(app.config.get("FLEXMEASURES_REDIS_PASSWORD") or "", safe=""),
                 app.config.get("FLEXMEASURES_REDIS_URL", ""),
                 app.config.get("FLEXMEASURES_REDIS_PORT", ""),
                 app.config.get("FLEXMEASURES_REDIS_DB_NR", ""),
