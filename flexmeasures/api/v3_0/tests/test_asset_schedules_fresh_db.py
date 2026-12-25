@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from unittest.mock import patch
 
 from flask import url_for
 import pytest
@@ -12,7 +13,9 @@ from rq.job import Job, JobStatus
 
 from flexmeasures import Sensor
 from flexmeasures.api.v3_0.tests.utils import message_for_trigger_schedule
+from flexmeasures.data.models.planning.exceptions import InfeasibleProblemException
 from flexmeasures.data.models.planning.tests.utils import check_constraints
+from flexmeasures.data.models.planning.utils import evaluate_curve
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.models.time_series import TimedBelief
 from flexmeasures.utils.job_utils import work_on_rq
@@ -143,6 +146,10 @@ def test_asset_trigger_and_get_schedule(
     assert scheduling_job.kwargs["resolution"] == parse_duration(message["resolution"])
     assert done_job_id == job_id
 
+    assert_polling_returned_job_id_says_to_wait(
+        client, job_id, sensor_1.id, sequential, deferred_jobs
+    )
+
     # process the scheduling queue
     work_on_rq(app.queues["scheduling"], exc_handler=handle_scheduling_exception)
     assert (
@@ -203,6 +210,13 @@ def test_asset_trigger_and_get_schedule(
     expected_uni_schedule[72] = 0.026824
     expected_uni_schedule[73] = 0.026824
 
+    # Each device's own scheduling job (one job for all devices, if not sequential)
+    device_job_ids = (
+        [scheduling_job.id, deferred_jobs[0].id]
+        if sequential
+        else [scheduling_job.id] * 2
+    )
+
     # try to retrieve the schedule for each sensor through the /sensors/<id>/schedules/<job_id> [GET] api endpoint
     for d, (sensor, soc_sensor, flex_model) in enumerate(
         zip(sensors, soc_sensors, message["flex-model"])
@@ -222,6 +236,9 @@ def test_asset_trigger_and_get_schedule(
         # assert get_schedule_response.json["type"] == "GetDeviceMessageResponse"
         power_schedule = get_schedule_response.json["values"]
         assert len(power_schedule) == expected_length_of_schedule[d]
+        assert_same_schedule_for_returned_job_id(
+            client, job_id, sensor_id, get_schedule_response, device_job_ids[d]
+        )
 
         check_constraints(
             sensor=sensor,
@@ -255,6 +272,9 @@ def test_asset_trigger_and_get_schedule(
             get_schedule_response.json["unit"] == "MWh"
         ), "by default, the schedules are expected in the sensor unit"
         soc_schedule = get_schedule_response.json["values"]
+        assert_same_schedule_for_returned_job_id(
+            client, job_id, soc_sensor.id, get_schedule_response
+        )
         assert (
             len(soc_schedule)
             == expected_length_of_schedule[d]
@@ -303,6 +323,83 @@ def test_asset_trigger_and_get_schedule(
                 sum(power_schedule[cheapest_hour * 4 : (cheapest_hour + 1) * 4]) > 0
             ), "we expect to charge in the cheapest hour"
             assert_almost_equal(power_schedule, expected_uni_schedule)
+
+    assert_unknown_schedule_once_device_jobs_expired(
+        app, client, job_id, sensor_1.id, device_job_ids, sequential
+    )
+
+
+def assert_polling_returned_job_id_says_to_wait(
+    client, job_id: str, sensor_id: int, sequential: bool, deferred_jobs: list[Job]
+):
+    """Polling the returned job id before the queue is processed tells the client to wait.
+
+    For a sequential schedule, the job wrapping up the chain waits for the last device's job.
+    """
+    get_schedule_response = client.get(
+        url_for("SensorAPI:get_schedule", id=sensor_id, uuid=job_id),
+        query_string={"duration": "PT48H"},
+    )
+    print("Server responded with:\n%s" % get_schedule_response.json)
+    assert get_schedule_response.status_code == 202
+    if sequential:
+        assert get_schedule_response.json["status"] == "DEFERRED"
+        assert deferred_jobs[-2].id in get_schedule_response.json["message"]
+    else:
+        assert get_schedule_response.json["status"] == "QUEUED"
+
+
+def assert_same_schedule_for_returned_job_id(
+    client, job_id: str, sensor_id: int, response, device_job_id: str | None = None
+):
+    """The job id the trigger endpoint returned serves the same schedule as the device's own scheduling job.
+
+    For a sequential schedule, the returned id is that of the job wrapping up the chain, which computes no schedule itself.
+    The scheduler info may differ, as it comes from the job of the sensor's own device, rather than from the chain's first job.
+    Given that device's job id, the whole response should match the one for that id.
+    """
+    response_for_returned_job_id = client.get(
+        url_for("SensorAPI:get_schedule", id=sensor_id, uuid=job_id),
+        query_string={"duration": "PT48H"},
+    )
+    print("Server responded with:\n%s" % response_for_returned_job_id.json)
+    assert response_for_returned_job_id.status_code == 200
+    assert {
+        k: v
+        for k, v in response_for_returned_job_id.json.items()
+        if k != "scheduler_info"
+    } == {k: v for k, v in response.json.items() if k != "scheduler_info"}
+    if device_job_id is not None:
+        response_for_device_job_id = client.get(
+            url_for("SensorAPI:get_schedule", id=sensor_id, uuid=device_job_id),
+            query_string={"duration": "PT48H"},
+        )
+        assert response_for_returned_job_id.json == response_for_device_job_id.json
+
+
+def assert_unknown_schedule_once_device_jobs_expired(
+    app,
+    client,
+    job_id: str,
+    sensor_id: int,
+    device_job_ids: list[str],
+    sequential: bool,
+):
+    """Once the device jobs have expired, the job wrapping up a sequential schedule's chain has no schedule to point to."""
+    if not sequential:
+        return
+    for device_job_id in device_job_ids:
+        Job.fetch(
+            device_job_id, connection=app.queues["scheduling"].connection
+        ).delete()
+    get_schedule_response = client.get(
+        url_for("SensorAPI:get_schedule", id=sensor_id, uuid=job_id),
+        query_string={"duration": "PT48H"},
+    )
+    print("Server responded with:\n%s" % get_schedule_response.json)
+    assert get_schedule_response.status_code == 400
+    assert get_schedule_response.json["status"] == "UNKNOWN_SCHEDULE"
+    assert "no longer available" in get_schedule_response.json["message"]
 
 
 @pytest.mark.parametrize("define_production_sensor", [True, False])
@@ -1161,6 +1258,97 @@ def test_asset_trigger_with_group_referencing_sensor_outside_asset_tree(
     assert len(app.queues["scheduling"]) == 0
 
 
+@pytest.mark.parametrize("infeasible_device", [0, 1])
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_returned_job_id_serves_schedules_of_a_chain_with_a_fallback(
+    app,
+    add_market_prices_fresh_db,
+    setup_roles_users_fresh_db,
+    add_charging_station_assets_fresh_db,
+    keep_scheduling_queue_empty,
+    requesting_user,
+    infeasible_device,
+):
+    """The job id returned for a sequential schedule also serves each device's state of charge if one device needed its fallback.
+
+    The fallback job records its schedule under a data source of its own, so the chain's first job cannot stand in for the other device's job.
+    No scheduler ships with a fallback since PR #2252, so the storage scheduler stands in as its own, as for a custom scheduler that defines one.
+    """
+    assets = add_charging_station_assets_fresh_db
+    price_sensor_id = add_market_prices_fresh_db["epex_da"].id
+    message = message_for_trigger_schedule(resolution="PT30M")
+    message["flex-context"] = {
+        "consumption-price": {"sensor": price_sensor_id},
+        "production-price": {"sensor": price_sensor_id},
+        "site-power-capacity": "1 TW",
+    }
+    power_sensors = [
+        assets["Test charging station (bidirectional)"].sensors[0],
+        assets["Test charging station"].sensors[0],
+    ]
+    soc_sensors = [assets["bi-soc"], assets["uni-soc"]]
+    message["flex-model"] = [
+        {
+            **message["flex-model"],
+            "sensor": power_sensor.id,
+            "state-of-charge": {"sensor": soc_sensor.id},
+        }
+        for power_sensor, soc_sensor in zip(power_sensors, soc_sensors)
+    ]
+    message["sequential"] = True
+    message["force-new-job-creation"] = True
+
+    compute = StorageScheduler.compute
+    n_calls = 0
+
+    def compute_unless_infeasible(self, *args, **kwargs):
+        nonlocal n_calls
+        n_calls += 1
+        if n_calls == infeasible_device + 1:
+            raise InfeasibleProblemException()
+        return compute(self, *args, **kwargs)
+
+    with app.test_client() as client:
+        trigger_schedule_response = client.post(
+            url_for(
+                "AssetAPI:trigger_schedule",
+                id=power_sensors[0].generic_asset.parent_asset.id,
+            ),
+            json=message,
+        )
+        assert trigger_schedule_response.status_code == 202
+        job_id = trigger_schedule_response.json["job"]
+        with (
+            patch.object(
+                StorageScheduler, "fallback_scheduler_class", StorageScheduler
+            ),
+            patch.object(StorageScheduler, "compute", compute_unless_infeasible),
+        ):
+            work_on_rq(
+                app.queues["scheduling"], exc_handler=handle_scheduling_exception
+            )
+
+        connection = app.queues["scheduling"].connection
+        device_job_ids = Job.fetch(job_id, connection=connection).args[0]
+        assert [
+            "fallback_job_id" in Job.fetch(device_job_id, connection=connection).meta
+            for device_job_id in device_job_ids
+        ] == [d == infeasible_device for d in range(2)]
+
+        for sensor, device_job_id in zip(
+            [*power_sensors, *soc_sensors], [*device_job_ids, *device_job_ids]
+        ):
+            responses = [
+                client.get(url_for("SensorAPI:get_schedule", id=sensor.id, uuid=uuid))
+                for uuid in (job_id, device_job_id)
+            ]
+            print("Server responded with:\n%s" % responses[0].json)
+            assert responses[0].status_code == 200
+            assert responses[0].json == responses[1].json
+
+
 @pytest.mark.parametrize(
     "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
 )
@@ -1381,10 +1569,10 @@ def test_reaction_on_a_sensor_coarser_than_the_scheduling_resolution(
     keep_scheduling_queue_empty,
     requesting_user,
 ):
-    """A 5-minute schedule served on a 15-minute sensor keeps every value within its band.
+    """A 5-minute schedule served on a 15-minute sensor keeps every value on its curve.
 
     The 5-minute resolution is set by a 5-minute device;
-    every served value lies within its band, and the slots whose sub-slots agree keep their reaction.
+    every served curve gives the served value at zero deviation, and the slots whose sub-slots agree keep their reaction.
 
     A site with 6 kW of surplus sun all day and a feed-in price below the import price holds its connection at zero
     by charging a 15-minute battery, which reacts; a second, 5-minute battery is full and idles.
@@ -1486,9 +1674,11 @@ def test_reaction_on_a_sensor_coarser_than_the_scheduling_resolution(
         ).json
     assert len(schedule["reaction"]) == len(schedule["values"]) == 24
     for value, reaction in zip(schedule["values"], schedule["reaction"]):
-        assert any(
-            lower - 1e-6 <= value <= upper + 1e-6 for lower, upper in reaction["band"]
+        assert set(reaction) == {"reference", "curve"}, reaction
+        assert evaluate_curve(reaction["curve"], 0.0, plan=value) == pytest.approx(
+            value, abs=1e-6
         ), (value, reaction)
     assert any(
-        reaction["react"] == 1 for reaction in schedule["reaction"]
+        len({setpoint for _, setpoint in reaction["curve"]}) > 1
+        for reaction in schedule["reaction"]
     ), "agreeing slots keep their reaction"

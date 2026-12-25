@@ -1212,9 +1212,8 @@ def test_trigger_and_get_schedule_with_reaction(
     """The GET schedule payload gains per-slot "reaction" objects when the flex-model sets ``react``,
     and is exactly today's payload otherwise.
 
-    The reaction objects describe the rule ``setpoint = clip(p - react * excess, band)``,
-    with ``excess`` the part of the deviation ``m_uncontrolled - reference`` outside the headroom,
-    in the same unit and sign convention as the schedule values, with the band as a list of [min, max] ranges and the headroom as one [low, high] pair.
+    The reaction objects give the device's setpoint per deviation ``m_uncontrolled - reference``, as a curve of ``[deviation, setpoint]`` pairs,
+    in the same unit and sign convention as the schedule values.
     """
     price_sensor_id = add_market_prices_fresh_db["epex_da"].id
     sensor = (
@@ -1223,6 +1222,8 @@ def test_trigger_and_get_schedule_with_reaction(
         .filter(GenericAsset.name == "Test battery")
         .one_or_none()
     )
+
+    job_ids = {}
 
     def trigger_and_get_schedule(opt_in: bool) -> dict:
         message = message_for_trigger_schedule(resolution="PT1H")
@@ -1243,6 +1244,7 @@ def test_trigger_and_get_schedule_with_reaction(
                 trigger_schedule_response.status_code == 202
             ), trigger_schedule_response.json
             job_id = trigger_schedule_response.json["schedule"]
+            job_ids[opt_in] = job_id
         work_on_rq(app.queues["scheduling"], exc_handler=handle_scheduling_exception)
         assert (
             Job.fetch(
@@ -1268,25 +1270,34 @@ def test_trigger_and_get_schedule_with_reaction(
     assert schedule["values"] == schedule_without["values"]
     assert len(response_objects) == len(schedule["values"])
     for value, response_object in zip(schedule["values"], response_objects):
-        # The curve, with the deprecated react and band derived from it (see the reaction rules docs).
-        assert set(response_object.keys()) == {"reference", "curve", "react", "band"}
+        # Only the curve and its reference: the react and band of the release candidates are no longer served.
+        assert set(response_object.keys()) == {"reference", "curve"}
         curve = response_object["curve"]
         assert [d for d, _ in curve] == sorted(d for d, _ in curve)
+        for deviation, setpoint in curve:
+            # The curve is bounded by the device's power capacity, so every point is a pair of finite numbers.
+            assert isinstance(deviation, float) and isinstance(setpoint, float)
+            assert math.isfinite(deviation) and math.isfinite(setpoint)
         # At zero deviation, the curve gives the plan.
         assert evaluate_curve(curve, 0.0) == pytest.approx(value, abs=1e-6)
-        assert response_object["react"] in (0, 1)
         # Nothing uncontrolled is scheduled alongside the battery, so the reference is 0 (not null).
         assert response_object["reference"] == 0
-        band = response_object["band"]
-        assert len(band) >= 1
-        for lower, upper in band:
-            # The band is bounded by the device's power capacity, so both sides are finite numbers.
-            assert isinstance(lower, float) and isinstance(upper, float)
-            assert math.isfinite(lower) and math.isfinite(upper)
-            assert lower <= upper
-        # The scheduled value lies within the band, which is just the plan when react is 0.
-        # The band keeps the plan's full precision, whereas the served values are rounded.
-        assert any(lower - 1e-6 <= value <= upper + 1e-6 for lower, upper in band)
-        if response_object["react"] == 0:
-            assert len(band) == 1 and band[0][0] == band[0][1]
-            assert band[0][0] == pytest.approx(value, abs=1e-6)
+
+    # The job meta keeps only the curve and its reference too.
+    job = Job.fetch(job_ids[True], connection=app.queues["scheduling"].connection)
+    stored = job.meta["reaction_rules"][sensor.id]
+    assert "curve" in stored
+    assert "react" not in stored and "band" not in stored
+
+    # Rules stored without a curve, as by a custom scheduler that computes none, are refused with a clear message, rather than served without a curve.
+    del stored["curve"]
+    stored["react"] = [0.0] * len(stored["reference"])
+    job.save_meta()
+    with app.test_client() as client:
+        get_schedule_response = client.get(
+            url_for("SensorAPI:get_schedule", id=sensor.id, uuid=job_ids[True]),
+        )
+    assert get_schedule_response.status_code == 400, get_schedule_response.json
+    assert get_schedule_response.json["status"] == "UNKNOWN_SCHEDULE"
+    assert "Trigger a new schedule" in get_schedule_response.json["message"]
+    assert "have no curve" in get_schedule_response.json["message"]

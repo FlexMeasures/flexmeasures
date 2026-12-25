@@ -7,7 +7,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta, timezone
 
-from flask import current_app
+from flask import current_app, has_request_context
 from flask_security.core import current_user
 from humanize import naturaldate, naturaltime
 import numpy as np
@@ -43,6 +43,25 @@ def as_server_time(dt: datetime) -> datetime:
     If dt is naive, we assume it is UTC time.
     """
     return naive_utc_from(dt).replace(tzinfo=pytz.utc).astimezone(get_timezone())
+
+
+def as_user_time(dt: datetime | None) -> datetime | None:
+    """The datetime represented in the timezone of the user making the request.
+
+    If dt is naive, we assume it is UTC time, as columns without a timezone store it.
+    Outside a request (such as in the CLI), or for a user without a known timezone,
+    this is the timezone of the FlexMeasures platform.
+    """
+    if dt is None:
+        return None
+    timezone = get_timezone(of_user=has_request_context())
+    return naive_utc_from(dt).replace(tzinfo=pytz.utc).astimezone(timezone)
+
+
+def as_user_time_isoformat(dt: datetime | None) -> str | None:
+    """An ISO-formatted string of the datetime in the timezone of the user making the request (see as_user_time)."""
+    user_time = as_user_time(dt)
+    return user_time.isoformat() if user_time is not None else None
 
 
 def localized_datetime(dt: datetime) -> datetime:

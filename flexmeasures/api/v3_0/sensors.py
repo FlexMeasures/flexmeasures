@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from http import HTTPStatus
+import json
 import math
 
 import isodate
@@ -8,6 +9,7 @@ import numpy as np
 import pandas as pd
 from datetime import datetime, timedelta
 
+from flexmeasures.data.services.attribute_namespaces import attribute_namespace_changes
 from flexmeasures.data.services.sensors import (
     serialize_sensor_status_data,
 )
@@ -46,6 +48,13 @@ from flexmeasures.api.common.schemas.sensor_data import (  # noqa F401
 from flexmeasures.api.common.schemas.sensors import SensorId  # noqa F401
 from flexmeasures.api.common.schemas.users import AccountIdField
 from flexmeasures.api.common.rate_limiting import limit_triggers
+from flexmeasures.api.common.utils.attribute_etags import (
+    check_if_match,
+    etag_header,
+    namespace_response,
+    patch_namespace,
+    requested_namespace,
+)
 from flexmeasures.api.common.utils.api_utils import (
     process_sensor_data_ingestion,
     refuse_annotation_end_change,
@@ -76,7 +85,7 @@ from flexmeasures.data.models.audit_log import AssetAuditLog
 from flexmeasures.data.models.user import Account
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
-from flexmeasures.data.models.planning.utils import curve_reach, evaluate_curve
+from flexmeasures.data.models.planning.utils import evaluate_curve
 from flexmeasures.data.queries.utils import id_prefix_filter, simplify_index
 from flexmeasures.data.schemas.annotations import AnnotationSchema
 from flexmeasures.data.schemas.sensors import (  # noqa F401
@@ -107,7 +116,9 @@ from flexmeasures.data.services.sensors import delete_sensor as delete_sensor_an
 from flexmeasures.data.services.sensors import sensor_contains_data
 from flexmeasures.data.services.scheduling import (
     create_scheduling_job,
+    find_sequential_subjob,
     get_data_source_for_job,
+    is_sequential_wrap_up_job,
 )
 from flexmeasures.utils.time_utils import duration_isoformat, server_now
 from flexmeasures.utils.flexmeasures_inflection import join_words_into_a_list
@@ -140,8 +151,6 @@ def _build_reaction_response(  # noqa: C901
     """Serialize the per-slot reaction curves of one device (stored in the job meta) for the schedule response.
 
     Each served slot gets ``reference`` and ``curve``: the setpoint per deviation from the reference, as ``[deviation, setpoint]`` pairs with ascending deviations (see :ref:`reaction_rules`).
-    For clients of the reaction rules before the curve, each slot also gets ``react`` and ``band``, derived from the curve (deprecated):
-    the band is every setpoint the curve reaches, and react is 1 where the curve moves at all, 0 where it is flat.
     A slot where the device does not react gets a flat curve at the served value.
 
     The curves are stored at the scheduling resolution, while the values are served at the sensor's resolution.
@@ -151,7 +160,6 @@ def _build_reaction_response(  # noqa: C901
     otherwise the slot gets the mean of the gathered references, and a flat curve at the served value, since a mean of sub-slot plans has no single curve.
     Power values are converted from the stored unit to the unit of the served values, with their sign convention;
     a production-positive convention negates the deviations and setpoints, and reverses the order of the points, so the deviations stay ascending.
-    Rules stored without a curve are served as before (see :func:`_build_legacy_reaction_response`).
 
     :param reaction_meta:  Reaction rules of one device, as stored in the job meta.
     :param values:         The served schedule values, indexed by slot start.
@@ -162,10 +170,6 @@ def _build_reaction_response(  # noqa: C901
     :returns:              One reaction object per served schedule value.
     :raises ValueError:    When a stored value is not finite, or a served slot has no rule, which would be a scheduler bug.
     """
-    if reaction_meta.get("curve") is None:
-        return _build_legacy_reaction_response(
-            reaction_meta, values, resolution, to_unit, sign, device
-        )
     rule_resolution = pd.Timedelta(isodate.parse_duration(reaction_meta["resolution"]))
     rule_index = pd.date_range(
         start=pd.Timestamp(reaction_meta["start"]),
@@ -206,15 +210,8 @@ def _build_reaction_response(  # noqa: C901
         curve: list[list[float]],
         groups: list[dict] | None = None,
     ) -> dict:
-        """A reaction object, with the deprecated fields derived from the curve, and the device's groups where it belongs to any."""
-        band = curve_reach(curve)
-        moves = band[0][0] != band[-1][1]
-        response_object = {
-            "reference": reference,
-            "curve": curve,
-            "react": 1.0 if moves else 0.0,
-            "band": band,
-        }
+        """A reaction object, with the device's groups where it belongs to any."""
+        response_object: dict = {"reference": reference, "curve": curve}
         if groups:
             response_object["groups"] = groups
         return response_object
@@ -297,119 +294,6 @@ def _build_reaction_response(  # noqa: C901
         else:
             reference = convert([float(window["reference"].mean())], slot)[0]
         response_objects.append(served(reference, [[0.0, value]]))
-    return response_objects
-
-
-def _build_legacy_reaction_response(
-    reaction_meta: dict,
-    values: pd.Series,
-    resolution: timedelta,
-    to_unit: str,
-    sign: int,
-    device: str,
-) -> list[dict]:
-    """Serialize the per-slot reaction rules of one device, stored in the job meta without a curve (by a scheduler before the curve existed), for the schedule response.
-
-    The rules are stored at the scheduling resolution, while the values are served at the sensor's resolution.
-    Per served slot, the rules whose slots overlap it are gathered.
-    Where they all agree (the same react share, the same reference and identical bands) and the served value lies within that band,
-    that rule is served, with any band side within the rounding tolerance of the served value set to that value,
-    so the served value lies in its band exactly (a react-0 band becomes ``[v, v]``, a one-sided band starts at ``v``); otherwise the slot gets react 0, the mean of the gathered references and the served value as its band,
-    since a mean of sub-slot plans has no single band to move within.
-    A sensor finer than the scheduling resolution gathers one rule per served slot, so only the band check applies.
-    Power values are converted from the stored unit to the unit of the served values, with their sign convention;
-    a production-positive convention swaps the sides of each band range.
-    Every value is a finite number: the scheduler requires a power capacity for each device, so each band side is bounded.
-
-    :param reaction_meta:  Reaction rules of one device, as stored in the job meta.
-    :param values:         The served schedule values, indexed by slot start.
-    :param resolution:     Event resolution of the served schedule values.
-    :param to_unit:        Unit of the served schedule values.
-    :param sign:           Sign multiplier applied to power values (1 or -1).
-    :param device:         Name of the device, for the error raised on a non-finite value.
-    :returns:              One reaction object per served schedule value.
-    :raises ValueError:    When a stored rule value is not finite, or a served slot has no rule, which would be a scheduler bug.
-    """
-    rule_resolution = pd.Timedelta(isodate.parse_duration(reaction_meta["resolution"]))
-    rule_index = pd.date_range(
-        start=pd.Timestamp(reaction_meta["start"]),
-        periods=len(reaction_meta["react"]),
-        freq=rule_resolution,
-    )
-    rules = pd.DataFrame(
-        {
-            "react": reaction_meta["react"],
-            "reference": reaction_meta["reference"],
-            "band": pd.Series(reaction_meta["band"], index=rule_index, dtype=object),
-        },
-        index=rule_index,
-    )
-    from_unit = reaction_meta.get("unit", "MW")
-
-    def convert(power_values: list[float], slot: pd.Timestamp) -> list[float]:
-        """Convert a list of power values to the served unit and sign."""
-        converted = convert_units(
-            pd.Series(power_values, dtype=float),
-            from_unit=from_unit,
-            to_unit=to_unit,
-            event_resolution=resolution,
-        )
-        for value in converted:
-            if not math.isfinite(value):
-                raise ValueError(
-                    f"The reaction rule of {device} holds a non-finite value ({value}) for the slot starting at {slot}."
-                )
-        return [sign * float(value) for value in converted]
-
-    response_objects = []
-    for slot, value in values.items():
-        # The scheduler rounds the stored plan (to 6 decimals in the sensor's unit), while the rules keep full precision,
-        # so the served value may sit a rounding step off a band side that equals the plan; 1e-6 MW covers that step for power units down to kW.
-        band_tolerance = abs(convert([1e-6], slot)[0])
-        slot_start = pd.Timestamp(slot).tz_convert(rules.index.tz)
-        window = rules[
-            (rules.index < slot_start + resolution)
-            & (rules.index + rule_resolution > slot_start)
-        ]
-        if window.empty:
-            raise ValueError(
-                f"The reaction rules of {device} do not cover the slot starting at {slot}."
-            )
-        first = window.iloc[0]
-        agree = (
-            bool((window["react"] == first["react"]).all())
-            and bool(np.allclose(window["reference"], first["reference"]))
-            and all(band == first["band"] for band in window["band"])
-        )
-        if agree:
-            # A production-positive sign convention swaps the sides.
-            band = sorted(sorted(convert([lo, hi], slot)) for lo, hi in first["band"])
-            if any(
-                lo - band_tolerance <= value <= hi + band_tolerance for lo, hi in band
-            ):
-                # Snap a side within the rounding tolerance onto the served value, so the plan lies in its band exactly.
-                band = [
-                    [
-                        float(value) if abs(side - value) <= band_tolerance else side
-                        for side in power_range
-                    ]
-                    for power_range in band
-                ]
-                response_objects.append(
-                    {
-                        "reference": convert([first["reference"]], slot)[0],
-                        "react": float(first["react"]),
-                        "band": band,
-                    }
-                )
-                continue
-        response_objects.append(
-            {
-                "reference": convert([float(window["reference"].mean())], slot)[0],
-                "react": 0.0,
-                "band": [[float(value), float(value)]],
-            }
-        )
     return response_objects
 
 
@@ -773,6 +657,37 @@ def _only_sensors_in_fitting_units(
         if unit_fits(unit, compatible_unit=compatible_unit, dimension=unit_dimension)
     ]
     return sensor_query.filter(Sensor.unit.in_(fitting_units))
+
+
+def update_sensor(sensor: Sensor, sensor_data: dict):
+    """Set the sensor's new field values, auditing each change (changes to its attributes per namespace).
+
+    Does not commit the session.
+    """
+    audit_log_data = list()
+    attribute_changes = list()
+    for k, v in sensor_data.items():
+        if getattr(sensor, k) == v:
+            continue
+        if k == "attributes":
+            # One entry per namespace (top-level key) added, changed or removed
+            attribute_changes = attribute_namespace_changes(sensor.attributes, v)
+            continue
+        audit_log_data.append(
+            f"Field name: {k}, Old value: {getattr(sensor, k)}, New value: {v}"
+        )
+    prefix = f"Updated sensor '{sensor.name}': {sensor.id}."
+    if audit_log_data or not attribute_changes:
+        AssetAuditLog.add_record(
+            sensor.generic_asset,
+            f"{prefix} Updated fields: {'; '.join(audit_log_data)}",
+        )
+    for change in attribute_changes:
+        AssetAuditLog.add_record(sensor.generic_asset, f"{prefix} {change}")
+
+    for k, v in sensor_data.items():
+        setattr(sensor, k, v)
+    db.session.add(sensor)
 
 
 class SensorAPI(FlaskView):
@@ -1942,6 +1857,18 @@ class SensorAPI(FlaskView):
         # The sensor in the URL is not enough: the job itself must concern something the user may read
         check_job_read_access(job)
 
+        if job.is_finished and is_sequential_wrap_up_job(job):
+            # The trigger endpoint returns the id of the job wrapping up a sequential schedule, which computes no schedule itself,
+            # so serve the schedule from the job in its chain that computed it.
+            # Until the wrap-up job finishes, its own status says how far the chain got.
+            wrap_up_job_id = job.id
+            job = find_sequential_subjob(job, sensor)
+            if job is None:
+                return unknown_schedule(
+                    f"The scheduling jobs wrapped up by job {wrap_up_job_id} are no longer available."
+                )
+            check_job_read_access(job)
+
         if (
             not current_app.config.get("FLEXMEASURES_FALLBACK_REDIRECT")
             and job.is_failed
@@ -2080,6 +2007,11 @@ class SensorAPI(FlaskView):
         # Optionally add per-slot reaction rules (opt-in via the flex-model field `react`),
         # aligned with the served schedule values.
         reaction_meta = (job.meta or {}).get("reaction_rules", {}).get(sensor.id)
+        if reaction_meta is not None and reaction_meta.get("curve") is None:
+            # A custom scheduler, or a release candidate of v1.2.0, may have stored rules without a curve, which leaves nothing for a client to follow.
+            return unknown_schedule(
+                f"The reaction rules of job {job.id} have no curve, so they cannot be served. Trigger a new schedule, with a scheduler that computes a curve for each device that sets `react`."
+            )
         if reaction_meta is not None:
             response_sign = 1
             if sensor.measures_power:
@@ -2129,7 +2061,13 @@ class SensorAPI(FlaskView):
         ---
         get:
           summary: Fetch a given sensor
-          description: Fetch a given sensor by its ID.
+          description: |
+            Fetch a given sensor by its ID.
+
+            Its ETag header changes when the sensor changes (anything this endpoint returns, its attributes included).
+            Send it back in an If-Match header when you update the sensor, so that you do not overwrite what another client changed meanwhile.
+
+            With the namespace parameter (e.g. ?namespace=s2), only that top-level key of the sensor's attributes is returned, with an ETag of its own.
           security:
             - ApiKeyAuth: []
           parameters:
@@ -2137,9 +2075,20 @@ class SensorAPI(FlaskView):
               name: id
               description: ID of the sensor to fetch.
               schema: SensorId
+            - in: query
+              name: namespace
+              required: false
+              description: A top-level key of the sensor's attributes, such as s2. With it, the response is only that namespace's contents (or {} if it does not exist yet), and the ETag is of those contents.
+              schema:
+                type: string
           responses:
             200:
               description: One Sensor
+              headers:
+                ETag:
+                  description: The ETag of the sensor, as GET returns it. Send it back in If-Match on PATCH, so that the update is refused (412) if the sensor changed meanwhile.
+                  schema:
+                    type: string
               content:
                 application/json:
                   schema: SensorSchema
@@ -2191,7 +2140,13 @@ class SensorAPI(FlaskView):
             - Sensors
         """
 
-        return sensor_schema.dump(sensor), 200
+        namespace, invalid = requested_namespace()
+        if invalid is not None:
+            return invalid
+        if namespace is not None:
+            return namespace_response(sensor.attributes, namespace)
+        body = sensor_schema.dump(sensor)
+        return body, 200, etag_header(body)
 
     @route("", methods=["POST"])
     @use_args(sensor_schema)
@@ -2266,7 +2221,7 @@ class SensorAPI(FlaskView):
         return sensor_schema.dump(sensor), 201
 
     @route("/<id>", methods=["PATCH"])
-    @use_args(partial_sensor_schema)
+    @use_args(partial_sensor_schema, location="json_unless_namespace")
     @use_kwargs({"sensor": SensorIdField(data_key="id")}, location="path")
     @permission_required_for_context("edit-sensors", ctx_arg_name="sensor")
     @as_json
@@ -2286,6 +2241,12 @@ class SensorAPI(FlaskView):
             - entity_address
 
             Only admin users have rights to update the sensor fields. Be aware that changing unit, event resolution and knowledge horizon should currently only be done on sensors without existing belief data (to avoid a serious mismatch), or if you really know what you are doing.
+
+            Send the ETag from GET in an If-Match header to have the update refused (412) if the sensor changed since you read it.
+            Attributes are replaced as a whole, so this keeps you from overwriting what another client changed meanwhile.
+
+            With the namespace parameter (e.g. ?namespace=s2), the body holds only that top-level key's new contents, which replace that namespace alone.
+            Clients that each keep to their own namespace then do not get in each other's way.
           security:
             - ApiKeyAuth: []
           parameters:
@@ -2293,6 +2254,18 @@ class SensorAPI(FlaskView):
               name: id
               description: ID of the sensor to update.
               schema: SensorId
+            - in: query
+              name: namespace
+              required: false
+              description: A top-level key of the sensor's attributes, such as s2. With it, the request body is that namespace's new contents, which replace only that namespace (the rest of the sensor is untouched); If-Match is compared with the namespace's ETag (from GET with the same namespace), so a change elsewhere does not make it stale; and the response is the namespace's new contents with their new ETag.
+              schema:
+                type: string
+            - in: header
+              name: If-Match
+              required: false
+              description: The ETag of the sensor, as read with GET. If the sensor changed since, the update is refused with 412. Without it, the update is made regardless.
+              schema:
+                type: string
           requestBody:
             content:
               application/json:
@@ -2306,6 +2279,11 @@ class SensorAPI(FlaskView):
           responses:
             200:
               description: Updated Sensor
+              headers:
+                ETag:
+                  description: The ETag of the sensor, as GET returns it. Send it back in If-Match on PATCH, so that the update is refused (412) if the sensor changed meanwhile.
+                  schema:
+                    type: string
               content:
                 application/json:
                   schema: SensorSchema
@@ -2327,26 +2305,35 @@ class SensorAPI(FlaskView):
               description: UNAUTHORIZED
             403:
               description: INVALID_SENDER
+            412:
+              description: PRECONDITION_FAILED (the sensor, or with the namespace parameter that namespace, changed since the ETag sent in If-Match)
             422:
               description: UNPROCESSABLE_ENTITY
           tags:
             - Sensors
         """
-        audit_log_data = list()
-        for k, v in sensor_data.items():
-            if getattr(sensor, k) != v:
-                audit_log_data.append(
-                    f"Field name: {k}, Old value: {getattr(sensor, k)}, New value: {v}"
+        namespace, invalid = requested_namespace()
+        if invalid is not None:
+            return invalid
+        if namespace is not None:
+
+            def apply(attributes: dict):
+                update_sensor(
+                    sensor,
+                    partial_sensor_schema.load({"attributes": json.dumps(attributes)}),
                 )
-        audit_log_event = f"Updated sensor '{sensor.name}': {sensor.id}. Updated fields: {'; '.join(audit_log_data)}"
 
-        AssetAuditLog.add_record(sensor.generic_asset, audit_log_event)
-
-        for k, v in sensor_data.items():
-            setattr(sensor, k, v)
-        db.session.add(sensor)
+            return patch_namespace(sensor, "sensor", namespace, apply)
+        if (
+            stale := check_if_match(
+                sensor, "sensor", lambda: sensor_schema.dump(sensor)
+            )
+        ) is not None:
+            return stale
+        update_sensor(sensor, sensor_data)
         db.session.commit()
-        return sensor_schema.dump(sensor), 200
+        body = sensor_schema.dump(sensor)
+        return body, 200, etag_header(body)
 
     @route("/<id>", methods=["DELETE"])
     @use_kwargs({"sensor": SensorIdField(data_key="id")}, location="path")

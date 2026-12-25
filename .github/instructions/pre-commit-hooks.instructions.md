@@ -28,6 +28,7 @@ All hooks must pass with zero failures before committing.
 | **black** | Code formatting (auto-fixes; commit the result) |
 | **mypy** | Type annotations (via `ci/run_mypy.sh`) |
 | **generate-openapi-specs** | OpenAPI spec generation (local only, skipped in CI) |
+| **check-migration-graph** | Database migrations have one Alembic head (merge two with `flexmeasures db merge`), unique revisions, existing `down_revision`s and filenames starting with their revision |
 
 ## Use the pinned tool versions
 

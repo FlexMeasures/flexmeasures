@@ -2222,10 +2222,14 @@ class MetaStorageScheduler(Scheduler):
                 self.flex_model
             )
             for d, sensor_flex_model in enumerate(self.flex_model):
+                state_of_charge = sensor_flex_model["sensor_flex_model"].get(
+                    "state-of-charge"
+                )
+                # Only a sensor reference (a dict) carries a sensor id; a time series (a list) does not.
                 soc_sensor_id = (
-                    sensor_flex_model["sensor_flex_model"]
-                    .get("state-of-charge", {})
-                    .get("sensor", None)
+                    state_of_charge.get("sensor")
+                    if isinstance(state_of_charge, dict)
+                    else None
                 )
                 soc_sensor = None
                 if soc_sensor_id is not None:
@@ -6209,7 +6213,7 @@ class StorageScheduler(MetaStorageScheduler):
         Per flexible device and slot, this returns:
 
         - ``p``: the planned power (MW, consumption positive), the schedule itself;
-        - ``react``: 1 where the device reacts, 0 otherwise (deprecated, as is ``band``; the API derives both from the curve).
+        - ``react``: 1 where the device reacts, 0 otherwise (internal, as is ``band``: neither is served or stored with the scheduling job).
           On the kink, the device reacts wherever it has room to move; off the kink, where its curve is not flat.
           The intended power is the capacity where a capacity binds (hard, or breach-priced and met), the planned connection power at the window's traded peak breach, else the price kink (see :meth:`_intended_connection_power`),
           the same for every reacting device, whatever it could reach itself.

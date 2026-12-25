@@ -19,6 +19,7 @@ from flexmeasures.utils import time_utils
 from flexmeasures.ui import flexmeasures_ui
 from flexmeasures.data.models.user import User, Account
 from flexmeasures.data.models.time_series import Sensor
+from flexmeasures.data.models.generic_assets import GenericAssetType
 from flexmeasures.data.models.charts.chart_types import DEFAULT_SENSOR_CHART_TYPE
 from flexmeasures.ui.utils.chart_defaults import chart_options
 from flexmeasures.ui.utils.color_defaults import get_color_settings
@@ -348,6 +349,14 @@ def svg_asset_icon_name(asset_type_name: str) -> str:
     if asset_type_name:
         asset_type_name = normalize_asset_type_name(asset_type_name.split(".")[-1])
     return NORMALIZED_SVG_ICON_MAPPING.get(asset_type_name, FALLBACK_SVG_ICON)
+
+
+def asset_type_icons() -> dict[str, str]:
+    """The icon of each asset type, by its name, as the asset listings show them."""
+    return {
+        asset_type.name: svg_asset_icon_name(asset_type.name)
+        for asset_type in db.session.scalars(select(GenericAssetType))
+    }
 
 
 def username(user_id) -> str:

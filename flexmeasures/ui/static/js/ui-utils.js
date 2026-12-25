@@ -357,7 +357,7 @@ export async function renderSensor(sensorId) {
                 <b>Name:</b> ${escapeHtml(sensorData.name)},
                 <div style="padding-top: 1px;"></div>
                 <b>Asset:</b> ${Asset === null ? "unknown" : escapeHtml(Asset.name)},
-                <b>Account:</b> ${Account?.name ? escapeHtml(Account.name) : "PUBLIC"}
+                <b>Organisation:</b> ${Account?.name ? escapeHtml(Account.name) : "PUBLIC"}
             </div>
         </div>
     `;
@@ -441,7 +441,7 @@ export function renderSensorSearchResults(
                             }">${sensor.id}</a>,
                             <b>Unit:</b> ${unitHtml(sensor.unit)},
                             <b>Asset:</b> ${Asset === null ? "unknown" : escapeHtml(Asset.name)},
-                            <b>Account:</b> ${
+                            <b>Organisation:</b> ${
                               Account?.name ? escapeHtml(Account.name) : "PUBLIC"
                             }
                         </p>

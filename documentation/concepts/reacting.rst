@@ -366,6 +366,7 @@ so a controller that follows the rules must trigger a new schedule after absorbi
 once the state of charge has drifted by a set amount from the plan, and in any case before a target.
 Likewise, when a deviation goes beyond the curve's ends (the band exit), trigger a new schedule.
 Keep one request in flight at a time, whichever of the two reasons comes first.
+Such a new schedule starts from the latest measurements, as FlexMeasures first refreshes the near term of the forecasts of the inflexible devices (see :ref:`scheduling_refresh_forecasts`).
 
 A deviation beyond a curve's end that lasts only a moment, such as a kettle, is usually not worth a new schedule,
 so a controller asks for one only once enough energy has gone past the curve's end, for long enough.
