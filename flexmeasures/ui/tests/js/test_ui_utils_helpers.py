@@ -65,6 +65,20 @@ def test_extract_api_error_message(assert_js):
         """)
 
 
+def test_a_nested_validation_error_names_its_fields(assert_js):
+    """The user API nests a role's error under the role's position, which has to read as a field rather than as [object Object]."""
+    assert_js("""
+        import { extractApiErrorMessage } from "/js/ui-utils.js";
+        const message = extractApiErrorMessage(
+            {message: {json: {flexmeasures_roles: {1: ["Field may not be null."]}}}, status: "UNPROCESSABLE_ENTITY"},
+            "Unprocessable Entity",
+        );
+        eq("the error names the role's field", message,
+           "<b>flexmeasures_roles.1</b>: Field may not be null.");
+        check("no part of it is stringified as an object", !message.includes("[object Object]"), message);
+        """)
+
+
 def test_reactive_state(assert_js):
     assert_js("""
         import { createReactiveState } from "/js/ui-utils.js";

@@ -33,6 +33,7 @@ Bugfixes
 * On asset and user pages, users whose menu has no *Assets* or *Users* item, such as users without admin rights, see *My Account* highlighted, as they reach those pages through it [see `PR #3025 <https://www.github.com/FlexMeasures/flexmeasures/pull/3025>`_]
 * The audit log no longer says a change to an organisation or an automation was made "via API" when it may have been made in the UI, which makes its changes through the API, too; it now says "via the API or UI" [see `PR #3024 <https://www.github.com/FlexMeasures/flexmeasures/pull/3024>`_]
 
+* Editing a user with the ``admin`` role no longer sends a null role, which the API refused with a 422, and a refused edit now names the field the API objects to rather than showing ``[object Object]``; a user's own roles and active status are shown but cannot be edited, as the API already forbade [see `PR #3051 <https://www.github.com/FlexMeasures/flexmeasures/pull/3051>`_]
 
 v1.2.2 | January xx, 2027
 ============================
