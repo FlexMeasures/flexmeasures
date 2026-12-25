@@ -69,6 +69,7 @@ Opting in
 Reaction rules are opt-in, per device: set ``react`` to true in the device's flex-model (see :ref:`flexibility_configuration`),
 in the trigger or in the flex-model stored on the device's asset.
 A schedule triggered without it is served exactly as before.
+A device cannot set ``react`` yet if any of its ``operation-modes`` has a ``charging-efficiency`` or ``discharging-efficiency`` of its own.
 
 .. code-block:: json
 
