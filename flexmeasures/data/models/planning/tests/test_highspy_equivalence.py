@@ -479,10 +479,115 @@ def scenario_tied_commitments():
     )
 
 
+#: The capacity of each phase in the scenarios below: a hard one, and a lower one with a breach price.
+PHASE_CAPACITY, PHASE_SOFT_CAPACITY = 0.3, 0.25
+#: A single-phase load on the first phase, next to a three-phase battery and a single-phase charger there.
+PHASE_LOAD = 0.1
+
+
+def _phase_breach(index, phase: int, devices: list[int], shares: dict | None):
+    return FlowCommitment(
+        name=f"phase {phase} breaches",
+        quantity=PHASE_SOFT_CAPACITY,
+        upwards_deviation_price=60,
+        downwards_deviation_price=0,
+        index=index,
+        device=pd.Series([devices] * len(index), index=index),
+        device_group=pd.Series({d: f"phase {phase}" for d in devices}),
+        device_share=shares,
+    )
+
+
+def _phase_scenario(batteries: list[pd.DataFrame], shares_per_phase, **kwargs):
+    """The given battery (or batteries, one per phase), a charger and a load on the first phase, and one capacity per phase."""
+    index = make_index()
+    n = len(batteries)
+    charger = make_battery_constraints(
+        soc_at_start=0, soc_max=1, power_capacity=0.2, roundtrip_efficiency=1
+    )
+    charger["derivative min"] = 0
+    charger.loc[index[-1], "min"] = 1
+    load = initialize_df(COLUMNS, START, END, RESOLUTION)
+    load["derivative equals"] = PHASE_LOAD
+    capacity = initialize_df(COLUMNS, START, END, RESOLUTION)
+    capacity["derivative max"] = PHASE_CAPACITY
+    capacity["derivative min"] = -PHASE_CAPACITY
+    groups = [[phase % n] + ([n, n + 1] if phase == 0 else []) for phase in range(3)]
+    return dict(
+        device_constraints=[*batteries, charger, load],
+        ems_constraints=[capacity.copy() for _ in groups],
+        ems_constraint_groups=groups,
+        ems_constraint_shares=shares_per_phase,
+        commitments=[
+            FlowCommitment(
+                name="energy",
+                quantity=0,
+                upwards_deviation_price=make_prices(index),
+                downwards_deviation_price=make_prices(index),
+                index=index,
+                device=pd.Series([list(range(n + 2))] * len(index), index=index),
+                device_group=pd.Series({d: "site" for d in range(n + 2)}),
+            ),
+            *(
+                _phase_breach(
+                    index, phase, groups[phase], (shares_per_phase or [None] * 3)[phase]
+                )
+                for phase in range(3)
+            ),
+        ],
+        initial_stock=0,
+        **kwargs,
+    )
+
+
+def scenario_shares_on_three_phases():
+    """A battery with a third of its power on each phase, where the phases have a hard and a breach-priced capacity."""
+    battery = make_battery_constraints(
+        soc_at_start=0, soc_max=6, power_capacity=1.2, roundtrip_efficiency=0.9
+    )
+    return _phase_scenario([battery], [{0: 1 / 3}] * 3)
+
+
+def scenario_coupled_batteries_on_three_phases():
+    """The same battery, described as one third of a battery per phase, coupled to run in step."""
+    thirds = [
+        make_battery_constraints(
+            soc_at_start=0, soc_max=2, power_capacity=0.4, roundtrip_efficiency=0.9
+        )
+        for _ in range(3)
+    ]
+    return _phase_scenario(
+        thirds, None, coupling_groups={"battery": [(0, 1.0), (1, 1.0), (2, 1.0)]}
+    )
+
+
+@pytest.mark.parametrize("solver", ["appsi_highs", "highspy"])
+def test_shares_match_coupled_devices(app, solver):
+    """One device with a share on each phase is the model of coupled devices, one per phase, also for a battery that runs both ways."""
+    schedule, costs, results, _ = run_with_solver(
+        app, solver, scenario_shares_on_three_phases
+    )
+    coupled, coupled_costs, coupled_results, _ = run_with_solver(
+        app, solver, scenario_coupled_batteries_on_three_phases
+    )
+    assert results.solver.termination_condition == "optimal"
+    assert coupled_results.solver.termination_condition == "optimal"
+    assert costs == pytest.approx(coupled_costs, abs=1e-5)
+    battery, charger, load = schedule
+    np.testing.assert_allclose(battery, sum(coupled[:3]), atol=1e-5)
+    np.testing.assert_allclose(charger, coupled[3], atol=1e-5)
+    # The first phase, which the other devices are on, is what limits the battery, in both directions.
+    first_phase = battery / 3 + charger + load
+    assert first_phase.max() == pytest.approx(PHASE_CAPACITY, abs=1e-6)
+    assert first_phase.min() >= -PHASE_CAPACITY - 1e-6
+    assert (battery / 3).min() == pytest.approx(-PHASE_CAPACITY, abs=1e-6)
+
+
 @pytest.mark.parametrize(
     "make_scenario",
     [
         scenario_battery_with_prices,
+        scenario_shares_on_three_phases,
         scenario_battery_with_soc_targets,
         scenario_stock_delta_outrunning_the_battery,
         scenario_battery_with_site_capacity_and_breach_prices,
