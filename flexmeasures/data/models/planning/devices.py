@@ -447,8 +447,10 @@ class DeviceInventory:
     1. flexible devices (flex-model entries with role DEVICE), in flex-model order,
     2. inflexible devices declared in the flex-model (as their own asset), in
        flex-model order,
-    3. top-level (electricity) inflexible devices from the flex-context, in order,
-    4. each commodity context's own inflexible devices, in the order the
+    3. electricity inflexible devices from the flex-context: the electricity
+       commodity context when one is listed, otherwise the top-level fields,
+       in order,
+    4. each other commodity context's inflexible devices, in the order the
        commodity contexts are given.
 
     Within each context, inflexible devices are enumerated per field in
@@ -606,13 +608,26 @@ class DeviceInventory:
             device.index = index
             inventory.inflexible_devices.append(device)
             index += 1
-        index = inventory._register_inflexible_devices(
-            flex_context, "electricity", index
+        commodity_contexts = flex_context.get("commodity_contexts", [])
+        lists_electricity = any(
+            context.get("commodity") == "electricity" for context in commodity_contexts
         )
-        for commodity_context in flex_context.get("commodity_contexts", []):
+        # Top-level inflexible devices describe electricity. When an electricity
+        # commodity context is listed, only that entry counts (see merge_flex_contexts
+        # and GH-2848); otherwise the top level serves as the electricity context.
+        if lists_electricity:
+            for commodity_context in commodity_contexts:
+                index = inventory._register_inflexible_devices(
+                    commodity_context, commodity_context["commodity"], index
+                )
+        else:
             index = inventory._register_inflexible_devices(
-                commodity_context, commodity_context["commodity"], index
+                flex_context, "electricity", index
             )
+            for commodity_context in commodity_contexts:
+                index = inventory._register_inflexible_devices(
+                    commodity_context, commodity_context["commodity"], index
+                )
 
         assert all(
             device.index == d for d, device in enumerate(inventory.devices)

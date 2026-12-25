@@ -618,6 +618,29 @@ def test_flat_context_inflexible_device_has_no_group():
     assert inventory.inflexible_devices[0].group_key is None
 
 
+def test_top_level_inflexible_devices_skipped_when_electricity_commodity_is_listed():
+    """GH-2848: when an electricity commodity context exists, top-level inflexible devices are not enumerated.
+
+    They describe the same electricity fields as the listed context; counting both duplicates load.
+    """
+    load_a = make_sensor(911)
+    load_b = make_sensor(913)
+    inventory = DeviceInventory.from_flex_config(
+        [{"sensor": make_sensor(1)}],
+        {
+            "inflexible_device_sensors": [load_a, load_b],
+            "commodity_contexts": [
+                {
+                    "commodity": "electricity",
+                    "inflexible_device_sensors": [load_a, load_b],
+                },
+                {"commodity": "gas"},
+            ],
+        },
+    )
+    assert [device.sensor_id for device in inventory.inflexible_devices] == [911, 913]
+
+
 def test_inflexible_fields_per_commodity():
     """The new fields are also read from each commodity context, after the top-level ones."""
     battery = make_sensor(1)
