@@ -33,6 +33,12 @@ RESOLUTION = timedelta(hours=1)
 TOLERANCE = 1e-6  # MW
 
 
+@pytest.fixture
+def no_value_after_the_schedule(monkeypatch):
+    """Give the energy left at the end of the schedule no value, for tests that work out a plan by hand over a few hours with nothing after them."""
+    monkeypatch.setattr(StorageScheduler, "_value_stocks_at_end", lambda *args: [])
+
+
 def _build_site(
     db,
     site_name: str,
@@ -330,7 +336,7 @@ def test_house_as_forecast_keeps_the_plan(app, db, load_kw):
             assert setpoint == row["p"]
 
 
-def test_react_classes_on_a_mixed_day(app, db):
+def test_react_classes_on_a_mixed_day(app, db, no_value_after_the_schedule):
     """The react share is classified per slot, following the rules of the reaction rules.
 
     Four hourly slots (prices in EUR/MWh as consumption/production, powers in kW):
@@ -384,7 +390,7 @@ def _mode_battery(sensor: Sensor, **extra) -> dict:
     )
 
 
-def test_mode_shaped_plan_is_balanced_at_its_miss(app, db):
+def test_mode_shaped_plan_is_balanced_at_its_miss(app, db, no_value_after_the_schedule):
     """A plan that operation modes keep 0.2 kW off zero still reacts, against the balance point rather than the forecast.
 
     Two hourly slots. In the first, 1.2 kW of surplus sun meets a feed-in price (5) below the import price (50):
@@ -905,7 +911,9 @@ def test_off_the_kink_importing_absorbs_what_crosses_the_kink(app, db):
     assert _react(row, reference - reference) == pytest.approx(0.004, abs=TOLERANCE)
 
 
-def test_off_the_kink_exporting_absorbs_what_crosses_the_kink(app, db):
+def test_off_the_kink_exporting_absorbs_what_crosses_the_kink(
+    app, db, no_value_after_the_schedule
+):
     """A battery discharging while exporting, with feed-in below import, absorbs only the extra load that would make the site import, and follows the plan against extra production.
 
     The battery starts with 8 kWh. Feed-in pays 90 in the first hour, and a 3 kW load meets an import price of 100 in the second,
@@ -957,7 +965,9 @@ def test_off_the_kink_exporting_absorbs_what_crosses_the_kink(app, db):
     assert _react(row, reference - reference) == pytest.approx(-0.005, abs=TOLERANCE)
 
 
-def test_off_the_kink_exporting_at_the_power_limit_follows_the_plan(app, db):
+def test_off_the_kink_exporting_at_the_power_limit_follows_the_plan(
+    app, db, no_value_after_the_schedule
+):
     """A battery at its discharge limit while exporting, with feed-in below import, is off the kink and follows the plan.
 
     The mirror of the charger at its limit while importing: the battery starts full (20 kWh) and feed-in pays in both hours,
@@ -2125,7 +2135,7 @@ def test_hard_site_capacity_is_a_constraint_not_a_price(
     ids=["stored-only", "stored-first", "trigger-order"],
 )
 def test_devices_react_in_flex_model_order_which_a_trigger_can_set(
-    app, db, trigger, order
+    app, db, no_value_after_the_schedule, trigger, order
 ):
     """Two equal batteries on child assets A and B, each with its flex-model stored on the asset, react in the order of the merged flex-model (as documented).
 
