@@ -480,6 +480,11 @@ To do so, overwrite ``get_provider_account`` in the generator:
     def get_provider_account(self):
         return db.session.scalar(select(Account).filter_by(name="My weather service"))
 
+The hook takes no arguments.
+Decide from what the generator itself knows: its class and its configuration, ``self._config``, validated against its schema.
+It is not handed the sensors or assets written to — if your decision needs those, overwrite ``derive_source_account(output_sensors)`` or the ``source_account`` property instead.
+FlexMeasures calls the hook only when no organisation owns any of the assets written to.
+
 FlexMeasures calls it when it looks up or creates a data source, so existing data sources keep the organisation they have.
 The organisation is part of what identifies a data source.
 So once the plugin names one, a new automation, or an existing one given a new configuration, no longer finds the data source it made before without an organisation, and gets a new one.
