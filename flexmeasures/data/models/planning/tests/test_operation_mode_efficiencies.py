@@ -376,24 +376,14 @@ def test_schema_refuses_an_efficiency_that_makes_no_sense(mode, field):
     assert list(exc_info.value.messages) == [field]
 
 
-def test_schema_refuses_reaction_rules_for_modes_with_their_own_efficiency(app):
+def test_schema_accepts_reaction_rules_for_modes_with_their_own_efficiency(app):
     flex_model = {
         "react": True,
         "operation-modes": [
             {"consumption-range": ["0 kW", "1 kW"], "charging-efficiency": "90%"}
         ],
     }
-    schema = StorageFlexModelSchema(start=START, sensor=None)
-    with pytest.raises(ValidationError) as exc_info:
-        schema.load(flex_model)
-    assert list(exc_info.value.messages) == ["react"]
-    # Either one by itself is fine.
-    schema.load({**flex_model, "react": False})
-    del flex_model["operation-modes"][0]["charging-efficiency"]
-    schema.load(flex_model)
-
-
-# --- storage scheduler ----------------------------------------------------------
+    assert StorageFlexModelSchema(start=START, sensor=None).load(flex_model)["react"]
 
 
 @pytest.fixture

@@ -21,6 +21,7 @@ COST_PARAMETERS = {
     "device_kinks": "kinks in the device's own power, (position, slope[, side]): each position is a breakpoint",
     "energy_value": "the device's values of energy, a tilt at its plan: the plan is a breakpoint",
     "downstream": "later devices, whose least costs are ConvexPWL (see _downstream_costs): their xs are breakpoints",
+    "range_costs": "the device's value of energy per range, as ConvexPWL (see _mode_piece_costs): their xs are breakpoints",
 }
 
 #: The parameters of ``StorageScheduler._response_curve`` that carry no cost.
@@ -121,6 +122,7 @@ DEVICE = dict(ranges=[(-1.0, 1.0)], p=0.0, value_up=0.5, value_down=0.5)
             energy_value=(0.0, 1.0, 0.5, 0.5),
             downstream=[{**DEVICE, "value_up": lambda u: u**2}],
         ),
+        dict(energy_value=(0.0, 1.0, 0.5, 0.5), range_costs=[lambda u: u**2]),
     ],
     ids=[
         "a kink with a fourth term",
@@ -131,6 +133,7 @@ DEVICE = dict(ranges=[(-1.0, 1.0)], p=0.0, value_up=0.5, value_down=0.5)
         "a value of energy with a fifth term",
         "a later device with an unknown cost",
         "a later device with a callable value",
+        "a callable cost per range",
     ],
 )
 def test_a_cost_the_curve_does_not_know_raises(kwargs):
@@ -139,7 +142,9 @@ def test_a_cost_the_curve_does_not_know_raises(kwargs):
     arguments = dict(kinks=[(0.0, 1.0)])
     arguments.update(kwargs)
     kinks = arguments.pop("kinks")
-    with pytest.raises(TypeError, match="piecewise|kinks|four numbers|numbers|pairs"):
+    with pytest.raises(
+        TypeError, match="piecewise|ConvexPWL|kinks|four numbers|numbers|pairs"
+    ):
         StorageScheduler._response_curve(
             [(-1.0, 1.0)], 0.0, 0.0, kinks, 1e-6, **arguments
         )
