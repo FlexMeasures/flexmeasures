@@ -4,6 +4,11 @@
 FlexMeasures CLI Changelog
 **************************
 
+since v1.3.0 | January xx, 2027
+=================================
+
+* ``flexmeasures add automation`` and ``flexmeasures edit automation`` warn about each automation newly waited for that never succeeded, whose latest run failed (unless its failure is allowed for) or which is inactive, and print the ``flexmeasures jobs run-automation --with-upstream`` command to start the chain.
+
 since v1.2.1 | December 21, 2026
 =================================
 

@@ -585,6 +585,12 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         </div>
         {% endif %}
 
+        <!-- Filled after saving an automation that waits for automations which do not deliver yet (see showUpstreamWarnings). -->
+        <div class="alert alert-warning alert-dismissible d-none" id="upstreamWarnings" role="alert">
+          <div id="upstreamWarningsBody"></div>
+          <button type="button" class="btn-close" aria-label="Close" onclick="$('#upstreamWarnings').addClass('d-none')"></button>
+        </div>
+
         <div class="text-muted small mb-1" id="automationsRefreshedAt"
           title="This page brings itself up to date about once a minute, while it is the tab in front and nothing is open over it."></div>
 
@@ -656,6 +662,8 @@ An active automation follows its cron recurrence in the timezone shown below. Th
   // How often the listing catches up with the server, while the tab is in front and nothing is open.
   const REFRESH_INTERVAL_MS = 60000;
   let loadInFlight = false;
+  // The type whose tab the next refresh brings to the front, such as that of an automation just saved, or null.
+  let typeToShowOnRefresh = null;
   // Which automations to list by their monitoring: "all", "monitored" or "unmonitored".
   let monitoringFilter = "all";
   // The last listing from the server, so that changing the filter does not need another request.
@@ -725,6 +733,48 @@ An active automation follows its cron recurrence in the timezone shown below. Th
 
   function showAutomationsError(message) {
     $("#automations_err").removeClass("d-none").text(message);
+  }
+
+  /* Say which of the automations a saved automation waits for do not deliver yet, and offer to run the chain up to it, but never run it unasked.
+     The alert names the saved automation, as it sits above the listing rather than next to it.
+     Only an upstream automation that has yet to succeed, or whose latest run failed, calls for running the chain:
+     an inactive one would not run along, and one whose runs are refused would be refused again. */
+  function upstreamWarningsHtml(automation, upstreamWarnings) {
+    const saved = `<p class="mb-2 fw-semibold">${esc(automation.name)} (automation ${automation.id}) was saved, but:</p>`;
+    const messages = upstreamWarnings.map((warning) => `<p class="mb-2">${esc(warning.message)}</p>`);
+    const runnable = upstreamWarnings.some((warning) => ["never-succeeded", "latest-run-failed"].includes(warning.problem));
+    const runButton = runnable ? `
+      <button type="button" class="btn btn-sm btn-primary run-automation" data-automation-id="${automation.id}" data-include="upstream"
+        title="Run the automations it waits for, directly or through others, and then this one. You get to see what runs first.">Run up to ${esc(automation.name)}</button>` : "";
+    return saved + messages.join("") + runButton;
+  }
+
+  function showUpstreamWarnings(automation, upstreamWarnings) {
+    $("#upstreamWarningsBody").html(upstreamWarningsHtml(automation, upstreamWarnings));
+    $("#upstreamWarnings").removeClass("d-none");
+  }
+
+  /* After saving, reload the page, unless there is a warning to read, which a reload would wipe;
+     then close the form and refresh the listing in place. */
+  function afterAutomationSaved(modalId, res) {
+    const upstreamWarnings = res["upstream-warnings"] || [];
+    if (!upstreamWarnings.length) {
+      location.reload();
+      return;
+    }
+    bootstrap.Modal.getOrCreateInstance(document.getElementById(modalId)).hide();
+    showUpstreamWarnings(res, upstreamWarnings);
+    // A refresh already under way started before the save, so it would not show it: wait for it, then refresh again.
+    // That refresh brings the tab that lists the saved automation to the front, as the tab of a type the page did not list yet only shows then.
+    const refresh = () => {
+      if (loadInFlight) {
+        setTimeout(refresh, 300);
+        return;
+      }
+      typeToShowOnRefresh = res.type;
+      loadAutomations({ rebuild: true });
+    };
+    refresh();
   }
 
   function clearAutomationsError() {
@@ -2413,13 +2463,18 @@ An active automation follows its cron recurrence in the timezone shown below. Th
       showAutomationsError(`Automation ${automationId} is not listed here.`);
       return;
     }
-    const tab = document.getElementById(`${automation.type}-tab`);
-    if (tab) {
-      bootstrap.Tab.getOrCreateInstance(tab).show();
-    }
+    showTypeTab(automation.type);
     const modal = document.getElementById(`AutomationInfoModal-${automation.id}`);
     if (modal) {
       bootstrap.Modal.getOrCreateInstance(modal).show();
+    }
+  }
+
+  // Bring the tab of an automation type to the front.
+  function showTypeTab(automationType) {
+    const tab = document.getElementById(`${automationType}-tab`);
+    if (tab) {
+      bootstrap.Tab.getOrCreateInstance(tab).show();
     }
   }
 
@@ -2491,6 +2546,10 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         lastListedAutomations = res.automations;
         renderAutomationsTables({ rebuild });
         markAutomationsRefreshed();
+        if (typeToShowOnRefresh !== null) {
+          showTypeTab(typeToShowOnRefresh);
+          typeToShowOnRefresh = null;
+        }
         // The listing counts the jobs itself, so it is also where it says when Redis could not be reached.
         if (res["redis-connection-err"]) {
           showAutomationsError(res["redis-connection-err"]);
@@ -2504,6 +2563,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
       },
       error: function (xhr) {
         console.error("Error fetching automations:", xhr);
+        typeToShowOnRefresh = null;  // a later refresh, maybe long after, should not move the page by itself
         for (const automationType of AUTOMATION_TYPES) {
           makeAutomationsTable(automationType, []);
           $(`#automationsTable-${automationType}`).hide();
@@ -2872,7 +2932,7 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         method: "PATCH",
         contentType: "application/json",
         data: JSON.stringify(automationData),
-        success: () => location.reload(),
+        success: (res) => afterAutomationSaved("editAutomationModal", res),
         error: function (xhr) {
           $("#editAutomationErr").removeClass("d-none").text(editRefusalText(xhr));
         },
@@ -3212,11 +3272,11 @@ An active automation follows its cron recurrence in the timezone shown below. Th
         method: "POST",
         contentType: "application/json",
         data: JSON.stringify(automationData),
-        success: function () {
-          // The automation is made, so the draft it came from is not kept for the reloaded page.
+        success: function (res) {
+          // The automation is made, so the draft it came from is not kept, whether the page reloads or stays to show a warning.
           setNewAutomationDraft(false);
           saveNewAutomationDraft();
-          location.reload();
+          afterAutomationSaved("newAutomationModal", res);
         },
         error: function (xhr) {
           $("#newAutomationErr").removeClass("d-none").text(apiError(xhr, "Could not create the automation."));

@@ -68,6 +68,14 @@ def _waits_for(response) -> list[dict]:
     ]
 
 
+def _assert_gives_nothing_away(response, unreadable: Automation):
+    """Check that a response names neither an automation its requester may not read, nor its asset, as a warning about it would."""
+    text = response.get_data(as_text=True)
+    assert "upstream-warnings" not in response.json
+    assert unreadable.name not in text
+    assert unreadable.asset.name not in text
+
+
 def _post(client, battery, sensor, depends_on, cron="0 6 * * *"):
     return client.post(
         url_for("AssetAPI:post_automation", id=battery.id),
@@ -166,6 +174,8 @@ def test_post_automation_refuses_to_wait_for_an_unreadable_automation(
     with app.test_client() as client:
         foreign = _post(client, battery, sensor, [{"automation": foreign_id}])
         unknown = _post(client, battery, sensor, [{"automation": unknown_id}])
+    # The access check comes before any warning is built, though this automation never ran, so no warning gives it away.
+    _assert_gives_nothing_away(foreign, upstream["foreign"])
     assert foreign.status_code == unknown.status_code == 422, foreign.json
     assert foreign.get_data(as_text=True).replace(
         str(foreign_id), "<id>"
@@ -237,6 +247,68 @@ def test_patch_automation_dependencies(
 @pytest.mark.parametrize(
     "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
 )
+def test_saving_dependencies_warns_about_upstream_automations_that_did_not_deliver_yet(
+    app, fresh_db, upstream_automations, requesting_user
+):
+    """Creating an automation warns about the ones it waits for that never succeeded, and an update only about those it newly waits for."""
+    battery, sensor, upstream = upstream_automations
+    upstream["public"].active = False
+    fresh_db.session.commit()
+    with app.test_client() as client:
+        created = _post(client, battery, sensor, [{"automation": upstream["own"].id}])
+        assert created.status_code == 201, created.json
+        message = (
+            f"Upstream on test_battery (automation {upstream['own'].id}) has not run yet,"
+            " so this automation's runs go ahead without its results until it first runs."
+        )
+        assert created.json["upstream-warnings"] == [
+            {
+                "automation": upstream["own"].id,
+                "name": "Upstream on test_battery",
+                "asset": battery.id,
+                "asset-name": battery.name,
+                "problem": "never-succeeded",
+                "last-succeeded-at": None,
+                "message": message,
+            }
+        ]
+        assert created.json["warnings"] == [message]
+        # Nothing was run for it.
+        assert fresh_db.session.scalars(select(AutomationRun)).all() == []
+        url = url_for(
+            "AssetAPI:patch_automation", id=battery.id, automation_id=created.json["id"]
+        )
+
+        renamed = client.patch(
+            url,
+            json={
+                "name": "Renamed",
+                "depends-on": [{"automation": upstream["own"].id}],
+            },
+        )
+        assert renamed.status_code == 200, renamed.json
+        assert renamed.json["upstream-warnings"] == []
+        assert renamed.json["warnings"] == []
+
+        extended = client.patch(
+            url,
+            json={
+                "depends-on": [
+                    {"automation": upstream["own"].id},
+                    {"automation": upstream["public"].id},
+                ]
+            },
+        )
+    assert extended.status_code == 200, extended.json
+    assert [
+        (warning["automation"], warning["problem"])
+        for warning in extended.json["upstream-warnings"]
+    ] == [(upstream["public"].id, "inactive")]
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
 def test_patch_automation_refuses_to_wait_for_an_unreadable_automation(
     app, fresh_db, upstream_automations, requesting_user
 ):
@@ -250,6 +322,7 @@ def test_patch_automation_refuses_to_wait_for_an_unreadable_automation(
             ),
             json={"depends-on": [{"automation": upstream["foreign"].id}]},
         )
+    _assert_gives_nothing_away(response, upstream["foreign"])
     assert response.status_code == 422, response.json
     fresh_db.session.expire_all()
     assert fresh_db.session.get(Automation, upstream["own"].id).dependencies == []

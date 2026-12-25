@@ -50,6 +50,7 @@ from flexmeasures.cli.utils import (
     warn_plan_quota_restrictions,
     add_cli_options_from_schema,
     assemble_automation_dependencies,
+    echo_upstream_warnings,
     split_commas,
 )
 from flexmeasures.data import db
@@ -63,6 +64,7 @@ from flexmeasures.data.scripts.data_gen import (
 from flexmeasures.data.services.automations import (
     AutomationSensorsUnknown,
     create_automation,
+    get_upstream_warnings,
     RecurringAutomationFixesAMoment,
     _source_refusal,
 )
@@ -2236,6 +2238,13 @@ def add_automation(  # noqa: C901
         f"{'critical ' if critical else ''}automation '{name}' (ID: {automation.id})"
         f" for {automation_type} on asset {asset.id}, recurring per cron string '{cronstr}' in timezone '{automation.timezone}'.",
         **MsgStyle.SUCCESS,
+    )
+    echo_upstream_warnings(
+        automation.id,
+        get_upstream_warnings(
+            automation,
+            [dependency.upstream.id for dependency in automation.dependencies],
+        ),
     )
 
 

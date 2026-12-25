@@ -380,3 +380,70 @@ def test_a_mixed_allow_failure_box_says_what_it_stands_for(assert_js):
         page.showAllowFailure("#box", [{{automation: 7, "allow-failure": true}}]);
         check("where they do not, it goes", document.querySelector("#boxMixed").classList.contains("d-none"));
     """)
+
+
+def test_saving_a_dependency_warns_and_offers_to_run_up_to_here(assert_js):
+    script = automation_script(can_manage=True, can_run=True)
+    assert_js(f"""
+        // Keep the page's ready callback from trying to fetch data; exercise its helpers directly.
+        window.$ = () => ({{ready: () => {{}}}});
+        const page = new Function({json.dumps(script)} + "\\nreturn {{ upstreamWarningsHtml }};")();
+        const doc = (html) => new DOMParser().parseFromString(html, "text/html");
+        const neverRan = {{automation: 4, problem: "never-succeeded", message: "Pull <prices> (automation 4) has not run yet."}};
+        const inactive = {{automation: 5, problem: "inactive", message: "Pull meter data (automation 5) is inactive."}};
+        const saved = {{id: 9, name: "Battery <schedule>"}};
+        const warned = doc(page.upstreamWarningsHtml(saved, [neverRan, inactive]));
+        eq("it first names the saved automation, as the alert sits above the listing, and then each upstream automation's message, as text",
+           [...warned.querySelectorAll("p")].map((p) => p.textContent),
+           ["Battery <schedule> (automation 9) was saved, but:", neverRan.message, inactive.message]);
+        const button = warned.querySelector("button.run-automation");
+        eq("it offers to run the chain up to the saved automation, by name, through the run plan",
+           [button.textContent, button.dataset.automationId, button.dataset.include], ["Run up to Battery <schedule>", "9", "upstream"]);
+        eq("an inactive upstream automation alone would not run along, so nothing is offered",
+           doc(page.upstreamWarningsHtml(saved, [inactive])).querySelector("button"), null);
+        const refused = {{automation: 6, problem: "runs-refused", message: "The runs of Pull weather (automation 6) are refused."}};
+        eq("nor for an upstream automation whose runs are refused, which would be refused again",
+           doc(page.upstreamWarningsHtml(saved, [refused, inactive])).querySelector("button"), null);
+    """)
+
+
+def test_saving_with_warnings_shows_the_tab_listing_the_saved_automation(assert_js):
+    """The alert is about the saved automation, so the tab that lists it comes to the front, once the listing holds it."""
+    script = automation_script(can_manage=True, can_run=True)
+    assert_js(f"""
+        document.body.insertAdjacentHTML("beforeend", `
+            <div id="automationTypeTabs"><button id="forecasting-tab" data-bs-toggle="tab" class="active"></button><button id="scheduling-tab" data-bs-toggle="tab"></button></div>
+            <div class="d-none" id="upstreamWarnings"><div id="upstreamWarningsBody"></div></div>
+            <div id="newAutomationModal"></div>`);
+        const shown = [];
+        window.bootstrap = {{
+            Tab: {{getOrCreateInstance: (element) => ({{show: () => shown.push(element.id)}})}},
+            Modal: {{getOrCreateInstance: () => ({{hide: () => {{}}}})}},
+        }};
+        const listed = [];
+        window.$ = (selector) => ({{
+            ready: () => {{}},
+            html(html) {{ document.querySelector(selector).innerHTML = html; return this; }},
+            removeClass(name) {{ document.querySelector(selector).classList.remove(name); return this; }},
+        }});
+        window.$.ajax = (options) => {{
+            listed.push(shown.length);
+            options.success({{automations: [{{id: 9, type: "scheduling", name: "Battery schedule"}}]}});
+            options.complete();
+        }};
+        const page = new Function({json.dumps(script)}
+            + "\\nrenderAutomationsTables = () => {{}}; markAutomationsRefreshed = () => {{}}; clearAutomationsError = () => {{}};"
+            + "\\nreturn {{ afterAutomationSaved, setLoadInFlight: (inFlight) => {{ loadInFlight = inFlight; }} }};")();
+
+        // A refresh that started before the save does not list the saved automation yet, so its tab waits for the next one.
+        page.setLoadInFlight(true);
+        page.afterAutomationSaved("newAutomationModal", {{
+            id: 9, type: "scheduling", name: "Battery schedule",
+            "upstream-warnings": [{{automation: 4, problem: "never-succeeded", message: "Pull prices (automation 4) has not run yet."}}],
+        }});
+        check("the alert shows at once", !document.getElementById("upstreamWarnings").classList.contains("d-none"));
+        eq("but no tab moves before the listing holds the saved automation", shown, []);
+        page.setLoadInFlight(false);
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        eq("the refresh after the save lists it, and then brings its tab to the front", [listed, shown], [[0], ["scheduling-tab"]]);
+    """)
