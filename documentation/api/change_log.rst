@@ -8,8 +8,8 @@ API change log
 v3.0-44 | January xx, 2027
 """"""""""""""""""""""""""""
 
-- The ``group`` field of a flex-model entry also takes a list of groups, and a ``share`` per group: the share of the device's power that counts towards the group, as a fraction (``"1/3"``), a percentage (``"50%"``) or a number (``0.5``), by default 100%. This holds for ``POST /api/v3_0/assets/<id>/schedules/trigger``, and for the flex-model stored on an asset (``POST /api/v3_0/assets`` and ``PATCH /api/v3_0/assets/<id>``). A single group without a share works as before [see `PR #3102 <https://www.github.com/FlexMeasures/flexmeasures/pull/3102>`_].
-- ``GET /api/v3_0/sensors/<id>/schedules/<uuid>``: in the ``groups`` of a reaction object, a member of which only a share of its power counts towards the group comes with that ``share``, such as ``{"sensor": 15, "share": 0.5}``. Members that count in full are served as before, without a ``share``. A client that applies the reaction rules of devices with shares has to read it [see `PR #3102 <https://www.github.com/FlexMeasures/flexmeasures/pull/3102>`_].
+- The ``group`` field of a flex-model entry also takes a list of groups, and a ``share`` per group: the share of the device's power that counts towards the group, as a fraction (``"1/3"``), a percentage (``"50%"``) or a number (``0.5``), by default 100%. This holds for ``POST /api/v3_0/assets/<id>/schedules/trigger``, and for the flex-model stored on an asset (``POST /api/v3_0/assets`` and ``PATCH /api/v3_0/assets/<id>``). A single group without a share works as before [see `PR #3103 <https://www.github.com/FlexMeasures/flexmeasures/pull/3103>`_].
+- ``GET /api/v3_0/sensors/<id>/schedules/<uuid>``: in the ``groups`` of a reaction object, a member of which only a share of its power counts towards the group comes with that ``share``, such as ``{"sensor": 15, "share": 0.5}``. Members that count in full are served as before, without a ``share``. A client that applies the reaction rules of devices with shares has to read it [see `PR #3103 <https://www.github.com/FlexMeasures/flexmeasures/pull/3103>`_].
 
 v3.0-43 | January xx, 2027
 """"""""""""""""""""""""""""
