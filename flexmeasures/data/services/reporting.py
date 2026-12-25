@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from copy import deepcopy
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
@@ -155,13 +156,19 @@ def compute_and_save_report(
     parameters: dict,
     permitted_output_sensor_ids: set[int] | None = None,
     automation_id: int | None = None,
+    *,
+    persist: bool = True,
+    on_computed: Callable[[list[dict]], None] | None = None,
 ) -> tuple[list[dict], list[dict]]:
-    """Compute a report, check it as `compute_report` does, and save it, as the synchronous CLI and the background worker both do.
+    """Compute a report and optionally save it, as the CLI and background worker both do.
 
-    It is saved the way every data generator's results are, by `save_generator_results`:
-    within a savepoint, so a report that fails halfway leaves none of its results staged,
-    and without committing, which is left to the caller.
+    When ``persist`` is true, results are staged the way every data generator's results are,
+    by `save_generator_results`: within a savepoint, so a report that fails halfway leaves
+    none of its results staged, and without committing, which is left to the caller.
+    The optional callback runs after the results have been checked and before they are saved.
 
+    :param persist: Whether to stage the computed results in the database.
+    :param on_computed: Optional callback to run after computation and validation.
     :returns: the computed results, and per result a summary of what was saved:
         the sensor id, the number of beliefs computed ("n_computed"), which counts every belief the report returned,
         and the number of beliefs saved ("n_rows"), which leaves out NaN values and beliefs that were already on record.
@@ -169,7 +176,10 @@ def compute_and_save_report(
     results = compute_report(
         reporter, parameters, permitted_output_sensor_ids, automation_id
     )
-    return results, save_generator_results(results)
+    if on_computed is not None:
+        on_computed(results)
+    saved = save_generator_results(results) if persist else []
+    return results, saved
 
 
 def recheck_access_of_triggering_user(
@@ -239,6 +249,7 @@ def run_report_job(data_source_id: int, parameters: dict) -> dict:
         parameters,
         permitted_output_sensor_ids=permitted_output_sensor_ids,
         automation_id=automation_id,
+        persist=True,
     )
     db.session.commit()
 

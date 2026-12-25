@@ -238,6 +238,7 @@ Bugfixes
 
 **Reporting, forecasting and CLI**
 
+* Reports computed by the CLI or a background job now follow the same persistence path, while CLI dry runs still leave beliefs out of the database [see `PR #2982 <https://www.github.com/FlexMeasures/flexmeasures/pull/2982>`_]
 * ``flexmeasures add report --source`` names the source in an error when no reporter can be set up from it, rather than crashing [see `PR #2804 <https://www.github.com/FlexMeasures/flexmeasures/pull/2804>`_]
 * ``flexmeasures add forecasts --source`` refuses a source that stores no forecaster config, such as the source of a sum of forecasts, saying what it stores instead, rather than crashing [see `PR #2948 <https://www.github.com/FlexMeasures/flexmeasures/pull/2948>`_]
 * An ``AggregatorReporter`` input that sets a search criterion the reporter sets itself, such as ``event-starts-after``, ``prior`` or ``horizons-at-most``, is refused with a message saying what to set instead, rather than crashing [see `PR #2985 <https://www.github.com/FlexMeasures/flexmeasures/pull/2985>`_]
