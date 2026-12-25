@@ -298,6 +298,93 @@ Just to note, there are also commands to get rid of data. Check:
 Check out the :ref:`cli` documentation for more details.
 
 
+.. _host-data-timescaledb:
+
+Optional: store time series data with TimescaleDB
+--------------------------------------------------
+
+FlexMeasures keeps all time series data in one table, ``timed_belief``.
+If your PostgreSQL server provides the `TimescaleDB <https://docs.timescale.com>`_ extension (version 2.19 or later),
+you can turn that table into a compressed TimescaleDB *hypertable*:
+the same table to FlexMeasures, but stored in chunks by event time,
+of which the ones with events older than a given age are compressed.
+FlexMeasures does not need this, and its queries do not change.
+(Version 2.19 is the first that can add a primary key to a hypertable with compressed chunks,
+which FlexMeasures' migrations need when they rebuild the one on ``timed_belief``.)
+
+.. code-block:: bash
+
+   $ flexmeasures db-ops enable-timescaledb --chunk-time-interval "30 days" --compress-after "30 days"
+
+Both options default to 30 days.
+
+This suits live hosts with a long history, where storage is the concern.
+It does not suit play servers (``FLEXMEASURES_MODE = "play"``),
+whose simulations write into past periods and rerun over them,
+which is the slow case of compressed data (see below).
+The command refuses to run on a play server, unless you add ``--force``.
+
+What to expect
+^^^^^^^^^^^^^^
+
+Compression is about storage, not speed.
+Measured on 2.24 million beliefs on an SSD, with the table three times larger than the database server's memory:
+
+- **Storage about 8 times smaller**: the table and its indexes went from 533 MiB to 63 MiB.
+- **Reads are mixed**: a week of forecasts (most recent beliefs) came back 2 times faster, but one meter's day 4 times slower, and the latest value of a sensor (a query without a time range, which is planned against every chunk) 3.6 times slower. Larger chunks reduce the latter.
+- **Writes into compressed periods are slower**: late data took 1.2 times as long, and overwriting beliefs (upserts) 2.6 times as long. Deleting beliefs there costs a decompression, too. Pick a ``--compress-after`` beyond which data is rarely rewritten.
+- **Converting takes minutes for a large host**: 94 seconds for 2.24 million beliefs on 2 CPUs, then 14 seconds of compression.
+
+On a copy of a production database with data since 2019, the table and its indexes went from 33.5 GiB to 3.8 GiB, almost 9 times smaller.
+Of what is left, 2.5 GiB is not compressed, nearly all of it from the last two months:
+the most recent chunks stay uncompressed until all their events are older than ``--compress-after``.
+
+Look for the difference in the size of the database on disk, not in the size of a dump:
+``pg_dump`` compresses its custom format already, and leaves out the contents of indexes, so a dump stays about as large as it was.
+To see what compression saves on your database (counting only the chunks that are compressed), run:
+
+.. code-block:: sql
+
+   SELECT pg_size_pretty(before_compression_total_bytes) AS before,
+          pg_size_pretty(after_compression_total_bytes) AS after,
+          number_compressed_chunks, total_chunks
+   FROM hypertable_compression_stats('timed_belief');
+
+A hypertable without compression was slower than the plain table on every read and no smaller,
+so the command always compresses,
+and refuses to run on TimescaleDB's Apache-licensed edition (offered by some managed services), which cannot compress.
+
+Before you run it
+^^^^^^^^^^^^^^^^^
+
+- Converting moves all existing beliefs into chunks, and blocks writes to the table until it is done. Plan a maintenance window for a large database.
+- Backups of a converted database need TimescaleDB's own procedure: a full dump, restored with ``timescaledb_pre_restore()`` and ``timescaledb_post_restore()`` into a database with the same TimescaleDB version. A data-only dump (as made by ``flexmeasures db-ops dump``) holds the beliefs in TimescaleDB's chunk tables, so restoring it into a plain database brings back none of them.
+- TimescaleDB does not build or drop indexes ``CONCURRENTLY`` on hypertables, which some migrations do to let writes go on meanwhile. FlexMeasures' own migrations on ``timed_belief`` (``d4a7c1e93b52`` and ``b7e5a2c40f18``) leave it out on a hypertable, and so should migrations in plugins that change indexes on ``timed_belief``: ``flexmeasures.data.migration_utils`` has helpers for that.
+- If you later move a compressed database to a server with the Apache-licensed edition, its compressed chunks can still be read, but writing into them fails.
+- TimescaleDB sends anonymous usage data by default. To turn that off, set ``timescaledb.telemetry_level = off`` in your ``postgresql.conf``. The command warns while it is on.
+
+Changing the settings later
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Run the command again on the hypertable:
+``--compress-after`` replaces the age after which chunks are compressed (and compresses the chunks that qualify now),
+and ``--chunk-time-interval`` sets how much event time new chunks span (existing chunks keep theirs).
+
+Going back to a plain table
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. code-block:: bash
+
+   $ flexmeasures db-ops disable-timescaledb
+
+This copies all beliefs into a new plain ``timed_belief`` table, decompressing them on the way,
+gives it its primary key, indexes, foreign keys and trigger,
+and drops the hypertable.
+Reads and writes of time series data wait until it is done.
+The database needs room for the decompressed beliefs and their indexes next to the hypertable, which the command estimates before it asks to continue.
+The new table is owned by the database user FlexMeasures runs as, so privileges granted on the hypertable to other users need to be granted again.
+The database needs to be migrated to the latest revision first (``flexmeasures db upgrade``), as the plain table is created from the current data model.
+
 
 Visualize the data model
 --------------------------
