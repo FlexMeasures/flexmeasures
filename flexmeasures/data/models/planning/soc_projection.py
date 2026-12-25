@@ -8,8 +8,10 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Literal
 
+import numpy as np
 import pandas as pd
 
+from flexmeasures.data.models.planning.scheduling_problem import PowerBand
 from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.schemas.scheduling.utils import is_on_schedule_tick
 from flexmeasures.utils.unit_utils import ur
@@ -179,6 +181,46 @@ def _reachable_energy(
         # fast without producing any power, so the bound becomes unbounded.
         stock_rate_in_mw = float("inf")
     return stock_rate_in_mw * ((end - start) / pd.Timedelta(hours=1))
+
+
+def efficiencies_at_fastest_stock_change(
+    bands: list[PowerBand],
+    consumption_capacity: pd.Series,
+    production_capacity: pd.Series,
+) -> tuple[pd.Series, pd.Series]:
+    """The charging and discharging efficiency at which a device at full capacity would move its stock as fast as its operation modes allow.
+
+    For a device whose operation modes convert at efficiencies of their own:
+    the mode that moves the stock the fastest need not run at the device's capacity, nor be the most efficient one.
+    The projection multiplies (or divides) the capacity by one efficiency (see :func:`_reachable_energy`),
+    so this gives the efficiency that makes the outcome right.
+    """
+
+    def fastest(rates: list[pd.Series], index: pd.Index) -> pd.Series:
+        return pd.concat([pd.Series(0.0, index=index), *rates], axis=1).max(axis=1)
+
+    charging_rate = fastest(
+        [
+            consumption_capacity.clip(upper=band.max) * np.array(band.up_efficiency)
+            for band in bands
+            if band.max > 0
+        ],
+        consumption_capacity.index,
+    )
+    discharging_rate = fastest(
+        [
+            production_capacity.clip(upper=-band.min) / np.array(band.down_efficiency)
+            for band in bands
+            if band.min < 0
+        ],
+        production_capacity.index,
+    )
+    # Without capacity, the stock does not move, whatever the efficiency (0 / 0 gives NaN, which counts as an efficiency of 1).
+    # A device that cannot discharge at all gets an infinite discharging efficiency, so a stock that does not drop.
+    return (
+        charging_rate / consumption_capacity,
+        production_capacity / discharging_rate,
+    )
 
 
 def _add_soc_bound(

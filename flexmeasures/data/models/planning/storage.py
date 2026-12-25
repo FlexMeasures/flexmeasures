@@ -27,7 +27,11 @@ from flexmeasures.data.models.planning.devices import (
     resolve_group_reference,
 )
 from flexmeasures.data.models.planning.linear_optimization import device_scheduler
-from flexmeasures.data.models.planning.scheduling_problem import time_limit_warning
+from flexmeasures.data.models.planning.scheduling_problem import (
+    PowerBand,
+    banded_stock_change_interval,
+    time_limit_warning,
+)
 from flexmeasures.data.models.planning.utils import (
     add_tiny_price_slope,
     ensure_prices_are_not_empty,
@@ -54,6 +58,7 @@ from flexmeasures.data.schemas.scheduling import (
     SharedSchema,
 )
 from flexmeasures.data.models.planning.soc_projection import (
+    efficiencies_at_fastest_stock_change,
     project_off_tick_soc_at_start,
     project_off_tick_soc_constraints,
 )
@@ -180,6 +185,43 @@ class MetaStorageScheduler(Scheduler):
         """
 
         return self.compute()
+
+    @staticmethod
+    def _power_bands_with_efficiencies(
+        operation_modes: list[dict],
+        charging_efficiency: pd.Series | float,
+        discharging_efficiency: pd.Series | float,
+        index: pd.DatetimeIndex,
+        **query,
+    ) -> list[PowerBand]:
+        """The power bands of a device with an operation mode that states an efficiency of its own.
+
+        Every band gets both efficiencies, as one value per scheduling step:
+        a mode's own, or the device's where the mode states none, or where a time series or sensor it states has no value.
+        They are tuples rather than arrays, because pandas compares the ``attrs`` they are carried on.
+        """
+
+        def per_step(own, device_level: pd.Series | float) -> tuple[float, ...]:
+            values = pd.Series(device_level, index=index, dtype=float)
+            if own is not None:
+                own_values = get_continuous_series_sensor_or_quantity(
+                    variable_quantity=own, unit="dimensionless", **query
+                )
+                values = own_values.astype(float).fillna(values)
+            return tuple(values.tolist())
+
+        return [
+            PowerBand(
+                *OperationModeSchema.signed_band(mode),
+                up_efficiency=per_step(
+                    mode.get("charging_efficiency"), charging_efficiency
+                ),
+                down_efficiency=per_step(
+                    mode.get("discharging_efficiency"), discharging_efficiency
+                ),
+            )
+            for mode in operation_modes
+        ]
 
     def _get_commodity_contexts(
         self, commodities: Iterable[str] = ()
@@ -1166,7 +1208,8 @@ class MetaStorageScheduler(Scheduler):
             # in signed MW (positive is consumption), for the device scheduler.
             if operation_modes[d]:
                 device_constraints[d].attrs["operation_modes"] = [
-                    OperationModeSchema.signed_band(mode) for mode in operation_modes[d]
+                    PowerBand(*OperationModeSchema.signed_band(mode))
+                    for mode in operation_modes[d]
                 ]
 
             if sensor_d is not None and sensor_d.get_attribute(
@@ -1355,6 +1398,30 @@ class MetaStorageScheduler(Scheduler):
                 charging_efficiency[d] = roundtrip_efficiency**0.5
                 discharging_efficiency[d] = roundtrip_efficiency**0.5
 
+            # An operation mode may convert at an efficiency of its own, instead of the device's.
+            # The efficiencies at which the device could move its stock the fastest say what it can reach between scheduling ticks.
+            fastest_charging_efficiency = charging_efficiency[d]
+            fastest_discharging_efficiency = discharging_efficiency[d]
+            if any(
+                "charging_efficiency" in mode or "discharging_efficiency" in mode
+                for mode in operation_modes[d] or []
+            ):
+                bands = self._power_bands_with_efficiencies(
+                    operation_modes[d],
+                    charging_efficiency[d],
+                    discharging_efficiency[d],
+                    index=device_constraints[d].index,
+                    query_window=(start, end),
+                    resolution=resolution,
+                    beliefs_before=belief_time,
+                )
+                device_constraints[d].attrs["operation_modes"] = bands
+                fastest_charging_efficiency, fastest_discharging_efficiency = (
+                    efficiencies_at_fastest_stock_change(
+                        bands, consumption_capacity_d, production_capacity_d
+                    )
+                )
+
             # Project off-tick point-like SoC constraints onto the scheduling ticks
             # before they are turned into soft commitments or hard constraints,
             # so that both paths consume on-tick events.
@@ -1379,8 +1446,8 @@ class MetaStorageScheduler(Scheduler):
                         resolution,
                         soc_min[d],
                         soc_max[d],
-                        charging_efficiency=charging_efficiency[d],
-                        discharging_efficiency=discharging_efficiency[d],
+                        charging_efficiency=fastest_charging_efficiency,
+                        discharging_efficiency=fastest_discharging_efficiency,
                     )
                 (
                     soc_targets[d],
@@ -1395,8 +1462,8 @@ class MetaStorageScheduler(Scheduler):
                     resolution,
                     soc_min[d],
                     soc_max[d],
-                    charging_efficiency=charging_efficiency[d],
-                    discharging_efficiency=discharging_efficiency[d],
+                    charging_efficiency=fastest_charging_efficiency,
+                    discharging_efficiency=fastest_discharging_efficiency,
                 )
 
             # The limits as given, before relaxation turns any of them into priced commitments:
@@ -3121,6 +3188,36 @@ class StorageScheduler(MetaStorageScheduler):
         return device_constraints
 
     @staticmethod
+    def _apply_planned_mode_efficiencies(
+        device_constraints: list[pd.DataFrame], model
+    ) -> list[pd.DataFrame]:
+        """Set each device's conversion efficiencies to those of the operation mode the plan runs it in, at every time step.
+
+        Only devices with an operation mode that states an efficiency of its own are affected.
+        The state-of-charge schedule is then built from the efficiencies the plan converts at, so it shows the stock the plan expects.
+        The mode comes from the solver rather than from the planned power, as modes with overlapping power ranges may convert differently.
+        The device constraints are copied where they change, so the originals are left as they were.
+        """
+        device_constraints = list(device_constraints)
+        for d, constraints in enumerate(device_constraints):
+            bands = StorageScheduler._bands_with_own_efficiency(constraints)
+            if not bands:
+                continue
+            planned = [
+                max(range(len(bands)), key=lambda b: model.device_band[d, b, j].value)
+                for j in model.j
+            ]
+            constraints = constraints.copy()
+            constraints["derivative up efficiency"] = [
+                bands[b].up_efficiency[j] for j, b in enumerate(planned)
+            ]
+            constraints["derivative down efficiency"] = [
+                bands[b].down_efficiency[j] for j, b in enumerate(planned)
+            ]
+            device_constraints[d] = constraints
+        return device_constraints
+
+    @staticmethod
     def _build_soc_schedule(  # noqa: C901
         flex_model: list[dict],
         ems_schedule: list[pd.Series],
@@ -3831,6 +3928,22 @@ class StorageScheduler(MetaStorageScheduler):
         """
         return np.clip(power, 0, None) * eta_up + np.clip(power, None, 0) / eta_down
 
+    @staticmethod
+    def _stock_change_to_flow(
+        change: np.ndarray, eta_up: np.ndarray, eta_down: np.ndarray
+    ) -> np.ndarray:
+        """Map a per-slot stock change to the device power (MW, consumption positive) that brings it about.
+
+        The inverse of :meth:`_flow_to_stock_change`.
+        """
+        return np.where(change >= 0, change / eta_up, change * eta_down)
+
+    @staticmethod
+    def _bands_with_own_efficiency(constraints: pd.DataFrame) -> list[PowerBand]:
+        """The device's operation modes if any of them converts at an efficiency of its own, or else an empty list."""
+        bands = constraints.attrs.get("operation_modes") or []
+        return bands if any(band.has_own_efficiency for band in bands) else []
+
     def _stock_reachability_band(
         self,
         d: int,
@@ -3855,6 +3968,31 @@ class StorageScheduler(MetaStorageScheduler):
         Storage-efficiency decay is propagated consistently with ``apply_stock_changes_and_losses`` (``how="linear"``).
 
         :returns: (lo, hi) arrays of power bounds in MW (may be ±inf where unconstrained).
+        """
+        y_min, y_max = self._reachable_stock_changes(
+            d, ems_schedule, device_constraints, initial_stock, power_lo, power_hi
+        )
+        # Invert the piecewise-linear flow-to-stock map to obtain power bounds.
+        eta_up_d, eta_down_d = (
+            device_constraints[d][column].astype(float).fillna(1).to_numpy()
+            for column in ("derivative up efficiency", "derivative down efficiency")
+        )
+        lo = self._stock_change_to_flow(y_min, eta_up_d, eta_down_d)
+        hi = self._stock_change_to_flow(y_max, eta_up_d, eta_down_d)
+        return lo, hi
+
+    def _reachable_stock_changes(
+        self,
+        d: int,
+        ems_schedule: list[pd.Series],
+        device_constraints: list[pd.DataFrame],
+        initial_stock: list[float],
+        power_lo: np.ndarray,
+        power_hi: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Per slot, the least and greatest stock change that device ``d``'s own flow may bring about, such that its stock constraints stay reachable.
+
+        See :meth:`_stock_reachability_band`, which expresses them as power.
         """
         n = len(ems_schedule[d])
 
@@ -3928,14 +4066,19 @@ class StorageScheduler(MetaStorageScheduler):
                 .to_numpy(),
             )
 
-        # Device d's stock-change range in a continuation slot, given its power band.
+        # Device d's stock-change range in a continuation slot, given its power band,
+        # in which it may run in any of its operation modes.
+        bands = self._bands_with_own_efficiency(device_constraints[d])
         with np.errstate(invalid="ignore"):
-            change_min = (
-                self._flow_to_stock_change(power_lo, eta_up_d, eta_down_d) + other
-            )
-            change_max = (
-                self._flow_to_stock_change(power_hi, eta_up_d, eta_down_d) + other
-            )
+            if bands:
+                change_min, change_max = banded_stock_change_interval(
+                    bands, power_lo, power_hi
+                )
+            else:
+                change_min = self._flow_to_stock_change(power_lo, eta_up_d, eta_down_d)
+                change_max = self._flow_to_stock_change(power_hi, eta_up_d, eta_down_d)
+            change_min = change_min + other
+            change_max = change_max + other
 
         # Planned absolute stock trajectory of the group.
         planned_changes = other + self._flow_to_stock_change(
@@ -3970,11 +4113,7 @@ class StorageScheduler(MetaStorageScheduler):
         with np.errstate(invalid="ignore"):
             y_max = (a_max - previous_stock * effs) / ceff - other
             y_min = (a_min - previous_stock * effs) / ceff - other
-
-        # Invert the piecewise-linear flow-to-stock map to obtain power bounds.
-        hi = np.where(y_max >= 0, y_max / eta_up_d, y_max * eta_down_d)
-        lo = np.where(y_min >= 0, y_min / eta_up_d, y_min * eta_down_d)
-        return lo, hi
+        return y_min, y_max
 
     @staticmethod
     def _direction_bounds(
@@ -4030,7 +4169,7 @@ class StorageScheduler(MetaStorageScheduler):
         p: float,
         lo: float,
         hi: float,
-        modes: list[tuple[float, float]] | None,
+        modes: list[PowerBand] | list[tuple[float, float]] | None,
         directions: set[str],
         tolerance: float,
     ) -> list[tuple[float, float]]:
@@ -4046,7 +4185,7 @@ class StorageScheduler(MetaStorageScheduler):
         candidate_ranges = [(lo, hi)]
         if modes:
             candidate_ranges = [
-                (max(mode_lo, lo), min(mode_hi, hi)) for mode_lo, mode_hi in modes
+                (max(mode_lo, lo), min(mode_hi, hi)) for mode_lo, mode_hi, *_ in modes
             ]
         ranges = sorted(
             StorageScheduler._cut_to_directions(
@@ -5935,6 +6074,30 @@ class StorageScheduler(MetaStorageScheduler):
         lo = np.where(np.isnan(dmin), -np.inf, dmin)
         hi = np.where(np.isnan(deq), hi, np.fmin(hi, deq))
         lo = np.where(np.isnan(deq), lo, np.fmax(lo, deq))
+        bands = self._bands_with_own_efficiency(dc)
+        if bands:
+            # The same stock change takes a different power in each operation mode, so each mode is narrowed by itself.
+            y_min, y_max = self._reachable_stock_changes(
+                d, ems_schedule, device_constraints, initial_stock, lo, hi
+            )
+            narrowed = []
+            with np.errstate(divide="ignore", invalid="ignore"):
+                for band in bands:
+                    etas = np.array(band.up_efficiency), np.array(band.down_efficiency)
+                    low = self._stock_change_to_flow(y_min, *etas)
+                    high = self._stock_change_to_flow(y_max, *etas)
+                    narrowed.append((np.fmax(band.min, low), np.fmin(band.max, high)))
+            return [
+                self._response_band(
+                    float(p[t]),
+                    float(lo[t]),
+                    float(hi[t]),
+                    [(float(low[t]), float(high[t])) for low, high in narrowed],
+                    directions,
+                    tolerance,
+                )
+                for t in range(len(p))
+            ]
         # Stock reachability under a one-slot deviation, with the device's own bounds as its re-planning room.
         lo_s, hi_s = self._stock_reachability_band(
             d, ems_schedule, device_constraints, initial_stock, lo, hi
@@ -7004,6 +7167,9 @@ class StorageScheduler(MetaStorageScheduler):
             raise InfeasibleProblemException(tc)
         if tc == "maxTimeLimit":
             current_app.logger.warning(time_limit_warning(scheduler_results))
+        device_constraints = self._apply_planned_mode_efficiencies(
+            device_constraints, model
+        )
         device_constraints = self._apply_stock_delta_slack(
             device_constraints,
             model,

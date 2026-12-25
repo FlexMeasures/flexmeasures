@@ -481,13 +481,32 @@ For :abbr:`PV (photovoltaic solar panels)` curtailment, set this to reference yo
 """,
     example="0 kW",
 )
+OPERATION_MODE_CHARGING_EFFICIENCY = MetaData(
+    description="""Efficiency from the commodity (e.g. electricity) to the storage's state of charge while the device runs in this operation mode.
+Replaces the ``charging-efficiency`` (or ``roundtrip-efficiency``) of the device, and accepts the same formats.
+Requires a ``consumption-range``.
+""",
+    example="350%",
+)
+OPERATION_MODE_DISCHARGING_EFFICIENCY = MetaData(
+    description="""Efficiency from the storage's state of charge to the commodity (e.g. electricity) while the device runs in this operation mode.
+Replaces the ``discharging-efficiency`` (or ``roundtrip-efficiency``) of the device, and accepts the same formats.
+Requires a ``production-range``.
+""",
+    example="90%",
+)
 OPERATION_MODES = MetaData(
     description="""Confine the device's power to one of several power ranges at every time step.
 Each operation mode declares a ``consumption-range`` (non-negative, positive is consumption) and/or a ``production-range`` (non-negative, positive is production); a mode may use either or both, and combining both (each starting at 0) forms a single band through zero.
 This is useful for devices that cannot modulate their power freely, such as a device that is either off or running at some minimum power (or at one fixed power).
 Terminology and semantics follow the `operation modes of the S2 standard <https://docs.s2standard.org/model-reference/FRBC/FRBC.OperationMode/>`_.
 S2 fixes one sign convention for power (positive is consumption), whereas FM leaves it to the user; an S2 signed power-range therefore maps onto these fields by sign: its non-negative part corresponds to the FM ``consumption-range``, negative S2 power values (production) correspond to the FM ``production-range`` (with their sign flipped to non-negative), and an S2 range spanning zero maps to a combination of both.
-Declaring operation modes introduces binary decision variables into the optimization problem (making it a mixed-integer linear program), which may increase solve times.
+A mode may also state its own ``charging-efficiency`` (with a ``consumption-range``) and/or ``discharging-efficiency`` (with a ``production-range``), which then replaces the device's own while the device runs in that mode.
+An efficiency that a mode does not state is the device's own.
+This suits devices that convert differently per mode, such as a heat pump with a backup heater: ``[{"consumption-range": ["0 kW", "0 kW"]}, {"consumption-range": ["1.2 kW", "1.2 kW"], "charging-efficiency": "350%"}, {"consumption-range": ["4.2 kW", "4.2 kW"], "charging-efficiency": "171%"}]``.
+It also helps to approximate a loss that does not scale with power, such as the standby consumption of an inverter, which weighs heavier at low power: split the power range into several modes, each with the efficiency around its middle.
+A device with such modes cannot set ``react`` yet.
+Declaring operation modes introduces binary decision variables into the optimization problem (making it a mixed-integer linear program), which may increase solve times, and more so for modes with their own efficiencies.
 """,
     example=[
         {"consumption-range": ["0 W", "0 W"]},
