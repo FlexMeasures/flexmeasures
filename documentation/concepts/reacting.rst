@@ -344,6 +344,17 @@ The range's low side is the 100 kW physical capacity, as the feeder has no breac
 The battery takes the first 4 kW of extra sun within that room, as storing it is worth more than exporting it.
 The feeder then holds at 6 kW until the deviation passes −14 kW, beyond which the export limit would be breached otherwise,
 and then gives way kW for kW, up to what its members can take together: 15.4 kW over its plan (the battery's remaining 8 kW and the charger's 7.4 kW), from −25.4 kW on.
+Towards positive deviations, the curve only follows the battery charging less, within the range, so it changes nothing there.
+The group curve widens the range only for a deviation of the uncontrolled power, as only that lies on its axis:
+a surprise of a flexible device has to fit within the range as served, so for that, the client holds the group at a breach-priced limit, even where breaching it would pay.
+Mostly, that only costs money (a car that arrives early waits, where breaching would pay).
+But a curtailable PV panel that is not curtailed, inside or outside the group, is such a surprise too:
+the client holds the group at its breach-priced limit rather than let its batteries take the extra sun, so the site can go past its hard export limit, by up to the surprise.
+A client that counts a deviation it cannot control (a curtailable PV panel that is not curtailed, a battery found full) as uncontrolled power when it reads the curves would avoid this;
+FlexMeasures may serve something for that later.
+The group's ``range`` and ``curve`` come with the reaction object of each of its members, rather than with a schedule of the group itself:
+a group referenced by its ``asset`` has no power sensor, so no schedule of its own, and the client caps each member by the group as it walks the chain,
+so it finds what it needs with the device it is setting, in the one response it already reads for it.
 
 .. _reaction_group_shares:
 
@@ -379,17 +390,6 @@ If the charger takes 1 kW more, the battery may charge up to 5.25 kW more.
     So use shares together with ``react`` only with a client that applies them.
 
 A reacting device in several groups takes groups with a ``power-capacity`` only; breach-priced limits are refused (see :ref:`several_groups`).
-Towards positive deviations, the curve only follows the battery charging less, within the range, so it changes nothing there.
-The group curve widens the range only for a deviation of the uncontrolled power, as only that lies on its axis:
-a surprise of a flexible device has to fit within the range as served, so for that, the client holds the group at a breach-priced limit, even where breaching it would pay.
-Mostly, that only costs money (a car that arrives early waits, where breaching would pay).
-But a curtailable PV panel that is not curtailed, inside or outside the group, is such a surprise too:
-the client holds the group at its breach-priced limit rather than let its batteries take the extra sun, so the site can go past its hard export limit, by up to the surprise.
-A client that counts a deviation it cannot control (a curtailable PV panel that is not curtailed, a battery found full) as uncontrolled power when it reads the curves would avoid this;
-FlexMeasures may serve something for that later.
-The group's ``range`` and ``curve`` come with the reaction object of each of its members, rather than with a schedule of the group itself:
-a group referenced by its ``asset`` has no power sensor, so no schedule of its own, and the client caps each member by the group as it walks the chain,
-so it finds what it needs with the device it is setting, in the one response it already reads for it.
 
 
 .. _reaction_new_schedule:
