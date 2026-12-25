@@ -71,17 +71,6 @@ def test_unknown_stored_choice_is_ignored(assert_js):
         """)
 
 
-def test_light_only_page_stays_light(assert_js):
-    assert_js(LOAD_THEME + """
-        localStorage.setItem("flexmeasures-theme", "dark");
-        root.setAttribute("data-fm-light-only", "");
-        await loadTheme();
-        eq("the page is light", theme(), "light");
-        eq("the choice is kept for other pages", flexmeasuresTheme.choice(), "dark");
-        localStorage.removeItem("flexmeasures-theme");
-        """)
-
-
 def test_swagger_ui_follows_the_theme(assert_js):
     """The API documentation has its own dark styles, which it applies by class."""
     assert_js(LOAD_THEME + """

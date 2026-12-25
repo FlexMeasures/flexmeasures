@@ -2969,3 +2969,52 @@ body .dataTables_wrapper .dataTables_paginate .paginate_button.disabled:hover {
 [data-bs-theme="dark"] .fm-asset-icon img {
     filter: invert(1);
 }
+
+/* Task pages: the stylesheet of RQ dashboard (main.css) has fixed light colours. */
+[data-bs-theme="dark"] body {
+    background-color: var(--bs-body-bg);
+}
+[data-bs-theme="dark"] .rq-style .section {
+    border-color: var(--fm-border);
+}
+[data-bs-theme="dark"] .rq-style :is(h1, h2, h3) {
+    color: var(--primary-text-color);
+}
+[data-bs-theme="dark"] .rq-style :is(table, tr, td) {
+    background-color: transparent;
+}
+[data-bs-theme="dark"] .rq-style :is(p.intro, #autorefresh-intro, #jobs div.job_id, #jobs span.origin, span.loading) {
+    color: var(--fm-muted);
+}
+[data-bs-theme="dark"] .rq-style #jobs span.description,
+[data-bs-theme="dark"] .rq-style .description-scroll {
+    background: transparent;
+    color: var(--fm-text);
+}
+[data-bs-theme="dark"] .rq-style pre.exc_info {
+    background-color: var(--fm-subtle-bg);
+    color: var(--fm-text);
+}
+[data-bs-theme="dark"] .rq-style tr.failed,
+[data-bs-theme="dark"] .rq-style tr.failed a {
+    color: #ff8a9b;
+}
+[data-bs-theme="dark"] .rq-style tr.failed td {
+    background-color: #3a2228;
+}
+[data-bs-theme="dark"] .rq-style select {
+    background-color: var(--bs-body-bg);
+    color: var(--fm-text);
+    border-color: var(--fm-control-border);
+}
+[data-bs-theme="dark"] .navbar {
+    border-bottom-color: transparent;
+}
+
+/* Bootstrap's outlined buttons keep the colours of its light theme, two of which are hard to read as text on dark. */
+[data-bs-theme="dark"] .btn-outline-danger {
+    --bs-btn-color: #ff8a9b;
+}
+[data-bs-theme="dark"] .btn-outline-success {
+    --bs-btn-color: #6fdca4;
+}

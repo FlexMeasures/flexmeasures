@@ -7,7 +7,6 @@
  *
  * The theme in effect ("light" or "dark") is the data-bs-theme attribute of the html element, which Bootstrap and flexmeasures.css respond to.
  * Scripts that draw in colours of their own listen for the "flexmeasures:theme-changed" event on the document.
- * A page that cannot be dark sets data-fm-light-only on the html element.
  */
 (function () {
   const STORAGE_KEY = "flexmeasures-theme";
@@ -29,7 +28,6 @@
   }
 
   function effectiveTheme() {
-    if (root.hasAttribute("data-fm-light-only")) return "light";
     if (choice === "auto") return systemPrefersDark.matches ? "dark" : "light";
     return choice;
   }
