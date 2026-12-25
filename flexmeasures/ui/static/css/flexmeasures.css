@@ -2863,6 +2863,11 @@ body .dataTables_wrapper .dataTables_paginate .paginate_button.disabled:hover {
     background-color: var(--fm-badge-bg) !important;
 }
 
+/* The message on the error page (flashed errors have a light background of their own). */
+[data-bs-theme="dark"] .card > p.error {
+    color: #ff8a9b;
+}
+
 /* The login page's fields have no Bootstrap class, so they would get the browser's own grey. */
 [data-bs-theme="dark"] .login-form input:not([type="checkbox"], [type="submit"]),
 [data-bs-theme="dark"] .forgot-pwd-form input:not([type="checkbox"], [type="submit"]) {
