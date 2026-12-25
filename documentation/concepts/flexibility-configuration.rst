@@ -513,6 +513,39 @@ For more details on the possible formats for field values, see :ref:`variable_qu
 For more details on the possible formats for field values, see :ref:`variable_quantities`.
 
 
+.. _value_of_stored_energy:
+
+What stored energy is worth at the end of the schedule
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A schedule ends, but the energy left in storage can still be used after that.
+The scheduler therefore values this energy, so that it does not sell or use it all just because the schedule ends.
+There is nothing to configure: the scheduler works out the value from the flex-model and flex-context, separately for each schedule.
+
+To do so, it looks at the two days after the schedule, for the whole site at once:
+
+- Energy prices are those already known for these days.
+  From when they are not known yet, the last day of known prices repeats itself.
+- The last day of the schedule repeats itself for everything else:
+  inflexible devices, ``soc-usage`` and ``soc-gain``, capacities and efficiencies.
+- Any ``soc-minima``, ``soc-maxima`` and ``soc-targets`` after the schedule count.
+  A car that must be charged shortly after the schedule ends is therefore charged in time.
+
+The value of stored energy falls as the storage fills up.
+For example, the first kWh in a home battery may replace expensive consumption the next morning, while the last kWh may have no use before the sun is up again.
+The scheduler describes this with up to five values per storage, which never rise as the storage fills up and are never negative.
+At equal prices, it prefers using energy during the schedule over keeping it, by valuing stored energy 1% lower.
+
+Storage shared by several devices is valued once.
+Storage of a commodity without a price, such as a heat buffer behind a heat pump, gets its value from the commodities that feed it.
+Separate storages that could serve the same demand share its value.
+
+Peak prices do not count after the schedule, and neither does the minimum power of ``operation-modes``.
+Storage gets no value if energy is free after the schedule, or if nothing limits how much energy it can take in.
+
+The costs of the schedule list the value that the storages lost during the schedule as ``loss of stock value``, which is negative if they gained value.
+
+
 Reaction rules
 ^^^^^^^^^^^^^^
 
