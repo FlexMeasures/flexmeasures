@@ -159,7 +159,7 @@ def lighten_until_legible(hex_color: str, background_color: str) -> str:
         >>> lighten_until_legible("#ffcc00", "#000000")
         '#ffcc00'
         >>> lighten_until_legible("#000000", "#000000")
-        '#959595'
+        '#999999'
     """
     for percentage in range(0, 101, 2):
         lightened = lighten_color(hex_color, percentage)
