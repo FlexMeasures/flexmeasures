@@ -122,6 +122,10 @@
                         "v3_0"
                       ]
                     },
+                    "flexmeasures-version": {
+                      "type": "string",
+                      "example": "0.18.3"
+                    },
                     "flexmeasures_version": {
                       "type": "string",
                       "example": "0.18.3"
@@ -6122,9 +6126,17 @@
                 "schema": {
                   "type": "object",
                   "properties": {
+                    "database-sql": {
+                      "type": "boolean",
+                      "example": true
+                    },
                     "database_sql": {
                       "type": "boolean",
                       "example": true
+                    },
+                    "database-redis": {
+                      "type": "boolean",
+                      "example": false
                     },
                     "database_redis": {
                       "type": "boolean",

@@ -53,6 +53,12 @@ class HealthAPI(FlaskView):
                   schema:
                     type: object
                     properties:
+                      database-sql:
+                        type: boolean
+                        example: true
+                      database-redis:
+                        type: boolean
+                        example: false
                       database_sql:
                         type: boolean
                         example: true
@@ -69,6 +75,10 @@ class HealthAPI(FlaskView):
 
         if current_app.config.get("FLEXMEASURES_REDIS_PASSWORD") is not None:
             status["database_redis"] = _check_redis()
+
+        status["database-sql"] = status["database_sql"]
+        if "database_redis" in status:
+            status["database-redis"] = status["database_redis"]
 
         if all(status.values()):
             return status, 200
