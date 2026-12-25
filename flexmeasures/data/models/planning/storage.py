@@ -1978,6 +1978,8 @@ class MetaStorageScheduler(Scheduler):
             )
             soc_min = stock_model.get("soc_min")
             soc_max = stock_model.get("soc_max")
+            if soc_min is None:
+                soc_min = default_soc_min(stock_model)
             soc_min = -np.inf if soc_min is None else soc_min
             soc_max = np.inf if soc_max is None else soc_max
             targets = stock_model.get("soc_targets")
