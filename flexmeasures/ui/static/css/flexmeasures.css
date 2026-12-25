@@ -2919,6 +2919,47 @@ body .dataTables_wrapper .dataTables_paginate .paginate_button.disabled:hover {
     color: var(--fm-text);
 }
 
+/* Vega charts: Vega writes its colours as attributes of the SVG elements, which CSS overrides.
+   This recolours a chart in place when switching theme, and leaves the exported images light.
+   Only the colours of text and lines are overridden (Vega's defaults, and ANNOTATION_TEXT_COLOR), not those of the data. */
+[data-bs-theme="dark"] .vega-embed svg.marks {
+    background-color: transparent !important;
+}
+[data-bs-theme="dark"] .vega-embed svg.marks text[fill="#000"],
+[data-bs-theme="dark"] .vega-embed svg.marks text[fill="#333"] {
+    fill: var(--fm-text);
+}
+[data-bs-theme="dark"] .vega-embed svg.marks [stroke="#ddd"] {
+    stroke: var(--fm-border);
+}
+[data-bs-theme="dark"] .vega-embed .vega-actions {
+    background: var(--fm-surface);
+    border-color: var(--fm-border);
+}
+[data-bs-theme="dark"] .vega-embed .vega-actions::before,
+[data-bs-theme="dark"] .vega-embed .vega-actions::after {
+    border-bottom-color: var(--fm-border);
+}
+[data-bs-theme="dark"] .vega-embed .vega-actions a {
+    color: var(--fm-text);
+}
+[data-bs-theme="dark"] .vega-embed .vega-actions a:hover {
+    background-color: var(--fm-row-hover);
+}
+[data-bs-theme="dark"] .vega-embed summary {
+    background: var(--fm-subtle-bg);
+    border-color: var(--fm-border);
+    color: var(--fm-text);
+}
+[data-bs-theme="dark"] #vg-tooltip-element {
+    background-color: var(--fm-surface);
+    border-color: var(--fm-border);
+    color: var(--fm-text);
+}
+[data-bs-theme="dark"] #vg-tooltip-element td.key {
+    color: var(--fm-muted);
+}
+
 /* Asset type icons are black images. */
 [data-bs-theme="dark"] .fm-asset-icon img {
     filter: invert(1);
