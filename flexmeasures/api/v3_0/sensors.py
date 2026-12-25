@@ -85,7 +85,7 @@ from flexmeasures.data.models.audit_log import AssetAuditLog
 from flexmeasures.data.models.user import Account
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
-from flexmeasures.data.models.planning.utils import curve_reach, evaluate_curve
+from flexmeasures.data.models.planning.utils import evaluate_curve
 from flexmeasures.data.queries.utils import id_prefix_filter, simplify_index
 from flexmeasures.data.schemas.annotations import AnnotationSchema
 from flexmeasures.data.schemas.sensors import (  # noqa F401
@@ -151,8 +151,6 @@ def _build_reaction_response(  # noqa: C901
     """Serialize the per-slot reaction curves of one device (stored in the job meta) for the schedule response.
 
     Each served slot gets ``reference`` and ``curve``: the setpoint per deviation from the reference, as ``[deviation, setpoint]`` pairs with ascending deviations (see :ref:`reaction_rules`).
-    For clients of the reaction rules before the curve, each slot also gets ``react`` and ``band``, derived from the curve (deprecated):
-    the band is every setpoint the curve reaches, and react is 1 where the curve moves at all, 0 where it is flat.
     A slot where the device does not react gets a flat curve at the served value.
 
     The curves are stored at the scheduling resolution, while the values are served at the sensor's resolution.
@@ -162,7 +160,6 @@ def _build_reaction_response(  # noqa: C901
     otherwise the slot gets the mean of the gathered references, and a flat curve at the served value, since a mean of sub-slot plans has no single curve.
     Power values are converted from the stored unit to the unit of the served values, with their sign convention;
     a production-positive convention negates the deviations and setpoints, and reverses the order of the points, so the deviations stay ascending.
-    Rules stored without a curve are served as before (see :func:`_build_legacy_reaction_response`).
 
     :param reaction_meta:  Reaction rules of one device, as stored in the job meta.
     :param values:         The served schedule values, indexed by slot start.
@@ -173,10 +170,6 @@ def _build_reaction_response(  # noqa: C901
     :returns:              One reaction object per served schedule value.
     :raises ValueError:    When a stored value is not finite, or a served slot has no rule, which would be a scheduler bug.
     """
-    if reaction_meta.get("curve") is None:
-        return _build_legacy_reaction_response(
-            reaction_meta, values, resolution, to_unit, sign, device
-        )
     rule_resolution = pd.Timedelta(isodate.parse_duration(reaction_meta["resolution"]))
     rule_index = pd.date_range(
         start=pd.Timestamp(reaction_meta["start"]),
@@ -217,15 +210,8 @@ def _build_reaction_response(  # noqa: C901
         curve: list[list[float]],
         groups: list[dict] | None = None,
     ) -> dict:
-        """A reaction object, with the deprecated fields derived from the curve, and the device's groups where it belongs to any."""
-        band = curve_reach(curve)
-        moves = band[0][0] != band[-1][1]
-        response_object = {
-            "reference": reference,
-            "curve": curve,
-            "react": 1.0 if moves else 0.0,
-            "band": band,
-        }
+        """A reaction object, with the device's groups where it belongs to any."""
+        response_object: dict = {"reference": reference, "curve": curve}
         if groups:
             response_object["groups"] = groups
         return response_object
@@ -308,119 +294,6 @@ def _build_reaction_response(  # noqa: C901
         else:
             reference = convert([float(window["reference"].mean())], slot)[0]
         response_objects.append(served(reference, [[0.0, value]]))
-    return response_objects
-
-
-def _build_legacy_reaction_response(
-    reaction_meta: dict,
-    values: pd.Series,
-    resolution: timedelta,
-    to_unit: str,
-    sign: int,
-    device: str,
-) -> list[dict]:
-    """Serialize the per-slot reaction rules of one device, stored in the job meta without a curve (by a scheduler before the curve existed), for the schedule response.
-
-    The rules are stored at the scheduling resolution, while the values are served at the sensor's resolution.
-    Per served slot, the rules whose slots overlap it are gathered.
-    Where they all agree (the same react share, the same reference and identical bands) and the served value lies within that band,
-    that rule is served, with any band side within the rounding tolerance of the served value set to that value,
-    so the served value lies in its band exactly (a react-0 band becomes ``[v, v]``, a one-sided band starts at ``v``); otherwise the slot gets react 0, the mean of the gathered references and the served value as its band,
-    since a mean of sub-slot plans has no single band to move within.
-    A sensor finer than the scheduling resolution gathers one rule per served slot, so only the band check applies.
-    Power values are converted from the stored unit to the unit of the served values, with their sign convention;
-    a production-positive convention swaps the sides of each band range.
-    Every value is a finite number: the scheduler requires a power capacity for each device, so each band side is bounded.
-
-    :param reaction_meta:  Reaction rules of one device, as stored in the job meta.
-    :param values:         The served schedule values, indexed by slot start.
-    :param resolution:     Event resolution of the served schedule values.
-    :param to_unit:        Unit of the served schedule values.
-    :param sign:           Sign multiplier applied to power values (1 or -1).
-    :param device:         Name of the device, for the error raised on a non-finite value.
-    :returns:              One reaction object per served schedule value.
-    :raises ValueError:    When a stored rule value is not finite, or a served slot has no rule, which would be a scheduler bug.
-    """
-    rule_resolution = pd.Timedelta(isodate.parse_duration(reaction_meta["resolution"]))
-    rule_index = pd.date_range(
-        start=pd.Timestamp(reaction_meta["start"]),
-        periods=len(reaction_meta["react"]),
-        freq=rule_resolution,
-    )
-    rules = pd.DataFrame(
-        {
-            "react": reaction_meta["react"],
-            "reference": reaction_meta["reference"],
-            "band": pd.Series(reaction_meta["band"], index=rule_index, dtype=object),
-        },
-        index=rule_index,
-    )
-    from_unit = reaction_meta.get("unit", "MW")
-
-    def convert(power_values: list[float], slot: pd.Timestamp) -> list[float]:
-        """Convert a list of power values to the served unit and sign."""
-        converted = convert_units(
-            pd.Series(power_values, dtype=float),
-            from_unit=from_unit,
-            to_unit=to_unit,
-            event_resolution=resolution,
-        )
-        for value in converted:
-            if not math.isfinite(value):
-                raise ValueError(
-                    f"The reaction rule of {device} holds a non-finite value ({value}) for the slot starting at {slot}."
-                )
-        return [sign * float(value) for value in converted]
-
-    response_objects = []
-    for slot, value in values.items():
-        # The scheduler rounds the stored plan (to 6 decimals in the sensor's unit), while the rules keep full precision,
-        # so the served value may sit a rounding step off a band side that equals the plan; 1e-6 MW covers that step for power units down to kW.
-        band_tolerance = abs(convert([1e-6], slot)[0])
-        slot_start = pd.Timestamp(slot).tz_convert(rules.index.tz)
-        window = rules[
-            (rules.index < slot_start + resolution)
-            & (rules.index + rule_resolution > slot_start)
-        ]
-        if window.empty:
-            raise ValueError(
-                f"The reaction rules of {device} do not cover the slot starting at {slot}."
-            )
-        first = window.iloc[0]
-        agree = (
-            bool((window["react"] == first["react"]).all())
-            and bool(np.allclose(window["reference"], first["reference"]))
-            and all(band == first["band"] for band in window["band"])
-        )
-        if agree:
-            # A production-positive sign convention swaps the sides.
-            band = sorted(sorted(convert([lo, hi], slot)) for lo, hi in first["band"])
-            if any(
-                lo - band_tolerance <= value <= hi + band_tolerance for lo, hi in band
-            ):
-                # Snap a side within the rounding tolerance onto the served value, so the plan lies in its band exactly.
-                band = [
-                    [
-                        float(value) if abs(side - value) <= band_tolerance else side
-                        for side in power_range
-                    ]
-                    for power_range in band
-                ]
-                response_objects.append(
-                    {
-                        "reference": convert([first["reference"]], slot)[0],
-                        "react": float(first["react"]),
-                        "band": band,
-                    }
-                )
-                continue
-        response_objects.append(
-            {
-                "reference": convert([float(window["reference"].mean())], slot)[0],
-                "react": 0.0,
-                "band": [[float(value), float(value)]],
-            }
-        )
     return response_objects
 
 
@@ -2134,6 +2007,11 @@ class SensorAPI(FlaskView):
         # Optionally add per-slot reaction rules (opt-in via the flex-model field `react`),
         # aligned with the served schedule values.
         reaction_meta = (job.meta or {}).get("reaction_rules", {}).get(sensor.id)
+        if reaction_meta is not None and reaction_meta.get("curve") is None:
+            # A custom scheduler, or a release candidate of v1.2.0, may have stored rules without a curve, which leaves nothing for a client to follow.
+            return unknown_schedule(
+                f"The reaction rules of job {job.id} have no curve, so they cannot be served. Trigger a new schedule, with a scheduler that computes a curve for each device that sets `react`."
+            )
         if reaction_meta is not None:
             response_sign = 1
             if sensor.measures_power:

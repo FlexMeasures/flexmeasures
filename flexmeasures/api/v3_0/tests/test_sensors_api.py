@@ -633,7 +633,7 @@ def test_upload_csv_file_measured_instantly_with_resampling(
 
 
 @pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
-def test_upload_excel_file(client, requesting_user):
+def test_upload_excel_file(client, setup_api_test_data, requesting_user):
     import openpyxl
 
     auth_token = get_auth_token(client, "test_admin_user@seita.nl", "testtest")
@@ -1131,3 +1131,26 @@ def test_sensor_status_reports_relation_to_the_given_asset(
         other.json["sensors_data"][0]["relation"]
         == f"sensor belongs to asset '{sensor.generic_asset.name}'"
     )
+
+
+@pytest.mark.parametrize("attributes", [[1, 2], 5, "[1, 2]", '"text"'])
+@pytest.mark.parametrize("method", ["post", "patch"])
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_sensor_attributes_must_be_a_json_object(
+    client, setup_api_test_data, requesting_user, db, method, attributes
+):
+    """Attributes that are not a JSON object are refused with a 422 that says so, rather than a 500."""
+    if method == "post":
+        post_data = get_sensor_post_data()
+        post_data["attributes"] = attributes
+        response = client.post(url_for("SensorAPI:post"), json=post_data)
+    else:
+        sensor = db.session.execute(
+            select(Sensor).order_by(Sensor.id).limit(1)
+        ).scalar_one()
+        response = client.patch(
+            url_for("SensorAPI:patch", id=sensor.id), json={"attributes": attributes}
+        )
+    print(f"Response: {response.json}")
+    assert response.status_code == 422
+    assert "Must be a JSON object" in response.json["message"]["json"]["attributes"][0]

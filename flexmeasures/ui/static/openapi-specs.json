@@ -9015,7 +9015,8 @@
           "duration",
           "sensor",
           "start",
-          "unit"
+          "unit",
+          "values"
         ],
         "additionalProperties": false
       },
