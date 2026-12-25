@@ -69,7 +69,6 @@ Opting in
 Reaction rules are opt-in, per device: set ``react`` to true in the device's flex-model (see :ref:`flexibility_configuration`),
 in the trigger or in the flex-model stored on the device's asset.
 A schedule triggered without it is served exactly as before.
-A device cannot set ``react`` yet if any of its ``operation-modes`` has a ``charging-efficiency`` or ``discharging-efficiency`` of its own.
 
 .. code-block:: json
 
@@ -217,7 +216,18 @@ The peak breach of a breach-priced site capacity (the "any breach" part of its b
 seen from one slot, with the other slots keeping their plans, it costs its price beyond the largest breach the plan has in the other slots, or beyond the capacity where they breach nothing.
 So a device absorbs a deviation that would raise the peak more readily than one that stays within a breach the window has anyway.
 Breaches before the schedule's start, such as an earlier peak in the same billing month, are not known to the curve.
-Not yet counted in the curve, in a device's value: storage losses, the device's own commitments, and trades through other devices.
+Not yet counted in the curve, in a device's value: storage losses, the device's own commitments, trades through other devices, and trades that need the device to change mode in the other slot.
+
+Where a device's ``operation-modes`` have a ``charging-efficiency`` or ``discharging-efficiency`` of their own, the curve converts each power at the efficiency of the mode it falls in.
+The device then values a kWh in its stock, rather than a kWh at its connection, so the same deviation can be worth absorbing in one mode and not in another,
+and a jump to another mode counts the energy it gains or loses at once by converting better or worse.
+The room left in the stock also gives more or less power per mode: with 3 kWh left for an hour, a mode that discharges at 80% can give 2.4 kW, and one that discharges at 95% can give 2.85 kW.
+So the curve may also jump between two modes whose ranges touch.
+
+A setpoint is a power, and does not say in which mode to run.
+Where modes overlap, or touch at that power, the curve counts on the device to stay in the mode it is planned in as long as that mode covers the setpoint, and otherwise to run in the most efficient mode that does.
+A client that picks another mode there may fill or empty the stock faster than the curve counted on.
+The same goes for a client that holds a setpoint back (to keep a group within its range, say) and so ends up in a less efficient mode.
 
 The curve says which mode the cost prefers at each deviation; whether and when the device actually changes mode is up to the client's own policy for the device,
 such as a minimum time between two mode changes, or a minimum time in a mode, against flapping around a jump.
