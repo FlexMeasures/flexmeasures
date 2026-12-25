@@ -642,6 +642,60 @@ def test_efficiencies_at_fastest_stock_change():
     np.testing.assert_allclose(discharging, [np.inf, np.inf, np.nan])
 
 
+def test_modes_that_do_not_fit_the_capacity_do_not_count_as_the_fastest():
+    """With 2 kW to spare, neither the backup (from 4.2 kW) nor discharging at full power (from 3 kW) can run, however fast they would be."""
+    index = initialize_index(START, START + 2 * RESOLUTION, RESOLUTION)
+    capacity = pd.Series([5, 2], index=index, dtype=float)
+    charging, discharging = efficiencies_at_fastest_stock_change(
+        [
+            PowerBand(-1, 1, (1.0,) * 2, (0.5,) * 2),
+            PowerBand(4.2, 4.2, (7.2 / 4.2,) * 2, (1.0,) * 2),
+            PowerBand(-5, -3, (1.0,) * 2, (0.8,) * 2),
+        ],
+        consumption_capacity=capacity,
+        production_capacity=capacity,
+    )
+    # Rates of 7.2 and 1 when charging, and of 5 / 0.8 and 1 / 0.5 when discharging
+    np.testing.assert_allclose(charging, [7.2 / 5, 1 / 2])
+    np.testing.assert_allclose(discharging, [0.8, 2 / 2])
+
+
+def test_soc_target_between_ticks_counts_only_modes_that_fit_the_capacity(heating_site):
+    """The efficient mode needs 4 kW, while only 3 kW may be consumed, so at most 1 kWh can be charged in the half hour before the target.
+
+    So 2 kWh must be there after the first hour, although the second one is cheaper.
+    """
+    prices = [
+        {
+            "start": (START + h * RESOLUTION).isoformat(),
+            "duration": "PT1H",
+            "value": f"{price} EUR/MWh",
+        }
+        for h, price in enumerate([100, 50])
+    ]
+    _, soc, _ = _schedule(
+        *heating_site,
+        {
+            "soc-at-start": "0 kWh",
+            "soc-max": "30 kWh",
+            "consumption-capacity": "3 kW",
+            "soc-minima": [
+                {
+                    "datetime": (START + 1.5 * RESOLUTION).isoformat(),
+                    "value": "3 kWh",
+                }
+            ],
+            "operation-modes": [
+                {"consumption-range": ["0 kW", "2 kW"], "charging-efficiency": "100%"},
+                {"consumption-range": ["4 kW", "5 kW"], "charging-efficiency": "300%"},
+            ],
+        },
+        n_hours=2,
+        prices=prices,
+    )
+    np.testing.assert_allclose(soc, [0, 2, 3], atol=1e-4)
+
+
 def test_room_to_move_is_worked_out_per_mode(app):
     """Next to a reacting device, the room of a device that does not react itself still counts, in each of its modes at their own efficiency.
 
