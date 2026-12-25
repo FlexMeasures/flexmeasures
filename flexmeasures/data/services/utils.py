@@ -11,7 +11,7 @@ import click
 from sqlalchemy import JSON, String, cast, literal
 from flask import current_app
 from rq import Queue
-from rq.job import Job, JobStatus, NoSuchJobError
+from rq.job import Job, JobStatus
 from sqlalchemy import select
 
 from flexmeasures import Sensor, Asset
@@ -76,6 +76,26 @@ def failed_job_reason(job: Job) -> str | None:
     )
 
 
+def _find_awaited_job(job: Job) -> Job | None:
+    """Find the job that a deferred job waits for.
+
+    A job may depend on several others, such as the job wrapping up a forecast over several cycles.
+    Pick one that is still to be processed, if any, else one that did not finish (for instance, because it failed).
+
+    :returns: The job, or None if none of the jobs that it depends on is still available.
+    """
+
+    def rank(dependency: Job) -> int:
+        status = dependency.get_status(refresh=False)
+        if status == JobStatus.FINISHED:
+            return 2
+        if status in (JobStatus.FAILED, JobStatus.STOPPED, JobStatus.CANCELED):
+            return 1
+        return 0
+
+    return min(job.fetch_dependencies(), key=rank, default=None)
+
+
 def job_status_description(job: Job, extra_message: str | None = None):
     """Return a matching description for the job's status."""
 
@@ -99,13 +119,18 @@ def job_status_description(job: Job, extra_message: str | None = None):
     elif job_status == JobStatus.STARTED:
         description = f"{capitalize(queue_name)} job in progress."
     elif job_status == JobStatus.DEFERRED:
-        try:
-            preferred_job = job.dependency
-            description = f'{capitalize(queue_name)} job waiting for {preferred_job.status} job "{preferred_job.id}" to be processed.'
-        except NoSuchJobError:
+        awaited_job = _find_awaited_job(job)
+        if awaited_job is None:
             description = (
                 f"{capitalize(queue_name)} job waiting for unknown job to be processed."
             )
+        else:
+            # RQ 2 jobs have no status attribute: get_status() reads it (as a JobStatus, whose value is e.g. "queued")
+            awaited_job_status = awaited_job.get_status()
+            awaited_job_status = getattr(
+                awaited_job_status, "value", awaited_job_status
+            )
+            description = f'{capitalize(queue_name)} job waiting for {awaited_job_status} job "{awaited_job.id}" to be processed.'
     elif job_status == JobStatus.SCHEDULED:
         description = (
             f"{capitalize(queue_name)} job is scheduled to run at a later time."
