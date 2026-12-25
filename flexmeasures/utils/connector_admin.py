@@ -121,7 +121,7 @@ class ConnectorDeviceNotFound(ConnectorUnavailable):
 
 @dataclass(frozen=True)
 class ConnectorConfig:
-    """One entry of ``FLEXMEASURES_CONNECTORS``, validated and with its slug derived."""
+    """One entry of ``FLEXMEASURES_CONNECTORS``, validated and with its slug derived, or a connector which paired with FlexMeasures and dials in."""
 
     name: str
     slug: str
@@ -135,6 +135,8 @@ class ConnectorConfig:
     ca_bundle: str | None = None
     #: The ID of the asset whose devices this connector pairs, on whose Connectors page it shows; None for a connector on the server-wide page only.
     asset_id: int | None = None
+    #: Set for a connector which paired with FlexMeasures and dials in, see ``flexmeasures.utils.connector_channel``; its admin requests travel over that channel.
+    registration_id: int | None = None
 
     @property
     def requests_verify(self) -> bool | str:
@@ -396,6 +398,15 @@ def _reason(exc: requests.exceptions.RequestException) -> str:
     return str(exc)
 
 
+def _has_node_id(device: Any) -> bool:
+    """Whether a daemon's entry for a device names the device, without which the pages can neither show nor act on it."""
+    return (
+        isinstance(device, dict)
+        and isinstance(device.get("node_id"), str)
+        and bool(device["node_id"])
+    )
+
+
 class FingerprintPinningAdapter(HTTPAdapter):
     """A transport adapter which accepts the one certificate whose SHA-256 fingerprint is given, and no other.
 
@@ -456,7 +467,7 @@ class ConnectorAdminClient:
         return [
             self._with_timestamps(device, TIMESTAMP_FIELDS["devices"])
             for device in data
-            if isinstance(device, dict)
+            if _has_node_id(device)
         ]
 
     def create_pairing_code(self) -> dict:
@@ -520,7 +531,7 @@ class ConnectorAdminClient:
             raise ConnectorUnavailable(
                 self.name, "The pairing-candidates response is not a list."
             )
-        return [candidate for candidate in data if isinstance(candidate, dict)]
+        return [candidate for candidate in data if _has_node_id(candidate)]
 
     def pair_candidate(self, node_id: str, pairing_code: str) -> None:
         """``POST /pairing-candidates/{node_id}/pair``: pair a waiting device with the code it shows.
@@ -575,8 +586,16 @@ class ConnectorAdminClient:
         path: str,
         expected: tuple[int, ...],
         json: dict | None = None,
-    ) -> requests.Response:
+    ) -> Any:
         """Send one request, mapping transport errors and unexpected statuses to ``ConnectorUnavailable``."""
+        response = self._send(method, path, json=json)
+        return self._check(response, method, path, expected)
+
+    def _send(self, method: str, path: str, json: dict | None = None) -> Any:
+        """Send one request over HTTP, mapping transport errors to ``ConnectorUnavailable``.
+
+        A subclass may carry the request differently, as long as it returns something shaped like a ``requests.Response``.
+        """
         headers = {"Accept": "application/json"}
         if self.config.token:
             headers["Authorization"] = f"Bearer {self.config.token}"
@@ -614,6 +633,12 @@ class ConnectorAdminClient:
                 f"Could not reach {self.config.admin_url}: {_reason(exc)}",
                 details=str(exc),
             ) from exc
+        return response
+
+    def _check(
+        self, response: Any, method: str, path: str, expected: tuple[int, ...]
+    ) -> Any:
+        """Pass on a response with an expected status, and explain any other as ``ConnectorUnavailable``."""
         if response.status_code in expected:
             return response
         if response.status_code == 401:
@@ -635,7 +660,7 @@ class ConnectorAdminClient:
             status_code=response.status_code,
         )
 
-    def _json(self, response: requests.Response) -> Any:
+    def _json(self, response: Any) -> Any:
         try:
             return response.json()
         except ValueError as exc:
@@ -644,7 +669,7 @@ class ConnectorAdminClient:
             ) from exc
 
     @staticmethod
-    def _json_or_none(response: requests.Response) -> dict:
+    def _json_or_none(response: Any) -> dict:
         try:
             data = response.json()
         except ValueError:
