@@ -225,6 +225,29 @@ def test_passed_inflexible_device_keys_shadow_the_stored_ones():
     assert electricity["inflexible-consumption"] == [{"sensor": 2}]
 
 
+def test_stored_electricity_inflexible_devices_not_left_at_top_level_with_commodities_dict():
+    """Regression for GH-2848: stored electricity flex-context must fold into the electricity commodity entry.
+
+    A dict with ``commodities`` used to be merged as ``{**stored, **passed}``, leaving
+    ``inflexible-device-sensors`` at the top level as well as in the electricity entry.
+    """
+    stored = {"inflexible-device-sensors": [911, 913]}
+    passed = {
+        "commodities": [
+            {"commodity": "electricity", "inflexible-device-sensors": [911, 913]},
+            GAS,
+        ]
+    }
+    merged = merge_flex_contexts(stored, passed)
+    assert "inflexible-device-sensors" not in merged
+    electricity = next(
+        context
+        for context in merged["commodities"]
+        if context["commodity"] == "electricity"
+    )
+    assert electricity["inflexible-device-sensors"] == [911, 913]
+
+
 @pytest.mark.parametrize(
     "passed",
     [
