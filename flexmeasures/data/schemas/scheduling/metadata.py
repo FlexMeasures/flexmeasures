@@ -481,20 +481,6 @@ For :abbr:`PV (photovoltaic solar panels)` curtailment, set this to reference yo
 """,
     example="0 kW",
 )
-OPERATION_MODE_CHARGING_EFFICIENCY = MetaData(
-    description="""Efficiency from the commodity (e.g. electricity) to the storage's state of charge while the device runs in this operation mode.
-Replaces the ``charging-efficiency`` (or ``roundtrip-efficiency``) of the device, and accepts the same formats.
-Requires a ``consumption-range``.
-""",
-    example="350%",
-)
-OPERATION_MODE_DISCHARGING_EFFICIENCY = MetaData(
-    description="""Efficiency from the storage's state of charge to the commodity (e.g. electricity) while the device runs in this operation mode.
-Replaces the ``discharging-efficiency`` (or ``roundtrip-efficiency``) of the device, and accepts the same formats.
-Requires a ``production-range``.
-""",
-    example="90%",
-)
 OPERATION_MODES = MetaData(
     description="""Confine the device's power to one of several power ranges at every time step.
 Each operation mode declares a ``consumption-range`` (non-negative, positive is consumption) and/or a ``production-range`` (non-negative, positive is production); a mode may use either or both, and combining both (each starting at 0) forms a single band through zero.

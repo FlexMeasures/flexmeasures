@@ -9179,11 +9179,11 @@
             }
           },
           "charging-efficiency": {
-            "description": "Efficiency from the commodity (e.g. electricity) to the storage's state of charge while the device runs in this operation mode.\nReplaces the ``charging-efficiency`` (or ``roundtrip-efficiency``) of the device, and accepts the same formats.\nRequires a ``consumption-range``.\n",
+            "description": "Efficiency from the commodity (e.g. electricity) to the storage's state of charge while the device runs in this operation mode. Replaces the charging-efficiency (or roundtrip-efficiency) of the device, and accepts the same formats. Requires a consumption-range.",
             "example": "350%"
           },
           "discharging-efficiency": {
-            "description": "Efficiency from the storage's state of charge to the commodity (e.g. electricity) while the device runs in this operation mode.\nReplaces the ``discharging-efficiency`` (or ``roundtrip-efficiency``) of the device, and accepts the same formats.\nRequires a ``production-range``.\n",
+            "description": "Efficiency from the storage's state of charge to the commodity (e.g. electricity) while the device runs in this operation mode. Replaces the discharging-efficiency (or roundtrip-efficiency) of the device, and accepts the same formats. Requires a production-range.",
             "example": "90%"
           }
         },

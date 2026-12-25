@@ -245,14 +245,26 @@ class OperationModeSchema(Schema):
         data_key="charging-efficiency",
         required=False,
         value_validator=validate.Range(min=0),
-        metadata=metadata.OPERATION_MODE_CHARGING_EFFICIENCY.to_dict(),
+        metadata=dict(
+            description="Efficiency from the commodity (e.g. electricity) to the storage's state of charge "
+            "while the device runs in this operation mode. "
+            "Replaces the charging-efficiency (or roundtrip-efficiency) of the device, and accepts the same formats. "
+            "Requires a consumption-range.",
+            example="350%",
+        ),
     )
     discharging_efficiency = VariableQuantityField(
         "%",
         data_key="discharging-efficiency",
         required=False,
         value_validator=validate.Range(min=0, min_inclusive=False),
-        metadata=metadata.OPERATION_MODE_DISCHARGING_EFFICIENCY.to_dict(),
+        metadata=dict(
+            description="Efficiency from the storage's state of charge to the commodity (e.g. electricity) "
+            "while the device runs in this operation mode. "
+            "Replaces the discharging-efficiency (or roundtrip-efficiency) of the device, and accepts the same formats. "
+            "Requires a production-range.",
+            example="90%",
+        ),
     )
 
     @staticmethod
