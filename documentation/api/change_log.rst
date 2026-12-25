@@ -9,6 +9,7 @@ v3.0-38 (FlexMeasures v1.2.2) | January xx, 2027
 """"""""""""""""""""""""""""""""""""""""""""""""
 
 - ``GET /api/v3_0/sensors/<id>/schedules/<uuid>``: the reaction objects no longer hold ``react`` and ``band``, which were served for clients of the v1.2.0 release candidates and due for removal before v1.2.0; each holds ``reference`` and ``curve`` (and ``groups``, where the device belongs to any). Reaction rules stored without a curve (as by a scheduling job of such a release candidate) are answered with a ``400 UNKNOWN_SCHEDULE`` [see `PR #3097 <https://www.github.com/FlexMeasures/flexmeasures/pull/3097>`_].
+- ``GET /api/v3_0/jobs/<uuid>`` and ``GET /api/v3_0/sensors/<id>/schedules/<uuid>`` answer a deferred job with its ``DEFERRED`` status and the status and id of the job it waits for, rather than failing with a 500. ``GET /api/v3_0/sensors/<id>/schedules/<uuid>`` serves the sensor's schedule for the job id that ``POST /api/v3_0/assets/<id>/schedules/trigger`` returns for a sequential schedule, as documented, rather than failing with a 500; it answers ``UNKNOWN_SCHEDULE`` once the chain's device jobs have expired [see `PR #3074 <https://www.github.com/FlexMeasures/flexmeasures/pull/3074>`_].
 
 v3.0-38 | December 18, 2026
 """"""""""""""""""""""""""""
