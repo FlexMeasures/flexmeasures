@@ -80,6 +80,8 @@ Symbol                                      Variable in the Code               D
 :math:`P^{ems}_{min}(e,j)`                  ems_derivative_min                 Minimum aggregated flow of EMS constraint group :math:`e` during time period :math:`j`.
 :math:`P^{ems}_{max}(e,j)`                  ems_derivative_max                 Maximum aggregated flow of EMS constraint group :math:`e` during time period :math:`j`.
 :math:`D(d,j)`                              stock_delta                        Explicit stock gain or loss of device :math:`d` during time period :math:`j`.
+:math:`\sigma(e,d)`                         ems_shares                         Share of the flow of device :math:`d` that counts towards EMS constraint group :math:`e` (1 by default).
+:math:`\sigma(c,d)`                         commitment_share                   Share of the flow of device :math:`d` that counts towards device-scoped flow commitment :math:`c` (1 by default).
 :math:`\gamma(k,d)`                         coupling_device_specs              Fixed proportion of device :math:`d` within coupling group :math:`k`. Positive for inputs (consuming), negative for outputs (producing).
 :math:`B_{min}(d,b)`, :math:`B_{max}(d,b)`  band_lookup                        Lower and upper flow bound of power band :math:`b` of device :math:`d`.
 :math:`M_d`                                 Md                                 Big-M bounding device power: the largest absolute device flow limit (at least 1 MW).
@@ -259,11 +261,12 @@ Site-level capacity is enforced per EMS constraint group :math:`e`, over the dev
 The StorageScheduler uses one group per commodity, so each commodity gets its own site-level capacity constraint,
 plus one group per device group that declares its own power capacity, enforcing that group's hard bound.
 A single group covering all devices is the default (and the historical behaviour).
+Each device counts for its share :math:`\sigma(e,d)`, which is 1 unless the device belongs to the group for a share of its power (see :ref:`several_groups`).
 
 .. math::
   :name: ems_derivative_bounds
 
-    P^{ems}_{min}(e,j) \leq \sum_{d \in E(e)} P^{ems}(d,j) \leq P^{ems}_{max}(e,j)
+    P^{ems}_{min}(e,j) \leq \sum_{d \in E(e)} \sigma(e,d) \cdot P^{ems}(d,j) \leq P^{ems}_{max}(e,j)
 
 EMS-level commitments
 ^^^^^^^^^^^^^^^^^^^^^^
@@ -297,12 +300,12 @@ Device-scoped commitments
 
 A commitment may instead name devices, optionally organised in device groups :math:`g` (the ``device_group`` column; by default each device forms its own group).
 It is then bound once per device group, against the aggregate of that group's devices :math:`G(c,g)`.
-For a flow commitment, the aggregate is a flow:
+For a flow commitment, the aggregate is a flow, in which each device counts for its share :math:`\sigma(c,d)` (1 by default):
 
 .. math::
     :name: grouped_flow_commitment_deviation
 
-    \Xi(c,j,g) = Commitment(c,j) + \Delta_{down}(c) + \Delta_{up}(c) - \sum_{d \in G(c,g)} P^{ems}(d,j)
+    \Xi(c,j,g) = Commitment(c,j) + \Delta_{down}(c) + \Delta_{up}(c) - \sum_{d \in G(c,g)} \sigma(c,d) \cdot P^{ems}(d,j)
 
 and for a stock commitment, it is a stock change since the start of the schedule:
 

@@ -562,6 +562,68 @@ The sensor-referenced form is convenient when you pass the whole flex-model in o
 
 Here, the battery and PV installation may each individually schedule up to 2 kW, but their combined power flowing through the shared inverter is hard-limited to 2.5 kW.
 
+.. _several_groups:
+
+Several groups: the phases of a connection
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A device may sit behind several pieces of equipment that each have a limit of their own, with only a part of its power flowing through each.
+The ``group`` field then lists these groups, and gives the ``share`` of the device's own power that counts towards each,
+as a fraction (``"1/3"``), a percentage (``"50%"``) or a number (``0.5``).
+Without a ``share``, the device counts in full.
+
+The typical case is a three-phase connection, where the fuse on each phase limits the power on that phase.
+For example, a connection of 3 x 25 A at 230 V carries 5.75 kW per phase.
+Behind it are a three-phase battery (sensor 1), a three-phase charger (sensor 2) and a single-phase charger (sensor 3), and each phase is a group (sensors 11, 12 and 13):
+
+.. code-block:: json
+
+    [
+        {
+            "sensor": 1,
+            "power-capacity": "10 kW",
+            "group": [{"sensor": 11, "share": "1/3"}, {"sensor": 12, "share": "1/3"}, {"sensor": 13, "share": "1/3"}]
+        },
+        {
+            "sensor": 2,
+            "power-capacity": "11 kW",
+            "production-capacity": "0 kW",
+            "group": [{"sensor": 11, "share": "1/3"}, {"sensor": 12, "share": "1/3"}, {"sensor": 13, "share": "1/3"}]
+        },
+        {
+            "sensor": 3,
+            "power-capacity": "3.7 kW",
+            "production-capacity": "0 kW",
+            "group": {"sensor": 11}
+        },
+        {"sensor": 11, "power-capacity": "5.75 kW"},
+        {"sensor": 12, "power-capacity": "5.75 kW"},
+        {"sensor": 13, "power-capacity": "5.75 kW"}
+    ]
+
+The battery and the chargers are each scheduled as one device, and the summed power on each phase stays within 5.75 kW in both directions.
+While the single-phase charger runs, the three-phase devices have less room, set by the first phase.
+In general, a group with some room left has that room divided by the share for a device, in the device's own power: 1 kW left on a phase is 3 kW for a balanced three-phase device.
+
+**Which phase is which.** The groups are the phases of the *connection* (what the grid operator calls L1, L2 and L3), not the terminals of a device.
+Installers often rotate the phases from one device to the next, so that single-phase devices do not all load the first phase:
+the L1 terminal of a charger may be wired to L2 of the connection.
+FlexMeasures cannot see this, so whoever configures a device has to look up which phases of the connection it is wired to, and name those groups.
+For a balanced three-phase device, the rotation makes no difference, as it loads each phase alike.
+For a single-phase device it decides which limit it counts towards, so with the wrong phase, the schedule may overload one phase while it leaves room on another.
+
+**What to know about shares.**
+
+- The share is that of the device's own power, and it is the same for the whole schedule. A device that switches between one and three phases cannot be described this way yet.
+- The shares of a device need not add up to 100%, because groups need not divide the device's power among them: a device may, for instance, count in full towards two limits that do not contain one another.
+- A single group may have a share, too, in the same way: ``{"asset": 7, "share": "1/3"}``. In nested groups, the shares multiply.
+- Everything that is about a group's power counts each member for its share: the group's capacities, its scheduled aggregate power, a commitment that names the group, and a report over the group.
+
+**What is refused.** A device can only belong to several groups if none of them belongs to a group itself, and a group cannot belong to several groups.
+A device in several groups that sets ``react`` cannot have a group with a ``consumption-capacity`` or ``production-capacity`` among them:
+how far such breach-priced limits should give way to a deviation is not worked out yet for devices in several groups.
+A ``power-capacity``, such as that of the phases above, does go together with ``react`` (see :ref:`reaction_groups`).
+
 .. _inflexible_devices_in_flex_model:
 
 Inflexible devices in the flex-model

@@ -297,6 +297,7 @@ The client caps the device's setpoint so that the group's flow stays within ``re
 given what the group's other members (``members``, by power sensor) run at that moment: the setpoints of those before it in the order of the flex-model, and the power of the others.
 A member the client does not control counts at its measured power, or at its plan where the client does not measure it.
 An inflexible device joins a group through its own flex-model entry (see :ref:`inflexible_devices_in_flex_model`); it is then among the members, and its forecast counts in the group's reference.
+A member of which only a share of its power counts towards the group comes with that ``share`` (see :ref:`reaction_group_shares`).
 What the cap leaves of the deviation passes to the devices after it, like anything a device does not absorb;
 so with a charger and a battery behind a feeder, and a PV panel outside it, extra sun the feeder cannot take is curtailed.
 A device held from moving (by its own mode policy, say) leaves the group's room to the devices after it.
@@ -343,6 +344,41 @@ The range's low side is the 100 kW physical capacity, as the feeder has no breac
 The battery takes the first 4 kW of extra sun within that room, as storing it is worth more than exporting it.
 The feeder then holds at 6 kW until the deviation passes −14 kW, beyond which the export limit would be breached otherwise,
 and then gives way kW for kW, up to what its members can take together: 15.4 kW over its plan (the battery's remaining 8 kW and the charger's 7.4 kW), from −25.4 kW on.
+
+.. _reaction_group_shares:
+
+Devices in several groups
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A device may belong to several groups, each with a share of its power, such as the phases of a connection (see :ref:`several_groups`).
+Its reaction object then holds each of these groups, and the device has to stay within the room of all of them.
+A member that does not count in full comes with its ``share``, as a number between 0 and 1; a member without a ``share`` counts in full.
+
+For example, take a three-phase battery (sensor 1) planned to charge 3 kW and a single-phase charger (sensor 3) planned to charge 2 kW on the first phase, on a connection with 5.75 kW per phase.
+The battery's groups are then
+
+.. code-block:: json
+
+    [
+        {"group": {"sensor": 11}, "members": [{"sensor": 1, "share": 0.3333333333333333}, {"sensor": 3}], "reference": 3.0, "range": [-8.75, 2.75]},
+        {"group": {"sensor": 12}, "members": [{"sensor": 1, "share": 0.3333333333333333}], "reference": 1.0, "range": [-6.75, 4.75]},
+        {"group": {"sensor": 13}, "members": [{"sensor": 1, "share": 0.3333333333333333}], "reference": 1.0, "range": [-6.75, 4.75]}
+    ]
+
+The reference and range are in the group's own flow, here the flow on one phase.
+A member that deviates from its plan moves that flow by its share of the deviation,
+so the room for a device in its own power is the group's range, less the shares of what the other members deviate, divided by the device's own share.
+Here, the battery may charge up to 8.25 kW more while the charger keeps to its plan, limited by the first phase.
+If the charger takes 1 kW more, the battery may charge up to 5.25 kW more.
+
+.. warning::
+
+    A client that does not read ``share`` counts each member in full.
+    It then takes the battery to have a third of the room it has, and, worse, may count too much room when another member moves the other way:
+    a battery that discharges 3 kW more makes 1 kW of room on each phase, not 3 kW.
+    So use shares together with ``react`` only with a client that applies them.
+
+A reacting device in several groups takes groups with a ``power-capacity`` only; breach-priced limits are refused (see :ref:`several_groups`).
 Towards positive deviations, the curve only follows the battery charging less, within the range, so it changes nothing there.
 The group curve widens the range only for a deviation of the uncontrolled power, as only that lies on its axis:
 a surprise of a flexible device has to fit within the range as served, so for that, the client holds the group at a breach-priced limit, even where breaching it would pay.
