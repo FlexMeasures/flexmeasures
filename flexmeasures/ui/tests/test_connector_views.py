@@ -11,7 +11,9 @@ import requests
 from flask import current_app, session as flask_session, url_for
 from flask_wtf.csrf import generate_csrf
 from requests_mock import ANY
+from sqlalchemy import select
 
+from flexmeasures.data.models.audit_log import AssetAuditLog
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.ui.tests.utils import login, logout
 
@@ -802,3 +804,27 @@ def test_members_are_not_told_to_type_a_code(
     html = client.get(asset_url(asset_with_connector)).get_data(as_text=True)
     assert "wait to be paired." in html
     assert "Type the code" not in html
+
+
+def test_the_audit_log_of_the_asset_shows_who_paired_and_unpaired(
+    db, client, configured_connectors, asset_with_connector, as_prosumer_account_admin
+):
+    def events() -> list[str]:
+        return db.session.scalars(
+            select(AssetAuditLog.event)
+            .filter_by(affected_asset_id=asset_with_connector.id)
+            .order_by(AssetAuditLog.id)
+        ).all()
+
+    before = len(events())
+    html = post_form(client, LAB_URL + "/pairing-code").get_data(as_text=True)
+    assert 'id="pairingCodeValue">flexmeasures-A7k2Q0<' in html
+    post_form(client, CANDIDATE_URL + "/pair", {"pairing_code": "wrong"})  # refused
+    post_form(client, CANDIDATE_URL + "/pair", {"pairing_code": "rm-7Hk3Pz"})
+    post_form(client, LAB_URL + f"/devices/{DEVICE_1}/unpair")
+    post_form(client, LAB_URL + "/devices/rm-unknown/unpair")  # no such device
+    assert events()[before:] == [
+        "Got a pairing code from connector 'S2 Connect lab'",
+        f"Sent a pairing code to device {CANDIDATE} through connector 'S2 Connect lab'",
+        f"Unpaired device {DEVICE_1} from connector 'S2 Connect lab'",
+    ]

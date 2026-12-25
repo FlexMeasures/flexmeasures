@@ -26,6 +26,7 @@ from flexmeasures.auth.policy import (
     user_has_admin_access,
 )
 from flexmeasures.data import db
+from flexmeasures.data.models.audit_log import AssetAuditLog
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.ui.utils.auth_utils import user_can_access
 from flexmeasures.ui.utils.view_utils import render_flexmeasures_template
@@ -106,6 +107,15 @@ def connector_manager_required(view):
         return view(self, slug, *args, **kwargs)
 
     return wrapper
+
+
+def _log_on_asset(connector: ConnectorConfig, event: str) -> None:
+    """Note on the audit log of the connector's asset what the current user did, if the connector has an asset."""
+    asset = _asset_of(connector)
+    if asset is None:
+        return
+    AssetAuditLog.add_record(asset, event)
+    db.session.commit()
 
 
 def _explain(exc: ConnectorUnavailable) -> tuple[str, str | None]:
@@ -346,6 +356,10 @@ class ConnectorUI(FlaskView):
             current_app.logger.warning(str(exc))
             message, details = _explain(exc)
             return _render_connector(connector, error=message, error_details=details)
+        # The audit log is no place for the code itself.
+        _log_on_asset(
+            connector, f"Got a pairing code from connector '{connector.name}'"
+        )
         return _render_connector(connector, pairing=pairing)
 
     @route("/<slug>/pairing-code", methods=["GET"])
@@ -379,6 +393,10 @@ class ConnectorUI(FlaskView):
             current_app.logger.warning(str(exc))
             flash(_explain(exc)[0], "danger")
         else:
+            _log_on_asset(
+                connector,
+                f"Unpaired device {node_id} from connector '{connector.name}'",
+            )
             flash(
                 f"Device {node_id} is unpaired from {connector.name}. Its asset in FlexMeasures is kept.",
                 "success",
@@ -414,6 +432,10 @@ class ConnectorUI(FlaskView):
             current_app.logger.warning(str(exc))
             flash(_explain(exc)[0], "danger")
         else:
+            _log_on_asset(
+                connector,
+                f"Sent a pairing code to device {_device_label(node_id)} through connector '{connector.name}'",
+            )
             flash(
                 f"Code sent to device {_device_label(node_id)}. It pairs on its next poll if the code is right: see Recent pairing attempts below.",
                 "info",

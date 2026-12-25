@@ -310,5 +310,6 @@ On an asset without a connector, the page leads to the connector of an asset hig
 
 With a connector, it shows the connector's health, its paired devices (and whether each is connected now) and the devices waiting to pair, as described under :ref:`admin_connectors`.
 Everyone who may read the asset can look. Pairing and unpairing devices takes the role ``account-admin`` in the asset's organisation, or ``consultant`` for it.
+The asset's audit log shows who asked for a pairing code, sent a code to a device, or unpaired a device.
 
 |
