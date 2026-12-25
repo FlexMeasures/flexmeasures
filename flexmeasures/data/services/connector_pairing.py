@@ -32,6 +32,7 @@ import re
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from urllib.parse import urlsplit
 
 from flask import current_app
 from sqlalchemy import func, select
@@ -120,7 +121,41 @@ def link_origin() -> str:
             "not_configured",
             "This FlexMeasures server has no FLEXMEASURES_CONNECTOR_LINK_ORIGIN configured, so connectors cannot pair with it.",
         )
-    return origin.rstrip("/")
+    try:
+        return normalize_origin(origin)
+    except ValueError as exc:
+        current_app.logger.error(f"FLEXMEASURES_CONNECTOR_LINK_ORIGIN: {exc}")
+        raise PairingError(
+            503,
+            "not_configured",
+            "The FLEXMEASURES_CONNECTOR_LINK_ORIGIN of this FlexMeasures server is not an origin, so connectors cannot pair with it.",
+        ) from exc
+
+
+def normalize_origin(origin: str) -> str:
+    """Write an origin in one way only, as both sides of a pairing have to put the same text in their proofs.
+
+    >>> normalize_origin("https://FM.example.com:443/")
+    'https://fm.example.com'
+    >>> normalize_origin("http://127.0.0.1:5000")
+    'http://127.0.0.1:5000'
+    """
+    parts = urlsplit(origin.strip())
+    if (
+        parts.scheme not in ("http", "https")
+        or not parts.hostname
+        or "@" in parts.netloc
+        or parts.path not in ("", "/")
+        or parts.query
+        or parts.fragment
+    ):
+        raise ValueError(
+            "An origin is a scheme and a host, such as https://flexmeasures.example.com, without a path."
+        )
+    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    default_port = {"http": 80, "https": 443}[parts.scheme]
+    port = f":{parts.port}" if parts.port not in (None, default_port) else ""
+    return f"{parts.scheme}://{host}{port}"
 
 
 def _random_code(length: int) -> str:
@@ -437,6 +472,12 @@ def confirm_session(pending_token: str | None) -> dict:
     return {
         "connection_token": connection_token,
         "connector_id": registration.id,
+        # How soon the connector should use its access token again, however long its channel stays open.
+        "access_token_max_idle": int(
+            current_app.config[
+                "FLEXMEASURES_CONNECTOR_ACCESS_TOKEN_MAX_IDLE"
+            ].total_seconds()
+        ),
         **_api_token(registration),
     }
 

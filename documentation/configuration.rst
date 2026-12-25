@@ -122,7 +122,7 @@ Setting it lets the admins of an organisation add connectors themselves, on the 
 (as a host can with ``flexmeasures add connector``).
 Such a connector needs no entry in ``FLEXMEASURES_CONNECTORS``: it pairs with FlexMeasures by a one-time installation code and dials in, rather than being called at an admin URL.
 
-Put the origin exactly as connectors are configured to reach it: scheme and host, plus the port if it is not the scheme's default, with no trailing slash.
+Put the origin at which connectors reach this server: scheme and host, plus the port if it is not the scheme's default, without a path.
 It goes into the proofs both sides exchange while pairing, so a connector which was led to another address (a relay) cannot pair;
 for the same reason it comes from this setting, and never from a request's ``Host`` header.
 

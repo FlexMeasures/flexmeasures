@@ -418,3 +418,41 @@ def test_the_asset_audit_log_tells_what_was_done_with_the_connector(
 def test_registrations_are_stored(registered, fresh_db):
     registration, _ = registered
     assert fresh_db.session.get(ConnectorRegistration, registration.id) is registration
+
+
+@pytest.mark.parametrize(
+    "configured", ["https://FM.test", "https://fm.test:443", " https://fm.test/ "]
+)
+def test_the_origin_may_be_configured_in_other_ways(registered, app, configured):
+    """The connector writes the origin it dials in one way only, so FlexMeasures should do the same."""
+    _, code = registered
+    app.config["FLEXMEASURES_CONNECTOR_LINK_ORIGIN"] = configured
+    assert connector_pairs(code)["access_token"]
+
+
+@pytest.mark.parametrize(
+    "configured",
+    [
+        "fm.test",
+        "https://",
+        "https://fm.test/path",
+        "https://me:secret@fm.test",
+        "https://fm.test:port",
+    ],
+)
+def test_pairing_is_refused_when_the_configured_origin_is_none(
+    registered, app, configured
+):
+    _, code = registered
+    app.config["FLEXMEASURES_CONNECTOR_LINK_ORIGIN"] = configured
+    with pytest.raises(PairingError) as exc:
+        connector_pairs(code)
+    assert (exc.value.status, exc.value.code) == (503, "not_configured")
+
+
+def test_a_session_tells_how_long_the_access_token_lasts_unused(registered, app):
+    _, code = registered
+    token = connector_pairs(code)["access_token"]
+    pending = pairing.initiate_session(token)["pending_token"]
+    max_idle = pairing.confirm_session(pending)["access_token_max_idle"]
+    assert timedelta(seconds=max_idle) == timedelta(days=7)

@@ -5,14 +5,14 @@ Routes, under ``/api/connector-link/v1``:
 - ``POST pairing/request``   ``{"installation": <lookup>, "client_challenge": <base64>}`` -> ``{"server_response", "server_challenge", "origin"}``
 - ``POST pairing/finalize``  ``{"installation", "client_response": <base64>, "connector": {"kind", "version"}}`` -> ``{"access_token", "connector_id"}``
 - ``POST session/initiate``  (bearer: the access token) -> ``{"pending_token"}``
-- ``POST session/confirm``   (bearer: the pending token) -> ``{"connection_token", "connector_id", "channel_url", "api_token", "api_token_max_age"}``
+- ``POST session/confirm``   (bearer: the pending token) -> ``{"connection_token", "connector_id", "channel_url", "access_token_max_idle", "api_token", "api_token_max_age"}`` (both ages in seconds)
 - ``POST session/api-token`` (bearer: the access token) -> ``{"api_token", "api_token_max_age"}``
 - ``GET  channel``           a WebSocket (bearer: the connection token), see ``flexmeasures.utils.connector_channel``
 
 See ``flexmeasures.data.services.connector_pairing`` for the exchange.
 These routes take no session or API login, as the connector proves itself with the code, then with its tokens.
 The API token is a regular FlexMeasures API token of the connector's user, which the connector sends in the ``Authorization`` header to the API,
-such as to announce its devices (``/api/v3_0/connectors/devices``).
+such as to add assets for its devices.
 """
 
 from __future__ import annotations
