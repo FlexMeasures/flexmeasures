@@ -4,6 +4,9 @@ import pytest
 
 import itertools
 import logging
+import subprocess
+import sys
+import warnings
 import numpy as np
 import pandas as pd
 from datetime import datetime, timedelta
@@ -11,6 +14,7 @@ from datetime import datetime, timedelta
 from darts import TimeSeries
 from marshmallow import ValidationError
 from sqlalchemy import inspect as sa_inspect, select
+from timely_beliefs.sensors.func_store.knowledge_horizons import x_days_ago_at_y_oclock
 
 from flexmeasures.data.models.forecasting.custom_models import (
     base_model as base_model_module,
@@ -23,14 +27,21 @@ from flexmeasures.data.models.forecasting.utils import (
     apply_forecast_post_processing,
 )
 from flexmeasures.data.models.forecasting.pipelines import base as pipelines_base
-from flexmeasures.data.models.forecasting.pipelines.base import BasePipeline
-from flexmeasures.data.models.forecasting.pipelines.train import derive_daily_lag_steps
+from flexmeasures.data.models.forecasting.pipelines.base import (
+    BasePipeline,
+    _realized_column,
+)
+from flexmeasures.data.models.forecasting.pipelines.train import (
+    TrainPipeline,
+    derive_daily_lag_steps,
+)
 from flexmeasures.data.models.generic_assets import (
     GenericAsset as Asset,
     GenericAssetType,
 )
 from flexmeasures.data.models.forecasting.pipelines import TrainPredictPipeline
 from flexmeasures.data.schemas.forecasting.pipeline import (
+    ForecasterParametersSchema,
     TrainPredictPipelineConfigSchema,
 )
 from flexmeasures.data.models.forecasting.pipelines.train_predict import (
@@ -182,6 +193,42 @@ def test_train_predict_job_config_payload_round_trips_sensor_references(
     assert queued_regressor.source_account == [account]
 
 
+def test_train_predict_job_parameters_payload_round_trips_a_filtered_target(
+    setup_fresh_test_forecast_data,
+    fresh_db,
+):
+    """A target carrying source filters survives the trip through a queued job."""
+    target_sensor = setup_fresh_test_forecast_data["solar-sensor"]
+    source = fresh_db.session.execute(
+        select(DataSource).filter_by(name="Seita", type="demo script")
+    ).scalar_one()
+    parameters = ForecasterParametersSchema().load(
+        {
+            "sensor": {"sensor": target_sensor.id, "sources": [source.id]},
+            "start": "2025-01-08T00:00:00+00:00",
+            "end": "2025-01-08T02:00:00+00:00",
+            "max-forecast-horizon": "PT1H",
+            "forecast-frequency": "PT1H",
+        }
+    )
+
+    payload = _make_job_parameters_payload(parameters)
+
+    assert payload["sensor_id"]["sensor"] == target_sensor.id
+    assert payload["sensor_id"]["sources"] == [source.id]
+    # Forecasts are recorded on the sensor itself, not on a source-filtered view of it.
+    assert payload["sensor_to_save_id"] == target_sensor.id
+    assert not _contains_orm_instance(payload)
+
+    restored_parameters = _load_job_parameters_payload(payload)
+    restored_target = restored_parameters["sensor"]
+
+    assert isinstance(restored_target, SensorReference)
+    assert restored_target.sensor == target_sensor
+    assert restored_target.sources == [source]
+    assert restored_parameters["sensor_to_save"] == target_sensor
+
+
 def test_load_data_all_beliefs_applies_regressor_source_filters(
     setup_fresh_test_forecast_data,
     fresh_db,
@@ -231,6 +278,95 @@ def test_load_data_all_beliefs_applies_regressor_source_filters(
     )
     assert excluded_value not in loaded_data[pipeline.future_regressors[0]].values
     assert loaded_data[pipeline.future_regressors[0]].notna().any()
+
+
+def _load_target_values(target_sensor, regressor_sensor) -> pd.Series:
+    """The target column that belief loading produces for this target sensor or reference."""
+    pipeline = BasePipeline(
+        target_sensor=target_sensor,
+        future_regressors=[regressor_sensor],
+        past_regressors=[],
+        n_steps_to_predict=1,
+        max_forecast_horizon=1,
+        forecast_frequency=1,
+        event_starts_after=as_server_time(datetime(2025, 1, 1)),
+        event_ends_before=as_server_time(datetime(2025, 1, 3)),
+    )
+    return pipeline.load_data_all_beliefs()[pipeline.target]
+
+
+def test_load_data_all_beliefs_applies_target_source_filters(
+    setup_fresh_test_forecast_data,
+    fresh_db,
+):
+    """A source-filtered target is trained on the beliefs of the sources it names, and no others."""
+    target_sensor = setup_fresh_test_forecast_data["solar-sensor"]
+    regressor_sensor = setup_fresh_test_forecast_data["irradiance-sensor"]
+    selected_source = fresh_db.session.execute(
+        select(DataSource).filter_by(name="Seita", type="demo script")
+    ).scalar_one()
+    excluded_source = DataSource(name="excluded-target-source", type="demo script")
+    excluded_value = -999.0
+    fresh_db.session.add_all(
+        [
+            excluded_source,
+            TimedBelief(
+                sensor=target_sensor,
+                event_start=as_server_time(datetime(2025, 1, 2)),
+                event_value=excluded_value,
+                belief_horizon=timedelta(hours=0),
+                source=excluded_source,
+            ),
+        ]
+    )
+    fresh_db.session.commit()
+
+    # Without filters, every source counts but forecasters, so the second script source wins the collision.
+    assert excluded_value in _load_target_values(target_sensor, regressor_sensor).values
+
+    target_values = _load_target_values(
+        SensorReference(sensor=target_sensor, sources=[selected_source]),
+        regressor_sensor,
+    )
+
+    assert excluded_value not in target_values.values
+    assert target_values.notna().any()
+
+
+def test_load_data_all_beliefs_target_reference_replaces_the_forecaster_exclusion(
+    setup_fresh_test_forecast_data,
+    fresh_db,
+):
+    """Naming sources on the target says what the truth is, in place of the default of leaving forecasters out."""
+    target_sensor = setup_fresh_test_forecast_data["solar-sensor"]
+    regressor_sensor = setup_fresh_test_forecast_data["irradiance-sensor"]
+    forecaster_source = DataSource(name="target-forecaster", type="forecaster")
+    forecast_value = -777.0
+    fresh_db.session.add_all(
+        [
+            forecaster_source,
+            TimedBelief(
+                sensor=target_sensor,
+                event_start=as_server_time(datetime(2025, 1, 2)),
+                event_value=forecast_value,
+                belief_horizon=timedelta(hours=0),
+                source=forecaster_source,
+            ),
+        ]
+    )
+    fresh_db.session.commit()
+
+    assert (
+        forecast_value
+        not in _load_target_values(target_sensor, regressor_sensor).values
+    )
+    assert (
+        forecast_value
+        in _load_target_values(
+            SensorReference(sensor=target_sensor, sources=[forecaster_source]),
+            regressor_sensor,
+        ).values
+    )
 
 
 def _add_colliding_beliefs(db, sensor, sources_and_values):
@@ -664,6 +800,112 @@ def test_derive_daily_lag_steps_requires_divisible_resolution(caplog):
     )
 
 
+def _input_sensor_stub(unit: str = "kW", resolution: timedelta = timedelta(hours=1)):
+    """A stand-in for a sensor, carrying just what the filling step reads off one."""
+    return type(
+        "SensorStub",
+        (),
+        {"name": "meter", "id": 7, "unit": unit, "event_resolution": resolution},
+    )()
+
+
+def _fill_one_input(sensor_or_reference, values, unit: str = "kW"):
+    """Run the filling step over a single input column, returning its values."""
+    index = pd.date_range("2025-01-01", periods=len(values), freq="h")
+    df = pd.DataFrame({"event_start": index, "meter": values})
+
+    pipeline = BasePipeline.__new__(BasePipeline)
+    pipeline.missing_threshold = 1.0
+    pipeline.target_sensor = _input_sensor_stub(unit=unit)
+
+    filled = BasePipeline.detect_and_fill_missing_values(
+        pipeline,
+        df=df,
+        sensors=[sensor_or_reference],
+        sensor_names=["meter"],
+        start=index[0].tz_localize("UTC"),
+        end=index[-1].tz_localize("UTC"),
+    )
+    return filled.values().ravel()
+
+
+def test_input_bounds_clean_a_regressor_after_its_gaps_are_filled():
+    """A spike is clipped, a near-zero reading is snapped, and the filled gap is bounded too."""
+    sensor = _input_sensor_stub()
+    reference = SensorReference(
+        sensor=sensor,
+        lower="0 kW",
+        upper="20 kW",
+        snap={"0 kW": ["0 kW", "0.5 kW"]},
+    )
+
+    bounded = _fill_one_input(reference, [-5.0, 0.3, 99.0, np.nan, 4.0])
+
+    # The gap interpolates between 99 and 4 to 51.5 before being clipped back to the upper bound,
+    # because bounding deliberately runs after filling.
+    np.testing.assert_allclose(bounded, [0.0, 0.0, 20.0, 20.0, 4.0])
+
+
+def test_input_bounds_leave_an_unbounded_regressor_alone():
+    """Without bounds, the same readings survive untouched, spike and all."""
+    sensor = _input_sensor_stub()
+
+    plain = _fill_one_input(sensor, [-5.0, 0.3, 99.0, np.nan, 4.0])
+    unbounded_reference = _fill_one_input(
+        SensorReference(sensor=sensor), [-5.0, 0.3, 99.0, np.nan, 4.0]
+    )
+
+    np.testing.assert_allclose(plain, [-5.0, 0.3, 99.0, 51.5, 4.0])
+    np.testing.assert_allclose(unbounded_reference, [-5.0, 0.3, 99.0, 51.5, 4.0])
+
+
+def test_input_bounds_are_read_in_the_regressors_own_unit():
+    """A regressor recording watts reads a bound given in kilowatts as watts, not as the target's unit."""
+    sensor = _input_sensor_stub(unit="W")
+    reference = SensorReference(sensor=sensor, lower="0.02 kW")
+
+    # The target sensor is in kW, so a bound read in the target's unit would clip at 0.02 instead.
+    bounded = _fill_one_input(reference, [5.0, 50.0], unit="kW")
+
+    np.testing.assert_allclose(bounded, [20.0, 50.0])
+
+
+def test_input_bounds_reject_a_unit_the_regressor_cannot_take():
+    sensor = _input_sensor_stub(unit="kW")
+    reference = SensorReference(sensor=sensor, lower="5 EUR")
+
+    with pytest.raises(ValueError, match="bounds on sensor meter"):
+        _fill_one_input(reference, [1.0, 2.0])
+
+
+def test_filling_gives_each_regressor_exactly_one_component():
+    """Two regressors must reach the model as two components, not as four."""
+    index = pd.date_range("2025-01-01", periods=3, freq="h")
+    df = pd.DataFrame(
+        {
+            "event_start": index,
+            "meter-a": [1.0, 2.0, 3.0],
+            "meter-b": [10.0, 20.0, 30.0],
+        }
+    )
+
+    pipeline = BasePipeline.__new__(BasePipeline)
+    pipeline.missing_threshold = 1.0
+    pipeline.target_sensor = _input_sensor_stub()
+
+    filled = BasePipeline.detect_and_fill_missing_values(
+        pipeline,
+        df=df,
+        sensors=[_input_sensor_stub(), _input_sensor_stub()],
+        sensor_names=["meter-a", "meter-b"],
+        start=index[0].tz_localize("UTC"),
+        end=index[-1].tz_localize("UTC"),
+    )
+
+    assert list(filled.components) == ["meter-a", "meter-b"]
+    np.testing.assert_allclose(filled.values(), [[1.0, 10.0], [2.0, 20.0], [3.0, 30.0]])
+
+
 def test_forecast_post_processing_clips_and_snaps_values():
     df = pd.DataFrame(
         {
@@ -893,7 +1135,6 @@ def test_forecast_post_processing_rejects_incompatible_units():
             },
             {
                 "sensor": "solar-sensor",
-                "model-save-dir": "flexmeasures/data/models/forecasting/artifacts/models",
                 "output-path": None,
                 "end": "2025-01-03T00:00+02:00",
                 "sensor-to-save": None,
@@ -913,7 +1154,6 @@ def test_forecast_post_processing_rejects_incompatible_units():
             },
             {
                 "sensor": "solar-sensor",
-                "model-save-dir": "flexmeasures/data/models/forecasting/artifacts/models",
                 "output-path": None,
                 "start": "2025-01-08T00:00+02:00",  # start coincides with end of available data in sensor
                 "end": "2025-01-09T00:00+02:00",
@@ -934,7 +1174,6 @@ def test_forecast_post_processing_rejects_incompatible_units():
             },
             {
                 "sensor": "solar-sensor",
-                "model-save-dir": "flexmeasures/data/models/forecasting/artifacts/models",
                 "output-path": None,
                 "start": "2025-01-08T00:00+02:00",  # start coincides with end of available data in sensor
                 "end": "2025-01-09T00:00+02:00",
@@ -955,7 +1194,6 @@ def test_forecast_post_processing_rejects_incompatible_units():
             },
             {
                 "sensor": "solar-sensor",
-                "model-save-dir": "flexmeasures/data/models/forecasting/artifacts/models",
                 "output-path": None,
                 "start": "2025-01-08T00:00+02:00",  # start coincides with end of available data in sensor
                 "end": "2025-01-09T00:00+02:00",
@@ -976,7 +1214,6 @@ def test_forecast_post_processing_rejects_incompatible_units():
             },
             {  # Test: duplicate sensor names in past and future regressors
                 "sensor": "solar-sensor",
-                "model-save-dir": "flexmeasures/data/models/forecasting/artifacts/models",
                 "output-path": None,
                 "start": "2025-01-08T00:00+02:00",
                 "end": "2025-01-09T00:00+02:00",
@@ -996,7 +1233,6 @@ def test_forecast_post_processing_rejects_incompatible_units():
             },
             {
                 "sensor": "solar-sensor",
-                "model-save-dir": "flexmeasures/data/models/forecasting/artifacts/models",
                 "output-path": None,
                 "start": "2025-01-08T00:00+02:00",
                 "end": "2025-01-09T00:00+02:00",
@@ -1016,7 +1252,6 @@ def test_forecast_post_processing_rejects_incompatible_units():
             },
             {
                 "sensor": "solar-sensor",
-                "model-save-dir": "flexmeasures/data/models/forecasting/artifacts/models",
                 "output-path": None,
                 "start": "2025-01-08T00:00+02:00",
                 "end": "2025-01-09T00:00+02:00",
@@ -1036,7 +1271,6 @@ def test_forecast_post_processing_rejects_incompatible_units():
             },
             {
                 "sensor": "solar-sensor",
-                "model-save-dir": "flexmeasures/data/models/forecasting/artifacts/models",
                 "output-path": None,
                 "start": "2025-01-08T00:00+02:00",
                 "end": "2025-01-09T00:00+02:00",
@@ -1058,7 +1292,6 @@ def test_forecast_post_processing_rejects_incompatible_units():
             },
             {
                 "sensor": "solar-sensor",
-                "model-save-dir": "flexmeasures/data/models/forecasting/artifacts/models",
                 "output-path": None,
                 "end": "2025-01-03T00:00+02:00",
                 "sensor-to-save": None,
@@ -1303,7 +1536,6 @@ def test_train_predict_pipeline(  # noqa: C901
             },
             {
                 "sensor": "solar-sensor",
-                "model-save-dir": "flexmeasures/data/models/forecasting/artifacts/models",
                 "output-path": None,
                 "end": "2025-01-30T00:00+02:00",
                 "sensor-to-save": None,
@@ -1323,7 +1555,6 @@ def test_train_predict_pipeline(  # noqa: C901
             },
             {
                 "sensor": "solar-sensor",
-                "model-save-dir": "flexmeasures/data/models/forecasting/artifacts/models",
                 "output-path": None,
                 "end": "2025-01-30T00:00+02:00",
                 "sensor-to-save": None,
@@ -1453,11 +1684,10 @@ def test_train_predict_pipeline_wraps_darts_value_error_with_not_enough_data_exc
             },
             {
                 "sensor": "solar-sensor",
-                "model-save-dir": "flexmeasures/data/models/forecasting/artifacts/models",
                 "output-path": None,
                 "end": "2025-01-30T00:00+02:00",
                 "sensor-to-save": None,
-                "start": "2025-01-25T00:00+02:00",
+                "start": "2025-01-29T00:00+02:00",
                 "max-forecast-horizon": "PT1H",
                 "forecast-frequency": "PT1H",
                 "probabilistic": False,
@@ -1490,6 +1720,70 @@ def test_train_period_takes_the_shorter_of_two_limits(
     ), "the shorter of the two limits should decide"
 
 
+def test_train_predict_pipeline_trains_on_the_sources_the_target_names(
+    app,
+    setup_fresh_test_forecast_data,
+    fresh_db,
+):
+    """The source filters on a target decide what the model learns, while the forecast is recorded on the sensor itself.
+
+    The target sensor holds two stories about the same events: the readings the fixture recorded,
+    and a second source reporting a flat, far higher value.
+    Which of the two a forecast reflects should follow the sources the target names.
+    """
+    target_sensor = setup_fresh_test_forecast_data["solar-sensor"]
+    trusted_source = fresh_db.session.execute(
+        select(DataSource).filter_by(name="Seita", type="demo script")
+    ).scalar_one()
+    noisy_source = DataSource(name="noisy-target-source", type="demo script")
+    noisy_value = 100000.0
+    fresh_db.session.add(noisy_source)
+    fresh_db.session.add_all(
+        [
+            TimedBelief(
+                sensor=target_sensor,
+                event_start=as_server_time(event_start),
+                event_value=noisy_value,
+                belief_horizon=timedelta(hours=0),
+                source=noisy_source,
+            )
+            for event_start in pd.date_range(
+                datetime(2025, 1, 1), datetime(2025, 1, 7, 23), freq="60min"
+            )
+        ]
+    )
+    fresh_db.session.commit()
+
+    base_params = {
+        "output-path": None,
+        "start": "2025-01-08T00:00+00:00",
+        "end": "2025-01-08T02:00+00:00",
+        "max-forecast-horizon": "PT1H",
+        "forecast-frequency": "PT1H",
+        "dry-run": True,
+    }
+
+    def forecast_naming(source) -> list[dict]:
+        pipeline = TrainPredictPipeline(
+            config={"train-start": "2025-01-01T00:00+00:00"}
+        )
+        return pipeline.compute(
+            parameters={
+                **base_params,
+                "sensor": {"sensor": target_sensor.id, "sources": [source.id]},
+            }
+        )
+
+    trusted_returns = forecast_naming(trusted_source)
+    noisy_returns = forecast_naming(noisy_source)
+
+    assert float(trusted_returns[0]["data"]["event_value"].mean()) < noisy_value / 2
+    assert float(noisy_returns[0]["data"]["event_value"].mean()) > noisy_value / 2
+    # Forecasts are recorded on the sensor itself, not on a source-filtered view of it.
+    assert trusted_returns[0]["sensor"] == target_sensor
+    assert trusted_returns[0]["data"].sensor == target_sensor
+
+
 def test_prior_restricts_training_beliefs(
     app,
     setup_fresh_test_forecast_data_with_anomalous_beliefs,
@@ -1516,7 +1810,6 @@ def test_prior_restricts_training_beliefs(
     }
     base_params = {
         "sensor": sensor.id,
-        "model-save-dir": "flexmeasures/data/models/forecasting/artifacts/models",
         "output-path": None,
         "start": "2025-01-08T00:00+00:00",
         "end": "2025-01-09T00:00+00:00",
@@ -1685,6 +1978,7 @@ def test_future_regressor_split_selects_latest_known_value_per_regressor(monkeyp
 
 
 def test_past_regressor_split_selects_latest_known_value_per_regressor(monkeypatch):
+    # The meters record 15-minute events, so their beliefs about the 09:00 event, recorded at 09:30 and 09:45, are realized.
     target_sensor = type(
         "SensorStub",
         (),
@@ -1693,12 +1987,12 @@ def test_past_regressor_split_selects_latest_known_value_per_regressor(monkeypat
     past_regressor_a = type(
         "SensorStub",
         (),
-        {"name": "meter-a", "id": 2, "event_resolution": timedelta(hours=1)},
+        {"name": "meter-a", "id": 2, "event_resolution": timedelta(minutes=15)},
     )()
     past_regressor_b = type(
         "SensorStub",
         (),
-        {"name": "meter-b", "id": 3, "event_resolution": timedelta(hours=1)},
+        {"name": "meter-b", "id": 3, "event_resolution": timedelta(minutes=15)},
     )()
 
     pipeline = BasePipeline(
@@ -1875,6 +2169,248 @@ def test_future_regressor_splits_use_only_beliefs_known_at_forecast_belief_time(
     assert 77.0 not in set(values_by_event)
 
 
+def test_forecast_only_future_regressor_populates_training_window(monkeypatch):
+    """A future regressor may only ever record ex-ante beliefs (e.g. day-ahead market fundamentals, whose belief time never passes the event start).
+
+    The training window must then fall back to the latest forecasts instead of coming out empty,
+    while realized values still win where they exist.
+    """
+    target_sensor = type(
+        "SensorStub",
+        (),
+        {"name": "target", "id": 1, "event_resolution": timedelta(hours=1)},
+    )()
+    forecast_only_regressor = type(
+        "SensorStub",
+        (),
+        {"name": "residual-load", "id": 2, "event_resolution": timedelta(hours=1)},
+    )()
+    revised_regressor = type(
+        "SensorStub",
+        (),
+        {"name": "weather", "id": 3, "event_resolution": timedelta(hours=1)},
+    )()
+
+    pipeline = BasePipeline(
+        target_sensor=target_sensor,
+        future_regressors=[forecast_only_regressor, revised_regressor],
+        past_regressors=[],
+        n_steps_to_predict=1,
+        max_forecast_horizon=1,
+        forecast_frequency=1,
+        event_starts_after=datetime(2025, 1, 8, 6),
+        event_ends_before=datetime(2025, 1, 8, 10),
+    )
+    regressor_a, regressor_b = pipeline.future_regressors
+
+    day_ahead = pd.Timedelta(hours=21)
+    rows = []
+    for hour, value_a, value_b in [
+        (6, 1.0, 10.0),
+        (7, 2.0, 20.0),
+        (8, 3.0, 30.0),
+        (9, 4.0, 40.0),
+        (10, 5.0, 50.0),
+        (11, 6.0, 60.0),
+    ]:
+        event_start = pd.Timestamp(f"2025-01-08T{hour:02d}:00:00")
+        # Day-ahead beliefs only: each belief precedes its event start.
+        rows.append(
+            {
+                "event_start": event_start,
+                "belief_time": event_start - day_ahead,
+                pipeline.target: None,
+                regressor_a: value_a,
+                regressor_b: value_b,
+            }
+        )
+        if hour <= 9:
+            # The target realizes ex post, but neither regressor does here,
+            # so these rows must not shadow the day-ahead regressor beliefs.
+            rows.append(
+                {
+                    "event_start": event_start,
+                    "belief_time": event_start + pd.Timedelta(minutes=30),
+                    pipeline.target: 100.0 + hour,
+                    regressor_a: None,
+                    regressor_b: None,
+                }
+            )
+    # Regressor B alone gets one realized revision within the training window.
+    rows.append(
+        {
+            "event_start": pd.Timestamp("2025-01-08T07:00:00"),
+            "belief_time": pd.Timestamp("2025-01-08T08:00:00"),
+            pipeline.target: None,
+            regressor_a: None,
+            regressor_b: 25.0,
+        }
+    )
+    df = pd.DataFrame(rows)
+
+    captured_future_frames = []
+
+    # Capture the covariate frame before missing-value filling converts it to a Darts TimeSeries.
+    # This keeps the test focused on in-memory belief selection,
+    # instead of requiring database-backed sensor data.
+    def capture_frame(self, df, sensors, sensor_names, start, end, **kwargs):
+        if sensor_names == self.future_regressors:
+            captured_future_frames.append(df.copy())
+        return df
+
+    monkeypatch.setattr(BasePipeline, "detect_and_fill_missing_values", capture_frame)
+
+    pipeline.split_data_all_beliefs(df)
+
+    assert len(captured_future_frames) == 1, (
+        "Expected one future-covariate frame because this one-step pipeline "
+        "prepares exactly one split."
+    )
+    selected = captured_future_frames[0].set_index("event_start")
+    for hour, expected in [(6, 1.0), (7, 2.0), (8, 3.0), (9, 4.0)]:
+        assert (
+            selected.loc[pd.Timestamp(f"2025-01-08T{hour:02d}:00:00"), regressor_a]
+            == expected
+        ), (
+            "Expected the forecast-only regressor's day-ahead values to fill "
+            "the training window, because no realized beliefs exist to prefer."
+        )
+    assert selected.loc[pd.Timestamp("2025-01-08T10:00:00"), regressor_a] == 5.0
+    assert selected.loc[pd.Timestamp("2025-01-08T11:00:00"), regressor_a] == 6.0
+    assert selected.loc[pd.Timestamp("2025-01-08T07:00:00"), regressor_b] == 25.0, (
+        "Expected the realized revision to win over the day-ahead belief for "
+        "the same event, because its belief time is necessarily later."
+    )
+    assert selected.loc[pd.Timestamp("2025-01-08T06:00:00"), regressor_b] == 10.0, (
+        "Expected the day-ahead fall-back to apply per event, so a realized "
+        "revision for one event does not affect its neighbours."
+    )
+
+
+def test_future_regressor_beliefs_after_gate_closure_are_realized_without_fall_back(
+    app, fresh_db, setup_fresh_test_forecast_data, monkeypatch
+):
+    """Day-ahead beliefs recorded at or after gate closure count as realized, as the sensor's knowledge horizon defines it.
+
+    So with a gate-closure knowledge horizon, such a sensor's values reach the training window as realized values,
+    and need no fall-back to forecasts;
+    a belief recorded before gate closure stays a forecast, and gives way to the realized one.
+    """
+    solar = setup_fresh_test_forecast_data["solar-sensor-1"]
+    prices = Sensor(
+        name="day-ahead prices",
+        generic_asset=solar.generic_asset,
+        unit="EUR/MWh",
+        event_resolution=timedelta(hours=1),
+        # Gate closure: noon the day before, in the market's timezone
+        knowledge_horizon=(
+            x_days_ago_at_y_oclock,
+            {"x": 1, "y": 12, "z": "Europe/Amsterdam"},
+        ),
+    )
+    fresh_db.session.add(prices)
+    expected_values = {}
+    recorded_before_gate_closure = set()
+    for belief in fresh_db.session.scalars(
+        select(TimedBelief).filter_by(sensor_id=solar.id)
+    ).all():
+        event_start = pd.Timestamp(belief.event_start)
+        gate_closure = event_start.tz_convert(
+            "Europe/Amsterdam"
+        ).normalize() - pd.Timedelta(hours=12)
+        if event_start < pd.Timestamp("2025-01-06T00:00+00:00"):
+            # Published an hour after gate closure
+            belief_times = [gate_closure + pd.Timedelta(hours=1)]
+        elif event_start < pd.Timestamp("2025-01-07T00:00+00:00"):
+            # Recorded right at gate closure
+            belief_times = [gate_closure]
+        else:
+            # Forecast an hour before gate closure, then published an hour after it
+            belief_times = [
+                gate_closure - pd.Timedelta(hours=1),
+                gate_closure + pd.Timedelta(hours=1),
+            ]
+            recorded_before_gate_closure.add(belief_times[0].tz_convert("UTC"))
+        for belief_time in belief_times:
+            fresh_db.session.add(
+                TimedBelief(
+                    sensor=prices,
+                    source=belief.source,
+                    event_start=event_start,
+                    belief_time=belief_time,
+                    event_value=belief.event_value
+                    + (1000 if belief_time < gate_closure else 0),
+                )
+            )
+        expected_values[event_start.tz_convert("UTC")] = belief.event_value
+    fresh_db.session.flush()
+
+    loaded_frames = []
+    load_data_all_beliefs = BasePipeline.load_data_all_beliefs
+
+    def capture_loaded_frame(self):
+        df = load_data_all_beliefs(self)
+        loaded_frames.append((self.future_regressors[0], df.copy()))
+        return df
+
+    future_values = []
+    fill_missing_values = BasePipeline._fill_missing_values
+
+    def collect_values(self, data, sensor, sensor_name, *args, **kwargs):
+        if sensor.id == prices.id:
+            future_values.append(data.set_index("event_start")[sensor_name])
+        return fill_missing_values(self, data, sensor, sensor_name, *args, **kwargs)
+
+    monkeypatch.setattr(BasePipeline, "load_data_all_beliefs", capture_loaded_frame)
+    monkeypatch.setattr(BasePipeline, "_fill_missing_values", collect_values)
+
+    TrainPredictPipeline(
+        config={
+            "future-regressors": [prices.id],
+            "train-start": "2025-01-01T00:00+02:00",
+        }
+    ).compute(
+        parameters={
+            "sensor": setup_fresh_test_forecast_data["solar-sensor"].id,
+            "output-path": None,
+            "start": "2025-01-08T00:00+02:00",
+            "end": "2025-01-09T00:00+02:00",
+            "max-forecast-horizon": "PT1H",
+            "forecast-frequency": "PT24H",
+            "probabilistic": False,
+        }
+    )
+
+    # Realized means a belief horizon of zero or less: recorded at or after gate closure, not after the event
+    assert loaded_frames
+    name, loaded = loaded_frames[0]
+    loaded = loaded.dropna(subset=[name])
+    realized = loaded[_realized_column(name)].astype(bool)
+    # The pipeline's frame holds UTC times without a timezone
+    before_gate_closure = pd.to_datetime(loaded["belief_time"], utc=True).isin(
+        recorded_before_gate_closure
+    )
+    assert before_gate_closure.any()
+    assert realized[~before_gate_closure].all(), (
+        "Expected every belief recorded at or after gate closure to count as realized, "
+        "because the sensor's knowledge horizon puts its knowledge time at gate closure."
+    )
+    assert not realized[
+        before_gate_closure
+    ].any(), "Expected beliefs recorded before gate closure to stay forecasts."
+
+    # Every event in the training window has a realized value, so the fall-back to forecasts never applies:
+    # each event gets its realized value, also where a forecast was recorded before gate closure.
+    assert future_values
+    training_values = future_values[0].dropna()
+    training_values.index = pd.to_datetime(training_values.index, utc=True)
+    assert training_values.index.max() >= pd.Timestamp(
+        "2025-01-07T12:00+00:00"
+    ), "Expected the training window to reach the events with a forecast recorded before gate closure."
+    for event_start, value in training_values.items():
+        assert value == expected_values[event_start]
+
+
 def test_annotation_regressor_split_preserves_annotation_columns(monkeypatch):
     target_sensor = type(
         "SensorStub",
@@ -1944,6 +2480,7 @@ def test_annotation_regressor_split_preserves_annotation_columns(monkeypatch):
 def test_realized_future_regressors_use_latest_known_per_regressor_per_step(
     monkeypatch,
 ):
+    # The weather regressors record 5-minute events, so all their beliefs about the 09:00 event, recorded from 09:10, are realized.
     target_sensor = type(
         "SensorStub",
         (),
@@ -1952,12 +2489,12 @@ def test_realized_future_regressors_use_latest_known_per_regressor_per_step(
     future_regressor_a = type(
         "SensorStub",
         (),
-        {"name": "weather-a", "id": 2, "event_resolution": timedelta(hours=1)},
+        {"name": "weather-a", "id": 2, "event_resolution": timedelta(minutes=5)},
     )()
     future_regressor_b = type(
         "SensorStub",
         (),
-        {"name": "weather-b", "id": 3, "event_resolution": timedelta(hours=1)},
+        {"name": "weather-b", "id": 3, "event_resolution": timedelta(minutes=5)},
     )()
 
     pipeline = BasePipeline(
@@ -2575,3 +3112,490 @@ def test_concurrent_horizons_forecast_exactly_as_sequential_ones():
     assert len(predictions[0]) == n_horizons
     assert list(predictions[0].time_index) == list(predictions[1].time_index)
     assert np.array_equal(predictions[0].values(), predictions[1].values())
+
+
+def _forecast_pipeline(config: dict, target_sensor) -> TrainPredictPipeline:
+    """A pipeline holding just what resolving its inputs needs."""
+    pipeline = TrainPredictPipeline(config=config)
+    pipeline._parameters = {"sensor": target_sensor}
+    return pipeline
+
+
+def test_an_auto_entry_describes_the_target_instead_of_adding_a_regressor(
+    app, setup_fresh_test_forecast_data, fresh_db
+):
+    """A config entry naming "auto" says how to read the sensor being forecast.
+
+    The model already learns from that sensor, as its labels and its own lags,
+    so the entry says how to read it rather than handing it to the model a second time.
+    """
+    target_sensor = setup_fresh_test_forecast_data["solar-sensor"]
+    regressor_sensor = setup_fresh_test_forecast_data["irradiance-sensor"]
+    pipeline = _forecast_pipeline(
+        {
+            "past-regressors": [
+                {
+                    "sensor": "auto",
+                    "lower": "0 kW",
+                    "exclude-source-types": ["scheduler"],
+                },
+                regressor_sensor.id,
+            ]
+        },
+        target_sensor,
+    )
+
+    resolved = pipeline._resolve_inputs()
+
+    assert resolved["past_regressors"] == [regressor_sensor]
+    target = pipeline._parameters["sensor"]
+    assert isinstance(target, SensorReference)
+    assert target.sensor == target_sensor
+    assert target.lower == "0 kW"
+    assert target.exclude_source_types == ["scheduler"]
+
+
+def test_naming_the_target_by_id_keeps_it_a_regressor(
+    app, setup_fresh_test_forecast_data, fresh_db
+):
+    """An entry naming the sensor being forecast by its ID is a regressor, not a description of the target.
+
+    Only ``"auto"`` describes the training labels.
+    Reading an ID entry as that description would drop a column the config asked for, and would reinterpret its qualifiers:
+    the bound here cleans that regressor column, while the labels stay as the parameters give them.
+    """
+    target_sensor = setup_fresh_test_forecast_data["solar-sensor"]
+    pipeline = _forecast_pipeline(
+        {"past-regressors": [{"sensor": target_sensor.id, "upper": "20 kW"}]},
+        target_sensor,
+    )
+
+    resolved = pipeline._resolve_inputs()
+
+    assert len(resolved["past_regressors"]) == 1
+    regressor = resolved["past_regressors"][0]
+    assert regressor.sensor == target_sensor
+    assert regressor.upper == "20 kW"
+    assert (
+        pipeline._parameters["sensor"] == target_sensor
+    ), "the target itself was not qualified"
+
+
+def test_target_qualifiers_in_the_parameters_move_into_the_config(
+    app, setup_fresh_test_forecast_data, fresh_db, caplog
+):
+    """Qualifiers that a payload still puts on the target move to the config, where the data source records them."""
+    target_sensor = setup_fresh_test_forecast_data["solar-sensor"]
+    pipeline = TrainPredictPipeline(config={})
+    pipeline._parameters = {
+        "sensor": SensorReference(sensor=target_sensor, lower="0 kW")
+    }
+
+    with caplog.at_level(logging.WARNING):
+        pipeline._resolve_inputs()
+
+    assert any("have been moved" in message for message in caplog.messages)
+    recorded = TrainPredictPipelineConfigSchema().dump(pipeline._config)
+    assert recorded["past-regressors"] == [{"sensor": "auto", "lower": "0 kW"}]
+    assert pipeline._parameters["sensor"].lower == "0 kW"
+
+
+def test_a_payload_that_qualifies_its_target_is_still_queued_rather_than_refused(
+    app, clean_redis, setup_fresh_test_forecast_data, fresh_db
+):
+    """A payload with qualifiers on its target and no source of its own folds and queues, as it always did.
+
+    Refusing one of these depends on an ordering rather than on anything written down:
+    `run` resolves the inputs before `_persist_data_source_id` reads the `data_source` property,
+    which is what creates a source and so attaches one. Were the two to swap places,
+    every such payload would arrive at the refusal with a source attached and be turned away at the front door,
+    and the refusal's own test would still pass. This is what says the fold path is still reachable.
+    """
+    target_sensor = setup_fresh_test_forecast_data["solar-sensor"]
+    pipeline = TrainPredictPipeline(config={"train-start": "2025-01-01T00:00:00+00:00"})
+    assert pipeline._data_source is None, "nothing has attached a source yet"
+
+    queued = pipeline.compute(
+        as_job=True,
+        parameters={
+            "sensor": {"sensor": target_sensor.id, "lower": "0 kW"},
+            "start": "2025-01-08T00:00:00+00:00",
+            "end": "2025-01-08T02:00:00+00:00",
+            "max-forecast-horizon": "PT1H",
+            "forecast-frequency": "PT1H",
+        },
+    )
+
+    job = app.queues["forecasting"].fetch_job(queued["job_id"])
+    assert job is not None, "the payload was queued rather than refused"
+    # The fold moved the bound off the parameters' target and into the config as an `auto` entry,
+    # which resolving then put back on the target the job runs with. Either way it travelled with the job.
+    target = job.kwargs["parameters"]["sensor_id"]
+    assert target["sensor"] == target_sensor.id
+    assert target["lower"] == "0 kW"
+
+
+def test_a_stored_forecaster_is_refused_rather_than_run_under_qualifiers_its_source_omits(
+    app, setup_fresh_test_forecast_data, fresh_db
+):
+    """A forecaster set up from an existing source cannot absorb qualifiers: its source already records a config without them.
+
+    Moving them in memory would compute the forecast under qualifiers, and attribute it to a source saying it ran without them,
+    which is the gap this release closes. Such a payload is stored, so it would run that way on every recurrence.
+    """
+    from flexmeasures.data.models.data_sources import DataSource
+
+    target_sensor = setup_fresh_test_forecast_data["solar-sensor"]
+    source = DataSource(
+        name="Seita",
+        type="forecaster",
+        model="TrainPredictPipeline",
+        version="1",
+        attributes={"data_generator": {"config": {}}},
+    )
+    fresh_db.session.add(source)
+    fresh_db.session.flush()
+
+    pipeline = TrainPredictPipeline(config={})
+    pipeline._data_source = source
+    pipeline._parameters = {
+        "sensor": SensorReference(sensor=target_sensor, lower="0 kW")
+    }
+
+    with pytest.raises(ValueError) as refusal:
+        pipeline._resolve_inputs()
+
+    assert f"data source {source.id}" in str(refusal.value)
+    assert "lower" in str(refusal.value)
+    # Both ways out are named, as the same refusal reaches an automation and a one-off run reusing a source.
+    assert "leave the source out" in str(refusal.value)
+    assert "recreate the source" in str(refusal.value)
+    # Nothing was moved, so the source still describes what it always did.
+    assert TrainPredictPipelineConfigSchema().dump(pipeline._config).get(
+        "past-regressors"
+    ) in (None, [])
+
+
+def test_a_forecaster_that_cleans_nothing_records_the_config_it_always_did(
+    app, setup_fresh_test_forecast_data, fresh_db
+):
+    """Resolving must not write anything into the config of a forecaster that qualifies nothing.
+
+    The config is what identifies a forecaster's data source,
+    so a forecaster that configures no cleaning has to keep recording what it recorded before, and keep its source with it.
+    """
+    target_sensor = setup_fresh_test_forecast_data["solar-sensor"]
+    regressor_sensor = setup_fresh_test_forecast_data["irradiance-sensor"]
+    pipeline = _forecast_pipeline(
+        {"past-regressors": [regressor_sensor.id]}, target_sensor
+    )
+    recorded_before = TrainPredictPipelineConfigSchema().dump(pipeline._config)
+
+    pipeline._resolve_inputs()
+
+    assert TrainPredictPipelineConfigSchema().dump(pipeline._config) == recorded_before
+    assert pipeline._parameters["sensor"] == target_sensor
+
+
+def test_a_forecasters_transient_source_belongs_to_its_organisation(
+    app, fresh_db, setup_accounts_fresh_db, setup_generic_asset_types_fresh_db
+):
+    """The source a forecaster names before anything is saved has to belong to the organisation it computes for.
+
+    An organisation is part of what identifies a source, so a transient source without one is looked up as a source belonging to nobody:
+    it does not find the forecaster's own source, and `refresh_data_source` creates an unowned one beside it.
+    Forecasts would then be recorded under a source that says it belongs to no organisation, and a `source-account` filter would stop matching them.
+    No existing forecasting test sees this, because `setup_fresh_test_forecast_data` builds its assets without an organisation;
+    this one has to own its asset to say anything at all.
+    """
+    prosumer = setup_accounts_fresh_db["Prosumer"]
+    asset = Asset(
+        name="owned site",
+        generic_asset_type=setup_generic_asset_types_fresh_db["battery"],
+        account_id=prosumer.id,
+    )
+    fresh_db.session.add(asset)
+    fresh_db.session.flush()
+    sensor = Sensor(
+        name="owned power", generic_asset=asset, event_resolution=timedelta(hours=1)
+    )
+    fresh_db.session.add(sensor)
+    fresh_db.session.flush()
+
+    pipeline = TrainPredictPipeline(config={})
+    pipeline._parameters = {"sensor": sensor}
+    assert pipeline._data_source is None, "nothing has attached a source yet"
+
+    # The account rather than the account_id: the source is transient, so its foreign key is only populated on a flush.
+    assert pipeline.forecast_source().account == prosumer
+
+
+def test_instantaneous_past_regressor_is_realized_when_recorded_at_its_instant(
+    monkeypatch,
+):
+    """A reading recorded at the instant it describes counts as realized, but only for an instantaneous regressor.
+
+    For a regressor with a resolution, a belief recorded at its event's start is still a forecast.
+    """
+    target_sensor = type(
+        "SensorStub",
+        (),
+        {"name": "target", "id": 1, "event_resolution": timedelta(hours=1)},
+    )()
+    instantaneous_regressor = type(
+        "SensorStub",
+        (),
+        {"name": "thermometer", "id": 2, "event_resolution": timedelta(0)},
+    )()
+    hourly_regressor = type(
+        "SensorStub",
+        (),
+        {"name": "meter", "id": 3, "event_resolution": timedelta(hours=1)},
+    )()
+
+    pipeline = BasePipeline(
+        target_sensor=target_sensor,
+        future_regressors=[],
+        past_regressors=[instantaneous_regressor, hourly_regressor],
+        n_steps_to_predict=1,
+        max_forecast_horizon=1,
+        forecast_frequency=1,
+        event_starts_after=datetime(2025, 1, 8, 9),
+        event_ends_before=datetime(2025, 1, 8, 10),
+    )
+    instantaneous, hourly = pipeline.past_regressors
+    event_start = pd.Timestamp("2025-01-08T09:00:00")
+
+    df = pd.DataFrame(
+        [
+            {
+                "event_start": event_start,
+                "belief_time": event_start,
+                pipeline.target: None,
+                instantaneous: 5.0,
+                hourly: 7.0,
+            },
+            {
+                "event_start": event_start,
+                "belief_time": event_start + pd.Timedelta(hours=1),
+                pipeline.target: 1.0,
+                instantaneous: None,
+                hourly: None,
+            },
+        ]
+    )
+
+    captured_past_frames = []
+
+    def capture_frame(self, df, sensors, sensor_names, start, end, **kwargs):
+        if sensor_names == self.past_regressors:
+            captured_past_frames.append(df.copy())
+        return df
+
+    monkeypatch.setattr(BasePipeline, "detect_and_fill_missing_values", capture_frame)
+
+    pipeline.split_data_all_beliefs(df)
+
+    selected = captured_past_frames[0].set_index("event_start")
+    assert selected.loc[event_start, instantaneous] == 5.0
+    assert pd.isna(selected.loc[event_start, hourly])
+
+
+@pytest.mark.parametrize(
+    [
+        "event_resolution",
+        "knowledge_horizon",
+        "recorded_after_event_start",
+        "is_realized",
+    ],
+    [
+        # Instantaneous measurements, recorded at the instant they describe
+        (timedelta(0), None, lambda event_start: timedelta(0), True),
+        # Day-ahead prices, known from noon the day before, and recorded an hour later
+        (
+            timedelta(hours=1),
+            (x_days_ago_at_y_oclock, {"x": 1, "y": 12, "z": "Europe/Amsterdam"}),
+            lambda event_start: (
+                event_start.tz_convert("Europe/Amsterdam").normalize()
+                - pd.Timedelta(hours=11)
+                - event_start
+            ),
+            True,
+        ),
+        # Hourly measurements recorded halfway through their event, which are still forecasts
+        (timedelta(hours=1), None, lambda event_start: timedelta(minutes=30), False),
+    ],
+    ids=["instantaneous", "day-ahead", "mid-event"],
+)
+def test_past_regressor_beliefs_are_realized_by_their_knowledge_horizon(
+    app,
+    fresh_db,
+    setup_fresh_test_forecast_data,
+    monkeypatch,
+    event_resolution,
+    knowledge_horizon,
+    recorded_after_event_start,
+    is_realized,
+):
+    """A past regressor's beliefs reach the model once they are realized, as their sensor's knowledge horizon defines it."""
+    solar = setup_fresh_test_forecast_data["solar-sensor-1"]
+    regressor = Sensor(
+        name="regressor",
+        generic_asset=solar.generic_asset,
+        unit=solar.unit,
+        event_resolution=event_resolution,
+        **({"knowledge_horizon": knowledge_horizon} if knowledge_horizon else {}),
+    )
+    fresh_db.session.add(regressor)
+    for belief in fresh_db.session.scalars(
+        select(TimedBelief).filter_by(sensor_id=solar.id)
+    ).all():
+        event_start = pd.Timestamp(belief.event_start)
+        fresh_db.session.add(
+            TimedBelief(
+                sensor=regressor,
+                source=belief.source,
+                event_start=event_start,
+                belief_time=event_start + recorded_after_event_start(event_start),
+                event_value=belief.event_value,
+            )
+        )
+    fresh_db.session.flush()
+
+    rows_and_values = []
+    fill_missing_values = BasePipeline._fill_missing_values
+
+    def count_values(self, data, sensor, sensor_name, *args, **kwargs):
+        if sensor.id == regressor.id:
+            rows_and_values.append((len(data), int(data[sensor_name].notna().sum())))
+        return fill_missing_values(self, data, sensor, sensor_name, *args, **kwargs)
+
+    monkeypatch.setattr(BasePipeline, "_fill_missing_values", count_values)
+
+    TrainPredictPipeline(
+        config={
+            "past-regressors": [regressor.id],
+            "train-start": "2025-01-01T00:00+02:00",
+        }
+    ).compute(
+        parameters={
+            "sensor": setup_fresh_test_forecast_data["solar-sensor"].id,
+            "output-path": None,
+            "start": "2025-01-08T00:00+02:00",
+            "end": "2025-01-09T00:00+02:00",
+            "max-forecast-horizon": "PT1H",
+            "forecast-frequency": "PT24H",
+            "probabilistic": False,
+        }
+    )
+
+    assert rows_and_values
+    for rows, values in rows_and_values:
+        assert values == (rows if is_realized else 0)
+
+
+def test_future_regressor_keeps_day_ahead_prices_known_before_the_forecast(
+    app, fresh_db, setup_fresh_test_forecast_data, monkeypatch
+):
+    """Day-ahead prices are realized once published, so those published before a forecast is made are used as future values, also for events after the training window."""
+    solar = setup_fresh_test_forecast_data["solar-sensor-1"]
+    prices = Sensor(
+        name="day-ahead prices",
+        generic_asset=solar.generic_asset,
+        unit="EUR/MWh",
+        event_resolution=timedelta(hours=1),
+        knowledge_horizon=(
+            x_days_ago_at_y_oclock,
+            {"x": 1, "y": 12, "z": "Europe/Amsterdam"},
+        ),
+    )
+    fresh_db.session.add(prices)
+    beliefs = fresh_db.session.scalars(
+        select(TimedBelief).filter_by(sensor_id=solar.id)
+    ).all()
+    # Also publish the prices of the day that is forecast
+    for days_later in (0, 1):
+        for belief in beliefs:
+            event_start = pd.Timestamp(belief.event_start) + pd.Timedelta(
+                days=days_later
+            )
+            published = event_start.tz_convert(
+                "Europe/Amsterdam"
+            ).normalize() - pd.Timedelta(hours=11)
+            if days_later and event_start < pd.Timestamp("2025-01-08T00:00+00:00"):
+                continue
+            fresh_db.session.add(
+                TimedBelief(
+                    sensor=prices,
+                    source=belief.source,
+                    event_start=event_start,
+                    belief_time=published,
+                    event_value=belief.event_value,
+                )
+            )
+    fresh_db.session.flush()
+
+    future_values = []
+    fill_missing_values = BasePipeline._fill_missing_values
+
+    def collect_values(self, data, sensor, sensor_name, *args, **kwargs):
+        if sensor.id == prices.id:
+            future_values.append(data.set_index("event_start")[sensor_name])
+        return fill_missing_values(self, data, sensor, sensor_name, *args, **kwargs)
+
+    monkeypatch.setattr(BasePipeline, "_fill_missing_values", collect_values)
+
+    TrainPredictPipeline(
+        config={
+            "future-regressors": [prices.id],
+            "train-start": "2025-01-01T00:00+02:00",
+        }
+    ).compute(
+        parameters={
+            "sensor": setup_fresh_test_forecast_data["solar-sensor"].id,
+            "output-path": None,
+            "start": "2025-01-08T00:00+02:00",
+            "end": "2025-01-09T00:00+02:00",
+            "max-forecast-horizon": "PT1H",
+            "forecast-frequency": "PT24H",
+            "probabilistic": False,
+        }
+    )
+
+    # Every event has a price, also those after 21:00 UTC, the last event the model trains on
+    assert future_values
+    for values in future_values:
+        assert values.notna().all()
+        assert values.index.max() > pd.Timestamp("2025-01-07T21:00")
+
+
+def test_importing_the_train_pipeline_does_not_mute_all_warnings():
+    """Importing the training pipeline adds no filter that ignores every warning in the process."""
+    # A fresh interpreter, because this test session has imported the module already.
+    # Libraries such as numpy and pandas add narrow filters on import, so only a blanket ignore counts.
+    code = (
+        "import warnings; before = list(warnings.filters); "
+        "import flexmeasures.data.models.forecasting.pipelines.train; "
+        "added = [f for f in warnings.filters if f not in before]; "
+        "print([f for f in added if f[0] == 'ignore' and f[1] is None and f[2] is Warning and f[3] is None])"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+    )
+    assert result.stdout.strip().splitlines()[-1] == "[]"
+
+
+def test_training_mutes_warnings_only_while_fitting():
+    """Warnings raised while fitting are silenced, and warnings raised afterwards still come through."""
+
+    class NoisyModel:
+        def fit(self, **kwargs):
+            warnings.warn("raised while fitting", UserWarning)
+
+    pipeline = TrainPipeline.__new__(TrainPipeline)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        pipeline.train_model(NoisyModel(), None, None, None)
+        warnings.warn("raised after fitting", UserWarning)
+
+    assert [str(w.message) for w in caught] == ["raised after fitting"]

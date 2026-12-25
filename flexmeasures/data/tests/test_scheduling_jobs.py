@@ -14,13 +14,17 @@ from flexmeasures.data.models.planning import Scheduler
 from flexmeasures.data.models.planning.exceptions import InfeasibleProblemException
 from flexmeasures.data.models.planning.utils import initialize_series
 from flexmeasures.data.models.data_sources import DataSource
+from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
 from flexmeasures.data.models.time_series import TimedBelief
 from flexmeasures.data.tests.utils import exception_reporter
+from flexmeasures.tests.utils import get_test_sensor
 from flexmeasures.utils.job_utils import work_on_rq
 from flexmeasures.data.services.scheduling import (
+    get_data_source_for_job,
     create_scheduling_job,
     load_custom_scheduler,
     handle_scheduling_exception,
+    make_schedule,
 )
 from flexmeasures.utils.unit_utils import ur
 from flexmeasures.utils.calculations import integrate_time_series
@@ -48,7 +52,7 @@ def test_scheduling_a_battery(
         if s.name == "power"
     )
     tz = pytz.timezone("Europe/Amsterdam")
-    # the start time does *not* match soc_datetime attribute from conftest, soc at start will be 0
+    # the flex-model sets no soc-at-start, so soc at start will be 0
     # TODO: stop using attributes in conftest
     start = tz.localize(datetime(2015, 1, 2))
     end = tz.localize(datetime(2015, 1, 3))
@@ -77,12 +81,16 @@ def test_scheduling_a_battery(
 
     work_on_rq(app.queues["scheduling"], exc_handler=exception_reporter)
 
-    scheduler_source = fresh_db.session.execute(
-        select(DataSource).filter_by(name="Seita", type="scheduler")
-    ).scalar_one_or_none()
+    # Ask the job which source it wrote with, rather than looking one up by name:
+    # a scheduler's source also records the flex config it computed under,
+    # so several sources can share the scheduler's name, model and version.
+    scheduler_source = get_data_source_for_job(
+        Job.fetch(job.id, connection=app.queues["scheduling"].connection)
+    )
     assert (
         scheduler_source is not None
     )  # Make sure the scheduler data source is now there
+    assert scheduler_source.name == "Seita" and scheduler_source.type == "scheduler"
 
     power_values = fresh_db.session.scalars(
         select(TimedBelief)
@@ -109,11 +117,144 @@ def test_scheduling_a_battery(
         isinstance(cost, float) and np.isfinite(cost)
         for cost in commitment_costs.values()
     )
+    assert (
+        "commodity_costs" not in finished_job.meta["scheduler_info"]
+    ), "single-commodity schedule should not emit commodity_costs"
 
     # Regression #2049: success message only after compute, not the pre-compute copy-paste echo.
     # Count only this job's message — the RQ worker may also process other queued jobs.
     out = capsys.readouterr().out
     assert out.count(f"Job {job.id} made schedule.") == 1, out
+
+
+@pytest.mark.parametrize("process_type", ["INFLEXIBLE", "SHIFTABLE", "BREAKABLE"])
+def test_scheduling_a_process(
+    fresh_db,
+    app,
+    setup_fresh_test_data,
+    add_market_prices_fresh_db,
+    process_type,
+):
+    """A process can be scheduled through a job, as the API and ``--as-job`` do.
+
+    Job creation runs Scheduler.collect_flex_config, which puts the asset id into
+    a single-device flex-model. ProcessSchedulerFlexModelSchema used to refuse that
+    key, so every process job failed (#2930). Tests that call the scheduler
+    directly skip collect_flex_config, which is why none of them caught it.
+    """
+    asset_type = fresh_db.session.execute(
+        select(GenericAssetType).filter_by(name="process")
+    ).scalar_one_or_none() or GenericAssetType(name="process")
+    asset = GenericAsset(name="Test process", generic_asset_type=asset_type)
+    process = Sensor(
+        name="power",
+        generic_asset=asset,
+        event_resolution=timedelta(hours=1),
+        unit="kW",
+    )
+    fresh_db.session.add_all([asset, process])
+    fresh_db.session.flush()
+
+    epex_da = get_test_sensor(fresh_db)
+    tz = pytz.timezone("Europe/Amsterdam")
+    start = tz.localize(datetime(2015, 1, 2))
+    end = tz.localize(datetime(2015, 1, 3))
+
+    job = create_scheduling_job(
+        asset_or_sensor=process,
+        start=start,
+        end=end,
+        belief_time=start,
+        resolution=timedelta(hours=1),
+        flex_model={"duration": "PT4H", "process-type": process_type, "power": 4},
+        flex_context={"consumption-price": {"sensor": epex_da.id}},
+    )
+    work_on_rq(app.queues["scheduling"], exc_handler=exception_reporter)
+
+    finished_job = Job.fetch(job.id, connection=app.queues["scheduling"].connection)
+    assert finished_job.is_finished, finished_job.latest_result().exc_string
+
+    scheduler_source = get_data_source_for_job(finished_job)
+    power_values = fresh_db.session.scalars(
+        select(TimedBelief)
+        .filter(TimedBelief.sensor_id == process.id)
+        .filter(TimedBelief.source_id == scheduler_source.id)
+    ).all()
+    assert len(power_values) == 24
+    assert sorted(abs(v.event_value) for v in power_values) == [0] * 20 + [4] * 4
+
+
+@pytest.mark.parametrize(
+    "start, end, belief_time",
+    [
+        # The clocks go back at 01:00 UTC on 25 October 2026, between the belief time and most of the events
+        ("2026-10-24T12:00+02:00", "2026-10-25T12:00+01:00", "2026-10-24T12:00+02:00"),
+        # The clocks go forward at 01:00 UTC on 29 March 2026
+        ("2026-03-28T12:00+01:00", "2026-03-29T12:00+02:00", "2026-03-28T12:00+01:00"),
+        # A belief formed in the repeated hour, the second time the clock says 02:30
+        ("2026-10-25T03:00+01:00", "2026-10-25T09:00+01:00", "2026-10-25T02:30+01:00"),
+    ],
+)
+@pytest.mark.parametrize(
+    "belief_time_in_region", [True, False], ids=["same timezone", "fixed offset"]
+)
+def test_schedule_keeps_its_belief_time_across_a_dst_transition(
+    fresh_db,
+    app,
+    setup_fresh_test_data,
+    start,
+    end,
+    belief_time,
+    belief_time_in_region,
+):
+    """Each scheduled value is recorded with the belief time the job was given, also across a DST transition.
+
+    The process scheduler returns its schedule in the timezone of its start, here that of a region,
+    as the job that falls back to another scheduler passes it (in the timezone of the sensor).
+    The belief horizons used to be worked out on the wall clock then, which put the belief time an hour off
+    for the events on the other side of the transition, or for all of them when the belief was formed in the repeated hour.
+    """
+    asset_type = fresh_db.session.execute(
+        select(GenericAssetType).filter_by(name="process")
+    ).scalar_one_or_none() or GenericAssetType(name="process")
+    asset = GenericAsset(name="Test process", generic_asset_type=asset_type)
+    process = Sensor(
+        name="power",
+        generic_asset=asset,
+        event_resolution=timedelta(hours=1),
+        unit="kW",
+        timezone="Europe/Amsterdam",
+    )
+    fresh_db.session.add_all([asset, process])
+    fresh_db.session.flush()
+
+    belief_time = pd.Timestamp(belief_time)
+    if belief_time_in_region:
+        belief_time = belief_time.tz_convert(process.timezone)
+    job = create_scheduling_job(
+        asset_or_sensor=process,
+        start=pd.Timestamp(start).tz_convert(process.timezone),
+        end=pd.Timestamp(end).tz_convert(process.timezone),
+        belief_time=belief_time,
+        resolution=timedelta(hours=1),
+        flex_model={"duration": "PT4H", "process-type": "SHIFTABLE", "power": 4},
+        flex_context={"consumption-price": "100 EUR/MWh"},
+    )
+    work_on_rq(app.queues["scheduling"], exc_handler=exception_reporter)
+
+    finished_job = Job.fetch(job.id, connection=app.queues["scheduling"].connection)
+    assert finished_job.is_finished, finished_job.latest_result().exc_string
+    power_values = fresh_db.session.scalars(
+        select(TimedBelief)
+        .filter(TimedBelief.sensor_id == process.id)
+        .filter(TimedBelief.source_id == get_data_source_for_job(finished_job).id)
+    ).all()
+    assert len(power_values) == (pd.Timestamp(end) - pd.Timestamp(start)) // timedelta(
+        hours=1
+    )
+    assert {pd.Timestamp(v.belief_time).tz_convert("UTC") for v in power_values} == {
+        belief_time.tz_convert("UTC")
+    }
 
 
 scheduler_specs = {
@@ -146,18 +287,20 @@ def test_loading_custom_scheduler(is_path: bool):
     assert data_source_info["model"] == "DummyScheduler"
 
 
-@pytest.mark.parametrize("is_path", [False, True])
 def test_assigning_custom_scheduler(
-    fresh_db, app, add_battery_assets_fresh_db, is_path: bool
+    fresh_db, app, add_battery_assets_fresh_db, monkeypatch
 ):
     """
-    Test if the custom scheduler is picked up when we assign it to a Sensor,
+    Test if the custom scheduler is picked up when we assign it to a Sensor by its registered name,
     and that its dummy values are saved.
     """
-    scheduler_specs["module"] = make_module_descr(is_path)
+    from flexmeasures.data.tests.dummy_scheduler import DummyScheduler
 
+    monkeypatch.setitem(
+        app.data_generators["scheduler"], "DummyScheduler", DummyScheduler
+    )
     battery = add_battery_assets_fresh_db["Test battery"].sensors[0]
-    battery.attributes["custom-scheduler"] = scheduler_specs
+    battery.attributes["custom-scheduler"] = "DummyScheduler"
 
     tz = pytz.timezone("Europe/Amsterdam")
     start = tz.localize(datetime(2015, 1, 2))
@@ -299,7 +442,7 @@ def test_fallback_chain(
         job.refresh()
         assert job.kwargs["scheduler_specs"]["class"] == scheduler_class
         assert job.is_failed
-        assert isinstance(job.meta["exception"], InfeasibleProblemException)
+        assert job.meta["exception"]["type"] == InfeasibleProblemException.__name__
 
     success_job = app.queues["scheduling"].jobs[0]
     # check that success
@@ -418,6 +561,74 @@ def test_save_state_of_charge(
     assert all(
         np.isclose(soc_schedule.event_value.values, soc_schedule_from_power.values)
     )
+
+
+def test_schedule_result_lists_per_output_what_was_computed_and_saved(
+    fresh_db, app, smart_building
+):
+    """A schedule's result lists, per output sensor, the beliefs computed and those recorded, and num-beliefs totals those computed.
+
+    A heat buffer with a state-of-charge sensor records on two sensors: its power and its state of charge.
+    A dry run records none of what it computes, a first run records all of it,
+    and a rerun computes the same schedule, which is already on record, so it records none of it.
+    num-beliefs is the total of the beliefs computed, on each of these runs.
+    """
+    assets, sensors, soc_sensors = smart_building
+    power_sensor = sensors["Test Heat Buffer"]
+    soc_sensor = soc_sensors["Test Heat Buffer"]
+    kwargs = dict(
+        asset_or_sensor={"id": power_sensor.id, "class": "Sensor"},
+        start=pd.Timestamp("2015-01-03").tz_localize("Europe/Amsterdam"),
+        end=pd.Timestamp("2015-01-04").tz_localize("Europe/Amsterdam"),
+        belief_time=pd.Timestamp("2015-01-02").tz_localize("Europe/Amsterdam"),
+        resolution=timedelta(minutes=15),
+        scheduler_specs={
+            "module": "flexmeasures.data.models.planning.storage",
+            "class": "StorageScheduler",
+        },
+        flex_model={
+            "power-capacity": "10kW",
+            "soc-at-start": "0kWh",
+            "soc-unit": "kWh",
+            "soc-min": 0.0,
+            "soc-max": "100kWh",
+            "soc-usage": ["10kW"],
+            "soc-gain": ["1kW"],
+            "state-of-charge": {"sensor": soc_sensor.id},
+        },
+        flex_context={
+            "consumption-price": "100 EUR/MWh",
+            "production-price": "0 EUR/MWh",
+            "site-production-capacity": "1MW",
+            "site-consumption-capacity": "1MW",
+        },
+    )
+
+    dry_run = make_schedule(dry_run=True, **kwargs)
+    first = make_schedule(**kwargs)
+    rerun = make_schedule(**kwargs)
+
+    def counts(result: dict) -> dict:
+        return {
+            output["sensor"]: (
+                output["num-computed-beliefs"],
+                output["num-recorded-beliefs"],
+            )
+            for output in result["outputs"]
+        }
+
+    computed = {sensor: n for sensor, (n, _) in counts(first).items()}
+    assert set(computed) == {power_sensor.id, soc_sensor.id}
+    assert all(n > 0 for n in computed.values())
+    assert counts(dry_run) == {sensor: (n, 0) for sensor, n in computed.items()}
+    assert counts(first) == {sensor: (n, n) for sensor, n in computed.items()}
+    assert counts(rerun) == {sensor: (n, 0) for sensor, n in computed.items()}
+    total = sum(computed.values())
+    assert [dry_run["num-beliefs"], first["num-beliefs"], rerun["num-beliefs"]] == [
+        total,
+        total,
+        total,
+    ]
 
 
 def test_save_state_of_charge_percent_sensor(

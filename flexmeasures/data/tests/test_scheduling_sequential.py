@@ -3,10 +3,76 @@ from flexmeasures.data.models.planning.exceptions import InfeasibleProblemExcept
 
 import pandas as pd
 from rq.job import Job
-from flexmeasures.data.services.scheduling import create_sequential_scheduling_job
+from sqlalchemy import select
+from sqlalchemy.exc import PendingRollbackError
+
+from flexmeasures.data.models.data_sources import DataSource
+from flexmeasures.data.services.scheduling import (
+    _describe_scheduled_device,
+    create_sequential_scheduling_job,
+)
 from flexmeasures.utils.job_utils import work_on_rq
 from flexmeasures.data.services.scheduling import handle_scheduling_exception
+from flexmeasures.data.services.utils import failed_job_reason, sort_jobs
+from flexmeasures.data.models.planning.storage import StorageScheduler
 from flexmeasures.data.models.time_series import Sensor
+
+
+def test_sequential_jobs_carry_the_request_config_not_a_data_source_id(
+    db, app, flex_description_sequential, smart_building
+):
+    """The device jobs of one request share a data source, without depending on an uncommitted row.
+
+    FlexMeasures does not auto-commit the session of the request that enqueues the jobs,
+    so a data source created while enqueueing would never reach the workers (see `flexmeasures.data.transactional`).
+    The jobs therefore carry the request's configuration, and each worker resolves the source from it and commits.
+    """
+    assets, sensors, soc_sensors = smart_building
+    queue = app.queues["scheduling"]
+    start = pd.Timestamp("2015-01-03").tz_localize("Europe/Amsterdam")
+    flex_description_sequential["start"] = start
+    flex_description_sequential["end"] = pd.Timestamp("2015-01-04").tz_localize(
+        "Europe/Amsterdam"
+    )
+
+    scheduler_sources_before = db.session.scalars(
+        select(DataSource).filter_by(type="scheduler")
+    ).all()
+
+    create_sequential_scheduling_job(
+        asset=assets["Test Site"],
+        scheduler_specs={
+            "module": "flexmeasures.data.models.planning.storage",
+            "class": "StorageScheduler",
+        },
+        enqueue=True,
+        **flex_description_sequential,
+    )
+
+    queued_jobs = [
+        Job.fetch(job_id, connection=queue.connection) for job_id in queue.job_ids
+    ]
+    device_jobs = [job for job in queued_jobs if job.kwargs.get("asset_or_sensor")]
+    assert device_jobs, "the request should have queued a job per device"
+    configs = [job.kwargs.get("data_source_config") for job in device_jobs]
+    assert all(
+        config is not None for config in configs
+    ), "every device job should carry the request's configuration"
+    assert all(
+        config == configs[0] for config in configs
+    ), "the device jobs of one request describe one configuration, so they share one data source"
+    assert "data_source_id" not in device_jobs[0].kwargs
+
+    # Enqueueing wrote no data source of its own, which is what it must not rely on.
+    assert (
+        db.session.scalars(select(DataSource).filter_by(type="scheduler")).all()
+        == scheduler_sources_before
+    )
+
+    # This test never runs the jobs it queued, so clear Redis rather than leaking them into the next test:
+    # the queue and its deferred registry, the jobs themselves, whose ids are derived from what they schedule,
+    # and the job cache, which would otherwise skip the next test's identical request as already made.
+    app.redis_connection.flushdb()
 
 
 def test_create_sequential_jobs(db, app, flex_description_sequential, smart_building):
@@ -156,13 +222,38 @@ def test_create_sequential_jobs(db, app, flex_description_sequential, smart_buil
     # )
 
 
-def test_create_sequential_jobs_without_storage_fallback(
+def test_describe_scheduled_device_survives_an_unusable_session(
+    db, app, smart_building
+):
+    """Naming the device must not raise when the database session is unusable.
+
+    A job that failed on a database error leaves the session needing a rollback. If naming its device raised,
+    the failure would never be cascaded to the dependent jobs, and the chain would wedge after all.
+    """
+    _, sensors, _ = smart_building
+    sensor = sensors["Test EV"]
+    reference = {"id": sensor.id, "class": "Sensor"}
+
+    assert (
+        _describe_scheduled_device(reference)
+        == f"sensor {sensor.id} ({sensor.generic_asset.name} - {sensor.name})"
+    )
+
+    with patch(
+        "flexmeasures.data.services.scheduling.get_asset_or_sensor_from_ref",
+        side_effect=PendingRollbackError("session needs rollback", None, None),
+    ):
+        assert _describe_scheduled_device(reference) == f"sensor {sensor.id}"
+
+
+def test_create_sequential_jobs_fallback_for_last_device(
     db, app, flex_description_sequential, smart_building
 ):
-    """Test an infeasible first subjob in a chain of sequential scheduling jobs.
+    """Test the fallback scheduler kicking in for the last device in a chain of sequential scheduling (sub)jobs.
 
-    Checks that no storage fallback job is created. The deferred subjobs should remain
-    deferred because the first subjob failed.
+    The wrap-up job depends on that last subjob directly, so it must stay deferred while the fallback job is pending.
+    Were it queued alongside the fallback job, a second worker could run it right away, find a device without a schedule,
+    and report the chain as failed just before the fallback schedules that device after all.
     """
     assets, sensors, _ = smart_building
     queue = app.queues["scheduling"]
@@ -180,10 +271,16 @@ def test_create_sequential_jobs_without_storage_fallback(
 
     storage_module = "flexmeasures.data.models.planning.storage"
 
-    with patch(f"{storage_module}.StorageScheduler.persist_flex_model"):
+    # No scheduler ships with a fallback since PR #2252, so let the storage scheduler stand in as its own,
+    # which is the situation a custom scheduler that does define a fallback is still in.
+    with patch(
+        f"{storage_module}.StorageScheduler.fallback_scheduler_class",
+        StorageScheduler,
+    ):
+        # The first device is scheduled fine, the last one is infeasible and falls back
         with patch(
             f"{storage_module}.StorageScheduler.compute",
-            side_effect=InfeasibleProblemException(),
+            side_effect=iter([[], InfeasibleProblemException(), []]),
         ):
             create_sequential_scheduling_job(
                 asset=assets["Test Site"],
@@ -193,48 +290,176 @@ def test_create_sequential_jobs_without_storage_fallback(
                 **flex_description_sequential,
             )
 
-            # There should be 3 jobs:
-            # 2 jobs scheduling the 2 flexible devices in the flex-model, plus 1 'done job' to wrap things up
-            queued_jobs = app.queues["scheduling"].jobs
-            deferred_jobs = [
-                Job.fetch(job_id, connection=queue.connection)
-                for job_id in app.queues[
-                    "scheduling"
-                ].deferred_job_registry.get_job_ids()
-            ]
-            # Sort deferred_jobs by their created_at attribute
-            deferred_jobs = sorted(deferred_jobs, key=lambda job: job.created_at)
-            assert (
-                len(queued_jobs) == 1
-            ), "Only the job for scheduling the first device sequentially should be queued."
-            assert (
-                len(deferred_jobs) == 2
-            ), "The job for scheduling the second device, and the wrap-up job, should be deferred."
+            queued_jobs = queue.jobs
+            deferred_jobs = sort_jobs(queue, queue.deferred_job_registry.get_job_ids())
+            assert len(queued_jobs) == 1
+            assert len(deferred_jobs) == 2
+            battery_job, wrapup_job = deferred_jobs
 
-            # Work on jobs
+            # Work until the last subjob has failed and triggered its fallback, but no further
+            work_on_rq(queue, exc_handler=handle_scheduling_exception, max_jobs=2)
+
+            battery_job.refresh()
+            wrapup_job.refresh()
+            fallback_job_id = battery_job.meta["fallback_job_id"]
+            assert battery_job.get_status() == "failed"
+            assert fallback_job_id in [job.id for job in queue.jobs]
+
+            # The wrap-up job must not be runnable while the fallback job is still pending
+            assert wrapup_job.get_status() == "deferred", (
+                "The wrap-up job should still be waiting for the fallback job, "
+                f"but it is {wrapup_job.get_status()}."
+            )
+
+            # Now let the fallback job (and, after it, the wrap-up job) run
             work_on_rq(queue, exc_handler=handle_scheduling_exception)
 
-            for job in queued_jobs:
-                job.refresh()
-            for job in deferred_jobs:
-                job.refresh()
+    finished_jobs = queue.finished_job_registry.get_job_ids()
 
-            finished_jobs = queue.finished_job_registry.get_job_ids()
-            failed_jobs = queue.failed_job_registry.get_job_ids()
+    # The last subjob failed, but its fallback scheduled the device after all
+    assert fallback_job_id in finished_jobs
 
-            # Original job failed and no fallback job was created
-            assert queued_jobs[0].id in failed_jobs
-            assert queued_jobs[0].meta.get("fallback_job_id") is None
+    # So the chain succeeded, and the wrap-up job should not report a failure
+    assert wrapup_job.id in finished_jobs, (
+        "The wrap-up job should have waited for the fallback job to finish, "
+        f"but it is {wrapup_job.get_status()}: {failed_job_reason(Job.fetch(wrapup_job.id, connection=queue.connection))}"
+    )
 
-            # The deferred jobs should not run when their dependency fails without fallback
-            assert deferred_jobs[0].id not in finished_jobs
-            assert deferred_jobs[1].id not in finished_jobs
 
-    # Without a fallback to unblock the chain, the deferred subjobs stay deferred
-    # for good, so clear them here rather than leaking them into the next test.
-    for deferred_job_id in queue.deferred_job_registry.get_job_ids():
-        queue.deferred_job_registry.remove(deferred_job_id)
-    queue.empty()
+def test_create_sequential_jobs_without_fallback(
+    db, app, flex_description_sequential, smart_building
+):
+    """Test that a failing subjob without a fallback scheduler does not wedge the chain.
+
+    The first device is infeasible, and no scheduler defines a fallback since PR #2252.
+    The remaining subjobs can then never run,
+    so they should be failed rather than left deferred.
+    The wrap-up job, whose id is what the trigger endpoint hands to the client,
+    should reach a terminal failed state naming the device that could not be scheduled.
+    """
+    assets, sensors, _ = smart_building
+    queue = app.queues["scheduling"]
+
+    start = pd.Timestamp("2015-01-03").tz_localize("Europe/Amsterdam")
+    end = pd.Timestamp("2015-01-04").tz_localize("Europe/Amsterdam")
+
+    scheduler_specs = {
+        "module": "flexmeasures.data.models.planning.storage",
+        "class": "StorageScheduler",
+    }
+
+    flex_description_sequential["start"] = start
+    flex_description_sequential["end"] = end
+
+    storage_module = "flexmeasures.data.models.planning.storage"
+
+    assert (
+        StorageScheduler.fallback_scheduler_class is None
+    ), "This test needs a scheduler without a fallback."
+
+    with patch(
+        f"{storage_module}.StorageScheduler.compute",
+        side_effect=iter([InfeasibleProblemException(), [], []]),
+    ):
+        create_sequential_scheduling_job(
+            asset=assets["Test Site"],
+            scheduler_specs=scheduler_specs,
+            enqueue=True,
+            force_new_job_creation=True,  # otherwise the cache might kick in due to sub-jobs already created in other tests
+            **flex_description_sequential,
+        )
+
+        queued_jobs = queue.jobs
+        deferred_jobs = sort_jobs(queue, queue.deferred_job_registry.get_job_ids())
+        assert len(queued_jobs) == 1
+        assert len(deferred_jobs) == 2
+        ev_job = queued_jobs[0]
+        battery_job, wrapup_job = deferred_jobs
+
+        # Work on jobs
+        work_on_rq(queue, exc_handler=handle_scheduling_exception)
+
+    failed_jobs = queue.failed_job_registry.get_job_ids()
+
+    # The EV subjob failed, and had no fallback to fall back on
+    assert ev_job.id in failed_jobs
+    ev_job.refresh()
+    assert "fallback_job_id" not in ev_job.meta
+
+    # The battery subjob can never run, so it was failed rather than left deferred
+    assert battery_job.id in failed_jobs
+    assert battery_job.get_status() == "failed"
+
+    # Its failure is stored as a plain summary, like any other failure, rather than as an exception object
+    battery_job.refresh()
+    battery_failure = battery_job.meta["exception"]
+    assert battery_failure["type"] == "UpstreamSchedulingFailure"
+    assert (
+        f"sensor {sensors['Test EV'].id} (Test EV - power)"
+        in battery_failure["message"]
+    )
+
+    # The wrap-up job ran, and failed while naming the device that could not be scheduled
+    assert wrapup_job.id in failed_jobs
+    assert wrapup_job.get_status() == "failed"
+    reason = failed_job_reason(Job.fetch(wrapup_job.id, connection=queue.connection))
+    assert f"sensor {sensors['Test EV'].id} (Test EV - power)" in reason
+    assert "InfeasibleProblemException" in reason
+    # The battery is reported as never scheduled, rather than as a device that failed by itself
+    assert (
+        f"no schedule was computed for sensor {sensors['Test Battery'].id} (Test Battery - power)"
+        in reason
+    )
+    # No device was scheduled, so none is said to be
+    assert "Schedules were computed" not in reason
+
+    # No job is left waiting on a chain that will never complete
+    assert queue.deferred_job_registry.get_job_ids() == []
+
+
+def test_create_sequential_jobs_names_the_devices_that_were_scheduled(
+    db, app, flex_description_sequential, smart_building
+):
+    """Test that a chain failing part-way tells which devices were scheduled before it failed.
+
+    The first device is scheduled, and the last one is infeasible.
+    A client polling the wrap-up job should learn that the first device's schedule is there to use.
+    """
+    assets, sensors, _ = smart_building
+    queue = app.queues["scheduling"]
+
+    flex_description_sequential["start"] = pd.Timestamp("2015-01-03").tz_localize(
+        "Europe/Amsterdam"
+    )
+    flex_description_sequential["end"] = pd.Timestamp("2015-01-04").tz_localize(
+        "Europe/Amsterdam"
+    )
+
+    with patch(
+        "flexmeasures.data.models.planning.storage.StorageScheduler.compute",
+        side_effect=iter([[], InfeasibleProblemException(), []]),
+    ):
+        wrapup_job = create_sequential_scheduling_job(
+            asset=assets["Test Site"],
+            scheduler_specs={
+                "module": "flexmeasures.data.models.planning.storage",
+                "class": "StorageScheduler",
+            },
+            enqueue=True,
+            force_new_job_creation=True,  # otherwise the cache might kick in due to sub-jobs already created in other tests
+            **flex_description_sequential,
+        )
+        work_on_rq(queue, exc_handler=handle_scheduling_exception)
+
+    reason = failed_job_reason(Job.fetch(wrapup_job.id, connection=queue.connection))
+    assert (
+        f"Sequential scheduling failed for sensor {sensors['Test Battery'].id} (Test Battery - power)"
+        in reason
+    )
+    assert (
+        f"Schedules were computed for sensor {sensors['Test EV'].id} (Test EV - power)."
+        in reason
+    )
 
 
 def test_create_sequential_jobs_with_sign_explicit_context(

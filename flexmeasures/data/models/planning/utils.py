@@ -1,8 +1,12 @@
 from __future__ import annotations
 
-from packaging import version
+from contextlib import contextmanager
+import logging
+import os
+import sys
+
 from datetime import date, datetime, timedelta, timezone
-from typing import Literal
+from typing import Iterator, Literal
 
 from flask import current_app
 import pandas as pd
@@ -18,6 +22,7 @@ from flexmeasures.data.schemas.sensors import SensorReference
 
 from flexmeasures.utils.flexmeasures_inflection import capitalize, pluralize
 from flexmeasures.utils.unit_utils import ur, convert_units
+from flexmeasures.utils.time_utils import to_calendar_offset
 
 
 def initialize_df(
@@ -50,22 +55,13 @@ def initialize_index(
     resolution: timedelta | str,
     inclusive: str = "left",
 ) -> pd.DatetimeIndex:
-    if version.parse(pd.__version__) >= version.parse("1.4.0"):
-        return pd.date_range(
-            start=start,
-            end=end,
-            freq=to_offset(resolution),
-            inclusive=inclusive,
-            name="datetime",
-        )
-    else:
-        return pd.date_range(
-            start=start,
-            end=end,
-            freq=to_offset(resolution),
-            closed=inclusive,
-            name="datetime",
-        )
+    return pd.date_range(
+        start=start,
+        end=end,
+        freq=to_calendar_offset(resolution),
+        inclusive=inclusive,
+        name="datetime",
+    )
 
 
 def add_tiny_price_slope(
@@ -210,18 +206,31 @@ def get_power_values(
     else:
         underlying_sensor = sensor
         source_filters = {}
-    bdf: tb.BeliefsDataFrame = TimedBelief.search(
-        underlying_sensor,
+    search_kwargs = dict(
         event_starts_after=query_window[0],
         event_ends_before=query_window[1],
         resolution=to_offset(resolution).freqstr,
         beliefs_before=beliefs_before,
         most_recent_beliefs_only=True,
         one_deterministic_belief_per_event=True,
-        **source_filters,
     )
-    df = simplify_index(bdf)
-    df = df.reindex(initialize_index(query_window[0], query_window[1], resolution))
+    bdf: tb.BeliefsDataFrame = TimedBelief.search(
+        underlying_sensor, **search_kwargs, **source_filters
+    )
+    index = initialize_index(query_window[0], query_window[1], resolution)
+    df = simplify_index(bdf).reindex(index)
+    if isinstance(sensor, SensorReference) and sensor.overriding_sources:
+        # Overriding beliefs replace what the filters selected, where they hold a value, whether or not they pass the filters.
+        overriding_bdf: tb.BeliefsDataFrame = TimedBelief.search(
+            underlying_sensor,
+            **search_kwargs,
+            source=sensor.overriding_sources,
+            beliefs_after=sensor.overriding_beliefs_after,
+        )
+        df = simplify_index(overriding_bdf).reindex(index).combine_first(df)
+    if isinstance(sensor, SensorReference) and sensor.has_bounds:
+        # Clean the readings in the sensor's own unit, before gaps are filled and units are converted.
+        df["event_value"] = sensor.apply_bounds(df["event_value"].to_numpy())
     nan_values = df.isnull().values
     if nan_values.any() or df.empty:
         current_app.logger.warning(
@@ -277,7 +286,7 @@ def get_series_from_quantity_or_sensor(
     :param resolve_overlaps:        If time series segments overlap (e.g. when upsampling to instantaneous events),
                                     take the 'max', 'min' or 'first' value during overlapping time spans
                                     (or at instantaneous moments, such as at event boundaries).
-    :param fill_sides               If True, values are extended to the edges of the query window:
+    :param fill_sides:              If True, values are extended to the edges of the query window:
                                     - The first available value serves as a naive backcast.
                                     - The last available value serves as a naive forecast.
     :return:                        Pandas Series with the requested time series data.
@@ -316,6 +325,11 @@ def get_series_from_quantity_or_sensor(
                 else None
             ),
         )
+        if variable_quantity.has_bounds:
+            # Clean the readings in the sensor's own unit, before they are resampled, converted or defaulted.
+            bdf["event_value"] = variable_quantity.apply_bounds(
+                bdf["event_value"].to_numpy()
+            )
         if as_instantaneous_events:
             bdf = bdf.resample_events(
                 timedelta(0),
@@ -334,6 +348,10 @@ def get_series_from_quantity_or_sensor(
                 resolution,
             )
             time_series = time_series.fillna(default_value)
+        if fill_sides and time_series.notna().any():
+            time_series = extend_to_edges(
+                time_series, query_window=query_window, resolution=resolution
+            )
     elif isinstance(variable_quantity, Sensor):
         bdf: tb.BeliefsDataFrame = TimedBelief.search(
             variable_quantity,
@@ -355,6 +373,10 @@ def get_series_from_quantity_or_sensor(
         time_series = convert_units(
             time_series, variable_quantity.unit, unit, resolution
         )
+        if fill_sides and time_series.notna().any():
+            time_series = extend_to_edges(
+                time_series, query_window=query_window, resolution=resolution
+            )
     elif isinstance(variable_quantity, list):
         time_series = process_time_series_segments(
             index=index,
@@ -383,18 +405,17 @@ def process_time_series_segments(
     """
     Process a time series defined by a list of dicts, while resolving overlapping segments.
 
-    Parameters:
-        index:              The index for the time series DataFrame.
-        variable_quantity:  List of events, where each event is a dictionary containing:
-                            - 'value': The value of the event (can be a Quantity or scalar).
-                            - 'start': The start datetime of the event.
-                            - 'end': The end datetime of the event.
-        unit:               The unit to convert the value into if it's a Quantity.
-        resolution:         The resolution to subtract from the 'end' to avoid overlap.
-        resolve_overlaps:   How to handle overlaps (e.g., 'first', 'last', 'mean', etc.).
-        fill_sides:         Whether to extend values to cover the whole index.
+    :param index:               The index for the time series DataFrame.
+    :param variable_quantity:   List of events, where each event is a dictionary containing:
 
-    Returns:                A time series with resolved event values.
+                                - 'value': The value of the event (can be a Quantity or scalar).
+                                - 'start': The start datetime of the event.
+                                - 'end': The end datetime of the event.
+    :param unit:                The unit to convert the value into if it's a Quantity.
+    :param resolution:          The resolution to subtract from the 'end' to avoid overlap.
+    :param resolve_overlaps:    How to handle overlaps (e.g., 'first', 'last', 'mean', etc.).
+    :param fill_sides:          Whether to extend values to cover the whole index.
+    :returns:                   A time series with resolved event values.
     """
     # Initialize a DataFrame to hold the segments
     time_series_segments = pd.DataFrame(
@@ -432,9 +453,7 @@ def process_time_series_segments(
     # Resolve overlaps using the specified method
     if resolve_overlaps == "first":
         # Use backfill to fill NaNs with the first non-NaN value
-        time_series = (
-            time_series_segments.astype(float).fillna(method="bfill", axis=1).iloc[:, 0]
-        )
+        time_series = time_series_segments.astype(float).bfill(axis=1).iloc[:, 0]
     else:
         # Use the specified method to resolve overlaps (e.g., mean, max)
         time_series = getattr(time_series_segments, resolve_overlaps)(axis=1)
@@ -476,7 +495,7 @@ def get_continuous_series_sensor_or_quantity(
     :param resolve_overlaps:        If time series segments overlap (e.g. when upsampling to instantaneous events),
                                     take the 'max', 'min' or 'first' value during overlapping time spans
                                     (or at instantaneous moments, such as at event boundaries).
-    :param fill_sides               If True, values are extended to the edges of the query window:
+    :param fill_sides:              If True, values are extended to the edges of the query window:
                                     - The first available value serves as a naive backcast.
                                     - The last available value serves as a naive forecast.
     :returns:                       time series data with missing values handled based on the chosen method.
@@ -571,3 +590,108 @@ def initialize_device_commitment(
     stock_commitment["device"] = device
     stock_commitment["class"] = StockCommitment
     return stock_commitment
+
+
+@contextmanager
+def solver_output_kept_off_our_log_handlers(solver) -> Iterator[None]:
+    """Show an appsi solver's console output once, without passing it through the application's log handlers.
+
+    Pyomo's appsi solvers (e.g. ``appsi_highs``) solve inside ``capture_output(capture_fd=True)``,
+    which points file descriptors 1 and 2 at a pipe that a reader thread drains into ``config.solver_output_logger``.
+    By default, that is a Pyomo logger that propagates to the root,
+    so a console handler writes each line back into the pipe it came from.
+    Lines then pile up with one more prefix per pass,
+    and once a line no longer fits in the pipe, the reader thread blocks on its own write while holding the handler's lock,
+    which hangs the next thread that logs (see issue #2742).
+
+    So we hand the solver a logger of its own, whose one handler writes to a copy of stdout taken before the capture starts.
+    Whatever reaches the captured descriptors then appears on the console exactly once:
+    the solver's log, when ``output_flag`` lets HiGHS print one (see :func:`~flexmeasures.data.models.planning.scheduling_problem.solver_options`),
+    and anything our own handlers wrote there during the solve, such as Pyomo's warnings, already formatted by them.
+    """
+    config = getattr(solver, "config", None)
+    if config is None or "solver_output_logger" not in config:
+        # Not an appsi solver, so nothing captures its output into a logger.
+        yield
+        return
+
+    # Instantiated directly rather than through logging.getLogger, so that it is registered nowhere:
+    # it has no parent to propagate to, and no logging setup can give it another handler or level.
+    solver_output_logger = logging.Logger(f"{__name__}.solver_output")
+    try:
+        console = os.fdopen(os.dup(sys.stdout.fileno()), "w")
+    except (AttributeError, OSError, ValueError):
+        # stdout has no descriptor to copy (e.g. it was swapped for an in-memory stream),
+        # so there is no console to show the output on.
+        console = None
+        solver_output_logger.addHandler(logging.NullHandler())
+    else:
+        solver_output_logger.addHandler(logging.StreamHandler(console))
+    config.solver_output_logger = solver_output_logger
+    try:
+        yield
+    finally:
+        if console is not None:
+            console.close()
+
+
+def evaluate_curve(
+    curve: list[list[float]], deviation: float, plan: float | None = None
+) -> float:
+    """The setpoint a reaction curve gives for a deviation, as a client evaluates it (see :ref:`reaction_rules`).
+
+    The curve is a list of ``[deviation, setpoint]`` pairs with ascending deviations.
+    The setpoint is linear between two points and flat beyond the first and last point;
+    a repeated deviation is a jump, and right at a jump the setpoint on the side of zero deviation applies.
+    A jump at exactly zero deviation has no such side: there, the setpoint nearest the plan applies, so the device keeps to its plan.
+    Without a plan, it is the first of the jump's points, as the scheduler stores its consumption-positive curves.
+
+    :param curve:      The curve's points.
+    :param deviation:  The deviation from the reference.
+    :param plan:       The device's scheduled value, in the curve's unit and sign convention; needed only for a jump at exactly zero deviation.
+    :returns:          The setpoint.
+    """
+    deviations = [point[0] for point in curve]
+    setpoints = [point[1] for point in curve]
+    if deviation < deviations[0]:
+        return setpoints[0]
+    if deviation > deviations[-1]:
+        return setpoints[-1]
+    # The points at exactly this deviation: one, or two or more at a jump.
+    at = [i for i, d in enumerate(deviations) if d == deviation]
+    if at:
+        if deviation == 0 and plan is not None:
+            # A jump at exactly zero deviation: the point nearest the plan.
+            return min((setpoints[i] for i in at), key=lambda s: abs(s - plan))
+        # At a jump, the point nearer zero deviation: the last one coming from below zero, the first one coming from above.
+        return setpoints[at[-1]] if deviation < 0 else setpoints[at[0]]
+    for i in range(len(deviations) - 1):
+        d0, d1 = deviations[i], deviations[i + 1]
+        if d0 < deviation < d1:
+            return setpoints[i] + (setpoints[i + 1] - setpoints[i]) * (
+                deviation - d0
+            ) / (d1 - d0)
+    return setpoints[-1]
+
+
+def curve_reach(curve: list[list[float]], tolerance: float = 1e-9) -> list[list[float]]:
+    """The setpoints a reaction curve can give, as sorted, disjoint ``[min, max]`` ranges.
+
+    Each segment between two points of distinct deviations reaches the setpoints between its ends; a single point reaches just its setpoint.
+    Two points whose deviations differ by no more than ``tolerance`` are a jump, not a segment: float noise must not fill a hole between two modes.
+
+    :param curve:      The curve's points, ``[deviation, setpoint]`` with ascending deviations.
+    :param tolerance:  The largest difference in deviation still taken as the same deviation.
+    :returns:          The ranges.
+    """
+    ranges = [[point[1], point[1]] for point in curve]
+    for (d0, s0), (d1, s1) in zip(curve, curve[1:]):
+        if d1 - d0 > tolerance:
+            ranges.append([min(s0, s1), max(s0, s1)])
+    merged: list[list[float]] = []
+    for low, high in sorted(ranges):
+        if merged and low <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], high)
+        else:
+            merged.append([low, high])
+    return merged

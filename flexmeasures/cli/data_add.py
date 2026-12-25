@@ -30,6 +30,8 @@ import click
 # whose stubs shadow the inline types that click ships itself, and predate both of these (added in click 8.0).
 from click.core import ParameterSource  # type: ignore[attr-defined]
 import getpass
+
+from flask_security.utils import password_length_validator
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy import func, select
 from timely_beliefs.sensors.func_store.knowledge_horizons import x_days_ago_at_y_oclock
@@ -43,27 +45,54 @@ from flexmeasures.cli.utils import (
     MsgStyle,
     DeprecatedOption,
     DeprecatedOptionsCommand,
+    LoggedClickExceptionGroup,
+    abort_on_invalid_definition,
+    warn_plan_quota_restrictions,
     add_cli_options_from_schema,
+    assemble_automation_dependencies,
     split_commas,
 )
 from flexmeasures.data import db
+from flexmeasures.data.automations import get_automation_handler, get_automation_types
+from flexmeasures.data.models.automations import Automation
 from flexmeasures.data.scripts.data_gen import (
     add_transmission_zone_asset,
     populate_initial_structure,
     add_default_asset_types,
 )
+from flexmeasures.data.services.automations import (
+    AutomationSensorsUnknown,
+    create_automation,
+    RecurringAutomationFixesAMoment,
+    _source_refusal,
+)
+from flexmeasures.data.services.report_templates import (
+    get_report_template,
+    list_report_templates,
+    merge_template_parameters,
+    refuse_unfilled_placeholders,
+    without_fields_given_in_another_spelling,
+)
 from flexmeasures.data.services.data_sources import (
     get_or_create_source,
     get_data_generator,
 )
-from flexmeasures.data.services.automations import validate_forecast_output_scope
+from flexmeasures.data.services.generator_results import (
+    save_generator_results,
+    save_results_not_yet_saved,
+)
+from flexmeasures.data.services.reporting import (
+    compute_report,
+    count_persistable_values,
+)
 from flexmeasures.data.services.scheduling import make_schedule, create_scheduling_job
+from flexmeasures.data.services.accounts import create_account
 from flexmeasures.data.services.users import create_user
+from flexmeasures.data.services.generic_assets import cross_account_parent_warning
 from flexmeasures.data.models.user import (
     Account,
     AccountRole,
     Plan,
-    RateLimitKey,
     RolesAccounts,
 )
 from flexmeasures.data.models.time_series import (
@@ -72,11 +101,13 @@ from flexmeasures.data.models.time_series import (
 )
 from flexmeasures.data.models.data_sources import DataSource, DEFAULT_DATASOURCE_TYPES
 from flexmeasures.data.models.annotations import Annotation, get_or_create_annotation
-from flexmeasures.data.models.automations import (
-    Automation,
-    get_default_automation_timezone,
+from flexmeasures.data.schemas.automations import (
+    MAX_DISPATCH_ATTEMPTS,
+    MAX_JOB_RETRIES,
+    AutomationIdField,
+    CronField,
+    RetryDelayField,
 )
-from flexmeasures.data.schemas.automations import CronField, TimezoneField
 from flexmeasures.data.schemas import (
     AccountIdField,
     AwareDateTimeField,
@@ -86,6 +117,7 @@ from flexmeasures.data.schemas import (
     SensorIdField,
     AssetIdField,
 )
+from flexmeasures.data.schemas.times import TimezoneField
 from flexmeasures.data.schemas.scheduling import AssetTriggerSchema
 from flexmeasures.data.schemas.sources import DataSourceIdField
 from flexmeasures.data.schemas.sensors import SensorSchema
@@ -98,7 +130,7 @@ from flexmeasures.data.schemas.generic_assets import (
 from flexmeasures.data.schemas.utils import snake_to_kebab
 from flexmeasures.data.schemas.generic_assets import GenericAssetIdField
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
-from flexmeasures.data.models.audit_log import AssetAuditLog, AuditLog
+from flexmeasures.data.models.audit_log import AssetAuditLog
 from flexmeasures.data.models.user import User
 from flexmeasures.data.services.data_sources import (
     get_source_or_none,
@@ -113,7 +145,6 @@ from flexmeasures.cli.utils import (
     validate_rate_limit_cli,
     validate_url_cli,
 )
-from flexmeasures.data.utils import save_to_db
 from flexmeasures.data.services.utils import get_asset_or_sensor_ref
 from flexmeasures.data.models.reporting.profit import ProfitOrLossReporter
 
@@ -137,7 +168,24 @@ def _parse_regressor_cli_values(values: tuple | list) -> list:
     return parsed_values
 
 
-@click.group("add")
+def _parse_target_sensor_cli_value(value):
+    """Parse the target sensor option: a bare sensor ID, or a JSON sensor reference with source filters.
+
+    Only a value shaped like a reference is parsed here, so that a bare ID reaches the schema just as it was typed.
+    """
+    if not isinstance(value, str) or not value.lstrip().startswith("{"):
+        return value
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError as e:
+        raise click.UsageError(
+            f"--sensor looks like a JSON sensor reference, but it could not be parsed: {e}."
+            " Pass a sensor ID, or a JSON object naming the sensor and the sources to train on,"
+            ' such as \'{"sensor": 2092, "sources": [12]}\'.'
+        ) from e
+
+
+@click.group("add", cls=LoggedClickExceptionGroup)
 def fm_add_data():
     """FlexMeasures: Add data."""
 
@@ -222,31 +270,24 @@ def new_account_role(name: str, description: str):
     " Defaults to the FLEXMEASURES_API_TRIGGER_RATE_LIMIT setting. Pass 'unlimited' to exempt them.",
 )
 @click.option(
-    "--rate-limit-key",
-    type=click.Choice([key.value for key in RateLimitKey]),
-    help="What the trigger rate limit is counted against."
-    " Defaults to the FLEXMEASURES_API_RATE_LIMIT_KEY setting.",
-)
-@click.option(
     "--max-users",
-    type=int,
-    help="How many users an account on this plan may have (not enforced yet).",
+    type=click.IntRange(min=0),
+    help="How many active users an account on this plan may have.",
 )
 @click.option(
     "--max-assets",
-    type=int,
-    help="How many assets an account on this plan may have (not enforced yet).",
+    type=click.IntRange(min=0),
+    help="How many assets an account on this plan may have.",
 )
 @click.option(
     "--max-clients",
-    type=int,
-    help="How many client accounts a consultancy account on this plan may have (not enforced yet).",
+    type=click.IntRange(min=0),
+    help="How many client organisations a consultancy organisation on this plan may have.",
 )
 def new_plan(
     name: str,
     default_rate_limit: str | None,
     trigger_rate_limit: str | None,
-    rate_limit_key: str | None,
     max_users: int | None,
     max_assets: int | None,
     max_clients: int | None,
@@ -255,7 +296,7 @@ def new_plan(
     Create a plan, which bundles the rate limits and quotas for the accounts assigned to it.
 
     Assign accounts to a plan from the account page in the UI (as an admin).
-    Any limit left unset falls back to the server-wide config setting.
+    An unset rate limit uses the server-wide setting; an unset quota is unlimited.
     """
     plan = db.session.execute(select(Plan).filter_by(name=name)).scalar_one_or_none()
     if plan is not None:
@@ -266,7 +307,6 @@ def new_plan(
         name=name,
         default_rate_limit=default_rate_limit,
         trigger_rate_limit=trigger_rate_limit,
-        rate_limit_key=RateLimitKey(rate_limit_key) if rate_limit_key else None,
         max_users=max_users,
         max_assets=max_assets,
         max_clients=max_clients,
@@ -277,6 +317,8 @@ def new_plan(
         f"Plan '{name}' (ID: {plan.id}) successfully created.",
         **MsgStyle.SUCCESS,
     )
+    if any(limit is not None for limit in (max_users, max_assets, max_clients)):
+        warn_plan_quota_restrictions(editing=False)
 
 
 @fm_add_data.command("account")
@@ -344,15 +386,14 @@ def new_account(
         else secondary_color
     )
 
-    account = Account(
+    account = create_account(
         name=name,
         consultancy_account=consultancy_account,
         primary_color=primary_color,
         secondary_color=secondary_color,
         logo_url=logo_url,
+        context="via CLI",
     )
-    db.session.add(account)
-    db.session.flush()
     if roles:
         for role_name in roles.split(","):
             role = db.session.execute(
@@ -363,12 +404,6 @@ def new_account(
                 role = AccountRole(name=role_name)
                 db.session.add(role)
             db.session.add(RolesAccounts(role_id=role.id, account_id=account.id))
-    account_audit_log = AuditLog(
-        event_datetime=server_now(),
-        event=f"Created account '{name}' ({account.id}) via CLI",
-        affected_account_id=account.id,
-    )
-    db.session.add(account_audit_log)
     db.session.commit()
     click.secho(
         f"Account '{name}' (ID: {account.id}) successfully created.",
@@ -437,13 +472,18 @@ def new_user(
     if pwd1 != pwd2:
         click.secho("Passwords do not match!", **MsgStyle.ERROR)
         raise click.Abort()
+    # Hold the password to the same policy as the password forms (SECURITY_PASSWORD_LENGTH_MIN)
+    password_problems = password_length_validator(pwd1)
+    if password_problems:
+        click.secho(" ".join(password_problems), **MsgStyle.ERROR)
+        raise click.Abort()
     created_user = create_user(
         username=username,
         email=email,
         password=pwd1,
         account_name=account.name,
         timezone=timezone,
-        user_roles=roles,
+        user_roles=roles or None,
         check_email_deliverability=False,
     )
     db.session.commit()
@@ -593,6 +633,11 @@ def add_asset(**args):
         )
     db.session.add(generic_asset)
     db.session.flush()
+    warning = cross_account_parent_warning(
+        generic_asset, generic_asset.parent_asset, generic_asset.account_id
+    )
+    if warning:
+        click.secho(warning, **MsgStyle.WARN)
     AssetAuditLog.add_record(
         generic_asset,
         f"Created asset '{generic_asset.name}' ({generic_asset.id}) via CLI.",
@@ -990,8 +1035,8 @@ def add_annotation(
         if end_str is not None
         else start + pd.offsets.DateOffset(days=1)
     )
-    if end <= start:
-        click.secho("End date must be after start date.", **MsgStyle.ERROR)
+    if end < start:
+        click.secho("End date must not be before start date.", **MsgStyle.ERROR)
         raise click.Abort()
     accounts = (
         db.session.scalars(select(Account).filter(Account.id.in_(account_ids))).all()
@@ -1384,7 +1429,12 @@ def _normalize_yaml_value(value):
 
 def _load_yaml_mapping(stream: TextIOBase, option_name: str) -> dict:
     """Load a YAML/JSON CLI option file whose top level must be an object."""
-    value = yaml.safe_load(stream)
+    try:
+        value = yaml.safe_load(stream)
+    except yaml.YAMLError as exc:
+        raise click.UsageError(
+            f"The {option_name} file is not valid YAML or JSON."
+        ) from exc
     if value is None:
         return {}
     if not isinstance(value, dict):
@@ -1452,7 +1502,8 @@ def _assemble_forecaster_config_and_parameters(
         config = _load_yaml_mapping(config_file, "--config")
     for field_name, field in TrainPredictPipelineConfigSchema._declared_fields.items():
         field_value = kwargs.pop(field_name, None)
-        if field_value is not None:
+        # Skip unset options: click passes None, or an empty tuple for a multiple-value option.
+        if field_value is not None and field_value != ():
             if field_name in {
                 "future_regressors",
                 "past_regressors",
@@ -1473,7 +1524,10 @@ def _assemble_forecaster_config_and_parameters(
         # that were left out still show up in the config, with their schema defaults.
         conflicting_options = _find_options_given_on_command_line(
             {
+                # `add forecasts` and `add automation` name this parameter differently,
+                # and a parameter the running command does not have is simply not reported.
                 "forecaster_class": "--forecaster",
+                "generator_class": "--data-generator",
                 "config_file": "--config",
                 "edit_config": "--edit-config",
             },
@@ -1501,10 +1555,91 @@ def _assemble_forecaster_config_and_parameters(
         if kebab_key not in parameters:
             parameters[kebab_key] = v
 
-    # Drop None values
-    parameters = {k: v for k, v in parameters.items() if v is not None}
+    # The target sensor is given either as a bare ID, or as a JSON sensor reference with source filters.
+    if "sensor" in parameters:
+        parameters["sensor"] = _parse_target_sensor_cli_value(parameters["sensor"])
+
+    # Drop unset values
+    parameters = {k: v for k, v in parameters.items() if v is not None and v != ()}
 
     return config, parameters
+
+
+def _apply_report_template(
+    template_name: str,
+    reporter_class: str | None,
+    config: dict,
+    parameters: dict,
+    user_provided_timing: bool = False,
+) -> tuple[str | None, dict, dict]:
+    """Use a prepared report template as defaults for the reporter class, config and parameters.
+
+    Anything the user provided wins: an explicitly given reporter class is kept,
+    and top-level config/parameters keys override the template's.
+    """
+    template = get_report_template(template_name)
+    if template is None:
+        available_templates = ", ".join(t["name"] for t in list_report_templates())
+        click.secho(
+            f"Unknown report template '{template_name}'."
+            f" Available report templates: {available_templates}.",
+            **MsgStyle.ERROR,
+        )
+        raise click.Abort()
+    reporter_class = reporter_class or template.get("reporter")
+    # A field the user gives in its legacy spelling replaces the template's, which is spelled in kebab-case.
+    reporter = app.data_generators["reporter"].get(reporter_class)
+    config_aliases = getattr(
+        getattr(reporter, "_config_schema", None), "legacy_field_aliases", {}
+    )
+    parameters_aliases = getattr(
+        getattr(reporter, "_parameters_schema", None), "legacy_field_aliases", {}
+    )
+    config = {
+        **without_fields_given_in_another_spelling(
+            template.get("config") or {}, config, config_aliases
+        ),
+        **config,
+    }
+    parameters = merge_template_parameters(
+        template.get("parameters") or {},
+        parameters,
+        user_provided_timing=user_provided_timing,
+        legacy_field_aliases=parameters_aliases,
+    )
+    return reporter_class, config, parameters
+
+
+def _check_report_template_use(
+    template_name: str | None, automation_type: str, source: DataSource | None
+) -> None:
+    """Abort if --template is given to an automation that a report template cannot apply to."""
+    if template_name is not None and automation_type != "reporting":
+        click.secho(
+            "The --template option is only supported for report automations (--type reporting).",
+            **MsgStyle.ERROR,
+        )
+        raise click.Abort()
+    _reject_source_with_report_template(source, template_name)
+
+
+def _reject_source_with_report_template(
+    source: DataSource | None, template_name: str | None
+) -> None:
+    """Reject two competing sources of reporter identity and configuration."""
+    if source is not None and template_name is not None:
+        raise click.UsageError(
+            "--source cannot be combined with --template: a source already determines"
+            " the reporter and its configuration. Omit --source to use the prepared template."
+        )
+
+
+def _abort_on_unfilled_placeholders(config: dict, parameters: dict):
+    """Abort if template placeholders were left unfilled, with the message the API and the UI give for them."""
+    try:
+        refuse_unfilled_placeholders(config, parameters)
+    except ValidationError as e:
+        abort_on_invalid_definition("report definition", e)
 
 
 @fm_add_data.command("forecasts")
@@ -1654,6 +1789,18 @@ def add_forecast(  # noqa: C901
         raise click.UsageError(
             f"Invalid forecasting configuration: {e.messages}"
         ) from e
+    if forecaster is None:
+        # A forecaster-type source may store a reporter (a sum of forecasts, see `AggregatorReporter.source_type`),
+        # so refuse it in the words a forecast automation refuses it with.
+        if source is not None:
+            click.secho(_source_refusal(source, "forecaster"), **MsgStyle.ERROR)
+        else:
+            click.secho(
+                f"Forecaster `{forecaster_class}` is not available."
+                " See `flexmeasures show forecasters` for the forecasters on this server.",
+                **MsgStyle.ERROR,
+            )
+        raise click.Abort()
 
     forecaster.set_job_trigger("CLI")
 
@@ -1694,22 +1841,49 @@ def add_forecast(  # noqa: C901
                 f" across {pluralize('unique belief time', len(unique_belief_times), include_count=True)},"
                 f"{event_range}"
                 f" for sensor `{sensor_to_save}` (ID {sensor_to_save.id}),"
-                f" to be recorded under data source `{forecaster.data_source}` (ID {forecaster.data_source.id}).",
+                # The data source is named without its ID on purpose.
+                # A dry run never commits, so a source that this run had to create is rolled back on the way out,
+                # and the ID it was given belongs to nothing by the time the command returns.
+                f" to be recorded under data source `{forecaster.data_source}`.",
                 **MsgStyle.SUCCESS,
             )
             for item in pipeline_returns:
                 click.echo(item["data"])
             return
 
+    except Exception as e:
+        # Name the forecaster that failed: it need not be the built-in Train-Predict Pipeline.
+        click.echo(f"Error running {type(forecaster).__name__}: {str(e)}")
+        raise
+
+    # Saving happens outside the try above, so that a failed save is reported as itself, not as a failure to compute.
+    # A forecaster that only returns its forecasts has them saved here, as every data generator's results are,
+    # so that what is reported below is what was saved. The built-in pipeline saves as it goes, and says so.
+    save_results_not_yet_saved(pipeline_returns)
+    db.session.commit()
+
+    # Here the ID is worth naming, unlike on a dry run: this run committed, so the source is there to look up.
+    source_named = f" under data source `{forecaster.data_source}` (ID {forecaster.data_source.id})."
+    computed = (
+        f"{pluralize('forecast belief', total_beliefs, include_count=True)}"
+        f" across {pluralize('unique belief time', len(unique_belief_times), include_count=True)}"
+    )
+    # Say what was saved, which is fewer than was computed where a forecast repeats the belief right before it.
+    total_saved = sum(item["n_saved"] for item in pipeline_returns)
+    if total_saved == total_beliefs:
         click.secho(
-            f"Successfully created {pluralize('forecast belief', total_beliefs, include_count=True)}"
-            f" across {pluralize('unique belief time', len(unique_belief_times), include_count=True)}.",
+            f"Successfully created {computed},{source_named}", **MsgStyle.SUCCESS
+        )
+    elif total_saved == 0:
+        click.secho(
+            f"Computed {computed}, all of which were already on record (from an earlier run, or saved by the forecaster itself), so none were added,{source_named}",
             **MsgStyle.SUCCESS,
         )
-
-    except Exception as e:
-        click.echo(f"Error running Train-Predict Pipeline: {str(e)}")
-        raise
+    else:
+        click.secho(
+            f"Computed {computed} and saved {total_saved} of them, the rest repeating beliefs already on record,{source_named}",
+            **MsgStyle.SUCCESS,
+        )
 
 
 @fm_add_data.command("automation")
@@ -1740,18 +1914,20 @@ def add_forecast(  # noqa: C901
 @click.option(
     "--timezone",
     "timezone",
-    default=get_default_automation_timezone,
-    show_default="FLEXMEASURES_TIMEZONE",
+    default=None,
+    show_default="the asset's timezone, else FLEXMEASURES_TIMEZONE",
     type=TimezoneField(),
-    help='IANA timezone in which to interpret --cron, e.g. "UTC" or "Europe/Amsterdam". Defaults to FLEXMEASURES_TIMEZONE.',
+    help='IANA timezone in which to interpret --cron, e.g. "UTC" or "Europe/Amsterdam".'
+    " Defaults to the asset's own timezone, taken from its timezone attribute or one of its sensors,"
+    " and to FLEXMEASURES_TIMEZONE if the asset has neither.",
 )
 @click.option(
     "--type",
     "automation_type",
-    default="forecasts",
+    default="forecasting",
     show_default=True,
-    type=click.Choice(Automation.SUPPORTED_TYPES),
-    help="Type of task to automate.",
+    type=click.STRING,
+    help="Registered type of task to automate, including types provided by plugins.",
 )
 @click.option(
     "--inactive",
@@ -1760,28 +1936,89 @@ def add_forecast(  # noqa: C901
     help="Add this flag to create the automation in deactivated state.",
 )
 @click.option(
+    "--critical",
+    "critical",
+    is_flag=True,
+    help="Add this flag to mark the automation as critical to your organisation."
+    " It changes nothing about how the automation runs or how its failures are retried:"
+    " it decides whether a failed run is handed to the critical-automation-failure hooks,"
+    " where your own business logic can act on it, for instance by paging the engineer on duty.",
+)
+@click.option(
+    "--unmonitored",
+    "unmonitored",
+    is_flag=True,
+    help="Add this flag to keep the automation's failed runs out of `flexmeasures monitor automations`.",
+)
+@click.option(
+    "--max-dispatch-attempts",
+    "max_dispatch_attempts",
+    type=click.IntRange(1, MAX_DISPATCH_ATTEMPTS),
+    default=None,
+    help="How often a runner may try to queue the jobs of one scheduled run, the first try included. Defaults to 5."
+    " Forecast and schedule automations only.",
+)
+@click.option(
+    "--dispatch-retry-delay",
+    "dispatch_retry_delay",
+    type=RetryDelayField(),
+    default=None,
+    help="How long to wait before trying again to queue a run's jobs, as an ISO 8601 duration, such as PT10M."
+    " By default, the wait grows after each try, up to an hour.",
+)
+@click.option(
+    "--max-job-retries",
+    "max_job_retries",
+    type=click.IntRange(0, MAX_JOB_RETRIES),
+    default=0,
+    show_default=True,
+    help="How often a failed job of a scheduled run is queued again, until the automation's next run is due."
+    " Forecast and schedule automations only.",
+)
+@click.option(
+    "--job-retry-delay",
+    "job_retry_delay",
+    type=RetryDelayField(),
+    default=None,
+    help="How long a failed job waits before it is queued again, as an ISO 8601 duration, such as PT10M. Defaults to 1 minute.",
+)
+@click.option(
+    "--data-generator",
     "--forecaster",
-    "forecaster_class",
+    "--scheduler",
+    "--reporter",
+    "generator_class",
     default=None,
     type=click.STRING,
-    help="Forecaster class registered in flexmeasures.data.models.forecasting or in an available flexmeasures plugin."
-    " Defaults to TrainPredictPipeline. Use the command `flexmeasures show forecasters` to list all the available forecasters."
-    " Cannot be combined with --source, which already determines the forecaster.",
+    help="Class of the data generator that computes this automation's results, registered in FlexMeasures or in an available plugin."
+    " Name it by what it is, if you prefer: --forecaster, --scheduler and --reporter all set the same thing."
+    " Defaults to TrainPredictPipeline for a forecast automation. Use `flexmeasures show forecasters` to list the available forecasters."
+    " Cannot be combined with --source, which already determines the data generator.",
+)
+@click.option(
+    "--template",
+    "template_name",
+    required=False,
+    type=click.STRING,
+    help="Name of a prepared report template to use as defaults for the reporter, config and parameters"
+    " (only used for --type reporting). Any --config/--parameters files and other options override it."
+    " Cannot be combined with --source, which already determines the reporter and configuration."
+    " Use the command `flexmeasures show report-templates` to list all the available templates.",
 )
 @click.option(
     "--source",
     "source",
     required=False,
     type=DataSourceIdField(),
-    help="DataSource ID of the `Forecaster`. The forecaster class and its configuration are read from"
-    " the data source's data generator attributes, so --forecaster and --config are not needed (or allowed) with it.",
+    help="DataSource ID of the data generator. Its class and configuration are read from"
+    " the source, so --data-generator and --config cannot be combined with it.",
 )
 @click.option(
     "--config",
     "config_file",
     required=False,
     type=click.File("r"),
-    help="Path to the JSON or YAML file with the configuration of the forecaster."
+    help="Path to the JSON or YAML file with the configuration of the data generator."
     " Cannot be combined with --source, which already determines the configuration.",
 )
 @click.option(
@@ -1789,117 +2026,215 @@ def add_forecast(  # noqa: C901
     "parameters_file",
     required=False,
     type=click.File("r"),
-    help="Path to the JSON or YAML file with the forecast parameters (passed to the compute step on each run of the automation).",
+    help="Path to the JSON or YAML file with the parameters used on each run of the automation:"
+    " forecast parameters for --type forecasting, a schedule trigger message for --type scheduling,"
+    " report parameters for --type reporting, or plugin-defined parameters.",
+)
+@click.option(
+    "--start-offset",
+    "start_offset",
+    required=False,
+    help="Where the period each run covers starts, relative to the time the run was due, on the automation's own clock:"
+    " an offset chain of comma-separated Pandas offsets, plus DB (day begin) and HB (hour begin), such as 1D,DB for the next day."
+    " Describe the period with two of --start-offset, --end-offset and --duration.",
+)
+@click.option(
+    "--end-offset",
+    "end_offset",
+    required=False,
+    help="Where the period each run covers ends, as an offset chain like --start-offset takes.",
+)
+@click.option(
+    "--duration",
+    "duration",
+    required=False,
+    help="How long the period each run covers lasts, as an ISO 8601 duration, such as P1D."
+    " For a forecast or schedule automation, the period then starts at the run time, unless --start-offset or --end-offset says otherwise.",
+)
+@click.option(
+    "--depends-on",
+    "depends_on",
+    multiple=True,
+    type=AutomationIdField(),
+    help="ID of an automation whose runs each run of this one waits for: its latest run due at or before the run's own time."
+    " A run queues its jobs once the runs it waits for ended, and is skipped if one of them failed (but see --allow-failure-of)."
+    " The automation waited for may recur on another schedule."
+    " Repeat to wait for several automations.",
+)
+@click.option(
+    "--allow-failure-of",
+    "allow_failure_of",
+    multiple=True,
+    type=AutomationIdField(),
+    help="ID of an automation given with --depends-on whose failed (or missed) run should not stop this automation's run."
+    " Repeat for several.",
 )
 @add_cli_options_from_schema(
-    ForecasterParametersSchema(), hidden=True, force_optional=True
+    ForecasterParametersSchema(),
+    hidden=True,
+    force_optional=True,
+    # Every automation type describes its window with a duration, so this command declares the option itself.
+    exclude=("duration",),
 )
 @add_cli_options_from_schema(
     TrainPredictPipelineConfigSchema(), hidden=True, force_optional=True
 )
-def add_automation(
+def add_automation(  # noqa: C901
     asset: GenericAsset,
     name: str,
     cronstr: str,
     timezone: str,
     automation_type: str,
     inactive: bool = False,
-    forecaster_class: str | None = None,
+    critical: bool = False,
+    unmonitored: bool = False,
+    max_dispatch_attempts: int | None = None,
+    dispatch_retry_delay: timedelta | None = None,
+    max_job_retries: int = 0,
+    job_retry_delay: timedelta | None = None,
+    generator_class: str | None = None,
+    template_name: str | None = None,
     source: DataSource | None = None,
     config_file: TextIOBase | None = None,
     parameters_file: TextIOBase | None = None,
+    depends_on: tuple[Automation, ...] = (),
+    allow_failure_of: tuple[Automation, ...] = (),
     **kwargs,
 ):
     """
-    Add an automation: a recurring task (for now, computing forecasts) on an asset.
+    Add an automation: a recurring task on an asset.
 
     \b
-    Example
+    Examples
       flexmeasures add automation --asset 3 --name "Day-ahead PV forecasts"
         --cron "0 6 * * *" --timezone Europe/Amsterdam
         --parameters forecast-parameters.yml
+      flexmeasures add automation --asset 3 --name "Hourly schedules"
+        --cron "0 * * * *" --type scheduling --parameters trigger-message.yml
+      flexmeasures add automation --asset 3 --name "Daily self-consumption report"
+        --cron "0 1 * * *" --type reporting --template self-consumption
+        --parameters report-parameters.yml
 
-    The forecaster configuration is stored on a data source, and the forecast
-    parameters are validated and stored on the automation itself.
-    Each time the automation runs, forecasting jobs are queued
-    (see `flexmeasures jobs run-automations`).
+    For forecasts and reports, the data generator configuration is stored on a data source,
+    and the parameters are validated and stored on the automation itself.
+    For schedules, the parameters form a schedule trigger message, as accepted by the [POST] /assets/(id)/schedules/trigger API endpoint,
+    without the asset id.
+    A fixed "start", "end" or "prior" is refused for any automation, as every run would share it:
+    describe the period each run covers with two of --start-offset, --end-offset and --duration instead,
+    or leave the timing out to start at the run time, or, for a report, to cover the period since the last successful report.
+    Each time the automation runs, jobs are queued (see `flexmeasures jobs run-automations`).
 
     Alternatively, pass an existing data source (--source) to reuse the forecaster
     and configuration stored on it.
 
+    An automation that consumes what another automation produces can wait for it (--depends-on),
+    so that each of its runs queues its jobs only once the other automation's latest run due at or before that time ended.
+
     Every forecaster and pipeline option that `flexmeasures add forecast` accepts is accepted here, too,
     but is left out of the help text above to keep it focused on the automation itself;
     run `flexmeasures add forecast --help` to see them.
+    They only apply to forecast automations.
     A configuration option given on the command line overrides the same setting from --config,
     while a parameter from --parameters takes precedence over the matching command-line option.
     """
-    if forecaster_class is None:
-        forecaster_class = "TrainPredictPipeline"
+    try:
+        handler = get_automation_handler(automation_type)
+    except (ValueError, NotImplementedError) as e:
+        available = ", ".join(get_automation_types())
+        raise click.UsageError(f"{e} Available types: {available}.")
+    dependencies = assemble_automation_dependencies(depends_on, allow_failure_of)
 
-    config, parameters = _assemble_forecaster_config_and_parameters(
-        kwargs, source, config_file, parameters_file
-    )
+    # Only a forecast automation has a default generator:
+    # a report automation has to name its reporter, and the service says so, while a schedule automation resolves its own.
+    if generator_class is None and automation_type == "forecasting":
+        generator_class = "TrainPredictPipeline"
 
-    # An automation exists to record forecasts, so a dry run would render it pointless.
-    # Popping the parameter also keeps it out of the parameters stored on the automation.
-    if parameters.pop("dry-run", False):
+    _check_report_template_use(template_name, automation_type, source)
+
+    if automation_type in {"forecasting", "scheduling", "reporting"}:
+        config, parameters = _assemble_forecaster_config_and_parameters(
+            kwargs, source, config_file, parameters_file
+        )
+    else:
+        config, parameters = _assemble_plugin_automation_payload(
+            kwargs, source, generator_class, config_file, parameters_file
+        )
+
+    # An automation exists to record what it computes, so a dry run would render it pointless.
+    # Popping the parameter also keeps it out of the parameters stored on the automation,
+    # where a schedule trigger message would reject it as an unknown field.
+    if automation_type in {"forecasting", "scheduling", "reporting"} and parameters.pop(
+        "dry-run", False
+    ):
         click.secho(
-            "The dry-run option is not supported for automations, which exist to record the forecasts they compute.",
+            "The dry-run option is not supported for automations, which exist to record what they compute.",
             **MsgStyle.ERROR,
         )
         raise click.Abort()
 
-    # Validate the parameters using the forecast parameters schema (we store them serialized)
-    try:
-        deserialized_parameters = ForecasterParametersSchema().load(parameters)
-    except ValidationError as e:
-        click.secho(f"Invalid forecast parameters: {e.messages}", **MsgStyle.ERROR)
-        raise click.Abort()
-    output_sensor = deserialized_parameters.get(
-        "sensor_to_save"
-    ) or deserialized_parameters.get("sensor")
-    try:
-        validate_forecast_output_scope(asset.id, output_sensor)
-    except ValueError as exc:
-        click.secho(str(exc), **MsgStyle.ERROR)
-        raise click.Abort()
-
-    forecaster = get_data_generator(
-        source=source,
-        model=forecaster_class,
-        config=config,
-        save_config=True,
-        data_generator_type=Forecaster,
-    )
-    if forecaster is None:
-        click.secho(
-            f"Could not set up forecaster '{forecaster_class}'.", **MsgStyle.ERROR
+    if template_name is not None:
+        generator_class, config, parameters = _apply_report_template(
+            template_name, generator_class, config, parameters
         )
-        raise click.Abort()
-    generator = (
-        forecaster.data_source
-    )  # looks up or creates the data source storing the forecaster config
-    db.session.flush()
+    if automation_type == "scheduling":
+        # Only options actually given on the command line count: the forecaster and the
+        # configuration options that were left out still show up here, with their defaults.
+        forecast_options = _find_options_given_on_command_line(
+            {
+                "generator_class": "--data-generator",
+                "source": "--source",
+                "config_file": "--config",
+                "edit_config": "--edit-config",
+            },
+            TrainPredictPipelineConfigSchema(),
+        )
+        if forecast_options:
+            raise click.UsageError(
+                f"{flexmeasures_inflection.join_words_into_a_list(forecast_options)} cannot be"
+                " combined with --type scheduling: a schedule automation is not computed by a forecaster."
+            )
 
-    automation = Automation(
-        asset_id=asset.id,
-        type=automation_type,
-        name=name,
-        cronstr=cronstr,
-        timezone=timezone,
-        active=not inactive,
-        generator_id=generator.id,
-        parameters=parameters,
-    )
-    db.session.add(automation)
-    db.session.flush()
-    AssetAuditLog.add_record(
-        asset, f"Created automation '{name}' ({automation.id}) via CLI."
-    )
+    # The service validates the parameters by automation type (we store them serialized)
+    try:
+        automation, warnings = create_automation(
+            asset=asset,
+            name=name,
+            cronstr=cronstr,
+            timezone=timezone,
+            automation_type=automation_type,
+            active=not inactive,
+            critical=critical,
+            monitored=not unmonitored,
+            max_dispatch_attempts=max_dispatch_attempts,
+            dispatch_retry_delay=dispatch_retry_delay,
+            max_job_retries=max_job_retries,
+            job_retry_delay=job_retry_delay,
+            parameters=parameters,
+            generator_class=generator_class,
+            config=config,
+            source=source,
+            origin="CLI",
+            dependencies=dependencies,
+        )
+    except ValidationError as e:
+        # The messages name the part of the request at fault, which is not always the parameters.
+        abort_on_invalid_definition(f"{handler.result_noun} automation", e)
+    except RecurringAutomationFixesAMoment as e:
+        # A usage error: the automation cannot be defined this way, whatever the data says.
+        raise click.UsageError(str(e))
+    except AutomationSensorsUnknown as e:
+        click.secho(str(e), **MsgStyle.ERROR)
+        raise click.Abort()
+    except ValueError as e:
+        click.secho(str(e), **MsgStyle.ERROR)
+        raise click.Abort()
+    for warning in warnings:
+        click.secho(f"Warning: {warning}", **MsgStyle.WARN)
     db.session.commit()
     click.secho(
-        f"Successfully created {'inactive ' if inactive else ''}automation '{name}' (ID: {automation.id})"
-        f" to compute {automation_type} for asset {asset.id}, recurring per cron string '{cronstr}' in timezone '{timezone}'.",
+        f"Successfully created {'inactive ' if inactive else ''}"
+        f"{'critical ' if critical else ''}automation '{name}' (ID: {automation.id})"
+        f" for {automation_type} on asset {asset.id}, recurring per cron string '{cronstr}' in timezone '{automation.timezone}'.",
         **MsgStyle.SUCCESS,
     )
 
@@ -2074,7 +2409,9 @@ def add_schedule(  # noqa C901
 
     if as_job:
         job = create_scheduling_job(
-            asset_or_sensor=asset_or_sensor, **scheduling_kwargs
+            asset_or_sensor=asset_or_sensor,
+            trigger={"origin": "CLI"},
+            **scheduling_kwargs,
         )
         if job:
             click.secho(
@@ -2082,16 +2419,31 @@ def add_schedule(  # noqa C901
                 **MsgStyle.SUCCESS,
             )
     else:
-        make_schedule(
+        scheduling_result = make_schedule(
             asset_or_sensor=get_asset_or_sensor_ref(asset_or_sensor),
             dry_run=dry_run,
             **scheduling_kwargs,
         )
-        if not dry_run:
-            click.secho("New schedule is stored.", **MsgStyle.SUCCESS)
-        else:
+        n_computed = sum(
+            output["num-computed-beliefs"] for output in scheduling_result["outputs"]
+        )
+        n_recorded = sum(
+            output["num-recorded-beliefs"] for output in scheduling_result["outputs"]
+        )
+        if n_computed == 0:
             click.secho(
-                "The schedule above was computed but not stored (because of --dry-run).",
+                "The scheduler computed no beliefs, so no new schedule was stored.",
+                **MsgStyle.WARN,
+            )
+        else:
+            if dry_run:
+                reason = ", as this was a dry run"
+            elif n_recorded < n_computed:
+                reason = ", as the rest was already on record"
+            else:
+                reason = ""
+            click.secho(
+                f"Scheduling done: computed {n_computed}, recorded {n_recorded}{reason}.",
                 **MsgStyle.SUCCESS,
             )
 
@@ -2122,10 +2474,21 @@ def add_schedule(  # noqa C901
 @click.option(
     "--reporter",
     "reporter_class",
-    default="PandasReporter",
+    default=None,
     type=click.STRING,
-    help="Reporter class registered in flexmeasures.data.models.reporting or in an available flexmeasures plugin."
+    help="Reporter class registered in flexmeasures.data.models.reporting or in an available flexmeasures plugin"
+    " (defaults to PandasReporter, or to the template's reporter if --template is given)."
     " Use the command `flexmeasures show reporters` to list all the available reporters.",
+)
+@click.option(
+    "--template",
+    "template_name",
+    required=False,
+    type=click.STRING,
+    help="Name of a prepared report template to use as defaults for the reporter, config and parameters."
+    " Any --config/--parameters files and other options override it."
+    " Cannot be combined with --source, which already determines the reporter and configuration."
+    " Use the command `flexmeasures show report-templates` to list all the available templates.",
 )
 @click.option(
     "--start",
@@ -2198,10 +2561,11 @@ def add_schedule(  # noqa C901
     help="Add this flag to edit the parameters passed to the Reporter in your default text editor (e.g. nano).",
 )
 @click.option(
-    "--save-config",
+    "--save-config/--no-save-config",
     "save_config",
-    is_flag=True,
-    help="Add this flag to save the `config` in the attributes of the DataSource for future reference.",
+    default=True,
+    show_default=True,
+    help="Whether to save the `config` in the attributes of the DataSource, which tells reports computed under different configs apart, and lets `--source` compute one again.",
 )
 @click.option(
     "--as-job",
@@ -2210,7 +2574,8 @@ def add_schedule(  # noqa C901
     "Process it with a worker on the 'reporting' queue.",
 )
 def add_report(  # noqa: C901
-    reporter_class: str,
+    reporter_class: str | None = None,
+    template_name: str | None = None,
     source: DataSource | None = None,
     config_file: TextIOBase | None = None,
     parameters_file: TextIOBase | None = None,
@@ -2223,7 +2588,7 @@ def add_report(  # noqa: C901
     dry_run: bool = False,
     edit_config: bool = False,
     edit_parameters: bool = False,
-    save_config: bool = False,
+    save_config: bool = True,
     timezone: str | None = None,
     as_job: bool = False,
 ):
@@ -2231,6 +2596,8 @@ def add_report(  # noqa: C901
     Create a new report using the Reporter class and save the results
     to the database or export them as CSV or Excel file.
     """
+    _reject_source_with_report_template(source, template_name)
+
     if as_job and (dry_run or output_file_pattern):
         click.secho(
             "The --as-job flag cannot be combined with --dry-run or --output-file:"
@@ -2240,7 +2607,7 @@ def add_report(  # noqa: C901
         raise click.Abort()
     if as_job and not save_config:
         click.secho(
-            "Saving the reporter config to its data source (required for --as-job).",
+            "Saving the reporter config to its data source after all (required for --as-job).",
             **MsgStyle.WARN,
         )
         save_config = True
@@ -2248,18 +2615,46 @@ def add_report(  # noqa: C901
     config = dict()
 
     if config_file:
-        config = yaml.safe_load(config_file)
+        config = _load_yaml_mapping(config_file, "--config")
 
     if edit_config:
-        config = launch_editor("/tmp/config.yml")
+        config = _normalize_yaml_mapping(
+            launch_editor("/tmp/config.yml"), "--edit-config"
+        )
 
     parameters = dict()
 
     if parameters_file:
-        parameters = yaml.safe_load(parameters_file)
+        parameters = _load_yaml_mapping(parameters_file, "--parameters")
 
     if edit_parameters:
-        parameters = launch_editor("/tmp/parameters.yml")
+        parameters = _normalize_yaml_mapping(
+            launch_editor("/tmp/parameters.yml"), "--edit-parameters"
+        )
+
+    if template_name is not None:
+        reporter_class, config, parameters = _apply_report_template(
+            template_name,
+            reporter_class,
+            config,
+            parameters,
+            user_provided_timing=any(
+                timing_option is not None
+                for timing_option in (start, end, start_offset, end_offset)
+            ),
+        )
+    if reporter_class is None:
+        reporter_class = "PandasReporter"
+
+    # Offset fields in the parameters (e.g. from a template) serve as fallbacks for the CLI options
+    start_offset = (
+        start_offset if start_offset is not None else parameters.get("start-offset")
+    )
+    end_offset = end_offset if end_offset is not None else parameters.get("end-offset")
+    parameters.pop("start-offset", None)
+    parameters.pop("end-offset", None)
+
+    _abort_on_unfilled_placeholders(config, parameters)
 
     # check if sensor is not provided in the `parameters` description
     if "output" not in parameters or len(parameters["output"]) == 0:
@@ -2282,12 +2677,18 @@ def add_report(  # noqa: C901
     if start_offset is not None:
         if start is None:
             start = now
-        start = apply_offset_chain(start, start_offset)
+        try:
+            start = apply_offset_chain(start, start_offset)
+        except ValueError as e:
+            raise click.BadParameter(str(e), param_hint="--start-offset")
 
     if end_offset is not None:
         if end is None:
             end = now
-        end = apply_offset_chain(end, end_offset)
+        try:
+            end = apply_offset_chain(end, end_offset)
+        except ValueError as e:
+            raise click.BadParameter(str(e), param_hint="--end-offset")
 
     # the case of not getting --start or --start-offset
     if start is None:
@@ -2301,7 +2702,7 @@ def add_report(  # noqa: C901
         last_value_datetime = db.session.execute(
             select(func.max(TimedBelief.event_start))
             .select_from(TimedBelief)
-            .filter_by(sensor_id=output[0]["sensor"].id)
+            .filter(TimedBelief.sensor_id == output[0]["sensor"].id)
         ).scalar_one_or_none()
         # If there's data saved to the reporter sensors
         if last_value_datetime is not None:
@@ -2338,6 +2739,20 @@ def add_report(  # noqa: C901
         save_config=save_config,
         data_generator_type=Reporter,
     )
+    if reporter is None:
+        if source is not None:
+            click.secho(
+                f"No reporter can be set up from data source {source.id} ({source.description})."
+                " Pass the source of a report computed earlier, or name a reporter with --reporter instead.",
+                **MsgStyle.ERROR,
+            )
+        else:
+            click.secho(
+                f"Reporter `{reporter_class}` is not available."
+                " See `flexmeasures show reporters` for the reporters on this server.",
+                **MsgStyle.ERROR,
+            )
+        raise click.Abort()
 
     if ("start" not in parameters) and (start is not None):
         parameters["start"] = start.isoformat()
@@ -2358,31 +2773,57 @@ def add_report(  # noqa: C901
 
     click.echo("Report computation is running...")
 
-    # compute the report
-    results = reporter.compute(parameters=parameters)
-
+    results = compute_report(reporter, parameters)
+    # Say what was computed before saving any of it, so that a save that fails still leaves this on screen.
     for result in results:
-        data = result["data"]
-        sensor = result["sensor"]
-        if not data.empty:
+        if not result["data"].empty:
             click.secho(
-                f"Report computation done for sensor `{sensor}`.", **MsgStyle.SUCCESS
+                f"Report computation done for sensor `{result['sensor']}`.",
+                **MsgStyle.SUCCESS,
             )
         else:
             click.secho(
-                f"Report computation done for sensor `{sensor}`, but the report is empty.",
+                f"Report computation done for sensor `{result['sensor']}`, but the report is empty.",
                 **MsgStyle.WARN,
             )
 
-        # save the report if it's not running in dry mode
+    # Save all outputs or none, unless running in dry mode, as every data generator's results are saved.
+    saved = []
+    if not dry_run:
+        click.echo("Saving the report to the database...")
+        saved = save_generator_results(results)
+        db.session.commit()
+
+    for i, result in enumerate(results):
+        data = result["data"]
+        sensor = result["sensor"]
+
+        # The report was saved above, unless running in dry mode, so say what that save stored.
         if not dry_run:
-            click.echo(f"Saving report for sensor `{sensor}` to the database...")
-            save_to_db(data)
-            db.session.commit()
-            click.secho(
-                f"Success. The report for sensor `{sensor}` has been saved to the database.",
-                **MsgStyle.SUCCESS,
-            )
+            n_saved = saved[i]["n_rows"]
+            n_computed = saved[i]["n_computed"]
+            if n_saved and n_saved == n_computed:
+                click.secho(
+                    f"Success. Recorded {pluralize('belief', n_saved, include_count=True)} of the report for sensor `{sensor}` in the database.",
+                    **MsgStyle.SUCCESS,
+                )
+            elif n_saved:
+                click.secho(
+                    f"Success. Recorded {n_saved} of the {pluralize('belief', n_computed, include_count=True)} computed for the report for sensor `{sensor}` in the database:"
+                    " the rest was already on record or had no value.",
+                    **MsgStyle.SUCCESS,
+                )
+            elif count_persistable_values(data):
+                click.secho(
+                    f"The report for sensor `{sensor}` repeats beliefs already on record, so nothing new was recorded (computed {n_computed}, recorded 0).",
+                    **MsgStyle.SUCCESS,
+                )
+            else:
+                click.secho(
+                    f"Nothing was recorded for sensor `{sensor}`, as the report holds no values to record (computed {n_computed}, recorded 0)."
+                    " This can happen when its inputs do not align on source and belief time.",
+                    **MsgStyle.WARN,
+                )
         else:
             click.echo(
                 f"Not saving report for sensor `{sensor}` to the database  (because of --dry-run), but this is what I computed:\n{data}"
@@ -2651,6 +3092,7 @@ def add_toy_account(kind: str, name: str, client_version: str | None, shell_vars
                 flex_model={
                     "power-capacity": "500 kVA",
                     "roundtrip-efficiency": "90%",
+                    "soc-min": "0 kWh",
                     "soc-max": "450 kWh",
                 },
             )
@@ -2780,15 +3222,17 @@ def add_toy_account(kind: str, name: str, client_version: str | None, shell_vars
                 **MsgStyle.SUCCESS,
             )
 
-            start_year = server_now().replace(
-                month=1, day=1, hour=0, minute=0, second=0, microsecond=0
+            local_timezone = pytz.timezone(grid_connection_capacity.timezone)
+            tomorrow = server_now().astimezone(local_timezone).date() + timedelta(
+                days=1
             )
+            start_year = local_timezone.localize(datetime(tomorrow.year, 1, 1))
 
             belief = TimedBelief(
                 event_start=start_year,
                 belief_time=server_now(),
                 event_value=500,
-                source=db.session.get(DataSource, 1),
+                source=get_or_create_source(user),
                 sensor=grid_connection_capacity,
             )
 
@@ -2823,6 +3267,9 @@ def add_toy_account(kind: str, name: str, client_version: str | None, shell_vars
                     f"The sensor storing the loss is {loss_sensor} (ID: {loss_sensor.id}).",
                     **MsgStyle.SUCCESS,
                 )
+                shell_var_output[f"FM_TOY_PROCESS_{name.upper()}_COST_SENSOR_ID"] = (
+                    loss_sensor.id
+                )
 
             reporter = ProfitOrLossReporter(
                 consumption_price_sensor=day_ahead_sensor,
@@ -2835,6 +3282,7 @@ def add_toy_account(kind: str, name: str, client_version: str | None, shell_vars
                 f"Reporter `ProfitOrLossReporter` saved with the day ahead price sensor in the `DataSource` (id={ds.id})",
                 **MsgStyle.SUCCESS,
             )
+            shell_var_output["FM_TOY_PROFIT_OR_LOSS_REPORTER_SOURCE_ID"] = ds.id
 
     if shell_vars:
         for variable_name, variable_value in shell_var_output.items():
@@ -2870,3 +3318,48 @@ def parse_source(source):
     else:
         _source = get_or_create_source(source, source_type="CLI script")
     return _source
+
+
+def _assemble_plugin_automation_payload(
+    kwargs, source, generator_class, config_file, parameters_file
+):
+    """Load plugin payloads without the hidden forecasting option defaults."""
+    # Custom handlers validate their own schemas, so forecast defaults must not enter their payloads.
+    config = _load_yaml_mapping(config_file, "--config") if config_file else {}
+    parameters = (
+        _load_yaml_mapping(parameters_file, "--parameters") if parameters_file else {}
+    )
+    # A plugin type decides for itself when its runs compute, so the window options would go nowhere.
+    # Say so, rather than accept an automation that quietly ignores the timing it was given.
+    window_options = {
+        "--start-offset": kwargs.get("start_offset"),
+        "--end-offset": kwargs.get("end_offset"),
+        "--duration": kwargs.get("duration"),
+    }
+    given_window_options = [
+        option for option, value in window_options.items() if value is not None
+    ]
+    if given_window_options:
+        raise click.UsageError(
+            f"{flexmeasures_inflection.join_words_into_a_list(given_window_options)} cannot be used with"
+            " a plugin automation type: such a type says for itself which period each of its runs covers."
+        )
+    supplied_forecast_options = [
+        option
+        for option in _find_options_given_on_command_line(
+            {}, TrainPredictPipelineConfigSchema()
+        )
+        + _find_options_given_on_command_line({}, ForecasterParametersSchema())
+        if option not in window_options
+    ]
+    if supplied_forecast_options:
+        raise click.UsageError(
+            "Forecast-specific options cannot be used with plugin automation types. "
+            "Pass the plugin configuration and parameters with --config and --parameters."
+        )
+    if source is not None and (generator_class is not None or config_file is not None):
+        raise click.UsageError(
+            "--source cannot be combined with --data-generator or --config. "
+            "The source already determines the generator and its configuration."
+        )
+    return config, parameters

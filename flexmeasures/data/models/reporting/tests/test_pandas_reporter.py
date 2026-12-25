@@ -247,69 +247,47 @@ def test_pandas_reporter_unit_conversion(app, setup_dummy_data):
     ).all()
 
 
-@pytest.mark.parametrize("shortcut", [True, False])
-def test_pandas_reporter_valid_range(app, setup_dummy_data, shortcut):
+def test_pandas_reporter_valid_range(app, setup_dummy_data):
     """
     Check that we can select a valid range of values, where values outside the range are dropped.
 
-    If shortcut=True, we test a shorter approach (fewer transformations) using pd.eval.
+    A shorter approach with pd.eval is no longer possible: reporter configs may not evaluate expressions.
     """
     s1, s2, s3, s4, report_sensor, daily_report_sensor = setup_dummy_data
 
     range = [3, 7]
 
-    if shortcut:
-        transformations = [
-            {
-                "df_input": "any values",
-                "method": "eval",
-                "args": [f"event_value > {range[0]} & event_value < {range[1]}"],
-                "df_output": "mask",
-            },
-            {
-                "df_input": "any values",
-                "method": "where",
-                "args": ["@mask"],
-                "df_output": "ranged values",
-            },
-            {
-                # "df_input": "ranged values",  # redundant: defaults to previous df_output
-                "method": "dropna",
-                # "df_output": "ranged values",  # redundant: defaults to current df_input
-            },
-        ]
-    else:
-        transformations = [
-            {
-                "df_input": "any values",
-                "method": "gt",
-                "args": [range[0]],
-                "df_output": "gt_value",
-            },
-            {
-                "df_input": "any values",
-                "method": "lt",
-                "args": [range[1]],
-                "df_output": "lt_value",
-            },
-            {
-                "df_input": "any values",
-                "method": "where",
-                "args": ["@gt_value"],
-                "df_output": "ranged values",
-            },
-            {
-                # "df_input": "ranged values",  # redundant: defaults to previous df_output
-                "method": "where",
-                "args": ["@lt_value"],
-                # "df_output": "ranged values",  # redundant: defaults to current df_input
-            },
-            {
-                # "df_input": "ranged values",  # redundant: defaults to previous df_output
-                "method": "dropna",
-                # "df_output": "ranged values",  # redundant: defaults to current df_input
-            },
-        ]
+    transformations = [
+        {
+            "df_input": "any values",
+            "method": "gt",
+            "args": [range[0]],
+            "df_output": "gt_value",
+        },
+        {
+            "df_input": "any values",
+            "method": "lt",
+            "args": [range[1]],
+            "df_output": "lt_value",
+        },
+        {
+            "df_input": "any values",
+            "method": "where",
+            "args": ["@gt_value"],
+            "df_output": "ranged values",
+        },
+        {
+            # "df_input": "ranged values",  # redundant: defaults to previous df_output
+            "method": "where",
+            "args": ["@lt_value"],
+            # "df_output": "ranged values",  # redundant: defaults to current df_input
+        },
+        {
+            # "df_input": "ranged values",  # redundant: defaults to previous df_output
+            "method": "dropna",
+            # "df_output": "ranged values",  # redundant: defaults to current df_input
+        },
+    ]
 
     reporter_config = dict(
         required_input=[
@@ -346,3 +324,266 @@ def test_pandas_reporter_valid_range(app, setup_dummy_data, shortcut):
     # Check that all values are now inside the range
     assert (result.event_value.values > range[0]).all()
     assert (result.event_value.values < range[1]).all()
+
+
+def _copy_reporter_with_droplevels() -> PandasReporter:
+    return PandasReporter(
+        config=dict(
+            required_input=[{"name": "sensor_3"}],
+            required_output=[{"name": "sensor_3_copy"}],
+            transformations=[
+                {"df_input": "sensor_3", "method": "copy", "df_output": "sensor_3_copy"}
+            ],
+            droplevels=True,
+        )
+    )
+
+
+def test_pandas_reporter_droplevels_with_several_sources(app, setup_dummy_data):
+    """Check that dropping levels keeps one belief per event where several sources report it.
+
+    On 2023-04-24, sensor 3 moves from source 1 to source 2 at noon,
+    and both sources report the noon event.
+    Such an overlap happens when a job reporting on a rolling window gets a new data source.
+    """
+    s1, s2, s3, s4, report_sensor, daily_report_sensor = setup_dummy_data
+
+    start = datetime(2023, 4, 24, tzinfo=utc)
+    end = datetime(2023, 4, 25, tzinfo=utc)
+    noon = datetime(2023, 4, 24, 12, tzinfo=utc)
+
+    # Both sources believe the noon event at the same time, so the highest source id wins.
+    noon_beliefs = s3.search_beliefs(
+        event_starts_after=noon, event_ends_before=noon + timedelta(hours=1)
+    )
+    assert noon_beliefs.lineage.number_of_sources == 2
+    expected_noon_value = noon_beliefs.xs(
+        max(noon_beliefs.sources, key=lambda source: source.id), level="source"
+    ).event_value.iloc[0]
+
+    report = _copy_reporter_with_droplevels().compute(
+        start=start,
+        end=end,
+        input=[dict(name="sensor_3", sensor=s3)],
+        output=[dict(name="sensor_3_copy", sensor=report_sensor)],
+    )
+    result = report[0]["data"]
+
+    assert len(result) == 24
+    assert result.event_starts.is_unique
+    assert (
+        result.xs(noon, level="event_start").event_value.iloc[0] == expected_noon_value
+    )
+
+
+def test_pandas_reporter_droplevels_respects_input_override(app, setup_dummy_data):
+    """Check that an input can still ask for all beliefs, and then trips the check on unique events."""
+    s1, s2, s3, s4, report_sensor, daily_report_sensor = setup_dummy_data
+
+    with pytest.raises(AssertionError, match="more than one row per event"):
+        _copy_reporter_with_droplevels().compute(
+            start=datetime(2023, 4, 24, tzinfo=utc),
+            end=datetime(2023, 4, 25, tzinfo=utc),
+            input=[
+                dict(
+                    name="sensor_3",
+                    sensor=s3,
+                    one_deterministic_belief_per_event=False,
+                )
+            ],
+            output=[dict(name="sensor_3_copy", sensor=report_sensor)],
+        )
+
+
+def _compute_with_steps(sensor, report_sensor, steps: list[dict]):
+    reporter = PandasReporter(
+        config=dict(
+            required_input=[{"name": "sensor_1"}],
+            required_output=[{"name": "sensor_1"}],
+            transformations=steps,
+        )
+    )
+    return reporter.compute(
+        start=datetime(2023, 4, 10, tzinfo=utc),
+        end=datetime(2023, 4, 10, 10, tzinfo=utc),
+        input=[dict(name="sensor_1", sensor=sensor)],
+        output=[dict(name="sensor_1", sensor=report_sensor)],
+    )
+
+
+def test_pandas_reporter_reads_sensor_attributes(app, db, setup_dummy_data):
+    """As in PR #1669: the sensor property and the get_attribute pseudo-method read a sensor's attribute."""
+    s1, s2, s3, s4, report_sensor, daily_report_sensor = setup_dummy_data
+    s1.attributes = {**s1.attributes, "capacity_in_mw": 2}
+    db.session.flush()
+
+    report = _compute_with_steps(
+        s1,
+        report_sensor,
+        [
+            dict(df_input="sensor_1", df_output="the_sensor", property="sensor"),
+            dict(
+                df_input="the_sensor",
+                df_output="capacity",
+                method="get_attribute",
+                args=["capacity_in_mw"],
+            ),
+            dict(
+                df_input="sensor_1",
+                df_output="sensor_1",
+                method="clip",
+                kwargs=dict(upper="@capacity"),
+            ),
+        ],
+    )
+    assert report[0]["data"]["event_value"].max() <= 2
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        # A sensor (an ORM object) as an argument to a pandas method
+        [
+            dict(df_input="sensor_1", df_output="the_sensor", property="sensor"),
+            dict(
+                df_input="sensor_1",
+                df_output="filled",
+                method="fillna",
+                args=["@the_sensor"],
+            ),
+        ],
+        # A pandas method on something that is not a pandas object (here a string attribute)
+        [
+            dict(df_input="sensor_1", df_output="the_sensor", property="sensor"),
+            dict(
+                df_input="the_sensor",
+                df_output="text",
+                method="get_attribute",
+                args=["some_text"],
+            ),
+            dict(
+                df_input="text",
+                df_output="changed_text",
+                method="replace",
+                args=["secret", "public"],
+            ),
+        ],
+        # The asset property on a pandas object
+        [dict(df_input="sensor_1", df_output="the_asset", property="generic_asset")],
+    ],
+)
+def test_pandas_reporter_refuses_steps_on_other_objects(
+    app, db, setup_dummy_data, steps
+):
+    """Transformations may only work on pandas objects (and read attributes of the sensor and its asset)."""
+    s1, s2, s3, s4, report_sensor, daily_report_sensor = setup_dummy_data
+    s1.attributes = {**s1.attributes, "some_text": "secret"}
+    db.session.flush()
+
+    with pytest.raises(ValueError, match="A transformation cannot"):
+        _compute_with_steps(s1, report_sensor, steps)
+
+
+@pytest.mark.parametrize(
+    "method, function_names",
+    [
+        ("transform", "abs"),
+        ("transform", ["abs"]),
+        ("apply", "abs"),
+        ("transform", {"event_value": "abs"}),
+    ],
+)
+def test_pandas_reporter_calls_listed_methods_by_name(
+    app, db, setup_dummy_data, method, function_names
+):
+    """apply, agg, aggregate and transform run when they name allowed methods."""
+    s1, s2, s3, s4, report_sensor, daily_report_sensor = setup_dummy_data
+
+    report = _compute_with_steps(
+        s1,
+        report_sensor,
+        [
+            dict(
+                df_input="sensor_1",
+                df_output="negated",
+                method="mul",
+                args=[-1],
+            ),
+            dict(
+                df_input="negated",
+                df_output="sensor_1",
+                method=method,
+                args=[function_names],
+            ),
+        ],
+    )
+    values = report[0]["data"].to_numpy()
+    assert values.size > 0
+    assert (values >= 0).all()
+
+
+# This test passes a method keyword on purpose, which pandas 3.1 deprecates for reindex_like
+@pytest.mark.filterwarnings("ignore:the 'method' keyword is deprecated")
+def test_pandas_reporter_costs_energy_at_a_coarser_price(app, db, setup_dummy_data):
+    """A 2-hourly price, forward-filled with reindex_like onto hourly energy values, gives an hourly cost.
+
+    Each hour of the 2-hour price block costs that block's price, which is what forward-filling a price means.
+    Runs reindex_like with a method keyword through compute, so through the run-time check as well as the schema.
+    """
+    s1, s2, s3, s4, report_sensor, daily_report_sensor = setup_dummy_data
+
+    def event_values(name: str) -> list[dict]:
+        """Keep the beliefs of source 1 only, indexed by event_start."""
+        return [
+            dict(
+                df_input=name,
+                df_output=name,
+                method="xs",
+                args=["@source_1"],
+                kwargs={"level": "source"},
+            ),
+            dict(
+                df_input=name,
+                df_output=name,
+                method="droplevel",
+                args=[["belief_time", "cumulative_probability"]],
+            ),
+            dict(df_input=name, df_output=name, method="sum", kwargs={"axis": 1}),
+        ]
+
+    reporter = PandasReporter(
+        config=dict(
+            required_input=[{"name": "price"}, {"name": "energy"}],
+            required_output=[{"name": "cost"}],
+            transformations=[
+                *event_values("price"),
+                *event_values("energy"),
+                # an hourly price made 2-hourly: the average price of each 2-hour block
+                dict(
+                    df_input="price", df_output="price", method="resample", args=["2h"]
+                ),
+                dict(df_input="price", df_output="price", method="mean"),
+                dict(
+                    df_input="price",
+                    df_output="price",
+                    method="reindex_like",
+                    args=["@energy"],
+                    kwargs={"method": "ffill"},
+                ),
+                dict(
+                    df_input="price", df_output="cost", method="mul", args=["@energy"]
+                ),
+            ],
+        )
+    )
+    report = reporter.compute(
+        start=datetime(2023, 4, 10, tzinfo=utc),
+        end=datetime(2023, 4, 10, 10, tzinfo=utc),
+        input=[dict(name="price", sensor=s1), dict(name="energy", sensor=s2)],
+        output=[dict(name="cost", sensor=report_sensor)],
+    )
+    cost = report[0]["data"].values.ravel()
+
+    # Source 1 has the value t at hour t (t = 0 ... 9) on both sensors, so the price of the block
+    # starting at hour 2k is 2k + 0.5, and the cost at hour t is that price times t.
+    assert list(cost) == [(t // 2 * 2 + 0.5) * t for t in range(10)]

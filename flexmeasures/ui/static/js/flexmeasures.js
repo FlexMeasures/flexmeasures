@@ -2,7 +2,6 @@ $(document).ready(function () {
     ready();
 });
 
-
 $(window).resize(function () {
     $('body').css('padding-top', $("#navbar-fixed-top").height());
     $('.floatThead-container').css('top', $("#navbar-container").height() - $('#topnavbar').height());
@@ -18,6 +17,22 @@ $(window).scroll(function () {
 var offshoreOrdered = false;
 var batteryOrdered = false;
 
+
+/**
+ * Escape text for use in HTML, as element content or as a quoted attribute value.
+ *
+ * For the inline scripts of pages that build table cells as HTML (DataTables inserts cell data as HTML):
+ * names, emails and other strings users typed must go through this.
+ * Modules can import the same function from ui-utils.js.
+ */
+function escapeHtml(value) {
+    return String(value ?? "")
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;")
+        .replaceAll("'", "&#39;");
+}
 
 function showMsg(msg) {
     $("#msgModal .modal-content").html(msg);
@@ -63,14 +78,57 @@ function clickableTable(element, urlColumn) {
 
 
 function handleClick(event, url) {
-    // ignore clicks on <a href>, <button> or <input> elements
-    if (['a', 'button', 'input'].includes(event.target.tagName.toLowerCase())) {
+    // ignore clicks on (or inside) links, buttons and form controls, which act on their own
+    if (event.target.closest('a, button, input, select, label')) {
         return
     } else if (event.ctrlKey) {
         window.open(url, "_blank");
     } else {
         window.open(url, "_self");
     }
+}
+
+
+/**
+ * Set the defaults of every DataTables table, and give each the table look (see .fm-table in flexmeasures.css).
+ * base.html calls this right after loading DataTables, so tables a page builds before this script's ready() get them too.
+ */
+function setDataTablesDefaults() {
+    $.extend(true, $.fn.dataTable.defaults, {
+        "conditionalPaging": {
+            style: 'fade',
+            speed: 2000,
+        },
+        "searching": true,
+        "ordering": true,
+        "info": true,
+        "order": [],
+        "lengthMenu": [[5, 10, 25, 50, 100, -1], [5, 10, 25, 50, 100, "All"]],
+        "pageLength": 10,  // initial page length
+        // The search box above the table, then the table, then a footer with the page length, the record range and the pages,
+        // as in the listings of organisations, assets and users (see listing-table.js).
+        "dom": '<"fm-table-toolbar"f>rt<"fm-listing-footer"<"fm-listing-length"l><"fm-listing-info"i><"fm-listing-pages"p>>',
+        "language": {
+            "lengthMenu": "Rows per page _MENU_",
+            "search": "",
+            "searchPlaceholder": "Search",
+            "info": "_START_–_END_ of _TOTAL_",
+            "infoFiltered": "(of _MAX_)",
+            "infoEmpty": "",
+            "zeroRecords": "Nothing matches your search",
+            "emptyTable": "Nothing to show yet",
+            "paginate": {"previous": "‹", "next": "›"},
+        },
+        "columnDefs": [{
+            "targets": 'no-sort',
+            "orderable": false,
+        }],
+        "stateSave": true,
+    });
+    // Every DataTables table gets the table look (see .fm-table in flexmeasures.css), also those built later on.
+    $(document).on('preInit.dt', function (event, settings) {
+        $(settings.nTable).addClass('fm-table');
+    });
 }
 
 
@@ -93,32 +151,8 @@ function ready() {
         }
     );
 
-    // Table pagination
+    // Table pagination (the defaults are set by setDataTablesDefaults, once DataTables has loaded)
 
-    $.extend(true, $.fn.dataTable.defaults, {
-        "conditionalPaging": {
-            style: 'fade',
-            speed: 2000,
-        },
-        "searching": true,
-        "ordering": true,
-        "info": true,
-        "order": [],
-        "lengthMenu": [[5, 10, 25, 50, 100, -1], [5, 10, 25, 50, 100, "All"]],
-        "pageLength": 10,  // initial page length
-        "oLanguage": {
-            "sLengthMenu": "Show _MENU_ records",
-            "sSearch": "Filter records:",
-            "sInfo": "Showing _START_ to _END_ out of _TOTAL_ records",
-            "sInfoFiltered": "(filtered from _MAX_ total records)",
-            "sInfoEmpty": "No records to show",
-        },
-        "columnDefs": [{
-            "targets": 'no-sort',
-            "orderable": false,
-        }],
-        "stateSave": true,
-    });
     // just searching and ordering, no paging
     $('.paginate-without-paging').DataTable({
         "paging": false,
@@ -149,7 +183,8 @@ function ready() {
     // pointer events over the real (DataTables-bound) header cells, making
     // sort clicks fail silently. DataTables tables get the "dataTable" class
     // synchronously on init, and their own scripts run before this one.
-    $('table').not('.dataTable').floatThead({
+    // Nor tables with the table look, whose headers it styles; these tables are short.
+    $('table').not('.dataTable').not('.fm-table').floatThead({
         position: 'absolute',
         top: $('#topnavbar').height(),
         scrollContainer: true
@@ -332,14 +367,17 @@ function getHumanFriendlyDateString(iso8601_date_string) {
 }
 
 /** Given an ISO 8601 date string, render a human-friendly description
- *  of how long ago it was, if recent.
+ *  of how far off it is, if it is near.
  *
  *  Examples:
  *  - "just now"
  *  - "10 seconds ago"
  *  - "20 minutes ago"
+ *  - "in 6 minutes"
+ *  - "tomorrow"
  * 
- * If longer ago than 24 hours, let getHumanFriendlyDateString take over.
+ * If further off than 7 days, let getHumanFriendlyDateString take over,
+ * or use options.fallback, for a caller that knows a better absolute rendering than the viewer's own clock.
  */
 function getHumanFriendlyDeltaOrTimeStr(iso8601_date_string, options = {}) {
     const dateOnlyForOlder = options.dateOnlyForOlder === true;
@@ -351,7 +389,8 @@ function getHumanFriendlyDeltaOrTimeStr(iso8601_date_string, options = {}) {
 
   // Determine if the date is in the future or past (negative means future and positive means past)
   const isFuture = deltaMilliseconds < 0;
-  let suffix = isFuture ? " from now" : " ago"; // Use " from now" for future, " ago" for past
+  // A future moment reads as "in 6 minutes", the way people say it, while a past one keeps the "6 minutes ago" form.
+  const relative = (amount, unit) => isFuture ? `in ${amount} ${unit}` : `${amount} ${unit} ago`;
 
   // Use the absolute value for all time unit calculations
   const absDeltaMilliseconds = Math.abs(deltaMilliseconds);
@@ -366,18 +405,18 @@ function getHumanFriendlyDeltaOrTimeStr(iso8601_date_string, options = {}) {
   if (deltaSeconds < 5) {
     return "just now";
   } else if (deltaSeconds < 60) {
-    return deltaSeconds + " seconds" + suffix;
+    return relative(deltaSeconds, "seconds");
   } else if (deltaMinutes === 1) {
-    return "1 minute" + suffix;
+    return relative(1, "minute");
   } else if (deltaMinutes < 60) {
-    return deltaMinutes + " minutes" + suffix;
+    return relative(deltaMinutes, "minutes");
   }
 
   // --- Logic for Hours ---
   else if (deltaHours === 1) {
-    return "1 hour" + suffix;
+    return relative(1, "hour");
   } else if (deltaHours < 24) {
-    return deltaHours + " hours" + suffix;
+    return relative(deltaHours, "hours");
   }
 
   // --- Logic for Days (24+ hours) ---
@@ -402,6 +441,11 @@ function getHumanFriendlyDeltaOrTimeStr(iso8601_date_string, options = {}) {
 
   // 3. Fallback: Too far in the past or future
   else {
+        // A caller whose moment belongs to another clock than the viewer's can render it itself.
+        if (options.fallback !== undefined) {
+            return options.fallback;
+        }
+
         // For table views, optionally hide time for older moments.
         if (dateOnlyForOlder) {
             return shortDateFormatter.format(date);
@@ -550,7 +594,7 @@ function showSourceDetails(sourceId) {
     .then(source => {
         title.textContent = `Data source ${source.id}: ${source.description}`;
         const table = document.createElement('table');
-        table.className = 'table table-striped';
+        table.className = 'table fm-table';
         Object.entries(source).forEach(([field, value]) => {
             const row = document.createElement('tr');
             const fieldCell = document.createElement('th');

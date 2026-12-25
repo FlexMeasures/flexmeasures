@@ -3,42 +3,39 @@ from __future__ import annotations
 import inspect
 from functools import lru_cache
 
+from typing import TYPE_CHECKING
+
 from flask import current_app
 import pandas as pd
 import numpy as np
-from pyomo.core import (
-    ConcreteModel,
-    Var,
-    RangeSet,
-    Set,
-    Param,
-    Reals,
-    NonNegativeReals,
-    NonPositiveReals,
-    Binary,
-    Constraint,
-    Objective,
-    minimize,
-)
-from pyomo.environ import UnknownSolver  # noqa F401
-from pyomo.environ import value
-from pyomo.opt import SolverFactory, SolverResults
 
 from flexmeasures.data.models.planning import (
     Commitment,
     FlowCommitment,
     StockCommitment,
 )
+from flexmeasures.data.models.planning.exceptions import SolverTimeLimitException
+from flexmeasures.data.models.planning.utils import (
+    solver_output_kept_off_our_log_handlers,
+)
 from flexmeasures.data.models.planning.scheduling_problem import (  # noqa F401
     aggregate_commodity_costs,
     aggregate_subcommitment_costs,
     convert_commitments_to_subcommitments,
+    deviation_price,
     loss_coefficients,
     planned_power_per_device,
     prepare_scheduling_problem,
+    solve_under_commitment_big_ms,
     solver_options,
     validate_highs_options,
 )
+
+if TYPE_CHECKING:
+    # Only named in annotations, which are strings under "from __future__ import annotations",
+    # so importing them here keeps pyomo off the import path at runtime.
+    from pyomo.core import ConcreteModel
+    from pyomo.opt import SolverResults
 
 infinity = float("inf")
 
@@ -156,6 +153,7 @@ def device_scheduler(  # noqa C901
                                     derivative down efficiency: conversion efficiency of flow out of a device (flow out : stock decrease)
                                     derivative up efficiency: conversion efficiency of flow into a device (stock increase : flow in)
                                     stock delta: predefined stock delta to apply to the storage device. Positive values cause an increase and negative values a decrease
+                                    stock delta breach price: price per MWh for leaving part of the stock delta unapplied (see below)
     :param ems_constraints:     EMS constraints are on an EMS level. Handled constraints (listed by column name):
                                     derivative max: maximum flow
                                     derivative min: minimum flow
@@ -199,13 +197,19 @@ def device_scheduler(  # noqa C901
                                 To add storage to a node, include a storage device in the group:
                                 its flow absorbs the imbalance, and its stock is bounded by its own device constraints.
 
+    Stock delta slack:          A device with a "stock delta breach price" may leave part of its stock delta unapplied, at that price per MWh left out.
+                                The slack moves the stock delta towards zero, but never past it,
+                                so it can leave forecast usage unserved or forecast gain unabsorbed, but it can never create energy.
+                                This keeps a stock delta that outruns what the device can deliver from making the problem infeasible.
+                                The slack per device and time step is returned in ``model.stock_delta_slack``, in the units of the stock delta.
+
     Potentially deprecated arguments:
-        commitment_quantities: amounts of flow specified in commitments (both previously ordered and newly requested)
-            - e.g. in MW or boxes/h
-        commitment_downwards_deviation_price: penalty for downwards deviations of the flow
-            - e.g. in EUR/MW or EUR/(boxes/h)
-            - either a single value (same value for each flow value) or a Series (different value for each flow value)
-        commitment_upwards_deviation_price: penalty for upwards deviations of the flow
+    - commitment_quantities: amounts of flow specified in commitments (both previously ordered and newly requested)
+      - e.g. in MW or boxes/h
+    - commitment_downwards_deviation_price: penalty for downwards deviations of the flow
+      - e.g. in EUR/MW or EUR/(boxes/h)
+      - either a single value (same value for each flow value) or a Series (different value for each flow value)
+    - commitment_upwards_deviation_price: penalty for upwards deviations of the flow
 
     Separate costs for each commitment are stored in a dictionary under `model.commitment_costs` (indexed by commitment).
 
@@ -229,6 +233,24 @@ def device_scheduler(  # noqa C901
         )
 
         return device_scheduler_highspy(**highspy_arguments)
+
+    # Imported here rather than at module level to reduce module import time and because it is only needed once a schedule is actually built with this backend.
+    from pyomo.core import (
+        ConcreteModel,
+        Var,
+        RangeSet,
+        Set,
+        Param,
+        Reals,
+        NonNegativeReals,
+        NonPositiveReals,
+        Binary,
+        Constraint,
+        Objective,
+        minimize,
+    )
+    from pyomo.environ import value
+    from pyomo.opt import SolverFactory, SolverResults
 
     model = ConcreteModel()
 
@@ -263,11 +285,13 @@ def device_scheduler(  # noqa C901
     commitment_mapping = problem.commitment_mapping
     device_group_lookup = problem.device_group_lookup
     convex_cost_curve = problem.convex_cost_curve
-    Md, Mc = problem.Md, problem.Mc
+    merged_constituents = problem.merged_constituents
+    Md = problem.Md
     band_lookup = problem.band_lookup
     _initial_stock_of = problem.initial_stock_of
     coupling_device_specs = problem.coupling_device_specs
     balance_group_specs = problem.balance_group_specs
+    stock_delta_slack_specs = problem.stock_delta_slack_specs
 
     # Add indices for devices (d), datetimes (j) and commitments (c)
     model.d = RangeSet(0, len(device_constraints) - 1, doc="Set of devices")
@@ -296,20 +320,10 @@ def device_scheduler(  # noqa C901
 
     # Add parameters
     def price_down_select(m, c):
-        if "downwards deviation price" not in commitments[c].columns:
-            return 0
-        price = commitments[c]["downwards deviation price"].iloc[0]
-        if np.isnan(price):
-            return 0
-        return price
+        return deviation_price(commitments[c], "downwards deviation price")
 
     def price_up_select(m, c):
-        if "upwards deviation price" not in commitments[c].columns:
-            return 0
-        price = commitments[c]["upwards deviation price"].iloc[0]
-        if np.isnan(price):
-            return 0
-        return price
+        return deviation_price(commitments[c], "upwards deviation price")
 
     def commitment_quantity_select(m, c, j):
         quantity = commitments[c][commitments[c]["j"] == j]["quantity"].values[0]
@@ -471,6 +485,12 @@ def device_scheduler(  # noqa C901
     )
     model.stock_delta = Param(model.d, model.j, initialize=device_stock_delta)
 
+    # Devices whose stock delta may be left partly unapplied, at a price (see the docstring).
+    model.sd = Set(
+        initialize=sorted(stock_delta_slack_specs),
+        doc="Set of devices with a stock delta slack",
+    )
+
     # Add variables
     model.ems_power = Var(model.d, model.j, domain=Reals, initialize=0)
     model.device_power_down = Var(
@@ -499,12 +519,21 @@ def device_scheduler(  # noqa C901
     )
     model.commitment_sign = Var(model.c, domain=Binary, initialize=0)
 
+    def stock_delta_slack_bounds(m, d, j):
+        spec = stock_delta_slack_specs[d]
+        return spec.lower[j], spec.upper[j]
+
+    model.stock_delta_slack = Var(
+        model.sd, model.j, domain=Reals, bounds=stock_delta_slack_bounds, initialize=0
+    )
+
     def _stock_change_at(m, g, j):
         """Stock change of stock group g during time step j (before losses)."""
         return sum(
             m.device_power_down[dev, j] / m.device_derivative_down_efficiency[dev, j]
             + m.device_power_up[dev, j] * m.device_derivative_up_efficiency[dev, j]
             + m.stock_delta[dev, j]
+            + (m.stock_delta_slack[dev, j] if dev in stock_delta_slack_specs else 0)
             for dev in group_to_devices[g]
         )
 
@@ -592,11 +621,16 @@ def device_scheduler(  # noqa C901
 
     def commitment_up_derivative_sign(m, c):
         """Up deviation active only if sign points up."""
-        return m.commitment_upwards_deviation[c] <= Mc * m.commitment_sign[c]
+        return (
+            m.commitment_upwards_deviation[c]
+            <= m.commitment_big_m[c] * m.commitment_sign[c]
+        )
 
     def commitment_down_derivative_sign(m, c):
         """Down deviation active only if sign points down."""
-        return -m.commitment_downwards_deviation[c] <= Mc * (1 - m.commitment_sign[c])
+        return -m.commitment_downwards_deviation[c] <= m.commitment_big_m[c] * (
+            1 - m.commitment_sign[c]
+        )
 
     def ems_flow_commitment_equalities(m, c, j):
         """Couple EMS flow commitments to device flows, optionally filtered by commodity."""
@@ -664,6 +698,11 @@ def device_scheduler(  # noqa C901
     )
     model.ems_power_bounds = Constraint(model.eg, model.j, rule=ems_derivative_bounds)
     if not convex_cost_curve:
+        # Mc, per commitment: derived from the model's own bounds (see SchedulingProblem.Mc).
+        # Mutable, so that the model can be solved again under the loose Mc (see solve_under_commitment_big_ms).
+        model.commitment_big_m = Param(
+            model.c, initialize=dict(enumerate(problem.Mc.tolist())), mutable=True
+        )
         model.commitment_up_derivative_sign_con = Constraint(
             model.c, rule=commitment_up_derivative_sign
         )
@@ -783,6 +822,9 @@ def device_scheduler(  # noqa C901
         }
         for c in m.c:
             costs += m.commitment_costs[c]
+        for d in m.sd:
+            cost = stock_delta_slack_specs[d].cost
+            costs += sum(cost[j] * m.stock_delta_slack[d, j] for j in m.j)
         return costs
 
     model.costs = Objective(rule=cost_function, sense=minimize)
@@ -805,12 +847,37 @@ def device_scheduler(  # noqa C901
     for option_name, option_value in solver_options(solver_name).items():
         solver.options[option_name] = option_value
 
-    # load_solutions=False to avoid a RuntimeError exception in appsi solvers when solving an infeasible problem.
-    results = solver.solve(model, load_solutions=False)
+    def solve(Mc):
+        """Solve the model under these commitment big-Ms (see solve_under_commitment_big_ms)."""
+        if Mc is not None:
+            for c in model.c:
+                model.commitment_big_m[c] = float(Mc[c])
 
-    # load the results only if a feasible solution has been found
-    if len(results.solution) > 0:
-        model.solutions.load_from(results)
+        # A second solve (under the loose Mc) gets only what is left of the job's time, too (see solver_time_limit).
+        time_limit = solver_options(solver_name).get("time_limit")
+        if time_limit is not None:
+            solver.options["time_limit"] = time_limit
+
+        # load_solutions=False to avoid a RuntimeError exception in appsi solvers when solving an infeasible problem.
+        with solver_output_kept_off_our_log_handlers(solver):
+            results = solver.solve(model, load_solutions=False)
+
+        # Load the results only if a feasible solution has been found.
+        if len(results.solution) > 0:
+            model.solutions.load_from(results)
+        elif str(results.solver.termination_condition) == "maxTimeLimit":
+            raise SolverTimeLimitException(
+                f"{solver_name} reached its time limit before it found any feasible schedule."
+            )
+
+        return (
+            results.solver.termination_condition,
+            [value(model.commitment_upwards_deviation[c]) for c in model.c],
+            [value(model.commitment_downwards_deviation[c]) for c in model.c],
+            results,
+        )
+
+    results = solve_under_commitment_big_ms(problem, solve)[-1]
 
     planned_costs = value(model.costs)
     subcommitment_costs = {g: value(cost) for g, cost in model.commitment_costs.items()}
@@ -822,10 +889,21 @@ def device_scheduler(  # noqa C901
         resolution,
     )
 
+    # A merged sub-commitment stands for several commitments, so its cost is shared out
+    # by their own prices against the deviation they share.
+    deviations = {
+        c: (
+            value(model.commitment_upwards_deviation[c]),
+            value(model.commitment_downwards_deviation[c]),
+        )
+        for c in model.c
+    }
     model.commitment_costs = aggregate_subcommitment_costs(
-        subcommitment_costs, commitment_mapping
+        subcommitment_costs, commitment_mapping, merged_constituents, deviations
     )
-    model.commodity_costs = aggregate_commodity_costs(commitments, subcommitment_costs)
+    model.commodity_costs = aggregate_commodity_costs(
+        problem.commitment_headers, subcommitment_costs
+    )
 
     # model.pprint()
     # model.display()

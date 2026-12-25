@@ -111,7 +111,7 @@ class AssetForm(FlaskForm):
         if "account_id" in self:
             selectable_accounts = [current_user.account]
             if current_user.has_role("consultant"):
-                selectable_accounts += current_user.account.consultancy_client_accounts
+                selectable_accounts += current_user.account.get_all_client_accounts()
             if user_has_admin_access(current_user, "create_children"):
                 selectable_accounts = db.session.scalars(select(Account)).all()
             self.account_id.choices = [(-1, "--Select account--")] + [
@@ -146,7 +146,7 @@ class NewAssetForm(AssetForm):
         if account:
             self.account_id.data = account.id
         else:
-            account_error = f"Account {self.account_id.data} could not be found."
+            account_error = f"Organisation {self.account_id.data} could not be found."
             current_app.logger.error(account_error)
         return account, account_error
 

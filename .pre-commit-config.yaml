@@ -28,7 +28,7 @@ repos:
         files: '^flexmeasures/api|^flexmeasures/data/schemas'
         pass_filenames: false
         language: system
-        entry: bash -c '[[ "$GITHUB_ACTIONS" == "true" ]] && exit 0 || (uv run poe generate-open-api-specs)'
+        entry: bash -c '[[ "$GITHUB_ACTIONS" == "true" ]] && exit 0 || (uv sync --reinstall-package flexmeasures --quiet && uv run poe generate-open-api-specs)'
   - repo: local
     hooks:
       - id: no-image-files
@@ -40,3 +40,24 @@ repos:
           untracked and attach them to the PR/issue manually.
         files: '\.(png|jpe?g|gif|bmp|tiff?|webp|ico|psd)$'
         exclude: '^(flexmeasures/ui/static/|documentation/)'
+  - repo: local
+    hooks:
+      - id: no-issue-links-in-changelogs
+        name: >-
+          Changelog entries link their PR only: replace the FlexMeasures issue link with the link to the PR
+          (.../pull/<number>), which leads to the issues it closes or mentions
+          (see .github/instructions/changelog.instructions.md)
+        language: pygrep
+        entry: 'FlexMeasures/flexmeasures/issues/[0-9]+'
+        args: [--ignore-case]
+        files: '^documentation/(changelog|api/change_log|cli/change_log)\.rst$'
+  - repo: local
+    hooks:
+      - id: check-migration-graph
+        name: >-
+          Database migrations have one Alembic head, unique revisions, existing down_revisions and filenames starting with their revision
+          (see ci/check_migration_graph.py)
+        language: system
+        entry: uv run --no-sync python ci/check_migration_graph.py
+        pass_filenames: false
+        files: '^(flexmeasures/data/migrations/versions/|ci/check_migration_graph\.py$)'

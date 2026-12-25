@@ -1,14 +1,15 @@
 from typing import Any
 
 from flexmeasures.data import ma
-from marshmallow import Schema, fields, validates, post_load
+from marshmallow import Schema, fields, validates, post_load, pre_load
 from flask_security import current_user
 from werkzeug.exceptions import Forbidden
 
 from flexmeasures.data import db
 from flexmeasures.data.models.user import Account, AccountRole, Plan
-from flexmeasures.data.schemas.attributes import JSON
+from flexmeasures.data.schemas.attributes import JSONObject
 from flexmeasures.data.schemas.utils import (
+    get_by_id,
     FMValidationError,
     MarshmallowClickMixin,
     with_appcontext_if_needed,
@@ -63,7 +64,7 @@ class AccountSchema(ma.SQLAlchemySchema):
     primary_color = ma.auto_field(required=False)
     secondary_color = ma.auto_field(required=False)
     logo_url = ma.auto_field(required=False)
-    attributes = JSON(required=False, load_default={})
+    attributes = JSONObject(required=False, load_default={})
     account_roles = fields.Nested("AccountRoleSchema", exclude=("accounts",), many=True)
     consultancy_account_id = ma.auto_field()
     plan_id = ma.auto_field(allow_none=True)
@@ -107,7 +108,9 @@ def _validate_consultancy_account_id_permissions(value, allow_clearing: bool = F
         - Non-admins need both:
           - Account role: Consultancy
           - User role: consultant OR account-admin
-        - Non-admins can only set it to their own account
+        - Non-admins can only set it to their own account, or to one of their client accounts
+          (at any depth in the consultancy chain) that itself has the Consultancy account role,
+          so a consultancy can also add clients to its clients
     """
     # Admins can do anything
     if user_has_admin_access(current_user, "update"):
@@ -138,16 +141,56 @@ def _validate_consultancy_account_id_permissions(value, allow_clearing: bool = F
     if consultancy_account is None:
         raise FMValidationError(f"No account found with id {value}.")
 
-    # Non-admins can only set their own account
-    if value != current_user.account.id:
-        raise Forbidden("You can only set consultancy_account_id to your own account.")
+    if value == current_user.account.id:
+        return
+
+    # Non-admins may also attach the account to one of their own client accounts,
+    # so a top-level consultancy can add clients to its clients (level 2 and deeper).
+    # The client account must be a consultancy itself.
+    if consultancy_account.has_role(CONSULTANCY_ACCOUNT_ROLE) and any(
+        client.id == value for client in current_user.account.get_all_client_accounts()
+    ):
+        return
+    raise Forbidden(
+        "You can only set consultancy-account-id to your own account, or to one of "
+        f"your client accounts that has the '{CONSULTANCY_ACCOUNT_ROLE}' account role."
+    )
 
 
-class AccountCreateSchema(Schema):
+class ConsultancyAccountIdKeyMixin:
+    """Accept ``consultancy_account_id`` as an alias of ``consultancy-account-id`` on the way in.
+
+    The documented key is ``consultancy-account-id`` (kebab-case, see issue #2540).
+    The snake_case key predates it, so it keeps working for existing API clients.
+    A body that gives both keys with different values is refused.
+    """
+
+    @pre_load
+    def accept_snake_case_consultancy_account_id(self, data, **kwargs):
+        """Map ``consultancy_account_id`` onto ``consultancy-account-id``."""
+        if not isinstance(data, dict) or "consultancy_account_id" not in data:
+            return data
+        data = dict(data)
+        snake_value = data.pop("consultancy_account_id")
+        if (
+            "consultancy-account-id" in data
+            and data["consultancy-account-id"] != snake_value
+        ):
+            raise FMValidationError(
+                "Give the consultancy account either as 'consultancy-account-id' or as 'consultancy_account_id', not as both with different values.",
+                field_name="consultancy-account-id",
+            )
+        data["consultancy-account-id"] = snake_value
+        return data
+
+
+class AccountCreateSchema(ConsultancyAccountIdKeyMixin, Schema):
     """Schema for creating an account via API."""
 
     name = fields.String(required=True)
-    consultancy_account_id = fields.Integer(required=False, allow_none=True)
+    consultancy_account_id = fields.Integer(
+        required=False, allow_none=True, data_key="consultancy-account-id"
+    )
 
     @validates("name")
     def validate_name(self, value, **kwargs):
@@ -197,16 +240,18 @@ class AccountCreateSchema(Schema):
         return data
 
 
-class AccountPatchSchema(Schema):
+class AccountPatchSchema(ConsultancyAccountIdKeyMixin, Schema):
     """Schema for updating an account via API."""
 
     name = fields.String(required=False)
     primary_color = fields.String(required=False, allow_none=True)
     secondary_color = fields.String(required=False, allow_none=True)
     logo_url = fields.String(required=False, allow_none=True)
-    consultancy_account_id = fields.Integer(required=False, allow_none=True)
+    consultancy_account_id = fields.Integer(
+        required=False, allow_none=True, data_key="consultancy-account-id"
+    )
     plan_id = fields.Integer(required=False, allow_none=True)
-    attributes = JSON(required=False)
+    attributes = JSONObject(required=False)
     account_roles = fields.List(fields.Integer(), required=False)
 
     @validates("primary_color")
@@ -306,7 +351,7 @@ class AccountIdField(MarshmallowClickMixin, fields.Int):
     def _deserialize(self, value: Any, attr, data, **kwargs) -> Account:
         """Turn an account id into an Account."""
         account_id: int = super()._deserialize(value, attr, data, **kwargs)
-        account = db.session.get(Account, account_id)
+        account = get_by_id(Account, account_id)
         if account is None:
             raise FMValidationError(f"No account found with id {account_id}.")
         # lazy loading now (account somehow is not in the session after this)

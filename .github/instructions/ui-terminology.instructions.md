@@ -19,6 +19,13 @@ Use **"organisation"** (not "account") in all user-visible text. The word "accou
 
 The Python backend model is still named `Account`. Database columns, Python identifiers, URLs, and API field names all stay as-is. Only the text **shown to end users** changes.
 
+## "Parent asset", not "ancestor"
+
+In user-visible text (UI strings, tooltips, the changelog), say **"parent asset"** for an asset higher up in the asset tree,
+even when it may be a grandparent.
+That is the word users know from the asset tree; "ancestor" is developer jargon.
+Code identifiers and docstrings may keep "ancestor" where it is the precise term.
+
 ## Internal role names
 
 Never expose internal role names (e.g. `account-admin`, `admin`) in UI text. Use plain language instead:
@@ -30,8 +37,10 @@ Never expose internal role names (e.g. `account-admin`, `admin`) in UI text. Use
 ## Jinja2 template safety
 
 - Sensor/asset IDs embedded in JavaScript use `{{ sensor.id }}` (integer — safe), not `.name` or freeform text.
-- User-supplied values displayed in HTML use `{{ value | e }}` for auto-escaping.
-- Only use `{{ value | safe }}` for pre-sanitised server values (e.g. `sensor._ui_unit | safe`).
+- User-supplied values displayed in HTML rely on Jinja's auto-escaping (`{{ value }}`); do not mark them `| safe`.
+- Data embedded in a `<script>` uses `{{ value | tojson }}`, which yields valid JavaScript and cannot close the script element.
+  Never render a Python dict or list with `| safe` there, nor place either inside a JavaScript string literal.
+- In JavaScript, set user-supplied text with `textContent`, or pass it through `escapeHtml` (from `ui-utils.js`) when building markup for `innerHTML`.
 
 ## Toast vs. inline alert
 

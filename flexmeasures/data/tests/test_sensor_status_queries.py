@@ -7,7 +7,10 @@ from timely_beliefs import BeliefsDataFrame
 
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.time_series import TimedBelief
-from flexmeasures.data.services.sensors import _get_sensor_bdfs_by_source_type
+from flexmeasures.data.services.sensors import (
+    _get_sensor_bdfs_by_source_type,
+    serialize_sensor_status_data,
+)
 from flexmeasures.data.utils import save_to_db
 from flexmeasures.tests.utils import get_test_sensor
 
@@ -103,3 +106,53 @@ def test_excluded_source_types_are_honoured(setup_beliefs, db):
 
     assert set(bdfs) == {"demo script"}
     assert search_spy.call_count == 1
+
+
+def test_sensor_status_names_the_asset_the_sensor_belongs_to(setup_beliefs, db):
+    """A sensor's status names its own asset, which need not be the asset whose status page lists it.
+
+    The status page of a site lists sensors from its sub-assets and from its flex-context,
+    so a row has to say which asset its sensor actually sits on.
+    """
+    sensor = get_test_sensor(db)
+
+    statuses = serialize_sensor_status_data(sensor=sensor)
+
+    assert (
+        statuses
+    ), "the fixture records beliefs, so there is at least one status to report"
+    for status in statuses:
+        assert status["asset_id"] == sensor.generic_asset.id
+        assert status["asset_name"] == sensor.generic_asset.name
+
+
+def test_the_sources_are_looked_up_once_for_the_missing_members_of_every_source_type(
+    setup_beliefs, db
+):
+    """Judging the missing members of each source type must not look the sensor's sources up again per type.
+
+    Any source type can hold a partial aggregate (see `AggregatorReporter.source_type`), so each is judged,
+    but the sources they are judged from are the same for every type.
+    """
+    from flexmeasures.data.services import sensors as sensor_services
+
+    sensor = get_test_sensor(db)
+    add_belief(db, sensor, "A report on every type", "reporter")
+    add_belief(db, sensor, "A forecast on every type", "forecaster")
+
+    with mock.patch.object(
+        sensor_services,
+        "_sensor_sources_by_type",
+        wraps=sensor_services._sensor_sources_by_type,
+    ) as lookup_spy:
+        statuses = sensor_services.get_statuses(
+            sensor=sensor, now=pd.Timestamp("2021-03-28 18:00:00+00:00")
+        )
+
+    assert {status["source_type"] for status in statuses} == {
+        "demo script",
+        "reporter",
+        "forecaster",
+    }
+    # once, for the stalenesses and for the missing members of all three source types
+    assert lookup_spy.call_count == 1

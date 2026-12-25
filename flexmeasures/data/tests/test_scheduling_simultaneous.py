@@ -2,7 +2,10 @@ import pytest
 
 import numpy as np
 import pandas as pd
-from flexmeasures.data.services.scheduling import create_simultaneous_scheduling_job
+from flexmeasures.data.services.scheduling import (
+    create_simultaneous_scheduling_job,
+    get_data_source_for_job,
+)
 from flexmeasures.utils.job_utils import work_on_rq
 from flexmeasures.data.models.time_series import Sensor
 
@@ -77,21 +80,29 @@ def test_create_simultaneous_jobs(
     job.perform()
     assert job.get_status() == "finished"
 
-    # Get power and SoC values
-    ev_power = sensors["Test EV"].search_beliefs()
+    # Get power and SoC values, from the source this job wrote with.
+    # A scheduler's data source records the flex config it computed under,
+    # so these sensors can also carry schedules computed under another config, by another job, from another source.
+    scheduler_source = get_data_source_for_job(job)
+    assert scheduler_source is not None
+
+    def schedule_of(sensor):
+        return sensor.search_beliefs(source=scheduler_source)
+
+    ev_power = schedule_of(sensors["Test EV"])
     assert ev_power.sources.unique()[0].model == "StorageScheduler"
-    ev_soc = soc_sensors["Test EV"].search_beliefs()
+    ev_soc = schedule_of(soc_sensors["Test EV"])
     assert ev_soc.sources.unique()[0].model == "StorageScheduler"
 
     if use_heterogeneous_resolutions:
-        battery_power = sensors["Test Battery 1h"].search_beliefs()
+        battery_power = schedule_of(sensors["Test Battery 1h"])
         assert len(battery_power) == 24
-        battery_soc = soc_sensors["Test Battery 1h"].search_beliefs()
+        battery_soc = schedule_of(soc_sensors["Test Battery 1h"])
         assert len(battery_soc) == 97
     else:
-        battery_power = sensors["Test Battery"].search_beliefs()
+        battery_power = schedule_of(sensors["Test Battery"])
         assert len(battery_power) == 96
-        battery_soc = soc_sensors["Test Battery"].search_beliefs()
+        battery_soc = schedule_of(soc_sensors["Test Battery"])
         assert len(battery_soc) == 97
 
     ev_power = ev_power.droplevel([1, 2, 3])
@@ -134,13 +145,6 @@ def test_create_simultaneous_jobs(
 
     # Define expected costs based on resolution
     expected_total_cost = -3.2775
-    # Aggregate (unscoped) commitment semantics (issue #2379): the sample commitment
-    # rewarding supply binds the site's *aggregate* flow, so it stays inactive while
-    # the site is net-consuming and does not bias the per-device dispatch. Under the
-    # earlier per-device binding it wrongly rewarded the battery's supply, shifting the
-    # EV/battery split (EV costs were €2.3125); the total cost is unchanged either way.
-    expected_ev_costs = 2.2375
-    expected_battery_costs = expected_total_cost - expected_ev_costs
 
     # Check costs
     np.testing.assert_approx_equal(
@@ -149,6 +153,15 @@ def test_create_simultaneous_jobs(
         4,
         f"Total costs should be €{expected_total_cost}, got €{total_cost}",
     )
+    # Fairness benchmark: how the total cost is split between the devices.
+    # The optimum is degenerate (both devices face the same prices),
+    # so the split records which vertex the solver lands on, and model changes may move it.
+    # When one does, update the expectation deliberately, as a record of the change's fairness impact.
+    # The sign-constraint coefficients are such a change: under one Mc for all commitments the EV costs can come out at €2.3125 instead,
+    # which happens to match the split seen under the old per-device commitment binding of issue #2379;
+    # that semantics is pinned directly by the commitment-cost assertion below, rather than by the split.
+    expected_ev_costs = 2.2375
+    expected_battery_costs = expected_total_cost - expected_ev_costs
     np.testing.assert_approx_equal(
         ev_costs,
         expected_ev_costs,
@@ -160,6 +173,19 @@ def test_create_simultaneous_jobs(
         expected_battery_costs,
         4,
         f"Battery costs should be €{expected_battery_costs}, got €{battery_costs}",
+    )
+    # Aggregate (unscoped) commitment semantics (issue #2379):
+    # the sample commitment rewarding supply binds the site's *aggregate* flow,
+    # so it collects a reward only where the site as a whole net-produces.
+    # Under the earlier per-device binding it wrongly rewarded the battery's own supply,
+    # also while the site was net-consuming.
+    np.testing.assert_approx_equal(
+        job.meta["scheduler_info"]["commitment_costs"][
+            "a sample commitment rewarding supply"
+        ],
+        -0.038,
+        4,
+        "the aggregate flow commitment should be rewarded for the site's aggregate net supply only",
     )
     np.testing.assert_approx_equal(
         job.meta["scheduler_info"]["commitment_costs"]["electricity net energy"],

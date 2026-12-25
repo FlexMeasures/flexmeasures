@@ -36,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        py_version: [ "3.10", "3.11", "3.12" ]
+        py_version: [ "3.11", "3.12", "3.13", "3.14" ]
         include:
         # Include coverage for Python 3.12
           - py_version: 3.12
@@ -51,20 +51,29 @@ jobs:
         with:
           python-version: ${{ matrix.py_version }}
 
+      - name: Restore the UI's third-party libraries from the cache
+        # The JavaScript tests under flexmeasures/ui/tests/js that draw charts need the vendored ECharts, which is not checked in.
+        # Without it they skip themselves, so the libraries are fetched once and cached, keyed on the module that records their versions and SHA-256 hashes.
+        id: vendor-cache
+        uses: actions/cache@v6
+        with:
+          path: flexmeasures/ui/static/vendor
+          key: vendor-${{ hashFiles('flexmeasures/ui/utils/vendor_assets.py') }}
+
+      - name: Fetch the UI's third-party libraries, and check them against their recorded hashes
+        # Also on a cache hit: the fetch checks each file it finds against its SHA-256 hash in vendor_assets.py and downloads only what is missing or does not match,
+        # so a cache hit costs no downloads, and the step fails if a download does not match its hash.
+        run: uv run python -m flexmeasures.ui.utils.fetch_vendor_assets
+
       - name: Run all tests AND record coverage
         # NB the --ignore and -k "not ..." statements are not used to ignore test modules,
         # but only to ignore some modules with doctests that do not (yet) pass (e.g. requiring app contexts)
         run: |
-          if [[ "${{ matrix.py_version }}" == "3.10" ]]; then
-            PYTEST_K="not get_object_or_literal and not get_or_create_model and not find_smallest_common_unit"
-          else
-            PYTEST_K="not get_object_or_literal and not get_or_create_model"
-          fi
-          
           uv run pytest -v \
           --doctest-modules \
           --ignore documentation \
           --ignore wsgi.py \
+          --ignore gunicorn.conf.py \
           --ignore flexmeasures/cli/data_add.py \
           --ignore flexmeasures/cli/data_delete.py \
           --ignore flexmeasures/cli/data_edit.py \
@@ -74,7 +83,7 @@ jobs:
           --ignore flexmeasures/cli/monitor.py \
           --ignore flexmeasures/data/migrations \
           --ignore flexmeasures/data/scripts \
-          -k "$PYTEST_K" \
+          -k "not get_object_or_literal and not get_or_create_model" \
           --cov=flexmeasures \
           --cov-branch \
           --cov-report=lcov

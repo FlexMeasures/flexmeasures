@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import os
 import logging
 from collections.abc import Mapping
@@ -9,9 +9,13 @@ from typing import Any
 import isodate  # type: ignore[import-untyped]
 from flask import current_app, has_app_context
 from rq import Queue
+from rq import get_current_job
 from rq.job import Job
 
 RQ_DEFAULT_JOB_TIMEOUT = 180
+#: The share of a job's timeout (at least :data:`SOLVER_MIN_MARGIN` seconds) that a solver leaves to the rest of the job, such as saving its results.
+SOLVER_MARGIN_SHARE = 0.1
+SOLVER_MIN_MARGIN = 10
 KNOWN_JOB_QUEUES = frozenset(("forecasting", "scheduling", "ingestion", "reporting"))
 
 
@@ -110,6 +114,44 @@ def get_job_timeout(
             exc,
         )
         return _configured_default_job_timeout(config, logger)
+
+
+def solver_time_limit() -> float | None:
+    """The seconds a solver may take before the current job times out, less a margin for the rest of the job, or None outside a job with a timeout.
+
+    A worker kills a job that overruns its timeout while a solver holds on to it (the timeout cannot interrupt the solver's own code),
+    and the job then fails without a schedule, even one the solver had already found.
+    With this time limit, the solver stops in time and returns the best schedule it has.
+    The margin is a share of the job's timeout (see :data:`SOLVER_MARGIN_SHARE`), and at least :data:`SOLVER_MIN_MARGIN` seconds.
+    """
+    job = get_current_job()
+    if job is None or job.timeout is None or job.timeout <= 0:
+        return None
+    elapsed = 0.0
+    if job.started_at is not None:
+        started_at = job.started_at
+        if started_at.tzinfo is None:
+            # Older RQ versions store naive UTC times.
+            started_at = started_at.replace(tzinfo=timezone.utc)
+        elapsed = (datetime.now(timezone.utc) - started_at).total_seconds()
+    margin = max(SOLVER_MIN_MARGIN, SOLVER_MARGIN_SHARE * job.timeout)
+    # The solver gets at least a second, so it still returns whatever it finds first.
+    return max(1.0, job.timeout - elapsed - margin)
+
+
+def job_result_ttl(queue_name: str) -> int:
+    """Return how long, in seconds, to keep the result of a job on the given queue.
+
+    An ingestion job's result is kept for FLEXMEASURES_JOB_TTL, as are the results of the ingestion jobs the API queues.
+    A job on any other queue keeps its result for FLEXMEASURES_PLANNING_TTL, including a job on a queue a plugin invents.
+    NB job.cleanup docs say that a negative number of seconds means persisting forever.
+    """
+    setting = (
+        "FLEXMEASURES_JOB_TTL"
+        if queue_name == "ingestion"
+        else "FLEXMEASURES_PLANNING_TTL"
+    )
+    return int(current_app.config.get(setting, timedelta(-1)).total_seconds())
 
 
 def work_on_rq(

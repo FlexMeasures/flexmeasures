@@ -10,13 +10,22 @@
     <div class="col-md-2 col-action-left">
       <div class="header-action-button mt-3">
         <div>
-          <a href="/logout" class="btn btn-sm btn-responsive btn-info nav-button">Log out</a>
+          <form method="post" action="{{ url_for('security.logout') }}" class="action-button-form">
+            <button type="submit" class="btn btn-sm btn-responsive btn-info nav-button">Log out</button>
+          </form>
         </div>
+        {% if can_reset_own_password %}
         <div>
-          <a href="/users/reset_password_for/{{ logged_in_user.id }}"
-             class="btn btn-sm btn-info delete-button"
-             title="Reset the password and send instructions how to choose a new one.">Reset password</a>
+          <button type="button"
+             class="btn btn-sm btn-info delete-button js-reset-password-btn"
+             data-user-id="{{ logged_in_user.id }}" data-own-password="true"
+             title="Reset the password and send instructions how to choose a new one.">Reset password</button>
         </div>
+        <script type="module">
+          import { initResetPasswordButtons } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
+          document.addEventListener("DOMContentLoaded", initResetPasswordButtons);
+        </script>
+        {% endif %}
       </div>
     </div>
     <div class="col-md-8">
@@ -24,24 +33,24 @@
         <h2>User Overview</h2>
         <small>Logged-in user: {{ logged_in_user.username }}</small>
         <div class="table-responsive"> 
-        <table class="table table-striped">
+        <table class="table fm-table">
           <tbody>
             <tr>
               <td>Email address</td>
               <td>{{ logged_in_user.email }}</td>
             </tr>
             <tr>
-              <td>Account</td>
+              <td>Organisation</td>
               <td><a href="/accounts/{{ logged_in_user.account.id }}">{{ logged_in_user.account.name }}</a></td>
             </tr>
             {% if account_roles %}
             <tr>
-              <td>Account Roles</td>
+              <td>Organisation roles</td>
               <td>{{ account_role_names | join(", ") }}</td>
             </tr>
             {% endif %}
             <tr>
-              <td>Assets in account</td>
+              <td>Assets in organisation</td>
               <td><a href="/assets/owned_by/{{ logged_in_user.account.id }}">{{ num_assets }}</a></td>
             </tr>
             <tr>
@@ -81,7 +90,7 @@
         <div>
           <a href="/accounts/auditlog/{{ logged_in_user.account.id }}"
              class="btn btn-sm btn-responsive btn-info bt-md-0 mb-3 d-inline-block nav-button"
-             title="View history of account actions.">Account audit log</a>
+             title="View the history of actions on this organisation.">Organisation audit log</a>
         </div>
         {% endif %}
         {% if can_view_user_auditlog %}
@@ -91,10 +100,26 @@
              title="View history of user actions.">User audit log</a>
         </div>
         {% endif %}
+        <div>
+          <button type="button"
+             class="btn btn-sm btn-responsive btn-info nav-button"
+             data-bs-toggle="modal"
+             data-bs-target="#notificationsModal"
+             title="Choose which organisations' automation failures you want to be notified about.">Notifications</button>
+        </div>
       </div>
     </div>
     
   </div>
 </div>
+
+{% set notifications_user = logged_in_user %}
+{% set own_page = true %}
+{% include "users/notifications_modal.html" %}
+
+<script type="module">
+  import { initNotificationSubscriptions } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
+  document.addEventListener("DOMContentLoaded", initNotificationSubscriptions);
+</script>
 
 {% endblock %}

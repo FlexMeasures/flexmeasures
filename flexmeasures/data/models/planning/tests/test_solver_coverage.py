@@ -27,12 +27,18 @@ EXEMPT = {
     "test_highspy_equivalence.py": "runs both backends explicitly, per scenario",
     "test_sign_binaries.py": "introspects the Pyomo model; the highspy path is covered by test_highspy_equivalence",
     "test_solver_options.py": "tests option validation, not scheduling",
+    "test_merge_flex_contexts.py": "tests merging flex-contexts, not scheduling",
+    "test_solver_output.py": "tests how Pyomo's appsi solvers capture their output; highspy captures nothing",
     # No scheduling involved.
     "test_scheduling_problem.py": "tests the solver-agnostic input preparation, not scheduling",
     "test_device_inventory.py": "no scheduling",
     "test_storage_utils.py": "no scheduling",
     "test_utils.py": "no scheduling",
     "test_utils_fresh_db.py": "no scheduling",
+    "test_validate_constraints.py": "checks constraint validation, not scheduling",
+    "test_curve_chain.py": "builds response curves from given costs, no scheduling",
+    "test_response_curve_linearity.py": "builds response curves from given kinks, no scheduling",
+    "test_response_curve_costs.py": "checks the costs the curve builder takes, no scheduling",
 }
 
 TESTS_DIR = pathlib.Path(__file__).parent

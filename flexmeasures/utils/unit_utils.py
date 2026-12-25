@@ -11,7 +11,10 @@ Percentages can be converted to units of some physical capacity if a capacity is
 
 from __future__ import annotations
 
+import numbers
+import tokenize
 from datetime import timedelta
+from typing import Any
 
 from moneyed import list_all_currencies, Currency
 import numpy as np
@@ -34,6 +37,38 @@ ur.load_definitions(custom_template)
 ur.formatter.default_format = "~P"  # short pretty
 ur.define("percent = 1 / 100 = %")
 ur.define("permille = 1 / 1000 = ‰")
+
+
+#: What pint's string parser raises for input it cannot turn into a quantity.
+#: Besides pint's own errors, its expression parser surfaces the tokenizer's errors,
+#: and Python's own errors for things like an empty string or a division by zero.
+QUANTITY_PARSE_ERRORS = (
+    pint.PintError,
+    tokenize.TokenError,
+    ValueError,
+    TypeError,
+    ArithmeticError,
+)
+
+
+def is_parseable_quantity(value: Any) -> bool:
+    """Whether a value is a number, or a string pint can read as a quantity.
+
+    Used to reject a badly written bound while a schema is still being loaded,
+    rather than letting it fail much later, when the data it bounds is read.
+    """
+    if isinstance(value, bool):
+        # A bool is a numbers.Real, but true or false is no quantity.
+        return False
+    if isinstance(value, numbers.Real):
+        return True
+    if not isinstance(value, str):
+        return False
+    try:
+        ur.Quantity(value)
+    except QUANTITY_PARSE_ERRORS:
+        return False
+    return True
 
 
 PREFERRED_UNITS = [
@@ -224,6 +259,26 @@ def units_are_convertible(
     return scalar.dimensionality == ur.Quantity("dimensionless").dimensionality
 
 
+def converts_flow_to_stock(from_unit: str, to_unit: str) -> bool:
+    """Tell whether converting from one unit to the other turns a flow into a stock change, which needs a duration.
+
+    >>> converts_flow_to_stock("kW", "kWh")
+    True
+    >>> converts_flow_to_stock("kWh", "kW")
+    False
+    >>> converts_flow_to_stock("kW", "MW")
+    False
+    >>> converts_flow_to_stock("°F", "°C")
+    False
+    """
+    if not is_valid_unit(from_unit) or not is_valid_unit(to_unit):
+        return False
+    scalar = (
+        ur.Quantity(from_unit).to_base_units() / ur.Quantity(to_unit).to_base_units()
+    )
+    return scalar.dimensionality == ur.Quantity("1/h").dimensionality
+
+
 def is_power_unit(unit: str) -> bool:
     """For example:
     >>> is_power_unit("kW")
@@ -408,6 +463,37 @@ def get_unit_dimension(unit: str) -> str:
     return "value"
 
 
+def unit_fits(
+    unit: str, compatible_unit: str | None = None, dimension: str | None = None
+) -> bool:
+    """Whether a sensor's unit converts to a given unit, and has a given dimension, for whichever of the two is given.
+
+    A flow and its stock count as convertible, as data can be converted between them knowing its resolution,
+    and an empty unit counts as dimensionless.
+    For example:
+    >>> unit_fits("kWh", compatible_unit="kW")
+    True
+    >>> unit_fits("EUR", compatible_unit="kW")
+    False
+    >>> unit_fits("", compatible_unit="dimensionless")
+    True
+    >>> unit_fits("KRW/kWh", dimension="energy price")
+    True
+    >>> unit_fits("not a unit", dimension="power")
+    False
+    """
+    unit = unit or "dimensionless"
+    if not is_valid_unit(unit):
+        return False
+    if compatible_unit is not None and not units_are_convertible(
+        unit, compatible_unit or "dimensionless"
+    ):
+        return False
+    if dimension is not None and get_unit_dimension(unit) != dimension:
+        return False
+    return True
+
+
 def split_into_magnitude_and_unit(value: str) -> tuple[str | None, str | None]:
     """Extract the unit part from a string representing a quantity, as well as the number value.
 
@@ -424,12 +510,12 @@ def split_into_magnitude_and_unit(value: str) -> tuple[str | None, str | None]:
     try:
         # ur.Quantity parses the number and unit automatically
         qty = ur.Quantity(value)
-        value = f"{qty.magnitude:g}" if qty.magnitude != 1 else None
+        magnitude = f"{qty.magnitude:g}" if qty.magnitude != 1 else None
 
         # We return the units formatted with "~P" (short pretty format)
         # to match the registry settings.
-        return value, f"{qty.units:~P}"
-    except Exception:
+        return magnitude, f"{qty.units:~P}"
+    except QUANTITY_PARSE_ERRORS:
         return None, None
 
 
@@ -445,6 +531,9 @@ def _convert_time_units(
     if not to_unit[0].isdigit():
         # unit abbreviations passed to pd.Timedelta need a number (so, for example, h becomes 1h)
         to_unit = f"1{to_unit}"
+    if to_unit[-1] == "d" and to_unit[:-1].replace(".", "", 1).isdigit():
+        # Our units write days as d, which pandas deprecates in favour of D
+        to_unit = f"{to_unit[:-1]}D"
     if "datetime" in from_unit:
         dt_data = pd.to_datetime(
             data, dayfirst=True if "dayfirst" in from_unit else False
@@ -455,7 +544,8 @@ def _convert_time_units(
             dt_data = dt_data.dt.tz_localize(timezone)
         return (dt_data - pd.Timestamp("1970-01-01", tz="utc")) // pd.Timedelta(to_unit)
     else:
-        return data / pd.Timedelta(to_unit)
+        # Parse the timedeltas explicitly, because pandas 3 leaves text divided by a Timedelta as an object dtype
+        return pd.to_timedelta(data) / pd.Timedelta(to_unit)
 
 
 def convert_units(

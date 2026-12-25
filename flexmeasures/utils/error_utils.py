@@ -8,9 +8,26 @@ import traceback
 from flask import Flask, jsonify, current_app, request
 from werkzeug.exceptions import (
     HTTPException,
+    InternalServerError,
     SecurityError,
 )
 from sqlalchemy.orm import Query
+
+# Characters which could end a log line or fake a new one: ASCII control characters (incl. CR and LF), DEL,
+# and the line separators which some log viewers honour (NEL, LINE SEPARATOR, PARAGRAPH SEPARATOR)
+_LOG_UNSAFE_CHARACTERS = re.compile("[\x00-\x1f\x7f\x85\u2028\u2029]")
+
+
+def escape_for_log(value) -> str:
+    """Make a value safe to put into a log line, by escaping control characters (e.g. a newline becomes \\n).
+
+    Use this for anything a client controls, like the request path or an error message which echoes input,
+    so that a client cannot end a log line and write a fake one after it.
+    """
+    return _LOG_UNSAFE_CHARACTERS.sub(
+        lambda match: match.group().encode("unicode_escape").decode("ascii"),
+        str(value),
+    )
 
 
 def log_error(exc: Exception, error_msg: str, verbose: bool = True):
@@ -23,14 +40,18 @@ def log_error(exc: Exception, error_msg: str, verbose: bool = True):
     if hasattr(exc, "__cause__") and exc.__cause__ is not None:
         exc_info = (exc.__cause__.__class__, exc.__cause__, last_traceback)
 
-    extra = dict(url=request.path, **get_err_source_info(last_traceback))
+    extra = dict(
+        url=escape_for_log(request.path), **get_err_source_info(last_traceback)
+    )
 
     msg = '{error_name} - URL was: {url} - "{message}"'
     if verbose:
         msg += " [occurred at {src_module} (in {src_func}, line {src_linenr})"
 
     # Fill in message contents
-    msg = msg.format(error_name=exc.__class__.__name__, message=error_msg, **extra)
+    msg = msg.format(
+        error_name=exc.__class__.__name__, message=escape_for_log(error_msg), **extra
+    )
 
     # Log error with or without traceback
     if verbose:
@@ -58,43 +79,35 @@ def get_err_source_info(original_traceback=None) -> dict:
         return dict(module="", linenr=0, method="", src_code="")
 
 
-def error_handling_router(error: HTTPException):
+def error_handling_router(error: Exception):
     """
     Generic handler for errors.
-    We respond in json if the request content-type is JSON.
-    The ui package can also define how it wants to render HTML errors, by setting a function.
+    We respond in JSON if the request content-type is JSON,
+    if the request was made under /api (whether or not it matched a route, so that an unknown API URL gets a JSON 404, and a method an API route does not take a JSON 405),
+    or if the error is a SecurityError.
+    Otherwise, the ui package can define how it wants to render HTML errors, by setting a function.
+
+    Any exception that is not an HTTPException (e.g. a database error) is logged in full,
+    and then answered as an InternalServerError.
+    Its code attribute is not an HTTP status (SQLAlchemy errors carry codes like "f405"),
+    which would otherwise end up in the response's status line,
+    and its message may reveal internals (e.g. SQL), which belong in the logs only.
     """
-
-    http_error_code = 500  # fallback
-    if hasattr(error, "code"):
-        try:
-            http_error_code = int(error.code)
-        except (ValueError, TypeError):  # if code is not an int or None
-            pass
-
-    # Some errors don't need a verbose log statement
-    if http_error_code == 404:
-        # For 404 Not Found we only log the name, because the description is just 'The requested URL was not found on the server. If you entered the URL manually please check your spelling and try again.'
-        log_error(
-            error,
-            error.name,
-            verbose=False,  # not interesting
-        )
-    elif http_error_code in (401, 403, 410) or isinstance(error, SecurityError):
-        log_error(
-            error,
-            error.description,
-            verbose=False,
-        )
+    if not isinstance(error, HTTPException):
+        log_error(error, str(error))
+        error = InternalServerError(original_exception=error)
+        http_error_code = 500
     else:
-        log_error(error, getattr(error, "description", str(error)))
+        http_error_code = error.code or 500  # a bare HTTPException has no code
+        log_http_error(error, http_error_code)
 
     error_text = getattr(
         error, "description", f"Something went wrong: {error.__class__.__name__}"
     )
     if (
         request.is_json
-        or (request.url_rule is not None and request.url_rule.rule.startswith("/api"))
+        or request.path == "/api"
+        or request.path.startswith("/api/")
         or isinstance(error, SecurityError)
     ):
         response = jsonify(
@@ -114,6 +127,25 @@ def error_handling_router(error: HTTPException):
     # This fallback is ugly but better than nothing.
     else:
         return "%s: %s" % (error.__class__.__name__, error_text), http_error_code
+
+
+def log_http_error(error: HTTPException, http_error_code: int):
+    """Log an HTTPException, leaving out the traceback where it is not interesting."""
+    if http_error_code == 404:
+        # For 404 Not Found we only log the name, because the description is always the same generic advice to check the URL.
+        log_error(
+            error,
+            error.name,
+            verbose=False,  # the traceback is not interesting.
+        )
+    elif http_error_code in (401, 403, 410) or isinstance(error, SecurityError):
+        log_error(
+            error,
+            error.description,
+            verbose=False,
+        )
+    else:
+        log_error(error, getattr(error, "description", str(error)))
 
 
 def add_basic_error_handlers(app: Flask):
