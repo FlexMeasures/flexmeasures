@@ -90,22 +90,20 @@
     <table class="table table-striped" id="devicesTable{{ id_suffix }}">
       <thead>
         <tr>
-          <th>Name</th>
-          <th>Node ID</th>
+          <th>Device</th>
           <th>Asset</th>
           <th>Paired</th>
           <th>Connected</th>
           <th>Last seen</th>
           <th>Control type</th>
-          <th>Address</th>
           {% if section.user_may_manage %}<th></th>{% endif %}
         </tr>
       </thead>
       <tbody>
         {% for device in section.devices %}
         <tr>
-          <td>{{ device.name or "–" }}</td>
-          <td><span class="font-monospace">{{ device.node_id }}</span></td>
+          {# The node ID and address share a column with the name, so that the Unpair button at the end of the row stays in view. #}
+          <td>{{ device.name or "–" }}<br><span class="font-monospace small text-muted" title="Node ID">{{ device.node_id }}</span>{% if device.address %}<br><span class="font-monospace small text-muted" title="Address">{{ device.address }}</span>{% endif %}</td>
           <td>
             {% if device.asset_id %}
             <a href="/assets/{{ device.asset_id | int }}" title="View this asset">asset {{ device.asset_id | int }}</a>
@@ -123,7 +121,6 @@
           </td>
           <td title="{{ device.last_seen | localized_datetime if device.last_seen else '' }}">{{ device.last_seen | naturalized_datetime if device.last_seen else "–" }}</td>
           <td>{{ device.control_type or "–" }}</td>
-          <td><span class="font-monospace">{{ device.address or "–" }}</span></td>
           {% if section.user_may_manage %}
           <td>
             <form method="post" action="{{ url_for('ConnectorUI:unpair', slug=connector.slug, node_id=device.node_id, **origin) }}" class="unpair-form" data-device-label="{{ device.name or device.node_id }}">
@@ -143,7 +140,7 @@
 {% if section.candidates is not none %}
 <div class="card mb-3" id="candidates{{ id_suffix }}">
   <h3>Waiting to pair</h3>
-  <small>Devices which found this connector and wait to be paired. Type the code the device shows; if it shows none yet, ask the device for its code. A device which asked for a code of ours instead shows it in its row, to accept on the device.</small>
+  <small>Devices which found this connector and wait to be paired.{% if section.user_may_manage %} Type the code the device shows; if it shows none yet, ask the device for its code. A device which asked for a code of ours instead shows it in its row, to accept on the device.{% endif %}</small>
   {% if not section.candidates %}
   <div class="text-muted mt-2">No device is waiting right now.</div>
   {% else %}

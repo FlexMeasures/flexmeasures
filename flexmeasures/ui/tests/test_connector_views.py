@@ -794,3 +794,11 @@ def test_a_connector_whose_asset_is_gone_is_left_to_platform_admins(
     assert "asset 987654, which does not exist" in html
     response = post_form(client, LAB_URL + "/pairing-code?origin=asset")
     assert 'id="pairingCodeValue"' in response.get_data(as_text=True)
+
+
+def test_members_are_not_told_to_type_a_code(
+    client, configured_connectors, asset_with_connector, as_prosumer_user1
+):
+    html = client.get(asset_url(asset_with_connector)).get_data(as_text=True)
+    assert "wait to be paired." in html
+    assert "Type the code" not in html
