@@ -492,7 +492,6 @@ An efficiency that a mode does not state is the device's own.
 The device's own also applies, without a warning, at time steps for which the mode's sensor or time series has no value; if the device states no efficiency either, that is 100%.
 This suits devices that convert differently per mode, such as a heat pump with a backup heater: ``[{"consumption-range": ["0 kW", "0 kW"]}, {"consumption-range": ["1.2 kW", "1.2 kW"], "charging-efficiency": "350%"}, {"consumption-range": ["4.2 kW", "4.2 kW"], "charging-efficiency": "171%"}]``.
 It also helps to approximate a loss that does not scale with power, such as the standby consumption of an inverter, which weighs heavier at low power: split the power range into several modes, each with the efficiency around its middle.
-A device with such modes cannot set ``react`` yet.
 Declaring operation modes introduces binary decision variables into the optimization problem (making it a mixed-integer linear program), which may increase solve times, and more so for modes with their own efficiencies.
 """,
     example=[

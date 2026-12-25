@@ -13,6 +13,7 @@ import pathlib
 
 import pytest
 
+from flexmeasures.data.models.planning.curve_chain import ConvexPWL
 from flexmeasures.data.models.planning.storage import StorageScheduler
 
 #: Per parameter of ``StorageScheduler._response_curve`` that carries a cost: its form, and how its breakpoints reach ``_kink_deviations``.
@@ -21,6 +22,7 @@ COST_PARAMETERS = {
     "device_kinks": "kinks in the device's own power, (position, slope[, side]): each position is a breakpoint",
     "energy_value": "the device's values of energy, a tilt at its plan: the plan is a breakpoint",
     "downstream": "later devices, whose least costs are ConvexPWL (see _downstream_costs): their xs are breakpoints",
+    "own_costs": "per range, what a device whose modes convert at their own efficiencies pays or saves itself, a ConvexPWL (see _device_setpoint_costs): its xs are breakpoints",
 }
 
 #: The parameters of ``StorageScheduler._response_curve`` that carry no cost.
@@ -121,6 +123,12 @@ DEVICE = dict(ranges=[(-1.0, 1.0)], p=0.0, value_up=0.5, value_down=0.5)
             energy_value=(0.0, 1.0, 0.5, 0.5),
             downstream=[{**DEVICE, "value_up": lambda u: u**2}],
         ),
+        dict(energy_value=(0.0, 1.0, 0.5, 0.5), own_costs=[lambda u: u**2]),
+        dict(
+            energy_value=(0.0, 1.0, 0.5, 0.5),
+            own_costs=[ConvexPWL((-1.0, 0.5), (0.0, 0.1))],
+        ),
+        dict(energy_value=(0.0, 1.0, 0.5, 0.5), own_costs=[]),
     ],
     ids=[
         "a kink with a fourth term",
@@ -131,6 +139,9 @@ DEVICE = dict(ranges=[(-1.0, 1.0)], p=0.0, value_up=0.5, value_down=0.5)
         "a value of energy with a fifth term",
         "a later device with an unknown cost",
         "a later device with a callable value",
+        "a callable cost of its own",
+        "a cost of its own on another range",
+        "a range without a cost of its own",
     ],
 )
 def test_a_cost_the_curve_does_not_know_raises(kwargs):
@@ -156,5 +167,21 @@ def test_the_costs_the_curve_knows_pass():
         device_kinks=[(0.3, 0.5)],
         energy_value=(0.0, 1.0, 0.5, 0.5),
         downstream=[{**DEVICE, "device_kinks": [(0.1, 0.2)]}],
+    )
+    assert len(curve[0]) >= 1
+
+
+def test_a_cost_of_its_own_passes():
+    """A cost of its own per range, for the device and for a later one in the chain, as the scheduler passes them, builds a curve."""
+    own_costs = [ConvexPWL((-1.0, 0.0, 1.0), (0.2, 0.0, 0.1))]
+    curve = StorageScheduler._response_curve(
+        [(-1.0, 1.0)],
+        0.0,
+        0.0,
+        [(0.0, 1.0)],
+        1e-6,
+        energy_value=(0.0, 1.0, 0.0, 0.0),
+        own_costs=own_costs,
+        downstream=[{**DEVICE, "own_costs": own_costs}],
     )
     assert len(curve[0]) >= 1

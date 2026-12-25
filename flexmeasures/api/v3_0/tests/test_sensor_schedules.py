@@ -137,19 +137,6 @@ def test_trigger_schedule_with_invalid_flexmodel(
             "charging-efficiency",
             "together with a consumption-range",
         ),
-        (
-            {
-                "react": True,
-                "operation-modes": [
-                    {
-                        "consumption-range": ["0 kW", "1 kW"],
-                        "charging-efficiency": "90%",
-                    }
-                ],
-            },
-            "react",
-            "Reaction rules do not support operation modes",
-        ),
     ],
 )
 @pytest.mark.parametrize(
@@ -164,7 +151,7 @@ def test_trigger_schedule_refuses_mode_efficiencies_it_cannot_use(
     err_msg,
     requesting_user,
 ):
-    """A mode's charging efficiency needs a consumption range, and does not go with reaction rules yet."""
+    """A mode's charging efficiency needs a consumption range."""
     sensor = add_battery_assets["Test battery"].sensors[0]
     message = message_for_trigger_schedule()
     message["flex-model"].update(flex_model)

@@ -722,19 +722,6 @@ class StorageFlexModelSchema(Schema):
                     f"Fields `{field}` and `roundtrip_efficiency` are mutually exclusive."
                 )
 
-    @validates_schema
-    def check_reacting_device_converts_alike_in_every_mode(self, data: dict, **kwargs):
-        """The reaction rules value a device's energy at one efficiency per time step, so they cannot weigh a jump between modes that convert differently."""
-        if data.get("react") and any(
-            "charging_efficiency" in mode or "discharging_efficiency" in mode
-            for mode in data.get("operation_modes") or []
-        ):
-            raise ValidationError(
-                "Reaction rules do not support operation modes with their own charging-efficiency or discharging-efficiency yet. "
-                "Either leave out `react` for this device, or state its efficiencies on the device rather than on its operation modes.",
-                field_name="react",
-            )
-
     @validates("commodity")
     def validate_commodity(self, commodity: str, **kwargs):
         if not isinstance(commodity, str) or not commodity.strip():

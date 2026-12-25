@@ -376,21 +376,16 @@ def test_schema_refuses_an_efficiency_that_makes_no_sense(mode, field):
     assert list(exc_info.value.messages) == [field]
 
 
-def test_schema_refuses_reaction_rules_for_modes_with_their_own_efficiency(app):
+def test_schema_accepts_reaction_rules_for_modes_with_their_own_efficiency(app):
     flex_model = {
         "react": True,
         "operation-modes": [
             {"consumption-range": ["0 kW", "1 kW"], "charging-efficiency": "90%"}
         ],
     }
-    schema = StorageFlexModelSchema(start=START, sensor=None)
-    with pytest.raises(ValidationError) as exc_info:
-        schema.load(flex_model)
-    assert list(exc_info.value.messages) == ["react"]
-    # Either one by itself is fine.
-    schema.load({**flex_model, "react": False})
-    del flex_model["operation-modes"][0]["charging-efficiency"]
-    schema.load(flex_model)
+    loaded = StorageFlexModelSchema(start=START, sensor=None).load(flex_model)
+    assert loaded["react"] is True
+    assert "charging_efficiency" in loaded["operation_modes"][0]
 
 
 # --- storage scheduler ----------------------------------------------------------
@@ -524,6 +519,27 @@ def test_stored_soc_follows_the_planned_one_of_overlapping_modes(heating_site):
     )
     np.testing.assert_allclose(power, [5, 5, 5, 5], atol=1e-4)
     np.testing.assert_allclose(soc, [0, 2.5, 5, 7.5, 10], atol=1e-4)
+
+
+def test_react_on_the_asset_goes_with_mode_efficiencies(heating_site, db):
+    """The heat pump's asset opts in to reaction rules, while the trigger gives its modes."""
+    site, sensors = heating_site
+    heat_pump = sensors["power"].generic_asset
+    heat_pump.flex_model = {"react": True}
+    db.session.commit()
+    _, _, results = _schedule(
+        site,
+        sensors,
+        {
+            "soc-at-start": "2 kWh",
+            "soc-max": "8 kWh",
+            "soc-usage": ["5.7 kW"],
+            "operation-modes": HEAT_PUMP_MODES,
+        },
+    )
+    rule = results["reaction_rule"]
+    assert rule["sensor"] == sensors["power"]
+    assert rule["data"]["curve"].notna().any()
 
 
 def test_mode_efficiency_from_a_sensor_falls_back_on_that_of_the_device(heating_site):
