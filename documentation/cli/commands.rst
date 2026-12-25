@@ -42,6 +42,8 @@ of which some are referred to in this documentation.
 ``flexmeasures add toy-account``                  Create a toy account, for tutorials and trying things.
 ``flexmeasures add report``                       Create a report.
 ``flexmeasures add automation``                   Add an automation: a recurring task (computing forecasts, schedules or reports) on an asset, with its own cron timezone.
+``flexmeasures add connector``                    Register a connector for an asset, which pairs with this server by the installation code printed, and then dials in.
+``flexmeasures add connector-installation-code``  Hand out a new installation code for a registered connector.
 ================================================= =======================================
 
 
@@ -99,6 +101,7 @@ of which some are referred to in this documentation.
 ``flexmeasures delete unchanged-beliefs``         Delete unchanged beliefs.
 ``flexmeasures delete nan-beliefs``               Delete NaN beliefs.
 ``flexmeasures delete automation``                Delete an automation.
+``flexmeasures delete connector``                 Revoke a registered connector: close its channel, invalidate its tokens and deactivate its user.
 ================================================= =======================================
 
 

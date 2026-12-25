@@ -83,6 +83,8 @@ dependencies = [
     "sqlalchemy>=2.0",
     "flask-sslify>=0.1.5",
     "flask-json>=0.4.0",
+    # The WebSocket channel paired connectors keep open, see flexmeasures.api.connector_link
+    "flask-sock>=0.7.0",
     "flask-migrate>=4.1.0",
     "flask-wtf>=1.2.2",
     "flask-mail>=0.10.0",

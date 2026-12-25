@@ -1,0 +1,504 @@
+"""Pair a connector daemon with FlexMeasures by a one-time installation code, and renew its access token per session.
+
+This follows the S2 Connect 1.0.0 pairing and token handling, with FlexMeasures always in the server role:
+
+1. An admin of an organisation registers a connector for one of its assets and gets an installation code, ``FMC-<lookup>-<secret>``, valid for 15 minutes.
+2. The connector sends the lookup, its own challenge and nothing else (``request_pairing``).
+   FlexMeasures answers ``HMAC(K, "server" || client challenge || origin)`` and a challenge of its own,
+   where K is derived from the code's secret and the origin is FlexMeasures' configured origin, never a request header.
+3. The connector checks that answer before it gives away anything, so a server which does not know the code learns nothing,
+   and then answers ``HMAC(K, "client" || server challenge || origin)`` (``finalize_pairing``).
+   A connector which was led to another origin (a relay) computes a different answer and is refused.
+4. FlexMeasures creates the connector's user, as a member of the organisation, and hands out an access token.
+5. At the start of every session, the connector trades its access token for a pending one (``initiate_session``),
+   stores it, and confirms it (``confirm_session``), which only then invalidates the old token,
+   and returns a one-time connection token for opening the channel,
+   along with an API token for the connector's user, with which it calls the FlexMeasures API (``renew_api_token`` hands out a fresh one).
+
+Tokens are stored as SHA-256 digests only.
+An access token which the connector leaves unused for ``FLEXMEASURES_CONNECTOR_ACCESS_TOKEN_MAX_IDLE`` (7 days by default) expires,
+and the connector then has to pair again; a connector keeps it alive by starting a session or renewing its API token now and then.
+Five wrong answers in a row withdraw the installation code; the admin then hands out a new one.
+
+Organisations register connectors themselves, so FlexMeasures should not trust what a connector says any more than what another API client says.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import re
+import secrets
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+from flask import current_app
+from sqlalchemy import func, select
+
+from flexmeasures.data import db
+from flexmeasures.data.models.audit_log import AssetAuditLog
+from flexmeasures.data.models.connector_registrations import ConnectorRegistration
+from flexmeasures.data.models.generic_assets import GenericAsset
+from flexmeasures.data.models.user import User
+from flexmeasures.data.services.plan_quotas import PlanQuotaExceeded
+from flexmeasures.utils.connector_admin import slugify
+from flexmeasures.utils.time_utils import server_now
+
+#: Characters of an installation code: no 0/O, 1/I/L, so that a code read aloud or typed is not misread.
+CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
+LOOKUP_LENGTH = 6
+#: 20 characters from 31 carry 99 bits, which keeps an offline guess at the secret from a recorded exchange out of reach.
+SECRET_LENGTH = 20
+CODE_PREFIX = "FMC"
+DEFAULT_CODE_TTL = timedelta(minutes=15)
+CHALLENGE_TTL = timedelta(seconds=30)
+PENDING_TOKEN_TTL = timedelta(seconds=60)
+CONNECTION_TOKEN_TTL = timedelta(seconds=60)
+MAX_FAILED_ATTEMPTS = 5
+MAX_NAME_LENGTH = 80
+CHALLENGE_BYTES = 32
+
+
+class PairingError(Exception):
+    """A pairing or session step is refused; ``status`` is the HTTP status the API answers with, ``code`` its error code."""
+
+    def __init__(self, status: int, code: str, message: str):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+@dataclass(frozen=True)
+class InstallationCode:
+    code: str
+    expires_at: datetime
+
+
+def hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def installation_key(secret: str) -> bytes:
+    """The HMAC key both sides derive from the secret part of an installation code."""
+    return hashlib.sha256(b"fm-connector-installation:" + secret.encode()).digest()
+
+
+def split_installation_code(code: str) -> tuple[str, str]:
+    """The lookup and the secret of an installation code, ignoring case, dashes and spaces.
+
+    >>> split_installation_code("fmc-k7m2qx-9trb4-wz8hn-3pjdk-v6fac")
+    ('K7M2QX', '9TRB4WZ8HN3PJDKV6FAC')
+    """
+    compact = re.sub(r"[\s-]", "", code).upper()
+    if compact.startswith(CODE_PREFIX):
+        compact = compact[len(CODE_PREFIX) :]
+    if len(compact) != LOOKUP_LENGTH + SECRET_LENGTH or any(
+        c not in CODE_ALPHABET for c in compact
+    ):
+        raise ValueError("Not an installation code.")
+    return compact[:LOOKUP_LENGTH], compact[LOOKUP_LENGTH:]
+
+
+def pairing_proof(key: bytes, role: str, challenge: bytes, origin: str) -> bytes:
+    """``HMAC-SHA256(K, role || challenge || origin)``; the role keeps one side's answer from being replayed as the other's."""
+    return hmac.new(
+        key, role.encode() + challenge + origin.encode(), hashlib.sha256
+    ).digest()
+
+
+def link_origin() -> str:
+    """FlexMeasures' own origin, as connectors dial it, which goes into every pairing proof.
+
+    It comes from configuration only, since a Host header is under the control of whoever sends the request.
+    """
+    origin = current_app.config.get("FLEXMEASURES_CONNECTOR_LINK_ORIGIN")
+    if not origin:
+        raise PairingError(
+            503,
+            "not_configured",
+            "This FlexMeasures server has no FLEXMEASURES_CONNECTOR_LINK_ORIGIN configured, so connectors cannot pair with it.",
+        )
+    return origin.rstrip("/")
+
+
+def _random_code(length: int) -> str:
+    return "".join(secrets.choice(CODE_ALPHABET) for _ in range(length))
+
+
+def _b64(data: bytes) -> str:
+    return base64.b64encode(data).decode()
+
+
+def _unb64(value, field: str) -> bytes:
+    try:
+        return base64.b64decode(value, validate=True)
+    except (TypeError, ValueError) as exc:
+        raise PairingError(400, "bad_request", f"{field} is not base64.") from exc
+
+
+def create_registration(
+    name: str, asset: GenericAsset, ttl: timedelta = DEFAULT_CODE_TTL
+) -> tuple[ConnectorRegistration, InstallationCode]:
+    """Register a connector for an asset, with a first installation code (shown once, never stored).
+
+    The connector acts for the organisation which owns the asset.
+    Does not commit.
+
+    :raises ValueError: When the name is unusable or taken within the organisation, or no organisation owns the asset.
+    """
+    name = name.strip()
+    if not slugify(name):
+        raise ValueError("A connector needs a name with at least one letter or digit.")
+    if len(name) > MAX_NAME_LENGTH:
+        raise ValueError(
+            f"The name of a connector can have at most {MAX_NAME_LENGTH} characters."
+        )
+    if asset.owner is None:
+        raise ValueError(
+            "A connector acts for an organisation, so it cannot be registered for a public asset."
+        )
+    taken = db.session.scalar(
+        select(ConnectorRegistration.id).filter(
+            ConnectorRegistration.account_id == asset.owner.id,
+            ConnectorRegistration.status != "revoked",
+            func.lower(ConnectorRegistration.name) == name.lower(),
+        )
+    )
+    if taken is not None:
+        raise ValueError(f"This organisation already has a connector named '{name}'.")
+    registration = ConnectorRegistration(
+        name=name,
+        account=asset.owner,
+        asset=asset,
+        status="awaiting_installation",
+        failed_attempts=0,
+        created_at=server_now(),
+    )
+    db.session.add(registration)
+    db.session.flush()
+    _log(registration, "Registered")
+    code = _hand_out_installation_code(registration, ttl)
+    return registration, code
+
+
+def _log(registration: ConnectorRegistration, action: str) -> None:
+    """Note on the audit log of the connector's asset what was done with the connector."""
+    if registration.asset is not None:
+        AssetAuditLog.add_record(
+            registration.asset,
+            f"{action} connector '{registration.name}': {registration.id}",
+        )
+
+
+def registrations(asset_id: int | None = None) -> list[ConnectorRegistration]:
+    """The registered connectors which are not revoked, of one asset or of all, in order of registration."""
+    query = (
+        select(ConnectorRegistration)
+        .filter(ConnectorRegistration.status != "revoked")
+        .order_by(ConnectorRegistration.id)
+    )
+    if asset_id is not None:
+        query = query.filter(ConnectorRegistration.asset_id == asset_id)
+    return list(db.session.scalars(query))
+
+
+def registration_by_slug(slug: str) -> ConnectorRegistration | None:
+    """The registered connector with this slug, unless it is revoked."""
+    match = re.search(r"--(\d{1,9})$", slug, flags=re.ASCII)
+    if match is None:
+        return None
+    registration = db.session.get(ConnectorRegistration, int(match.group(1)))
+    if (
+        registration is None
+        or registration.status == "revoked"
+        or registration.slug != slug
+    ):
+        return None
+    return registration
+
+
+def new_installation_code(
+    registration: ConnectorRegistration, ttl: timedelta = DEFAULT_CODE_TTL
+) -> InstallationCode:
+    """Hand out a new installation code, replacing any earlier one, for a connector which is not paired yet, or needs pairing again."""
+    if registration.status == "revoked":
+        raise ValueError("This connector is revoked; register a new one.")
+    _log(registration, "Handed out a new installation code for")
+    return _hand_out_installation_code(registration, ttl)
+
+
+def _hand_out_installation_code(
+    registration: ConnectorRegistration, ttl: timedelta
+) -> InstallationCode:
+    lookup = _random_code(LOOKUP_LENGTH)
+    secret = _random_code(SECRET_LENGTH)
+    registration.installation_lookup = lookup
+    registration.installation_key = installation_key(secret).hex()
+    registration.installation_expires_at = server_now() + ttl
+    registration.failed_attempts = 0
+    registration.pairing_challenge = None
+    registration.pairing_challenge_expires_at = None
+    groups = [secret[i : i + 5] for i in range(0, SECRET_LENGTH, 5)]
+    return InstallationCode(
+        code="-".join([CODE_PREFIX, lookup, *groups]),
+        expires_at=registration.installation_expires_at,
+    )
+
+
+def _registration_by_lookup(lookup) -> ConnectorRegistration:
+    if not isinstance(lookup, str) or not lookup:
+        raise PairingError(400, "bad_request", "No installation given.")
+    registration = db.session.execute(
+        select(ConnectorRegistration).filter_by(installation_lookup=lookup.upper())
+    ).scalar_one_or_none()
+    if (
+        registration is None
+        or registration.installation_key is None
+        or registration.status == "revoked"
+    ):
+        raise PairingError(
+            400, "no_valid_installation_code", "No valid installation code."
+        )
+    if registration.installation_expires_at <= server_now():
+        _withdraw_code(registration)
+        db.session.commit()
+        raise PairingError(
+            400, "no_valid_installation_code", "No valid installation code."
+        )
+    return registration
+
+
+def _withdraw_code(registration: ConnectorRegistration) -> None:
+    registration.installation_key = None
+    registration.installation_expires_at = None
+    registration.pairing_challenge = None
+    registration.pairing_challenge_expires_at = None
+
+
+def request_pairing(lookup, client_challenge) -> dict:
+    """Step 1: prove to the connector that we know the code, and challenge it in turn."""
+    origin = link_origin()
+    challenge = _unb64(client_challenge, "client_challenge")
+    if len(challenge) < 16:
+        raise PairingError(400, "bad_request", "client_challenge is too short.")
+    registration = _registration_by_lookup(lookup)
+    key = bytes.fromhex(registration.installation_key)
+    server_challenge = secrets.token_bytes(CHALLENGE_BYTES)
+    registration.pairing_challenge = _b64(server_challenge)
+    registration.pairing_challenge_expires_at = server_now() + CHALLENGE_TTL
+    db.session.commit()
+    return {
+        "server_response": _b64(pairing_proof(key, "server", challenge, origin)),
+        "server_challenge": _b64(server_challenge),
+        "origin": origin,
+    }
+
+
+def finalize_pairing(lookup, client_response, connector: dict | None = None) -> dict:
+    """Step 2: check the connector's answer; on success, create its user and hand out its first access token."""
+    origin = link_origin()
+    response = _unb64(client_response, "client_response")
+    registration = _registration_by_lookup(lookup)
+    if (
+        registration.pairing_challenge is None
+        or registration.pairing_challenge_expires_at <= server_now()
+    ):
+        registration.pairing_challenge = None
+        db.session.commit()
+        raise PairingError(
+            400, "no_pairing_attempt", "Request pairing first; challenges last 30 s."
+        )
+    key = bytes.fromhex(registration.installation_key)
+    expected = pairing_proof(
+        key, "client", base64.b64decode(registration.pairing_challenge), origin
+    )
+    # A challenge is answered once, right or wrong.
+    registration.pairing_challenge = None
+    registration.pairing_challenge_expires_at = None
+    if not hmac.compare_digest(expected, response):
+        registration.failed_attempts += 1
+        if registration.failed_attempts >= MAX_FAILED_ATTEMPTS:
+            current_app.logger.warning(
+                f"Withdrew the installation code of connector {registration.id} after {registration.failed_attempts} wrong answers."
+            )
+            _withdraw_code(registration)
+        db.session.commit()
+        raise PairingError(403, "verification_failed", "Wrong answer.")
+    _withdraw_code(registration)
+    registration.installation_lookup = None
+    registration.failed_attempts = 0
+    connector = connector or {}
+    registration.connector_kind = _short(connector.get("kind"))
+    registration.connector_version = _short(connector.get("version"))
+    try:
+        if registration.user is None:
+            registration.user = _create_connector_user(registration)
+        else:
+            # Pairing again (after a new code) gives the connector its user back, under a fresh identity for its API tokens.
+            registration.user.active = True
+            registration.user.fs_uniquifier = secrets.token_hex(32)
+        db.session.flush()
+    except PlanQuotaExceeded as exc:
+        # The connector's user counts as one of the organisation's; the installation code stays valid, for once there is room.
+        db.session.rollback()
+        raise PairingError(403, "plan_quota_exceeded", str(exc)) from exc
+    access_token = secrets.token_urlsafe(32)
+    registration.access_token_hash = hash_token(access_token)
+    registration.access_token_used_at = server_now()
+    registration.pending_token_hash = None
+    registration.connection_token_hash = None
+    registration.status = "paired"
+    registration.paired_at = server_now()
+    _log(registration, "Paired")
+    db.session.commit()
+    return {"access_token": access_token, "connector_id": registration.id}
+
+
+def _short(value) -> str | None:
+    return value[:40] if isinstance(value, str) and value else None
+
+
+def _create_connector_user(registration: ConnectorRegistration) -> User:
+    from flexmeasures.data.services.users import create_user
+
+    return create_user(
+        email=f"connector-{registration.id}@connectors.flexmeasures.io",
+        username=f"Connector {registration.name} ({registration.id})",
+        password=secrets.token_urlsafe(32),
+        account_name=registration.account.name,
+        check_email_deliverability=False,
+    )
+
+
+def _registration_by_token(column, token: str | None) -> ConnectorRegistration:
+    if not token:
+        raise PairingError(401, "unauthorized", "No token.")
+    registration = db.session.execute(
+        select(ConnectorRegistration).filter(column == hash_token(token))
+    ).scalar_one_or_none()
+    if registration is None or registration.status != "paired":
+        raise PairingError(401, "unauthorized", "Unknown token.")
+    if registration.user is None or not registration.user.active:
+        raise PairingError(
+            401,
+            "user_inactive",
+            "The connector's user was deactivated or deleted; pair again with a new installation code.",
+        )
+    return registration
+
+
+def _registration_by_access_token(access_token: str | None) -> ConnectorRegistration:
+    """The connector whose access token this is, unless the token lay unused for too long; using it restarts its idle period."""
+    registration = _registration_by_token(
+        ConnectorRegistration.access_token_hash, access_token
+    )
+    now = server_now()
+    last_used = registration.access_token_used_at
+    max_idle = current_app.config["FLEXMEASURES_CONNECTOR_ACCESS_TOKEN_MAX_IDLE"]
+    if last_used is not None and last_used + max_idle <= now:
+        raise PairingError(
+            401,
+            "access_token_expired",
+            "The access token expired, as it was not used for too long; pair again with a new installation code.",
+        )
+    registration.access_token_used_at = now
+    return registration
+
+
+def initiate_session(access_token: str | None) -> dict:
+    """Hand out a renewed access token, which the connector must confirm within a minute; the current one stays valid until then."""
+    registration = _registration_by_access_token(access_token)
+    pending_token = secrets.token_urlsafe(32)
+    registration.pending_token_hash = hash_token(pending_token)
+    registration.pending_token_expires_at = server_now() + PENDING_TOKEN_TTL
+    db.session.commit()
+    return {"pending_token": pending_token}
+
+
+def confirm_session(pending_token: str | None) -> dict:
+    """The connector has stored its renewed token: make it the access token, and hand out a one-time connection token."""
+    registration = _registration_by_token(
+        ConnectorRegistration.pending_token_hash, pending_token
+    )
+    if registration.pending_token_expires_at <= server_now():
+        registration.pending_token_hash = None
+        db.session.commit()
+        raise PairingError(401, "unauthorized", "The renewed token expired.")
+    registration.access_token_hash = registration.pending_token_hash
+    registration.access_token_used_at = server_now()
+    registration.pending_token_hash = None
+    registration.pending_token_expires_at = None
+    connection_token = secrets.token_urlsafe(32)
+    registration.connection_token_hash = hash_token(connection_token)
+    registration.connection_token_expires_at = server_now() + CONNECTION_TOKEN_TTL
+    db.session.commit()
+    return {
+        "connection_token": connection_token,
+        "connector_id": registration.id,
+        **_api_token(registration),
+    }
+
+
+def _api_token(registration: ConnectorRegistration) -> dict:
+    """An API token for the connector's user, with which the connector calls the FlexMeasures API as that user.
+
+    It is a Flask-Security token, which lasts ``SECURITY_TOKEN_MAX_AGE`` (given in seconds as ``api_token_max_age``),
+    and which revoking the connector invalidates, as that gives the user a new ``fs_uniquifier``.
+    """
+    max_age = current_app.config.get("SECURITY_TOKEN_MAX_AGE")
+    if isinstance(max_age, timedelta):
+        # Depending on the Flask-Security version, the setting is normalized to a timedelta, see normalize_security_durations.
+        max_age = int(max_age.total_seconds())
+    return {
+        "api_token": registration.user.get_auth_token(),
+        "api_token_max_age": max_age,
+    }
+
+
+def renew_api_token(access_token: str | None) -> dict:
+    """Hand out a fresh API token for the connector's user, for a connector whose session outlasts its API token.
+
+    Unlike starting a session, this leaves the access token as it is, but it does keep it from expiring.
+    """
+    registration = _registration_by_access_token(access_token)
+    result = _api_token(registration)
+    db.session.commit()
+    return result
+
+
+def open_channel(connection_token: str | None) -> ConnectorRegistration:
+    """Spend a connection token, returning the connector it belongs to."""
+    registration = _registration_by_token(
+        ConnectorRegistration.connection_token_hash, connection_token
+    )
+    expired = registration.connection_token_expires_at <= server_now()
+    registration.connection_token_hash = None
+    registration.connection_token_expires_at = None
+    if expired:
+        db.session.commit()
+        raise PairingError(401, "unauthorized", "The connection token expired.")
+    registration.last_session_at = server_now()
+    db.session.commit()
+    return registration
+
+
+def revoke(registration: ConnectorRegistration) -> None:
+    """Invalidate every token of the connector, deactivate its user and close its channel."""
+    from flexmeasures.utils.connector_channel import kick
+
+    registration.status = "revoked"
+    registration.revoked_at = server_now()
+    _log(registration, "Revoked")
+    registration.installation_lookup = None
+    _withdraw_code(registration)
+    registration.access_token_hash = None
+    registration.pending_token_hash = None
+    registration.connection_token_hash = None
+    if registration.user is not None:
+        registration.user.active = False
+        # A new uniquifier invalidates the API auth tokens Flask-Security issued to the connector's user.
+        registration.user.fs_uniquifier = secrets.token_hex(32)
+    db.session.commit()
+    kick(registration.id)

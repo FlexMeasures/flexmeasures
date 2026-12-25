@@ -770,4 +770,30 @@ def delete_sensor(
     )
 
 
+@fm_delete_data.command("connector")
+@with_appcontext
+@click.option(
+    "--connector",
+    "slug",
+    type=str,
+    required=True,
+    help="Slug of the registered connector, as in its page's address (/connectors/<slug>).",
+)
+def delete_connector(slug: str):
+    """Revoke a registered connector: close its channel, invalidate its tokens and deactivate its user.
+
+    The registration is kept, as a record; installing the connector again takes a new registration.
+    """
+    from flexmeasures.data.services.connector_pairing import (
+        registration_by_slug,
+        revoke,
+    )
+
+    registration = registration_by_slug(slug)
+    if registration is None:
+        raise click.ClickException(f"No connector '{slug}' is registered.")
+    revoke(registration)
+    done(f"Revoked connector '{registration.name}'.")
+
+
 app.cli.add_command(fm_delete_data)

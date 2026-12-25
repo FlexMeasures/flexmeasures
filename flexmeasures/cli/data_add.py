@@ -3289,9 +3289,6 @@ def add_toy_account(kind: str, name: str, client_version: str | None, shell_vars
             click.echo(f"{variable_name}={variable_value}")
 
 
-app.cli.add_command(fm_add_data)
-
-
 def check_timezone(timezone):
     try:
         pytz.timezone(timezone)
@@ -3363,3 +3360,95 @@ def _assemble_plugin_automation_payload(
             "The source already determines the generator and its configuration."
         )
     return config, parameters
+
+
+@fm_add_data.command("connector")
+@with_appcontext
+@click.option(
+    "--name",
+    type=str,
+    required=True,
+    help="Name of the connector, as the connector pages show it.",
+)
+@click.option(
+    "--asset",
+    "asset",
+    type=GenericAssetIdField(),
+    required=True,
+    help="ID of the asset whose devices the connector pairs. On pairing, the connector gets a user in the asset's organisation, as a member.",
+)
+@click.option(
+    "--code-ttl",
+    "code_ttl",
+    type=click.IntRange(min=1, max=24 * 60),
+    default=15,
+    show_default=True,
+    help="Minutes the installation code is valid.",
+)
+def add_connector(name: str, asset: GenericAsset, code_ttl: int):
+    """Register a connector daemon, which pairs with this server by the installation code printed here, and then dials in.
+
+    The code is shown once; start the connector with this server's address (FLEXMEASURES_CONNECTOR_LINK_ORIGIN) and the code.
+    """
+    from flexmeasures.data.services.connector_pairing import create_registration
+
+    try:
+        registration, code = create_registration(
+            name, asset, ttl=timedelta(minutes=code_ttl)
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc))
+    db.session.commit()
+    _print_installation_code(registration, code)
+
+
+@fm_add_data.command("connector-installation-code")
+@with_appcontext
+@click.option(
+    "--connector",
+    "slug",
+    type=str,
+    required=True,
+    help="Slug of the registered connector, as in its page's address (/connectors/<slug>).",
+)
+@click.option(
+    "--code-ttl",
+    "code_ttl",
+    type=click.IntRange(min=1, max=24 * 60),
+    default=15,
+    show_default=True,
+    help="Minutes the installation code is valid.",
+)
+def add_connector_installation_code(slug: str, code_ttl: int):
+    """Hand out a new installation code for a registered connector, such as one which lost its token; pairing with it replaces the connector's token."""
+    from flexmeasures.data.services.connector_pairing import (
+        new_installation_code,
+        registration_by_slug,
+    )
+
+    registration = registration_by_slug(slug)
+    if registration is None:
+        raise click.ClickException(f"No connector '{slug}' is registered.")
+    code = new_installation_code(registration, ttl=timedelta(minutes=code_ttl))
+    db.session.commit()
+    _print_installation_code(registration, code)
+
+
+def _print_installation_code(registration, code) -> None:
+    origin = app.config.get("FLEXMEASURES_CONNECTOR_LINK_ORIGIN")
+    click.secho(
+        f"Connector '{registration.name}' (slug {registration.slug}, ID {registration.id}) for organisation '{registration.account.name}'.",
+        **MsgStyle.SUCCESS,
+    )
+    click.echo(f"Installation code: {code.code}")
+    click.echo(f"Valid until: {code.expires_at.isoformat()}")
+    if origin:
+        click.echo(f"FlexMeasures address: {origin}")
+    else:
+        click.secho(
+            "FLEXMEASURES_CONNECTOR_LINK_ORIGIN is not set, so connectors cannot pair with this server yet.",
+            **MsgStyle.WARN,
+        )
+
+
+app.cli.add_command(fm_add_data)

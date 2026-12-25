@@ -114,6 +114,37 @@ FlexMeasures calls the admin API server-side, so the token never reaches a brows
 Default: ``[]``
 
 
+FLEXMEASURES_CONNECTOR_LINK_ORIGIN
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The origin which connectors dial to pair with this server, such as ``"https://flexmeasures.example.com"``.
+Setting it lets the admins of an organisation add connectors themselves, on the :ref:`Connectors page of an asset <view_asset_connectors>`
+(as a host can with ``flexmeasures add connector``).
+Such a connector needs no entry in ``FLEXMEASURES_CONNECTORS``: it pairs with FlexMeasures by a one-time installation code and dials in, rather than being called at an admin URL.
+
+Put the origin exactly as connectors are configured to reach it: scheme and host, plus the port if it is not the scheme's default, with no trailing slash.
+It goes into the proofs both sides exchange while pairing, so a connector which was led to another address (a relay) cannot pair;
+for the same reason it comes from this setting, and never from a request's ``Host`` header.
+
+A paired connector keeps a WebSocket open to ``/api/connector-link/v1/channel``.
+A reverse proxy in front of FlexMeasures must pass WebSocket upgrades on to it, and the web server must allow long-lived connections.
+Each connected connector occupies one thread of the web server for as long as it is connected.
+The Docker image starts gunicorn with 2 workers of 4 threads, so 8 connectors would leave none for other requests:
+start it with (many) more threads than the connectors you expect, for example ``--threads 32``.
+
+Default: ``None`` (connectors cannot be added in the UI, nor pair with this server)
+
+
+FLEXMEASURES_CONNECTOR_ACCESS_TOKEN_MAX_IDLE
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+How long the access token of a connector which dials in lasts unused.
+The connector uses its access token to start a session and to renew its API token, and each use restarts this period.
+A connector which stays offline for longer has to pair again, with a new installation code.
+
+Default: ``timedelta(days=7)``
+
+
 UI
 --
 
