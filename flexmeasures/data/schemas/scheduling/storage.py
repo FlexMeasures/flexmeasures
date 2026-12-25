@@ -213,6 +213,9 @@ class OperationModeSchema(Schema):
     883.7 W of consumption declares:
 
         [{"consumption-range": ["0 W", "0 W"]}, {"consumption-range": ["883.7 W", "883.7 W"]}]
+
+    A mode may also state the ``charging-efficiency`` and ``discharging-efficiency`` the device converts at while it runs in that mode,
+    which replace the ones of the device.
     """
 
     consumption_range = fields.List(
@@ -235,6 +238,32 @@ class OperationModeSchema(Schema):
             description="Production power range [min, max] of this operation mode "
             "(non-negative; positive is production). Negative (production) values "
             "of an S2 power-range map to this field, with their sign flipped.",
+        ),
+    )
+    charging_efficiency = VariableQuantityField(
+        "%",
+        data_key="charging-efficiency",
+        required=False,
+        value_validator=validate.Range(min=0),
+        metadata=dict(
+            description="Efficiency from the commodity (e.g. electricity) to the storage's state of charge "
+            "while the device runs in this operation mode. "
+            "Replaces the charging-efficiency (or roundtrip-efficiency) of the device, and accepts the same formats. "
+            "Requires a consumption-range.",
+            example="350%",
+        ),
+    )
+    discharging_efficiency = VariableQuantityField(
+        "%",
+        data_key="discharging-efficiency",
+        required=False,
+        value_validator=validate.Range(min=0, min_inclusive=False),
+        metadata=dict(
+            description="Efficiency from the storage's state of charge to the commodity (e.g. electricity) "
+            "while the device runs in this operation mode. "
+            "Replaces the discharging-efficiency (or roundtrip-efficiency) of the device, and accepts the same formats. "
+            "Requires a production-range.",
+            example="90%",
         ),
     )
 
@@ -315,6 +344,19 @@ class OperationModeSchema(Schema):
                 "When an operation mode combines consumption-range and production-range, "
                 "both must start at 0 (so they form one contiguous band through zero)."
             )
+
+    @validates_schema
+    def check_efficiencies_have_a_range(self, data: dict, **kwargs):
+        """An efficiency only makes sense in a mode that can run in its direction."""
+        for efficiency, power_range in (
+            ("charging_efficiency", "consumption_range"),
+            ("discharging_efficiency", "production_range"),
+        ):
+            if efficiency in data and data.get(power_range) is None:
+                raise ValidationError(
+                    f"An operation mode can only state a {self.fields[efficiency].data_key} together with a {self.fields[power_range].data_key}.",
+                    field_name=self.fields[efficiency].data_key,
+                )
 
 
 #: The ways a device can move its power away from its plan, as signed power moves (positive is consumption):
