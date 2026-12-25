@@ -20,6 +20,19 @@ from flexmeasures.data.models.planning import (
     SchedulerOutputType,
     StockCommitment,
 )
+from flexmeasures.data.models.planning.end_value import (
+    RELATIVE_BREACH_PRICE,
+    STOCK_VALUE_NAME,
+    TypicalClock,
+    TypicalPeriod,
+    TypicalStock,
+    reachable_levels,
+    stock_value_commitments,
+    typical_bounds,
+    typical_deviations,
+    value_of_unchanged_stock,
+    value_stocks,
+)
 from flexmeasures.data.models.planning.devices import (
     DeviceInventory,
     _resolve_stock_key,
@@ -547,6 +560,8 @@ class MetaStorageScheduler(Scheduler):
 
         commodity_contexts = self._get_commodity_contexts(commodity_to_devices)
         price_frames_by_commodity = {}
+        # Per commodity, the consumption price and the production price, as given
+        energy_prices = {}
 
         for commodity, devices in commodity_to_devices.items():
             # Skip commodities without any devices (e.g. no electricity devices in an
@@ -601,6 +616,7 @@ class MetaStorageScheduler(Scheduler):
                 continue
 
             # Energy prices for this commodity.
+            energy_prices[commodity] = (consumption_price, production_price)
             up_deviation_prices = get_continuous_series_sensor_or_quantity(
                 variable_quantity=consumption_price,
                 unit=self.flex_context["shared_currency_unit"] + "/MWh",
@@ -1876,6 +1892,17 @@ class MetaStorageScheduler(Scheduler):
         # Device indices each EMS constraint DataFrame applies to (one group per commodity).
         self.ems_constraint_groups = ems_constraint_groups
         self.ems_constraint_group_labels = ems_constraint_group_labels
+        commitments += self._value_stocks_at_end(
+            start,
+            end,
+            resolution,
+            belief_time,
+            soc_at_start,
+            device_constraints,
+            ems_constraints,
+            commitments,
+            energy_prices,
+        )
         return (
             sensors,
             start,
@@ -1886,6 +1913,164 @@ class MetaStorageScheduler(Scheduler):
             ems_constraints,
             commitments,
         )
+
+    def _value_stocks_at_end(
+        self,
+        start: pd.Timestamp,
+        end: pd.Timestamp,
+        resolution: timedelta,
+        belief_time: datetime | None,
+        soc_at_start: list[float | None],
+        device_constraints: list[pd.DataFrame],
+        ems_constraints: list[pd.DataFrame],
+        commitments: list[FlowCommitment | StockCommitment],
+        energy_prices: dict[str, tuple],
+    ) -> list[StockCommitment]:
+        """Value the energy left in each stock at the end of the schedule, so the schedule does not sell or use it all just because it ends.
+
+        See the ``end_value`` module for how the values come about.
+
+        :param soc_at_start:  per device, the starting stock in MWh (set for the first device of each stock only).
+        :param energy_prices: per commodity with energy prices, the consumption price and the production price, as given in the flex-context.
+        """
+        clock = TypicalClock(end, pd.Timedelta(resolution))
+        after = (end, end + clock.number_of_steps * clock.step)
+        currency = self.flex_context["shared_currency_unit"]
+
+        def price_after(price) -> np.ndarray:
+            return clock.continue_known(
+                get_continuous_series_sensor_or_quantity(
+                    variable_quantity=price,
+                    unit=currency + "/MWh",
+                    query_window=(end - clock.steps_per_day * clock.step, after[1]),
+                    resolution=resolution,
+                    beliefs_before=belief_time,
+                )
+            )
+
+        def levels_after(soc_values, how: str) -> np.ndarray:
+            """The limits on the stock at the end of each step after the schedule."""
+            if soc_values is None or isinstance(soc_values, pd.Series):
+                return np.full(clock.number_of_steps, np.nan)
+            values = get_continuous_series_sensor_or_quantity(
+                variable_quantity=soc_values,
+                unit="MWh",
+                query_window=(after[0] + resolution, after[1] + resolution),
+                resolution=resolution,
+                beliefs_before=belief_time,
+                as_instantaneous_events=True,
+                resolve_overlaps=how,
+            ).to_numpy(dtype=float)
+            steps = values.reshape(clock.number_of_steps, clock.slots_per_step)
+            return getattr(np, f"f{how}").reduce(steps, axis=1)
+
+        slots_per_hour = timedelta(hours=1) / resolution
+        bounds, bounds_after = typical_bounds(device_constraints, clock)
+        stocks = {}
+        changeable = {}
+        for stock_key, devices in self.stock_groups.items():
+            d0 = devices[0]
+            if soc_at_start[d0] is None:
+                continue
+            stock_model = self.stock_models.get(stock_key) or {}
+            low, high = reachable_levels(
+                soc_at_start[d0], devices, bounds, 1 / slots_per_hour
+            )
+            soc_min = stock_model.get("soc_min")
+            soc_max = stock_model.get("soc_max")
+            soc_min = -np.inf if soc_min is None else soc_min
+            soc_max = np.inf if soc_max is None else soc_max
+            targets = stock_model.get("soc_targets")
+            stocks[stock_key] = TypicalStock(
+                devices=devices,
+                level_min=max(low, soc_min),
+                level_max=min(high, soc_max),
+                minima=np.fmax.reduce(
+                    [
+                        np.full(clock.number_of_steps, soc_min),
+                        levels_after(stock_model.get("soc_minima"), "max"),
+                        levels_after(targets, "max"),
+                    ]
+                ),
+                maxima=np.fmin.reduce(
+                    [
+                        np.full(clock.number_of_steps, soc_max),
+                        levels_after(stock_model.get("soc_maxima"), "min"),
+                        levels_after(targets, "min"),
+                    ]
+                ),
+            )
+            stock = stocks[stock_key]
+            if not np.isfinite([stock.level_min, stock.level_max]).all():
+                # Without limits on the stock or on the power of its devices, there is no telling what more of it is worth.
+                stocks.pop(stock_key)
+            elif stock.level_max - stock.level_min > 1e-9:
+                changeable[stock_key] = d0
+            else:
+                stock.level_max = stock.level_min
+        if not changeable:
+            return []
+
+        prices_after = {
+            commodity: (price_after(consumption_price), price_after(production_price))
+            for commodity, (
+                consumption_price,
+                production_price,
+            ) in energy_prices.items()
+        }
+        max_price = max(
+            (
+                np.nanmax(np.abs(p), initial=0)
+                for ps in prices_after.values()
+                for p in ps
+            ),
+            default=0,
+        )
+        if max_price == 0:
+            # Energy costs nothing after the schedule.
+            return []
+        breach_price = RELATIVE_BREACH_PRICE * max_price
+
+        values = value_stocks(
+            TypicalPeriod(
+                step=clock.hours,
+                breach_price=breach_price,
+                bounds=bounds_after,
+                stocks=stocks,
+                deviations=typical_deviations(
+                    commitments,
+                    clock,
+                    self.device_inventory.commodity_to_devices,
+                    breach_price,
+                    prices_after,
+                ),
+                power_limits=[
+                    (
+                        devices,
+                        clock.repeat_last_day(constraints["derivative min"]),
+                        clock.repeat_last_day(constraints["derivative max"]),
+                    )
+                    for devices, constraints in zip(
+                        self.ems_constraint_groups, ems_constraints
+                    )
+                ],
+                coupling_groups=self.coupling_groups,
+                balance_groups=self.balance_groups,
+            )
+        )
+        if values is None:
+            current_app.logger.warning(
+                "Could not determine what the energy left in storage at the end of the schedule is worth, so the schedule gives it no value."
+            )
+            return []
+        index = initialize_index(start, end, resolution)
+        return [
+            commitment
+            for stock_key, d0 in changeable.items()
+            for commitment in stock_value_commitments(
+                stock_key, d0, soc_at_start[d0], *values[stock_key], index=index
+            )
+        ]
 
     def _resolve_commitment_scope(
         self, scoped_sensors, scoped_group
@@ -3067,7 +3252,7 @@ class MetaStorageScheduler(Scheduler):
 
 
 class StorageScheduler(MetaStorageScheduler):
-    __version__ = "10"
+    __version__ = "11"
     __author__ = "Seita"
 
     @staticmethod
@@ -5159,7 +5344,7 @@ class StorageScheduler(MetaStorageScheduler):
         and a MW less costs what taking more in another slot costs there (the marginal price just above it),
         each scaled by the device's efficiencies, and only where the device has room to move that way in ``t'``
         and its stock (with its group's other devices at their plans) stays within its limits between ``t`` and ``t'``, soft limits counted as hard ones.
-        Keeping the energy to the end of the horizon (or doing without it) is worth nothing, as the plan values no stock beyond its horizon.
+        Keeping the energy to the end of the horizon (or doing without it) is worth what the plan's commitments on the stock at the end say (see :meth:`_value_stocks_at_end`), which count as soft limits.
         Where no exchange is open, the device cannot use (or miss) the energy at any price, which counts as :attr:`HARD_KINK_PRICE`.
         Finally, each value is capped by the connection's own marginal price in slot ``t``, so that the plan stays the device's best choice where nothing deviates.
 
@@ -5320,7 +5505,8 @@ class StorageScheduler(MetaStorageScheduler):
                         (slope_above[t2] / rate_up[t2] + lower_cost) * rate_down[t],
                     )
             else:
-                # Keeping the energy to the end of the horizon, or doing without it, is worth only what it does on the soft limits on the way.
+                # Keeping the energy to the end of the horizon, or doing without it, is worth what it does on the soft limits on the way,
+                # which include the value of the stock at the end.
                 if higher_ok and room_above[n - 1]:
                     value_up[t] = max(
                         value_up[t], (higher_gain + gain_higher[n - 1]) * rate_up[t]
@@ -7528,6 +7714,8 @@ def report_commitment_costs_by_name(commitments, costs) -> dict[str, float]:
         if c.provenance == "custom" and key in scheduler_commitment_names:
             key = f"{c.name} (custom)"
             colliding_names.add(c.name)
+        if c.provenance == "scheduler" and c.name == STOCK_VALUE_NAME:
+            cost -= value_of_unchanged_stock(c)
         costs_by_name[key] = costs_by_name.get(key, 0) + cost
     # Warn once per colliding name (custom commitments are bound per device).
     for name in sorted(colliding_names):
