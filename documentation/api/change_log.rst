@@ -5,6 +5,11 @@ API change log
 
 .. note:: The FlexMeasures API follows its own versioning scheme. This is also reflected in the URL (e.g. `/api/v3_0`), allowing developers to upgrade at their own pace.
 
+v3.0-37 (FlexMeasures v1.1.6) | January xx, 2027
+""""""""""""""""""""""""""""""""""""""""""""""""
+
+- ``GET /api/v3_0/jobs/<uuid>`` and ``GET /api/v3_0/sensors/<id>/schedules/<uuid>`` answer a deferred job with its ``DEFERRED`` status and the status and id of the job it waits for, rather than failing with a 500. ``GET /api/v3_0/sensors/<id>/schedules/<uuid>`` serves the sensor's schedule for the job id that ``POST /api/v3_0/assets/<id>/schedules/trigger`` returns for a sequential schedule, as documented, rather than failing with a 500; it answers ``UNKNOWN_SCHEDULE`` once the chain's device jobs have expired [see `PR #3074 <https://www.github.com/FlexMeasures/flexmeasures/pull/3074>`_].
+
 v3.0-37 (FlexMeasures v1.1.4) | December 14, 2026
 """""""""""""""""""""""""""""""""""""""""""""""""
 
