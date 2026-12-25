@@ -1747,9 +1747,10 @@ class SensorAPI(FlaskView):
                             groups:
                               type: array
                               description: |
-                                Only present where the device belongs to a group of devices with its own capacities, such as a feeder or a hybrid inverter.
+                                Only present where the device belongs to a group of devices with its own capacities, such as a feeder or a hybrid inverter,
+                                or to several groups, such as the phases of a connection.
                                 Per group, its own reference (its planned flow) and the range within which its flow may deviate from it.
-                                The client caps the device's setpoint so that the group's flow stays within ``reference + range``,
+                                The client caps the device's setpoint so that each group's flow stays within its ``reference + range``,
                                 given what the group's other members (``members``, by power sensor) run at that moment, and their plans for those it does not know;
                                 what the cap leaves of the deviation passes to the devices after it in the order of the flex-model, as any deviation a device does not absorb.
                               items:
@@ -1762,7 +1763,19 @@ class SensorAPI(FlaskView):
                                     type: array
                                     items:
                                       type: object
-                                    description: 'The power sensors of the group''s devices, as sensor references, such as ``{"sensor": 15}``.'
+                                      properties:
+                                        sensor:
+                                          type: integer
+                                          description: The member's power sensor.
+                                        share:
+                                          type: number
+                                          description: |
+                                            The share of the member's power that counts towards the group, above 0 and below 1.
+                                            Only present for a member that does not count in full.
+                                    description: |
+                                      The power sensors of the group's devices, as sensor references, such as ``{"sensor": 15}``.
+                                      A member of which only a share of its power counts towards the group (such as a three-phase device on one phase) comes with that ``share``, such as ``{"sensor": 15, "share": 0.5}``:
+                                      a deviation of the member from its plan then moves the group's flow by that share of it, so in the member's own power, the group's room is divided by the share.
                                   reference:
                                     type: number
                                     description: The group's planned flow.

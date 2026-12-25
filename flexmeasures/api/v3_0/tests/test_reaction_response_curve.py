@@ -231,3 +231,30 @@ def test_a_group_is_referenced_as_in_the_flex_model(label, reference):
     from flexmeasures.data.services.scheduling import _group_reference
 
     assert _group_reference(label) == reference
+
+
+def test_a_members_share_is_served_only_where_it_does_not_count_in_full():
+    """Members keep their form, a sensor reference, and one that counts for a share of its power says so, from the scheduling job up to the response."""
+    from types import SimpleNamespace
+
+    from flexmeasures.data.services.scheduling import _member_references
+
+    members = _member_references(
+        [SimpleNamespace(id=1), None, SimpleNamespace(id=2)], [1.0, 1.0, 1 / 3]
+    )
+    assert members == [{"sensor": 1}, {"sensor": 2, "share": pytest.approx(1 / 3)}]
+
+    meta = _meta([BATTERY_CURVE])
+    meta["groups"] = [
+        [
+            {
+                "group": {"asset": 7},
+                "members": members,
+                "reference": 0.002,
+                "range": [None, 0.001],
+            }
+        ]
+    ]
+    for sign in (1, -1):
+        (served,) = _serve(meta, [0.0], sign=sign)
+        assert served["groups"][0]["members"] == members

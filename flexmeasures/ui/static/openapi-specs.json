@@ -1264,7 +1264,7 @@
                           },
                           "groups": {
                             "type": "array",
-                            "description": "Only present where the device belongs to a group of devices with its own capacities, such as a feeder or a hybrid inverter.\nPer group, its own reference (its planned flow) and the range within which its flow may deviate from it.\nThe client caps the device's setpoint so that the group's flow stays within <code>reference + range</code>,\ngiven what the group's other members (<code>members</code>, by power sensor) run at that moment, and their plans for those it does not know;\nwhat the cap leaves of the deviation passes to the devices after it in the order of the flex-model, as any deviation a device does not absorb.\n",
+                            "description": "Only present where the device belongs to a group of devices with its own capacities, such as a feeder or a hybrid inverter,\nor to several groups, such as the phases of a connection.\nPer group, its own reference (its planned flow) and the range within which its flow may deviate from it.\nThe client caps the device's setpoint so that each group's flow stays within its <code>reference + range</code>,\ngiven what the group's other members (<code>members</code>, by power sensor) run at that moment, and their plans for those it does not know;\nwhat the cap leaves of the deviation passes to the devices after it in the order of the flex-model, as any deviation a device does not absorb.\n",
                             "items": {
                               "type": "object",
                               "properties": {
@@ -1275,9 +1275,19 @@
                                 "members": {
                                   "type": "array",
                                   "items": {
-                                    "type": "object"
+                                    "type": "object",
+                                    "properties": {
+                                      "sensor": {
+                                        "type": "integer",
+                                        "description": "The member's power sensor."
+                                      },
+                                      "share": {
+                                        "type": "number",
+                                        "description": "The share of the member's power that counts towards the group, above 0 and below 1.\nOnly present for a member that does not count in full.\n"
+                                      }
+                                    }
                                   },
-                                  "description": "The power sensors of the group's devices, as sensor references, such as <code>{\"sensor\": 15}</code>."
+                                  "description": "The power sensors of the group's devices, as sensor references, such as <code>{\"sensor\": 15}</code>.\nA member of which only a share of its power counts towards the group (such as a three-phase device on one phase) comes with that <code>share</code>, such as <code>{\"sensor\": 15, \"share\": 0.5}</code>:\na deviation of the member from its plan then moves the group's flow by that share of it, so in the member's own power, the group's room is divided by the share.\n"
                                 },
                                 "reference": {
                                   "type": "number",
@@ -7836,6 +7846,30 @@
         ],
         "additionalProperties": false
       },
+      "GroupMembership": {
+        "type": "object",
+        "properties": {
+          "sensor": {
+            "type": "integer"
+          },
+          "asset": {
+            "type": "integer"
+          },
+          "share": {
+            "description": "The share of the device's power that counts towards the group, as a fraction, a percentage or a number. Defaults to 100%.",
+            "example": "1/3",
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "number"
+              }
+            ]
+          }
+        },
+        "description": "Membership of a group of devices whose aggregate power is constrained, with the share of the device's power that counts towards the group."
+      },
       "AnnotationSchema": {
         "type": "object",
         "properties": {
@@ -9275,11 +9309,22 @@
             }
           },
           "group": {
-            "description": "Reference to a group of devices whose aggregate power is constrained. The recommended form identifies the group by the <code>asset</code> that represents the shared equipment (<code>{\"asset\": <id>}</code>, e.g. a sub-EMS asset in the tree); a power <code>sensor</code> (<code>{\"sensor\": <id>}</code>) is also accepted - give exactly one of the two.\nThe referenced asset or sensor should itself get its own flex-model entry defining the group's <code>power-capacity</code> (hard constraint) and/or <code>consumption-capacity</code>/<code>production-capacity</code> (soft constraints with default breach prices).\nWhen the group is referenced by <code>asset</code>, the group entry defines no power sensor of its own; the group's aggregate power is saved via that entry's own <code>consumption</code> and/or <code>production</code> output sensors, following the usual output-sensor conventions.\nWhen the group is referenced by <code>sensor</code>, the group's scheduled aggregate power is saved directly to that group sensor.\n",
+            "description": "Reference to a group of devices whose aggregate power is constrained. The recommended form identifies the group by the <code>asset</code> that represents the shared equipment (<code>{\"asset\": <id>}</code>, e.g. a sub-EMS asset in the tree); a power <code>sensor</code> (<code>{\"sensor\": <id>}</code>) is also accepted - give exactly one of the two.\nThe referenced asset or sensor should itself get its own flex-model entry defining the group's <code>power-capacity</code> (hard constraint) and/or <code>consumption-capacity</code>/<code>production-capacity</code> (soft constraints with default breach prices).\nWhen the group is referenced by <code>asset</code>, the group entry defines no power sensor of its own; the group's aggregate power is saved via that entry's own <code>consumption</code> and/or <code>production</code> output sensors, following the usual output-sensor conventions.\nWhen the group is referenced by <code>sensor</code>, the group's scheduled aggregate power is saved directly to that group sensor.\nA <code>share</code> says how much of the device's own power counts towards the group, as a fraction (<code>\"1/3\"</code>), a percentage (<code>\"50%\"</code>) or a number (<code>0.5</code>); by default, the device counts in full.\nA device behind several pieces of equipment that each have a limit of their own, such as the phases of a connection, lists them: <code>[{\"asset\": 7, \"share\": \"1/3\"}, {\"asset\": 8, \"share\": \"1/3\"}, {\"asset\": 9, \"share\": \"1/3\"}]</code> for a balanced three-phase device.\nA device can only belong to several groups if none of these belongs to a group itself, and, if the device sets <code>react</code>, if none of them has a soft constraint.\n",
             "example": {
               "asset": 7
             },
-            "$ref": "#/components/schemas/GroupReference"
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GroupMembership"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/GroupMembership"
+                },
+                "minItems": 1
+              }
+            ]
           },
           "inflexible-consumption": {
             "description": "Power (or energy) sensors representing loads that are relevant, but not flexible in the timing of their demand.\nFor example, a sensor recording the power of a base load that is connected behind the main meter, and whose consumption falls under the same contract as the flexible device(s) being scheduled.\nTheir power demand cannot be adjusted but still matters for finding the best schedule for other devices.\n\nThe sign convention is determined by the key name: positive values denote consumption.\nSensors that explicitly record consumption as negative values (<code>consumption_is_positive</code> attribute set to false) are rejected here; list them under <code>inflexible-production</code> instead.\n\nEach entry is a sensor reference, optionally with source filters. In the flex-context this is a list of such references (site-level base load); in a flex-model entry it is a single reference, so that an inflexible device modelled as its own asset can join a <code>group</code> like any other member.\n",

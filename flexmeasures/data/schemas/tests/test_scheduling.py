@@ -1,3 +1,4 @@
+from fractions import Fraction
 from datetime import datetime
 import pytz
 import pytest
@@ -1400,6 +1401,72 @@ def test_storage_flex_model_group_field(db, app, setup_dummy_sensors, dummy_asse
         # Neither sensor nor asset given: rejected
         with pytest.raises(ValidationError, match="exactly one"):
             schema.load({"group": {}})
+
+
+def test_storage_flex_model_group_field_with_shares(
+    db, app, setup_dummy_sensors, dummy_asset
+):
+    """The `group` field takes a share, and a list of groups, and says what is wrong with each of them."""
+    energy_sensor, _, _, power_sensor = setup_dummy_sensors
+    asset, sensor = {"asset": dummy_asset.id}, {"sensor": power_sensor.id}
+
+    for schema in (
+        StorageFlexModelSchema(
+            start=datetime(2026, 6, 1, tzinfo=pytz.UTC), sensor=None
+        ),
+        DBStorageFlexModelSchema(),
+    ):
+        # One group stays one reference, with an exact share.
+        for given, share in (
+            ("1/3", Fraction(1, 3)),
+            ("33.3%", Fraction(333, 1000)),
+            ("100%", 1),
+            (0.25, Fraction(1, 4)),
+            (1, 1),
+        ):
+            loaded = schema.load({"group": {**asset, "share": given}})
+            assert loaded["group"] == {"asset": dummy_asset, "share": share}
+            # and what is dumped loads as the same share
+            assert schema.load(schema.dump(loaded))["group"] == loaded["group"]
+
+        # A list stays a list, also with one group in it, and a share is not filled in.
+        groups = [{**asset, "share": "1/3"}, sensor]
+        loaded = schema.load({"group": groups})
+        assert loaded["group"] == [
+            {"asset": dummy_asset, "share": Fraction(1, 3)},
+            {"sensor": power_sensor},
+        ]
+        assert schema.dump(loaded)["group"] == groups
+        assert schema.load({"group": [asset]})["group"] == [{"asset": dummy_asset}]
+
+        for share in ("0", "0%", 0, "110%", "4/3", 33.3, -0.5, "a third", True, None):
+            with pytest.raises(ValidationError) as error:
+                schema.load({"group": {**asset, "share": share}})
+            assert list(error.value.messages["group"]) == ["share"], share
+
+        # In a list, the message comes with the position of the group it is about.
+        with pytest.raises(ValidationError) as error:
+            schema.load({"group": [asset, {**sensor, "share": "2"}, {"sensor": -1}]})
+        assert sorted(error.value.messages["group"]) == [1, 2]
+
+        for groups, message in (
+            ([], "lists no groups"),
+            ([asset, {**asset, "share": "1/3"}], "more than once"),
+            ([asset, {"sensor": energy_sensor.id}], "power unit"),
+        ):
+            with pytest.raises(ValidationError, match=message):
+                schema.load({"group": groups})
+
+
+def test_a_share_belongs_to_a_device_only(db, app, dummy_asset):
+    """A commitment binds a whole group, so its `group` takes neither a share nor a list."""
+    from flexmeasures.data.schemas.scheduling import CommitmentSchema
+
+    group = {"asset": dummy_asset.id}
+    for refused in ({**group, "share": "1/3"}, [group]):
+        with pytest.raises(ValidationError) as error:
+            CommitmentSchema().load({"name": "contract", "group": refused})
+        assert "group" in error.value.messages
 
 
 @pytest.mark.parametrize(

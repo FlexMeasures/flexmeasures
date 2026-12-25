@@ -11,9 +11,12 @@ Percentages can be converted to units of some physical capacity if a capacity is
 
 from __future__ import annotations
 
+import math
 import numbers
+import re
 import tokenize
 from datetime import timedelta
+from fractions import Fraction
 from typing import Any
 
 from moneyed import list_all_currencies, Currency
@@ -626,3 +629,41 @@ def convert_units(
             # int or float
             data = to_magnitudes[0]
     return data
+
+
+def parse_share(value: Any) -> Fraction:
+    """Read a share of a whole, written as a fraction ("1/3"), a percentage ("33.3%") or a number (0.333).
+
+    The result is exact, so that three shares of "1/3" add up to one.
+
+    >>> parse_share("1/3")
+    Fraction(1, 3)
+    >>> parse_share("50%")
+    Fraction(1, 2)
+    >>> parse_share(0.25)
+    Fraction(1, 4)
+
+    :raises ValueError: When the value is not written as a share, or lies outside the range above 0% up to 100%.
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"{value!r} is not a share.")
+    if isinstance(value, (int, float, Fraction)):
+        text = str(value)
+        share = Fraction(text) if math.isfinite(value) else None
+    else:
+        text = value.strip() if isinstance(value, str) else ""
+        share = None
+        # The length is limited, as an exact fraction gets as long as its text.
+        if len(text) <= 32 and re.fullmatch(
+            r"\d+(\.\d+)?\s*(%|/\s*\d+(\.\d+)?)?", text, flags=re.ASCII
+        ):
+            numerator, _, denominator = text.partition("/")
+            if numerator.endswith("%"):
+                numerator, denominator = numerator[:-1], "100"
+            divisor = Fraction((denominator or "1").strip())
+            share = Fraction(numerator.strip()) / divisor if divisor else None
+    if share is None:
+        raise ValueError(f"{value!r} is not a share.")
+    if not 0 < share <= 1:
+        raise ValueError(f"{value!r} is not above 0% and at most 100%.")
+    return share

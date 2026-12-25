@@ -20,7 +20,7 @@ from flexmeasures.data.schemas.generic_assets import GenericAssetIdField
 from flexmeasures.data.schemas.units import QuantityField
 from flexmeasures.data.schemas.scheduling import metadata
 from flexmeasures.data.schemas.scheduling.groups import (
-    GroupReferenceSchema,
+    GroupMembershipField,
     validate_group_sensor_is_power_sensor,
 )
 from flexmeasures.data.schemas.sensors import (
@@ -408,8 +408,7 @@ class StorageFlexModelSchema(Schema):
         validate=validate.Length(min=1),
         metadata=metadata.OPERATION_MODES.to_dict(),
     )
-    group = fields.Nested(
-        GroupReferenceSchema,
+    group = GroupMembershipField(
         data_key="group",
         required=False,
         metadata=metadata.GROUP.to_dict(),
@@ -625,7 +624,7 @@ class StorageFlexModelSchema(Schema):
             )
 
     @validates("group")
-    def validate_group(self, group: dict, **kwargs):
+    def validate_group(self, group: dict | list[dict], **kwargs):
         validate_group_sensor_is_power_sensor(group)
 
     @validates_schema(pass_original=True)
@@ -768,8 +767,7 @@ class DBStorageFlexModelSchema(Schema):
     consumption = fields.Nested(OutputSensorReferenceSchema)
     production = fields.Nested(OutputSensorReferenceSchema)
 
-    group = fields.Nested(
-        GroupReferenceSchema,
+    group = GroupMembershipField(
         data_key="group",
         required=False,
         metadata=metadata.GROUP.to_dict(),
@@ -951,7 +949,7 @@ class DBStorageFlexModelSchema(Schema):
         }
 
     @validates("group")
-    def validate_group(self, group: dict, **kwargs):
+    def validate_group(self, group: dict | list[dict], **kwargs):
         validate_group_sensor_is_power_sensor(group)
 
     @validates_schema(pass_original=True)
