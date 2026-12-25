@@ -1,9 +1,12 @@
 """
-Connector pages: manage the connector daemons configured in ``FLEXMEASURES_CONNECTORS`` through their admin API.
+Connector pages: manage connector daemons through their admin API.
+
+A connector is either configured by the host, in ``FLEXMEASURES_CONNECTORS``,
+or registered on an asset's Connectors page, after which it pairs with FlexMeasures by an installation code and dials in (see ``connector_pairing``).
 
 The server-wide pages are for platform admins. An admin reader can look, only an admin can hand out pairing codes and unpair devices.
 A connector with an ``asset`` also shows on that asset's own Connectors page, to everyone who may read the asset,
-where whoever has the ``manage-connectors`` permission on the asset can hand out pairing codes and unpair devices, too.
+where whoever has the ``manage-connectors`` permission on the asset can hand out pairing codes and unpair devices, and register and revoke connectors, too.
 Every call to a daemon happens here, server-side, so its admin token never reaches the browser,
 and a daemon which cannot be reached shows as unreachable rather than failing the page.
 Every form on these pages carries a CSRF token, which each action checks before it calls the daemon.
@@ -26,7 +29,9 @@ from flexmeasures.auth.policy import (
     user_has_admin_access,
 )
 from flexmeasures.data import db
+from flexmeasures.data.models.connector_registrations import ConnectorRegistration
 from flexmeasures.data.models.generic_assets import GenericAsset
+from flexmeasures.data.services import connector_pairing
 from flexmeasures.ui.utils.auth_utils import user_can_access
 from flexmeasures.ui.utils.view_utils import render_flexmeasures_template
 from flexmeasures.utils.connector_admin import (
@@ -39,12 +44,20 @@ from flexmeasures.utils.connector_admin import (
     connectors_of_asset,
     get_connector,
 )
+from flexmeasures.utils.connector_channel import (
+    ChannelAdminClient,
+    ConnectorNotConnected,
+    is_online,
+)
 
 #: Bootstrap badge class per health status.
 HEALTH_BADGES = {
     "ok": "text-bg-success",
     "degraded": "text-bg-warning",
     "unreachable": "text-bg-danger",
+    "connected": "text-bg-success",
+    "not connected": "text-bg-danger",
+    "awaiting installation": "text-bg-secondary",
 }
 
 #: Labels per connector kind, as the daemon reports it in the ``connector`` field of its health.
@@ -81,6 +94,40 @@ def csrf_protected(view):
     return wrapper
 
 
+def _registration_config(registration: ConnectorRegistration) -> ConnectorConfig:
+    """A registered connector, as the pages and the admin client see a connector."""
+    return ConnectorConfig(
+        name=registration.name,
+        slug=registration.slug,
+        admin_url="",
+        registration_id=registration.id,
+        asset_id=registration.asset_id,
+    )
+
+
+def _registration_of(connector: ConnectorConfig) -> ConnectorRegistration | None:
+    if connector.registration_id is None:
+        return None
+    return db.session.get(ConnectorRegistration, connector.registration_id)
+
+
+def _find_connector(slug: str) -> ConnectorConfig | None:
+    """The configured or registered connector with this slug, or None."""
+    connector = get_connector(slug)
+    if connector is not None:
+        return connector
+    registration = connector_pairing.registration_by_slug(slug)
+    return _registration_config(registration) if registration is not None else None
+
+
+def _connectors_of(asset: GenericAsset) -> list[ConnectorConfig]:
+    """The connectors which pair the devices of this asset: the configured ones, then the registered ones."""
+    return connectors_of_asset(asset.id) + [
+        _registration_config(registration)
+        for registration in connector_pairing.registrations(asset.id)
+    ]
+
+
 def _asset_of(connector: ConnectorConfig) -> GenericAsset | None:
     """The asset whose devices the connector pairs, or None if it has none, or the asset is gone."""
     if connector.asset_id is None:
@@ -93,6 +140,12 @@ def _user_may_manage(connector: ConnectorConfig | None) -> bool:
     if user_has_admin_access(current_user, "update"):
         return True
     asset = _asset_of(connector) if connector is not None else None
+    return _user_may_manage_connectors_of(asset)
+
+
+def _user_may_manage_connectors_of(asset: GenericAsset | None) -> bool:
+    if user_has_admin_access(current_user, "update"):
+        return True
     return asset is not None and user_can_access(asset, "manage-connectors")
 
 
@@ -101,7 +154,7 @@ def connector_manager_required(view):
 
     @wraps(view)
     def wrapper(self, slug: str, *args, **kwargs):
-        if not _user_may_manage(get_connector(slug)):
+        if not _user_may_manage(_find_connector(slug)):
             raise Forbidden("You may not manage this connector.")
         return view(self, slug, *args, **kwargs)
 
@@ -125,17 +178,32 @@ def _explain(exc: ConnectorUnavailable) -> tuple[str, str | None]:
 
 
 def _connector_or_404(slug: str) -> ConnectorConfig:
-    connector = get_connector(slug)
+    connector = _find_connector(slug)
     if connector is None:
-        raise NotFound(f"No connector '{slug}' is configured.")
+        raise NotFound(f"There is no connector '{slug}'.")
     return connector
 
 
+def _registration_or_404(slug: str) -> ConnectorRegistration:
+    registration = connector_pairing.registration_by_slug(slug)
+    if registration is None:
+        raise NotFound(f"No connector '{slug}' is registered.")
+    return registration
+
+
 def _client(connector: ConnectorConfig) -> ConnectorAdminClient:
+    if connector.registration_id is not None:
+        return ChannelAdminClient(connector)
     return ConnectorAdminClient(connector)
 
 
-def _status(health: dict | None) -> str:
+def _status(
+    health: dict | None, registration: ConnectorRegistration | None = None
+) -> str:
+    if registration is not None and registration.status == "awaiting_installation":
+        return "awaiting installation"
+    if health is None and registration is not None:
+        return "not connected"
     if health is None:
         return "unreachable"
     return "degraded" if health.get("status") == "degraded" else "ok"
@@ -171,30 +239,59 @@ def _overview(connector: ConnectorConfig) -> dict:
     )
 
 
+def _registration_overview(registration: ConnectorRegistration) -> dict:
+    """One row of the connectors list, for a registered connector.
+
+    The connector itself is not asked for its health:
+    there may be many of them, run by the organisations themselves, and none of them should keep the list waiting.
+    """
+    if registration.status == "awaiting_installation":
+        status = "awaiting installation"
+    else:
+        status = "connected" if is_online(registration.id) else "not connected"
+    return dict(
+        connector=_registration_config(registration),
+        registration=registration,
+        health=None,
+        status=status,
+        badge=HEALTH_BADGES[status],
+        kind=_kind_label({"connector": registration.connector_kind}),
+        problem=None,
+        problem_details=None,
+    )
+
+
 def _connector_section(
     connector: ConnectorConfig,
     pairing: dict | None = None,
     error: str | None = None,
     error_details: str | None = None,
     candidate_errors: dict[str, str] | None = None,
+    installation: connector_pairing.InstallationCode | None = None,
 ) -> dict:
     """What a page shows of one connector: what its daemon tells us, with what the daemon would not tell us as problems.
 
     :param error_details:    The whole text behind ``error``, shown on hover.
     :param candidate_errors: Messages to show inline with a waiting device, by node id.
+    :param installation:     A new installation code, to show this once.
     """
     client = _client(connector)
+    registration = _registration_of(connector)
     # Each problem is a message to show, with the whole text behind it (if any) on hover.
     problems: list[tuple[str, str | None]] = []
     health: dict | None = None
     devices: list[dict] = []
     attempts: list[dict] = []
     candidates: list[dict] | None = None
-    try:
-        health = client.health()
-    except ConnectorUnavailable as exc:
-        current_app.logger.warning(str(exc))
-        problems.append(_explain(exc))
+    if registration is None or registration.status == "paired":
+        try:
+            health = client.health()
+        except ConnectorNotConnected as exc:
+            # The status says so already.
+            current_app.logger.info(str(exc))
+        except ConnectorUnavailable as exc:
+            current_app.logger.warning(str(exc))
+            problems.append(_explain(exc))
     if health is not None:
         # A daemon which did not answer its health check will not answer these either, so spare the page their timeouts.
         try:
@@ -212,9 +309,12 @@ def _connector_section(
         except ConnectorUnavailable as exc:
             current_app.logger.warning(str(exc))
             problems.append(_explain(exc))
-    status = _status(health)
+    status = _status(health, registration)
     return dict(
         connector=connector,
+        registration=registration,
+        installation=installation,
+        link_origin=current_app.config.get("FLEXMEASURES_CONNECTOR_LINK_ORIGIN"),
         asset=_asset_of(connector),
         user_may_manage=_user_may_manage(connector),
         health=health,
@@ -236,34 +336,46 @@ def _ancestor_with_connector(asset: GenericAsset) -> GenericAsset | None:
     """The nearest asset above this one which has a connector, among those the current user may read."""
     ancestor = asset.parent_asset
     while ancestor is not None and user_can_access(ancestor, "read"):
-        if connectors_of_asset(ancestor.id):
+        if _connectors_of(ancestor):
             return ancestor
         ancestor = ancestor.parent_asset
     return None
 
 
 def render_asset_connectors(
-    asset: GenericAsset, connector: ConnectorConfig | None = None, **outcome
+    asset: GenericAsset,
+    connector: ConnectorConfig | None = None,
+    registration_error: str | None = None,
+    **outcome,
 ):
     """Render the Connectors page of an asset, with a section per connector which pairs its devices.
 
     Without any, the page leads to the connector of an asset higher up, or else says how to get one.
 
-    :param connector: The connector the user just did something with, if any.
-    :param outcome:   What came out of that, see ``_connector_section``.
+    :param connector:          The connector the user just did something with, if any.
+    :param registration_error: Why the connector which the user wanted to register was refused, if so.
+    :param outcome:            What came out of that, see ``_connector_section``.
     """
     sections = [
         _connector_section(
             asset_connector,
             **(outcome if asset_connector == connector else {}),
         )
-        for asset_connector in connectors_of_asset(asset.id)
+        for asset_connector in _connectors_of(asset)
     ]
     return render_flexmeasures_template(
         "assets/asset_connectors.html",
         asset=asset,
         sections=sections,
         ancestor_with_connector=None if sections else _ancestor_with_connector(asset),
+        # A connector acts for an organisation, so none can be registered for a public asset.
+        user_may_register=bool(
+            current_app.config.get("FLEXMEASURES_CONNECTOR_LINK_ORIGIN")
+        )
+        and asset.owner is not None
+        and _user_may_manage_connectors_of(asset),
+        registration_error=registration_error,
+        link_origin=current_app.config.get("FLEXMEASURES_CONNECTOR_LINK_ORIGIN"),
         origin={"origin": "asset"},
         csrf_token=generate_csrf(),
         current_page="Connectors",
@@ -318,11 +430,78 @@ class ConnectorUI(FlaskView):
     @login_required
     @roles_accepted(ADMIN_ROLE, ADMIN_READER_ROLE)
     def index(self):
-        """/connectors: every configured connector with its health."""
+        """/connectors: every configured connector with its health, and every registered one with whether it is connected."""
         return render_flexmeasures_template(
             "connectors/connectors.html",
-            connectors=[_overview(connector) for connector in configured_connectors()],
+            connectors=[_overview(connector) for connector in configured_connectors()]
+            + [
+                _registration_overview(registration)
+                for registration in connector_pairing.registrations()
+            ],
         )
+
+    @route("/register", methods=["POST"])
+    @login_required
+    @csrf_protected
+    def register_connector(self):
+        """POST /connectors/register: register a connector for an asset, and show its installation code once.
+
+        The page is rendered directly rather than after a redirect, so that the code is never kept in the session.
+        """
+        asset_id = request.form.get("asset_id", type=int)
+        asset = db.session.get(GenericAsset, asset_id) if asset_id else None
+        # Whoever may not register a connector for the asset does not learn whether there is such an asset.
+        if not _user_may_manage_connectors_of(asset):
+            raise Forbidden("You may not register a connector for this asset.")
+        if asset is None:
+            raise NotFound("There is no such asset.")
+        if not current_app.config.get("FLEXMEASURES_CONNECTOR_LINK_ORIGIN"):
+            return render_asset_connectors(
+                asset,
+                registration_error="Connectors cannot pair with this server, as its host did not set that up.",
+            )
+        try:
+            registration, code = connector_pairing.create_registration(
+                request.form.get("name", ""), asset
+            )
+        except ValueError as exc:
+            db.session.rollback()
+            return render_asset_connectors(asset, registration_error=str(exc))
+        db.session.commit()
+        return render_asset_connectors(
+            asset, _registration_config(registration), installation=code
+        )
+
+    @route("/<slug>/installation-code", methods=["POST"])
+    @login_required
+    @connector_manager_required
+    @csrf_protected
+    def installation_code(self, slug: str):
+        """POST /connectors/<slug>/installation-code: a new installation code, to (re)install a registered connector with.
+
+        The connector keeps working until it pairs with the new code, which replaces its access token.
+        """
+        registration = _registration_or_404(slug)
+        code = connector_pairing.new_installation_code(registration)
+        db.session.commit()
+        return _render_connector(_registration_config(registration), installation=code)
+
+    @route("/<slug>/revoke", methods=["POST"])
+    @login_required
+    @connector_manager_required
+    @csrf_protected
+    def revoke_connector(self, slug: str):
+        """POST /connectors/<slug>/revoke: invalidate the connector's tokens, deactivate its user and close its channel."""
+        registration = _registration_or_404(slug)
+        asset = _asset_acted_from(_registration_config(registration))
+        connector_pairing.revoke(registration)
+        flash(
+            f"Connector {registration.name} is removed, and can no longer connect. The assets of its devices are kept.",
+            "success",
+        )
+        if asset is not None:
+            return redirect(url_for("AssetCrudUI:connectors", id=asset.id))
+        return redirect(url_for("ConnectorUI:index"))
 
     @login_required
     @roles_accepted(ADMIN_ROLE, ADMIN_READER_ROLE)

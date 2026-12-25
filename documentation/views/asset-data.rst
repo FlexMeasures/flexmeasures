@@ -306,9 +306,15 @@ Connectors page
 
 The connectors page shows the connector which pairs the devices of the asset, such as an S2 Connect CEM.
 The host of the server couples a connector to an asset with ``asset`` in :ref:`FLEXMEASURES_CONNECTORS <connectors-config>`.
+If the host allows it (see :ref:`FLEXMEASURES_CONNECTOR_LINK_ORIGIN <connectors-config>`), you can also add a connector on this page yourself.
 On an asset without a connector, the page leads to the connector of an asset higher up, or else says how to get one.
 
+To add a connector, name it and press **Get installation code**.
+Start the connector with that code and the address of the server, within 15 minutes; the page shows the code only once, and **New installation code** gives another one.
+The connector then connects to FlexMeasures by itself, so your network needs no open port, and it works on behalf of your organisation as a user of its own (which counts as a user in your organisation's plan).
+**Remove connector** disconnects it for good, while the assets of its devices are kept.
+
 With a connector, it shows the connector's health, its paired devices (and whether each is connected now) and the devices waiting to pair, as described under :ref:`admin_connectors`.
-Everyone who may read the asset can look. Pairing and unpairing devices takes the role ``account-admin`` in the asset's organisation, or ``consultant`` for it.
+Everyone who may read the asset can look. Adding and removing connectors, and pairing and unpairing devices, take the role ``account-admin`` in the asset's organisation, or ``consultant`` for it.
 
 |

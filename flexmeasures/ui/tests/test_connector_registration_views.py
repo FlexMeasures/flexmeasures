@@ -1,0 +1,309 @@
+"""Registering a connector on the Connectors page of an asset, managing it over its channel, and removing it."""
+
+from __future__ import annotations
+
+import re
+import time
+
+import pytest
+
+from flexmeasures.api.connector_link.tests.stub_connector import StubConnector
+from flexmeasures.data import db
+from flexmeasures.data.models.connector_registrations import ConnectorRegistration
+from flexmeasures.data.models.generic_assets import GenericAsset
+from flexmeasures.data.services import connector_pairing
+from flexmeasures.ui.tests.test_connector_views import asset_url, post_form
+from flexmeasures.ui.tests.utils import login, logout
+from flexmeasures.utils.connector_channel import is_online
+
+CODE = re.compile(r"FMC-[0-9A-Z]{6}(?:-[0-9A-Z]{5}){4}")
+
+
+@pytest.fixture(scope="module")
+def homes(db, setup_accounts, setup_generic_asset_types) -> dict[str, GenericAsset]:
+    """An asset of the Prosumer organisation, one of the Supplier organisation, and a public one."""
+    assets = {
+        name: GenericAsset(
+            name=f"Home of {name}",
+            generic_asset_type=setup_generic_asset_types["battery"],
+            owner=setup_accounts.get(name),
+        )
+        for name in ("Prosumer", "Supplier", "nobody")
+    }
+    db.session.add_all(assets.values())
+    db.session.commit()
+    return assets
+
+
+@pytest.fixture
+def home(homes) -> GenericAsset:
+    return homes["Prosumer"]
+
+
+@pytest.fixture
+def as_admin_reader(client):
+    login(client, "test_admin_reader_user@seita.nl", "testtest")
+    yield
+    logout(client)
+
+
+def wait_until(condition, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def register(client, asset, name: str, **kwargs):
+    return post_form(
+        client,
+        "/connectors/register",
+        data={"name": name, "asset_id": asset.id},
+        **kwargs,
+    )
+
+
+def registration_named(name: str) -> ConnectorRegistration | None:
+    return db.session.execute(
+        db.select(ConnectorRegistration).filter_by(name=name)
+    ).scalar_one_or_none()
+
+
+def test_organisation_admins_register_a_connector_and_see_its_code_once(
+    client, home, connector_link_server, as_prosumer_account_admin
+):
+    page = client.get(asset_url(home)).get_data(as_text=True)
+    assert 'id="registerConnector"' in page
+    assert "Add one below" in page
+    assert "Ask the host" not in page and "Ask an admin" not in page
+
+    response = register(client, home, "Home CEM A")
+    assert response.status_code == 200
+    shown = response.get_data(as_text=True)
+    code = CODE.search(shown).group(0)
+    assert connector_link_server in shown
+    assert "connector connector" not in shown
+    registration = registration_named("Home CEM A")
+    assert registration.asset == home
+    assert registration.account == home.owner
+
+    page = client.get(asset_url(home)).get_data(as_text=True)
+    assert "Home CEM A" in page and "awaiting installation" in page
+    assert code not in page
+
+    response = post_form(
+        client, f"/connectors/{registration.slug}/installation-code?origin=asset"
+    )
+    new_code = CODE.search(response.get_data(as_text=True)).group(0)
+    assert new_code != code
+
+
+def test_a_refused_name_is_explained_on_the_page(
+    client, home, connector_link_server, as_prosumer_account_admin
+):
+    register(client, home, "Home CEM twice")
+    page = register(client, home, "home cem TWICE").get_data(as_text=True)
+    assert "already has a connector named" in page
+    assert not CODE.search(page)
+
+
+def test_managing_and_removing_a_connector_over_its_channel(
+    client, home, connector_link_server, as_prosumer_account_admin
+):
+    page = register(client, home, "Home CEM B").get_data(as_text=True)
+    connector = StubConnector(connector_link_server)
+    assert connector.pair(CODE.search(page).group(0)).status_code == 200
+    connector.connect()
+    registration = registration_named("Home CEM B")
+    db.session.refresh(registration)
+    slug = registration.slug
+    try:
+        assert wait_until(lambda: is_online(registration.id))
+        page = client.get(asset_url(home)).get_data(as_text=True)
+        assert "Stub CEM" in page
+        assert "Stub heat pump" in page
+        page = post_form(client, f"/connectors/{slug}/pairing-code").get_data(
+            as_text=True
+        )
+        assert "flexmeasures-STUB1" in page
+
+        response = post_form(client, f"/connectors/{slug}/revoke?origin=asset")
+        assert response.status_code == 302
+        assert response.headers["Location"].endswith(asset_url(home))
+        # Faster than the database backstop (every 5 s), so the kick in Redis is what closes it.
+        assert connector.closed.wait(3)
+        assert connector.close_reason == "revoked"
+    finally:
+        connector.stop()
+    # The first page shows the message on the removal, which names the connector.
+    client.get(asset_url(home))
+    assert "Home CEM B" not in client.get(asset_url(home)).get_data(as_text=True)
+
+
+def test_a_connector_which_is_not_connected_says_so_without_a_problem(
+    client, home, connector_link_server, as_prosumer_account_admin
+):
+    page = register(client, home, "Home CEM offline").get_data(as_text=True)
+    StubConnector(connector_link_server).pair(CODE.search(page).group(0))
+    db.session.refresh(registration_named("Home CEM offline"))
+    page = client.get(asset_url(home)).get_data(as_text=True)
+    card = page.split("Home CEM offline")[1]
+    assert "not connected" in card
+    assert "alert-warning" not in page
+
+
+def test_devices_without_a_node_id_do_not_break_the_page(
+    client, home, connector_link_server, as_prosumer_account_admin, monkeypatch
+):
+    page = register(client, home, "Home CEM odd").get_data(as_text=True)
+    connector = StubConnector(connector_link_server)
+    connector.pair(CODE.search(page).group(0))
+    normal = connector.handle
+
+    def handle(method, path, body):
+        if path in ("/devices", "/pairing-candidates"):
+            return 200, [{}, {"node_id": None}, {"node_id": 5}, {"node_id": "fine"}]
+        return normal(method, path, body)
+
+    monkeypatch.setattr(connector, "handle", handle)
+    connector.connect()
+    registration = registration_named("Home CEM odd")
+    try:
+        assert wait_until(lambda: is_online(registration.id))
+        response = client.get(asset_url(home))
+        assert response.status_code == 200
+        assert "fine" in response.get_data(as_text=True)
+    finally:
+        connector.stop()
+
+
+# --- who may do what -----------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def registered(home, connector_link_server) -> ConnectorRegistration:
+    """A connector of the Prosumer organisation, whose installation code nobody used yet."""
+    registration, _ = connector_pairing.create_registration("Home CEM guarded", home)
+    db.session.commit()
+    yield registration
+    if registration.status != "revoked":
+        connector_pairing.revoke(registration)
+
+
+@pytest.mark.parametrize("action", ["installation-code", "revoke", "pairing-code"])
+@pytest.mark.parametrize(
+    "user", ["as_prosumer_user1", "as_supplier_account_admin", "as_admin_reader"]
+)
+def test_others_may_not_act(client, request, registered, user, action):
+    if user == "as_supplier_account_admin":
+        login(client, "test_supplier_user_4@seita.nl", "testtest")
+    else:
+        request.getfixturevalue(user)
+    key = registered.installation_key
+    response = post_form(client, f"/connectors/{registered.slug}/{action}")
+    assert response.status_code == 403
+    db.session.refresh(registered)
+    assert registered.status == "awaiting_installation"
+    assert registered.installation_key == key
+    logout(client)
+
+
+def test_members_see_the_connector_but_no_buttons(
+    client, home, registered, as_prosumer_user1
+):
+    page = client.get(asset_url(home)).get_data(as_text=True)
+    assert "Home CEM guarded" in page
+    assert "/installation-code" not in page and "/revoke" not in page
+    assert 'id="registerConnector"' not in page
+
+
+@pytest.mark.parametrize(
+    "whose, status", [("Supplier", 403), ("nobody", 403), (None, 403)]
+)
+def test_no_registering_for_assets_one_may_not_manage(
+    client, homes, connector_link_server, as_prosumer_account_admin, whose, status
+):
+    """An asset which does not exist gets the same answer as one of another organisation."""
+    asset_id = homes[whose].id if whose else 999999
+    response = post_form(
+        client, "/connectors/register", data={"name": "Sneaky", "asset_id": asset_id}
+    )
+    assert response.status_code == status
+    assert registration_named("Sneaky") is None
+
+
+def test_members_may_not_register(
+    client, home, connector_link_server, as_prosumer_user1
+):
+    assert register(client, home, "By a member").status_code == 403
+    assert registration_named("By a member") is None
+
+
+def test_registering_and_removing_need_a_csrf_token(
+    client, home, registered, as_prosumer_account_admin
+):
+    data = {"name": "No token", "asset_id": home.id}
+    assert client.post("/connectors/register", data=data).status_code == 400
+    for action in ("installation-code", "revoke"):
+        path = f"/connectors/{registered.slug}/{action}"
+        assert client.post(path).status_code == 400
+    assert registration_named("No token") is None
+
+
+def test_a_server_connectors_cannot_dial_offers_no_registration(
+    client, app, home, as_prosumer_account_admin
+):
+    assert not app.config["FLEXMEASURES_CONNECTOR_LINK_ORIGIN"]
+    page = client.get(asset_url(home)).get_data(as_text=True)
+    assert 'id="registerConnector"' not in page
+    page = register(client, home, "Too early").get_data(as_text=True)
+    assert "cannot pair with this server" in page
+    assert registration_named("Too early") is None
+
+
+def test_no_registering_for_a_public_asset(
+    client, homes, connector_link_server, as_admin
+):
+    public = homes["nobody"]
+    page = client.get(asset_url(public)).get_data(as_text=True)
+    assert 'id="registerConnector"' not in page
+    page = register(client, public, "For everybody").get_data(as_text=True)
+    assert "public asset" in page
+    assert registration_named("For everybody") is None
+
+
+# --- platform admins -----------------------------------------------------------------------------------------------
+
+
+def test_platform_admins_find_registered_connectors_without_waiting_for_them(
+    client, home, registered, as_admin, monkeypatch
+):
+    """The list does not ask registered connectors anything, so a slow one cannot hold it up."""
+
+    def no_request(*args, **kwargs):
+        raise AssertionError("The list asked a registered connector.")
+
+    monkeypatch.setattr("flexmeasures.utils.connector_channel.send_request", no_request)
+    registered.status = "paired"
+    db.session.commit()
+    page = client.get("/connectors").get_data(as_text=True)
+    assert (
+        'href="/connectors"' in page
+    )  # the menu item, without any configured connector
+    row = page.split(f'href="/connectors/{registered.slug}"')[1].split("</tr>")[0]
+    assert "not connected" in row
+    assert f'href="{asset_url(home)}"' in row
+
+
+def test_platform_admins_manage_a_registered_connector_on_its_own_page(
+    client, registered, as_admin
+):
+    url = f"/connectors/{registered.slug}"
+    assert "awaiting installation" in client.get(url).get_data(as_text=True)
+    page = post_form(client, url + "/installation-code").get_data(as_text=True)
+    assert CODE.search(page)
+    response = post_form(client, url + "/revoke")
+    assert response.headers["Location"].endswith("/connectors")
+    assert client.get(url).status_code == 404

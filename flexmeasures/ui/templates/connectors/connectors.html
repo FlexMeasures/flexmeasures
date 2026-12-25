@@ -10,11 +10,11 @@
       <div class="card">
         <h3>Connectors</h3>
         <small>
-          The connector daemons configured on this server, which pair devices over a protocol such as S2 and relay FlexMeasures' limits to them.
+          The connector daemons which this server's host configured, or organisations registered for their assets. They pair devices over a protocol such as S2 and relay FlexMeasures' limits to them.
         </small>
         {% if not connectors %}
         <div class="alert alert-info mt-3">
-          No connectors are configured. A host adds them to the <code>FLEXMEASURES_CONNECTORS</code> setting.
+          No connectors are configured. A host adds them to the <code>FLEXMEASURES_CONNECTORS</code> setting{% if config.FLEXMEASURES_CONNECTOR_LINK_ORIGIN %}, and organisations register theirs on the Connectors page of an asset{% endif %}.
         </div>
         {% else %}
         <div class="table-responsive">
@@ -46,7 +46,7 @@
                 <td>{{ row.health.devices_paired if row.health else "–" }}</td>
                 <td>{{ row.health.devices_connected if row.health else "–" }}</td>
                 <td>{{ row.health.endpoint_name if row.health else "–" }}</td>
-                <td><span class="font-monospace">{{ row.connector.admin_url }}</span></td>
+                <td>{% if row.registration %}dials in, for {% if row.registration.asset %}<a href="{{ url_for('AssetCrudUI:connectors', id=row.registration.asset_id) }}">{{ row.registration.asset.name }}</a> ({{ row.registration.account.name }}){% else %}{{ row.registration.account.name }} (its asset was deleted){% endif %}{% else %}<span class="font-monospace">{{ row.connector.admin_url }}</span>{% endif %}</td>
               </tr>
               {% endfor %}
             </tbody>

@@ -10,6 +10,16 @@
       });
     });
 
+    // Likewise before removing a connector.
+    document.querySelectorAll("form.revoke-form").forEach(function (form) {
+      form.addEventListener("submit", function (event) {
+        const label = form.dataset.connectorLabel;
+        if (!confirm("Remove " + label + "? It can no longer connect to FlexMeasures, and its devices are no longer controlled. Their assets are kept.")) {
+          event.preventDefault();
+        }
+      });
+    });
+
     // Count down to the pairing code's expiry, so nobody types a code which the connector no longer accepts.
     const countdown = document.getElementById("pairingCountdown");
     if (countdown && countdown.dataset.expiresAt) {
