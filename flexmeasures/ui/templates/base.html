@@ -27,6 +27,7 @@
             --primary-hover-color: {{ primary_hover_color}};
             /* The primary colour for text and lines on the page, which the dark theme lightens where needed. */
             --primary-text-color: var(--primary-color);
+            --primary-text-hover-color: var(--primary-hover-color);
             --primary-transparent: {{ primary_transparent }};
             --secondary-color: {{ secondary_color }};
             --secondary-hover-color: {{ secondary_hover_color }};
@@ -54,6 +55,7 @@
         }
         [data-bs-theme="dark"] {
             --primary-text-color: {{ primary_color_on_dark }};
+            --primary-text-hover-color: var(--white);
         }
     </style>
     {% import "includes/vendor.html" as vendor %}

@@ -87,3 +87,40 @@ def test_swagger_ui_follows_the_theme(assert_js):
         check("and light after switching", !root.classList.contains("dark-mode"));
         localStorage.removeItem("flexmeasures-theme");
         """)
+
+
+def test_dark_text_contrasts_with_its_own_background(assert_js):
+    """Places where the background is not that of the page stay legible in the dark theme."""
+    assert_js("""
+        const root = document.documentElement;
+        root.setAttribute("data-bs-theme", "dark");
+        // Set by base.html, from the organisation's colours.
+        root.style.setProperty("--black", "#000");
+        root.style.setProperty("--nav-current-color", "#000");
+        root.style.setProperty("--primary-hover-color", "#183140");
+        root.style.setProperty("--primary-text-hover-color", "#fff");
+        await new Promise((resolve) => {
+            const link = document.createElement("link");
+            link.rel = "stylesheet";
+            link.href = "/css/flexmeasures.css";
+            link.onload = resolve;
+            document.head.appendChild(link);
+        });
+        document.body.insertAdjacentHTML("beforeend", `
+            <div class="litepicker"><div class="container__days">
+                <div id="start" class="day-item is-today is-start-date">25</div>
+                <div id="today" class="day-item is-today">25</div>
+            </div></div>
+            <div id="problem" class="text-danger">Not reachable</div>
+            <div id="cluster" class="marker-cluster"><span>3</span></div>
+            <div class="map-icon"><i id="pin" class="icon-empty-marker"></i><i id="icon" class="overlay"></i></div>`);
+        const color = (selector) => getComputedStyle(document.querySelector(selector)).color;
+        const black = "rgb(0, 0, 0)";
+        eq("today, as the first day of the range, on the secondary colour", color("#start"), black);
+        check("today, on the calendar itself", color("#today") !== black, color("#today"));
+        eq("an error message", color("#problem"), "rgb(255, 138, 155)");
+        eq("the number in a cluster of assets", color("#cluster span"), black);
+        check("an asset's pin, on a dark map", color("#pin") !== black, color("#pin"));
+        eq("the icon in the pin", color("#icon"), black);
+        root.removeAttribute("data-bs-theme");
+        """)

@@ -1952,7 +1952,7 @@ div.heading-group {
   color: var(--primary-text-color);
 }
 .breadcrumb a:hover {
-  color: var(--primary-hover-color);
+  color: var(--primary-text-hover-color);
 }
 .breadcrumb-item + .breadcrumb-item::before {
   content: " > ";
@@ -2858,6 +2858,9 @@ body .dataTables_wrapper .dataTables_paginate .paginate_button.disabled:hover {
 [data-bs-theme="dark"] .text-black-50 {
     color: var(--fm-muted) !important;
 }
+[data-bs-theme="dark"] .text-danger {
+    color: #ff8a9b !important;
+}
 [data-bs-theme="dark"] .text-bg-light {
     color: var(--fm-control-text) !important;
     background-color: var(--fm-badge-bg) !important;
@@ -2905,6 +2908,14 @@ body .dataTables_wrapper .dataTables_paginate .paginate_button.disabled:hover {
 [data-bs-theme="dark"] .leaflet-container .leaflet-control-attribution a {
     color: var(--fm-control-text);
 }
+/* The pins of assets are light with a dark icon, and the number in a cluster of assets stays black on its coloured circle. */
+[data-bs-theme="dark"] .icon-empty-marker {
+    color: var(--fm-text);
+}
+[data-bs-theme="dark"] .map-icon,
+[data-bs-theme="dark"] .marker-cluster {
+    color: var(--black);
+}
 
 [data-bs-theme="dark"] .fm-badge-public {
     background: #1b3350;
@@ -2919,8 +2930,8 @@ body .dataTables_wrapper .dataTables_paginate .paginate_button.disabled:hover {
     color: hsl(var(--fm-avatar-hue, 210) 70% 85%);
 }
 
-[data-bs-theme="dark"] .litepicker .container__days .day-item.is-today,
-[data-bs-theme="dark"] .litepicker .container__days .day-item.is-in-range {
+/* Not the first and last day of the range: those have the organisation's secondary colour behind them. */
+[data-bs-theme="dark"] .litepicker .container__days .day-item:is(.is-today, .is-in-range):not(.is-start-date, .is-end-date) {
     color: var(--fm-text);
 }
 
