@@ -7,7 +7,7 @@
     },
     "termsOfService": null,
     "title": "FlexMeasures",
-    "version": "1.1.0"
+    "version": "1.2.1"
   },
   "externalDocs": {
     "description": "FlexMeasures runs on the open source FlexMeasures technology. Read the docs here.",
@@ -9435,11 +9435,6 @@
             "default": null,
             "description": "Name of the priority this device belongs to.\nIts SoC constraints are then priced using the breach prices set for this priority in the flex-context's <code>priorities</code> field, rather than the flex-context's own <code>soc-minima-breach-price</code> and <code>soc-maxima-breach-price</code>.\nIn a multi-commodity flex-context, the priority is looked up in the context of the device's commodity, where the name must be listed in <code>priorities</code>.\nDevices that share a priority are priced alike, so no fair division of a shortfall among them is guaranteed.\n",
             "example": "high"
-          },
-          "soc-value-at-end": {
-            "description": "Marginal value assigned to energy left in storage at the end of the scheduling horizon.\nWithout it, the scheduler sees no benefit in ending the horizon with a non-zero state of charge, which can lead to myopic behaviour such as fully depleting the storage towards the end of the horizon.\nIt must use the same currency as the other price settings and cannot be negative.\nSet it per device (for example, lower for a heat pump's thermal buffer than for a battery, due to the difference between the COP and the battery's charging efficiency), either as a fixed quantity or as a sensor reference.\n",
-            "example": "60 EUR/MWh",
-            "$ref": "#/components/schemas/VariableQuantityOpenAPI"
           },
           "sensor": {
             "type": "integer",
