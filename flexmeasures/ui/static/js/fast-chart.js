@@ -2380,7 +2380,7 @@ function buildHeatmapOption(elementId, data, opts) {
       data: yKeys.map(formatDate),
       inverse: true, // earliest at the top, as in the Vega-Lite heatmaps
       name: yAxisTitle(sensorType, [unit]),
-      nameLocation: "end",
+      nameLocation: "start", // the top of an inverse axis; at its end, the title would overlap the x-axis labels
       nameTextStyle: { fontSize: FONT_SIZE, fontWeight: "bold", color: "#222", align: "left", padding: [0, 0, 4, -94] },
     },
     visualMap: {
