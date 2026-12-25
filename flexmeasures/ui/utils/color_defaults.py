@@ -1,6 +1,12 @@
 from __future__ import annotations
 from flexmeasures.data.models.user import Account
 
+# The colour of cards in the dark theme (--fm-surface in flexmeasures.css).
+DARK_SURFACE_COLOR = "#1d2329"
+# The contrast that WCAG 2 asks for text of a normal size at its strictest level (AAA).
+# At level AA (4.5), dark primary colours turn into a dull grey.
+MIN_TEXT_CONTRAST = 7
+
 
 def get_color_settings(account: Account | None) -> dict:
     """
@@ -34,6 +40,7 @@ def get_color_settings(account: Account | None) -> dict:
     primary_hover_color = darken_color(primary_color, 4)
     primary_transparent = rgba_color(primary_color, 0.2)
     secondary_hover_color = lighten_color(secondary_color, 4)
+    primary_color_on_dark = lighten_until_legible(primary_color, DARK_SURFACE_COLOR)
     secondary_transparent = rgba_color(secondary_color, 0.2)
 
     return {
@@ -41,6 +48,7 @@ def get_color_settings(account: Account | None) -> dict:
         "primary_border_color": primary_border_color,
         "primary_hover_color": primary_hover_color,
         "primary_transparent": primary_transparent,
+        "primary_color_on_dark": primary_color_on_dark,
         "secondary_color": secondary_color,
         "secondary_hover_color": secondary_hover_color,
         "secondary_transparent": secondary_transparent,
@@ -101,6 +109,63 @@ def lighten_color(hex_color: str, percentage: int) -> str:
     g = int(g + (255 - g) * percentage / 100)
     b = int(b + (255 - b) * percentage / 100)
     return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def relative_luminance(hex_color: str) -> float:
+    """Compute the relative luminance of a hex color, as defined by WCAG 2.
+
+    :param hex_color:   The hex color string (e.g. "#abc" or "#aabbcc").
+    :returns:           The luminance, from 0 (black) to 1 (white).
+
+    Examples:
+        >>> relative_luminance("#000000")
+        0.0
+        >>> round(relative_luminance("#fff"), 3)
+        1.0
+    """
+    hex_color = ensure_6_digit_hex(hex_color.lstrip("#"))
+    channels = [int(hex_color[i : i + 2], 16) / 255 for i in (0, 2, 4)]
+    r, g, b = [
+        c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in channels
+    ]
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast_ratio(hex_color: str, other_hex_color: str) -> float:
+    """Compute the contrast ratio between two hex colors, as defined by WCAG 2.
+
+    :param hex_color:       The hex color string (e.g. "#abc" or "#aabbcc").
+    :param other_hex_color: The hex color string to compare it with.
+    :returns:               The contrast ratio, from 1 (none) to 21 (black on white).
+
+    Example:
+        >>> round(contrast_ratio("#000000", "#ffffff"), 1)
+        21.0
+    """
+    darker, lighter = sorted(
+        [relative_luminance(hex_color), relative_luminance(other_hex_color)]
+    )
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+def lighten_until_legible(hex_color: str, background_color: str) -> str:
+    """Lighten a hex color as little as needed for text in it to be legible on a dark background.
+
+    :param hex_color:           The hex color string (e.g. "#abc" or "#aabbcc").
+    :param background_color:    The hex color string of the dark background.
+    :returns:                   The (possibly lightened) hex color string.
+
+    Examples:
+        >>> lighten_until_legible("#ffcc00", "#000000")
+        '#ffcc00'
+        >>> lighten_until_legible("#000000", "#000000")
+        '#959595'
+    """
+    for percentage in range(0, 101, 2):
+        lightened = lighten_color(hex_color, percentage)
+        if contrast_ratio(lightened, background_color) >= MIN_TEXT_CONTRAST:
+            return lightened
+    return "#ffffff"
 
 
 def rgba_color(hex_color: str, alpha: float) -> str:

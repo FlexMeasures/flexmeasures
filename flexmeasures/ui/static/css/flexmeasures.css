@@ -18,7 +18,7 @@ body *:not(.fa, .glyphicon) {
 
 h1 {
     font-size: 35px;
-    color: var(--primary-color);
+    color: var(--primary-text-color);
     margin-bottom: 0;
     line-height: 35px;
 }
@@ -34,7 +34,7 @@ h1, h2, h3 {
     padding-top: 10px;
     font-size: 30px;
     font-weight: 600;
-    color: var(--primary-color);
+    color: var(--primary-text-color);
 }
 .sidepanel-content h1,
 .sidepanel-content h2,
@@ -793,7 +793,7 @@ table.dataTable.nav-on-click tbody tr:hover {
 }
 .table tbody tr {
     border-top-width: 1px;
-    border-color: var(--gray);
+    border-color: var(--fm-table-border);
 }
 
 
@@ -833,7 +833,7 @@ div.dataTables_paginate {
     width: 100%;
 }
 .floatThead-wrapper thead {
-    background-color: var(--white);
+    background-color: var(--fm-surface);
 }
 
 .floatThead-wrapper th, td {
@@ -920,7 +920,7 @@ table.dataTable.no-footer {
 
 .floatThead-wrapper .table>thead>tr>th {
     border-bottom: none !important;
-    color: var(--primary-color);
+    color: var(--primary-text-color);
     
 }
 
@@ -942,7 +942,7 @@ table.dataTable.no-footer {
 
 .modal {
     z-index: 999993 !important;
-    color: var(--primary-color);
+    color: var(--primary-text-color);
 }
 
 .modal-backdrop {
@@ -1079,7 +1079,7 @@ table.dataTable.no-footer {
 
 @media (min-width: 768px) {
     .container__predefined-ranges button {
-        color: var(--primary-color);
+        color: var(--primary-text-color);
         border-right: 1px solid var(--primary-border-color) !important;
     }
 }
@@ -1148,7 +1148,7 @@ table.dataTable.no-footer {
 
 .litepicker .container__days .day-item:hover {
     border: none;
-    color: var(--primary-color);
+    color: var(--primary-text-color);
     background: var(--primary-transparent);
 }
 
@@ -1259,7 +1259,7 @@ table.dataTable.no-footer {
 /* --- Sensor Data --- */
 
 .card {
-    background: var(--white);
+    background: var(--fm-surface);
     margin: 15px;
     padding: 20px 15px;
     box-shadow: 0 0 10px rgba(0,0,0,.1);
@@ -1291,7 +1291,7 @@ table.dataTable.no-footer {
 
 
 .role-title-text text {
-    fill: var(--primary-color);
+    fill: var(--primary-text-color);
 }
 
 
@@ -1477,7 +1477,7 @@ table.dataTable.no-footer {
     line-height: 16px;
     margin-bottom: 10px;
     padding-top: 0;
-    color: var(--primary-color);
+    color: var(--primary-text-color);
 }
 
 .asset-form .form-group input {
@@ -1539,7 +1539,7 @@ table.dataTable.no-footer {
 /* ---- New asset form ---- */
 
 .new-asset-form label {
-    color: var(--primary-color);
+    color: var(--primary-text-color);
 }
 
 .new-asset-form {
@@ -1699,7 +1699,7 @@ table.dataTable.no-footer {
 .login-form .btn-link,
 .forgot-pwd-form .btn-link {
     background: none !important;
-    color: var(--primary-color);
+    color: var(--primary-text-color);
     padding: 0;
 }
 @media screen and (max-width: 767px) {
@@ -1780,7 +1780,7 @@ table.dataTable.no-footer {
 }
 
 .agg-group {
-    background-color: #F8F8F8;
+    background-color: var(--fm-aggregate-bg);
 }
 
 .form-group.row {
@@ -1949,14 +1949,14 @@ div.heading-group {
     text-decoration: none;
 }
 .breadcrumb a {
-  color: var(--primary-color);
+  color: var(--primary-text-color);
 }
 .breadcrumb a:hover {
   color: var(--primary-hover-color);
 }
 .breadcrumb-item + .breadcrumb-item::before {
   content: " > ";
-  color: var(--primary-color);
+  color: var(--primary-text-color);
 }
 
 
@@ -1978,7 +1978,7 @@ body.touched [title]:hover:after {
 	right: -10%;
 	content: attr(title);
 	border: 1px solid rgba(0, 0, 0, 0.2);
-	background-color: white;
+	background-color: var(--fm-surface);
 	box-shadow: 1px 1px 3px;
 	padding: 0.3em;
 	z-index: 1;
@@ -1990,7 +1990,7 @@ body.touched [title]:hover:after {
 }
 
 .border-on-click {
-    border: 2px solid var(--primary-color);
+    border: 2px solid var(--primary-text-color);
     border-radius: 4px;
 }
 
@@ -2004,33 +2004,33 @@ body.touched [title]:hover:after {
 
 /* FlexContext Modal Dialogue - Start */
 .bg-fixed-val.nav-link.active {
-    background-color: #E0F2E0 !important;
+    background-color: var(--fm-fixed-value-bg) !important;
     border-bottom: 0 !important;
 }
 
 .bg-dynamic-val.nav-link.active {
-    background-color: #C2E8C2 !important;
+    background-color: var(--fm-dynamic-value-bg) !important;
     border-bottom: 0 !important;
 }
 
 .bg-fixed-val.nav-link {
-    background-color: var(--white) !important;
-    color: #000;
+    background-color: var(--fm-surface) !important;
+    color: var(--fm-value-text);
 }
 
 .bg-dynamic-val.nav-link {
-    background-color: var(--white) !important;
-    color: #000;
+    background-color: var(--fm-surface) !important;
+    color: var(--fm-value-text);
 }
 
 .bg-fixed-val{
-    background-color: #E0F2E0 !important;
-    color: #000;
+    background-color: var(--fm-fixed-value-bg) !important;
+    color: var(--fm-value-text);
 }
 
 .bg-dynamic-val{
-    background-color: #C2E8C2 !important;
-    color: #000;
+    background-color: var(--fm-dynamic-value-bg) !important;
+    color: var(--fm-value-text);
 }
 /* FlexContext Modal Dialogue - End*/
 
@@ -2082,15 +2082,15 @@ body.touched [title]:hover:after {
 #rescue-email li {
   display: inline-block !important;
   border: 1px solid var(--gray);
-  background: azure;
+  background: var(--fm-email-bg);
   margin-right: 1em;
   text-align: center;
   border-radius: 0.275rem;
 }
 
 .flex-nav.nav-link.active {
-  border-bottom-color: #fff;
-  background-color: #fff;
+  border-bottom-color: var(--fm-surface);
+  background-color: var(--fm-surface);
 }
 
 
@@ -2208,7 +2208,7 @@ body.touched [title]:hover:after {
 }
 
 #runScheduleModal label {
-  color: var(--primary-color);
+  color: var(--primary-text-color);
   font-size: 1.1rem;
   font-weight: 600;
 }
@@ -2243,6 +2243,18 @@ body.touched [title]:hover:after {
     --fm-muted: #667085;
     --fm-subtle-bg: #f8f9fb;
     --fm-row-hover: #f3f6fa;
+    --fm-surface: #fff;
+    --fm-control-border: #d0d5dd;
+    --fm-control-text: #344054;
+    --fm-badge-bg: #f2f4f7;
+    --fm-table-border: var(--gray);
+    --fm-aggregate-bg: #F8F8F8;
+    --fm-email-bg: azure;
+    --fm-tree-bg: #f8fafc;
+    --fm-tree-border: #e2e8f0;
+    --fm-value-text: #000;
+    --fm-fixed-value-bg: #E0F2E0;
+    --fm-dynamic-value-bg: #C2E8C2;
 }
 
 .fm-listing {
@@ -2320,7 +2332,7 @@ body.touched [title]:hover:after {
 }
 
 .fm-listing-card {
-    background: var(--white);
+    background: var(--fm-surface);
     border: 1px solid var(--fm-border);
     border-radius: 12px;
     box-shadow: 0 1px 3px rgba(16, 24, 40, .06), 0 1px 2px rgba(16, 24, 40, .04);
@@ -2361,7 +2373,7 @@ body.touched [title]:hover:after {
 .fm-listing .fm-listing-filter select {
     height: 40px;
     border-radius: 8px;
-    border-color: #d0d5dd;
+    border-color: var(--fm-control-border);
     font-size: 14px;
     box-shadow: none;
 }
@@ -2453,7 +2465,7 @@ table.fm-table thead > tr > th:not(.text-right).sorting:after {
 }
 table.fm-table thead > tr > th.sorting_asc:not(.sorting_disabled):before,
 table.fm-table thead > tr > th.sorting_desc:not(.sorting_disabled):after {
-    color: var(--primary-color);
+    color: var(--primary-text-color);
 }
 table.fm-table tbody td {
     padding: 12px 16px;
@@ -2527,7 +2539,7 @@ table.fm-table tbody td.dataTables_empty {
     text-decoration: none;
 }
 .fm-name-cell .fm-subtext a:hover {
-    color: var(--primary-color);
+    color: var(--primary-text-color);
 }
 
 .fm-avatar {
@@ -2558,7 +2570,7 @@ table.fm-table tbody td.dataTables_empty {
     width: 36px;
     height: 36px;
     border-radius: 8px;
-    background: #f2f4f7;
+    background: var(--fm-badge-bg);
 }
 .fm-asset-icon img {
     width: 20px;
@@ -2576,7 +2588,7 @@ table.fm-table tbody td.dataTables_empty {
     text-decoration: none;
 }
 .fm-org-link:hover span {
-    color: var(--primary-color);
+    color: var(--primary-text-color);
     text-decoration: underline;
 }
 
@@ -2587,8 +2599,8 @@ table.fm-table tbody td.dataTables_empty {
     padding: 2px 8px;
     margin: 1px 0;
     border-radius: 999px;
-    background: #f2f4f7;
-    color: #344054;
+    background: var(--fm-badge-bg);
+    color: var(--fm-control-text);
     font-size: 12px;
     font-weight: 500;
     line-height: 18px;
@@ -2603,7 +2615,7 @@ table.fm-table tbody td.dataTables_empty {
     color: #027a48;
 }
 .fm-badge-inactive {
-    background: #f2f4f7;
+    background: var(--fm-badge-bg);
     color: var(--fm-muted);
 }
 .fm-badge-active::before,
@@ -2631,10 +2643,10 @@ table.fm-table tbody td.dataTables_empty {
     align-items: center;
     gap: 6px;
     padding: 5px 12px;
-    border: 1px solid #d0d5dd;
+    border: 1px solid var(--fm-control-border);
     border-radius: 8px;
-    background: var(--white);
-    color: #344054;
+    background: var(--fm-surface);
+    color: var(--fm-control-text);
     font-size: 13px;
     font-weight: 500;
     line-height: 18px;
@@ -2644,8 +2656,8 @@ table.fm-table tbody td.dataTables_empty {
 .fm-row-action:hover,
 .fm-row-action:focus {
     background: var(--fm-subtle-bg);
-    border-color: var(--primary-color);
-    color: var(--primary-color);
+    border-color: var(--primary-text-color);
+    color: var(--primary-text-color);
     text-decoration: none;
 }
 
@@ -2714,7 +2726,7 @@ table.fm-table tbody td.dataTables_empty {
     height: 36px;
     margin: 0;
     padding: 0 12px 0 34px;
-    border: 1px solid #d0d5dd;
+    border: 1px solid var(--fm-control-border);
     border-radius: 8px;
     font-size: 14px;
 }
@@ -2723,9 +2735,9 @@ table.fm-table tbody td.dataTables_empty {
     line-height: 30px;
     margin: 0 0 0 8px;
     padding: 0 28px 0 10px;
-    border: 1px solid #d0d5dd;
+    border: 1px solid var(--fm-control-border);
     border-radius: 8px;
-    background-color: var(--white);
+    background-color: var(--fm-surface);
     color: var(--fm-text);
     font-size: 13px;
 }
@@ -2734,16 +2746,16 @@ body .dataTables_wrapper .dataTables_paginate .paginate_button {
     height: 32px;
     margin-left: 4px;
     padding: 5px 10px;
-    border: 1px solid #d0d5dd !important;
+    border: 1px solid var(--fm-control-border) !important;
     border-radius: 8px !important;
-    background: var(--white);
-    color: #344054 !important;
+    background: var(--fm-surface);
+    color: var(--fm-control-text) !important;
     font-size: 13px;
     line-height: 20px;
 }
 body .dataTables_wrapper .dataTables_paginate .paginate_button:not(.disabled, .current):hover {
     background: var(--fm-subtle-bg) !important;
-    color: var(--primary-color) !important;
+    color: var(--primary-text-color) !important;
 }
 body .dataTables_wrapper .dataTables_paginate .paginate_button.current,
 body .dataTables_wrapper .dataTables_paginate .paginate_button.current:hover {
@@ -2753,8 +2765,8 @@ body .dataTables_wrapper .dataTables_paginate .paginate_button.current:hover {
 }
 body .dataTables_wrapper .dataTables_paginate .paginate_button.disabled,
 body .dataTables_wrapper .dataTables_paginate .paginate_button.disabled:hover {
-    background: var(--white) !important;
-    color: #d0d5dd !important;
+    background: var(--fm-surface) !important;
+    color: var(--fm-control-border) !important;
 }
 
 @media (max-width: 767px) {
@@ -2767,3 +2779,147 @@ body .dataTables_wrapper .dataTables_paginate .paginate_button.disabled:hover {
 }
 
 /* ---- End listings ---- */
+
+
+/* ---- Dark theme (see js/theme.js) ---- */
+/* Bootstrap brings dark variants of its own components; this sets our colours, and those of libraries without a dark variant.
+   --white and --black stay as they are: they are the text colours on the organisation's own colours, such as in the navigation bar. */
+
+[data-bs-theme="dark"] {
+    --bs-body-bg: #14181d;
+    --bs-body-bg-rgb: 20, 24, 29;
+    --bs-body-color: #dfe3e8;
+    --bs-body-color-rgb: 223, 227, 232;
+    --bs-secondary-bg: #2a323b;
+    --bs-secondary-bg-rgb: 42, 50, 59;
+    --bs-tertiary-bg: #232a32;
+    --bs-tertiary-bg-rgb: 35, 42, 50;
+    --bs-border-color: #3a444f;
+
+    --light-gray: #2f3740;
+
+    --fm-surface: #1d2329; /* keep in line with DARK_SURFACE_COLOR in color_defaults.py */
+    --fm-border: #3a444f;
+    --fm-border-light: #2f3740;
+    --fm-text: #dfe3e8;
+    --fm-muted: #9aa4b2;
+    --fm-subtle-bg: #232a32;
+    --fm-row-hover: #28303a;
+    --fm-control-border: #465260;
+    --fm-control-text: #ced4dc;
+    --fm-badge-bg: #2f3740;
+    --fm-table-border: #3a444f;
+    --fm-aggregate-bg: #232a32;
+    --fm-email-bg: #232a32;
+    --fm-tree-bg: #171c21;
+    --fm-tree-border: #3a444f;
+    --fm-value-text: #dfe3e8;
+    --fm-fixed-value-bg: #1f3a2a;
+    --fm-dynamic-value-bg: #285038;
+
+    /* DataTables */
+    --dt-html-background: var(--fm-surface);
+    --dt-row-hover: 255, 255, 255;
+    --dt-row-stripe: 255, 255, 255;
+    --dt-column-ordering: 255, 255, 255;
+
+    /* Litepicker sets its own light colours on :root, in a style element it adds after ours, hence !important. */
+    --litepicker-container-months-color-bg: var(--fm-surface) !important;
+    --litepicker-container-months-box-shadow-color: var(--fm-border) !important;
+    --litepicker-footer-color-bg: var(--fm-subtle-bg) !important;
+    --litepicker-footer-box-shadow-color: var(--fm-border) !important;
+    --litepicker-tooltip-color-bg: var(--fm-subtle-bg) !important;
+    --litepicker-month-header-color: var(--fm-text) !important;
+    --litepicker-month-weekday-color: var(--fm-muted) !important;
+    --litepicker-day-color: var(--fm-text) !important;
+    --litepicker-is-locked-color: #5b6673 !important;
+}
+
+/* Dialogs and cards stand out from the page behind them. */
+[data-bs-theme="dark"] .modal {
+    --bs-modal-bg: var(--fm-surface);
+    color: var(--fm-text);
+}
+[data-bs-theme="dark"] .card {
+    --bs-card-bg: var(--fm-surface);
+}
+/* Tables show the card or page they are on. */
+[data-bs-theme="dark"] .table {
+    --bs-table-bg: transparent;
+}
+
+/* Bootstrap's utility classes for light colours do not follow the theme. */
+[data-bs-theme="dark"] .bg-light {
+    background-color: var(--fm-subtle-bg) !important;
+}
+[data-bs-theme="dark"] .text-dark:not(.bg-warning, .text-bg-warning) {
+    color: var(--fm-text) !important;
+}
+[data-bs-theme="dark"] .text-black-50 {
+    color: var(--fm-muted) !important;
+}
+[data-bs-theme="dark"] .text-bg-light {
+    color: var(--fm-control-text) !important;
+    background-color: var(--fm-badge-bg) !important;
+}
+
+/* The login page's fields have no Bootstrap class, so they would get the browser's own grey. */
+[data-bs-theme="dark"] .login-form input:not([type="checkbox"], [type="submit"]),
+[data-bs-theme="dark"] .forgot-pwd-form input:not([type="checkbox"], [type="submit"]) {
+    background: var(--bs-body-bg);
+    color: var(--fm-text);
+    border-color: var(--fm-control-border);
+}
+/* Bootstrap darkens a carousel's captions and controls in its dark theme, but the photos under ours stay the same. */
+[data-bs-theme="dark"] .carousel .carousel-caption {
+    color: var(--white);
+}
+[data-bs-theme="dark"] .carousel .carousel-control-next-icon,
+[data-bs-theme="dark"] .carousel .carousel-control-prev-icon,
+[data-bs-theme="dark"] .carousel .carousel-indicators [data-bs-target] {
+    filter: none;
+}
+[data-bs-theme="dark"] .carousel .carousel-indicators [data-bs-target] {
+    background-color: var(--white);
+}
+
+/* Sorting arrows: faint, except for the active one. */
+[data-bs-theme="dark"] table.dataTable thead > tr > th.sorting:not(.sorting_disabled):before,
+[data-bs-theme="dark"] table.dataTable thead > tr > th.sorting:not(.sorting_disabled):after {
+    color: #5b6673;
+}
+
+/* Maps: what shows before the tiles have loaded, and the attribution. */
+[data-bs-theme="dark"] .leaflet-container {
+    background: var(--fm-subtle-bg);
+}
+[data-bs-theme="dark"] .leaflet-container .leaflet-control-attribution {
+    background: rgba(29, 35, 41, .8);
+    color: var(--fm-muted);
+}
+[data-bs-theme="dark"] .leaflet-container .leaflet-control-attribution a {
+    color: var(--fm-control-text);
+}
+
+[data-bs-theme="dark"] .fm-badge-public {
+    background: #1b3350;
+    color: #8ec5ff;
+}
+[data-bs-theme="dark"] .fm-badge-active {
+    background: #17392a;
+    color: #6fdca4;
+}
+[data-bs-theme="dark"] .fm-avatar {
+    background: hsl(var(--fm-avatar-hue, 210) 35% 25%);
+    color: hsl(var(--fm-avatar-hue, 210) 70% 85%);
+}
+
+[data-bs-theme="dark"] .litepicker .container__days .day-item.is-today,
+[data-bs-theme="dark"] .litepicker .container__days .day-item.is-in-range {
+    color: var(--fm-text);
+}
+
+/* Asset type icons are black images. */
+[data-bs-theme="dark"] .fm-asset-icon img {
+    filter: invert(1);
+}

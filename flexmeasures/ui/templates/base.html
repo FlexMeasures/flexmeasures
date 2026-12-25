@@ -3,7 +3,8 @@
 {% block base %}
 
 <!DOCTYPE html>
-<html lang="en">
+{#- The task pages bring a Bootstrap theme of their own (from RQ dashboard), which has no dark variant. #}
+<html lang="en"{% if active_page == "tasks" %} data-fm-light-only{% endif %}>
 
 <head>
     {% block head %}
@@ -17,12 +18,16 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <link rel="icon" href="/favicon.ico" type="image/x-icon" />
     <link rel="shortcut icon" href="/favicon.ico" type="image/x-icon" />
+    {#- Sets the colour theme, so it comes before the styles: a dark page should not flash white. #}
+    <script src="{{ url_for('flexmeasures_ui.static', filename='js/theme.js') }}?v={{ flexmeasures_version }}"></script>
     {% block styles %}
     <style>
         :root {
             --primary-color: {{ primary_color }};
             --primary-border-color: {{ primary_border_color }};
             --primary-hover-color: {{ primary_hover_color}};
+            /* The primary colour for text and lines on the page, which the dark theme lightens where needed. */
+            --primary-text-color: var(--primary-color);
             --primary-transparent: {{ primary_transparent }};
             --secondary-color: {{ secondary_color }};
             --secondary-hover-color: {{ secondary_hover_color }};
@@ -47,6 +52,9 @@
             --nav-current-hover-background-color: var(--secondary-hover-color);
             --create-color: var(--green);
             --delete-color: var(--red);
+        }
+        [data-bs-theme="dark"] {
+            --primary-text-color: {{ primary_color_on_dark }};
         }
     </style>
     {% import "includes/vendor.html" as vendor %}
