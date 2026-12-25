@@ -24,6 +24,7 @@ from flexmeasures.data.models.planning.highspy_optimization import (
     device_scheduler_highspy,
 )
 from flexmeasures.data.models.planning.linear_optimization import device_scheduler
+from flexmeasures.data.models.planning.scheduling_problem import PowerBand
 from flexmeasures.data.models.planning.utils import initialize_df
 
 COLUMNS = [
@@ -421,6 +422,50 @@ def scenario_chp_coupling_groups_next_to_operation_mode():
     )
 
 
+def scenario_operation_modes_with_their_own_efficiency():
+    """A battery that converts better at high power, sharing its stock with a heat pump that switches on a less efficient backup.
+
+    The modes cover each kind of power variable per band: one-way in either direction, through zero, and a fixed power.
+    A stock commitment with a non-convex cost curve brings in the commitments' big-Ms, which are derived from the efficiencies of the modes.
+    """
+    index = make_index()
+    prices = make_prices(index)
+    battery = make_battery_constraints()
+    heat_pump = make_battery_constraints()
+    heat_pump["derivative min"] = 0
+    heat_pump["stock delta"] = -0.6
+    return dict(
+        device_constraints=[battery, heat_pump],
+        ems_constraints=initialize_df(COLUMNS, START, END, RESOLUTION),
+        commitments=[
+            make_energy_commitment(index, prices, devices=0),
+            make_energy_commitment(index, prices * 1.01, devices=1),
+            StockCommitment(
+                name="stock",
+                index=index,
+                quantity=0.3,
+                upwards_deviation_price=0.5,
+                downwards_deviation_price=1.5,
+                device=pd.Series(0, index=index),
+            ),
+        ],
+        initial_stock=[0.5, 0.5],
+        stock_groups={0: [0, 1]},
+        device_power_bands=[
+            [
+                PowerBand(-0.1, 0.1, up_efficiency=0.7, down_efficiency=0.75),
+                PowerBand(0.1, 0.5, up_efficiency=tuple(np.linspace(0.8, 0.9, 24))),
+                PowerBand(-0.5, -0.1, down_efficiency=0.92),
+            ],
+            [
+                PowerBand(0, 0),
+                PowerBand(0.1, 0.1, up_efficiency=3.5),
+                PowerBand(0.4, 0.4, up_efficiency=1.7),
+            ],
+        ],
+    )
+
+
 def scenario_internal_commodity_balance():
     """A heat node with a producer and a fixed consumer, and no grid connection.
 
@@ -492,6 +537,7 @@ def scenario_tied_commitments():
         scenario_ems_level_commodity_commitment,
         scenario_chp_coupling_groups,
         scenario_chp_coupling_groups_next_to_operation_mode,
+        scenario_operation_modes_with_their_own_efficiency,
         scenario_internal_commodity_balance,
         scenario_tied_commitments,
     ],
