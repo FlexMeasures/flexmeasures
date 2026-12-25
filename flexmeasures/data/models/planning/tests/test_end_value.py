@@ -365,6 +365,14 @@ def test_usage_from_the_stock_goes_on_after_the_schedule(
     assert charged == [pytest.approx((12 + expected_charge) / 0.5)]
 
 
+def test_a_stock_without_a_minimum_does_not_go_below_empty(app, db, morning_load):
+    """Without a ``soc-min``, a stock is worth the same as with a minimum of zero, also after the schedule."""
+    battery = _battery(_sensor(db, "end value: battery"))
+    expected = _values(_scheduler([battery], morning_load))
+    del battery["soc-min"]
+    assert _values(_scheduler([battery], morning_load)) == expected
+
+
 def test_losses_lower_the_value(app, db):
     """At a charging and discharging efficiency of 0.9 each, a stored MWh yields 0.9 MWh to sell."""
     battery = _battery(
