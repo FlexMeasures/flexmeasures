@@ -8,7 +8,7 @@ API change log
 v3.0-44 | January xx, 2027
 """"""""""""""""""""""""""""
 
-- The ``operation-modes`` of a flex-model, as accepted by ``POST /api/v3_0/assets/<id>/schedules/trigger`` and ``POST /api/v3_0/sensors/<id>/schedules/trigger``, each take an optional ``charging-efficiency`` (with a ``consumption-range``) and ``discharging-efficiency`` (with a ``production-range``), in the formats of the flex-model fields of the same name, which they replace while the device runs in that mode. A device with such a mode cannot set ``react`` yet, which is refused with a 422 [see `PR #3100 <https://www.github.com/FlexMeasures/flexmeasures/pull/3100>`_].
+- The ``operation-modes`` of a flex-model, as accepted by ``POST /api/v3_0/assets/<id>/schedules/trigger`` and ``POST /api/v3_0/sensors/<id>/schedules/trigger``, each take an optional ``charging-efficiency`` (with a ``consumption-range``) and ``discharging-efficiency`` (with a ``production-range``), in the formats of the flex-model fields of the same name, which they replace while the device runs in that mode. A device with such a mode cannot set ``react`` yet, which is refused with a 422 [see `PR #3101 <https://www.github.com/FlexMeasures/flexmeasures/pull/3101>`_].
 
 v3.0-43 | January xx, 2027
 """"""""""""""""""""""""""""
