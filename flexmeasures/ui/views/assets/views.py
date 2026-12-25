@@ -30,6 +30,7 @@ from flexmeasures.data.models.generic_assets import (
 from flexmeasures.data.schemas.generic_assets import GenericAssetSchema as AssetSchema
 from flexmeasures.ui.utils.view_utils import asset_type_icons
 from flexmeasures.data.models.user import Account
+from flexmeasures.utils.connector_admin import connectors_of_asset
 from flexmeasures.utils.time_utils import duration_isoformat
 from flexmeasures.utils.secrets_utils import get_secret_overview
 from flexmeasures.ui.utils.view_utils import render_flexmeasures_template
@@ -45,6 +46,7 @@ from flexmeasures.ui.utils.auth_utils import (
     user_can_delete,
     user_can_update,
 )
+from flexmeasures.ui.views.connectors import render_asset_connectors
 from flexmeasures.ui.views.assets.utils import (
     get_asset_by_id_or_raise_notfound,
     get_inherited_flex_context,
@@ -221,6 +223,11 @@ class AssetCrudUI(FlaskView):
 
         # otherwise, redirect to the default asset view
         default_asset_view = session.get("default_asset_view", "Context")
+        if default_asset_view == "Connectors" and not connectors_of_asset(
+            get_asset_by_id_or_raise_notfound(id).id
+        ):
+            # Only assets with a connector have that page.
+            default_asset_view = "Context"
         return redirect(
             url_for(
                 "AssetCrudUI:{}".format(default_asset_view.replace(" ", "").lower()),
@@ -294,6 +301,14 @@ class AssetCrudUI(FlaskView):
             sensors=status_data,
             current_page="Status",
         )
+
+    @login_required
+    @route("/<id>/connectors")
+    def connectors(self, id: str):
+        """GET from /assets/<id>/connectors to show the connectors which pair the devices of the asset."""
+        asset = get_asset_by_id_or_raise_notfound(id)
+        check_access(asset, "read")
+        return render_asset_connectors(asset)
 
     @login_required
     @route("/<id>/automations")

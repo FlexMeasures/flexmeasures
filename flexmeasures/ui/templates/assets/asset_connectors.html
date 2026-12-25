@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+
+{% set active_page = "assets" %}
+
+{% block title %} {{ asset.name }} {% endblock %}
+
+{% block divs %}
+{% block breadcrumbs %} {{ super() }} {% endblock %}
+
+<div class="container-fluid px-0">
+  <div class="row gx-0">
+    <div class="col-md-2"></div>
+    <div class="col-md-8">
+      {% for section in sections %}
+      {% set id_suffix = "-" ~ section.connector.slug %}
+      <div class="d-flex justify-content-end mt-3 mb-3">
+        {% include "connectors/_new_pairing_code.html" %}
+      </div>
+      {% include "connectors/_connector_cards.html" %}
+      {% else %}
+      <div class="card">
+        <h3>Connectors</h3>
+        <div class="text-muted">No connector pairs devices for this asset.</div>
+      </div>
+      {% endfor %}
+    </div>
+    <div class="col-md-2"></div>
+  </div>
+</div>
+
+{% include "connectors/_connector_script.html" %}
+
+{% endblock %}

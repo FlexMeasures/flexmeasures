@@ -60,5 +60,6 @@ A device which asked the connector for a code instead shows that code in its row
 **Unpair** (after confirmation) tells the daemon to forget a device, closing its session if it has one. The device's asset in FlexMeasures is kept, with its data.
 
 Platform admins see and do all of this; admin readers see the pages but none of the buttons.
+A connector which is coupled to an asset can also be managed from the :ref:`connectors page of that asset <view_asset_connectors>`, by the admins of its organisation.
 Each form on the page carries a CSRF token, so a page elsewhere cannot make an admin's browser pair or unpair devices;
 a form left open for over an hour (Flask-WTF's ``WTF_CSRF_TIME_LIMIT``) is refused with a request to reload the page.

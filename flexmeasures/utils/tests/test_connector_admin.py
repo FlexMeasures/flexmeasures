@@ -160,6 +160,20 @@ def test_startup_warns_about_allow_http_off_loopback(app, mocker):
         app.config["FLEXMEASURES_CONNECTORS"] = []
 
 
+def test_a_connector_can_name_the_asset_whose_devices_it_pairs():
+    entry = {"name": "x", "admin_url": "https://a/admin"}
+    assert normalize_connectors([entry])[0].asset_id is None
+    assert normalize_connectors([{**entry, "asset": 42}])[0].asset_id == 42
+
+
+@pytest.mark.parametrize("asset", ["42", 0, -1, True, 4.2, {"asset": 42}])
+def test_the_asset_of_a_connector_must_be_an_id(asset):
+    with pytest.raises(ValueError, match="'asset' must be the ID of an asset"):
+        normalize_connectors(
+            [{"name": "x", "admin_url": "https://a/admin", "asset": asset}]
+        )
+
+
 def test_slugify():
     assert slugify("S2 Connect lab") == "s2-connect-lab"
     assert slugify("--Ocpp__2.0.1--") == "ocpp-2-0-1"

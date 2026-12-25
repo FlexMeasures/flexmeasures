@@ -1,0 +1,7 @@
+{# The button to ask a connector for a pairing code. Takes what _connector_cards.html takes. #}
+{% if section.user_may_manage and section.health %}
+<form method="post" action="{{ url_for('ConnectorUI:pairing_code', slug=section.connector.slug, **origin) }}" class="action-button-form" id="newPairingCodeForm{{ id_suffix }}">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <button type="submit" class="btn btn-sm btn-responsive btn-success nav-button" title="Ask the connector for a one-time code to pair a new device with.">New pairing code</button>
+</form>
+{% endif %}

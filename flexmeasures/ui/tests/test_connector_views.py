@@ -12,6 +12,7 @@ from flask import current_app, session as flask_session, url_for
 from flask_wtf.csrf import generate_csrf
 from requests_mock import ANY
 
+from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.ui.tests.utils import login, logout
 
 LAB_URL = "/connectors/s2-connect-lab"
@@ -592,3 +593,177 @@ def test_the_forms_on_the_page_carry_a_token_the_actions_accept(
     )
     assert response.status_code == 302
     assert configured_connectors.unpaired == [DEVICE_1]
+
+
+# --- the Connectors page of an asset -------------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def two_assets(db, setup_accounts, setup_generic_asset_types):
+    """Two assets of the Prosumer organisation."""
+    assets = [
+        GenericAsset(
+            name=name,
+            generic_asset_type=setup_generic_asset_types["battery"],
+            owner=setup_accounts["Prosumer"],
+        )
+        for name in ("Building with a connector", "Building without a connector")
+    ]
+    db.session.add_all(assets)
+    db.session.commit()
+    return assets
+
+
+@pytest.fixture
+def asset_with_connector(app, configured_connectors, two_assets):
+    """An asset of the Prosumer organisation whose devices connector 'S2 Connect lab' pairs."""
+    app.config["FLEXMEASURES_CONNECTORS"][0]["asset"] = two_assets[0].id
+    return two_assets[0]
+
+
+def asset_url(asset) -> str:
+    return f"/assets/{asset.id}/connectors"
+
+
+def test_only_an_asset_with_a_connector_lists_the_page(
+    client, asset_with_connector, two_assets, as_prosumer_user1
+):
+    asset, other_asset = two_assets
+    link = 'href="{}"'
+    html = client.get(f"/assets/{asset.id}/auditlog").get_data(as_text=True)
+    assert link.format(asset_url(asset)) in html
+    html = client.get(f"/assets/{other_asset.id}/auditlog").get_data(as_text=True)
+    assert link.format(asset_url(other_asset)) not in html
+    page = client.get(asset_url(other_asset))
+    assert page.status_code == 200
+    assert "No connector pairs devices for this asset" in page.get_data(as_text=True)
+
+
+def test_the_connectors_page_as_default_view(
+    client, asset_with_connector, two_assets, as_prosumer_user1
+):
+    """An asset without connectors opens on Context for users who made Connectors their default view."""
+    with client.session_transaction() as session:
+        session["default_asset_view"] = "Connectors"
+    for asset, view in zip(two_assets, ["connectors", "context"]):
+        response = client.get(f"/assets/{asset.id}")
+        assert response.headers["Location"].endswith(f"/assets/{asset.id}/{view}")
+    assert client.get("/assets/no-id").status_code == 404
+
+
+def test_organisation_admins_manage_the_connector_of_their_asset(
+    client, configured_connectors, asset_with_connector, as_prosumer_account_admin
+):
+    """They pair and unpair on the asset's page, and stay there, but do not see where the admin API is."""
+    fake = configured_connectors
+    html = client.get(asset_url(asset_with_connector)).get_data(as_text=True)
+    assert "Heat pump RM" in html
+    assert "New pairing code" in html
+    assert html.count("Unpair</button>") == 2
+    assert fake.base_url not in html
+    assert "ocpp-unused" not in html, "only the asset's own connectors are shown"
+
+    html = post_form(client, LAB_URL + "/pairing-code").get_data(as_text=True)
+    assert 'id="pairingCodeValue">flexmeasures-A7k2Q0<' in html
+    assert asset_with_connector.name in html
+
+    response = post_form(client, LAB_URL + f"/devices/{DEVICE_1}/unpair")
+    assert response.headers["Location"].endswith(asset_url(asset_with_connector))
+    assert fake.unpaired == [DEVICE_1]
+    html = client.get(asset_url(asset_with_connector)).get_data(as_text=True)
+    assert f"Device {DEVICE_1} is unpaired from S2 Connect lab" in html
+
+    response = post_form(client, CANDIDATE_URL + "/pair", {"pairing_code": "wrong"})
+    assert response.status_code == 200
+    assert "candidate-error" in response.get_data(as_text=True)
+
+
+def test_organisation_admins_get_no_further_than_their_asset(
+    client, configured_connectors, asset_with_connector, as_prosumer_account_admin
+):
+    """Managing one connector opens neither the server-wide pages nor the other connectors."""
+    assert client.get("/connectors").status_code == 403
+    assert client.get(LAB_URL).status_code == 403
+    for slug in ("ocpp-unused", "no-such-connector"):
+        assert post_form(client, f"/connectors/{slug}/pairing-code").status_code == 403
+    assert configured_connectors.requests == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        LAB_URL + "/pairing-code",
+        LAB_URL + f"/devices/{DEVICE_1}/unpair",
+        CANDIDATE_URL + "/pair",
+        CANDIDATE_URL + "/prepare",
+        CANDIDATE_URL + "/prepare/cancel",
+    ],
+)
+def test_members_may_look_but_not_act(
+    client, configured_connectors, asset_with_connector, as_prosumer_user1, path
+):
+    html = client.get(asset_url(asset_with_connector)).get_data(as_text=True)
+    assert "Heat pump RM" in html
+    assert "New pairing code" not in html
+    assert "Unpair</button>" not in html
+    assert 'name="pairing_code"' not in html
+    assert "code flexmeasures-Qq1Zz9" not in html, "an attempt can name a pairing code"
+    assert post_form(client, path).status_code == 403
+    assert all(r.method == "GET" for r in configured_connectors.requests)
+
+
+def test_admins_of_another_organisation_are_refused(
+    client, configured_connectors, asset_with_connector, as_dummy_account_admin
+):
+    assert client.get(asset_url(asset_with_connector)).status_code == 403
+    assert post_form(client, LAB_URL + "/pairing-code").status_code == 403
+    assert configured_connectors.requests == []
+
+
+def test_actions_need_a_csrf_token_from_organisation_admins_too(
+    client, configured_connectors, asset_with_connector, as_prosumer_account_admin
+):
+    assert client.post(LAB_URL + "/pairing-code").status_code == 400
+    assert configured_connectors.codes_issued == []
+
+
+def test_an_unreachable_daemon_is_explained_without_its_address(
+    client, configured_connectors, asset_with_connector, as_prosumer_account_admin
+):
+    configured_connectors.down = True
+    for response in (
+        client.get(asset_url(asset_with_connector)),
+        post_form(client, LAB_URL + "/pairing-code"),
+        post_form(
+            client, LAB_URL + f"/devices/{DEVICE_1}/unpair", follow_redirects=True
+        ),
+    ):
+        assert response.status_code == 200
+        html = response.get_data(as_text=True)
+        assert "could not get an answer from S2 Connect lab" in html
+        assert configured_connectors.base_url not in html
+
+
+def test_platform_admins_stay_on_the_page_they_act_from(
+    client, configured_connectors, asset_with_connector, as_admin
+):
+    html = client.get(asset_url(asset_with_connector)).get_data(as_text=True)
+    assert f'action="{LAB_URL}/pairing-code?origin=asset"' in html
+    assert configured_connectors.base_url in html
+    unpair = LAB_URL + "/devices/{}/unpair"
+    response = post_form(client, unpair.format(DEVICE_1) + "?origin=asset")
+    assert response.headers["Location"].endswith(asset_url(asset_with_connector))
+    response = post_form(client, unpair.format("rm-unknown"))
+    assert response.headers["Location"].endswith(LAB_URL)
+    html = client.get(LAB_URL).get_data(as_text=True)
+    assert f'href="{asset_url(asset_with_connector)}"' in html
+
+
+def test_a_connector_whose_asset_is_gone_is_left_to_platform_admins(
+    client, app, configured_connectors, as_admin
+):
+    app.config["FLEXMEASURES_CONNECTORS"][0]["asset"] = 987654
+    html = client.get(LAB_URL).get_data(as_text=True)
+    assert "asset 987654, which does not exist" in html
+    response = post_form(client, LAB_URL + "/pairing-code?origin=asset")
+    assert 'id="pairingCodeValue"' in response.get_data(as_text=True)
