@@ -232,24 +232,38 @@ def _connector_section(
     )
 
 
+def _ancestor_with_connector(asset: GenericAsset) -> GenericAsset | None:
+    """The nearest asset above this one which has a connector, among those the current user may read."""
+    ancestor = asset.parent_asset
+    while ancestor is not None and user_can_access(ancestor, "read"):
+        if connectors_of_asset(ancestor.id):
+            return ancestor
+        ancestor = ancestor.parent_asset
+    return None
+
+
 def render_asset_connectors(
     asset: GenericAsset, connector: ConnectorConfig | None = None, **outcome
 ):
     """Render the Connectors page of an asset, with a section per connector which pairs its devices.
 
+    Without any, the page leads to the connector of an asset higher up, or else says how to get one.
+
     :param connector: The connector the user just did something with, if any.
     :param outcome:   What came out of that, see ``_connector_section``.
     """
+    sections = [
+        _connector_section(
+            asset_connector,
+            **(outcome if asset_connector == connector else {}),
+        )
+        for asset_connector in connectors_of_asset(asset.id)
+    ]
     return render_flexmeasures_template(
         "assets/asset_connectors.html",
         asset=asset,
-        sections=[
-            _connector_section(
-                asset_connector,
-                **(outcome if asset_connector == connector else {}),
-            )
-            for asset_connector in connectors_of_asset(asset.id)
-        ],
+        sections=sections,
+        ancestor_with_connector=None if sections else _ancestor_with_connector(asset),
         origin={"origin": "asset"},
         csrf_token=generate_csrf(),
         current_page="Connectors",

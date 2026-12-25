@@ -128,21 +128,13 @@ def test_update_default_asset_view_rejects_unknown_view(
         assert "default_asset_view" not in session
 
 
-def test_asset_views_are_the_ones_the_breadcrumb_offers(
-    app, setup_api_test_data, monkeypatch
-):
+def test_asset_views_are_the_ones_the_breadcrumb_offers(app, setup_api_test_data):
     """Every view the breadcrumb offers can be stored as the default, and resolves to a route.
 
     The breadcrumb is what renders the "Set as default view" checkbox,
     so a view it offers that `ASSET_VIEWS` omits is a checkbox that silently does nothing.
     """
     asset = db.session.scalars(select(GenericAsset)).first()
-    # The Connectors view is only offered on an asset with a connector.
-    monkeypatch.setitem(
-        app.config,
-        "FLEXMEASURES_CONNECTORS",
-        [{"name": "x", "admin_url": "https://x.test/admin", "asset": asset.id}],
-    )
     with app.test_request_context():
         views = get_breadcrumb_info(asset, current_page="Context")["views"]
         assert views, "the breadcrumb offers no asset views to check"

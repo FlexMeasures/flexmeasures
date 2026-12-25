@@ -18,10 +18,7 @@
       </div>
       {% include "connectors/_connector_cards.html" %}
       {% else %}
-      <div class="card">
-        <h3>Connectors</h3>
-        <div class="text-muted">No connector pairs devices for this asset.</div>
-      </div>
+      {% include "connectors/_no_connector.html" %}
       {% endfor %}
     </div>
     <div class="col-md-2"></div>

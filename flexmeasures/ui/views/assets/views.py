@@ -30,7 +30,6 @@ from flexmeasures.data.models.generic_assets import (
 from flexmeasures.data.schemas.generic_assets import GenericAssetSchema as AssetSchema
 from flexmeasures.ui.utils.view_utils import asset_type_icons
 from flexmeasures.data.models.user import Account
-from flexmeasures.utils.connector_admin import connectors_of_asset
 from flexmeasures.utils.time_utils import duration_isoformat
 from flexmeasures.utils.secrets_utils import get_secret_overview
 from flexmeasures.ui.utils.view_utils import render_flexmeasures_template
@@ -223,11 +222,6 @@ class AssetCrudUI(FlaskView):
 
         # otherwise, redirect to the default asset view
         default_asset_view = session.get("default_asset_view", "Context")
-        if default_asset_view == "Connectors" and not connectors_of_asset(
-            get_asset_by_id_or_raise_notfound(id).id
-        ):
-            # Only assets with a connector have that page.
-            default_asset_view = "Context"
         return redirect(
             url_for(
                 "AssetCrudUI:{}".format(default_asset_view.replace(" ", "").lower()),

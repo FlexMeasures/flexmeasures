@@ -8,7 +8,6 @@ from flask import url_for, current_app
 from flask_security.core import current_user
 
 from flexmeasures.ui.utils.auth_utils import user_can_access
-from flexmeasures.utils.connector_admin import connectors_of_asset
 
 # How an asset the viewer may not read is shown, e.g. a parent asset in another organisation (asset trees may span organisations).
 ANOTHER_ORGANISATION = "(another organisation)"
@@ -69,16 +68,12 @@ def get_breadcrumb_info(
                     "name": "Automations",
                     "type": "Asset",
                 },
+                {
+                    "url": url_for("AssetCrudUI:connectors", id=entity.id),
+                    "name": "Connectors",
+                    "type": "Asset",
+                },
             ]
-            # Few assets have a connector of their own, so the others do not list the page.
-            if connectors_of_asset(entity.id):
-                breadcrumb["views"].append(
-                    {
-                        "url": url_for("AssetCrudUI:connectors", id=entity.id),
-                        "name": "Connectors",
-                        "type": "Asset",
-                    }
-                )
 
         except Exception as e:
             print("Error in updating breadcrumb variables:", e)

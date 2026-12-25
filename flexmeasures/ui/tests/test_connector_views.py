@@ -625,30 +625,57 @@ def asset_url(asset) -> str:
     return f"/assets/{asset.id}/connectors"
 
 
-def test_only_an_asset_with_a_connector_lists_the_page(
+def test_every_asset_lists_the_page(
     client, asset_with_connector, two_assets, as_prosumer_user1
 ):
-    asset, other_asset = two_assets
-    link = 'href="{}"'
-    html = client.get(f"/assets/{asset.id}/auditlog").get_data(as_text=True)
-    assert link.format(asset_url(asset)) in html
-    html = client.get(f"/assets/{other_asset.id}/auditlog").get_data(as_text=True)
-    assert link.format(asset_url(other_asset)) not in html
-    page = client.get(asset_url(other_asset))
-    assert page.status_code == 200
-    assert "No connector pairs devices for this asset" in page.get_data(as_text=True)
+    for asset in two_assets:
+        html = client.get(f"/assets/{asset.id}/auditlog").get_data(as_text=True)
+        assert f'href="{asset_url(asset)}"' in html
 
 
-def test_the_connectors_page_as_default_view(
-    client, asset_with_connector, two_assets, as_prosumer_user1
+def test_users_are_told_whom_to_ask_for_a_connector(
+    client, asset_with_connector, two_assets, as_prosumer_account_admin
 ):
-    """An asset without connectors opens on Context for users who made Connectors their default view."""
-    with client.session_transaction() as session:
-        session["default_asset_view"] = "Connectors"
-    for asset, view in zip(two_assets, ["connectors", "context"]):
-        response = client.get(f"/assets/{asset.id}")
-        assert response.headers["Location"].endswith(f"/assets/{asset.id}/{view}")
-    assert client.get("/assets/no-id").status_code == 404
+    asset = two_assets[1]
+    html = client.get(asset_url(asset)).get_data(as_text=True)
+    assert (
+        f"Ask the host of this server to set one up for it, and mention asset ID {asset.id}"
+        in html
+    )
+    assert "FLEXMEASURES_CONNECTORS" not in html
+    assert "Heat pump RM" not in html
+    html = client.get(asset_url(asset_with_connector)).get_data(as_text=True)
+    assert 'id="noConnector"' not in html
+
+
+def test_platform_admins_are_told_how_to_add_a_connector(
+    client, asset_with_connector, two_assets, as_admin
+):
+    asset = two_assets[1]
+    html = client.get(asset_url(asset)).get_data(as_text=True)
+    assert "FLEXMEASURES_CONNECTORS" in html
+    assert f'"asset": {asset.id}}}' in html
+
+
+def test_an_asset_below_one_with_a_connector_leads_there(
+    db, client, configured_connectors, asset_with_connector, as_prosumer_user1
+):
+    """Also from more than one level down, such as from a device in a group of devices."""
+    parent = asset_with_connector
+    for name in ("Group of devices", "Device"):
+        parent = GenericAsset(
+            name=name,
+            generic_asset_type=asset_with_connector.generic_asset_type,
+            owner=asset_with_connector.owner,
+            parent_asset=parent,
+        )
+        db.session.add(parent)
+    db.session.commit()
+    html = client.get(asset_url(parent)).get_data(as_text=True)
+    note = html.split('id="noConnector"')[1]
+    assert f'href="{asset_url(asset_with_connector)}"' in note
+    assert "Ask the host" not in note
+    assert configured_connectors.requests == [], "the page asks no daemon"
 
 
 def test_organisation_admins_manage_the_connector_of_their_asset(
