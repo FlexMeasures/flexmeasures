@@ -700,6 +700,9 @@ class Commitment:
     #: internally, "custom" for user-given commitments (from the flex-context).
     #: Used to disambiguate cost reporting when names collide.
     provenance: str = "scheduler"
+    #: The share of each device's flow that counts towards the commitment, by device index (FlowCommitments only).
+    #: A device left out counts in full, and so does every device when this is None.
+    device_share: dict[int, float] | None = None
 
     def __post_init__(self):
         # device_group is a device→label lookup table, not a time series;
@@ -893,6 +896,10 @@ class Commitment:
 
         # stock key (scalar; set on stock-scoped StockCommitments)
         df["stock"] = self.stock
+
+        # shares of the devices' flows (one device→share mapping for the whole commitment)
+        if self.device_share:
+            df["device_share"] = [self.device_share] * len(df)
 
         return df
 

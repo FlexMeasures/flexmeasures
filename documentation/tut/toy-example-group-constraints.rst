@@ -155,4 +155,6 @@ The group's aggregate power never exceeds 2.5 kW in either direction — even th
 
 .. note:: If a device only ever consumes or only ever produces, you only need to define the corresponding single output sensor (as we did for the PV installation above). Only devices (or groups) that can go both ways need both a ``consumption`` and a ``production`` output sensor.
 
+.. note:: A device can also belong to several groups, with a share of its power in each. That is how to keep each phase of a three-phase connection within its fuse: see :ref:`several_groups` for an example.
+
 This concludes our tour of intermediate power constraints. For the full field reference, see :ref:`storage_device_scheduler` and the "Intermediate power constraints" section of :ref:`scheduling`.

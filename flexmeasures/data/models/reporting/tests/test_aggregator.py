@@ -432,6 +432,43 @@ def test_group_membership_is_what_drives_the_report(
     assert result["event_value"].values == pytest.approx(0.15)
 
 
+def test_a_member_counts_for_its_share(setup_pv_group, db, restore_flex_models):
+    """A member of which only a share of its power counts towards the group adds that share, as in the group's schedule.
+
+    The roof (400 kW) counts for a quarter, next to the carport (150 kW) in full.
+    The shares are recorded on the report's data source, as another share gives another aggregate, and left out where every member counts in full.
+    """
+    _, pv_group, _, roof_power, carport_power, _, roof, _ = setup_pv_group
+
+    def report():
+        reporter = AggregatorReporter(config={"group": {"asset": pv_group.id}})
+        result = reporter.compute(
+            start=datetime(2026, 6, 1, tzinfo=utc),
+            end=datetime(2026, 6, 2, tzinfo=utc),
+            belief_horizon=timedelta(0),
+        )[0]["data"]
+        source = reporter.data_source
+        return result, source, source.attributes["data_generator"]["config"]
+
+    _, full_source, config = report()
+    assert "resolved-shares" not in config
+
+    restore_flex_models(roof)
+    roof.flex_model = {
+        "inflexible-production": {"sensor": roof_power.id},
+        "group": [{"asset": pv_group.id, "share": "1/4"}],
+    }
+    db.session.commit()
+
+    result, source, config = report()
+    assert result["event_value"].values == pytest.approx(0.1 + 0.15)
+    assert source.id != full_source.id
+    assert dict(zip(config["resolved-members"], config["resolved-shares"])) == {
+        roof_power.id: 0.25,
+        carport_power.id: 1,
+    }
+
+
 def test_energy_output_sums_over_a_longer_event(setup_pv_group, db, temp_assets):
     """An energy aggregate adds its finer events up, where a power aggregate would average them.
 

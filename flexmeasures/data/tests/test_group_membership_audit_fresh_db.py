@@ -343,3 +343,79 @@ def test_a_sensor_referenced_group_is_noted_on_the_sensor_asset(fresh_db, street
     assert membership_events_on(fresh_db, street) == [
         f"Asset 'PV' ({pv.id}) joined group sensor 'street power' ({street_power.id})."
     ]
+
+
+def test_joining_leaving_and_sharing_among_several_groups_is_noted(fresh_db, streets):
+    """A device in several groups is noted on each group it joins or leaves, and on each where its share changes, but not on the others."""
+    north, south = streets["north_street"], streets["south_street"]
+    label = f"group asset 'North street' ({north.id})"
+    pv = add_pv(
+        fresh_db,
+        streets,
+        [{"asset": north.id, "share": "1/3"}, {"asset": south.id}],
+    )
+    assert membership_events_on(fresh_db, north) == [
+        f"Asset 'PV' ({pv.id}) joined {label} for 0.3333 of its power."
+    ]
+    assert membership_events_on(fresh_db, south) == [
+        f"Asset 'PV' ({pv.id}) joined group asset 'South street' ({south.id})."
+    ]
+
+    pv.flex_model = {
+        "group": [{"asset": south.id, "share": "100%"}, {"asset": north.id, "share": 1}]
+    }
+    fresh_db.session.commit()
+    assert membership_events_on(fresh_db, north)[1:] == [
+        f"The share of Asset 'PV' ({pv.id}) that counts towards {label} changed from 0.3333 to 1."
+    ]
+
+    pv.flex_model = {"group": {"asset": south.id}}
+    fresh_db.session.commit()
+    assert membership_events_on(fresh_db, north)[2:] == [
+        f"Asset 'PV' ({pv.id}) left {label}."
+    ]
+    # in the other group, nothing changed since the device joined it
+    assert len(membership_events_on(fresh_db, south)) == 1
+
+
+@pytest.mark.parametrize("through_the_service", [False, True])
+def test_a_deleted_group_is_noted_on_members_of_several_groups(
+    fresh_db, streets, through_the_service
+):
+    """A member that names the deleted group in a list hears about that group only."""
+    north, south = streets["north_street"], streets["south_street"]
+    north_id = north.id
+    pv = add_pv(
+        fresh_db,
+        streets,
+        [{"asset": south.id, "share": 0.5}, {"asset": north.id, "share": 0.5}],
+    )
+    if through_the_service:
+        delete_asset(north)
+    else:
+        fresh_db.session.delete(north)
+    fresh_db.session.commit()
+
+    assert membership_events_on(fresh_db, pv) == [
+        f"Group asset 'North street' ({north_id}), named in the flex-model of this asset, was deleted."
+    ]
+
+
+def test_moves_are_noted_for_each_of_several_groups(fresh_db, streets):
+    """A member in two groups that moves is noted on both, and a group that moves away is noted for the members that list it."""
+    north, south = streets["north_street"], streets["south_street"]
+    pv = add_pv(fresh_db, streets, [{"asset": north.id}, {"asset": south.id}])
+
+    south.parent_asset = streets["north"]
+    fresh_db.session.commit()
+    _, moved_group = membership_events_on(fresh_db, south)
+    assert moved_group.startswith("Group asset 'South street'")
+    assert f"its member Asset 'PV' ({pv.id}) stayed" in moved_group
+    assert len(membership_events_on(fresh_db, north)) == 1
+
+    streets["house"].parent_asset = streets["south"]
+    fresh_db.session.commit()
+    for street in (north, south):
+        assert membership_events_on(fresh_db, street)[-1].startswith(
+            f"Asset 'PV' ({pv.id}), a member of group asset '{street.name}'"
+        )

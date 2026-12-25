@@ -607,11 +607,14 @@ class AssetCrudUI(FlaskView):
             and "power-capacity" in (asset.parent_asset.flex_model or {})
         )
         # No need to suggest joining the parent's group to an asset that has joined it already.
-        own_group = (asset.flex_model or {}).get("group")
-        joined_parent_group = bool(
-            parent_asset_id is not None
-            and isinstance(own_group, dict)
+        # (An asset may belong to several groups, in which case the field holds a list.)
+        own_groups = (asset.flex_model or {}).get("group")
+        if not isinstance(own_groups, list):
+            own_groups = [own_groups]
+        joined_parent_group = parent_asset_id is not None and any(
+            isinstance(own_group, dict)
             and str(own_group.get("asset")) == str(parent_asset_id)
+            for own_group in own_groups
         )
         own_has_power_capacity = "power-capacity" in (asset.flex_model or {})
         has_child_assets = bool(asset.child_assets)

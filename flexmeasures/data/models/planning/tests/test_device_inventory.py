@@ -506,7 +506,7 @@ def test_flex_model_inflexible_device_group_membership():
     assert inventory.group_entries == {("sensor", group_sensor.id): group_entry}
     # The group contains both the flexible battery (0) and the inflexible load (1).
     assert inventory.group_to_devices == {("sensor", group_sensor.id): [0, 1]}
-    assert inventory.by_index(1).group_key == ("sensor", group_sensor.id)
+    assert inventory.by_index(1).group_shares == {("sensor", group_sensor.id): 1}
 
 
 def test_flex_model_inflexible_device_asset_group():
@@ -615,7 +615,7 @@ def test_flat_context_inflexible_device_has_no_group():
         {"inflexible_consumption": [make_sensor(12)]},
     )
     assert inventory.group_to_devices == {}
-    assert inventory.inflexible_devices[0].group_key is None
+    assert inventory.inflexible_devices[0].group_shares == {}
 
 
 def test_inflexible_fields_per_commodity():

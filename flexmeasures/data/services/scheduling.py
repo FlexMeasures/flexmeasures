@@ -72,6 +72,19 @@ from flexmeasures.data.services.utils import (
 )
 
 
+def _member_references(members: list, shares: list[float]) -> list[dict]:
+    """Reference the members of a group by their power sensors, each with the share of its power that counts towards the group.
+
+    A member that counts in full comes without a share, so a client that knows no shares reads it as before.
+    A member without a power sensor is left out.
+    """
+    return [
+        {"sensor": sensor.id, **({"share": float(share)} if share != 1 else {})}
+        for sensor, share in zip(members, shares)
+        if sensor is not None
+    ]
+
+
 def _group_reference(label: str) -> dict:
     """A group's label, such as ``"asset:8"``, as the flex-model's ``group`` field references it: ``{"asset": 8}``."""
     kind, _, group_id = label.partition(":")
@@ -1441,11 +1454,9 @@ def make_schedule(  # noqa: C901
                         [
                             {
                                 "group": _group_reference(group["group"]),
-                                "members": [
-                                    {"sensor": sensor.id}
-                                    for sensor in group["members"]
-                                    if sensor is not None
-                                ],
+                                "members": _member_references(
+                                    group["members"], group["shares"]
+                                ),
                                 "reference": float(group["reference"]),
                                 "range": [
                                     float(side) if math.isfinite(side) else None

@@ -1103,6 +1103,23 @@ def test_group_field_hints_on_properties_page(
     )
     db.session.add(grouped_child)
 
+    # A third child, which lists its parent among several groups.
+    child_in_two_groups = GenericAsset(
+        name="child-in-two-groups",
+        generic_asset_type=setup_generic_asset_types["battery"],
+        owner=setup_accounts["Prosumer"],
+        latitude=10,
+        longitude=100,
+        parent_asset_id=parent_with_capacity.id,
+        flex_model={
+            "group": [
+                {"asset": child.id, "share": "1/3"},
+                {"asset": parent_with_capacity.id, "share": "1/3"},
+            ]
+        },
+    )
+    db.session.add(child_in_two_groups)
+
     # Parent without children with power-capacity and without children (no hints).
     lone_asset = GenericAsset(
         name="lone-asset-no-hints",
@@ -1154,6 +1171,14 @@ def test_group_field_hints_on_properties_page(
     assert b"Consider setting" not in grouped_page.data
     # The page still knows the parent limits the group, for the `group` field's own info panel.
     assert b"const parentHasPowerCapacity = true;" in grouped_page.data
+
+    # (e) nor for a child that lists its parent among several groups.
+    two_groups_page = client.get(
+        url_for("AssetCrudUI:properties", id=child_in_two_groups.id),
+        follow_redirects=True,
+    )
+    assert two_groups_page.status_code == 200
+    assert b"Consider setting" not in two_groups_page.data
 
 
 def test_status_page_lists_only_real_sensors(

@@ -295,6 +295,7 @@ class MetaStorageScheduler(Scheduler):
         # group references (raising a ValueError).
         self._group_models = inventory.group_entries
         self._group_to_devices = inventory.group_to_devices
+        self._group_device_shares = inventory.group_device_shares
 
         if not skip_validation:
             dangling = inventory.referenced_group_keys - set(
@@ -530,6 +531,8 @@ class MetaStorageScheduler(Scheduler):
         # FlowCommitments on top of these hard constraints.
         ems_constraints: list[pd.DataFrame] = []
         ems_constraint_groups: list[list[int]] = []
+        # Per entry of ems_constraint_groups, the share of each device's power that counts, or None where every device counts in full.
+        ems_constraint_shares: list[dict[int, float] | None] = []
         # A label per entry of ems_constraint_groups: the commodity for a whole connection, the group's reference (``asset:<id>`` or ``sensor:<id>``) for a group.
         ems_constraint_group_labels: list[str] = []
 
@@ -892,6 +895,7 @@ class MetaStorageScheduler(Scheduler):
                 commodity_ems_constraints["derivative min"] = ems_production_capacity
             ems_constraints.append(commodity_ems_constraints)
             ems_constraint_groups.append(list(devices))
+            ems_constraint_shares.append(None)
             ems_constraint_group_labels.append(commodity)
 
         # Intermediate power constraints on groups of devices (sub-EMS's), declared via
@@ -907,6 +911,7 @@ class MetaStorageScheduler(Scheduler):
             group_label = f"{group_key[0]}:{group_key[1]}"
             group_commodity = inventory.by_index(leaf_members[0]).commodity
             group_devices = device_list_series(leaf_members, index)
+            group_shares = self._partial_shares(self._group_device_shares[group_key])
 
             group_power_capacity = get_continuous_series_sensor_or_quantity(
                 variable_quantity=group_entry.get("power_capacity_in_mw"),
@@ -935,7 +940,7 @@ class MetaStorageScheduler(Scheduler):
                 resolve_overlaps="min",
             )
 
-            # Hard bound: the group's summed power may never exceed its (physical)
+            # Hard bound: the group's summed power (each member counting for its share) may never exceed its (physical)
             # power capacity, in either direction.
             group_ems_constraints = initialize_df(
                 StorageScheduler.COLUMNS, start, end, resolution
@@ -944,6 +949,7 @@ class MetaStorageScheduler(Scheduler):
             group_ems_constraints["derivative min"] = -group_power_capacity
             ems_constraints.append(group_ems_constraints)
             ems_constraint_groups.append(list(leaf_members))
+            ems_constraint_shares.append(group_shares)
             ems_constraint_group_labels.append(group_label)
 
             currency_unit = self.flex_context["shared_currency_unit"]
@@ -982,6 +988,7 @@ class MetaStorageScheduler(Scheduler):
                         index=index,
                         device=group_devices,
                         device_group=f"group:{group_label}",
+                        device_share=group_shares,
                         commodity=group_commodity,
                     )
                 )
@@ -993,6 +1000,7 @@ class MetaStorageScheduler(Scheduler):
                         index=index,
                         device=group_devices,
                         device_group=f"group:{group_label}",
+                        device_share=group_shares,
                         commodity=group_commodity,
                     )
                 )
@@ -1027,6 +1035,7 @@ class MetaStorageScheduler(Scheduler):
                         index=index,
                         device=group_devices,
                         device_group=f"group:{group_label}",
+                        device_share=group_shares,
                         commodity=group_commodity,
                     )
                 )
@@ -1038,6 +1047,7 @@ class MetaStorageScheduler(Scheduler):
                         index=index,
                         device=group_devices,
                         device_group=f"group:{group_label}",
+                        device_share=group_shares,
                         commodity=group_commodity,
                     )
                 )
@@ -1875,6 +1885,7 @@ class MetaStorageScheduler(Scheduler):
         self.original_stock_deltas = original_stock_deltas
         # Device indices each EMS constraint DataFrame applies to (one group per commodity).
         self.ems_constraint_groups = ems_constraint_groups
+        self.ems_constraint_shares = ems_constraint_shares
         self.ems_constraint_group_labels = ems_constraint_group_labels
         return (
             sensors,
@@ -1886,6 +1897,11 @@ class MetaStorageScheduler(Scheduler):
             ems_constraints,
             commitments,
         )
+
+    @staticmethod
+    def _partial_shares(shares: dict[int, float]) -> dict[int, float] | None:
+        """The given shares of a group's devices, or None where every device counts in full."""
+        return shares if any(share != 1 for share in shares.values()) else None
 
     def _resolve_commitment_scope(
         self, scoped_sensors, scoped_group
@@ -1901,6 +1917,8 @@ class MetaStorageScheduler(Scheduler):
 
         The commitment then binds the *net signed* aggregate of these devices' flow (consumption positive, production negative),
         so consumers add, producers subtract, and any inflexible (fixed) member contributes its fixed signed power.
+        Under a ``group`` scope, a device that belongs to the group for a share of its power contributes that share (see :meth:`_build_scoped_commitment`),
+        whereas a device listed under ``sensors`` always contributes its full power.
 
         :returns: A ``(sorted device indices, human-readable scope description)`` pair.
         """
@@ -1966,7 +1984,18 @@ class MetaStorageScheduler(Scheduler):
         # one shared label makes the engine bind the aggregate flow.
         # The label is unique per commitment, so two scoped commitments never merge, even if they share a name.
         group_label = f"scoped-commitment-{commitment_index}"
+        # Scoped by group, the commitment binds the group's flow, in which each member counts for its share.
+        device_share = (
+            self._partial_shares(
+                self.device_inventory.group_device_shares[
+                    resolve_group_reference(scoped_group)
+                ]
+            )
+            if scoped_group is not None
+            else None
+        )
         return FlowCommitment(
+            device_share=device_share,
             device=pd.Series([scoped_devices] * len(index), index=index),
             device_group=pd.Series({d: group_label for d in scoped_devices}),
             provenance="custom",
@@ -3774,7 +3803,7 @@ class StorageScheduler(MetaStorageScheduler):
     def _add_group_schedules(
         self, storage_schedule: dict, ems_schedule: list[pd.Series]
     ) -> dict:
-        """Compute each group's aggregate power schedule.
+        """Compute each group's aggregate power schedule, in which each member counts for its share.
 
         - Sensor-referenced groups: the aggregate is recorded under the group's own power
           sensor (as before), added in-place to ``storage_schedule`` (still in MW,
@@ -3793,14 +3822,14 @@ class StorageScheduler(MetaStorageScheduler):
         :returns: Dict mapping each group output sensor to its power schedule.
         """
         group_models = getattr(self, "_group_models", None) or {}
-        group_to_devices = getattr(self, "_group_to_devices", None) or {}
+        group_device_shares = getattr(self, "_group_device_shares", None) or {}
         group_output_schedules: dict = {}
-        for group_key, leaf_members in group_to_devices.items():
+        for group_key, member_shares in group_device_shares.items():
             group_entry = group_models.get(group_key)
-            if group_entry is None or not leaf_members:
+            if group_entry is None or not member_shares:
                 continue
             group_aggregate = pd.concat(
-                [ems_schedule[d] for d in leaf_members],
+                [ems_schedule[d] * share for d, share in member_shares.items()],
                 axis=1,
             ).sum(axis=1)
 
@@ -5726,6 +5755,12 @@ class StorageScheduler(MetaStorageScheduler):
         reference = device.sensor_reference
         return reference.get("sensor") if isinstance(reference, dict) else reference
 
+    def _shares_in_group(self, g: int) -> dict[int, float]:
+        """Per device under EMS constraint ``g``, the share of its power that counts towards it."""
+        shares = getattr(self, "ems_constraint_shares", None) or []
+        shares_in_g = (shares[g] if g < len(shares) else None) or {}
+        return {k: shares_in_g.get(k, 1.0) for k in self.ems_constraint_groups[g]}
+
     def _is_group_constraint(self, g: int) -> bool:
         """Whether EMS constraint ``g`` is a group's power capacity, rather than a commodity's whole connection: groups are labelled ``asset:<id>`` or ``sensor:<id>``."""
         labels = getattr(self, "ems_constraint_group_labels", None) or []
@@ -5775,6 +5810,8 @@ class StorageScheduler(MetaStorageScheduler):
         or a custom commitment scoped to some devices (``sensors`` or ``group``).
         The device's own breach-priced consumption or production capacity counts as such a kink too (a group of the device alone), even where the device is alone on its connection.
         A group's hard power capacity bounds the device's power to what keeps the group's flow within it.
+        Where only a share of the device's power counts towards the group, the device has to move by that much more to move the group's flow by the same amount:
+        the kink lies at ``p + (q - planned group flow) / share`` instead, its slope is the prices' difference times the share, and the room under a hard capacity is divided by the share, too.
         Each kink comes as ``(position, slope, label, side)``, with the label of the commitment's group and the side beyond which it costs:
         a commitment priced one way only (such as a breach-priced capacity) costs only beyond it, also where the plan sits at it (see :meth:`_connection_cost`),
         as moving back within a capacity breaches nothing.
@@ -5783,10 +5820,10 @@ class StorageScheduler(MetaStorageScheduler):
         """
         p = ems_schedule[d].to_numpy(dtype=float)
 
-        def planned(devices) -> np.ndarray:
+        def planned(devices, shares: dict[int, float]) -> np.ndarray:
             return sum(
                 (
-                    ems_schedule[k].to_numpy(dtype=float)
+                    ems_schedule[k].to_numpy(dtype=float) * shares.get(k, 1.0)
                     for k in devices
                     if k < len(ems_schedule)
                 ),
@@ -5802,6 +5839,8 @@ class StorageScheduler(MetaStorageScheduler):
                 continue
             if self._device_group_labels(c) <= set(commodity_to_devices_keys):
                 continue  # a commitment on a whole connection (see :meth:`_kink_slopes`)
+            shares = c.device_share or {}
+            share = shares.get(d, 1.0)
             for t in range(n):
                 devices = c.device.iloc[t]
                 devices = (
@@ -5813,20 +5852,21 @@ class StorageScheduler(MetaStorageScheduler):
                 # except a device's own, such as its breach-priced consumption or production capacity, which binds the device even where it is alone on its connection.
                 if d not in devices or (
                     not self._is_group_commitment(c)
+                    and not shares
                     and not (devices == {d} and self._is_device_commitment(c))
                     and any(devices >= full for full in full_sets)
                 ):
                     continue
                 up = float(c.upwards_deviation_price.iloc[t])
                 down = float(c.downwards_deviation_price.iloc[t])
-                slope = up - down
+                slope = (up - down) * share
                 position = float(c.quantity.iloc[t])
                 if slope > 0 and np.isfinite(position):
-                    others = float(planned(devices)[t]) - p[t]
+                    others = float(planned(devices, shares)[t]) - share * p[t]
                     label = next(iter(self._device_group_labels(c)), None)
                     # A commitment priced one way only is a soft capacity: it costs only beyond it (as on the connection, see :meth:`_custom_connection_kinks`).
                     side = 1 if down == 0 else (-1 if up == 0 else 0)
-                    kinks[t].append((position - others, slope, label, side))
+                    kinks[t].append(((position - others) / share, slope, label, side))
 
         low = np.full(n, -np.inf)
         high = np.full(n, np.inf)
@@ -5834,11 +5874,19 @@ class StorageScheduler(MetaStorageScheduler):
             group_devices = set(group_devices)
             if d not in group_devices or not self._is_group_constraint(g):
                 continue
-            others = planned(group_devices) - p
+            shares = self._shares_in_group(g)
+            share = shares[d]
+            others = planned(group_devices, shares) - share * p
             cap_max = ems_constraints[g]["derivative max"].astype(float).to_numpy()
             cap_min = ems_constraints[g]["derivative min"].astype(float).to_numpy()
-            high = np.fmin(high, np.where(np.isnan(cap_max), np.inf, cap_max - others))
-            low = np.fmax(low, np.where(np.isnan(cap_min), -np.inf, cap_min - others))
+            high = np.fmin(
+                high,
+                np.where(np.isnan(cap_max), np.inf, (cap_max - others) / share),
+            )
+            low = np.fmax(
+                low,
+                np.where(np.isnan(cap_min), -np.inf, (cap_min - others) / share),
+            )
         return kinks, low, high
 
     def _group_limits(
@@ -5856,7 +5904,9 @@ class StorageScheduler(MetaStorageScheduler):
         the reference is the group's planned flow, and the range runs from its lower to its upper limit, each less the reference (MW; infinite where there is none).
         The limits are the group's hard ``power-capacity`` and its breach-priced ``consumption-capacity`` and ``production-capacity``;
         a breach-priced limit the plan already crosses is no limit to react to, so it is left out on that side.
-        The members are the sensors of the group's devices, so the client can tell which devices' moves count towards the group.
+        The members are the sensors of the group's devices, so the client can tell which devices' moves count towards the group,
+        and the shares, in the order of the members, say for how much: the reference and range are in the group's own flow, so a member has its room divided by its share.
+        A device may belong to several groups that do not hold one another, such as the phases of a connection; each of them is a limit of its own to keep.
         """
         p_all = [s_.to_numpy(dtype=float) for s_ in ems_schedule]
         labels = getattr(self, "ems_constraint_group_labels", None) or []
@@ -5867,7 +5917,8 @@ class StorageScheduler(MetaStorageScheduler):
                 continue
             label = labels[g] if g < len(labels) else str(g)
             members = [k for k in sorted(group_devices) if k < len(p_all)]
-            planned = sum((p_all[k] for k in members), np.zeros(n))
+            shares = self._shares_in_group(g)
+            planned = sum((p_all[k] * shares[k] for k in members), np.zeros(n))
             cap_max = ems_constraints[g]["derivative max"].astype(float).to_numpy()
             cap_min = ems_constraints[g]["derivative min"].astype(float).to_numpy()
             high = np.where(np.isnan(cap_max), np.inf, cap_max)
@@ -5894,6 +5945,7 @@ class StorageScheduler(MetaStorageScheduler):
                 group = {
                     "group": label,
                     "members": [self._member_sensor(k, sensors) for k in members],
+                    "shares": [shares[k] for k in members],
                     "reference": float(planned[t]),
                     "range": (
                         float(min(low[t] - planned[t], 0.0)),
@@ -5997,7 +6049,10 @@ class StorageScheduler(MetaStorageScheduler):
             hard_min = np.full(n, np.nan)
             for g, group_devices in enumerate(ems_constraint_groups):
                 # The site capacity of a commodity constrains the group of all its devices.
-                if set(group_devices) != device_set:
+                # A group that holds them all for a share of their power has another flow than the connection.
+                if set(group_devices) != device_set or any(
+                    share != 1 for share in self._shares_in_group(g).values()
+                ):
                     continue
                 hard_max = ems_constraints[g]["derivative max"].astype(float).to_numpy()
                 hard_min = ems_constraints[g]["derivative min"].astype(float).to_numpy()
@@ -6774,7 +6829,8 @@ class StorageScheduler(MetaStorageScheduler):
                                 + max(abs(x) for x in curve[0])
                             )
                     span = max(span, 1e-6)
-                    member_sensors = set(group["members"])
+                    # The share of each member's power that counts towards the group, by its sensor.
+                    member_shares = dict(zip(group["members"], group["shares"]))
                     soft_low, soft_high = group["range"]
                     hard_low, hard_high = group["hard-range"]
                     label = f"group:{group['group']}"
@@ -6783,7 +6839,7 @@ class StorageScheduler(MetaStorageScheduler):
                     def penalty_curve(d: int, side: int):
                         """Member ``d``'s curve with this group's breach price on its whole move up (``side`` 1) or down (``side`` -1), or None.
 
-                        Its soft curve has the group's kink where the other members' plans put it, at ``p + soft_high`` (or ``p + soft_low``) in its own power;
+                        Its soft curve has the group's kink where the other members' plans put it, at ``p + soft_high`` (or ``p + soft_low``) in its own power, with the group's room divided by the member's share;
                         moved to its plan, the breach costs from the first kW on.
                         With the room the members before it leave at ``room``, the member's move with the group's kink there is its move without the kink where that stays within the room,
                         and otherwise the room, or further where even the breach price from the first kW on pays (its move on this curve, if it moves that way):
@@ -6797,7 +6853,8 @@ class StorageScheduler(MetaStorageScheduler):
                         if stored is not None:
                             build, kinks = stored
                             p = float(ems_schedule[d].iloc[t])
-                            limit = p + (soft_high if side > 0 else soft_low)
+                            share = member_shares[by_device[d]["sensor"]]
+                            limit = p + (soft_high if side > 0 else soft_low) / share
                             moved_kinks = []
                             matched = False
                             for kink in kinks:
@@ -6823,7 +6880,7 @@ class StorageScheduler(MetaStorageScheduler):
 
                         With a ``stage``, stop at that device of the chain and return what decides its move:
                         first the residual it sees, then (for a member) the quantities whose sign change makes its cap start or stop binding.
-                        Without one, return the members' summed move.
+                        Without one, return the members' summed move, each counting for its share.
                         """
                         residual = float(x)
                         moved = 0.0
@@ -6835,11 +6892,13 @@ class StorageScheduler(MetaStorageScheduler):
                                 continue
                             p = float(ems_schedule[d].iloc[t])
                             move = evaluate_curve(list(zip(*curve)), residual) - p
-                            if by_device[d]["sensor"] in member_sensors:
+                            if by_device[d]["sensor"] in member_shares:
                                 # The member moves freely within the room the members before it leave,
                                 # and past it as far as breaching pays to it (see ``penalty_curve``).
-                                room_high = soft_high - moved
-                                room_low = soft_low - moved
+                                # In the member's own power, that room is divided by its share.
+                                share = member_shares[by_device[d]["sensor"]]
+                                room_high = (soft_high - moved) / share
+                                room_low = (soft_low - moved) / share
                                 quantities = [residual, room_high, room_low]
                                 up, down = max(room_high, 0.0), min(room_low, 0.0)
                                 for side in (1, -1):
@@ -6860,7 +6919,7 @@ class StorageScheduler(MetaStorageScheduler):
                                 if k == stage:
                                     return quantities
                                 move = min(max(move, down), up)
-                                moved += move
+                                moved += share * move
                             elif k == stage:
                                 return [residual]
                             residual += move
@@ -6907,7 +6966,7 @@ class StorageScheduler(MetaStorageScheduler):
                         soft_curve = curve_of(d, soft=True)
                         if soft_curve is not None:
                             curve_points |= set(soft_curve[0])
-                        if by_device[d]["sensor"] in member_sensors:
+                        if by_device[d]["sensor"] in member_shares:
                             for side in (1, -1):
                                 curve_pen = penalty_curve(d, side)
                                 if curve_pen is not None:
@@ -6917,7 +6976,7 @@ class StorageScheduler(MetaStorageScheduler):
                             xs, k, lambda i: sorted(curve_points) if i == 0 else []
                         )
                         # and where a member's cap starts or stops binding.
-                        if by_device[d]["sensor"] in member_sensors:
+                        if by_device[d]["sensor"] in member_shares:
                             xs = split(xs, k, lambda i: [0.0] if i > 0 else [])
                     # Never past the group's hard range, so that the curve's span is all a client needs of it (the hard range itself is not served).
                     xs = split(xs, None, lambda i: [hard_low, hard_high])
@@ -6991,6 +7050,9 @@ class StorageScheduler(MetaStorageScheduler):
             device_constraints=device_constraints,
             ems_constraints=ems_constraints,
             ems_constraint_groups=self.ems_constraint_groups,
+            ems_constraint_shares=(
+                self.ems_constraint_shares if any(self.ems_constraint_shares) else None
+            ),
             commitments=commitments,
             initial_stock=initial_stock,
             stock_groups=self.stock_groups,

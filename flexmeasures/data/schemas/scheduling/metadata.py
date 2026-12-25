@@ -514,6 +514,9 @@ GROUP = MetaData(
 The referenced asset or sensor should itself get its own flex-model entry defining the group's ``power-capacity`` (hard constraint) and/or ``consumption-capacity``/``production-capacity`` (soft constraints with default breach prices).
 When the group is referenced by ``asset``, the group entry defines no power sensor of its own; the group's aggregate power is saved via that entry's own ``consumption`` and/or ``production`` output sensors, following the usual output-sensor conventions.
 When the group is referenced by ``sensor``, the group's scheduled aggregate power is saved directly to that group sensor.
+A ``share`` says how much of the device's own power counts towards the group, as a fraction (``"1/3"``), a percentage (``"50%"``) or a number (``0.5``); by default, the device counts in full.
+A device behind several pieces of equipment that each have a limit of their own, such as the phases of a connection, lists them: ``[{"asset": 7, "share": "1/3"}, {"asset": 8, "share": "1/3"}, {"asset": 9, "share": "1/3"}]`` for a balanced three-phase device.
+A device can only belong to several groups if none of these belongs to a group itself, and, if the device sets ``react``, if none of them has a soft constraint.
 """,
     example={"asset": 7},
 )

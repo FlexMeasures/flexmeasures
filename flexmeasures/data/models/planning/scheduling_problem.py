@@ -162,6 +162,8 @@ SubCommitmentHeader = TypedDict(
         # The device group label in each row, or None when the commitment declares no device groups, which "has_device_group" tells.
         "device_group": "np.ndarray | None",
         "has_device_group": bool,
+        # The share of each device's flow that counts, by device index, or None when every device counts in full.
+        "device_share": "dict[int, float] | None",
         # The deviation prices this sub-commitment carries: each half of a two-sided group carries only its own direction's price.
         "upwards deviation price": object,
         "downwards deviation price": object,
@@ -309,7 +311,7 @@ def convert_commitments_to_subcommitments(
                 or _is_missing(df[column].iloc[0])
                 else df[column].iloc[0]
             )
-            for column in ("name", "class", "stock")
+            for column in ("name", "class", "stock", "device_share")
         }
         shared["class"] = shared["class"] or FlowCommitment
         # Prices are constant within a group (checked just above),
@@ -426,6 +428,7 @@ def _header_from_frame(commitment: pd.DataFrame) -> SubCommitmentHeader:
         "class": _first_row_value(commitment, "class") or FlowCommitment,
         "commodity": _first_row_value(commitment, "commodity"),
         "stock": _first_row_value(commitment, "stock"),
+        "device_share": _first_row_value(commitment, "device_share"),
         "device": commitment["device"].to_numpy() if has_device else None,
         "device_group": (
             commitment["device_group"].to_numpy()
@@ -449,7 +452,7 @@ def _subcommitment_shape(header: SubCommitmentHeader, scope: dict) -> tuple:
     """What makes two sub-commitments impose the identical constraint.
 
     A sub-commitment contributes ``quantity[j] + downwards + upwards - (the scoped flow at j)``, bounded below by zero where it carries an upwards price and above by zero where it carries a downwards price.
-    So two sub-commitments constrain the solver identically when they agree on all of: which prices they carry (that is what sets the bounds), what they bind (flow or stock, and for a stock which stock), the devices they are scoped to, and their quantity at every time step they cover.
+    So two sub-commitments constrain the solver identically when they agree on all of: which prices they carry (that is what sets the bounds), what they bind (flow or stock, and for a stock which stock), the devices they are scoped to (and the share of each that counts), and their quantity at every time step they cover.
     They may still differ in the *level* of those prices, which is the whole point: that is what distinguishes the commitments while leaving their constraints interchangeable.
     The commodity is part of the shape too, since costs are reported per commodity off the sub-commitment that carried them.
 
@@ -472,6 +475,7 @@ def _subcommitment_shape(header: SubCommitmentHeader, scope: dict) -> tuple:
             (label, frozenset(devices))
             for label, devices in sorted(scope.items(), key=repr)
         ),
+        frozenset((header.get("device_share") or {}).items()),
     )
 
 
@@ -849,19 +853,23 @@ def _device_flow_intervals(problem: SchedulingProblem) -> tuple[np.ndarray, np.n
     # An EMS constraint bounds the summed flow of its devices,
     # so each device is bounded by what the constraint leaves after the least (or most) the others can take.
     # Each constraint is applied to the intervals as they were before it, which keeps the result independent of the order of its devices.
-    for (ems_min, ems_max), devices in zip(
-        problem.ems_bounds, problem.ems_constraint_device_groups
+    # Where only a share of a device's flow counts, what is left for it is that much larger in its own power.
+    for g, ((ems_min, ems_max), devices) in enumerate(
+        zip(problem.ems_bounds, problem.ems_constraint_device_groups)
     ):
         devices = [int(d) for d in devices]
         if not devices or len(set(devices)) != len(devices):
             continue
+        shares = np.array(problem.ems_shares(g))[:, None]
         group_lower = lower[devices]
         group_upper = upper[devices]
         lower[devices] = np.maximum(
-            group_lower, ems_min - _sum_of_the_others(group_upper, infinity)
+            group_lower,
+            (ems_min - _sum_of_the_others(shares * group_upper, infinity)) / shares,
         )
         upper[devices] = np.minimum(
-            group_upper, ems_max - _sum_of_the_others(group_lower, -infinity)
+            group_upper,
+            (ems_max - _sum_of_the_others(shares * group_lower, -infinity)) / shares,
         )
     return lower, upper
 
@@ -973,7 +981,9 @@ def commitment_deviation_bounds(problem: SchedulingProblem) -> np.ndarray:
         if len(quantities) == 0:
             continue
         for devices in _bound_device_sets(problem, c, expression):
-            lower, upper = enclosures.of(expression, devices)
+            lower, upper = enclosures.of(
+                expression, devices, header.get("device_share")
+            )
             with np.errstate(invalid="ignore"):
                 distance = np.maximum(
                     np.abs(upper[time_steps] - quantities),
@@ -1007,10 +1017,15 @@ class _ExpressionEnclosures:
     def __init__(self, problem: SchedulingProblem):
         self.problem = problem
         self.flow_lower, self.flow_upper = _device_flow_intervals(problem)
+        # Each EMS constraint's devices with the share of each that counts, and its limits.
         self.ems_groups = [
-            (frozenset(int(d) for d in devices), ems_min, ems_max)
-            for (ems_min, ems_max), devices in zip(
-                problem.ems_bounds, problem.ems_constraint_device_groups
+            (
+                {int(d): share for d, share in zip(devices, problem.ems_shares(g))},
+                ems_min,
+                ems_max,
+            )
+            for g, ((ems_min, ems_max), devices) in enumerate(
+                zip(problem.ems_bounds, problem.ems_constraint_device_groups)
             )
             if devices and len(set(devices)) == len(devices)
         ]
@@ -1020,27 +1035,35 @@ class _ExpressionEnclosures:
     def stock_intervals(self) -> dict[str, tuple[np.ndarray, np.ndarray]]:
         return _stock_intervals(self.problem, self.flow_lower, self.flow_upper)
 
-    def of(self, expression: str, devices) -> tuple[np.ndarray, np.ndarray]:
-        """The (lower, upper) ends of the interval enclosing ``expression`` for ``devices``."""
-        devices = frozenset(int(d) for d in devices)
-        key = (expression, devices)
+    def of(
+        self, expression: str, devices, shares: dict[int, float] | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """The (lower, upper) ends of the interval enclosing ``expression`` for ``devices``, each counting for its share (in full by default)."""
+        shares = shares or {}
+        members = frozenset((int(d), float(shares.get(int(d), 1.0))) for d in devices)
+        key = (expression, members)
         if key not in self._enclosures:
-            self._enclosures[key] = getattr(self, f"_{expression}")(devices)
+            self._enclosures[key] = getattr(self, f"_{expression}")(dict(members))
         return self._enclosures[key]
 
-    def _flow(self, devices: frozenset) -> tuple[np.ndarray, np.ndarray]:
-        """``ems_power`` summed over the devices, which an EMS constraint over some of them bounds further."""
-        members = sorted(devices)
-        lower = self.flow_lower[members].sum(axis=0)
-        upper = self.flow_upper[members].sum(axis=0)
-        for ems_devices, ems_min, ems_max in self.ems_groups:
-            if ems_devices <= devices:
-                others = sorted(devices - ems_devices)
-                lower = np.maximum(lower, ems_min + self.flow_lower[others].sum(axis=0))
-                upper = np.minimum(upper, ems_max + self.flow_upper[others].sum(axis=0))
+    def _flow(self, shares: dict[int, float]) -> tuple[np.ndarray, np.ndarray]:
+        """``ems_power`` times its share, summed over the devices, which an EMS constraint over some of them (with the same shares) bounds further."""
+
+        def summed(flows: np.ndarray, members) -> np.ndarray:
+            members = sorted(members)
+            weights = np.array([shares[d] for d in members]).reshape(-1, 1)
+            return (flows[members] * weights).sum(axis=0)
+
+        lower = summed(self.flow_lower, shares)
+        upper = summed(self.flow_upper, shares)
+        for ems_shares, ems_min, ems_max in self.ems_groups:
+            if ems_shares.items() <= shares.items():
+                others = shares.keys() - ems_shares.keys()
+                lower = np.maximum(lower, ems_min + summed(self.flow_lower, others))
+                upper = np.minimum(upper, ems_max + summed(self.flow_upper, others))
         return lower, upper
 
-    def _stock(self, devices: frozenset) -> tuple[np.ndarray, np.ndarray]:
+    def _stock(self, devices: dict[int, float]) -> tuple[np.ndarray, np.ndarray]:
         """The stock change since the start, summed over the devices: each contributes the stock of its primary stock group, less its own initial stock."""
         T = self.flow_lower.shape[1]
         lower, upper = np.zeros(T), np.zeros(T)
@@ -1295,9 +1318,27 @@ class SchedulingProblem:
         default_factory=dict
     )
 
+    #: Per EMS constraint, the share of each device's flow that counts, by device index (None where every device counts in full).
+    #: See :meth:`ems_shares`.
+    ems_constraint_shares: list[dict[int, float] | None] | None = None
+
     #: The commitments as passed in, before the sub-commitment split.
     #: Only kept to derive :attr:`commodity_devices` lazily.
     original_commitments: list[pd.DataFrame] = field(default_factory=list, repr=False)
+
+    def ems_shares(self, g: int) -> list[float]:
+        """The share of each device's flow that counts towards EMS constraint ``g``, aligned with the constraint's devices."""
+        shares = (
+            self.ems_constraint_shares[g] if self.ems_constraint_shares else None
+        ) or {}
+        return [
+            float(shares.get(int(d), 1.0)) for d in self.ems_constraint_device_groups[g]
+        ]
+
+    def commitment_share(self, c: int, d) -> float:
+        """The share of device ``d``'s flow that counts towards sub-commitment ``c``."""
+        shares = self.commitment_headers[c].get("device_share")
+        return float(shares.get(int(d), 1.0)) if shares else 1.0
 
     def initial_stock_of(self, d) -> float:
         """The initial stock of device ``d``, defaulting to 0.
@@ -1377,6 +1418,7 @@ def prepare_scheduling_problem(  # noqa C901
     device_power_bands: list[list[tuple[float, float]] | None] | None = None,
     coupling_groups: dict[str, list[tuple[int, float]]] | None = None,
     balance_groups: dict[str, list[int]] | None = None,
+    ems_constraint_shares: list[dict[int, float] | None] | None = None,
 ) -> SchedulingProblem:
     """Normalise and validate ``device_scheduler``'s arguments into a SchedulingProblem.
 
@@ -1407,6 +1449,18 @@ def prepare_scheduling_problem(  # noqa C901
             ems_constraint_device_groups = [all_devices for _ in ems_constraints_list]
         else:
             ems_constraint_device_groups = ems_constraint_groups
+    if ems_constraint_shares is not None:
+        if len(ems_constraint_shares) != len(ems_constraints_list):
+            raise ValueError(
+                f"ems_constraint_shares lists {len(ems_constraint_shares)} EMS constraints, "
+                f"while ems_constraints lists {len(ems_constraints_list)}."
+            )
+        if any(
+            share <= 0
+            for shares in ems_constraint_shares
+            for share in (shares or {}).values()
+        ):
+            raise ValueError("The shares in ems_constraint_shares must be positive.")
 
     # map device -> primary stock group (used for per-device stock bounds)
     # and map stock group -> all member devices (used for stock accumulation).
@@ -1699,6 +1753,7 @@ def prepare_scheduling_problem(  # noqa C901
         initial_stock=initial_stock,
         stock_delta_slack_specs=stock_delta_slack_specs(device_constraints, resolution),
         original_commitments=original_commitments,
+        ems_constraint_shares=ems_constraint_shares,
     )
     _validate_commitments_are_enforceable(problem)
     return problem
