@@ -237,6 +237,13 @@ class DataGenerator:
             if legacy_key in parameters or canonical_key in parameters:
                 self._parameters.pop(legacy_key, None)
                 self._parameters.pop(canonical_key, None)
+        # The previous run left its parameters deserialized, so under their field names,
+        # while the schema loads them by their data keys, and refuses a field name it does not know as a (legacy) spelling.
+        for field_name, field in self._parameters_schema.fields.items():
+            if field.data_key not in (None, field_name) and (
+                field_name in self._parameters
+            ):
+                self._parameters[field.data_key] = self._parameters.pop(field_name)
         self._parameters.update(parameters)
 
         self._parameters = self._parameters_schema.load(self._parameters)
@@ -294,7 +301,7 @@ class DataGenerator:
     def source_type(self) -> str | None:
         """The type of data source this data generator saves its data under.
 
-        It is the kind of data generator it is, unless the data it computes says otherwise (see `AggregatorReporter.source_type`).
+        It is the kind of data generator it is, unless the data it computes says otherwise (see `Reporter.source_type`).
         `get_data_source_info` answers for the class, so the source of a data generator at work takes its type from here.
         """
         return self.__data_generator_base__
@@ -617,7 +624,7 @@ class DataSource(db.Model, tb.BeliefSourceDBMixin):
             )
         generator_class = current_app.data_generators[self.type].get(self.model)
         if generator_class is None:
-            # A data generator can save under a source of another type than its own kind (see `AggregatorReporter.source_type`),
+            # A data generator can save under a source of another type than its own kind (see `Reporter.source_type`),
             # so it is looked for among the other kinds of data generator, too.
             generator_types = [
                 generator_type

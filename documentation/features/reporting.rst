@@ -299,6 +299,75 @@ Such a source stores a reporter, not a forecaster, so use it to set up a report,
 the forecasting CLI, API and automations don't accept it.
 
 
+.. _pandas_reporter_source_types:
+
+Example: a retail tariff from known prices, filled with forecasts
+--------------------------------------------------------------------
+
+The ``PandasReporter`` saves its report under a ``reporter``-type source, whatever it read, unless it is told otherwise.
+There are two ways to do so.
+
+**Per report.** With ``"derive-source-type": true`` in the report's parameters, the type follows the inputs, as for the ``AggregatorReporter``, but for the report as a whole:
+
+- if any input read beliefs from a ``forecaster``-type source, the report is a forecast, saved under a ``forecaster``-type source;
+- otherwise, if any input read beliefs from a ``scheduler``-type source, it is a schedule, saved under a ``scheduler``-type source;
+- otherwise it is a report, saved under a ``reporter``-type source.
+
+This looks at the sources of the beliefs the inputs actually read, not at how the transformations combine them, nor at the inputs' filters:
+an input asking for forecasts in a period that has none does not make the report a forecast.
+
+.. note::
+
+   ``derive-source-type`` is off by default in FlexMeasures v1.3, and will be on by default from v1.4.
+   A report computed from forecasts then starts being saved under a ``forecaster``-type source,
+   so flex-contexts and sensor references filtering on ``"source-types": ["reporter"]`` would stop finding it.
+   To keep a report under its ``reporter``-type source, set ``"derive-source-type": false`` in its parameters.
+   The flag is a parameter, not part of the reporter's configuration, so switching it does not change which reporter computed the report:
+   reports saved under a ``reporter``-type source stay under the same source as before,
+   those derived from forecasts or schedules are saved under a source of that type with the same configuration, and earlier reports stay where they are.
+
+**Per event.** A report that combines firm and forecast inputs per event is a forecast only where it took a forecast.
+Take a retail tariff, which fills the gaps in the known day-ahead prices with price forecasts, so that one sensor holds the best tariff available for every hour:
+tomorrow's tariff comes from known prices, and the days after from forecasts.
+The forecasts are read for all of these days, so judging by what was read would make all of it a forecast.
+Which events took a forecast can't be told in general, as transformations can shift, resample and mask their data,
+so the reporter's configuration says it, with a boolean frame of its own, named in the output's ``source-type-from``:
+
+.. code-block:: json
+
+    {
+        "required-input": [{"name": "known-price"}, {"name": "price-forecast"}],
+        "required-output": [{"name": "tariff", "source-type-from": "is-forecast"}],
+        "transformations": [
+            {"df-input": "known-price", "df-output": "tariff", "method": "combine_first", "args": ["@price-forecast"]},
+            {"df-input": "tariff", "df-output": "tariff", "method": "multiply", "args": [1.21]},
+            {"df-input": "known-price", "df-output": "is-forecast", "method": "reindex_like", "args": ["@tariff"]},
+            {"df-input": "is-forecast", "df-output": "is-forecast", "method": "isna"}
+        ],
+        "droplevels": true
+    }
+
+with parameters reading the known prices and the forecasts from the same sensor:
+
+.. code-block:: json
+
+    {
+        "input": [
+            {"name": "known-price", "sensor": 1, "source-types": ["market", "user"]},
+            {"name": "price-forecast", "sensor": 1, "source-types": ["forecaster"]}
+        ],
+        "output": [{"name": "tariff", "sensor": 2}]
+    }
+
+The tariff of an hour without a known price is saved under a ``forecaster``-type source, and the others under the ``reporter``-type source.
+The known prices only cover the hours that have one, so they are reindexed like the tariff before ``isna`` tells the hours without one:
+the frame has to hold a boolean for every event of its output, or the report is refused.
+An output naming such a frame needs no ``derive-source-type``, which it overrides.
+
+Both sources belong to the same reporter and configuration, so the report can be set up again from either, for instance with ``flexmeasures add report --source <id>``,
+and ``data-generator=PandasReporter`` lists both.
+
+
 Example: Profits & losses
 ---------------------------
 

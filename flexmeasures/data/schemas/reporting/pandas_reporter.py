@@ -1,4 +1,10 @@
-from marshmallow import Schema, fields, ValidationError, validates_schema, validate
+from marshmallow import (
+    Schema,
+    fields,
+    ValidationError,
+    validates_schema,
+    validate,
+)
 from inspect import signature
 from flask.app import current_app as app
 from flexmeasures.data.schemas import AwareDateTimeField
@@ -14,6 +20,10 @@ from timely_beliefs import BeliefsDataFrame, BeliefsSeries
 
 from pandas.core.resample import Resampler
 from pandas.core.groupby.grouper import Grouper
+
+# Whether a PandasReporter saves its report under a source of the type its inputs give it, if its parameters do not say.
+# Off in v1.3, and announced to be on by default from v1.4.
+DERIVE_SOURCE_TYPE_DEFAULT = False
 
 # Methods whose Python signature we choose NOT to bind against.
 # We’ll do our own strict payload checks instead.
@@ -328,6 +338,20 @@ class Transformation(SupportsLegacyFieldAliases, Schema):
             raise ValidationError(f"Bad arguments for method '{method}'.")
 
 
+class PandasRequiredOutput(RequiredOutput):
+    """An output of a PandasReporter, which may name the frame that says which of its events are derived from forecasts.
+
+    Example:
+
+        {"name": "tariff", "source-type-from": "is_forecast"}
+
+    Events where the frame named by `source-type-from` is true are saved under a forecaster-type source, the others under the reporter-type source.
+    The frame is computed by the transformations, holds one boolean per event of the output, and is matched to the output by event start.
+    """
+
+    source_type_from = fields.Str(required=False, data_key="source-type-from")
+
+
 class PandasReporterConfigSchema(SupportsLegacyFieldAliases, ReporterConfigSchema):
     """
     This schema lists fields that can be used to describe sensors in the optimised portfolio
@@ -375,7 +399,7 @@ class PandasReporterConfigSchema(SupportsLegacyFieldAliases, ReporterConfigSchem
         data_key="required-input",
     )
     required_output = fields.List(
-        fields.Nested(RequiredOutput()),
+        fields.Nested(PandasRequiredOutput()),
         validate=validate.Length(min=1),
         data_key="required-output",
     )
@@ -428,6 +452,13 @@ class PandasReporterConfigSchema(SupportsLegacyFieldAliases, ReporterConfigSchem
                     f"Final output (`{_output}`) type cannot by of type `Resampler` or `DataFrameGroupBy`"
                 )
 
+        for _output in data.get("required_output"):
+            marker = _output.get("source_type_from")
+            if marker is not None and marker not in fake_data:
+                raise ValidationError(
+                    f"Cannot find `{marker}`, which output `{_output['name']}` takes its source types from (in `source-type-from`), among the resulting DataFrames."
+                )
+
 
 class PandasReporterParametersSchema(ReporterParametersSchema):
     # make start and end optional, conditional on providing the time parameters
@@ -437,6 +468,12 @@ class PandasReporterParametersSchema(ReporterParametersSchema):
     use_latest_version_only = fields.Bool(
         required=False, data_key="use-latest-version-only"
     )
+
+    #: Save the report under a source of the type its inputs give it, rather than always under a reporter-type source (see `PandasReporter`).
+    #: Left out, it takes `DERIVE_SOURCE_TYPE_DEFAULT`.
+    #: This is a parameter rather than part of the config, as a source is looked up by the hash of its config:
+    #: switching it for an existing report then takes effect, and keeps the report's sources.
+    derive_source_type = fields.Bool(required=False, data_key="derive-source-type")
 
     legacy_field_aliases = {
         **ReporterParametersSchema.legacy_field_aliases,
