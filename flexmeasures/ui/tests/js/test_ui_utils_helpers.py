@@ -26,7 +26,7 @@ def test_flatten_error_payload(assert_js):
         eq("nothing gives nothing", flattenErrorPayload(null), []);
         eq("nested fields are named by their path",
            flattenErrorPayload({flex_context: {"site-power-capacity": ["Not a valid quantity."]}}),
-           ["\\n <b>flex_context.site-power-capacity</b>: Not a valid quantity."]);
+           ["flex_context.site-power-capacity: Not a valid quantity."]);
         eq("each message in a list is kept",
            flattenErrorPayload({name: ["Too short.", "Not unique."]}).length, 2);
         """)
@@ -38,11 +38,11 @@ def test_extract_api_error_message(assert_js):
         import { extractApiErrorMessage } from "/js/ui-utils.js";
         eq("validation errors are preferred",
            extractApiErrorMessage({message: {json: {name: ["Missing data for required field."]}}, status: 422}),
-           "<b>name</b>: Missing data for required field.");
+           "name: Missing data for required field.");
         eq("then a message", extractApiErrorMessage({message: "Asset not found", status: 404}), "Asset not found");
         eq("then an error", extractApiErrorMessage({error: "Forbidden"}), "Forbidden");
         eq("several messages are joined",
-           extractApiErrorMessage({message: {json: {a: ["x"], b: ["y"]}}}), "<b>a</b>: x; <b>b</b>: y");
+           extractApiErrorMessage({message: {json: {a: ["x"], b: ["y"]}}}), "a: x; b: y");
         eq("without a body, the fallback is used", extractApiErrorMessage(null, "Bad Gateway"), "Bad Gateway");
         eq("without either, something is still said", extractApiErrorMessage(undefined), "Unknown error");
         eq("an empty body falls back too", extractApiErrorMessage({}, "Bad Request"), "Bad Request");

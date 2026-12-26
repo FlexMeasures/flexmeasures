@@ -537,7 +537,7 @@
 
           showToast(
             `User <i class='fw-bold'>${escapeHtml(username)}</i> created successfully!`,
-            'success'
+            'success', { html: true }
           );
         },
         error: function (xhr, status, error) {

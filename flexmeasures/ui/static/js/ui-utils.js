@@ -589,7 +589,7 @@ export function flattenErrorPayload(payload, parentKey = null) {
   ) {
     return [
       parentKey
-        ? `\n <b>${parentKey}</b>: ${String(payload)}`
+        ? `${parentKey}: ${String(payload)}`
         : String(payload),
     ];
   }
@@ -682,9 +682,6 @@ function confirmAndFetch(confirmMessage, url, options, onSuccess, errorPrefix) {
  * Copying an asset copies its automations too, but an automation that cannot be copied safely is skipped,
  * so say which ones those were and why, rather than let the user find out when a forecast never arrives.
  *
- * An automation's name is whatever a user typed, and `showToast` renders the message as HTML,
- * so the parts that come from the response are escaped here.
- *
  * @param {object} data - The copy endpoint's response body.
  * @returns {boolean} - Whether anything was reported, so the caller can leave the toast up long enough to read.
  */
@@ -697,9 +694,9 @@ export function reportSkippedAutomations(data) {
     .map(
       (automation) =>
         '"' +
-        escapeHtml(automation.name) +
+        automation.name +
         '" — ' +
-        escapeHtml(automation.reason),
+        automation.reason,
     )
     .join(" ");
   showToast(
