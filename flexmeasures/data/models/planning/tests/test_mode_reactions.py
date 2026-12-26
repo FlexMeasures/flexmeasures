@@ -378,7 +378,9 @@ def test_modulating_modes_react_as_well_as_the_best_plan(
 
 @pytest.mark.parametrize("kind", ["plain", "varying", "overlapping", "with a target"])
 @pytest.mark.parametrize("seed", range(6))
-def test_charger_reacts_as_well_as_the_best_plan(app, db, end_values, kind, seed):
+def test_charger_reacts_as_well_as_the_best_plan(
+    app, db, request, end_values, kind, seed
+):
     """A two-way charger with holes next to zero gets setpoints that cost no more than any other, also with a stock near one of its limits, or with a target for it.
 
     Every slot's curve is checked for missing breakpoints, too (see conftest).
@@ -397,6 +399,8 @@ def test_charger_reacts_as_well_as_the_best_plan(app, db, end_values, kind, seed
     elif kind == "with a target":
         target = np.clip(soc_start + rng.uniform(-3, 6), 0, 12).round(1)
         site["target"] = float(target)
+        # Without a value for what is left after it, the plan ends right at the target, where the cost of the stock soars within a watt.
+        request.getfixturevalue("no_value_after_the_schedule")
         end = START + len(site["load"]) * RESOLUTION
         flex_model["soc-minima"] = [
             {"datetime": end.isoformat(), "value": f"{target} kWh"}
@@ -434,6 +438,30 @@ def test_charger_planned_at_the_site_capacity_uses_room_that_opens_up(
             best = _least_cost(site, CHARGER, deviation)
             cost = _least_cost(site, CHARGER, deviation, setpoint)
             assert cost - best < REGRET_TOLERANCE, deviation
+
+
+def test_charger_kept_off_by_the_site_capacity_uses_room_that_opens_up(
+    app, db, end_values
+):
+    """A charger whose least power does not fit within the site's capacity in the plan discharges once the load rises, although that saves more than its plan could."""
+    site = dict(
+        load=[-11.3, -3.5, 7.7],
+        import_price=[0.273, 0.039, 0.208],
+        export_price=[0.178, -0.096, 0.2],
+        usage=[0, 0, 0],
+        soc_start=7.1,
+        soc_max=12,
+        capacity=12,
+    )
+    row = _rules(db, "Charger kept off", site, CHARGER).iloc[0]
+    assert 1000 * row["p"] == pytest.approx(0, abs=1e-3), "1.4 kW does not fit"
+    site["end_values"] = end_values
+    # Here, the program can leave the capacity out: it does not bind in the later hours, nor in the first one once the load rises this far.
+    for deviation in (4.1, 5, 8):
+        setpoint = _setpoint(row, site["load"][0] + deviation)
+        best = _least_cost(site, CHARGER, deviation)
+        cost = _least_cost(site, CHARGER, deviation, setpoint)
+        assert cost - best < REGRET_TOLERANCE, (deviation, setpoint)
 
 
 def test_heat_pump_reaction_moves_a_later_hour_to_another_mode(

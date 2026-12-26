@@ -5795,6 +5795,7 @@ class StorageScheduler(MetaStorageScheduler):
         Storage losses count too, and the stock left at the end of the horizon is worth what it is in the plan (see :meth:`_value_stocks_at_end`).
 
         No setpoint saves the device more than it costs at the connection where nothing deviates, so that the plan stays its best choice there.
+        That does not hold for setpoints past a hard site capacity, which the plan could not choose.
 
         :param slope_below: Per slot, the connection's marginal price just below the plan (see :meth:`_connection_slopes`).
         :param slope_above: Per slot, the connection's marginal price just above the plan.
@@ -5948,7 +5949,7 @@ class StorageScheduler(MetaStorageScheduler):
                 changes += [rate * least, rate * most]
             reach.append((min(changes), max(changes)))
             cost, bends, limit_low, limit_high = connection_costs(t)
-            costs_at_connection.append((cost, np.array(bends)))
+            costs_at_connection.append((cost, np.array(bends), limit_low, limit_high))
             # The plan itself is always an option, whatever the solver's tolerance made of it.
             slot = [ModeOption(own_changes[t], own_changes[t], 0.0, 0.0)]
             for least, most, rate in mode_stretches(t, limit_low, limit_high):
@@ -6020,8 +6021,20 @@ class StorageScheduler(MetaStorageScheduler):
                 ]
             total = least_cost(by_mode)
             relative = total.plus_constant(-float(total(p[t : t + 1])[0]))
-            cost, bends = costs_at_connection[t]
-            relative = relative.raised_to(lambda power: -cost(power), bends)
+            cost, bends, limit_low, limit_high = costs_at_connection[t]
+
+            def most_saved(power: np.ndarray) -> np.ndarray:
+                # Past a hard site capacity, the plan had no choice, so a setpoint there may save any amount once a deviation leaves room for it.
+                past = np.maximum(limit_low - power, 0) + np.maximum(
+                    power - limit_high, 0
+                )
+                return cost(power) + self.HARD_KINK_PRICE * past
+
+            limits = [x for x in (limit_low, limit_high) if np.isfinite(x)]
+            relative = relative.raised_to(
+                lambda power: -most_saved(power),
+                np.unique(np.concatenate([bends, limits])),
+            )
             costs_per_slot.append(convex_pieces(relative, tolerance, slack))
         return costs_per_slot
 
