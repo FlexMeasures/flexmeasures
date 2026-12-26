@@ -67,17 +67,51 @@ function toWallClock(ms, timeZone) {
  * @param {{months: number, days: number, timezone: string}} calendar - What to add, and whose calendar to use.
  * @returns {number} The resulting moment, in milliseconds since the epoch.
  */
-export function addCalendarUnits(ms, { months = 0, days = 0, timezone }) {
-    const wall = new Date(toWallClock(ms, timezone));
+export function addCalendarUnits(ms, calendar) {
+    return fromWallClock(toWallClock(ms, calendar.timezone), calendar, ms);
+}
+
+/** The moment at which the clock of a timezone shows the given time (as if it were UTC), after adding calendar months and days to that time. */
+function fromWallClock(wallMs, { months = 0, days = 0, timezone }, near = wallMs) {
+    const wall = new Date(wallMs);
     const dayOfMonth = wall.getUTCDate();
     wall.setUTCDate(1);
     wall.setUTCMonth(wall.getUTCMonth() + months);
     const lastDay = new Date(Date.UTC(wall.getUTCFullYear(), wall.getUTCMonth() + 1, 0)).getUTCDate();
     wall.setUTCDate(Math.min(dayOfMonth, lastDay) + days);
     // Go back from the clock to the moment, using the UTC offset that applies at that moment
-    let result = ms + (wall.getTime() - toWallClock(ms, timezone));
-    for (let i = 0; i < 2; i++) result += wall.getTime() - toWallClock(result, timezone);
+    let result = near + (wall.getTime() - wallMs);
+    for (let i = 0; i < 3; i++) result += wall.getTime() - toWallClock(result, timezone);
     return result;
+}
+
+/**
+ * Find the events that a time range touches, for a sensor whose events are calendar days, months or years.
+ *
+ * Days start at midnight, months on their first day, and quarters and years in January, or a whole number of periods later.
+ * Where that leaves a choice, such as on which day a period of 7 days starts, the events are counted from the anchor.
+ *
+ * @param {number} from - The start of the range, in milliseconds since the epoch.
+ * @param {number} until - The end of the range, in milliseconds since the epoch; an empty range touches the event it lies in.
+ * @param {{months: number, days: number, timezone: string}} calendar - How long each event lasts, and whose calendar to use.
+ * @param {number} anchor - A moment to count events from, such as the start of any event, in milliseconds since the epoch.
+ * @returns {number[]} The start of each event, followed by the end of the last one.
+ */
+export function calendarEventEdges(from, until, calendar, anchor) {
+    const { months = 0, days = 0, timezone } = calendar;
+    const wall = new Date(toWallClock(anchor, timezone));
+    const daysBack = months ? wall.getUTCDate() - 1 : 0;
+    const monthsBack = months % 12 === 0 ? (months ? wall.getUTCMonth() : 0) : (12 % months === 0 ? wall.getUTCMonth() % months : 0);
+    const first = Date.UTC(wall.getUTCFullYear(), wall.getUTCMonth() - monthsBack, wall.getUTCDate() - daysBack);
+    // Step through the calendar from the first event, rather than from one event to the next, so that nothing adds up
+    const edge = (n) => fromWallClock(first, { months: n * months, days: n * days, timezone });
+    const averageMs = (months * 365.2425 / 12 + days) * 24 * 60 * 60 * 1000;
+    let n = Math.floor((from - edge(0)) / averageMs);
+    while (edge(n) > from) n--;
+    while (edge(n + 1) <= from) n++;
+    const edges = [edge(n), edge(n + 1)];
+    while (edges[edges.length - 1] < until) edges.push(edge(++n + 1));
+    return edges;
 }
 
 export function countDSTTransitions(startDate, endDate, increment) {

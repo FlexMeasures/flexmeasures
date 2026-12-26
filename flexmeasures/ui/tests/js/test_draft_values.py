@@ -623,3 +623,16 @@ def test_preview_and_save_wait_while_saving(assert_js):
         check("with its icon", button("next").querySelector("i") !== null, button("next").innerHTML);
         """
     )
+
+
+def test_selection_to_slots_of_calendar_months(assert_js):
+    """Each month is one slot, however many days it has."""
+    assert_js("""
+        import { selectionToSlots } from "/js/draft-values.js";
+        const calendar = {months: 1, days: 0, timezone: "Europe/Amsterdam"};
+        const at = (s) => new Date(s);
+        const range = {start: at("2026-01-10T00:00+01:00"), end: at("2026-03-10T00:00+01:00")};
+        const slots = selectionToSlots(range, 30.436875 * 24 * 3600000, Date.parse("2026-01-01T00:00+01:00"), calendar);
+        eq("January, February and March", slots.map((s) => [s.start.toISOString().slice(0, 16), s.end.toISOString().slice(0, 16)]),
+           [["2025-12-31T23:00", "2026-01-31T23:00"], ["2026-01-31T23:00", "2026-02-28T23:00"], ["2026-02-28T23:00", "2026-03-31T22:00"]]);
+        """)

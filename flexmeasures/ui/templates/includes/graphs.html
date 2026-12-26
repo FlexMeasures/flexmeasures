@@ -191,6 +191,8 @@
     const annotationRangeInfo = document.getElementById('annotationRangeInfo');
     const annotationClearSelection = document.getElementById('annotationClearSelection');
     const sensorResolutionMs = {{ (sensor.as_dict.event_resolution * 1000) | int }};
+    // Set for a sensor that records per calendar day, month or year, for which the above is an average.
+    const sensorCalendar = {{ sensor.calendar.get("calendar") | tojson }};
     let annotationRangeFollowsView = true;
 
     function toDatetimeLocalValue(date, withSeconds) {
@@ -221,7 +223,7 @@
     // Round a range to what the annotation will cover: whole events on the grid of the first event shown,
     // or, for an instant or an instantaneous sensor, whole minutes (whole seconds when zoomed in to 10 minutes or less).
     function snapToSensorEvents(range) {
-        return snapSelection(range, sensorResolutionMs, sensorEventAnchorMs(), visibleSelectionStepMs());
+        return snapSelection(range, sensorResolutionMs, sensorEventAnchorMs(), visibleSelectionStepMs(), sensorCalendar);
     }
 
     // The grid of the sensor's events runs through the first event shown, or else through the start of the date picker interval.
@@ -302,6 +304,7 @@
     const draftValuesPanel = wireDraftValuesPanel(document.getElementById('draftValuesPanel'), {
         sensorId: {{ sensor.id }},
         resolutionMs: sensorResolutionMs,
+        calendar: sensorCalendar,
         unit: {{ sensor.unit | tojson }},
         timeZone: {{ sensor.timezone | tojson }},
         getAnchorMs: sensorEventAnchorMs,

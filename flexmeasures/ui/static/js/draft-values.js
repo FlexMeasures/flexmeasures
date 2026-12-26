@@ -11,6 +11,7 @@
  */
 
 import { snapRangeToEvents } from "./chart-data-utils.js";
+import { calendarEventEdges } from "./daterange-utils.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -26,15 +27,21 @@ export const DRAFT_VALUES_RECORDED_EVENT = "draftvaluesrecorded";
  *
  * The selection is widened to whole events on the grid through the anchor (see snapRangeToEvents),
  * so a click (a selection whose start equals its end) becomes the event it lies in.
- * Daily events step along the local calendar, so a day with a DST transition is one 23- or 25-hour slot.
+ * Events of calendar days, months or years step along the calendar of the sensor, so a day with a DST transition is one 23- or 25-hour slot.
+ * Without that calendar, daily events step along the local calendar.
  *
  * @param {{start: Date, end: Date}|null} range - The selection.
  * @param {number} resolutionMs - The sensor's event resolution, in milliseconds.
  * @param {number} anchorMs - Any event start, in milliseconds since the epoch.
+ * @param {{months: number, days: number, timezone: string}|null} [calendar] - The calendar units each event lasts, if any.
  * @returns {{start: Date, end: Date}[]} The slots, in order; none for an instantaneous sensor or no selection.
  */
-export function selectionToSlots(range, resolutionMs, anchorMs) {
+export function selectionToSlots(range, resolutionMs, anchorMs, calendar = null) {
   if (!range || !(resolutionMs > 0)) return [];
+  if (calendar) {
+    const edges = calendarEventEdges(range.start.getTime(), range.end.getTime(), calendar, anchorMs);
+    return edges.slice(1).map((end, i) => ({ start: new Date(edges[i]), end: new Date(end) }));
+  }
   const snapped = snapRangeToEvents(range, resolutionMs, anchorMs);
   const slots = [];
   let start = snapped.start;
@@ -106,15 +113,16 @@ export function removeDraft(drafts, startMs) {
  * @param {number} resolutionMs - The sensor's event resolution, in milliseconds.
  * @param {number} anchorMs - Any event start, in milliseconds since the epoch.
  * @param {number} [step] - The step to round values to; values are kept as drawn without one.
+ * @param {{months: number, days: number, timezone: string}|null} [calendar] - The calendar units each event lasts, if any.
  * @returns {{start: Date, end: Date, value: number}[]} The draft values, sorted by start.
  */
-export function strokeToDrafts(points, resolutionMs, anchorMs, step) {
+export function strokeToDrafts(points, resolutionMs, anchorMs, step, calendar = null) {
   if (!points || points.length === 0) return [];
   const times = points.map((point) => point.time.getTime());
   const range = { start: new Date(Math.min(...times)), end: new Date(Math.max(...times)) };
   const decimals = step > 0 ? Math.max(0, -Math.floor(Math.log10(step))) : null;
   const round = (value) => (decimals === null ? value : Number((Math.round(value / step) * step).toFixed(decimals)));
-  return selectionToSlots(range, resolutionMs, anchorMs).map((slot) => ({
+  return selectionToSlots(range, resolutionMs, anchorMs, calendar).map((slot) => ({
     start: slot.start,
     end: slot.end,
     value: round(strokeValueAt(points, (slot.start.getTime() + slot.end.getTime()) / 2)),
@@ -334,6 +342,7 @@ function defaultFormatTime(date) {
  * @param {Object} options
  * @param {number} options.sensorId - The sensor, passed on with the draft values.
  * @param {number} options.resolutionMs - The sensor's event resolution, in milliseconds.
+ * @param {{months: number, days: number, timezone: string}|null} [options.calendar] - The calendar units each event lasts, if any.
  * @param {string} [options.unit] - The sensor's unit, shown with each value.
  * @param {string} [options.timeZone] - The sensor's timezone, to show a group of draft values that ends on the day it starts without repeating that day.
  * @param {function(): number} options.getAnchorMs - Any event start of the sensor, in milliseconds since the epoch.
@@ -547,7 +556,7 @@ export function wireDraftValuesPanel(root, options) {
     // Turn a stroke drawn on the chart into draft values, replacing what it overlaps.
     addStroke(stroke) {
       if (!drawing || !stroke) return;
-      const drawn = strokeToDrafts(stroke.points, opts.resolutionMs, opts.getAnchorMs(), stroke.step);
+      const drawn = strokeToDrafts(stroke.points, opts.resolutionMs, opts.getAnchorMs(), stroke.step, opts.calendar);
       if (drawn.length > MAX_DRAFT_SLOTS) {
         showToastIfAvailable("That line crosses " + drawn.length + " slots; please draw at most " + MAX_DRAFT_SLOTS + " at once.", "error");
         return;
@@ -611,7 +620,7 @@ export function wireDraftValuesPanel(root, options) {
         render();
         return;
       }
-      const selected = selectionToSlots(range, opts.resolutionMs, opts.getAnchorMs());
+      const selected = selectionToSlots(range, opts.resolutionMs, opts.getAnchorMs(), opts.calendar);
       if (selected.length > MAX_DRAFT_SLOTS) {
         showToastIfAvailable(
           "That selection holds " + selected.length + " slots; please select at most " + MAX_DRAFT_SLOTS + " at once.",
