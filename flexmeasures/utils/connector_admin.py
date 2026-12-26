@@ -49,6 +49,7 @@ ALLOWED_CONFIG_KEYS = {
     "allow_http",
     "tls_fingerprint",
     "ca_bundle",
+    "asset",
 }
 
 logger = logging.getLogger(__name__)
@@ -132,6 +133,8 @@ class ConnectorConfig:
     tls_fingerprint: str | None = None
     #: A CA bundle (a PEM file or a directory) to verify the daemon's certificate against, instead of the system's.
     ca_bundle: str | None = None
+    #: The ID of the asset whose devices this connector pairs, on whose Connectors page it shows; None for a connector on the server-wide page only.
+    asset_id: int | None = None
 
     @property
     def requests_verify(self) -> bool | str:
@@ -203,6 +206,13 @@ def normalize_connectors(raw: Any) -> list[ConnectorConfig]:
         tls_fingerprint, ca_bundle = _validate_tls_settings(
             entry, where, admin_url, verify_tls
         )
+        asset_id = entry.get("asset")
+        if asset_id is not None and (
+            isinstance(asset_id, bool) or not isinstance(asset_id, int) or asset_id < 1
+        ):
+            raise ValueError(
+                f"{where}: 'asset' must be the ID of an asset, as a positive integer, or absent."
+            )
         names.add(name)
         slugs.add(slug)
         connectors.append(
@@ -215,6 +225,7 @@ def normalize_connectors(raw: Any) -> list[ConnectorConfig]:
                 allow_http=allow_http,
                 tls_fingerprint=tls_fingerprint,
                 ca_bundle=ca_bundle,
+                asset_id=asset_id,
             )
         )
     return connectors
@@ -320,6 +331,15 @@ def get_connector(slug: str) -> ConnectorConfig | None:
         if connector.slug == slug:
             return connector
     return None
+
+
+def connectors_of_asset(asset_id: int) -> list[ConnectorConfig]:
+    """The configured connectors which pair the devices of this asset, in configuration order."""
+    return [
+        connector
+        for connector in configured_connectors()
+        if connector.asset_id == asset_id
+    ]
 
 
 def parse_timestamp(value: Any) -> datetime | None:
