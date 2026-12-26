@@ -51,7 +51,7 @@ from flexmeasures.data.services.automations import (
     record_automation_job_failed_without_running,
     record_outcome_on_automation_run,
 )
-from flexmeasures.data.models.time_series import Sensor, TimedBelief
+from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.models.generic_assets import GenericAsset as Asset
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.schemas.scheduling import MultiSensorFlexModelSchema
@@ -585,6 +585,42 @@ def _failed_upstream(job: Job) -> bool:
         isinstance(exception, dict)
         and exception.get("type") == UpstreamSchedulingFailure.__name__
     )
+
+
+def is_sequential_wrap_up_job(job: Job) -> bool:
+    """Tell whether a job wraps up a sequential schedule's chain of device jobs (see create_sequential_scheduling_job)."""
+    return job.func_name.endswith(cb_done_sequential_scheduling_job.__name__)
+
+
+def find_sequential_subjob(wrap_up_job: Job, sensor: Sensor) -> Job | None:
+    """Find the job in a sequential schedule's chain that computed the schedule for the given sensor.
+
+    That is the job of the device with this sensor, or else of the device whose flex-model refers to it (for instance, as its state-of-charge sensor).
+    Otherwise, it is the chain's first job that is still available:
+    all device jobs of one request record their schedules under one data source and share the schedule's start (see create_sequential_scheduling_job).
+    A fallback job records its schedule under a data source of its own, though, so the device's own job is to be preferred.
+
+    :param wrap_up_job: The job wrapping up the chain, whose only argument is the list of its device jobs' ids.
+    :param sensor:      The sensor whose schedule is asked for.
+    :returns:           The device job, or None if none of the chain's jobs is still available.
+    """
+    subjob_ids = wrap_up_job.args[0] if wrap_up_job.args else []
+    subjobs = [
+        subjob
+        for subjob in Job.fetch_many(subjob_ids, connection=wrap_up_job.connection)
+        if subjob is not None
+    ]
+    sensor_ref = get_asset_or_sensor_ref(sensor)
+    for subjob in subjobs:
+        if subjob.meta.get("asset_or_sensor") == sensor_ref:
+            return subjob
+    for subjob in subjobs:
+        if any(
+            isinstance(value, dict) and value.get("sensor") == sensor.id
+            for value in (subjob.kwargs.get("flex_model") or {}).values()
+        ):
+            return subjob
+    return subjobs[0] if subjobs else None
 
 
 def _scheduling_job_succeeded(job_id: str, connection) -> bool:
@@ -1380,15 +1416,7 @@ def make_schedule(  # noqa: C901
                 "resolution": duration_isoformat(pd.to_timedelta(df.index.freq)),
                 "unit": result.get("unit", "MW"),
                 "retrigger-on-band-exit": result.get("retrigger_on_band_exit", True),
-                "react": df["react"].tolist(),
                 "reference": df["reference"].tolist(),
-                "band": [
-                    [
-                        [float(side) for side in power_range]
-                        for power_range in power_ranges
-                    ]
-                    for power_ranges in df["band"]
-                ],
                 # The response curve per slot, as [deviation, setpoint] pairs, or None where the device does not react.
                 "curve": (
                     [
@@ -1454,17 +1482,16 @@ def make_schedule(  # noqa: C901
 
         sign = _resolve_schedule_output_sign(result, asset_or_sensor)
 
-        ts_value_schedule = [
-            TimedBelief(
-                event_start=dt,
-                belief_time=belief_time,
-                event_value=sign * value,
-                sensor=result["sensor"],
-                source=data_source,
-            )
-            for dt, value in result["data"].items()
-        ]  # For consumption schedules, positive values denote consumption. For the db, consumption is negative
-        bdf = tb.BeliefsDataFrame(ts_value_schedule)
+        # For consumption schedules, positive values denote consumption. For the db, consumption is negative.
+        # The beliefs are built from the schedule as a whole, so that pandas works out the belief horizons, in absolute time.
+        # One TimedBelief per value works them out on the wall clock where the schedule is indexed in a region's timezone,
+        # which recorded belief times an hour off for the events on the other side of a DST transition.
+        bdf = tb.BeliefsDataFrame(
+            (sign * result["data"]).rename("event_value").rename_axis("event_start"),
+            belief_time=belief_time,
+            sensor=result["sensor"],
+            source=data_source,
+        )
 
         # Set the correct event resolution
         if resolution is not None and bdf.event_resolution != timedelta(0):

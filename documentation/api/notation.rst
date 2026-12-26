@@ -46,6 +46,7 @@ For the ``GET /api/v3_0/sensors/<id>/data`` endpoint specifically, source filter
 
    Since FlexMeasures v1.1, a forecaster, scheduler or reporter records under a data source belonging to the organisation it computes for, which is the organisation of the assets it writes to.
    Until then only a user's own source named an organisation, so ``source-account`` matched user-recorded data only.
+   On public assets, a plugin that imports data of an outside party, such as a market or weather service, can record under a data source belonging to that party's organisation.
    A data source belonging to no organisation is one the host runs for everyone.
 
 .. note::

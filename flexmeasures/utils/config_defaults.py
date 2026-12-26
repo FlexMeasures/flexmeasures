@@ -173,6 +173,8 @@ class Config(object):
     FLEXMEASURES_CRITICAL_AUTOMATION_FAILURE_HOOKS: list[str] | str = (
         []
     )  # str will be checked for commas
+    # Connector daemons the UI manages through their admin API, see flexmeasures.utils.connector_admin
+    FLEXMEASURES_CONNECTORS: list[dict] = []
     FLEXMEASURES_PROFILE_REQUESTS: bool = False
     FLEXMEASURES_PROFILER_CONFIG: dict = dict(
         async_mode="disabled",
@@ -183,9 +185,15 @@ class Config(object):
     FLEXMEASURES_MENU_LOGO_PATH: str = ""
     FLEXMEASURES_EXTRA_CSS_PATH: str = ""
     FLEXMEASURES_JSONEDITOR_THEME: str = "spectre"
-    FLEXMEASURES_ATTRIBUTE_NAMESPACES: list[str] = (
-        []
-    )  # attribute keys the UI shows as tables of their own, such as ["s2"]
+    # Attribute keys the UI shows as tables of their own: by default, those of connectors named after the device protocol they speak.
+    # Plugins add theirs (__attribute_namespaces__).
+    FLEXMEASURES_ATTRIBUTE_NAMESPACES: list[str] = [
+        "s2",
+        "ocpp",
+        "matter",
+        "eebus",
+        "modbus",
+    ]
     FLEXMEASURES_ROOT_VIEW: str | list[str | tuple[str, list[str]]] = []
     FLEXMEASURES_MENU_LISTED_VIEWS: list[str | tuple[str, list[str]]] = [
         "dashboard",
@@ -236,7 +244,7 @@ class Config(object):
     )
     FLEXMEASURES_API_TRIGGER_RATE_LIMIT: str = "10 per 5 minutes"
     # The shortest time between two runs of an automation that non-admins may set up through the API,
-    # per automation type ("default" for types not named), or one timedelta for all types
+    # per automation type or the queue its jobs go to ("default" for types named neither way), or one timedelta for all types
     FLEXMEASURES_AUTOMATION_MIN_INTERVAL: dict[str, timedelta] | timedelta = {
         "default": timedelta(minutes=15),
         "scheduling": timedelta(minutes=15),
@@ -244,7 +252,7 @@ class Config(object):
         "reporting": timedelta(minutes=15),
         "ingestion": timedelta(minutes=1),
     }
-    # How long to keep the records of automation runs, per automation type ("default" for types not named), or one timedelta for all types.
+    # How long to keep the records of automation runs, per automation type or the queue its jobs go to ("default" for types named neither way), or one timedelta for all types.
     # None keeps them forever. `flexmeasures jobs run-automations` deletes older runs once an hour.
     FLEXMEASURES_AUTOMATION_DBLOGS_TTL: (
         dict[str, timedelta | None] | timedelta | None

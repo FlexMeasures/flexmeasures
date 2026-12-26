@@ -2358,7 +2358,7 @@
                       "event_datetime": {
                         "type": "string",
                         "format": "date-time",
-                        "description": "Timestamp when the event occurred."
+                        "description": "Timestamp when the event occurred, in the timezone of the requesting user."
                       },
                       "active_user_id": {
                         "type": "integer",
@@ -2373,12 +2373,12 @@
                     "value": [
                       {
                         "event": "User test user deleted",
-                        "event_datetime": "2021-01-01T00:00:00",
+                        "event_datetime": "2021-01-01T00:00:00+01:00",
                         "active_user_id": 1
                       },
                       {
                         "event": "Account name changed to \"New Corp\"",
-                        "event_datetime": "2021-01-02T10:30:00",
+                        "event_datetime": "2021-01-02T10:30:00+01:00",
                         "active_user_id": 5
                       }
                     ]
@@ -2883,7 +2883,7 @@
                       "data": [
                         {
                           "event": "User test user deleted",
-                          "event_datetime": "2021-01-01T00:00:00",
+                          "event_datetime": "2021-01-01T00:00:00+01:00",
                           "active_user_name": "Test user"
                         }
                       ],
@@ -2958,8 +2958,8 @@
                         "id": 1,
                         "timezone": "Europe/Amsterdam",
                         "username": "Test Prosumer User",
-                        "last_login_at": "2022-05-09T10:47:13.410321",
-                        "last_seen_at": "2022-05-09T10:47:13.410321"
+                        "last_login_at": "2022-05-09T12:47:13.410321+02:00",
+                        "last_seen_at": "2022-05-09T12:47:13.410321+02:00"
                       }
                     }
                   }
@@ -3045,8 +3045,8 @@
                           "id": 1,
                           "timezone": "Europe/Amsterdam",
                           "username": "Test Prosumer User",
-                          "last_login_at": "2022-05-09T10:47:13.410321",
-                          "last_seen_at": "2022-05-09T10:47:13.410321"
+                          "last_login_at": "2022-05-09T12:47:13.410321+02:00",
+                          "last_seen_at": "2022-05-09T12:47:13.410321+02:00"
                         }
                       ]
                     }
@@ -3120,6 +3120,7 @@
             "schema": {
               "type": "string",
               "enum": [
+                "id",
                 "username",
                 "email",
                 "lastLogin",
@@ -3189,8 +3190,8 @@
                           "id": 1,
                           "timezone": "Europe/Amsterdam",
                           "username": "Test Prosumer User",
-                          "last_login_at": "2022-05-09T10:47:13.410321",
-                          "last_seen_at": "2022-05-09T10:47:13.410321"
+                          "last_login_at": "2022-05-09T12:47:13.410321+02:00",
+                          "last_seen_at": "2022-05-09T12:47:13.410321+02:00"
                         }
                       ]
                     }
@@ -3566,7 +3567,7 @@
                         "data": [
                           {
                             "event": "Asset test asset deleted",
-                            "event_datetime": "2021-01-01T00:00:00",
+                            "event_datetime": "2021-01-01T00:00:00+01:00",
                             "active_user_name": "Test user"
                           }
                         ],
@@ -4117,7 +4118,7 @@
       },
       "patch": {
         "summary": "Update an automation.",
-        "description": "Any subset of the fields can be sent.\n\nChanging the recurrence or the timezone, or reactivating the automation, resets its cursor to just before the minute of the change,\nso runs from before it are not caught up on, while a run due in that very minute still is.\nAn automation's runs wait for the latest runs of the automations in `depends-on` that are due at or before their own scheduled time,\nso either side of a dependency can change its recurrence or timezone.\nFlagging an automation as critical, or no longer critical, leaves its cursor as it is, as it does not change which runs are due.\nUnless you are an admin, a new cron expression may not run more often than the minimum interval for the automation's type:\nby default once every 15 minutes, and once an hour for forecasting automations\n(a host can change this with the `FLEXMEASURES_AUTOMATION_MIN_INTERVAL` setting).\n\nNew `parameters`, a new `data-generator` or `config`, or another `source` are validated as on creation, including the access checks on the sensors involved.\nEvery run of the automation checks the access of the user it runs as (`runs-as`: its creator, at first), who stays the same,\nso the sensors involved are checked against the access of both the user making the change and that user.\nWhen that user may not run the edited automation, the 403 response carries `reason: run-user-inactive` (they are missing or inactive) or `reason: run-user-lacks-access` (their access falls short).\nSet `run-as-me` to have the automation run as the user making the change from then on, instead;\nthe sensors are then checked against that user's access only, and the switch is written to the asset's audit log.\nUse this to take over an automation whose runs are refused, for instance because that user's account was deactivated, or they no longer have access to one of its sensors.\nAdmins, the account admins of the asset's organisation and its consultants can instead hand the automation to someone else, by sending that user's ID as `run-as` (for instance, before a colleague leaves).\nThe change is refused (403, with `reason: named-run-user-lacks-access` and the `refusal`) when that user could not run the automation, as every run would then be refused,\nand a user who does not exist, is inactive, or is not one you may see, is refused alike (422, under `run-as`).\nAn automation set up through the CLI runs as nobody, as the CLI is trusted:\nan edit of it is checked against the access of the user making the change only, and its runs stay unchecked.\nA new `config` replaces the current one as a whole, so it has to repeat any setting to keep.\nIt moves the automation to the data source storing that config, and the old data source is left as it is,\nbecause other automations may share it, and what was computed under it was computed with its config.\nSending a `data-generator` without a `config`, or the other way round, keeps the one left out.\nRuns before and after such a change are kept apart, while which runs are due stays the same.\nA schedule automation's data source follows from the asset, so it accepts new `parameters` only.\n\nRequires permission to add data under the asset.\n",
+        "description": "Any subset of the fields can be sent.\n\nChanging the recurrence or the timezone, or reactivating the automation, resets its cursor to just before the minute of the change,\nso runs from before it are not caught up on, while a run due in that very minute still is.\nAn automation's runs wait for the latest runs of the automations in `depends-on` that are due at or before their own scheduled time,\nso either side of a dependency can change its recurrence or timezone.\nFlagging an automation as critical, or no longer critical, leaves its cursor as it is, as it does not change which runs are due.\nUnless you are an admin, a new cron expression may not run more often than the minimum interval for the automation's type:\nby default once every 15 minutes, once an hour for automations whose jobs go to the forecasting queue,\nand once a minute for those whose jobs go to the ingestion queue, such as automations of plugins that import data\n(a host can change this with the `FLEXMEASURES_AUTOMATION_MIN_INTERVAL` setting).\n\nNew `parameters`, a new `data-generator` or `config`, or another `source` are validated as on creation, including the access checks on the sensors involved.\nEvery run of the automation checks the access of the user it runs as (`runs-as`: its creator, at first), who stays the same,\nso the sensors involved are checked against the access of both the user making the change and that user.\nWhen that user may not run the edited automation, the 403 response carries `reason: run-user-inactive` (they are missing or inactive) or `reason: run-user-lacks-access` (their access falls short).\nSet `run-as-me` to have the automation run as the user making the change from then on, instead;\nthe sensors are then checked against that user's access only, and the switch is written to the asset's audit log.\nUse this to take over an automation whose runs are refused, for instance because that user's account was deactivated, or they no longer have access to one of its sensors.\nAdmins, the account admins of the asset's organisation and its consultants can instead hand the automation to someone else, by sending that user's ID as `run-as` (for instance, before a colleague leaves).\nThe change is refused (403, with `reason: named-run-user-lacks-access` and the `refusal`) when that user could not run the automation, as every run would then be refused,\nand a user who does not exist, is inactive, or is not one you may see, is refused alike (422, under `run-as`).\nAn automation set up through the CLI runs as nobody, as the CLI is trusted:\nan edit of it is checked against the access of the user making the change only, and its runs stay unchecked.\nA new `config` replaces the current one as a whole, so it has to repeat any setting to keep.\nIt moves the automation to the data source storing that config, and the old data source is left as it is,\nbecause other automations may share it, and what was computed under it was computed with its config.\nSending a `data-generator` without a `config`, or the other way round, keeps the one left out.\nRuns before and after such a change are kept apart, while which runs are due stays the same.\nA schedule automation's data source follows from the asset, so it accepts new `parameters` only.\n\nRequires permission to add data under the asset.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -4436,7 +4437,7 @@
       },
       "post": {
         "summary": "Create an automation on an asset.",
-        "description": "Create a recurring forecasting, scheduling, reporting or plugin-defined task on the asset.\nThe parameters are validated by the schema matching the automation type:\nforecast parameters for type `forecasting`,\na schedule trigger message (without the asset id) for type `scheduling`,\nreport parameters for type `reporting`, or the registered plugin schema.\nRequires permission to add data under the asset.\n\nAn automation runs again and again, so its parameters cannot fix a moment in time:\na `start`, `end` or `prior` among them is refused.\nSay instead how the period each run covers relates to that run,\nwith two of `start-offset`, `end-offset` and `duration`.\nThe offsets are chains of comma-separated Pandas offsets, plus `DB` (day begin) and `HB` (hour begin),\napplied to the time the run was due, on the automation's own clock.\nLeave the timing out to start at the time of each run,\nor, for a report, to cover the period since the last successful report.\n\nThe automation can only involve sensors that you have access to yourself:\nread access to the sensors it reads data from,\nand permission to record data on the sensors it writes to.\n\nAn automation can wait for other automations that it consumes the results of, listed in `depends-on`.\nEach of its runs then waits for their latest runs due at or before its own scheduled time, and queues its jobs once those ended,\nor is skipped if one of them failed, unless that dependency has `allow-failure` set.\nThe automations it waits for can be on any asset you can read, and may recur on another schedule.\n\nUnless you are an admin, the cron expression may not run more often than the minimum interval for the automation's type:\nby default once every 15 minutes, and once an hour for forecasting automations\n(a host can change this with the `FLEXMEASURES_AUTOMATION_MIN_INTERVAL` setting).\nCreating an automation counts against the trigger rate limit.\n",
+        "description": "Create a recurring forecasting, scheduling, reporting or plugin-defined task on the asset.\nThe parameters are validated by the schema matching the automation type:\nforecast parameters for type `forecasting`,\na schedule trigger message (without the asset id) for type `scheduling`,\nreport parameters for type `reporting`, or the registered plugin schema.\nRequires permission to add data under the asset.\n\nAn automation runs again and again, so its parameters cannot fix a moment in time:\na `start`, `end` or `prior` among them is refused.\nSay instead how the period each run covers relates to that run,\nwith two of `start-offset`, `end-offset` and `duration`.\nThe offsets are chains of comma-separated Pandas offsets, plus `DB` (day begin) and `HB` (hour begin),\napplied to the time the run was due, on the automation's own clock.\nLeave the timing out to start at the time of each run,\nor, for a report, to cover the period since the last successful report.\n\nThe automation can only involve sensors that you have access to yourself:\nread access to the sensors it reads data from,\nand permission to record data on the sensors it writes to.\n\nAn automation can wait for other automations that it consumes the results of, listed in `depends-on`.\nEach of its runs then waits for their latest runs due at or before its own scheduled time, and queues its jobs once those ended,\nor is skipped if one of them failed, unless that dependency has `allow-failure` set.\nThe automations it waits for can be on any asset you can read, and may recur on another schedule.\n\nUnless you are an admin, the cron expression may not run more often than the minimum interval for the automation's type:\nby default once every 15 minutes, once an hour for automations whose jobs go to the forecasting queue,\nand once a minute for those whose jobs go to the ingestion queue, such as automations of plugins that import data\n(a host can change this with the `FLEXMEASURES_AUTOMATION_MIN_INTERVAL` setting).\nCreating an automation counts against the trigger rate limit.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -7568,6 +7569,7 @@
           "sort-by": {
             "type": "string",
             "enum": [
+              "id",
               "username",
               "email",
               "lastLogin",
@@ -9013,7 +9015,8 @@
           "duration",
           "sensor",
           "start",
-          "unit"
+          "unit",
+          "values"
         ],
         "additionalProperties": false
       },
@@ -9174,6 +9177,14 @@
             "items": {
               "type": "string"
             }
+          },
+          "charging-efficiency": {
+            "description": "Efficiency from the commodity (e.g. electricity) to the storage's state of charge while the device runs in this operation mode. Replaces the charging-efficiency (or roundtrip-efficiency) of the device, and accepts the same formats. Requires a consumption-range.",
+            "example": "350%"
+          },
+          "discharging-efficiency": {
+            "description": "Efficiency from the storage's state of charge to the commodity (e.g. electricity) while the device runs in this operation mode. Replaces the discharging-efficiency (or roundtrip-efficiency) of the device, and accepts the same formats. Requires a production-range.",
+            "example": "90%"
           }
         },
         "additionalProperties": false,
@@ -9252,7 +9263,7 @@
           "operation-modes": {
             "type": "array",
             "minItems": 1,
-            "description": "Confine the device's power to one of several power ranges at every time step.\nEach operation mode declares a `consumption-range` (non-negative, positive is consumption) and/or a `production-range` (non-negative, positive is production); a mode may use either or both, and combining both (each starting at 0) forms a single band through zero.\nThis is useful for devices that cannot modulate their power freely, such as a device that is either off or running at some minimum power (or at one fixed power).\nTerminology and semantics follow the [operation modes of the S2 standard](https://docs.s2standard.org/model-reference/FRBC/FRBC.OperationMode/).\nS2 fixes one sign convention for power (positive is consumption), whereas FM leaves it to the user; an S2 signed power-range therefore maps onto these fields by sign: its non-negative part corresponds to the FM `consumption-range`, negative S2 power values (production) correspond to the FM `production-range` (with their sign flipped to non-negative), and an S2 range spanning zero maps to a combination of both.\nDeclaring operation modes introduces binary decision variables into the optimization problem (making it a mixed-integer linear program), which may increase solve times.\n",
+            "description": "Confine the device's power to one of several power ranges at every time step.\nEach operation mode declares a `consumption-range` (non-negative, positive is consumption) and/or a `production-range` (non-negative, positive is production); a mode may use either or both, and combining both (each starting at 0) forms a single band through zero.\nThis is useful for devices that cannot modulate their power freely, such as a device that is either off or running at some minimum power (or at one fixed power).\nTerminology and semantics follow the [operation modes of the S2 standard](https://docs.s2standard.org/model-reference/FRBC/FRBC.OperationMode/).\nS2 fixes one sign convention for power (positive is consumption), whereas FM leaves it to the user; an S2 signed power-range therefore maps onto these fields by sign: its non-negative part corresponds to the FM `consumption-range`, negative S2 power values (production) correspond to the FM `production-range` (with their sign flipped to non-negative), and an S2 range spanning zero maps to a combination of both.\nA mode may also state its own `charging-efficiency` (with a `consumption-range`) and/or `discharging-efficiency` (with a `production-range`), which then replaces the device's own while the device runs in that mode.\nAn efficiency that a mode does not state is the device's own.\nThe device's own also applies, without a warning, at time steps for which the mode's sensor or time series has no value; if the device states no efficiency either, that is 100%.\nThis suits devices that convert differently per mode, such as a heat pump with a backup heater: `[{\"consumption-range\": [\"0 kW\", \"0 kW\"]}, {\"consumption-range\": [\"1.2 kW\", \"1.2 kW\"], \"charging-efficiency\": \"350%\"}, {\"consumption-range\": [\"4.2 kW\", \"4.2 kW\"], \"charging-efficiency\": \"171%\"}]`.\nIt also helps to approximate a loss that does not scale with power, such as the standby consumption of an inverter, which weighs heavier at low power: split the power range into several modes, each with the efficiency around its middle.\nDeclaring operation modes introduces binary decision variables into the optimization problem (making it a mixed-integer linear program), which may increase solve times, and more so for modes with their own efficiencies.\n",
             "example": [
               {
                 "consumption-range": [
