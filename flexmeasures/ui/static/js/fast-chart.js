@@ -257,7 +257,7 @@ function numericRows(data) {
  * by the spec — and all rows when there is no spec — are grouped by unit.
  *
  * @param {Object[]} data - Decompressed chart data rows.
- * @param {Object[]} [groupSpec] - Optional subplot structure: [{ title, sensorIds, sensorType }].
+ * @param {Object[]} [groupSpec] - Optional subplot structure: [{ title, "sensor-ids", "sensor-type", "y-axis" }].
  * @returns {Object[]} - List of groups: { title, units, sensorType, multiSensor, series }.
  */
 export function groupData(data, groupSpec) {
@@ -282,8 +282,8 @@ export function groupData(data, groupSpec) {
 
   if (Array.isArray(groupSpec)) {
     for (const entry of groupSpec) {
-      const group = newGroup(entry.title || "", entry.sensorType || "", entry.yAxis);
-      for (const sensorId of entry.sensorIds || []) {
+      const group = newGroup(entry.title || "", entry["sensor-type"] || "", entry["y-axis"]);
+      for (const sensorId of entry["sensor-ids"] || []) {
         if (!groupsBySensorId.has(sensorId)) {
           groupsBySensorId.set(sensorId, []);
         }
@@ -2226,7 +2226,7 @@ function buildHistogramOption(elementId, data, opts) {
   const start = Math.floor(lo / width) * width;
   const numBins = Math.max(Math.ceil((hi - start) / width), 1);
   const unit = rows[0].sensor ? rows[0].sensor.unit || "" : "";
-  const sensorType = (opts.groupSpec && opts.groupSpec[0] && opts.groupSpec[0].sensorType) || "";
+  const sensorType = (opts.groupSpec && opts.groupSpec[0] && opts.groupSpec[0]["sensor-type"]) || "";
 
   // Count values per bin, per source
   const sources = new Map(); // label -> counts array
@@ -2318,7 +2318,7 @@ function buildHeatmapOption(elementId, data, opts) {
   const slotsPerDay = Math.max(Math.round((24 * 60 * 60 * 1000) / resMs), 1);
   const numSlots = split === "daily" ? slotsPerDay : 7 * slotsPerDay;
   const unit = rows[0].sensor ? rows[0].sensor.unit || "" : "";
-  const sensorType = (opts.groupSpec && opts.groupSpec[0] && opts.groupSpec[0].sensorType) || "";
+  const sensorType = (opts.groupSpec && opts.groupSpec[0] && opts.groupSpec[0]["sensor-type"]) || "";
   const source = rows[0].source || {};
 
   // y categories: one row per day (daily) or per week starting Sunday (weekly)
@@ -2644,7 +2644,7 @@ export function buildChargePointSessionsOption(elementId, data, opts) {
   const companionSpec = (opts.groupSpec || []).filter((g) => isChargePointCompanionTitle(g.title, chargePointChart));
   let companionGroups = companionSpec.length > 0 ? groupData(data, companionSpec) : [];
   // groupData() falls back to grouping any row not covered by companionSpec's
-  // sensorIds by unit, producing extra ad-hoc groups for the asset's other
+  // sensor-ids by unit, producing extra ad-hoc groups for the asset's other
   // sensors (soc, power, ...) — drop everything except the two intended titles.
   companionGroups = companionGroups
     .filter((g) => isChargePointCompanionTitle(g.title, chargePointChart))

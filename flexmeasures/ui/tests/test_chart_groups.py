@@ -122,16 +122,16 @@ def test_chart_groups_cover_plots_of_flex_config_fields(
         "",
         "Lower limit",
     ]
-    assert [sorted(group["sensorIds"]) for group in groups] == [
+    assert [sorted(group["sensor-ids"]) for group in groups] == [
         [-2, -1, *sorted([soc.id, soc_maxima.id])],
         [-3],
         sorted([power.id, other_power.id]),
         [-4, soc.id],
     ]
-    assert [group["yAxis"] for group in groups] == ["data", None, None, None]
+    assert [group["y-axis"] for group in groups] == ["data", None, None, None]
     # Sensors of different types go by what their shared unit measures, a single sensor by its own type,
     # and a fixed value by its name if there is no sensor.
-    assert [group["sensorType"] for group in groups] == [
+    assert [group["sensor-type"] for group in groups] == [
         "energy",
         f"site-consumption-capacity ({battery.name})",
         "power",
@@ -142,7 +142,7 @@ def test_chart_groups_cover_plots_of_flex_config_fields(
 
     # The chart data is loaded for just these sensors, under the same IDs.
     assert {sensor.id for sensor in battery.chart_sensors("default")} == {
-        sensor_id for group in groups for sensor_id in group["sensorIds"]
+        sensor_id for group in groups for sensor_id in group["sensor-ids"]
     }
 
 
@@ -152,7 +152,7 @@ def test_chart_groups_follow_an_edit_of_the_graphs(
     """An empty list of graphs gives no subplots, while an asset whose graphs were never set gets suggested ones."""
     battery, _, soc, soc_maxima, *_ = battery_with_flex_config
     (suggested,) = groups_after_save(client, battery)
-    assert len(suggested["sensorIds"]) == 2
+    assert len(suggested["sensor-ids"]) == 2
 
     battery.sensors_to_show = []
     db.session.commit()

@@ -31,7 +31,7 @@ def page_script() -> str:
         const chartAttributesPath = "/api/ui/asset/1";
         let fastChartGroupSpecRefresh = Promise.resolve();
         // As the page loaded, before the save: one graph, with one sensor.
-        let fastChartGroupSpec = [{title: "Battery", sensorIds: [5], sensorType: "energy", yAxis: null}];
+        let fastChartGroupSpec = [{title: "Battery", "sensor-ids": [5], "sensor-type": "energy", "y-axis": null}];
 
         // Requests are answered by the test, so that it decides on their order.
         const requests = [];
@@ -54,11 +54,11 @@ def test_fixed_values_stay_in_their_graph_after_a_save(assert_js, page_script):
 
         refreshFastChartGroupSpec();
         eq("the server is asked for the subplots", requests.map((request) => request.url), ["/api/ui/asset/1/chart_groups"]);
-        requests[0].answer(200, [{title: "Battery", sensorIds: [-1, -2, 5], sensorType: "energy", yAxis: "data"}]);
+        requests[0].answer(200, [{title: "Battery", "sensor-ids": [-1, -2, 5], "sensor-type": "energy", "y-axis": "data"}]);
         await fastChartGroupSpecRefresh;
 
         eq("the fixed values are in the graph they were added to", shownGraphs(rows), [["Battery", 3]]);
-        eq("its y-axis mode is taken over", fastChartGroupSpec[0].yAxis, "data");
+        eq("its y-axis mode is taken over", fastChartGroupSpec[0]["y-axis"], "data");
         eq("nothing is reported", toasts, []);
         """)
 
@@ -68,9 +68,9 @@ def test_the_last_of_two_saves_decides_on_the_graphs(assert_js, page_script):
         refreshFastChartGroupSpec();
         const firstRefresh = fastChartGroupSpecRefresh;
         refreshFastChartGroupSpec();
-        requests[1].answer(200, [{title: "Second save", sensorIds: [5]}]);
+        requests[1].answer(200, [{title: "Second save", "sensor-ids": [5]}]);
         await fastChartGroupSpecRefresh;
-        requests[0].answer(200, [{title: "First save", sensorIds: [5]}]);
+        requests[0].answer(200, [{title: "First save", "sensor-ids": [5]}]);
         await firstRefresh;
         eq("a late answer to the first save is ignored", fastChartGroupSpec.map((group) => group.title), ["Second save"]);
         """)
@@ -95,7 +95,7 @@ def test_a_failure_for_the_first_of_two_saves_is_not_reported(assert_js, page_sc
         refreshFastChartGroupSpec();
         requests[0].answer(500, {message: "Internal server error"});
         await firstRefresh;
-        requests[1].answer(200, [{title: "Second save", sensorIds: [5]}]);
+        requests[1].answer(200, [{title: "Second save", "sensor-ids": [5]}]);
         await fastChartGroupSpecRefresh;
         eq("the graphs are those of the second save", fastChartGroupSpec.map((group) => group.title), ["Second save"]);
         eq("nothing is reported", toasts, []);

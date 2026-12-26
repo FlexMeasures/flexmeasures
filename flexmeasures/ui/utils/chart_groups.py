@@ -27,10 +27,10 @@ def chart_groups(asset: GenericAsset) -> list[dict]:
         groups.append(
             {
                 "title": entry["title"] or "",
-                "sensorIds": [sensor.id for sensor in sensors],
-                "sensorType": _y_axis_title(sensors),
+                "sensor-ids": [sensor.id for sensor in sensors],
+                "sensor-type": _y_axis_title(sensors),
                 # Per-subplot y-axis mode: "data", [min, max], {min, max}, or None for the default (including zero).
-                "yAxis": entry.get("y-axis"),
+                "y-axis": entry.get("y-axis"),
             }
         )
     return groups

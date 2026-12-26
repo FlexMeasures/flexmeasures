@@ -132,8 +132,8 @@
     fastChartGroupSpec = [
         {
             title: "",
-            sensorIds: [{{ sensor.id }}],
-            sensorType: {{ sensor.get_attribute("sensor_type", sensor.name) | tojson }}
+            "sensor-ids": [{{ sensor.id }}],
+            "sensor-type": {{ sensor.get_attribute("sensor_type", sensor.name) | tojson }}
         }
     ];
     {% endif %}
