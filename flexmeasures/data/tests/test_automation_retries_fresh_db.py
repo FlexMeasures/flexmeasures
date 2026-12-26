@@ -79,7 +79,7 @@ def _run_automations(app, exit_code: int = 0) -> str:
 def _perform(app, intent: AutomationRunJob) -> None:
     queue = app.queues[intent.queue]
     worker = SimpleWorker([queue], connection=queue.connection)
-    worker.perform_job(queue.fetch_job(intent.rq_job_id), queue)
+    worker.execute_job(queue.fetch_job(intent.rq_job_id), queue)
 
 
 def _rq_status(app, intent: AutomationRunJob) -> str:
