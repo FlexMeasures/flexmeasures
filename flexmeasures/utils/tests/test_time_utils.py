@@ -8,11 +8,14 @@ import pandas as pd
 from pandas.tseries.frequencies import to_offset
 import pytz
 import pytest
+from timely_beliefs import NominalDuration
 
 from flexmeasures.utils.time_utils import (
     as_utc_isoformat,
     duration_isoformat,
     exact_duration_str,
+    determine_minimum_resampling_resolution,
+    floor_to_event_start,
     localized_datetime_str,
     server_now,
     naturalized_datetime_str,
@@ -428,12 +431,14 @@ def test_with_epoch_milliseconds_writes_the_json_that_pandas_2_wrote():
 @pytest.mark.parametrize(
     "resolution, offset",
     [
-        # Whole days count as calendar days, as on pandas 2, also when the duration was meant as absolute (PT24H)
-        (timedelta(days=1), pd.offsets.Day(1)),
-        (timedelta(hours=24), pd.offsets.Day(1)),
-        (timedelta(days=2), pd.offsets.Day(2)),
-        (timedelta(days=7), pd.offsets.Day(7)),
+        # Only calendar units step through the calendar
+        (NominalDuration(days=1), pd.offsets.Day(1)),
+        (NominalDuration(days=7), pd.offsets.Day(7)),
         ("1D", pd.offsets.Day(1)),
+        # A timedelta is a fixed amount of time, also if it is as long as most days
+        (timedelta(days=1), pd.offsets.Hour(24)),
+        (timedelta(days=7), pd.offsets.Hour(168)),
+        ("24h", pd.offsets.Hour(24)),
         # Other resolutions keep a fixed duration
         (timedelta(minutes=15), pd.offsets.Minute(15)),
         (timedelta(hours=25), pd.offsets.Hour(25)),
@@ -452,10 +457,64 @@ def test_to_calendar_offset_steps_by_local_midnights_across_dst():
     index = pd.date_range(
         "2025-10-25",
         periods=4,
-        freq=to_calendar_offset(timedelta(days=1)),
+        freq=to_calendar_offset(NominalDuration(days=1)),
         tz="Europe/Amsterdam",
     )
     assert all(t.hour == 0 for t in index)
+
+    fixed_steps = pd.date_range(
+        "2025-10-25",
+        periods=4,
+        freq=to_calendar_offset(timedelta(days=1)),
+        tz="Europe/Amsterdam",
+    )
+    assert [t.hour for t in fixed_steps] == [0, 0, 23, 23]
+
+
+@pytest.mark.parametrize(
+    "resolution, expected",
+    [
+        ("P1D", "2026-08-05"),
+        ("P7D", "2026-08-05"),
+        ("P1M", "2026-08-01"),
+        ("P3M", "2026-07-01"),
+        ("P1Y", "2026-01-01"),
+        # counting five-month periods from new year would start over each year
+        ("P5M", "2026-08-01"),
+    ],
+)
+def test_floor_to_event_start_on_the_calendar_of_the_sensor(resolution, expected):
+    """The start of the day is that of the sensor's timezone, rather than of the UTC offset that came with the datetime."""
+    floored = floor_to_event_start(
+        pd.Timestamp("2026-08-04T22:30+00:00"),
+        NominalDuration.from_isoformat(resolution),
+        "Europe/Amsterdam",
+    )
+    assert floored == pd.Timestamp(expected, tz="Europe/Amsterdam")
+
+
+def test_to_calendar_offset_steps_by_months():
+    index = pd.date_range(
+        "2026-01-01", periods=3, freq=to_calendar_offset(NominalDuration(months=1))
+    )
+    assert [str(t.date()) for t in index] == ["2026-01-01", "2026-02-01", "2026-03-01"]
+
+
+def test_minimum_resolution_out_of_a_day_and_24_hours():
+    """Which of these is shorter depends on the day, so asking for the shortest should not fail."""
+    day, hours = NominalDuration(days=1), timedelta(hours=24)
+    assert determine_minimum_resampling_resolution([day, hours]) == day
+    assert (
+        determine_minimum_resampling_resolution(
+            [NominalDuration(months=1), day, timedelta(0)]
+        )
+        == day
+    )
+
+
+def test_duration_isoformat_tells_a_day_from_24_hours():
+    assert duration_isoformat(NominalDuration(days=1)) == "P1D"
+    assert duration_isoformat(timedelta(days=1)) == "PT24H"
 
 
 @pytest.mark.parametrize("system_timezone", ["UTC", "Europe/Amsterdam", "Asia/Seoul"])

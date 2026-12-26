@@ -9,8 +9,9 @@ from flask import current_app
 from sqlalchemy import delete
 from werkzeug.exceptions import Forbidden, Unauthorized
 
-from isodate import duration_isoformat
-from timely_beliefs import BeliefsDataFrame
+from isodate import duration_isoformat as isodate_duration_isoformat
+from timely_beliefs import BeliefsDataFrame, NominalDuration
+from timely_beliefs.utils import add_resolution
 import pandas as pd
 
 from humanize.time import precisedelta
@@ -38,7 +39,8 @@ from flexmeasures.data.schemas.sensors import (
     sensor_reference_keys,
     unset_sensor_reference_paths,
 )
-from flexmeasures.utils.time_utils import server_now
+from flexmeasures.data.queries.utils import event_end
+from flexmeasures.utils.time_utils import duration_isoformat, server_now, typical_length
 from flexmeasures.data.services.utils import failed_job_reason
 
 # Source types from which we expect data about future events.
@@ -718,7 +720,8 @@ def get_missing_members(
     ]
     margin = max(
         [sensor.event_resolution]
-        + [member.event_resolution for member in members if member is not None]
+        + [member.event_resolution for member in members if member is not None],
+        key=typical_length,
     )
     settled = now - max_staleness - margin
     belief_search["event_ends_before"] = min(
@@ -737,7 +740,9 @@ def get_missing_members(
     event_start = latest.index.get_level_values("event_start")[-1]
     belief_search.update(
         event_starts_after=event_start,
-        event_ends_before=event_start + sensor.event_resolution,
+        event_ends_before=add_resolution(
+            event_start, sensor.event_resolution, sensor.timezone
+        ),
         one_deterministic_belief_per_event=True,
     )
     bdf = TimedBelief.search(sensors=sensor, source=sources, **belief_search)
@@ -769,7 +774,11 @@ def get_status_specs(sensor: Sensor) -> dict:
     else:
         # Default to status specs indicating staleness after knowledge time + 2 sensor resolutions
         status_specs["staleness_search"] = {}
-        status_specs["max_staleness"] = duration_isoformat(sensor.event_resolution * 2)
+        max_staleness = 2 * typical_length(sensor.event_resolution)
+        if isinstance(sensor.event_resolution, NominalDuration):
+            # How old data may be is an amount of time, for which the average length of a month will do, rounded up to whole days
+            max_staleness = pd.Timedelta(max_staleness).ceil("D").to_pytimedelta()
+        status_specs["max_staleness"] = duration_isoformat(max_staleness)
     return status_specs
 
 
@@ -1014,7 +1023,7 @@ def serialize_sensor_status_data(
         sensor_status["name"] = sensor.name
         sensor_status["resolution"] = duration_isoformat(sensor.event_resolution)
         sensor_status["staleness"] = (
-            duration_isoformat(sensor_status["staleness"])
+            isodate_duration_isoformat(sensor_status["staleness"])
             if sensor_status["staleness"] is not None
             else None
         )
@@ -1287,9 +1296,7 @@ def _get_sensor_stats(
             sa.func.min(TimedBelief.event_start).label("min_event_start"),
             sa.func.max(TimedBelief.event_start).label("max_event_start"),
             sa.func.max(
-                TimedBelief.event_start
-                + sensor.event_resolution
-                - TimedBelief.belief_horizon
+                event_end(TimedBelief.event_start, sensor) - TimedBelief.belief_horizon
             ).label("max_belief_time"),
             filtered_agg(sa.func.min).label("min_event_value"),
             filtered_agg(sa.func.max).label("max_event_value"),
@@ -1328,7 +1335,13 @@ def _get_sensor_stats(
     ) -> dict:
         return {
             "First event start": to_local_iso(min_event_start),
-            "Last event end": to_local_iso(max_event_start + sensor.event_resolution),
+            "Last event end": to_local_iso(
+                add_resolution(
+                    pd.Timestamp(max_event_start),
+                    sensor.event_resolution,
+                    sensor.timezone,
+                )
+            ),
             "Last recorded": to_local_iso(max_belief_time),
             "Min value": min_value,
             "Max value": max_value,

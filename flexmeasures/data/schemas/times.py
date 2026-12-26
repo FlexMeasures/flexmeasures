@@ -10,6 +10,7 @@ import isodate
 from isodate.isoerror import ISO8601Error
 from pytz import all_timezones_set
 import pandas as pd
+from timely_beliefs import NominalDuration, format_iso_duration, parse_iso_duration
 
 from flexmeasures.data.schemas.utils import FMValidationError, MarshmallowClickMixin
 from flexmeasures.utils.time_utils import as_user_time
@@ -82,37 +83,80 @@ class DurationField(MarshmallowClickMixin, fields.Str):
         return duration
 
 
-class ResolutionField(DurationField):
-    """Field that deserializes to an ISO8601 Duration to be used as a resolution.
+class EventResolutionField(DurationField):
+    """Field that deserializes to the duration of events: how long each of them lasts.
 
-    On top of what DurationField accepts, a resolution must span a positive amount of time.
-    A zero resolution describes no event frequency at all,
-    and a negative resolution describes events going back in time,
-    neither of which can be turned into a series of events.
+    Unlike DurationField, this tells calendar units from time:
+
+    - P1D, P1M and P1Y become a NominalDuration, whose length depends on when an event starts,
+    - PT15M and PT24H become a timedelta, which always has the same length.
+
+    So the duration that was read is the duration that is written, and P1D does not come back as PT24H (or the other way around).
+    A zero resolution (PT0M) describes instantaneous events.
     """
 
-    def _deserialize(self, value, attr, data, **kwargs) -> timedelta | isodate.Duration:
+    allow_zero = True
+
+    def _deserialize(self, value, attr, data, **kwargs) -> timedelta | NominalDuration:
+        # This checks the notation, and refuses anything finer than minutes
         duration_value = super()._deserialize(value, attr, data, **kwargs)
-        if not _spans_positive_time(duration_value):
+        try:
+            resolution = parse_iso_duration(value)
+        except ValueError:
+            # The notation is fine, but not all of it can be used in a resolution
+            if value.startswith("-"):
+                resolution = -timedelta.resolution
+            elif not isinstance(duration_value, isodate.Duration) and "D" not in value:
+                resolution = duration_value
+            else:
+                raise DurationValidationError(
+                    f"FlexMeasures only supports a resolution with a whole, positive number of days, weeks, months or years, got: {value}."
+                )
+        if isinstance(resolution, NominalDuration) and resolution.time:
+            raise DurationValidationError(
+                f"FlexMeasures only supports a resolution in either calendar units (such as P1D) or time (such as PT36H), got: {value}."
+            )
+        if self.allow_zero and resolution < timedelta(0):
+            raise DurationValidationError(
+                f"FlexMeasures does not support a negative resolution, got: {value}."
+            )
+        if not self.allow_zero and resolution <= timedelta(0):
             raise DurationValidationError(
                 f"FlexMeasures only supports a positive resolution, got: {value}."
             )
-        return duration_value
+        return resolution
+
+    def _serialize(self, value, attr, obj, **kwargs):
+        if value == timedelta(0):
+            return "P0D"  # as the API always did
+        return format_iso_duration(value)
 
 
-def _spans_positive_time(duration: timedelta | isodate.Duration) -> bool:
-    """Whether the given duration spans a positive amount of time.
+class ResolutionField(EventResolutionField):
+    """Field that deserializes to an ISO8601 Duration to be used as a resolution.
 
-    Nominal durations (such as "P1M") are not grounded to an actual time span here,
-    because their sign does not depend on the time span they are grounded to.
-    Only years and months sit outside an isodate.Duration's tdelta;
-    its days and seconds are held by that tdelta, so checking it covers them both.
+    On top of what EventResolutionField accepts, a resolution must span a positive amount of time.
+    A zero resolution describes no event frequency at all,
+    so it cannot be turned into a series of events.
     """
-    if isinstance(duration, isodate.Duration):
-        return (
-            duration.years > 0 or duration.months > 0 or duration.tdelta > timedelta(0)
-        )
-    return duration > timedelta(0)
+
+    allow_zero = False
+
+
+class DataDurationField(DurationField):
+    """Field that deserializes to the duration that a number of events take together.
+
+    Like EventResolutionField, this tells calendar units (P7D) from time (PT168H), but it accepts any notation that DurationField accepts.
+    """
+
+    def _deserialize(
+        self, value, attr, data, **kwargs
+    ) -> timedelta | NominalDuration | isodate.Duration:
+        duration_value = super()._deserialize(value, attr, data, **kwargs)
+        try:
+            return parse_iso_duration(value)
+        except ValueError:
+            return duration_value
 
 
 class PlanningDurationField(DurationField):

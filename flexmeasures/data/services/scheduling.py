@@ -19,7 +19,6 @@ from types import TracebackType
 
 import click
 from flask import current_app
-from isodate import duration_isoformat
 from marshmallow import ValidationError
 from rq import get_current_job, Callback
 from rq.exceptions import InvalidJobOperation, NoSuchJobError
@@ -61,7 +60,11 @@ from flexmeasures.data.services.generator_results import (
     outputs_of_job_result,
     save_generator_results,
 )
-from flexmeasures.utils.time_utils import server_now
+from flexmeasures.utils.time_utils import (
+    duration_isoformat,
+    server_now,
+    to_scheduling_resolution,
+)
 from flexmeasures.data.services.utils import (
     failed_job_reason,
     job_cache,
@@ -480,7 +483,7 @@ def create_scheduling_job(
 
     if job.meta["scheduler_kwargs"].get("resolution") is not None:
         job.meta["scheduler_kwargs"]["resolution"] = duration_isoformat(
-            job.meta["scheduler_kwargs"]["resolution"]
+            to_scheduling_resolution(job.meta["scheduler_kwargs"]["resolution"])
         )
 
     job.save_meta()
@@ -811,7 +814,9 @@ def create_sequential_scheduling_job(
             current_scheduler_kwargs["flex_context"], previous_sensors
         )
         if "resolution" not in current_scheduler_kwargs:
-            current_scheduler_kwargs["resolution"] = sensor.event_resolution
+            current_scheduler_kwargs["resolution"] = to_scheduling_resolution(
+                sensor.event_resolution
+            )
         current_scheduler_kwargs["asset_or_sensor"] = sensor
 
         job = create_scheduling_job(
@@ -1269,6 +1274,8 @@ def make_schedule(  # noqa: C901
     # https://docs.sqlalchemy.org/en/13/faq/connections.html#how-do-i-use-engines-connections-sessions-with-python-multiprocessing-or-os-fork
     db.engine.dispose()
 
+    resolution = to_scheduling_resolution(resolution)
+
     if sensor_id is not None:
         current_app.logger.warning(
             "The `sensor_id` keyword argument is deprecated. Please, consider using the argument `asset_or_sensor`."
@@ -1491,8 +1498,12 @@ def make_schedule(  # noqa: C901
         # The beliefs are built from the schedule as a whole, so that pandas works out the belief horizons, in absolute time.
         # One TimedBelief per value works them out on the wall clock where the schedule is indexed in a region's timezone,
         # which recorded belief times an hour off for the events on the other side of a DST transition.
+        # They are indexed in the timezone of the sensor, whose calendar decides when a day starts, for a sensor recording per day.
         bdf = tb.BeliefsDataFrame(
-            (sign * result["data"]).rename("event_value").rename_axis("event_start"),
+            (sign * result["data"])
+            .tz_convert(result["sensor"].timezone)
+            .rename("event_value")
+            .rename_axis("event_start"),
             belief_time=belief_time,
             sensor=result["sensor"],
             source=data_source,

@@ -702,23 +702,6 @@ export function apiErrorText(errorData, fallbackMessage) {
     .trim();
 }
 
-/**
- * Whether a text is an ISO 8601 duration of a fixed length, such as PT15M, PT1H or P1D.
- *
- * Months and years are not, because their length depends on the date, and a sensor cannot be stored with such a resolution.
- * Neither is a negative duration.
- * Any further limits, such as whole minutes only, are left to the API.
- *
- * @param {string} text - What the user typed.
- * @returns {boolean} - Whether it is a fixed duration (zero included, for instantaneous sensors).
- */
-export function isFixedDuration(text) {
-  const number = "\\d+(?:[.,]\\d+)?";
-  const date = `(?:${number}W)?(?:${number}D)?`;
-  const time = `(?:T(?=\\d)(?:${number}H)?(?:${number}M)?(?:${number}S)?)?`;
-  return new RegExp(`^P(?=.)${date}${time}$`).test(text);
-}
-
 /** Append the local retry time from an HTTP Retry-After header, if available. */
 export function errorWithRetryAfter(message, retryAfter) {
   if (!retryAfter) return message;

@@ -23,6 +23,7 @@ from flexmeasures.data.schemas.scheduling.config import (
 )
 from flexmeasures.data.schemas.sensors import is_unset_sensor_reference
 from flexmeasures.utils.coding_utils import deprecated
+from flexmeasures.utils.time_utils import to_scheduling_resolution
 from .devices import INFLEXIBLE_DEVICE_KEYS
 from .exceptions import WrongEntityException
 
@@ -392,7 +393,7 @@ class Scheduler(DataGenerator):
 
         self.start = start
         self.end = end
-        self.resolution = resolution
+        self.resolution = to_scheduling_resolution(resolution)
         self.belief_time = belief_time
         self.round_to_decimals = round_to_decimals
         # The data generator state, kept per instance rather than per class.

@@ -16,7 +16,7 @@ sensor {% endblock %} {% block divs %}
       <label for="eventResolution" class="form-label">Event Resolution
 
         <i class="fa fa-info-circle ps-2" data-bs-toggle="tooltip" data-bs-placement="bottom"
-          title="Enter an ISO 8601 duration (e.g. PT15M for 15 minutes, PT1H for one hour or P1D for one day). Use PT0M for a sensor that records instantaneous values."
+          title="Enter an ISO 8601 duration (e.g. PT15M for 15 minutes, PT1H for one hour, P1D for one day or P1M for one month). Days and months follow the calendar, so a day can last 23 or 25 hours when the clock changes. Use PT0M for a sensor that records instantaneous values."
           style="font-size: 16px"></i>
       </label>
       <input type="text" class="form-control" id="eventResolution" name="event_resolution"
@@ -52,7 +52,7 @@ sensor {% endblock %} {% block divs %}
 </div>
 
 <script type="module">
-  import { apiBasePath, apiErrorText, escapeHtml, isFixedDuration } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
+  import { apiBasePath, apiErrorText, escapeHtml } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
 
   const sensorForm = document.getElementById("sensorForm");
   const alertBox = document.getElementById("alertbox");
@@ -73,14 +73,6 @@ sensor {% endblock %} {% block divs %}
 
     if (!name || !eventResolution || !unit) {
       showToast("Please fill in all fields.", "error");
-      return;
-    }
-
-    if (!isFixedDuration(eventResolution)) {
-      showToast(
-        `Invalid event resolution "${escapeHtml(eventResolution)}". Please use an ISO 8601 duration in weeks, days, hours and/or minutes, such as PT15M, PT1H or P1D.`,
-        "error"
-      );
       return;
     }
 

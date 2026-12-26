@@ -5,6 +5,15 @@ API change log
 
 .. note:: The FlexMeasures API follows its own versioning scheme. This is also reflected in the URL (e.g. `/api/v3_0`), allowing developers to upgrade at their own pace.
 
+v3.0-45 | January xx, 2027
+""""""""""""""""""""""""""""
+
+- The ``event_resolution`` of a sensor tells calendar units from time: ``P1D`` is a calendar day in the timezone of the sensor, which can last 23 or 25 hours, and ``PT24H`` is always 24 hours. ``POST`` and ``PATCH`` accept either one, and also weeks, months and years (such as ``P1M``), but no mix of calendar units and time (such as ``P1DT12H``), and responses return what was set. Sensors created earlier with ``PT24H`` were stored as daily sensors, and now return ``P1D``.
+- ``POST /api/v3_0/sensors/<id>/data`` for a sensor that records per day (or month or year) divides a ``duration`` in calendar units on the calendar, so three values over ``P3D`` are daily values, also if the clock changes. A ``duration`` in time is accepted if it is exactly how long those days take, such as ``PT71H`` for three days of which one has 23 hours, and is refused with a 422 otherwise. For sensors that record per month or year, the ``duration`` may be in months or years.
+- ``GET /api/v3_0/sensors/<id>/data`` returns the ``resolution`` of daily data as ``P1D`` rather than ``PT24H``, and takes a requested ``resolution`` in either form.
+- ``POST /api/v3_0/sensors/<id>/schedules/trigger`` refuses a ``resolution`` in calendar units (such as ``P1D``), as a schedule consists of steps of equal length; use ``PT24H`` instead. A ``resolution`` that does not fit the resolution of the sensor is refused with a 422, too, rather than failing with a 500. Without a ``resolution``, a schedule for a daily sensor is computed per hour.
+- ``DELETE /api/v3_0/sensors/<id>/data`` and ``GET /api/v3_0/sensors/<id>/stats`` find the end of a day on the calendar of the sensor.
+
 v3.0-44 | January xx, 2027
 """"""""""""""""""""""""""""
 

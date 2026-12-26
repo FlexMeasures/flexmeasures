@@ -16,6 +16,10 @@ from flexmeasures.utils.flexmeasures_inflection import (
 )
 from flexmeasures.utils.unit_utils import find_smallest_common_unit, get_unit_dimension
 from flexmeasures.utils.coding_utils import flatten_unique
+from flexmeasures.utils.time_utils import (
+    determine_minimum_resampling_resolution,
+    typical_length,
+)
 
 # The graph of charging-session timestamps, which only the Charge Points chart draws,
 # together with the two graphs it shows alongside them (see chart_for_chargepoint_sessions).
@@ -119,7 +123,7 @@ def create_bar_chart_or_histogram_specs(
     event_start_field_definition = FIELD_DEFINITIONS["event_start"].copy()
     event_start_field_definition["timeUnit"] = {
         "unit": "yearmonthdatehoursminutesseconds",
-        "step": sensor.event_resolution.total_seconds(),
+        "step": typical_length(sensor.event_resolution).total_seconds(),
     }
     if event_starts_after and event_ends_before:
         event_start_field_definition["scale"] = {
@@ -350,7 +354,7 @@ def heatmap(
         title=None,
         timeUnit={
             "unit": x_time_unit,
-            "step": sensor.event_resolution.total_seconds(),
+            "step": typical_length(sensor.event_resolution).total_seconds(),
         },
         axis={
             "tickCount": x_axis_tick_count,
@@ -592,7 +596,7 @@ def _setup_event_start_field(
     event_start_field_definition = FIELD_DEFINITIONS["event_start"].copy()
     event_start_field_definition["timeUnit"] = {
         "unit": "yearmonthdatehoursminutesseconds",
-        "step": minimum_non_zero_resolution.total_seconds(),
+        "step": typical_length(minimum_non_zero_resolution).total_seconds(),
     }
     if event_starts_after and event_ends_before:
         event_start_field_definition["scale"] = {
@@ -781,7 +785,7 @@ def chart_for_multiple_sensors(
         for sensor in real_sensors
         if sensor.event_resolution > timedelta(0)
     )
-    minimum_non_zero_resolution = min(condition) if any(condition) else timedelta(0)
+    minimum_non_zero_resolution = determine_minimum_resampling_resolution(condition)
 
     has_fixed_values = any(
         getattr(s, "id", None) is not None and s.id < 0 for s in all_shown_sensors

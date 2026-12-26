@@ -2107,7 +2107,7 @@ class AssetTriggerSchema(Schema):
             not isinstance(resolution, timedelta) or resolution <= timedelta(0)
         ):
             raise ValidationError(
-                "Schedule resolution must be a positive, fixed duration.",
+                "Schedule resolution must be a positive, fixed duration, such as PT1H or PT24H (rather than P1D, as not every day takes equally long).",
                 field_name="resolution",
             )
 

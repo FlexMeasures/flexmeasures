@@ -78,6 +78,13 @@ You'd link two sensors to that asset and each sensor would have a unique **unit*
 You can also tell FlexMeasures in what **timezone** your data is expected to be set, and what the **resolution** should be.
 Then, FlexMeasures can try to convert incoming data to these specifications (e.g. if Fahrenheit readings come in, it converts them to Celsius).
 
+A resolution is an ISO 8601 duration, either in time or in calendar units:
+
+- ``PT15M``, ``PT1H`` or ``PT24H`` is a fixed amount of time.
+- ``P1D``, ``P7D``, ``P1M`` or ``P1Y`` follows the calendar in the timezone of the sensor. A day starts at local midnight and lasts 23 or 25 hours when the clock changes, and months differ in length, too.
+
+So use ``P1D`` for daily totals. Events of a sensor with a resolution of ``PT24H`` start an hour earlier or later on the local clock after a clock change.
+
 A bit more intricate control is to describe when beliefs (see below) are known. You might get prices from a supplier, but the time you imported them is not the time they were known.
 A market might have a publication date you want to adhere to. More information `in the timely-beliefs documentation <https://github.com/SeitaBV/timely-beliefs/blob/main/timely_beliefs/docs/timing.md/#beliefs-in-economics>`_.
 

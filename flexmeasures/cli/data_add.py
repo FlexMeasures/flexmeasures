@@ -11,7 +11,6 @@ from flexmeasures.data.schemas.forecasting.pipeline import (
     TrainPredictPipelineConfigSchema,
     ForecasterParametersSchema,
 )
-import isodate
 import json
 import yaml
 from pathlib import Path
@@ -112,8 +111,10 @@ from flexmeasures.data.schemas import (
     AccountIdField,
     AwareDateTimeField,
     DurationField,
+    EventResolutionField,
     LatitudeField,
     LongitudeField,
+    ResolutionField,
     SensorIdField,
     AssetIdField,
 )
@@ -138,7 +139,11 @@ from flexmeasures.data.services.data_sources import (
 from flexmeasures.data.services.utils import get_or_create_model
 from flexmeasures.utils import flexmeasures_inflection
 from flexmeasures.utils.flexmeasures_inflection import pluralize
-from flexmeasures.utils.time_utils import server_now, apply_offset_chain
+from flexmeasures.utils.time_utils import (
+    apply_offset_chain,
+    duration_isoformat,
+    server_now,
+)
 from flexmeasures.utils.unit_utils import convert_units, ur
 from flexmeasures.cli.utils import (
     validate_color_cli,
@@ -498,7 +503,7 @@ def new_user(
     "--event-resolution",
     required=True,
     type=str,
-    help="Expected resolution of the data in ISO8601 duration string",
+    help="Expected resolution of the data in ISO8601 duration string, such as PT15M, PT1H, P1D (a calendar day in the timezone of the sensor) or P1M (a calendar month)",
 )
 @click.option(
     "--timezone",
@@ -537,13 +542,14 @@ def add_sensor(asset: GenericAsset, **args):
             **MsgStyle.WARN,
         )
         timedelta_event_resolution = timedelta(minutes=int(args["event_resolution"]))
-        isodate_event_resolution = isodate.duration_isoformat(
-            timedelta_event_resolution
-        )
+        isodate_event_resolution = duration_isoformat(timedelta_event_resolution)
         args["event_resolution"] = isodate_event_resolution
     args["generic_asset_id"] = asset.id
 
     check_errors(SensorSchema().validate(args))
+    args["event_resolution"] = EventResolutionField().deserialize(
+        args["event_resolution"]
+    )
 
     sensor = Sensor(**args)
     if not isinstance(attributes, dict):
@@ -2270,7 +2276,7 @@ def add_automation(  # noqa: C901
 @click.option(
     "--resolution",
     "resolution",
-    type=DurationField(),
+    type=ResolutionField(),
     required=False,
     help=AssetTriggerSchema._declared_fields["resolution"].metadata["description"],
 )
@@ -2521,7 +2527,7 @@ def add_schedule(  # noqa C901
 @click.option(
     "--resolution",
     "resolution",
-    type=DurationField(),
+    type=ResolutionField(),
     required=False,
     help="Time resolution of the input time series to employ for the calculations. Follow up with a ISO 8601 duration string",
 )
@@ -2759,7 +2765,7 @@ def add_report(  # noqa: C901
     if ("end" not in parameters) and (end is not None):
         parameters["end"] = end.isoformat()
     if ("resolution" not in parameters) and (resolution is not None):
-        parameters["resolution"] = pd.Timedelta(resolution).isoformat()
+        parameters["resolution"] = duration_isoformat(resolution)
 
     reporter.set_job_trigger("CLI")
 

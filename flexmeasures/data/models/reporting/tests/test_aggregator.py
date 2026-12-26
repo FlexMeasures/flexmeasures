@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from pytz import utc, timezone
 
 import pandas as pd
+from timely_beliefs import NominalDuration
 
 
 @pytest.mark.parametrize(
@@ -138,7 +139,7 @@ def test_resampling(setup_dummy_data, db):
         input=[dict(sensor=s3, source=db.session.get(DataSource, 1))],
         output=[dict(sensor=daily_report_sensor, source=db.session.get(DataSource, 1))],
         belief_time=tz.localize(datetime(2023, 12, 1)),
-        resolution=pd.Timedelta("1D"),
+        resolution=NominalDuration(days=1),
     )[0]["data"]
 
     assert result.event_starts[0] == pd.Timestamp(
@@ -152,12 +153,43 @@ def test_resampling(setup_dummy_data, db):
         input=[dict(sensor=s3, source=db.session.get(DataSource, 1))],
         output=[dict(sensor=daily_report_sensor, source=db.session.get(DataSource, 1))],
         belief_time=tz.localize(datetime(2023, 12, 1)),
-        resolution=pd.Timedelta("1D"),
+        resolution=NominalDuration(days=1),
     )[0]["data"]
 
     assert result.event_starts[0] == pd.Timestamp(
         year=2023, month=10, day=29, tz="Europe/Amsterdam"
     )
+
+
+@pytest.mark.parametrize("day, n_hours", [("2023-03-26", 23), ("2023-10-29", 25)])
+def test_a_day_with_a_clock_change_holds_all_its_hours(day, n_hours):
+    """Between hours and calendar days, energy is summed over (or divided by) the hours the day really has, and power keeps its level."""
+    calendar_day, hour = NominalDuration(days=1), timedelta(hours=1)
+    midnights = pd.date_range(day, periods=2, tz="Europe/Amsterdam")
+    hours = pd.date_range(
+        midnights[0], midnights[1] + calendar_day, freq="1h", inclusive="left"
+    )
+    hourly = pd.Series(1.0, index=hours)
+
+    daily = AggregatorReporter._resample(hourly, calendar_day, hour, "kWh")
+    assert list(daily.index) == list(midnights)
+    assert daily.tolist() == [n_hours, 24]
+
+    # The timezone of the output sensor decides, whichever timezone the data is in
+    in_utc = hourly.tz_convert("UTC")
+    for timezone_name, exp_starts in (
+        ("Europe/Amsterdam", midnights),
+        (None, pd.date_range(in_utc.index[0].floor("D"), periods=3, freq="D")),
+    ):
+        daily_too = AggregatorReporter._resample(
+            in_utc, calendar_day, hour, "kWh", timezone=timezone_name
+        )
+        assert list(daily_too.index) == list(exp_starts)
+
+    for unit, exp_values in (("kWh", hourly), ("kW", daily.repeat([n_hours, 24]))):
+        again = AggregatorReporter._resample(daily, hour, calendar_day, unit)
+        assert list(again.index) == list(hours)
+        assert again.tolist() == pytest.approx(exp_values.tolist())
 
 
 def test_source_transition(setup_dummy_data, db):
@@ -2275,7 +2307,7 @@ def test_aggregator_resamples_to_calendar_days_across_dst():
     )
     daily = AggregatorReporter._resample(
         hourly,
-        resolution=timedelta(days=1),
+        resolution=NominalDuration(days=1),
         sensor_resolution=timedelta(hours=1),
         unit="kWh",
     )

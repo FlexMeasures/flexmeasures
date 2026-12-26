@@ -30,6 +30,7 @@ import marshmallow.validate as validate
 from pandas.api.types import is_numeric_dtype
 from pint.errors import PintError
 import timely_beliefs as tb
+from timely_beliefs import NominalDuration
 from werkzeug.datastructures import FileStorage
 from marshmallow.validate import Validator
 
@@ -51,7 +52,11 @@ from flexmeasures.data.schemas.utils import (
     convert_to_quantity,
 )
 from flexmeasures.data.services.data_sources import get_or_create_source
-from flexmeasures.utils.time_utils import get_timezone
+from flexmeasures.utils.time_utils import (
+    floor_to_event_start,
+    get_timezone,
+    to_scheduling_resolution,
+)
 from flexmeasures.utils.bound_utils import (
     apply_bounds_to_values,
     bound_validation_errors,
@@ -71,6 +76,7 @@ from flexmeasures.data.schemas.attributes import (
 )
 from flexmeasures.data.schemas.times import (
     DurationField,
+    EventResolutionField,
     AwareDateTimeField,
     validate_storable_belief_time,
 )
@@ -94,7 +100,7 @@ class TimedEventSchema(Schema):
     def __init__(
         self,
         timezone: str | None = None,
-        event_resolution: timedelta | None = None,
+        event_resolution: timedelta | NominalDuration | None = None,
         value_validator: Validator | None = None,
         to_unit: str | None = None,
         default_src_unit: str | None = None,
@@ -107,6 +113,8 @@ class TimedEventSchema(Schema):
         :param timezone:  Optionally, set a timezone to be able to interpret nominal durations.
         """
         self.timezone = timezone
+        if event_resolution is not None:
+            event_resolution = to_scheduling_resolution(event_resolution)
         self.event_resolution = event_resolution
         self.value_validator = value_validator
         super().__init__(*args, **kwargs)
@@ -246,10 +254,13 @@ class SensorSchemaMixin(Schema):
             enum=pytz.common_timezones,
         ),
     )
-    event_resolution = DurationField(
+    event_resolution = EventResolutionField(
         required=True,
         metadata=dict(
-            description="The duration of events recorded by the sensor.",
+            description="The duration of events recorded by the sensor, in ISO 8601 duration format. "
+            "Calendar units differ from time: `P1D` is a day on the calendar of the sensor's timezone, which lasts 23 or 25 hours when the clock changes, "
+            "whereas `PT24H` always lasts 24 hours. Likewise, `P1M` is a calendar month and `P1Y` a calendar year. "
+            "Use `PT0M` for a sensor that records instantaneous values.",
             example="PT15M",
         ),
     )
@@ -1105,7 +1116,9 @@ class SensorDataFileSchema(SensorDataFileDescriptionSchema):
                 from_unit = fields.get("unit", sensor.unit)
 
                 # Start to infer the event resolution
-                if len(bdf) == 1:
+                if len(bdf) == 1 or follow_the_calendar(
+                    bdf.event_starts, sensor.event_resolution
+                ):
                     bdf.event_resolution = sensor.event_resolution
                 elif len(bdf) == 2:
                     # Pandas cannot infer an event frequency, but we can (try)
@@ -1168,12 +1181,31 @@ class SensorDataFileSchema(SensorDataFileDescriptionSchema):
         return fields
 
 
+def follow_the_calendar(
+    event_starts: pd.DatetimeIndex, resolution: timedelta | NominalDuration
+) -> bool:
+    """Whether each event starts where the one before it ends, given a resolution with calendar units.
+
+    Such events are not evenly spaced in time, so we cannot infer their resolution from the time between them.
+    """
+    if not isinstance(resolution, NominalDuration):
+        return False
+    starts = pd.DatetimeIndex(event_starts).unique().sort_values()
+    return bool((starts[:-1] + resolution == starts[1:]).all())
+
+
 def floor_bdf_event_starts(
-    bdf: tb.BeliefsDataFrame, event_resolution: timedelta
+    bdf: tb.BeliefsDataFrame, event_resolution: timedelta | NominalDuration
 ) -> tb.BeliefsDataFrame:
-    floored_event_starts = bdf.index.get_level_values("event_start").floor(
-        event_resolution
-    )
+    event_starts = bdf.index.get_level_values("event_start")
+    if isinstance(event_resolution, NominalDuration):
+        floored_event_starts = event_starts.map(
+            lambda start: floor_to_event_start(
+                start, event_resolution, bdf.sensor.timezone
+            )
+        )
+    else:
+        floored_event_starts = event_starts.floor(event_resolution)
 
     new_index = pd.MultiIndex.from_arrays(
         [

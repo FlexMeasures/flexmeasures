@@ -12,6 +12,7 @@ from timely_beliefs import utils as tb_utils
 from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.models.forecasting.exceptions import NotEnoughDataException
 from flexmeasures.data.schemas.sensors import SensorReference
+from flexmeasures.utils.time_utils import typical_length
 
 
 class _AnnotationRegressorProxy:
@@ -1249,7 +1250,7 @@ class BasePipeline:
             constant_fill = None
             if df.empty:
                 last_event_start = end - pd.Timedelta(
-                    hours=sensor.event_resolution.total_seconds() / 3600
+                    hours=typical_length(sensor.event_resolution).total_seconds() / 3600
                 )
                 new_row_start = pd.DataFrame(
                     {"event_start": [start], sensor_name: [None]}
@@ -1349,7 +1350,7 @@ class BasePipeline:
         # Count, at the target resolution, the window's rows that no reading covers.
         # A reading covers the rows its sensor's resolution spans, so a complete hourly regressor leaves no 15-minute row uncovered,
         # and an instantaneous one covers just its own row.
-        rows_per_reading = max(1, sensor.event_resolution // resolution)
+        rows_per_reading = max(1, typical_length(sensor.event_resolution) // resolution)
         is_covered = (
             pd.Series(~is_missing)
             .rolling(rows_per_reading, min_periods=1)

@@ -5,11 +5,13 @@ import click
 import pytest
 import pytz
 import isodate
+from timely_beliefs import NominalDuration
 from marshmallow import ValidationError
 
 from flexmeasures.data.schemas.times import (
     DurationField,
     DurationValidationError,
+    EventResolutionField,
     ResolutionField,
     TimezoneField,
 )
@@ -89,16 +91,18 @@ def test_duration_field_invalid(duration_input, error_msg):
     [
         ("PT15M", timedelta(minutes=15)),
         ("PT1H", timedelta(hours=1)),
-        ("P1D", timedelta(days=1)),
-        ("P1M", isodate.Duration(months=1)),
-        # a nominal duration holds its days and seconds in its tdelta, not next to it.
-        ("P1M1D", isodate.Duration(months=1, days=1)),
-        ("P1Y1D", isodate.Duration(years=1, days=1)),
-        ("P1MT1H", isodate.Duration(months=1, hours=1)),
+        ("PT24H", timedelta(hours=24)),
+        ("PT1.5H", timedelta(minutes=90)),
+        # calendar units depend on the date, so they are kept apart from time
+        ("P1D", NominalDuration(days=1)),
+        ("P1W", NominalDuration(days=7)),
+        ("P1M", NominalDuration(months=1)),
+        ("P1Y", NominalDuration(months=12)),
+        ("P1M1D", NominalDuration(months=1, days=1)),
     ],
 )
 def test_resolution_field_positive(resolution_input, exp_deserialization):
-    """A resolution spanning a positive amount of time deserializes like any other duration."""
+    """A resolution spanning a positive amount of time deserializes, telling calendar units from time."""
     rf = ResolutionField()
     assert rf.deserialize(resolution_input, None, None) == exp_deserialization
 
@@ -125,6 +129,19 @@ def test_resolution_field_not_positive(resolution_input):
     with pytest.raises(DurationValidationError) as ve:
         rf.deserialize(resolution_input, None, None)
     assert "FlexMeasures only supports a positive resolution" in str(ve)
+
+
+@pytest.mark.parametrize("text", ["PT15M", "PT24H", "P1D", "P7D", "P1M", "P1Y", "P0D"])
+def test_event_resolution_field_writes_what_it_read(text):
+    """Notably, P1D and PT24H do not turn into one another."""
+    field = EventResolutionField()
+    assert field._serialize(field.deserialize(text), None, None) == text
+
+
+@pytest.mark.parametrize("text", ["P1DT12H", "P1MT1H", "P0.5D", "P1.5M"])
+def test_event_resolution_field_refuses_what_sensors_cannot_have(text):
+    with pytest.raises(DurationValidationError, match="only supports a resolution"):
+        EventResolutionField().deserialize(text)
 
 
 def test_resolution_field_still_validates_duration():

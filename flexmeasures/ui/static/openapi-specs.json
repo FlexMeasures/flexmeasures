@@ -8915,7 +8915,7 @@
           },
           "event_resolution": {
             "type": "string",
-            "description": "The duration of events recorded by the sensor.",
+            "description": "The duration of events recorded by the sensor, in ISO 8601 duration format. Calendar units differ from time: `P1D` is a day on the calendar of the sensor's timezone, which lasts 23 or 25 hours when the clock changes, whereas `PT24H` always lasts 24 hours. Likewise, `P1M` is a calendar month and `P1Y` a calendar year. Use `PT0M` for a sensor that records instantaneous values.",
             "example": "PT15M",
             "format": "duration"
           },

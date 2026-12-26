@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 import pandas as pd
 
 from flexmeasures.data.models.time_series import Sensor
+from flexmeasures.utils.time_utils import to_scheduling_resolution
 
 SOC_TIMED_EVENT_FIELDS = ("soc-targets", "soc-minima", "soc-maxima")
 
@@ -22,7 +23,7 @@ def get_soc_constraint_resolution(
     if schedule_resolution not in (None, timedelta(0)):
         return schedule_resolution
     if sensor is not None and sensor.event_resolution != timedelta(0):
-        return sensor.event_resolution
+        return to_scheduling_resolution(sensor.event_resolution)
     return default_resolution
 
 
