@@ -171,6 +171,7 @@ The reaction curve
 
 The curve is linear between two points and flat beyond its first and last point.
 A repeated deviation is a jump between two of the device's operation modes; right at a jump, the setpoint on the side of zero deviation applies, so the device moves only once it must.
+A deviation within a rounding error of a jump (FlexMeasures uses 1e-9, in the curve's unit) counts as right at the jump.
 A jump at exactly zero deviation has no such side: there, the device keeps its scheduled value (one of the jump's two setpoints).
 No segment between two different deviations runs through a hole between the device's modes.
 Where the curve jumps between two operation modes, a device (a charger with a minimum power, say) can switch on and off as the deviation changes a little; near a group limit this shows too.
