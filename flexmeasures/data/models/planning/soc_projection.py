@@ -242,10 +242,13 @@ def _add_soc_bound(
     If an event with the same start and end already exists, the stricter bound wins:
     the maximum of two lower bounds, or the minimum of two upper bounds.
     """
+    # Compare as pandas timestamps: Python's datetimes in the hour that occurs twice never equal those in another timezone.
+    start, end = pd.Timestamp(soc_event["start"]), pd.Timestamp(soc_event["end"])
     for existing_event in soc_events:
-        if existing_event.get("start") == soc_event.get("start") and existing_event.get(
-            "end"
-        ) == soc_event.get("end"):
+        if (
+            pd.Timestamp(existing_event["start"]) == start
+            and pd.Timestamp(existing_event["end"]) == end
+        ):
             existing_value = _soc_value_in_mwh(existing_event["value"])
             soc_value = _soc_value_in_mwh(soc_event["value"])
             existing_event["value"] = (
