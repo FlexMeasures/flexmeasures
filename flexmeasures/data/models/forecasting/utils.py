@@ -110,8 +110,8 @@ def data_to_bdf(
     # Forecast values
     expanded["forecasts"] = expanded.apply(lambda r: r[f"{r.h}h"], axis=1)
 
-    # Probabilities (repeat original values across horizons)
-    expanded["cumulative_probability"] = np.repeat(probabilistic_values, horizon)
+    # Probabilities: `expanded` holds one copy of all rows per horizon, so the labels cycle through the rows once per horizon.
+    expanded["cumulative_probability"] = np.tile(probabilistic_values, horizon)
 
     # Cleanup
     test_df = expanded[

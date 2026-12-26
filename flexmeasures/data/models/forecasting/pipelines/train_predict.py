@@ -10,6 +10,7 @@ import logging
 from datetime import datetime, timedelta
 
 import inflection
+import pandas as pd
 
 from rq.job import Job
 from sqlalchemy import inspect as sa_inspect
@@ -19,6 +20,7 @@ from flask import current_app
 from flexmeasures.data import db
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.forecasting import Forecaster
+from flexmeasures.data.models.forecasting.pipelines.base import BasePipeline
 from flexmeasures.data.models.forecasting.pipelines.predict import PredictPipeline
 from flexmeasures.data.models.forecasting.pipelines.train import TrainPipeline
 from flexmeasures.data.models.time_series import Sensor
@@ -242,6 +244,17 @@ def run_train_predict_wrap_up_job(
     record_automation_job_succeeded(automation_run_id, logical_job_key)
 
 
+def _drop_lead(forecasts: BeliefsDataFrame, lead: timedelta) -> BeliefsDataFrame:
+    """Drop each viewpoint's forecasts for the first ``lead`` of its events, which only bridged the gap up to the requested start.
+
+    Viewpoints are told apart by their belief time, so each one keeps the events from its own requested start onwards.
+    """
+    event_starts = pd.Series(forecasts.index.get_level_values("event_start"))
+    belief_times = forecasts.index.get_level_values("belief_time")
+    first = event_starts.groupby(belief_times).transform("min")
+    return forecasts[(event_starts >= first + lead).to_numpy()]
+
+
 @dataclass
 class ForecastCycleResult:
     """Computed beliefs and file artifacts belonging to one training cycle."""
@@ -358,6 +371,12 @@ class TrainPredictPipeline(Forecaster):
         It is also kept as a file only when a model-save-dir was given, which is then left for the caller to clean up, if it asks to.
         CSV export and database persistence belong to the service.
         """
+        # A target known only up to some time before the predictions start (e.g. day-ahead prices before their auction)
+        # is forecast from its last known value, so that no stretch of it is made up for training or for the model's lags (#3013).
+        requested_predict_start = predict_start
+        lead = self._target_lead(train_start, predict_start)
+        if lead:
+            train_end = predict_start = predict_start - lead
         # State the training span, because it decides how much work the cycle is, and it is derived rather than configured.
         logging.info(
             f"Starting Train-Predict cycle from {train_start} to {predict_end}, training on {train_end - train_start} of data"
@@ -372,7 +391,7 @@ class TrainPredictPipeline(Forecaster):
             n_steps_to_predict=(predict_start - train_start)
             // timedelta(hours=1)
             * multiplier,
-            max_forecast_horizon=self._parameters["max_forecast_horizon"]
+            max_forecast_horizon=(self._parameters["max_forecast_horizon"] + lead)
             // self._parameters["sensor"].event_resolution,
             event_starts_after=train_start,
             event_ends_before=train_end,
@@ -414,7 +433,7 @@ class TrainPredictPipeline(Forecaster):
                 else None
             ),
             n_steps_to_predict=self._parameters["predict_period_in_hours"] * multiplier,
-            max_forecast_horizon=self._parameters["max_forecast_horizon"]
+            max_forecast_horizon=(self._parameters["max_forecast_horizon"] + lead)
             // self._parameters["sensor"].event_resolution,
             forecast_frequency=self._parameters["forecast_frequency"]
             // self._parameters["sensor"].event_resolution,
@@ -440,6 +459,11 @@ class TrainPredictPipeline(Forecaster):
         )
         predict_start_time = time.time()
         forecasts = predict_pipeline.compute()
+        if lead:
+            forecasts = _drop_lead(forecasts, lead)
+            logging.info(
+                f"Forecast from the target's last known value at {predict_start}, {lead} before the requested start at {requested_predict_start}; the forecasts for that stretch are dropped."
+            )
         predict_runtime = time.time() - predict_start_time
         logging.info(
             f"{inflection.ordinalize(counter)} Prediction cycle completed in {predict_runtime:.2f} seconds. "
@@ -461,6 +485,37 @@ class TrainPredictPipeline(Forecaster):
     def _compute_forecast(self, as_job: bool = False, **kwargs) -> list[dict[str, Any]]:
         # DataGenerator.compute already loaded kwargs into self._parameters.
         return self.run(as_job=as_job)
+
+    def _target_lead(self, train_start: datetime, predict_start: datetime) -> timedelta:
+        """How long before ``predict_start`` the target's last known value ends, or zero if it reaches the predictions.
+
+        For example, day-ahead prices forecast at 14:00 for the day after tomorrow are known up to midnight tonight, so 24 hours before the predictions start.
+        The lead is a whole number of the target's resolution, and at most the forecast's own horizon:
+        a target that stopped longer ago than that is left to the gap filling, as before, with a warning.
+        """
+        resolution = self._target_sensor.event_resolution
+        horizon = self._parameters["max_forecast_horizon"]
+        probe = BasePipeline(
+            target_sensor=self._parameters["sensor"],
+            future_regressors=[],
+            past_regressors=[],
+            n_steps_to_predict=1,
+            max_forecast_horizon=1,
+            forecast_frequency=1,
+            event_starts_after=max(train_start, predict_start - horizon),
+            event_ends_before=predict_start,
+            beliefs_before=self._parameters.get("beliefs_before"),
+        )
+        known = probe.load_data_all_beliefs()[["event_start", probe.target]].dropna()
+        if known.empty:
+            logging.warning(
+                f"The target has no value in the {horizon} before the predictions start at {predict_start}, so its gap is filled as before."
+            )
+            return timedelta(0)
+        last = pd.Timestamp(known["event_start"].max())
+        known_until = (last if last.tzinfo else last.tz_localize("UTC")) + resolution
+        lead = (pd.Timestamp(predict_start) - known_until) // resolution * resolution
+        return max(pd.Timedelta(lead).to_pytimedelta(), timedelta(0))
 
     def _derive_training_period(self) -> tuple[datetime, datetime]:
         """Derive the effective training period for model fitting.
