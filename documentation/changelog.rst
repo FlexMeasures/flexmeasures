@@ -7,6 +7,10 @@ FlexMeasures Changelog
 v1.1.6 | January xx, 2027
 ============================
 
+Infrastructure / Support
+-------------------------
+* FlexMeasures 1.1.6 requires timely-beliefs below 6, in which a resolution of 24 hours no longer means a calendar day, so that a fresh ``pip install flexmeasures`` keeps working once timely-beliefs 6 is released; support for it follows in a later minor version of FlexMeasures (see `timely-beliefs PR #291 <https://www.github.com/SeitaBV/timely-beliefs/pull/291>`_)
+
 Bugfixes
 -----------
 * Polling a job that waits for another one (such as each device's job in a sequential schedule, or a forecast over several cycles) tells the client what it waits for, rather than failing with a server error, and the job id returned for a sequential schedule serves each device's schedule [see `PR #3074 <https://www.github.com/FlexMeasures/flexmeasures/pull/3074>`_]
