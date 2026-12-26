@@ -44,6 +44,7 @@ Bugfixes
 * On asset and user pages, users whose menu has no *Assets* or *Users* item, such as users without admin rights, see *My Account* highlighted, as they reach those pages through it [see `PR #3025 <https://www.github.com/FlexMeasures/flexmeasures/pull/3025>`_]
 * The audit log no longer says a change to an organisation or an automation was made "via API" when it may have been made in the UI, which makes its changes through the API, too; it now says "via the API or UI" [see `PR #3024 <https://www.github.com/FlexMeasures/flexmeasures/pull/3024>`_]
 * After saving the graphs of an asset, limits shown from a flex-context or flex-model stay in the graph they were added to, rather than moving to a graph of their own until the page is reloaded [see `PR #3093 <https://www.github.com/FlexMeasures/flexmeasures/pull/3093>`_]
+* Pages show times in ``FLEXMEASURES_TIMEZONE`` also when the operating system of the server is set to another timezone than UTC, where they used to be off by the difference [see `PR #3107 <https://www.github.com/FlexMeasures/flexmeasures/pull/3107>`_]
 
 
 v1.2.2 | January xx, 2027

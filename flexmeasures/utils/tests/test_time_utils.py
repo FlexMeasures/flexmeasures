@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import time
 
 from isodate import duration_isoformat as original_duration_isoformat
 import pandas as pd
@@ -12,6 +13,7 @@ from flexmeasures.utils.time_utils import (
     as_utc_isoformat,
     duration_isoformat,
     exact_duration_str,
+    localized_datetime_str,
     server_now,
     naturalized_datetime_str,
     get_most_recent_clocktime_window,
@@ -454,3 +456,20 @@ def test_to_calendar_offset_steps_by_local_midnights_across_dst():
         tz="Europe/Amsterdam",
     )
     assert all(t.hour == 0 for t in index)
+
+
+@pytest.mark.parametrize("system_timezone", ["UTC", "Europe/Amsterdam", "Asia/Seoul"])
+@pytest.mark.parametrize("tzinfo", [None, timezone.utc])
+def test_localized_datetime_str_ignores_the_system_timezone(
+    app, monkeypatch, system_timezone, tzinfo
+):
+    """Pages show times in FLEXMEASURES_TIMEZONE, whatever the timezone of the operating system."""
+    monkeypatch.setitem(app.config, "FLEXMEASURES_TIMEZONE", "Europe/Amsterdam")
+    monkeypatch.setenv("TZ", system_timezone)
+    time.tzset()
+    try:
+        shown = localized_datetime_str(datetime(2026, 12, 26, 14, 0, tzinfo=tzinfo))
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    assert shown == "2026-12-26 03:00 PM"
