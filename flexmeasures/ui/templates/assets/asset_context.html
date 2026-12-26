@@ -343,7 +343,7 @@
     import {
         getFlexFieldTitle, renderSensor, getAsset, getSensor, createReactiveState,
         apiBasePath, processResourceRawJSON, convertHtmlToElement, renderSensorSearchResults,
-        extractApiErrorMessage, countSensorsGone, unavailableReferencesWarning, deletedSensorReferencesWarning
+        extractApiErrorMessage, escapeHtml, countSensorsGone, unavailableReferencesWarning, deletedSensorReferencesWarning
     } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
     import * as flexContextUtils from "{{ url_for('flexmeasures_ui.static', filename='js/flex-context-utils.js') }}?v={{ flexmeasures_version }}";
     const {
@@ -839,7 +839,7 @@
             valueContainer.className = 'pb-2';
             const valueSpan = document.createElement('span');
             valueSpan.className = 'fw-light fs-4';
-            valueSpan.innerHTML = newFieldValue ? newFieldValue : "<i>Not Set</i>";
+            valueSpan.innerHTML = newFieldValue ? escapeHtml(newFieldValue) : "<i>Not Set</i>";
             valueContainer.appendChild(valueSpan);
             highlightCard.appendChild(valueContainer);
         } else if (isBool) {

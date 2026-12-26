@@ -67,7 +67,7 @@
           } else {
             try {
               const response = JSON.parse(xhr.responseText);
-              message = escapeHtml(typeof response.message === "string" ? response.message : JSON.stringify(response.message));
+              message = typeof response.message === "string" ? response.message : JSON.stringify(response.message);
             } catch (error) {
               // Not a JSON answer; keep the general message.
             }
