@@ -1210,7 +1210,8 @@ FLEXMEASURES_AUTOMATION_DBLOGS_TTL
 How long to keep the records of automation runs (with their attempts and jobs) in the database, per automation type.
 Once an hour, ``flexmeasures jobs run-automations`` deletes the runs that were scheduled longer ago, so that these tables stop growing.
 It keeps the latest run of each automation, any run that is still being dispatched,
-and any failed or stuck run of a monitored automation that ``flexmeasures monitor automations`` has not reported yet.
+and any failed or stuck run of a monitored automation that ``flexmeasures monitor automations`` has not reported yet,
+or any run of one that was skipped because a run it waits for failed in another organisation, or on a public asset, and was not reported yet either.
 A run that never finished is deleted once it is older than this, as by then nothing will finish it.
 
 The setting maps automation types to how long their runs are kept, or the queue their jobs go to, so that ``"ingestion"`` also holds for automation types added by plugins that import data.
