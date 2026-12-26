@@ -663,7 +663,8 @@ def test_asset_pages_do_not_point_users_who_cannot_edit_at_the_editor(
 def _extract_deleted_sensor_references_toast(page_data: bytes) -> str | None:
     """Parse the message of the toast about fields whose sensor was deleted, if the page shows one."""
     match = re.search(
-        rb'showToast\(("(?:[^"\\]|\\.)*"), "info", \{ delay: 15000 \}\);', page_data
+        rb'showToast\(("(?:[^"\\]|\\.)*"), "info", \{ delay: 15000, html: true \}\);',
+        page_data,
     )
     return json.loads(match.group(1)) if match else None
 
