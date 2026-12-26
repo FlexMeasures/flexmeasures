@@ -33,12 +33,6 @@ RESOLUTION = timedelta(hours=1)
 TOLERANCE = 1e-6  # MW
 
 
-@pytest.fixture
-def no_value_after_the_schedule(monkeypatch):
-    """Give the energy left at the end of the schedule no value, for tests that work out a plan by hand over a few hours with nothing after them."""
-    monkeypatch.setattr(StorageScheduler, "_value_stocks_at_end", lambda *args: [])
-
-
 def _build_site(
     db,
     site_name: str,
