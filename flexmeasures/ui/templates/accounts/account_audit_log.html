@@ -5,66 +5,24 @@
 {% block title %} History of {{ account.name }} {% endblock %}
 
 {% block divs %}
+{% block breadcrumbs %} {{ super() }} {% endblock %}
 
-<div class="container-fluid">
-    <div class="row">
-        <div class="sensors-asset card">
+<div class="container-fluid px-0">
+    <div class="row gx-0">
+        <div class="col-sm-2"></div>
+        <div class="col-sm-8 sensors-asset card">
             <h3>History of actions for organisation <a href="/accounts/{{ account.id }}">{{ account.name }}</a></h3>
-            <div class="table-responsive">
-            <table id="account_audit_log" class="table paginate">
-                <thead>
-                    <tr>
-                        <th style="display:none;">Event Timestamp</th><!-- Hidden UTC Timestamp column for sorting, Keep at position zero -->
-                        <th>Time</th>
-                        <th>Event</th>
-                        <th>By</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {% for audit_log in audit_logs: %}
-                    <tr>
-                        <td style="display:none;">
-                            {{ audit_log.event_datetime | to_utc_timestamp }} <!-- Hidden UTC Timestamp column for sorting, Keep at position zero -->
-                        </td>
-                        <td>
-                            <span class="audit-log-datetime" data-event-datetime="{{ audit_log.event_datetime | user_time_isoformat }}" title="{{ audit_log.event_datetime | user_time_isoformat }}">{{ audit_log.event_datetime | naturalized_datetime }}</span>
-                        </td>
-                        <td>
-                            {{ audit_log.event }}
-                        </td>
-                        <td>
-                            {% if audit_log.active_user_id is none %}
-                                System
-                            {% else %}
-                                {{ audit_log.active_user_name }} (ID {{ audit_log.active_user_id }})
-                            {% endif %}
-                        </td>
-                    </tr>
-                    {% endfor %}
-                </tbody>
+            <table id="accountAuditLog" class="table paginate">
             </table>
         </div>
-        </div>
+        <div class="col-sm-2"></div>
     </div>
 </div>
 
-<script>
-    $(document).ready(function() {
-        // The text says how long ago it was; hovering shows the full time (stored in UTC, given here with the user's offset) in local time.
-        $('.audit-log-datetime').each(function() {
-            this.title = new Date(this.dataset.eventDatetime).toLocaleString();
-        });
-
-        $('#account_audit_log').DataTable({
-            "order": [[ 0, "desc" ]], // Default sort by the Time column
-            "columnDefs": [
-            { 
-                "targets": 1,  // Target the visible Time column
-                "orderData": 0  // Use data from the first column (UTC Timestamp) for sorting
-            }
-        ]
-    });
-});
+<script type="module">
+    import { initAuditLogTable } from "{{ url_for('flexmeasures_ui.static', filename='js/audit-log.js') }}?v={{ flexmeasures_version }}";
+    // Event texts are rendered as text, as they hold names and plugin messages (see audit-log.js).
+    initAuditLogTable("#accountAuditLog", "/api/v3_0/accounts/{{ account.id }}/auditlog");
 </script>
 
 {% endblock %}
