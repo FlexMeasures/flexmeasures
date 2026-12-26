@@ -444,3 +444,47 @@ def truncated_integer_epochs(ns: np.ndarray, divisor: int) -> np.ndarray:
     quotients, remainders = np.divmod(ns, divisor)
     quotients[(remainders != 0) & (ns < 0)] += 1
     return quotients
+
+
+def floor_to_resolution(
+    dt: pd.Timestamp | pd.DatetimeIndex, resolution: timedelta
+) -> pd.Timestamp | pd.DatetimeIndex:
+    """Floor to a multiple of the resolution, also next to a DST transition.
+
+    See `_snap_to_resolution` for how this differs from pandas' own ``floor``.
+    """
+    return _snap_to_resolution(dt, resolution, "floor")
+
+
+def ceil_to_resolution(
+    dt: pd.Timestamp | pd.DatetimeIndex, resolution: timedelta
+) -> pd.Timestamp | pd.DatetimeIndex:
+    """Ceil to a multiple of the resolution, also next to a DST transition.
+
+    See `_snap_to_resolution` for how this differs from pandas' own ``ceil``.
+    """
+    return _snap_to_resolution(dt, resolution, "ceil")
+
+
+def _snap_to_resolution(
+    dt: pd.Timestamp | pd.DatetimeIndex, resolution: timedelta, method: str
+) -> pd.Timestamp | pd.DatetimeIndex:
+    """Floor or ceil to a multiple of the resolution, keeping the timezone.
+
+    Pandas does so on the local wall clock, and then looks up which time that was.
+    That raises if the wall-clock time occurs twice or not at all, and it makes ``ceil`` skip the second pass through an hour that occurs twice.
+
+    Here, we keep to the UTC offset at the given time, as if it were given with that fixed offset,
+    so the result is always less than one resolution away.
+    A resolution of whole days still snaps to local midnights.
+    """
+    if dt.tz is None:
+        return getattr(dt, method)(resolution)
+    wall_clock = dt.tz_localize(None)
+    snapped = getattr(wall_clock, method)(resolution)
+    if resolution and resolution % timedelta(days=1) == timedelta(0):
+        # A day starts at the first of two midnights, or when the DST gap ends if it has no midnight.
+        first = True if isinstance(dt, pd.Timestamp) else np.ones(len(dt), dtype=bool)
+        return snapped.tz_localize(dt.tz, ambiguous=first, nonexistent="shift_forward")
+    utc_offset = wall_clock - dt.tz_convert("UTC").tz_localize(None)
+    return (snapped - utc_offset).tz_localize("UTC").tz_convert(dt.tz)
