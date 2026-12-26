@@ -572,6 +572,8 @@ The first range starts at the lowest fill level, and the last one ends at the hi
 The ``asset`` is that of the (first) device using the storage, and ``state-of-charge`` is ``null`` for a storage without a sensor for it.
 Storages that you may not read, such as those of another organisation at the same site, are left out.
 
+These values are not energy prices: energy that is needed right after the schedule, and that cannot be charged in time after it, is worth up to ten times the highest energy price here, too.
+
 
 Reaction rules
 ^^^^^^^^^^^^^^
