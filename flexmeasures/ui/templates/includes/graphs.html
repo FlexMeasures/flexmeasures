@@ -362,6 +362,7 @@
     wirePreviewStep(document.querySelector('#draftValuesPanel [data-preview-step]'), {
         sensorId: {{ sensor.id }},
         resolutionMs: sensorResolutionMs,
+        calendar: sensorCalendar,
         unit: {{ sensor.unit | tojson }},
         timeZone: {{ sensor.timezone | tojson }},
         sourceId: {{ user_data_source_id | default(none) | tojson }},

@@ -11,7 +11,7 @@
  */
 
 import { snapRangeToEvents } from "./chart-data-utils.js";
-import { calendarEventEdges } from "./daterange-utils.js";
+import { addCalendarUnits, calendarEventEdges } from "./daterange-utils.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -235,11 +235,12 @@ const ISO_DURATION = /^P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)W)?(?:(\d+(?:\.\
  * Read an ISO 8601 duration as the sensor data API does, or null when it is not one the API accepts.
  *
  * Weeks, days, hours, minutes and seconds make a fixed span of time, so P1D is 24 hours, even on a day with a DST transition.
- * Only years and months have no fixed length; they are kept apart, to be counted on the calendar (see rangeFromStartAndDuration).
+ * Years and months have no fixed length; they are kept apart, to be counted on the calendar (see rangeFromStartAndDuration).
+ * How many of the hours were written as whole days is told, too, as a sensor that records per calendar day counts these on the calendar.
  * Like the API, only whole minutes are accepted.
  *
  * @param {string} text - The duration, e.g. "PT2H" or "P1D".
- * @returns {{months: number, ms: number}|null} The calendar months and the fixed span, in milliseconds.
+ * @returns {{months: number, days: number, ms: number}|null} The calendar months, the whole days, and the fixed span including those days, in milliseconds.
  */
 export function parseIsoDuration(text) {
   const trimmed = String(text == null ? "" : text).trim().toUpperCase();
@@ -248,7 +249,7 @@ export function parseIsoDuration(text) {
   const n = (i) => (match[i] ? Number(match[i]) : 0);
   const ms = (((n(3) * 7 + n(4)) * 24 + n(5)) * 60 + n(6)) * 60000 + n(7) * 1000;
   if (Math.abs(ms % 60000) > 1e-6) return null;
-  return { months: n(1) * 12 + n(2), ms: Math.round(ms) };
+  return { months: n(1) * 12 + n(2), days: Math.floor(n(3) * 7 + n(4)), ms: Math.round(ms) };
 }
 
 /**
@@ -270,16 +271,39 @@ export function formatIsoDuration(ms) {
 }
 
 /**
+ * Write how long a number of events lasts as an ISO 8601 duration.
+ *
+ * Events of calendar days, months or years are counted in those, so two monthly events last P2M, and two daily events P2D, also if the clock changes.
+ *
+ * @param {number} n - The number of events.
+ * @param {number} resolutionMs - How long each event lasts, in milliseconds.
+ * @param {{months: number, days: number, timezone: string}|null} [calendar] - The calendar units each event lasts, if any.
+ * @returns {string} The duration.
+ */
+export function eventsDuration(n, resolutionMs, calendar = null) {
+  if (!calendar) return formatIsoDuration(n * resolutionMs);
+  const { months, days } = calendar;
+  return "P" + (months ? n * months + "M" : "") + (days ? n * days + "D" : "");
+}
+
+/**
  * The time range a start and a duration describe, as the sensor data API reads them.
  *
  * The fixed span is added as is; calendar months are added at the start's UTC offset,
  * as the API does with a timezone-aware start.
+ * For a sensor that records per calendar day, month or year, days and months are both counted on its calendar.
  *
  * @param {Date} start - The start.
- * @param {{months: number, ms: number}} duration - A duration from parseIsoDuration.
+ * @param {{months: number, days: number, ms: number}} duration - A duration from parseIsoDuration.
+ * @param {{months: number, days: number, timezone: string}|null} [calendar] - The calendar units each event lasts, if any.
  * @returns {{start: Date, end: Date}} The range.
  */
-export function rangeFromStartAndDuration(start, duration) {
+export function rangeFromStartAndDuration(start, duration, calendar = null) {
+  if (calendar) {
+    const { months, days, ms } = duration;
+    const wholeUnits = addCalendarUnits(start.getTime(), { months: months, days: days, timezone: calendar.timezone });
+    return { start: new Date(start), end: new Date(wholeUnits + ms - days * DAY_MS) };
+  }
   let end = new Date(start);
   if (duration.months) {
     const offsetMs = -start.getTimezoneOffset() * 60000;
@@ -403,7 +427,9 @@ export function wireDraftValuesPanel(root, options) {
   let appliedScale = null;
   // Whether the selection is the next range proposed after Add, rather than one the user chose.
   let proposed = false;
-  const defaultDuration = formatIsoDuration(defaultDraftDuration(opts.resolutionMs));
+  const defaultDuration = opts.calendar
+    ? eventsDuration(1, opts.resolutionMs, opts.calendar)
+    : formatIsoDuration(defaultDraftDuration(opts.resolutionMs));
   if (!durationInput.value) durationInput.value = defaultDuration;
 
   const unavailable = draftValuesUnavailableReason(opts.resolutionMs, opts.isTouch);
@@ -633,7 +659,9 @@ export function wireDraftValuesPanel(root, options) {
         opts.chart.showSelection(covered);
         if (covered) {
           startInput.value = toDatetimeLocalValue(covered.start);
-          durationInput.value = formatIsoDuration(covered.end - covered.start);
+          durationInput.value = opts.calendar
+            ? eventsDuration(slots.length, opts.resolutionMs, opts.calendar)
+            : formatIsoDuration(covered.end - covered.start);
           durationInput.classList.remove("is-invalid");
         }
       }
@@ -646,7 +674,7 @@ export function wireDraftValuesPanel(root, options) {
       durationInput.classList.toggle("is-invalid", durationInput.value.trim() !== "" && duration === null);
       if (!isFinite(start.getTime()) || duration === null) return;
       // Starting to record must not lose what was typed, so it is read before.
-      const range = rangeFromStartAndDuration(start, duration);
+      const range = rangeFromStartAndDuration(start, duration, opts.calendar);
       await controller.record();
       controller.select(range);
     },
@@ -662,7 +690,7 @@ export function wireDraftValuesPanel(root, options) {
       clearSelection();
       if (duration !== null) {
         startInput.value = toDatetimeLocalValue(end);
-        controller.select(rangeFromStartAndDuration(end, duration));
+        controller.select(rangeFromStartAndDuration(end, duration, opts.calendar));
         proposed = slots.length > 0;
       }
       render();

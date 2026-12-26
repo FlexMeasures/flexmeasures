@@ -47,14 +47,19 @@ function getTimeZoneOffset(date, timeZone) {
  * @param {number} increment - The number of days to increment between iterations.
  * @returns {number} The count of DST transitions within the specified range.
  */
+// Making a formatter takes much longer than using it, so keep one per timezone
+const wallClockFormats = new Map();
+
 /** Read the clock of a timezone at a given moment, as if it were UTC. Both are in milliseconds since the epoch. */
 function toWallClock(ms, timeZone) {
     const parts = {};
-    // hourCycle h23 writes midnight as 00:00, rather than as 24:00
-    const format = new Intl.DateTimeFormat('en-US', {
-        timeZone, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric',
-    });
-    for (const { type, value } of format.formatToParts(ms)) parts[type] = Number(value);
+    if (!wallClockFormats.has(timeZone)) {
+        // hourCycle h23 writes midnight as 00:00, rather than as 24:00
+        wallClockFormats.set(timeZone, new Intl.DateTimeFormat('en-US', {
+            timeZone, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric',
+        }));
+    }
+    for (const { type, value } of wallClockFormats.get(timeZone).formatToParts(ms)) parts[type] = Number(value);
     return Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second) + (((ms % 1000) + 1000) % 1000);
 }
 
@@ -83,6 +88,20 @@ function fromWallClock(wallMs, { months = 0, days = 0, timezone }, near = wallMs
     let result = near + (wall.getTime() - wallMs);
     for (let i = 0; i < 3; i++) result += wall.getTime() - toWallClock(result, timezone);
     return result;
+}
+
+/**
+ * When the n-th event after the one that starts at `start` starts, so with n = 1, when that event ends.
+ *
+ * @param {number} start - The start of an event, in milliseconds since the epoch.
+ * @param {number} n - How many events to move on.
+ * @param {number} resolutionMs - How long each event lasts, in milliseconds.
+ * @param {{months: number, days: number, timezone: string}|null} [calendar] - The calendar units each event lasts, if any.
+ * @returns {number} The start of that event, in milliseconds since the epoch.
+ */
+export function eventStartAfter(start, n, resolutionMs, calendar = null) {
+    if (!calendar) return start + n * resolutionMs;
+    return addCalendarUnits(start, { months: n * calendar.months, days: n * calendar.days, timezone: calendar.timezone });
 }
 
 /**

@@ -23,7 +23,7 @@
 
 import { convertToCSV } from "./data-utils.js";
 import { drawingColor, themedOption } from "./chart-theme.js";
-import { addCalendarUnits } from "./daterange-utils.js";
+import { eventStartAfter } from "./daterange-utils.js";
 
 // Global text style matching Vega-Lite: Poppins font, 16 px labels (Vega's FONT_SIZE = 16)
 const CHART_FONT = "Poppins, sans-serif";
@@ -450,7 +450,7 @@ export function barIntervalMs(series) {
 // When the event that starts at `start` ends: on the calendar for a sensor that records per calendar day, month or year,
 // as these do not all last equally long, and one bar interval later otherwise.
 export function eventEnd(series, start) {
-  return series.calendar ? addCalendarUnits(start, series.calendar) : start + barIntervalMs(series);
+  return eventStartAfter(start, 1, barIntervalMs(series), series.calendar);
 }
 
 // Match Vega-Lite (`create_line_layer` in belief_charts.py): use linear interpolation if any of a row's real sensors is instantaneous (event_resolution 0),
