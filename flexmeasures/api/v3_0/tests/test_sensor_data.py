@@ -13,6 +13,7 @@ from sqlalchemy.engine import Engine
 from flexmeasures import Sensor, Source, User
 from flexmeasures.api.v3_0.tests.conftest import GAS_MEASUREMENTS_10MIN
 from flexmeasures.api.v3_0.tests.utils import make_sensor_data_request_for_gas_sensor
+from flexmeasures.data.services.data_sources import get_or_create_source
 
 
 def _fake_ingestion_worker(queue):
@@ -95,9 +96,9 @@ def test_get_sensor_data(
 ):
     """Check the /sensors/data endpoint for fetching 1 hour of data of a 10-minute resolution sensor."""
     sensor = setup_api_test_data["some gas sensor"]
-    source: Source = db.session.get(
-        User, setup_roles_users["Test Supplier User"]
-    ).data_source[0]
+    source: Source = get_or_create_source(
+        db.session.get(User, setup_roles_users["Test Supplier User"])
+    )
     assert sensor.event_resolution == timedelta(minutes=10)
     message = {
         "start": "2021-05-02T00:00:00+02:00",
@@ -141,9 +142,9 @@ def test_get_instantaneous_sensor_data(
 ):
     """Check the /sensors/data endpoint for fetching 1 hour of data of an instantaneous sensor."""
     sensor = setup_api_test_data["some temperature sensor"]
-    source: Source = db.session.get(
-        User, setup_roles_users["Test Supplier User"]
-    ).data_source[0]
+    source: Source = get_or_create_source(
+        db.session.get(User, setup_roles_users["Test Supplier User"])
+    )
     assert sensor.event_resolution == timedelta(minutes=0)
     message = {
         "start": "2021-05-02T00:00:00+02:00",

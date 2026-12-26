@@ -1100,3 +1100,30 @@ def test_a_forecaster_typed_reporter_source_serves_reporters_only(db, app):
     assert isinstance(as_reporter, AggregatorReporter)
     assert as_reporter.data_source is source
     assert as_forecaster is None
+
+
+def test_a_user_has_one_source_per_type(db, app, setup_roles_users):
+    """A user's data may be recorded under a source of another type than user, such as forecaster, which is a second source of that user.
+
+    Both keep the user's id and organisation, so either one's data stays traceable to who recorded it.
+    """
+    from flexmeasures.data.models.user import User
+    from flexmeasures.data.services.data_sources import get_or_create_source
+
+    user = db.session.get(User, setup_roles_users["Test Prosumer User"])
+
+    user_source = get_or_create_source(user)
+    forecaster_source = get_or_create_source(user, source_type="forecaster")
+
+    assert user_source.type == "user"
+    assert forecaster_source.type == "forecaster"
+    assert forecaster_source.id != user_source.id
+    for source in (user_source, forecaster_source):
+        assert source.user_id == user.id
+        assert source.account_id == user.account_id
+        assert source.name == user.username
+    # Asking again finds the same ones back.
+    assert get_or_create_source(user).id == user_source.id
+    assert (
+        get_or_create_source(user, source_type="forecaster").id == forecaster_source.id
+    )
