@@ -118,10 +118,7 @@ def localized_datetime_str(dt: datetime, dt_format: str = "%Y-%m-%d %I:%M %p") -
     """
     if dt is None:
         dt = server_now()
-    local_tz = get_timezone()
-    # Say that the naive datetime is in UTC, as astimezone would otherwise take it to be in the timezone of the operating system.
-    local_dt = naive_utc_from(dt).replace(tzinfo=timezone.utc).astimezone(local_tz)
-    return local_dt.strftime(dt_format)
+    return as_server_time(dt).strftime(dt_format)
 
 
 def naturalized_datetime_str(
