@@ -78,6 +78,7 @@ def test_show_account_logins_ignore_the_system_timezone(
 
     user = fresh_db.session.get(User, setup_roles_users_fresh_db["Test Prosumer User"])
     user.last_login_at = datetime.now(timezone.utc) - timedelta(hours=2, minutes=5)
+    user.last_seen_at = datetime.now(timezone.utc) - timedelta(minutes=65)
     fresh_db.session.commit()
 
     monkeypatch.setenv("TZ", system_timezone)
@@ -93,3 +94,4 @@ def test_show_account_logins_ignore_the_system_timezone(
     check_command_ran_without_error(result)
     [row] = [line for line in result.output.splitlines() if user.email in line]
     assert "2 hours ago" in row
+    assert "an hour ago" in row
