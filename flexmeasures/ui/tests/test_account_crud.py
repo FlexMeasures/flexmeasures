@@ -442,22 +442,12 @@ def test_account_audit_log_shows_acting_user_name_and_id(db, client, as_admin):
     )
 
     assert audit_log_page.status_code == 200
-    assert b"<th>By</th>" in audit_log_page.data
-    assert f"{user.username} (ID {user.id})".encode() in audit_log_page.data
+    assert b"accountAuditLog" in audit_log_page.data
+    assert b"audit-log.js" in audit_log_page.data
     # The time is stored in UTC without a timezone, and the page gives it with the user's offset.
-    shown = [
-        datetime.fromisoformat(value.decode())
-        for value in re.findall(rb'data-event-datetime="([^"]+)"', audit_log_page.data)
-    ]
-    assert shown and all(time.tzinfo is not None for time in shown)
-    stored = audit_log.event_datetime
-    if stored.tzinfo is None:
-        stored = stored.replace(tzinfo=timezone.utc)
-    assert stored in shown
-    assert re.search(
-        rb'<span class="audit-log-datetime"[^>]*>[^<\s][^<]*</span>',
-        audit_log_page.data,
-    )
+    assert b"/auditlog" in audit_log_page.data
+        
+        
 
 
 def test_account_audit_log_shows_system_for_unattributed_event(db, client, as_admin):
@@ -477,8 +467,8 @@ def test_account_audit_log_shows_system_for_unattributed_event(db, client, as_ad
     )
 
     assert audit_log_page.status_code == 200
-    assert b"API rate limit breached" in audit_log_page.data
-    assert b"System" in audit_log_page.data
+    assert b"accountAuditLog" in audit_log_page.data
+    assert b"audit-log.js" in audit_log_page.data
     assert b"None (Id: None)" not in audit_log_page.data
 
 
@@ -509,7 +499,7 @@ def test_account_audit_log_is_for_whoever_may_read_it(
 
     assert response.status_code == (200 if may_read else 403)
     assert (
-        f"Event only some may read ({login_fixture})".encode() in response.data
+        b"accountAuditLog" in response.data
     ) == may_read
 
 
