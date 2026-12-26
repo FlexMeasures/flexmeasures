@@ -6,25 +6,31 @@ DOCS_SEARCH_PATH = "/ui/static/documentation/html/search.html?q="
 
 def rst_to_openapi(text: str) -> str:
     """
-    Convert a string with RST markup to OpenAPI-safe text.
+    Convert a string with RST markup to Markdown, for OpenAPI descriptions.
 
-    - Replaces ``:ref:`to some section``` with "the docs" and links in the docs with a search link
-    - Replaces ``:ref:`section A <anchor>``` with "section A", also adding the search link for "anchor"
+    OpenAPI descriptions are rendered as Markdown by SwaggerUI, and converted
+    from Markdown to RST by sphinxcontrib-openapi (via sphinx-mdinclude) when
+    building the docs. They must therefore not contain HTML: since mistune 3.4,
+    sphinx-mdinclude mangles inline HTML into RST with unbalanced backquotes,
+    which fails the docs build. Single backquotes already are Markdown code
+    spans and pass through untouched.
+
+    - Replaces ``:ref:`to some section``` with a Markdown link to the docs search
+    - Replaces ``:ref:`section A <anchor>``` with a Markdown link labelled "section A"
     - Removes any RST footnote references like ``[#]_`` or ``[1]_`` or ``[label]_``
-    - Converts external hyperlinks like ```text <url>`_`` to HTML anchors:
+    - Converts external hyperlinks like ```text <url>`_`` to Markdown links:
 
       >>> rst_to_openapi("see `the S2 standard <https://docs.s2standard.org>`_ for details")
-      'see <a href="https://docs.s2standard.org" target="_blank" rel="noopener noreferrer">the S2 standard</a> for details'
+      'see [the S2 standard](https://docs.s2standard.org) for details'
 
-    - Replaces ``:abbr:`X (Y)``` with ``<abbr title="Y">X</abbr>``
-    - Converts ``:math:`base^{exp}``` into HTML sup/sub notation for OpenAPI
-    - Converts inline code, in double backquotes, to ``<code>``
-    - Converts ``**bold**`` to ``<strong>``
-    - Converts ``*italic*`` to ``<em>``
+    - Replaces ``:abbr:`X (Y)``` with "X (Y)", keeping the expansion visible
+    - Converts ``:math:`base^{exp}``` to "base^(exp)" plain text
+    - Converts inline code, in double backquotes, to single-backquote code spans
+    - Leaves ``**bold**`` and ``*italic*`` untouched, as they already are Markdown
     - Converts ``:ref:`strings <with cross-references>``` to just strings
     """
 
-    # Replace cross-references with a mention of the docs
+    # Replace cross-references with a Markdown link to the docs search
     def ref_repl(match):
         content = match.group(1)
 
@@ -38,65 +44,38 @@ def rst_to_openapi(text: str) -> str:
             search_term = title
             link_text = "the docs"
         url = DOCS_SEARCH_PATH + quote_plus(search_term)
-        return (
-            f'<a href="{url}" target="_blank" rel="noopener noreferrer">{link_text}</a>'
-        )
+        return f"[{link_text}]({url})"
 
     text = re.sub(r":ref:`([^`]+)`", ref_repl, text)
 
     # Remove footnote references
     text = re.sub(r"\s*\[[^\]]+?\]_", "", text)
 
-    # Convert external hyperlinks `text <url>`_ to HTML anchors
+    # Convert external hyperlinks `text <url>`_ to Markdown links
     text = re.sub(
-        r"(?<!`)`([^`<]+?)\s*<(https?://[^>\s\"']+)>`__?",
-        r'<a href="\2" target="_blank" rel="noopener noreferrer">\1</a>',
+        r"(?<!`)`([^`<]+?)\s*<(https?://[^>\s\\\"']+)>`__?",
+        r"[\1](\2)",
         text,
     )
 
-    # Handle abbreviations
-    def abbr_repl(match):
-        content = match.group(1)
-        if "(" in content and content.endswith(")"):
-            abbr, title = content.split("(", 1)
-            title = title[:-1]
-            return f'<abbr title="{title.strip()}">{abbr.strip()}</abbr>'
-        else:
-            return content
+    # Handle abbreviations: Markdown has no abbr, so keep the expansion visible
+    text = re.sub(r":abbr:`([^`]+)`", r"\1", text)
 
-    text = re.sub(r":abbr:`([^`]+)`", abbr_repl, text)
-
-    # Handle math superscript
+    # Handle math superscript: Markdown has no sup, so write powers as base^(exp)
     def math_repl(match):
         expr = match.group(1)
-
-        # Replace ALL occurrences of base^{exp}
-        def sup_repl(power_match):
-            base = power_match.group(1)
-            exp = power_match.group(2)
-            return f"{base}<sup>{exp}</sup>"
 
         # Pattern: base^{exp}, where base may include parentheses
         power_pattern = r"([A-Za-z0-9().+\-*/\s]+?)\s*\^\s*\{([^}]+)\}"
 
-        converted = re.sub(power_pattern, sup_repl, expr)
-
-        return converted
+        return re.sub(power_pattern, r"\1^(\2)", expr)
 
     text = re.sub(r":math:`([^`]+)`", math_repl, text)
 
-    # Handle code snippets
-    text = re.sub(r"``(.*?)``", r"<code>\1</code>", text)
+    # Handle code snippets: double backquotes become Markdown code spans
+    text = re.sub(r"``(.*?)``", r"`\1`", text)
 
-    # Handle boldface
-    text = re.sub(r"\*\*(.*?)\*\*", r"<strong>\1</strong>", text)
-
-    # Handle italics
-    text = re.sub(
-        r"(?<!\*)\*(?![\s*])(.+?)(?<![\s*])\*(?!\*)",
-        r"<em>\1</em>",
-        text,
-    )
+    # Boldface and italics already are Markdown, so leave **bold** and *italic* as they are.
 
     # Handle cross-references
     def ref_repl(match):

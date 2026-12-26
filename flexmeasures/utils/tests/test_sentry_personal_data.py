@@ -23,12 +23,27 @@ def sentry_options(app, monkeypatch):
     return options
 
 
+def sends_personal_data(options: dict) -> bool:
+    """Whether the options passed to sentry_sdk.init let the installed sentry-sdk send personal data.
+
+    sentry-sdk 2 takes ``send_default_pii``; sentry-sdk 3 replaced it with ``data_collection``,
+    whose defaults collect user info and cookies, so FlexMeasures switches those off.
+    """
+    if "send_default_pii" in sentry_sdk.consts.DEFAULT_OPTIONS:
+        return options["send_default_pii"]
+    assert "send_default_pii" not in options  # sentry-sdk 3 would refuse to start
+    return options.get("data_collection") != {
+        "user_info": False,
+        "cookies": {"mode": "off"},
+    }
+
+
 def test_sentry_gets_no_personal_data_by_default(
     app, db, setup_roles_users, monkeypatch, sentry_options
 ):
     monkeypatch.setitem(app.config, "FLEXMEASURES_SENTRY_CONFIG", {})
     init_sentry(app)
-    assert sentry_options["send_default_pii"] is False
+    assert sends_personal_data(sentry_options) is False
 
     user = find_user_by_email("test_prosumer_user@seita.nl")
     with app.test_request_context("/"):
@@ -45,7 +60,7 @@ def test_host_can_opt_in_to_personal_data(app, monkeypatch, sentry_options):
         {"send_default_pii": True, "traces_sample_rate": 0.1},
     )
     init_sentry(app)
-    assert sentry_options["send_default_pii"] is True
+    assert sends_personal_data(sentry_options) is True
     assert sentry_options["traces_sample_rate"] == 0.1
 
 
