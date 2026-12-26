@@ -255,11 +255,15 @@ def test_upload_sensor_data_with_prior(
 
 
 @pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+@pytest.mark.parametrize(
+    "written_in", ["UTC", "local time with UTC offset", "local time"]
+)
 def test_upload_sensor_data_through_repeated_hour(
     client,
     setup_api_fresh_test_data,
     requesting_user,
     db,
+    written_in: str,
 ):
     """A file covering the night the clocks go back can be uploaded to a sensor in a region's timezone."""
     sensor = setup_api_fresh_test_data["some gas sensor"]
@@ -267,9 +271,14 @@ def test_upload_sensor_data_through_repeated_hour(
     db.session.commit()
     event_starts = pd.date_range("2026-10-24T23:00Z", "2026-10-25T03:00Z", freq="10min")
     # The file's times are a few seconds off, so they are floored
+    written_starts = event_starts + pd.Timedelta(seconds=5)
+    if written_in != "UTC":
+        written_starts = written_starts.tz_convert(sensor.timezone)
+    if written_in == "local time":
+        written_starts = written_starts.tz_localize(None)
     rows = [
-        f"{(event_start + pd.Timedelta(seconds=5)).isoformat()},{i}"
-        for i, event_start in enumerate(event_starts)
+        f"{written_start.isoformat()},{i}"
+        for i, written_start in enumerate(written_starts)
     ]
     csv_content = "\n".join(["event_start,event_value", *rows])
 
