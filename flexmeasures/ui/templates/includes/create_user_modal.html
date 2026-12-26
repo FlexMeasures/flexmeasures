@@ -58,7 +58,7 @@
           $("#createUserModal").modal("hide");
           $("#createUserForm")[0].reset();
           $("#usersTable").DataTable().ajax.reload();
-          showToast(`User <i class='fw-bold'>${escapeHtml(username)}</i> created.`, "success");
+          showToast(`User <i class='fw-bold'>${escapeHtml(username)}</i> created.`, "success", { html: true });
         },
         error: function (xhr) {
           let message = "Something went wrong.";

@@ -915,7 +915,7 @@
             var offsetDifference = getOffsetBetweenTimezonesForDate(new Date(), data.timezone, jstz.determine().name());
             if (offsetDifference != 0) {
                 var offsetNotice = (offsetDifference > 0) ? 'which is currently ahead by ' + offsetDifference + ' minutes' : 'which is currently behind by ' + offsetDifference + ' minutes';
-                showToast('Please note that the sensor data you are viewing is located in a different timezone (' + offsetNotice + ').<br/>To view the data from a local perspective, set your locale timezone to ' + data.timezone + '.');
+                showToast('Please note that the sensor data you are viewing is located in a different timezone (' + offsetNotice + '). To view the data from a local perspective, set your locale timezone to ' + data.timezone + '.');
             }
             {% if active_page == "assets" %}
             var timerangeVar = 'timerange_of_sensors_to_show';

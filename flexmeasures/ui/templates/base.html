@@ -172,7 +172,8 @@
                 pendingToast = null;
             }
             if (pendingToast) {
-                showToast(pendingToast, "info", { delay: 20000 });
+                // This may hold links, and what it names was escaped on the server.
+                showToast(pendingToast, "info", { delay: 20000, html: true });
             }
         });
     </script>
@@ -180,7 +181,7 @@
     {% if deleted_sensor_references_toast %}
     <script>
         document.addEventListener("DOMContentLoaded", function() {
-            showToast({{ deleted_sensor_references_toast | tojson }}, "info", { delay: 15000 });
+            showToast({{ deleted_sensor_references_toast | tojson }}, "info", { delay: 15000, html: true });
         });
     </script>
     {% endif %}
