@@ -547,6 +547,30 @@ Storage gets no value if energy is free after the schedule, or if nothing limits
 The costs of the schedule list the value that the storages lost during the schedule as ``loss of stock value``, which is negative if they gained value.
 This can far exceed what the energy cost: energy that is needed right after the schedule, and that cannot be charged in time after it, counts at up to ten times the highest energy price.
 
+The API returns the values themselves with the schedule (see ``GET /api/v3_0/sensors/<id>/schedules/<uuid>``), in the ``stock-values`` of the ``scheduler_info``.
+For each storage that got a value, they say what a kWh is worth in each range of fill levels:
+
+.. code-block:: json
+
+   {
+       "scheduler_info": {
+           "scheduler": "StorageScheduler",
+           "stock-values": [
+               {
+                   "asset": 42,
+                   "state-of-charge": {"sensor": 9},
+                   "values": [
+                       {"from": "0 kWh", "to": "4 kWh", "value": "0.297 EUR/kWh"},
+                       {"from": "4 kWh", "to": "10 kWh", "value": "0.099 EUR/kWh"}
+                   ]
+               }
+           ]
+       }
+   }
+
+The first range starts at the lowest fill level, and the last one ends at the highest fill level, that the storage can reach by the end of the schedule.
+The ``asset`` is that of the (first) device using the storage, and ``state-of-charge`` is ``null`` for a storage without a sensor for it.
+
 
 Reaction rules
 ^^^^^^^^^^^^^^

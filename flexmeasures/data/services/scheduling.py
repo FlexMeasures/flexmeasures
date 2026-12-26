@@ -1407,6 +1407,11 @@ def make_schedule(  # noqa: C901
             rq_job.meta["scheduler_info"]["commodity_costs"] = result["data"]
             rq_job.save_meta()
             continue
+        if result.get("name") == "stock_values":
+            if rq_job:
+                rq_job.meta["scheduler_info"]["stock-values"] = result["data"]
+                rq_job.save_meta()
+            continue
         if result.get("name") == "reaction_rule":
             # Reaction rules are not stored as sensor data;
             # they are kept in the job meta, so the schedule-serving API can include them in its response.
