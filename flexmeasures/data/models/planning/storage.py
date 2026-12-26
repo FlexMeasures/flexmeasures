@@ -202,6 +202,10 @@ class MetaStorageScheduler(Scheduler):
     #: where ``m_uncontrolled`` is the measured uncontrolled power at the connection, see :ref:`reaction_rules`.
     include_reaction: bool = False
 
+    #: What a kWh is worth at the end of the schedule, per stock, as reported with the schedule (see ``_describe_stock_value``).
+    #: Empty if no stock was given a value.
+    stock_values: list[dict] | tuple = ()
+
     COLUMNS = [
         "equals",
         "max",
@@ -2025,6 +2029,7 @@ class MetaStorageScheduler(Scheduler):
         :param soc_at_start:  per device, the starting stock in MWh (set for the first device of each stock only).
         :param energy_prices: per commodity with energy prices, the consumption price and the production price, as given in the flex-context.
         """
+        self.stock_values = []
         clock = TypicalClock(end, pd.Timedelta(resolution))
         after = (end, end + clock.number_of_steps * clock.step)
         currency = self.flex_context["shared_currency_unit"]
@@ -2158,6 +2163,10 @@ class MetaStorageScheduler(Scheduler):
                 "Could not determine what the energy left in storage at the end of the schedule is worth, so the schedule gives it no value."
             )
             return []
+        self.stock_values = [
+            self._describe_stock_value(stock_key, d0, *values[stock_key])
+            for stock_key, d0 in changeable.items()
+        ]
         index = initialize_index(start, end, resolution)
         return [
             commitment
@@ -2166,6 +2175,42 @@ class MetaStorageScheduler(Scheduler):
                 stock_key, d0, soc_at_start[d0], *values[stock_key], index=index
             )
         ]
+
+    def _describe_stock_value(
+        self, stock_key: int, d0: int, breakpoints: np.ndarray, values: np.ndarray
+    ) -> dict:
+        """What the energy left in a stock is worth per kWh, for each range of fill levels, as reported with the schedule.
+
+        :param stock_key:   The key of the stock.
+        :param d0:          The first device of the stock.
+        :param breakpoints: The fill levels between which each value applies, in MWh.
+        :param values:      The value of each range, per MWh.
+        """
+        currency = self.flex_context["shared_currency_unit"]
+        asset = self.device_inventory.devices[d0].asset
+        # Synthetic keys, of stocks without a state-of-charge sensor, are negative.
+        sensor_id = stock_key if stock_key >= 0 else None
+        # Neighbouring ranges of the same value count as one.
+        ranges: list[list[float]] = []
+        for low, high, value in zip(breakpoints, breakpoints[1:], values):
+            low, high = (round(float(level) * 1000, 6) for level in (low, high))
+            value = round(float(value) / 1000, 6)
+            if ranges and ranges[-1][2] == value:
+                ranges[-1][1] = high
+            else:
+                ranges.append([low, high, value])
+        return {
+            "asset": asset.id if asset is not None else None,
+            "state-of-charge": {"sensor": sensor_id} if sensor_id is not None else None,
+            "values": [
+                {
+                    "from": f"{low:.10g} kWh",
+                    "to": f"{high:.10g} kWh",
+                    "value": f"{value:.10g} {currency}/kWh",
+                }
+                for low, high, value in ranges
+            ],
+        }
 
     def _resolve_commitment_scope(
         self, scoped_sensors, scoped_group
@@ -7886,6 +7931,11 @@ class StorageScheduler(MetaStorageScheduler):
                     "unit": self.flex_context["shared_currency_unit"],
                 },
             ]
+            stock_values = (
+                [{"name": "stock_values", "data": self.stock_values}]
+                if self.stock_values
+                else []
+            )
             commodity_costs = (
                 [
                     {
@@ -7959,6 +8009,7 @@ class StorageScheduler(MetaStorageScheduler):
                     storage_schedules
                     + commitment_costs
                     + commodity_costs
+                    + stock_values
                     + soc_schedules
                     + consumption_production_schedules
                     + scheduling_result

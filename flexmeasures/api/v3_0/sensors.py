@@ -14,7 +14,7 @@ from flexmeasures.data.services.sensors import (
     serialize_sensor_status_data,
 )
 
-from werkzeug.exceptions import Unauthorized
+from werkzeug.exceptions import Forbidden, Unauthorized
 from flask import current_app, url_for, request
 from flask_classful import FlaskView, route
 from flask_json import as_json
@@ -138,6 +138,31 @@ sensors_schema = SensorSchema(many=True)
 sensor_schema = SensorSchema()
 partial_sensor_schema = SensorSchema(partial=True, exclude=["generic_asset_id"])
 annotation_schema = AnnotationSchema()
+
+
+def _may_read_stock(stock: dict) -> bool:
+    """Whether the user making the request may read the storage that an entry of ``stock-values`` is about.
+
+    The devices of a site can belong to other organisations than the site itself.
+
+    :param stock: An entry of ``stock-values`` in the scheduler info, with its ``asset`` and its ``state-of-charge`` sensor, if any.
+    """
+    references = [
+        (GenericAsset, stock["asset"]),
+        (Sensor, (stock["state-of-charge"] or {}).get("sensor")),
+    ]
+    for model, id_ in references:
+        if id_ is None:
+            continue
+        asset_or_sensor = db.session.get(model, id_)
+        if asset_or_sensor is None:
+            # Since deleted, so there is no telling whose it was.
+            return False
+        try:
+            check_access(asset_or_sensor, "read")
+        except (Forbidden, Unauthorized):
+            return False
+    return True
 
 
 def _build_reaction_response(  # noqa: C901
@@ -1882,7 +1907,14 @@ class SensorAPI(FlaskView):
                 )
                 return unrecognized_event(job.meta["fallback_job_id"], "fallback-job")
 
-        scheduler_info = job.meta.get("scheduler_info", dict(scheduler=""))
+        scheduler_info = dict(job.meta.get("scheduler_info", dict(scheduler="")))
+        stock_values = [
+            stock
+            for stock in scheduler_info.pop("stock-values", [])
+            if _may_read_stock(stock)
+        ]
+        if stock_values:
+            scheduler_info["stock-values"] = stock_values
         # A job that never ran, such as one failed because a job earlier in its chain failed, used no scheduler to name
         scheduler_info_msg = (
             f"{scheduler_info['scheduler']} was used."
