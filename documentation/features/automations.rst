@@ -566,13 +566,24 @@ As a host, you can have FlexMeasures email you a digest of the automation runs t
 
     0 * * * * flexmeasures monitor automations
 
-A run is reported when its execution failed, when it has been executing for longer than six hours, or when its dispatch failed and will not be attempted again.
+A run is reported when its execution failed, when it has been executing for longer than six hours, when its jobs were queued more than 30 minutes ago and no worker started any of them,
+or when its dispatch failed and will not be attempted again.
 A forecast run therefore counts once its five dispatch attempts are used up, and a run of any other type after its first failed attempt.
 The six hours are set by :ref:`monitor_automations_stuck_after`, and ``--stuck-after-minutes`` overrides that setting.
+The 30 minutes are set by :ref:`monitor_automations_not_started_after`, and ``--not-started-after-minutes`` overrides that setting.
+For such a run, the digest names the queues its jobs wait in, such as ``forecasting``, so that you know which workers to look at:
+most likely none is running, or none listens to that queue.
+
+The digest also lists, under "Runs not dispatched", each active automation with a run that has been due for more than 15 minutes, which no runner dispatched.
+That most likely means that ``flexmeasures jobs run-automations`` is not running, while it should run every minute, for instance from cron.
+The 15 minutes are set by :ref:`monitor_automations_not_dispatched_after`, and ``--not-dispatched-after-minutes`` overrides that setting.
+An automation is reported once per outage, rather than once per missed run: it is reported again only after a runner dispatched one of its runs (or skipped it, see ``--max-catchup``), and then missed another.
+Once the runner is back, it catches up as usual (see :ref:`automation_cursor`).
+These checks run where the monitor runs, so a host that is down altogether goes unnoticed by them.
 
 Each run is reported once, so if one monitoring run is missed, the next one still reports what failed in the meantime.
 Repeated failures of an automation are collapsed into one entry, saying how often it failed, when it first and last did, and with which error.
-No email is sent when nothing failed.
+No email is sent when nothing failed and every run was dispatched.
 
 Every automation is monitored, unless it opts out, for instance an experiment whose failures nobody needs to hear about.
 Untick *Monitored* on the Automations page, create it with ``flexmeasures add automation --unmonitored``, switch it with ``flexmeasures edit automation --monitored/--unmonitored``, or send ``"monitored": false`` to the API.

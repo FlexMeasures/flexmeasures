@@ -69,6 +69,7 @@ def prunable_automation_runs_criterion(
     ttl_setting: dict[str, timedelta | None] | timedelta | None,
     stuck_after: timedelta,
     now: datetime,
+    not_started_after: timedelta,
 ):
     """Return the criterion for a run whose record may be deleted.
 
@@ -76,7 +77,8 @@ def prunable_automation_runs_criterion(
 
     - a run that a runner holds a live claim on, as it is being dispatched;
     - the latest run of its automation, so that every automation that ever ran still shows how it last went;
-    - a failure of a monitored automation that `flexmeasures monitor automations` did not report yet.
+    - a failure of a monitored automation that `flexmeasures monitor automations` did not report yet,
+      including a run whose jobs no worker started.
 
     A run that never finished, because the worker running its job died for instance, is deleted once it expired, too:
     by then nothing will finish it any more.
@@ -97,7 +99,7 @@ def prunable_automation_runs_criterion(
         not_(
             and_(
                 AutomationRun.automation.has(Automation.monitored.is_(True)),
-                unalerted_failure_criterion(stuck_after, now),
+                unalerted_failure_criterion(stuck_after, now, not_started_after),
             )
         ),
     )
@@ -107,6 +109,7 @@ def prune_automation_runs(
     now: datetime | None = None,
     ttl_setting: dict[str, timedelta | None] | timedelta | None | object = FROM_CONFIG,
     stuck_after: timedelta | None = None,
+    not_started_after: timedelta | None = None,
     batch_size: int = 1000,
     time_budget: timedelta = timedelta(seconds=30),
 ) -> int:
@@ -117,9 +120,10 @@ def prune_automation_runs(
 
     :param now:         The moment to judge by, which defaults to the server's current time.
     :param ttl_setting: FLEXMEASURES_AUTOMATION_DBLOGS_TTL (read from the app config if not given), where None keeps all runs.
-    :param stuck_after: FLEXMEASURES_MONITOR_AUTOMATIONS_STUCK_AFTER (read from the app config if not given).
-    :param batch_size:  How many runs to delete per transaction.
-    :param time_budget: How long to keep starting new batches.
+    :param stuck_after:         FLEXMEASURES_MONITOR_AUTOMATIONS_STUCK_AFTER (read from the app config if not given).
+    :param not_started_after:   FLEXMEASURES_MONITOR_AUTOMATIONS_NOT_STARTED_AFTER (read from the app config if not given).
+    :param batch_size:          How many runs to delete per transaction.
+    :param time_budget:         How long to keep starting new batches.
     """
     if now is None:
         now = server_now()
@@ -128,7 +132,13 @@ def prune_automation_runs(
         ttl_setting = current_app.config.get("FLEXMEASURES_AUTOMATION_DBLOGS_TTL")
     if stuck_after is None:
         stuck_after = current_app.config["FLEXMEASURES_MONITOR_AUTOMATIONS_STUCK_AFTER"]
-    criterion = prunable_automation_runs_criterion(ttl_setting, stuck_after, now)
+    if not_started_after is None:
+        not_started_after = current_app.config[
+            "FLEXMEASURES_MONITOR_AUTOMATIONS_NOT_STARTED_AFTER"
+        ]
+    criterion = prunable_automation_runs_criterion(
+        ttl_setting, stuck_after, now, not_started_after
+    )
     deadline = time.monotonic() + time_budget.total_seconds()
     n_deleted = 0
     while True:

@@ -1075,6 +1075,29 @@ Its ``--stuck-after-minutes`` option overrides this setting.
 
 Default: ``timedelta(hours=6)``
 
+.. _monitor_automations_not_started_after:
+
+FLEXMEASURES_MONITOR_AUTOMATIONS_NOT_STARTED_AFTER
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+How long the jobs of an automation run may wait in their queues before ``flexmeasures monitor automations`` reports that no worker started any of them,
+for instance because no worker is running, or none listens to the queue the jobs went to. The digest names those queues.
+Its ``--not-started-after-minutes`` option overrides this setting.
+
+Default: ``timedelta(minutes=30)``
+
+.. _monitor_automations_not_dispatched_after:
+
+FLEXMEASURES_MONITOR_AUTOMATIONS_NOT_DISPATCHED_AFTER
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+How long a run of an active automation may be due before ``flexmeasures monitor automations`` reports that it was not dispatched,
+which most likely means that ``flexmeasures jobs run-automations`` is not running (it should run every minute, for instance from cron).
+Each automation is reported once per outage, that is, until a runner dispatches one of its runs again.
+Its ``--not-dispatched-after-minutes`` option overrides this setting.
+
+Default: ``timedelta(minutes=15)``
+
 .. _base_url:
 
 FLEXMEASURES_BASE_URL
@@ -1210,7 +1233,8 @@ FLEXMEASURES_AUTOMATION_DBLOGS_TTL
 How long to keep the records of automation runs (with their attempts and jobs) in the database, per automation type.
 Once an hour, ``flexmeasures jobs run-automations`` deletes the runs that were scheduled longer ago, so that these tables stop growing.
 It keeps the latest run of each automation, any run that is still being dispatched,
-and any failed or stuck run of a monitored automation that ``flexmeasures monitor automations`` has not reported yet.
+and any failed or stuck run of a monitored automation that ``flexmeasures monitor automations`` has not reported yet,
+including a run whose jobs no worker started.
 A run that never finished is deleted once it is older than this, as by then nothing will finish it.
 
 The setting maps automation types to how long their runs are kept, or the queue their jobs go to, so that ``"ingestion"`` also holds for automation types added by plugins that import data.
