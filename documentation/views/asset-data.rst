@@ -322,7 +322,7 @@ A connector may also find devices by itself, such as a charger which connects to
 Such a device is listed under **Waiting for approval**, with what it says about itself, and FlexMeasures records nothing for it yet.
 **Approve** adds an asset for it (with the name you give it) under this asset, or under an asset below it which you pick, after which the connector starts to record its data.
 **Reject** keeps it from getting an asset; you can still approve it later.
-With **Add devices without asking**, the devices which the connector finds from then on get an asset right away.
+With **Add devices without asking**, the devices which the connector announces from then on get an asset right away. That includes a device which waits already, once the connector announces it again, but not one which you rejected.
 Devices which you pair with a code need no approval.
 If you replace a connector, a device which had an asset before gets the same asset back when you approve it, once you removed the earlier connector.
 

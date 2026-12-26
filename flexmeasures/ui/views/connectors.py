@@ -233,6 +233,22 @@ def _announced_device_or_404(
     return device
 
 
+def _picked_parent(registration: ConnectorRegistration) -> GenericAsset | None:
+    """The asset which the user picked to add a device under, or None if the page gave no choice.
+
+    :raises DeviceNotApproved: When the device cannot go there, such as when that asset was deleted since the page was opened.
+    """
+    parent_id = request.form.get("parent_asset_id")
+    if not parent_id:
+        return None
+    for parent in announced_devices.possible_parents(registration):
+        if str(parent.id) == parent_id:
+            return parent
+    raise announced_devices.DeviceNotApproved(
+        "The device cannot go under the asset you picked, or that asset was deleted. Pick another one."
+    )
+
+
 def _client(connector: ConnectorConfig) -> ConnectorAdminClient:
     if connector.registration_id is not None:
         return CheckInAdminClient(connector)
@@ -608,14 +624,11 @@ class ConnectorUI(FlaskView):
         registration = _registration_or_404(slug)
         device = _announced_device_or_404(registration, device_id)
         connector = _registration_config(registration)
-        parent_id = request.form.get("parent_asset_id", type=int)
+        name = (request.form.get("name") or "").strip() or None
         try:
+            parent = _picked_parent(registration)
             asset = announced_devices.approve_device(
-                device,
-                name=(request.form.get("name") or "").strip() or None,
-                parent_asset=(
-                    db.session.get(GenericAsset, parent_id) if parent_id else None
-                ),
+                device, name=name, parent_asset=parent
             )
         except announced_devices.DeviceNotApproved as exc:
             db.session.rollback()
@@ -623,10 +636,10 @@ class ConnectorUI(FlaskView):
                 connector, announced_device_errors={int(device_id): str(exc)}
             )
         db.session.commit()
-        flash(
-            f"Device {asset.name} is approved. The connector hears so when it next checks in.",
-            "success",
-        )
+        message = f"Device {asset.name} is approved. The connector hears so when it next checks in."
+        if (name and asset.name != name) or (parent and asset.parent_asset != parent):
+            message += f" It got back the asset which it had with an earlier connector: {asset.name}, under {asset.parent_asset.name}."
+        flash(message, "success")
         return _back_to_page(connector)
 
     @route("/<slug>/announced-devices/<device_id>/reject", methods=["POST"])

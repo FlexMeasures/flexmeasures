@@ -41,7 +41,7 @@ class DurationField(MarshmallowClickMixin, fields.Str):
         """
         try:
             duration_value = isodate.parse_duration(value)
-        except ISO8601Error as iso_err:
+        except (ISO8601Error, OverflowError) as iso_err:
             raise DurationValidationError(
                 f"Cannot parse {value} as ISO8601 duration: {iso_err}"
             )

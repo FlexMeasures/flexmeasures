@@ -13,7 +13,10 @@ from flexmeasures.data.models.audit_log import AssetAuditLog
 from flexmeasures.data.models.connector_registrations import ConnectorRegistration
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.services import connector_pairing
-from flexmeasures.data.services.announced_devices import announce_devices
+from flexmeasures.data.services.announced_devices import (
+    announce_devices,
+    approve_device,
+)
 from flexmeasures.ui.tests.test_connector_views import asset_url, post_form
 from flexmeasures.ui.tests.utils import login, logout
 from flexmeasures.utils import connector_check_in
@@ -485,6 +488,47 @@ def test_organisation_admins_approve_and_reject_announced_devices(
     ).first()
     assert event.event.startswith("Rejected ocpp device 'CP002'")
     assert event.active_user_name
+
+
+@pytest.mark.parametrize("parent_id", ["9" * 5, "9" * 12, "garage"])
+def test_a_device_does_not_go_elsewhere_when_the_picked_asset_is_gone(
+    client, home, announced, as_prosumer_account_admin, parent_id
+):
+    registration, (device, _) = announced
+    page = post_form(
+        client,
+        f"/connectors/{registration.slug}/announced-devices/{device.id}/approve",
+        data={"name": "Garage 1", "parent_asset_id": parent_id},
+    )
+    assert "Pick another one" in page.get_data(as_text=True)
+    assert device.status == "pending"
+
+
+def test_the_page_says_so_when_a_device_gets_an_earlier_asset_back(
+    client, home, announced, as_prosumer_account_admin
+):
+    registration, (device, _) = announced
+    asset = approve_device(device, name="Driveway")
+    registration.status = "revoked"
+    replacement, _ = connector_pairing.create_registration("New CEM", home)
+    [again] = announce_devices(
+        replacement,
+        [
+            {
+                "protocol": device.protocol,
+                "identifier": device.identifier,
+                "details": {},
+                "template": device.template,
+            }
+        ],
+    )
+    db.session.commit()
+    url = f"/connectors/{replacement.slug}/announced-devices/{again.id}/approve?origin=asset"
+    assert post_form(client, url, data={"name": "Front"}).status_code == 302
+    page = client.get(asset_url(home)).get_data(as_text=True)
+    assert again.asset == asset
+    assert f"earlier connector: Driveway, under {home.name}" in page
+    connector_pairing.revoke(replacement)
 
 
 def test_organisation_admins_let_a_connector_add_devices_without_asking(

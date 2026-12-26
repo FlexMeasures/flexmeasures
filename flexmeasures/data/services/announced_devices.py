@@ -162,7 +162,7 @@ def approve_device(
     :param automatically:      Whether nobody was asked, for the audit log.
     :raises DeviceNotApproved: When the device has an asset already, or cannot get one.
     """
-    db.session.refresh(device, with_for_update=True)
+    _lock(device)
     registration = device.registration
     if device.current_status == "approved":
         raise DeviceNotApproved("This device is approved already.")
@@ -204,7 +204,7 @@ def reject_device(device: AnnouncedDevice) -> None:
 
     :raises DeviceNotApproved: When the device has an asset already.
     """
-    db.session.refresh(device, with_for_update=True)
+    _lock(device)
     if device.current_status == "approved":
         raise DeviceNotApproved("This device is approved already.")
     device.status = "rejected"
@@ -215,6 +215,17 @@ def reject_device(device: AnnouncedDevice) -> None:
             f"Rejected {device.protocol} device '{device.identifier}' of connector '{device.registration.name}'",
         )
     db.session.flush()
+
+
+def _lock(device: AnnouncedDevice) -> None:
+    """Have others wait who want to change this device: its connector first and then the device, as in announce_devices, so that the two do not end up waiting for each other."""
+    # Only lock the connector, as refreshing it would also have its assets looked up again for each device.
+    db.session.execute(
+        select(ConnectorRegistration.id)
+        .filter_by(id=device.registration_id)
+        .with_for_update()
+    )
+    db.session.refresh(device, with_for_update=True)
 
 
 def _decided(device: AnnouncedDevice) -> None:

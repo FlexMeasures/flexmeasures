@@ -12,6 +12,7 @@ from sqlalchemy import select
 
 from flexmeasures.data import db
 from flexmeasures.data.models.generic_assets import GenericAssetType
+from flexmeasures.data.schemas.scheduling.storage import DBStorageFlexModelSchema
 from flexmeasures.data.schemas.times import DurationField
 from flexmeasures.utils.unit_utils import is_valid_unit
 
@@ -61,7 +62,7 @@ class SensorTemplateSchema(Schema):
     """One sensor to create on the asset of an approved device."""
 
     name = TextField(required=True, validate=validate.Length(min=1, max=120))
-    unit = TextField(required=True)
+    unit = TextField(required=True, validate=validate.Length(max=80))
     event_resolution = DurationField(required=True, data_key="event-resolution")
     timezone = fields.Str(required=False, validate=validate.OneOf(pytz.all_timezones))
     attributes = DetailsField(load_default=dict)
@@ -116,6 +117,10 @@ class DeviceTemplateSchema(Schema):
             raise ValidationError(
                 "Refer to no sensors here. Once the device is approved, set those on its asset."
             )
+        # As when somebody edits the flex-model of an asset.
+        errors = DBStorageFlexModelSchema().validate(flex_model)
+        if errors:
+            raise ValidationError(errors)
 
     @validates("sensors")
     def validate_sensors(self, sensors: list[dict], **kwargs):

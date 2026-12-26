@@ -355,6 +355,28 @@ def test_a_device_of_a_connector_whose_asset_is_gone_cannot_be_approved(connecto
         ),
         (
             charger(
+                sensors=[
+                    {"name": "p", "unit": "kW", "event-resolution": "P1000000000D"}
+                ]
+            ),
+            "Cannot parse",
+        ),
+        (
+            charger(
+                sensors=[
+                    {
+                        "name": "p",
+                        "unit": "*".join(["kW"] + ["h/h"] * 20),
+                        "event-resolution": "PT15M",
+                    }
+                ]
+            ),
+            "Longer than maximum length 80",
+        ),
+        (charger(**{"flex-model": {"soc-max": "11 kW"}}), "Cannot convert"),
+        (charger(**{"flex-model": {"max-powr": "11 kW"}}), "Unknown field"),
+        (
+            charger(
                 sensors=[{"name": "p", "unit": "kW", "event-resolution": "PT15M"}] * 2
             ),
             "name of its own",
@@ -406,6 +428,30 @@ def test_only_a_connector_which_was_not_removed_may_announce_devices(connector):
     refused = stub.announce(charger())
     assert refused.status_code == 401
     assert refused.json()["error"] == "revoked"
+
+
+@pytest.mark.parametrize("decide", [approve_device, reject_device])
+def test_a_decision_waits_for_an_announcement_before_it_locks_the_device(
+    connector, decide
+):
+    """As both change the connector and its device, and would otherwise end up waiting for each other."""
+    registration_id, stub = connector
+    stub.announce(charger())
+    device = the_device()
+    locked = []
+
+    def note_lock(conn, cursor, statement, *args):
+        if "FOR UPDATE" in statement:
+            locked.append(
+                "device" if "FROM announced_device" in statement else "connector"
+            )
+
+    db.event.listen(db.engine, "before_cursor_execute", note_lock)
+    try:
+        decide(device)
+    finally:
+        db.event.remove(db.engine, "before_cursor_execute", note_lock)
+    assert locked == ["connector", "device"]
 
 
 def test_an_asset_type_which_was_removed_keeps_a_device_waiting(connector):
