@@ -54,6 +54,7 @@ from flexmeasures.data.schemas.utils import (
 from flexmeasures.data.services.data_sources import get_or_create_source
 from flexmeasures.utils.time_utils import (
     floor_to_event_start,
+    floor_to_resolution,
     get_timezone,
     to_scheduling_resolution,
 )
@@ -1205,7 +1206,7 @@ def floor_bdf_event_starts(
             )
         )
     else:
-        floored_event_starts = event_starts.floor(event_resolution)
+        floored_event_starts = floor_to_resolution(event_starts, event_resolution)
 
     new_index = pd.MultiIndex.from_arrays(
         [
