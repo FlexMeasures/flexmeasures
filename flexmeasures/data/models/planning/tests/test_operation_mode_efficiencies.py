@@ -383,7 +383,12 @@ def test_schema_accepts_reaction_rules_for_modes_with_their_own_efficiency(app):
             {"consumption-range": ["0 kW", "1 kW"], "charging-efficiency": "90%"}
         ],
     }
-    assert StorageFlexModelSchema(start=START, sensor=None).load(flex_model)["react"]
+    loaded = StorageFlexModelSchema(start=START, sensor=None).load(flex_model)
+    assert loaded["react"] is True
+    assert "charging_efficiency" in loaded["operation_modes"][0]
+
+
+# --- storage scheduler ----------------------------------------------------------
 
 
 @pytest.fixture
@@ -516,6 +521,27 @@ def test_stored_soc_follows_the_planned_one_of_overlapping_modes(heating_site):
     np.testing.assert_allclose(soc, [0, 2.5, 5, 7.5, 10], atol=1e-4)
 
 
+def test_react_on_the_asset_goes_with_mode_efficiencies(heating_site, db):
+    """The heat pump's asset opts in to reaction rules, while the trigger gives its modes."""
+    site, sensors = heating_site
+    heat_pump = sensors["power"].generic_asset
+    heat_pump.flex_model = {"react": True}
+    db.session.commit()
+    _, _, results = _schedule(
+        site,
+        sensors,
+        {
+            "soc-at-start": "2 kWh",
+            "soc-max": "8 kWh",
+            "soc-usage": ["5.7 kW"],
+            "operation-modes": HEAT_PUMP_MODES,
+        },
+    )
+    rule = results["reaction_rule"]
+    assert rule["sensor"] == sensors["power"]
+    assert rule["data"]["curve"].notna().any()
+
+
 def test_mode_efficiency_from_a_sensor_falls_back_on_that_of_the_device(heating_site):
     """The recorded 200% holds for the first two hours, and the device's 400% afterwards."""
     site, sensors = heating_site
@@ -630,6 +656,60 @@ def test_efficiencies_at_fastest_stock_change():
     )
     np.testing.assert_allclose(charging, [7.2 / 5, 3.5, np.nan])
     np.testing.assert_allclose(discharging, [np.inf, np.inf, np.nan])
+
+
+def test_modes_that_do_not_fit_the_capacity_do_not_count_as_the_fastest():
+    """With 2 kW to spare, neither the backup (from 4.2 kW) nor discharging at full power (from 3 kW) can run, however fast they would be."""
+    index = initialize_index(START, START + 2 * RESOLUTION, RESOLUTION)
+    capacity = pd.Series([5, 2], index=index, dtype=float)
+    charging, discharging = efficiencies_at_fastest_stock_change(
+        [
+            PowerBand(-1, 1, (1.0,) * 2, (0.5,) * 2),
+            PowerBand(4.2, 4.2, (7.2 / 4.2,) * 2, (1.0,) * 2),
+            PowerBand(-5, -3, (1.0,) * 2, (0.8,) * 2),
+        ],
+        consumption_capacity=capacity,
+        production_capacity=capacity,
+    )
+    # Rates of 7.2 and 1 when charging, and of 5 / 0.8 and 1 / 0.5 when discharging
+    np.testing.assert_allclose(charging, [7.2 / 5, 1 / 2])
+    np.testing.assert_allclose(discharging, [0.8, 2 / 2])
+
+
+def test_soc_target_between_ticks_counts_only_modes_that_fit_the_capacity(heating_site):
+    """The efficient mode needs 4 kW, while only 3 kW may be consumed, so at most 1 kWh can be charged in the half hour before the target.
+
+    So 2 kWh must be there after the first hour, although the second one is cheaper.
+    """
+    prices = [
+        {
+            "start": (START + h * RESOLUTION).isoformat(),
+            "duration": "PT1H",
+            "value": f"{price} EUR/MWh",
+        }
+        for h, price in enumerate([100, 50])
+    ]
+    _, soc, _ = _schedule(
+        *heating_site,
+        {
+            "soc-at-start": "0 kWh",
+            "soc-max": "30 kWh",
+            "consumption-capacity": "3 kW",
+            "soc-minima": [
+                {
+                    "datetime": (START + 1.5 * RESOLUTION).isoformat(),
+                    "value": "3 kWh",
+                }
+            ],
+            "operation-modes": [
+                {"consumption-range": ["0 kW", "2 kW"], "charging-efficiency": "100%"},
+                {"consumption-range": ["4 kW", "5 kW"], "charging-efficiency": "300%"},
+            ],
+        },
+        n_hours=2,
+        prices=prices,
+    )
+    np.testing.assert_allclose(soc, [0, 2, 3], atol=1e-4)
 
 
 def test_room_to_move_is_worked_out_per_mode(app):

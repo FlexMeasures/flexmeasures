@@ -116,7 +116,9 @@ from flexmeasures.data.services.sensors import delete_sensor as delete_sensor_an
 from flexmeasures.data.services.sensors import sensor_contains_data
 from flexmeasures.data.services.scheduling import (
     create_scheduling_job,
+    find_sequential_subjob,
     get_data_source_for_job,
+    is_sequential_wrap_up_job,
 )
 from flexmeasures.utils.time_utils import duration_isoformat, server_now
 from flexmeasures.utils.flexmeasures_inflection import join_words_into_a_list
@@ -1854,6 +1856,18 @@ class SensorAPI(FlaskView):
             return unrecognized_event(job_id, "job")
         # The sensor in the URL is not enough: the job itself must concern something the user may read
         check_job_read_access(job)
+
+        if job.is_finished and is_sequential_wrap_up_job(job):
+            # The trigger endpoint returns the id of the job wrapping up a sequential schedule, which computes no schedule itself,
+            # so serve the schedule from the job in its chain that computed it.
+            # Until the wrap-up job finishes, its own status says how far the chain got.
+            wrap_up_job_id = job.id
+            job = find_sequential_subjob(job, sensor)
+            if job is None:
+                return unknown_schedule(
+                    f"The scheduling jobs wrapped up by job {wrap_up_job_id} are no longer available."
+                )
+            check_job_read_access(job)
 
         if (
             not current_app.config.get("FLEXMEASURES_FALLBACK_REDIRECT")

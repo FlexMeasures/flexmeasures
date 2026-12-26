@@ -194,14 +194,21 @@ def efficiencies_at_fastest_stock_change(
     the mode that moves the stock the fastest need not run at the device's capacity, nor be the most efficient one.
     The projection multiplies (or divides) the capacity by one efficiency (see :func:`_reachable_energy`),
     so this gives the efficiency that makes the outcome right.
+    A mode that needs more power than the capacity of a time step cannot run then, so it does not count there.
     """
+
+    def usable(capacity: pd.Series, least: float, most: float) -> pd.Series:
+        """The power a mode can run at, up to the capacity, or 0 where the mode does not fit within the capacity."""
+        fits = capacity >= least - 1e-9  # a tolerance for rounding in unit conversions
+        return capacity.clip(upper=most).where(fits, 0)
 
     def fastest(rates: list[pd.Series], index: pd.Index) -> pd.Series:
         return pd.concat([pd.Series(0.0, index=index), *rates], axis=1).max(axis=1)
 
     charging_rate = fastest(
         [
-            consumption_capacity.clip(upper=band.max) * np.array(band.up_efficiency)
+            usable(consumption_capacity, band.min, band.max)
+            * np.array(band.up_efficiency)
             for band in bands
             if band.max > 0
         ],
@@ -209,7 +216,8 @@ def efficiencies_at_fastest_stock_change(
     )
     discharging_rate = fastest(
         [
-            production_capacity.clip(upper=-band.min) / np.array(band.down_efficiency)
+            usable(production_capacity, -band.max, -band.min)
+            / np.array(band.down_efficiency)
             for band in bands
             if band.min < 0
         ],
