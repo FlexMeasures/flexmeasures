@@ -202,6 +202,10 @@ class MetaStorageScheduler(Scheduler):
     #: where ``m_uncontrolled`` is the measured uncontrolled power at the connection, see :ref:`reaction_rules`.
     include_reaction: bool = False
 
+    #: What a kWh is worth at the end of the schedule, per stock, as reported with the schedule (see ``_describe_stock_value``).
+    #: Empty if no stock was given a value.
+    stock_values: list[dict] | tuple = ()
+
     COLUMNS = [
         "equals",
         "max",
