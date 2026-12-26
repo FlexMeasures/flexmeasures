@@ -160,6 +160,8 @@ def test_create_simultaneous_jobs(
     # The sign-constraint coefficients are such a change: under one Mc for all commitments the EV costs can come out at €2.3125 instead,
     # which happens to match the split seen under the old per-device commitment binding of issue #2379;
     # that semantics is pinned directly by the commitment-cost assertion below, rather than by the split.
+    # The highspy 1.16 upgrade (presolve rewrite) also moved it there, with homogeneous resolutions,
+    # until the scheduler came to value the energy left in storage at the end of the schedule.
     expected_ev_costs = 2.2375
     expected_battery_costs = expected_total_cost - expected_ev_costs
     np.testing.assert_approx_equal(

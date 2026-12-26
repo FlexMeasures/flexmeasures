@@ -1,0 +1,33 @@
+<script>
+  document.addEventListener("DOMContentLoaded", function () {
+    // Ask before unpairing. The device's label comes from a data attribute, so no device text is written into this script.
+    document.querySelectorAll("form.unpair-form").forEach(function (form) {
+      form.addEventListener("submit", function (event) {
+        const label = form.dataset.deviceLabel;
+        if (!confirm("Unpair " + label + " from this connector? The device has to be paired again to be controlled, while its asset in FlexMeasures is kept.")) {
+          event.preventDefault();
+        }
+      });
+    });
+
+    // Count down to the pairing code's expiry, so nobody types a code which the connector no longer accepts.
+    const countdown = document.getElementById("pairingCountdown");
+    if (countdown && countdown.dataset.expiresAt) {
+      const expiresAt = Date.parse(countdown.dataset.expiresAt);
+      const tick = function () {
+        const seconds = Math.max(0, Math.round((expiresAt - Date.now()) / 1000));
+        if (seconds <= 0) {
+          countdown.textContent = "expired";
+          countdown.classList.add("text-danger");
+          document.getElementById("pairingCodeValue").classList.add("text-muted", "text-decoration-line-through");
+          clearInterval(timer);
+          return;
+        }
+        const minutes = Math.floor(seconds / 60);
+        countdown.textContent = minutes + ":" + String(seconds % 60).padStart(2, "0");
+      };
+      tick();
+      const timer = setInterval(tick, 1000);
+    }
+  });
+</script>

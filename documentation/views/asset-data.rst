@@ -298,3 +298,18 @@ See :ref:`automations` for how they work.
 ..    :scale: 40%
 
 |
+
+.. _view_asset_connectors:
+
+Connectors page
+---------------
+
+The connectors page shows the connector which pairs the devices of the asset, such as an S2 Connect CEM.
+The host of the server couples a connector to an asset with ``asset`` in :ref:`FLEXMEASURES_CONNECTORS <connectors-config>`.
+On an asset without a connector, the page leads to the connector of an asset higher up, or else says how to get one.
+
+With a connector, it shows the connector's health, its paired devices (and whether each is connected now) and the devices waiting to pair, as described under :ref:`admin_connectors`.
+Everyone who may read the asset can look. Pairing and unpairing devices takes the role ``account-admin`` in the asset's organisation, or ``consultant`` for it.
+The asset's audit log shows who asked for a pairing code, sent a code to a device, or unpaired a device.
+
+|

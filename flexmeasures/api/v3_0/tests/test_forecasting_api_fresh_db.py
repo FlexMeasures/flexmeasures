@@ -167,3 +167,47 @@ def test_trigger_forecast_returns_200_for_legacy_client(
 
     assert response.status_code == 200
     assert response.json["job"] == response.json["forecast"]
+
+
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+@pytest.mark.parametrize(
+    "cli_exclusive_field, value",
+    [
+        ("model-save-dir", "/tmp/client-chosen-path"),
+        ("output-path", "/tmp/client-chosen-path"),
+        ("dry-run", True),
+    ],
+)
+def test_trigger_forecast_refuses_cli_exclusive_fields(
+    app,
+    setup_fresh_test_forecast_data,
+    setup_roles_users_fresh_db,
+    requesting_user,
+    cli_exclusive_field,
+    value,
+):
+    """The API refuses CLI-exclusive fields (server paths, dry runs) as unknown fields.
+
+    This guards the guarantee that no API client can make the server read or write
+    files at client-chosen paths. Model files are deserialized with pickle, so
+    client-controlled paths would allow arbitrary code execution, independently of
+    any model-format vulnerability.
+    """
+    client = app.test_client()
+    token = get_auth_token(client, "test_admin_user@seita.nl", "testtest")
+    sensor = setup_fresh_test_forecast_data["solar-sensor"]
+
+    payload = forecast_trigger_payload()
+    payload[cli_exclusive_field] = value
+
+    response = client.post(
+        url_for("SensorAPI:trigger_forecast", id=sensor.id),
+        json=payload,
+        headers={"Authorization": token},
+    )
+
+    assert response.status_code == 422
+    assert response.json["status"] == "UNPROCESSABLE_ENTITY"
+    message = str(response.json["message"])
+    assert cli_exclusive_field in message, message
+    assert "Unknown field" in message, message

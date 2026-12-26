@@ -122,7 +122,25 @@ def exchange_refresh_token(token: str, *, revoke: bool = False) -> tuple[dict, i
     if revoke:
         db.session.commit()
         return {"revoked": True}, 200
-    datastore.exchange_refresh_tracker(tracker)
+    won_race, tracker = datastore.exchange_refresh_tracker(tracker)
+    if not won_race:
+        # Another transaction rotated this family first; the exchange marked it revoked.
+        refresh_tracker_revoked.send(
+            current_app._get_current_object(),
+            _async_wrapper=current_app.ensure_sync,
+            user=user,
+            refresh_tracker=tracker,
+            refresh_errors=RefreshTokenErrors.GEN_MISMATCH,
+        )
+        db.session.commit()
+        log_authentication_event(
+            f"refresh token reuse revoked a family for user {tracker.user_id}",
+            failed=True,
+        )
+        return {
+            "error": "invalid_refresh_token",
+            "errors": ["Refresh token is invalid or expired. Authenticate again."],
+        }, 401
     grace_period = current_app.config["FLEXMEASURES_REFRESH_TOKEN_REUSE_GRACE_PERIOD"]
     tracker.reuse_grace_until = (
         tracker.last_used_at + timedelta(seconds=grace_period)

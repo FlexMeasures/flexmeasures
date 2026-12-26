@@ -45,6 +45,7 @@ def _site_cost(  # noqa: C901
     """The least cost of the site over the horizon (EUR, hourly slots, MW and EUR/MWh), and the devices' powers in the first slot.
 
     ``batteries`` have a ``power`` capacity and stock limits ``soc_min``/``soc_max`` and ``soc_start`` (MWh);
+    and optionally ``end_values``: breakpoints (MWh), each with the price (EUR/MWh) of ending the horizon short of it.
     ``pvs`` produce up to ``sun`` (MW).
     ``pinned`` fixes the power of a device (``("battery", i)`` or ``("pv", i)``) in the first slot.
     ``peak_breach_price`` prices the window's largest breach once (by default at ``breach_price``; 0 for a stepped tariff, which prices each slot only).
@@ -141,6 +142,18 @@ def _site_cost(  # noqa: C901
             row[peak_short] = -1
             a_ub.append(row)
             b_ub.append(0)
+    for i, b in enumerate(batteries):
+        # The value of the stock at the end: a price for each unit it falls short of each breakpoint.
+        for breakpoint_, price in b.get("end_values") or ():
+            short = len(cost)
+            cost = np.append(cost, price)
+            bounds.append((0, None))
+            a_eq = [np.append(row, 0) for row in a_eq]
+            row = np.zeros(len(cost))
+            row[[battery(i, k) for k in range(n)]] = -1
+            row[short] = -1
+            a_ub.append(row)
+            b_ub.append(b["soc_start"] - breakpoint_)
     nvar = len(cost)
     a_ub = [np.append(row, np.zeros(nvar - len(row))) for row in a_ub]
     for i, p in enumerate(pvs):
@@ -252,10 +265,30 @@ MODES = (
 def _compare(monkeypatch, name, case, order, deviation, **kwargs):
     """Regret (EUR) and setpoints (kW) with the devices' own values, and with the plan's marginal price standing in for them,
     and with each curve aware of the devices after it ("joint").
+
+    The regret counts what the plan's stock is worth at the end of the horizon, at the scheduler's own values.
     """
+    value_stocks_at_end = StorageScheduler._value_stocks_at_end
+    end_values = []
+
+    def record(self, *args, **kwargs):
+        end_values[:] = value_stocks_at_end(self, *args, **kwargs)
+        return end_values[:]
+
+    monkeypatch.setattr(StorageScheduler, "_value_stocks_at_end", record)
     outcome = {}
     for label, device_values, chain, *steps in MODES:
         rules = _curves(monkeypatch, device_values, chain, *steps, **kwargs)
+        for i, battery in enumerate(case["batteries"]):
+            # The slots last an hour, so the commitments' quantities are in MWh.
+            battery["end_values"] = [
+                (
+                    battery["soc_start"] + c.quantity.iloc[-1],
+                    -c.downwards_deviation_price.iloc[-1],
+                )
+                for c in end_values
+                if case["devices"][order[c.device.iloc[0]]] == ("battery", i)
+            ]
         setpoints = _in_series(rules, order, deviation)
         regret, best = _regret(case, setpoints, deviation)
         outcome[label] = {
@@ -265,6 +298,7 @@ def _compare(monkeypatch, name, case, order, deviation, **kwargs):
             },
         }
         outcome["optimal_kw"] = {str(k): v * 1000 for k, v in best.items()}
+    monkeypatch.setattr(StorageScheduler, "_value_stocks_at_end", value_stocks_at_end)
     _record(name, deviation, outcome)
     return outcome
 
@@ -615,7 +649,7 @@ def test_a_soft_stock_limit_prices_an_exchange_from_where_it_is_crossed():
     ]
 
 
-@pytest.mark.parametrize("seed", [20, 43])
+@pytest.mark.parametrize("seed", [43, 78])
 def test_random_sites_where_the_chain_order_matters(app, db, monkeypatch, seed):
     """Two random sites where the battery, first in the chain, absorbs a deviation the PV panel after it could absorb for less.
 

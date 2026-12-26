@@ -1254,6 +1254,48 @@ def test_the_sensor_chart_types_are_drawn_by_their_public_and_legacy_names(asser
         """)
 
 
+def test_histogram_tells_apart_a_users_measurements_and_forecasts(assert_js):
+    """A user's sources share the user's name, so the histogram labels them by type, rather than counting them together."""
+    assert_js("""
+        import { renderFastChart, disposeFastChart } from "/js/fast-chart.js";
+        const container = document.createElement("div");
+        container.id = "histogram-sources";
+        container.style.width = "800px";
+        document.body.appendChild(container);
+        let option;
+        const zr = {on() {}, off() {}};
+        window.echarts = {init: () => ({
+            isDisposed: () => false, resize() {}, dispose() {},
+            setOption(value, opts) { if (opts?.notMerge) option = value; },
+            getOption: () => option,
+            getDom: () => container, getZr: () => zr,
+            getModel: () => ({getSeriesByIndex: () => null}),
+            on() {}, off() {}, dispatchAction() {},
+        })};
+        const start = Date.parse("2026-01-05T00:00:00Z");
+        const row = (source) => (hour) => ({
+            event_start: start + hour * 3600000, event_value: hour % 7, belief_horizon: 0,
+            sensor: {id: 1, name: "Power", unit: "kW", event_resolution: 3600},
+            source,
+        });
+        const counts = (rows) => {
+            option = undefined;
+            renderFastChart(container.id, rows, {
+                chartType: "histogram", isSensorPage: true,
+                groupSpec: [{title: "Power", sensorIds: [1]}],
+                timeWindow: {start, end: start + 2 * 86400000},
+            });
+            return option.series.map((s) => [s.name, s.data.reduce((a, b) => a + b, 0)]);
+        };
+        const measured = [...Array(24).keys()].map(row({id: 1, name: "client", type: "other", display_type: "user"}));
+        const forecast = [...Array(48).keys()].map(row({id: 2, name: "client", type: "forecaster", display_type: "forecaster"}));
+        eq("each source has its own bars", counts([...measured, ...forecast]), [["client (user)", 24], ["client (forecaster)", 48]]);
+        eq("a single source goes by its name", counts(measured), [["client", 24]]);
+        disposeFastChart(container.id);
+        container.remove();
+        """)
+
+
 def test_fixed_value_sensor_does_not_force_linear_interpolation(assert_js):
     """Fixed-value sensors (negative sensor id, event_resolution=0) must not force a row to linear interpolation (#2253)."""
     assert_js("""

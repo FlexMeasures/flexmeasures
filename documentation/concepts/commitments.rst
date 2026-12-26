@@ -188,6 +188,11 @@ commitments the scheduler constructs.
    - *Fields used*: ``consumption-capacity`` and ``production-capacity`` (baselines), ``consumption-breach-price`` (upwards-deviation price, with 0 downwards) and ``production-breach-price`` (downwards-deviation price, with 0 upwards).
    - *Commitment*: FlowCommitment with either baseline and corresponding prices.
 
+8. **Value of stored energy at the end of the schedule**
+
+   - *Fields used*: none of its own; the scheduler derives the value from the rest of the flex-config, see :ref:`value_of_stored_energy`.
+   - *Commitment*: StockCommitments named ``"loss of stock value"``, up to five per stock, each with a fill level as baseline and a downwards-deviation price at the end of the schedule only.
+
 
 How you can use commitments for custom purposes: an example
 ------------------------------------------------------------
