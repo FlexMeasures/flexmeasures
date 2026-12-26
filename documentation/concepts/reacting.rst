@@ -201,6 +201,7 @@ a device with a stock values a kWh more (or less) by the best trade the plan lea
 and only where its stock stays within its limits in between (a soft limit counts at its breach price).
 Where the plan holds a device strictly within its own bounds, that value equals the plan's marginal price, so a deviation between the kinks around the plan passes.
 Where the plan holds it at one of its own bounds, the value may differ: a battery discharging all it can into a dear hour, before a cheap one, keeps discharging when the load drops, rather than holding the import at a capacity.
+Likewise, a charger that is off in the plan because its least power does not fit within a site capacity starts to charge once a drop in load makes room for it, if the energy is worth it.
 And at a kink the plan sits on, the value decides the side: a curtailed PV panel at an export limit produces more when the load rises, but is not curtailed further to fill an import capacity at a positive price.
 For a device with ``operation-modes`` that state a ``charging-efficiency`` or ``discharging-efficiency`` of their own, a kWh has no single value, as it depends on the mode the device moves to.
 So the curve weighs each setpoint by what it saves or costs in the rest of the schedule, over every mode the device can run in later, each at its own efficiency, with its stock within its limits throughout:

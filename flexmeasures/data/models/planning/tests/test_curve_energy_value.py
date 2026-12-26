@@ -591,7 +591,9 @@ def test_a_value_of_energy_steps_down_where_an_exchange_runs_out():
             gain_higher=np.zeros(3),
             cost_lower=np.zeros(3),
             slope_below=np.array([50.0, 80.0, 60.0]),
+            cap_down=np.array([50.0, 80.0, 60.0]),
             slope_above=np.array([200.0, 90.0, 70.0]),
+            cap_up=np.array([200.0, 90.0, 70.0]),
         )
     }
     kinks = scheduler._device_energy_value_kinks(0, 1e-9)[0]
@@ -632,7 +634,9 @@ def test_a_soft_stock_limit_prices_an_exchange_from_where_it_is_crossed():
             ],
             stock_tolerance=1e-9,
             slope_below=np.array([50.0, 80.0, 60.0]),
+            cap_down=np.array([50.0, 80.0, 60.0]),
             slope_above=np.array([200.0, 90.0, 70.0]),
+            cap_up=np.array([200.0, 90.0, 70.0]),
         )
     }
     kinks = scheduler._device_energy_value_kinks(0, 1e-9)[0]
