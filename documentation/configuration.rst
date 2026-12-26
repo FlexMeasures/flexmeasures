@@ -1058,6 +1058,9 @@ tags it with their account id (``account_id``), and adds links to the user's and
 Following these links requires logging in to FlexMeasures, so Sentry holds no names or email addresses.
 To also send their email address and username, the client's IP address, cookies and request headers, set ``"send_default_pii": True`` here
 (and make sure your agreement with Sentry covers that).
+FlexMeasures passes this choice on to the installed sentry-sdk: as ``send_default_pii`` to sentry-sdk 2, and as ``data_collection`` to sentry-sdk 3,
+which no longer accepts ``send_default_pii``. To fine-tune what sentry-sdk 3 collects, set ``data_collection`` here yourself; FlexMeasures then passes it on unchanged.
+Other options that sentry-sdk 3 no longer accepts (such as ``profiles_sample_rate``, ``enable_tracing`` or ``include_local_variables``) stop FlexMeasures from starting, so remove them when upgrading.
 
 Default: ``{}``
 

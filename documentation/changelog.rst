@@ -25,6 +25,8 @@ Infrastructure / Support
 * A pre-commit hook (also run in CI) catches database migrations with more than one head, such as after merging two branches that each added a migration, and names the ``flexmeasures db merge`` command that joins them [see `PR #3078 <https://www.github.com/FlexMeasures/flexmeasures/pull/3078>`_]
 * Plugins that import data of an outside party, such as a market or weather service, can name that party's organisation (by overwriting ``get_provider_account`` in their data generator), so that the data their automations record on public assets can be filtered by organisation with ``source-account`` [see `PR #3094 <https://www.github.com/FlexMeasures/flexmeasures/pull/3094>`_]
 
+* Upgrade the locked dependencies (which the Docker image installs), notably sentry-sdk to 3, python-dateutil to 4, croniter to 8, flask-security-too to 5.9.4 and highspy to 1.16; logged errors keep reaching Sentry as events and refresh-token retries within the grace period keep returning the same replacement token, as before, while descriptions in the OpenAPI spec now use Markdown instead of HTML markup, and the solver tests accept the behaviour of both HiGHS 1.15 and 1.16, so they also pass against an older highspy than the lock installs [see `PR #3043 <https://www.github.com/FlexMeasures/flexmeasures/pull/3043>`_]
+
 Bugfixes
 -----------
 * A ``PandasReporter`` converting power to energy (e.g. kW to kWh) for an input sensor whose resolution differs from the report's now uses the report's resolution, rather than reporting too little or too much energy [see `PR #2876 <https://www.github.com/FlexMeasures/flexmeasures/pull/2876>`_]
