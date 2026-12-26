@@ -530,18 +530,18 @@ def test_localized_datetime_str_ignores_the_system_timezone(
         # ... at the first midnight, if there are two
         (
             "America/Havana",
-            "2026-11-01T12:00-05:00",
+            "2025-11-02T12:00-05:00",
             timedelta(days=1),
-            "2026-11-01T00:00-04:00",
-            "2026-11-02T00:00-05:00",
+            "2025-11-02T00:00-04:00",
+            "2025-11-03T00:00-05:00",
         ),
         # ... or when the clocks have gone forward, if there is no midnight
         (
             "America/Havana",
-            "2026-03-08T12:00-04:00",
+            "2025-03-09T12:00-04:00",
             timedelta(days=1),
-            "2026-03-08T01:00-04:00",
-            "2026-03-09T00:00-04:00",
+            "2025-03-09T01:00-04:00",
+            "2025-03-10T00:00-04:00",
         ),
     ],
 )
