@@ -5609,6 +5609,8 @@ class StorageScheduler(MetaStorageScheduler):
         slope_above: np.ndarray,
         tolerance: float,
         commitments: list = (),
+        kinks: list[list[tuple[float, ...]]] | None = None,
+        planned_connection_power: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Per slot, device ``d``'s marginal value of energy: what it gains per MW it takes beyond its plan, and what it loses per MW it takes less (price per MW).
 
@@ -5621,6 +5623,8 @@ class StorageScheduler(MetaStorageScheduler):
         Keeping the energy to the end of the horizon (or doing without it) is worth what the plan's commitments on the stock at the end say (see :meth:`_value_stocks_at_end`), which count as soft limits.
         Where no exchange is open, the device cannot use (or miss) the energy at any price, which counts as :attr:`HARD_KINK_PRICE`.
         Finally, each value is capped by the connection's own marginal price in slot ``t``, so that the plan stays the device's best choice where nothing deviates.
+        Where the device can only move by a jump to another operation mode, that cap is what the jump costs at the connection per MW, given the connection's ``kinks`` and its planned power
+        (see :meth:`_price_of_jump`): past a site capacity, the plan could not choose that mode, however much it values the energy.
 
         These are the device's marginal values with the other devices at their plans (a one-device exchange):
         where the plan holds a device strictly within its bounds, the value equals the connection's marginal price, as the plan traded them against each other;
@@ -5642,6 +5646,8 @@ class StorageScheduler(MetaStorageScheduler):
         can_down = np.zeros(n, dtype=bool)
         own_lo = p.copy()
         own_hi = p.copy()
+        cap_up = np.array(slope_above, dtype=float)
+        cap_down = np.array(slope_below, dtype=float)
         for t in range(n):
             ranges = self._response_band(
                 float(p[t]),
@@ -5658,6 +5664,19 @@ class StorageScheduler(MetaStorageScheduler):
             can_up[t] = own[1] > p[t] + tolerance
             can_down[t] = own[0] < p[t] - tolerance
             own_lo[t], own_hi[t] = own
+            if kinks is None or planned_connection_power is None:
+                continue
+            offset = float(planned_connection_power[t]) - p[t]
+            next_up = min((r[0] for r in ranges if r[0] > own[1]), default=None)
+            if next_up is not None and not can_up[t]:
+                cap_up[t] = self._price_of_jump(
+                    p[t], next_up, cap_up[t], kinks[t], offset, tolerance
+                )
+            next_down = max((r[1] for r in ranges if r[1] < own[0]), default=None)
+            if next_down is not None and not can_down[t]:
+                cap_down[t] = self._price_of_jump(
+                    p[t], next_down, cap_down[t], kinks[t], offset, tolerance
+                )
 
         # Stock per MW of extra (or less) power: the charging efficiency where it charges, the inverse discharging efficiency where it discharges.
         eta_up = dc["derivative up efficiency"].astype(float).fillna(1).to_numpy()
@@ -5748,6 +5767,8 @@ class StorageScheduler(MetaStorageScheduler):
             stock_tolerance=stock_tolerance,
             slope_below=np.asarray(slope_below, dtype=float),
             slope_above=np.asarray(slope_above, dtype=float),
+            cap_up=cap_up,
+            cap_down=cap_down,
         )
         value_up = np.full(n, -hard)
         value_down = np.full(n, hard)
@@ -5805,9 +5826,33 @@ class StorageScheduler(MetaStorageScheduler):
                         (slope_above[t2] / rate_up[t2] - lower_gain) * rate_down[t],
                     )
         # The plan is the device's best choice where nothing deviates: no more is worth more than it costs, no less saves more than it is worth.
-        value_up = np.minimum(value_up, slope_above)
-        value_down = np.maximum(value_down, slope_below)
+        value_up = np.minimum(value_up, cap_up)
+        value_down = np.maximum(value_down, cap_down)
         return value_up, value_down
+
+    @staticmethod
+    def _price_of_jump(
+        p: float,
+        power: float,
+        slope: float,
+        kinks: list[tuple[float, ...]],
+        offset: float,
+        tolerance: float,
+    ) -> float:
+        """What a device's jump from its plan ``p`` to ``power`` costs at the connection where nothing deviates, per MW.
+
+        :param slope:  The connection's marginal price next to the plan, on the side of the jump (see :meth:`_connection_slopes`).
+        :param kinks:  The connection's kinks, in connection power (see :meth:`_kink_slopes`).
+        :param offset: The planned connection power less the device's plan (MW).
+        """
+        side = 1 if power > p else -1
+        distance = side * (power - p)
+        for position, kink_slope, *_ in kinks:
+            # A kink at the plan is in the marginal price already.
+            start = side * (position - offset - p)
+            if np.isfinite(start) and tolerance < start < distance:
+                slope += side * kink_slope * (distance - start) / distance
+        return float(slope)
 
     def _device_setpoint_costs(  # noqa: C901
         self,
@@ -5840,6 +5885,7 @@ class StorageScheduler(MetaStorageScheduler):
         Storage losses count too, and the stock left at the end of the horizon is worth what it is in the plan (see :meth:`_value_stocks_at_end`).
 
         No setpoint saves the device more than it costs at the connection where nothing deviates, so that the plan stays its best choice there.
+        That does not hold for setpoints past a hard site capacity, which the plan could not choose.
 
         :param slope_below: Per slot, the connection's marginal price just below the plan (see :meth:`_connection_slopes`).
         :param slope_above: Per slot, the connection's marginal price just above the plan.
@@ -5993,7 +6039,7 @@ class StorageScheduler(MetaStorageScheduler):
                 changes += [rate * least, rate * most]
             reach.append((min(changes), max(changes)))
             cost, bends, limit_low, limit_high = connection_costs(t)
-            costs_at_connection.append((cost, np.array(bends)))
+            costs_at_connection.append((cost, np.array(bends), limit_low, limit_high))
             # The plan itself is always an option, whatever the solver's tolerance made of it.
             slot = [ModeOption(own_changes[t], own_changes[t], 0.0, 0.0)]
             for least, most, rate in mode_stretches(t, limit_low, limit_high):
@@ -6065,8 +6111,20 @@ class StorageScheduler(MetaStorageScheduler):
                 ]
             total = least_cost(by_mode)
             relative = total.plus_constant(-float(total(p[t : t + 1])[0]))
-            cost, bends = costs_at_connection[t]
-            relative = relative.raised_to(lambda power: -cost(power), bends)
+            cost, bends, limit_low, limit_high = costs_at_connection[t]
+
+            def most_saved(power: np.ndarray) -> np.ndarray:
+                # Past a hard site capacity, the plan had no choice, so a setpoint there may save any amount once a deviation leaves room for it.
+                past = np.maximum(limit_low - power, 0) + np.maximum(
+                    power - limit_high, 0
+                )
+                return cost(power) + self.HARD_KINK_PRICE * past
+
+            limits = [x for x in (limit_low, limit_high) if np.isfinite(x)]
+            relative = relative.raised_to(
+                lambda power: -most_saved(power),
+                np.unique(np.concatenate([bends, limits])),
+            )
             costs_per_slot.append(convex_pieces(relative, tolerance, slack))
         return costs_per_slot
 
@@ -6197,7 +6255,9 @@ class StorageScheduler(MetaStorageScheduler):
                 reach = (
                     inputs["reach_hi"][t] if direction == 1 else inputs["reach_lo"][t]
                 )
-                cap_value = slope_above[t] if direction == 1 else slope_below[t]
+                cap_value = (
+                    inputs["cap_up"][t] if direction == 1 else inputs["cap_down"][t]
+                )
                 position = p[t]
                 previous = None
                 for width, value in steps:
@@ -7187,6 +7247,8 @@ class StorageScheduler(MetaStorageScheduler):
                     plan_above,
                     tolerance,
                     commitments=commitments,
+                    kinks=kink_slopes[commodity],
+                    planned_connection_power=planned_net[commodity],
                 )
                 if self.CURVE_VALUE_STEPS and self.CURVE_DEVICE_VALUES is True:
                     # Where the device's value of energy drops as it moves further, as kinks in its own power, next to its groups' ones.
