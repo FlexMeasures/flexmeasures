@@ -349,6 +349,7 @@ class GenericAsset(db.Model, AuthModelMixin):
         Creating and editing child assets, sensors and data is allowed for every user in the account or consultants.
         Members may delete an asset only if it holds no data;
         deleting an asset that holds data requires account-admin or consultant rights, which the endpoint checks.
+        Managing the connectors of an asset (pairing and unpairing devices) requires those rights, too.
         """
         operate_access = [
             f"account:{self.account_id}",
@@ -366,7 +367,7 @@ class GenericAsset(db.Model, AuthModelMixin):
             if self.account_id is not None
             else EVERY_LOGGED_IN_USER
         )
-        delete_data_access = [
+        account_admin_access = [
             (f"account:{self.account_id}", f"role:{ACCOUNT_ADMIN_ROLE}"),
             (
                 (
@@ -385,13 +386,14 @@ class GenericAsset(db.Model, AuthModelMixin):
             "edit-sensors": operate_access,
             "annotate": operate_access,
             "manage-automations": operate_access,
+            "manage-connectors": account_admin_access,
             "trigger-schedules": operate_access,
             "trigger-reports": operate_access,
-            "delete-data": delete_data_access,
+            "delete-data": account_admin_access,
             # Compatibility for callers still checking broad CRUD permissions.
             "create-children": operate_access,
             "update": operate_access,
-            "delete": delete_data_access,
+            "delete": account_admin_access,
         }
 
     def __repr__(self):

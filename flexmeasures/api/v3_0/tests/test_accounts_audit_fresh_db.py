@@ -33,7 +33,7 @@ def test_account_creation_is_audited(
     assert len(logs) == 1
     assert (
         logs[0].event
-        == f"Created organisation 'Created Organisation': {account_id} via API"
+        == f"Created organisation 'Created Organisation': {account_id} via the API or UI"
     )
     assert logs[0].active_user_id == requesting_user.id
     assert logs[0].active_user_name == requesting_user.username
@@ -59,7 +59,7 @@ def test_client_account_creation_audit_identifies_consultancy(
     assert len(logs) == 1
     assert logs[0].event == (
         f"Created organisation 'Created Client Organisation': {account_id} "
-        f"via API as client of organisation "
+        f"via the API or UI as client of organisation "
         f"'{consultancy.name}': {consultancy.id}"
     )
 

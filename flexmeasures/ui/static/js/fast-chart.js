@@ -22,6 +22,7 @@
  */
 
 import { convertToCSV } from "./data-utils.js";
+import { drawingColor, themedOption } from "./chart-theme.js";
 
 // Global text style matching Vega-Lite: Poppins font, 16 px labels (Vega's FONT_SIZE = 16)
 const CHART_FONT = "Poppins, sans-serif";
@@ -677,7 +678,7 @@ function refreshRoundedSteps(instance) {
   if (maxIdx < 0) return;
   const patch = [];
   for (let i = 0; i <= maxIdx; i++) patch.push(dataByIndex.has(i) ? { data: dataByIndex.get(i) } : {});
-  chart.setOption({ series: patch });
+  chart.setOption(themedOption({ series: patch }));
 }
 
 // The data per pixel along a subplot's axes, as the chart currently lays them out, or null if they can't be told.
@@ -766,7 +767,7 @@ function refreshBarWidths(instance) {
   if (maxIdx < 0) return;
   const patch = [];
   for (let i = 0; i <= maxIdx; i++) patch.push(widthByIndex.has(i) ? { barWidth: widthByIndex.get(i) } : {});
-  chart.setOption({ series: patch });
+  chart.setOption(themedOption({ series: patch }));
 }
 
 // Nearest human-friendly time step (ms) giving about `target` gridlines for `span`.
@@ -989,7 +990,7 @@ function applyChartMode(instance, { recolour = true } = {}) {
     update.dataZoom = dataZoom.map((dz) => (dz.type === "inside" ? { moveOnMouseMove: !instance._drawMode } : {}));
   }
   // Recolour the buttons first, then set the marquee (so the merge can't clear it).
-  if (Object.keys(update).length > 0) chart.setOption(update);
+  if (Object.keys(update).length > 0) chart.setOption(themedOption(update));
   // The global cursor goes to one tool at a time: taking it for the brush turns the marquee off, and vice versa.
   if (selectActive && instance.lastOption && instance.lastOption.brush) {
     chart.dispatchAction({ type: "takeGlobalCursor", key: "brush", brushOption: { brushType: "lineX", brushMode: "single" } });
@@ -2381,7 +2382,7 @@ function buildHeatmapOption(elementId, data, opts) {
       data: yKeys.map(formatDate),
       inverse: true, // earliest at the top, as in the Vega-Lite heatmaps
       name: yAxisTitle(sensorType, [unit]),
-      nameLocation: "end",
+      nameLocation: "start", // the top of an inverse axis; at its end, the title would overlap the x-axis labels
       nameTextStyle: { fontSize: FONT_SIZE, fontWeight: "bold", color: "#222", align: "left", padding: [0, 0, 4, -94] },
     },
     visualMap: {
@@ -2934,7 +2935,8 @@ export function renderFastChart(elementId, data, options) {
   preRoundSteps(instance, option);
   instance.lastOption = option;
   instance.chart.resize(); // pick up container size changes before drawing
-  instance.chart.setOption(option, { notMerge: true });
+  // Only what is drawn on the page follows the theme: lastOption stays light, and with it the exported images.
+  instance.chart.setOption(themedOption(option, { complete: true }), { notMerge: true });
 
   wireAnnotationHover(instance);
   wirePointerTracking(instance);
@@ -2993,7 +2995,7 @@ function drawReplayRuler(instance) {
     const lane = document.createElement("div");
     lane.style.cssText = `position: absolute; left: ${rect.x}px; top: ${rect.y}px; width: ${rect.width}px; height: ${rect.height}px; overflow: hidden;`;
     const rule = document.createElement("div");
-    rule.style.cssText = `position: absolute; left: 0; top: 0; width: ${REPLAY_RULER_WIDTH}px; height: 100%; background: ${REPLAY_RULER_COLOR}; will-change: transform;`;
+    rule.style.cssText = `position: absolute; left: 0; top: 0; width: ${REPLAY_RULER_WIDTH}px; height: 100%; background: ${drawingColor(REPLAY_RULER_COLOR)}; will-change: transform;`;
     rule.style.transform = `translateX(${x(time)}px)`;
     if (motion.rate !== 0 && time !== motion.end && typeof rule.animate === "function") {
       const animation = rule.animate(
@@ -3382,6 +3384,11 @@ export function refreshFastChartPreview(elementId, previewValues) {
   rerenderKeepingZoom(elementId, { previewValues });
 }
 
+// Redraw the charts in the colours of the theme the user switched to, without discarding the zoom.
+document.addEventListener("flexmeasures:theme-changed", () => {
+  Object.keys(instances).forEach((elementId) => rerenderKeepingZoom(elementId, {}));
+});
+
 function rerenderKeepingZoom(elementId, changedOptions) {
   const instance = instances[elementId];
   if (!instance || instance.chart.isDisposed() || !instance.lastArgs) return;
@@ -3740,7 +3747,7 @@ export function wireAnnotationHover(instance) {
       "Start: " + formatFullDate(annotation.start),
       "End: " + formatFullDate(annotation.end),
     ].join("\n");
-    label.style.color = ANNOTATION_TEXT_COLOR;
+    label.style.color = drawingColor(ANNOTATION_TEXT_COLOR);
     label.style.maxWidth = plotWidth + "px";
     label.style.display = "inline-block";
     // Measure after showing it, then shift a right-edge label left instead of
@@ -3828,7 +3835,7 @@ export function wireAnnotationHover(instance) {
       for (let i = 0; i <= maxSeriesIdx; i++) {
         seriesPatch.push(patches.get(i) || {});
       }
-      chart.setOption({ series: seriesPatch });
+      chart.setOption(themedOption({ series: seriesPatch }));
     }
     if (pinChanged) renderPinLabels(newPins);
     renderHoverLabel(newHover, newPins);

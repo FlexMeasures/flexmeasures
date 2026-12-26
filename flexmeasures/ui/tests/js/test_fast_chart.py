@@ -1534,3 +1534,41 @@ def test_a_re_render_takes_one_pass_where_it_can(assert_js, echarts_available):
         eq("in Pan mode, a re-render lights the Pan button", [panning.zoomButton, panning.panButton], ["#666", "#4e91fc"]);
         check("with the marquee off", panning.marquee !== "emphasis", panning.marquee);
         """.replace("CHARGE_POINT_CHART_NAMES", json.dumps(CHARGE_POINT_CHART_NAMES)))
+
+
+def test_heatmap_axis_title_does_not_overlap_the_labels(assert_js, echarts_available):
+    """The axis title stands above the heatmap, clear of the plot and of the time labels below it."""
+    assert_js("""
+        import { renderFastChart } from "/js/fast-chart.js";
+        await new Promise((resolve) => {
+            const script = document.createElement("script");
+            script.src = "/vendor/echarts.min.js";
+            script.onload = resolve;
+            document.head.appendChild(script);
+        });
+        const start = Date.parse("2026-01-05T00:00:00Z");
+        const rows = [...Array(48).keys()].map((hour) => ({
+            event_start: start + hour * 3600000, event_value: hour % 7, belief_horizon: 0,
+            sensor: {id: 1, name: "Power", unit: "kW", event_resolution: 3600},
+            source: {id: 1, name: "Meter", type: "other"},
+        }));
+        for (const chartType of ["daily-heatmap", "weekly-heatmap"]) {
+            const container = document.createElement("div");
+            container.id = chartType;
+            container.style.width = "900px";
+            document.body.appendChild(container);
+            renderFastChart(chartType, rows, {
+                chartType, isSensorPage: true, groupSpec: [{title: "Power", sensorType: "power", sensorIds: [1]}],
+            });
+            const chart = echarts.getInstanceByDom(container);
+            const title = chart.getOption().yAxis[0].name;
+            const drawn = chart.getZr().storage.getDisplayList(true).find((el) => el.style.text === title);
+            check(`${chartType}: the title is drawn`, !!drawn, title);
+            if (!drawn) continue;
+            const box = drawn.getBoundingRect().clone();
+            if (drawn.transform) box.applyTransform(drawn.transform);
+            const plotTop = chart.getOption().grid[0].top;
+            check(`${chartType}: the title is above the plot`, box.y + box.height <= plotTop, `bottom ${box.y + box.height}, plot ${plotTop}`);
+            check(`${chartType}: the title is within the chart`, box.y >= 0 && box.x >= 0, `x ${box.x}, y ${box.y}`);
+        }
+        """)

@@ -587,6 +587,42 @@ def _failed_upstream(job: Job) -> bool:
     )
 
 
+def is_sequential_wrap_up_job(job: Job) -> bool:
+    """Tell whether a job wraps up a sequential schedule's chain of device jobs (see create_sequential_scheduling_job)."""
+    return job.func_name.endswith(cb_done_sequential_scheduling_job.__name__)
+
+
+def find_sequential_subjob(wrap_up_job: Job, sensor: Sensor) -> Job | None:
+    """Find the job in a sequential schedule's chain that computed the schedule for the given sensor.
+
+    That is the job of the device with this sensor, or else of the device whose flex-model refers to it (for instance, as its state-of-charge sensor).
+    Otherwise, it is the chain's first job that is still available:
+    all device jobs of one request record their schedules under one data source and share the schedule's start (see create_sequential_scheduling_job).
+    A fallback job records its schedule under a data source of its own, though, so the device's own job is to be preferred.
+
+    :param wrap_up_job: The job wrapping up the chain, whose only argument is the list of its device jobs' ids.
+    :param sensor:      The sensor whose schedule is asked for.
+    :returns:           The device job, or None if none of the chain's jobs is still available.
+    """
+    subjob_ids = wrap_up_job.args[0] if wrap_up_job.args else []
+    subjobs = [
+        subjob
+        for subjob in Job.fetch_many(subjob_ids, connection=wrap_up_job.connection)
+        if subjob is not None
+    ]
+    sensor_ref = get_asset_or_sensor_ref(sensor)
+    for subjob in subjobs:
+        if subjob.meta.get("asset_or_sensor") == sensor_ref:
+            return subjob
+    for subjob in subjobs:
+        if any(
+            isinstance(value, dict) and value.get("sensor") == sensor.id
+            for value in (subjob.kwargs.get("flex_model") or {}).values()
+        ):
+            return subjob
+    return subjobs[0] if subjobs else None
+
+
 def _scheduling_job_succeeded(job_id: str, connection) -> bool:
     """Tell whether a scheduling job produced a schedule, either by itself or through its fallback job.
 
@@ -1380,15 +1416,7 @@ def make_schedule(  # noqa: C901
                 "resolution": duration_isoformat(pd.to_timedelta(df.index.freq)),
                 "unit": result.get("unit", "MW"),
                 "retrigger-on-band-exit": result.get("retrigger_on_band_exit", True),
-                "react": df["react"].tolist(),
                 "reference": df["reference"].tolist(),
-                "band": [
-                    [
-                        [float(side) for side in power_range]
-                        for power_range in power_ranges
-                    ]
-                    for power_ranges in df["band"]
-                ],
                 # The response curve per slot, as [deviation, setpoint] pairs, or None where the device does not react.
                 "curve": (
                     [

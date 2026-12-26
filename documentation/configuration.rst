@@ -102,6 +102,11 @@ and exposes a small admin API through which FlexMeasures reads its health and de
   Setting it to ``False`` lets anyone between FlexMeasures and the daemon read the admin token, so FlexMeasures logs a warning at startup; pin the certificate with ``tls_fingerprint`` instead.
 * ``allow_http``: whether to accept a plain ``http`` ``admin_url`` on an address other than the loopback interface (optional, default ``False``).
   Set it to ``True`` only for a daemon on a network you trust, as the admin token then travels unencrypted. FlexMeasures logs a warning at startup for each connector which uses it.
+* ``asset``: the ID of the asset whose devices the connector pairs (optional), such as a building.
+  The connector then also shows on the :ref:`Connectors page of that asset <view_asset_connectors>`,
+  where the admins of the asset's organisation can pair and unpair devices themselves.
+  This does not tell the daemon where to create the assets of new devices, so configure the daemon for the same asset.
+  Leave it out for a connector which several organisations share, as that page shows all of the connector's devices.
 
 The setting is checked when FlexMeasures starts, which refuses to run on an entry with a problem rather than discovering it on the page.
 FlexMeasures calls the admin API server-side, so the token never reaches a browser.
@@ -196,6 +201,8 @@ A URL path to identify a CSS style-sheet to be added to the base template.
 The path can be a complete URL or a relative from the app root. 
 
 .. note:: You can also add extra styles for plugins with the usual Blueprint method. That is more elegant but only applies to the Blueprint's views.
+
+.. note:: Users can switch the UI to a dark theme. To have your styles follow along, use the CSS variables of the UI (such as ``--fm-surface``, ``--fm-text`` and ``--primary-text-color``) instead of fixed colours, or add rules under ``[data-bs-theme="dark"]``.
 
 Default: ``""``
 
@@ -1008,6 +1015,9 @@ tags it with their account id (``account_id``), and adds links to the user's and
 Following these links requires logging in to FlexMeasures, so Sentry holds no names or email addresses.
 To also send their email address and username, the client's IP address, cookies and request headers, set ``"send_default_pii": True`` here
 (and make sure your agreement with Sentry covers that).
+FlexMeasures passes this choice on to the installed sentry-sdk: as ``send_default_pii`` to sentry-sdk 2, and as ``data_collection`` to sentry-sdk 3,
+which no longer accepts ``send_default_pii``. To fine-tune what sentry-sdk 3 collects, set ``data_collection`` here yourself; FlexMeasures then passes it on unchanged.
+Other options that sentry-sdk 3 no longer accepts (such as ``profiles_sample_rate``, ``enable_tracing`` or ``include_local_variables``) stop FlexMeasures from starting, so remove them when upgrading.
 
 Default: ``{}``
 
