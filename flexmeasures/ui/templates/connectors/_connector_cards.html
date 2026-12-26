@@ -142,7 +142,7 @@
           {# The node ID and address share a column with the name, so that the Unpair button at the end of the row stays in view. #}
           <td>{{ device.name or "–" }}<br><span class="font-monospace small text-muted" title="Node ID">{{ device.node_id }}</span>{% if device.address %}<br><span class="font-monospace small text-muted" title="Address">{{ device.address }}</span>{% endif %}</td>
           <td>
-            {% if device.asset_id %}
+            {% if device.asset_id is integer and device.asset_id %}
             <a href="/assets/{{ device.asset_id | int }}" title="View this asset">asset {{ device.asset_id | int }}</a>
             {% else %}
             <span class="text-muted" title="The connector creates or finds the asset when the device first connects.">not yet</span>

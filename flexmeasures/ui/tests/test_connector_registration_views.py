@@ -20,6 +20,7 @@ from flexmeasures.utils.connector_check_in import (
     KEY_PREFIX,
     ConnectorAnswerMissing,
     ConnectorNotConnected,
+    check_in,
     is_online,
 )
 
@@ -236,6 +237,36 @@ def test_devices_without_a_node_id_do_not_break_the_page(
         assert "fine" in response.get_data(as_text=True)
     finally:
         connector.stop()
+
+
+@pytest.mark.parametrize(
+    "odd",
+    [
+        {"last_seen": "0001-01-01T00:00:00Z"},
+        {"paired_at": "9999-12-31T23:59:59Z"},
+        {"asset_id": float("inf")},
+        {"asset_id": "none"},
+        {"name": "half a character: \ud800"},
+    ],
+    ids=lambda odd: next(iter(odd.items()))[0],
+)
+def test_odd_values_do_not_break_the_page(
+    client, home, connector_link_server, as_prosumer_account_admin, odd
+):
+    """An organisation could otherwise not even remove such a connector, as the button for that is on the same page."""
+    registration, _ = connector_pairing.create_registration("Home CEM odd value", home)
+    registration.status = "paired"
+    db.session.commit()
+    ok = {"status": 200, "body": {"status": "ok"}}
+    devices = {"status": 200, "body": [{"node_id": "fine", **odd}]}
+    try:
+        check_in(registration.id, {"reports": {"/health": ok, "/devices": devices}})
+        response = client.get(asset_url(home))
+        assert response.status_code == 200
+        page = response.get_data(as_text=True)
+        assert "fine" in page and "Remove connector" in page
+    finally:
+        connector_pairing.revoke(registration)
 
 
 # --- who may do what -----------------------------------------------------------------------------------------------

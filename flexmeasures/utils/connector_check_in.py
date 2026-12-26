@@ -78,6 +78,11 @@ def _redis():
     return current_app.redis_connection
 
 
+def _dump(data: Any) -> str:
+    """Write what a connector sent as JSON, with a question mark for each half of a character (a lone surrogate), as no page can show those."""
+    return json.dumps(data, ensure_ascii=False).encode(errors="replace").decode()
+
+
 def check_in_interval() -> float:
     """Seconds between check-ins while nobody needs the connector."""
     interval: timedelta = current_app.config["FLEXMEASURES_CONNECTOR_CHECK_IN_INTERVAL"]
@@ -118,7 +123,7 @@ def check_in(registration_id: int, body: dict) -> dict:
     # The reports go first, so that whoever waits for one of the answers finds the state after it.
     redis.set(
         _key(registration_id, "reports"),
-        json.dumps(
+        _dump(
             {
                 "at": server_now().isoformat(),
                 "reports": {
@@ -165,7 +170,7 @@ def _file(registration_id: int, answer: Any) -> None:
         return
     redis.set(
         _reply_key(registration_id, answer["id"]),
-        json.dumps({"status": answer.get("status"), "body": answer.get("body")}),
+        _dump({"status": answer.get("status"), "body": answer.get("body")}),
         ex=int(ANSWER_TIMEOUT) + 1,
     )
 

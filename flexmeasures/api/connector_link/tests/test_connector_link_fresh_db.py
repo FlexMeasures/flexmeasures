@@ -376,17 +376,21 @@ def test_pairing_over_http_refuses_a_relay(link_server):
     assert "access_token" not in connector.store
 
 
-def test_pairing_answers_errors_as_json(link_server):
+@pytest.mark.parametrize(
+    "installation, error",
+    [("NOPE22", "no_valid_installation_code"), ("NOPE\x00", "bad_request")],
+)
+def test_pairing_answers_errors_as_json(link_server, installation, error):
     response = requests.post(
         link_server + API + "/pairing/request",
         json={
-            "installation": "NOPE22",
+            "installation": installation,
             "client_challenge": "Y2hhbGxlbmdlY2hhbGxlbmdlY2hhbGxlbmdl",
         },
         timeout=5,
     )
     assert response.status_code == 400
-    assert response.json()["error"] == "no_valid_installation_code"
+    assert response.json()["error"] == error
     assert current_app.config["FLEXMEASURES_CONNECTOR_LINK_ORIGIN"] == link_server
 
 

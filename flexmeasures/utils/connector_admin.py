@@ -345,7 +345,7 @@ def connectors_of_asset(asset_id: int) -> list[ConnectorConfig]:
 
 
 def parse_timestamp(value: Any) -> datetime | None:
-    """Parse an RFC 3339 timestamp into a timezone-aware datetime, taking a missing offset as UTC; None when it cannot be parsed."""
+    """Parse an RFC 3339 timestamp into a timezone-aware datetime, taking a missing offset as UTC; None when it cannot be parsed, or stands for "never"."""
     if not isinstance(value, str) or not value:
         return None
     try:
@@ -354,6 +354,9 @@ def parse_timestamp(value: Any) -> datetime | None:
         return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
+    if not 1 < parsed.year < 9999:
+        # Some daemons write 0001-01-01 for "never"; at either end, there is no room left to convert to another timezone.
+        return None
     return parsed
 
 
@@ -480,7 +483,7 @@ class ConnectorAdminClient:
             retry_after = self._json_or_none(response).get("retry_after", 5)
             try:
                 retry_after = int(retry_after)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 retry_after = 5
             raise ConnectorRateLimited(self.name, retry_after)
         data = self._json(response)

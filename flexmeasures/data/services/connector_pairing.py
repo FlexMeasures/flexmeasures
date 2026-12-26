@@ -279,7 +279,7 @@ def _hand_out_installation_code(
 
 
 def _registration_by_lookup(lookup) -> ConnectorRegistration:
-    if not isinstance(lookup, str) or not lookup:
+    if not isinstance(lookup, str) or not lookup.isalnum():
         raise PairingError(400, "bad_request", "No installation given.")
     registration = db.session.execute(
         select(ConnectorRegistration).filter_by(installation_lookup=lookup.upper())
@@ -389,7 +389,10 @@ def finalize_pairing(lookup, client_response, connector: dict | None = None) -> 
 
 
 def _short(value) -> str | None:
-    return value[:40] if isinstance(value, str) and value else None
+    """What a connector says about itself, if the database can store it."""
+    return (
+        value[:40] if isinstance(value, str) and value and value.isprintable() else None
+    )
 
 
 def _create_connector_user(registration: ConnectorRegistration) -> User:

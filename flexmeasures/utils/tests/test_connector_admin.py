@@ -190,6 +190,9 @@ def test_parse_timestamp():
     assert parse_timestamp("2026-10-17T08:00:00").tzinfo is timezone.utc
     assert parse_timestamp("yesterday") is None
     assert parse_timestamp(None) is None
+    # What some daemons write for "never", and what no page can show in another timezone
+    assert parse_timestamp("0001-01-01T00:00:00Z") is None
+    assert parse_timestamp("9999-12-31T23:59:59Z") is None
 
 
 def test_qr_svg_becomes_an_image_uri_and_never_markup():
