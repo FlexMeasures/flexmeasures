@@ -464,6 +464,49 @@ def test_charger_kept_off_by_the_site_capacity_uses_room_that_opens_up(
         assert cost - best < REGRET_TOLERANCE, (deviation, setpoint)
 
 
+@pytest.mark.parametrize("hard", [True, False], ids=["hard", "breach-priced"])
+def test_charger_with_one_efficiency_kept_off_by_the_site_capacity_uses_room_that_opens_up(
+    app, db, end_values, hard
+):
+    """The same goes for a charger that converts at one efficiency, in whatever mode, and for a capacity with a breach price."""
+    site = dict(
+        load=[7.5, 3.4, 5.6],
+        import_price=[0.065, 0.18, 0.126],
+        export_price=[0, 0.043, -0.068],
+        usage=[0, 0, 0],
+        soc_start=0.6,
+        soc_max=12,
+        capacity=8.7 if hard else 100,
+    )
+    modes = [(low, high, 1 if low == high == 0 else 0.9) for low, high, _ in CHARGER]
+    fields = [
+        {field: value for field, value in mode.items() if field.endswith("range")}
+        for mode in _operation_modes(modes)
+    ]
+    (rule,) = _site_rules(
+        db,
+        f"Charger with one efficiency kept off ({hard})",
+        site,
+        modes,
+        flex_context=None if hard else {"site-consumption-capacity": "8.7 kW"},
+        **{
+            "operation-modes": fields,
+            "charging-efficiency": "90 %",
+            "discharging-efficiency": "90 %",
+        },
+    ).values()
+    row = rule["data"].iloc[0]
+    assert 1000 * row["p"] == pytest.approx(0, abs=1e-3), "1.4 kW does not fit"
+    assert _setpoint(row, 7.4) == pytest.approx(0, abs=1e-3), "nor does it here"
+    site["end_values"] = end_values
+    # Here, the program can leave the capacity out: it does not bind in the later hours, nor in the first one once the load drops this far.
+    for deviation in (-3.7, -5, -6):
+        setpoint = _setpoint(row, site["load"][0] + deviation)
+        best = _least_cost(site, modes, deviation)
+        cost = _least_cost(site, modes, deviation, setpoint)
+        assert cost - best < REGRET_TOLERANCE, (deviation, setpoint)
+
+
 def test_heat_pump_reaction_moves_a_later_hour_to_another_mode(
     app, db, no_value_after_the_schedule
 ):
