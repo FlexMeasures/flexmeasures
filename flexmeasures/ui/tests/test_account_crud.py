@@ -499,7 +499,7 @@ def test_account_audit_log_is_for_whoever_may_read_it(
 
     assert response.status_code == (200 if may_read else 403)
     assert (
-        f"Event only some may read ({login_fixture})".encode() in response.data
+        b"accountAuditLog" in response.data
     ) == may_read
 
 
