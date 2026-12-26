@@ -14,6 +14,8 @@ New features
 * The asset, sensor and organisation pages show the details a connector (or plugin) keeps under a namespace of its own, such as ``s2``, as a table of their own, for each namespace listed in the new ``FLEXMEASURES_ATTRIBUTE_NAMESPACES`` setting (by default ``s2``, ``ocpp``, ``matter``, ``eebus`` and ``modbus``) or in a plugin's ``__attribute_namespaces__``, and show lists and other mappings as JSON [see `PR #3048 <https://www.github.com/FlexMeasures/flexmeasures/pull/3048>`_ and `PR #3076 <https://www.github.com/FlexMeasures/flexmeasures/pull/3076>`_]
 * Clients can update an asset or sensor without overwriting what another client changed meanwhile: ``GET`` and ``PATCH`` on an asset or sensor send an ``ETag``, and ``PATCH`` with that ETag in ``If-Match`` is refused with ``412`` if the asset or sensor changed since (the new setting ``CORS_EXPOSE_HEADERS`` lets JavaScript on allowed cross-origins read that ETag); with ``?namespace=s2``, ``GET`` and ``PATCH`` work on one namespace of the attributes only, with an ETag of its own, so clients that each keep to their own namespace do not get in each other's way; each change to an asset's or sensor's attributes is audited per namespace (top-level key, such as ``attributes.s2``), with its old and new value [see `PR #3053 <https://www.github.com/FlexMeasures/flexmeasures/pull/3053>`_]
 * The listings of organisations, assets and users share a modern look, with the main button in the same place on each (the user listing now offers "Create user"), a search box next to the filters, avatars, asset type icons, roles in plain words and an ID column, and they sort correctly: organisations by their own number of assets or users, users by ID, and users who never logged in after those who did; every other table in the UI, such as those of an organisation's users and assets, an asset's sensors and child assets, audit logs and jobs, has the same look; login and audit log times show in the right timezone, hovering over a user no longer says "View this asset", and the UI says "organisation" for organisations (the menu says "Organisations", or a member's own organisation by name) [see `PR #3028 <https://www.github.com/FlexMeasures/flexmeasures/pull/3028>`_]
+* Each of a device's ``operation-modes`` can have its own ``charging-efficiency`` and ``discharging-efficiency``, for devices that convert differently per mode, such as a heat pump with a backup heater or a battery that is less efficient at low power; a mode without one uses the device's own, and the reaction rules of a device that sets ``react`` count with what each mode yields [see `PR #3101 <https://www.github.com/FlexMeasures/flexmeasures/pull/3101>`_]
+* The UI has a dark theme: choose between light (the default), dark or auto (which follows the device's setting) in the navigation bar; charts, maps and the API documentation follow along, exported chart images stay light, and an organisation's own colours are kept, lightened where text in them would be hard to read [see `PR #3102 <https://www.github.com/FlexMeasures/flexmeasures/pull/3102>`_]
 * Each asset has a **Connectors** page, where admins of its organisation pair and unpair devices, and everyone who may read the asset sees which devices are paired and connected; the host couples a connector to an asset with ``asset`` in ``FLEXMEASURES_CONNECTORS`` [see `PR #3100 <https://www.github.com/FlexMeasures/flexmeasures/pull/3100>`_]
 * Admins of an organisation can add a connector on the **Connectors** page of an asset themselves, once the host sets ``FLEXMEASURES_CONNECTOR_LINK_ORIGIN``: the connector pairs with FlexMeasures by a one-time installation code and then checks in every few seconds, so it needs neither an entry in ``FLEXMEASURES_CONNECTORS`` nor an open port behind a home router [see `PR #3104 <https://www.github.com/FlexMeasures/flexmeasures/pull/3104>`_]
 
@@ -21,6 +23,7 @@ Infrastructure / Support
 -------------------------
 * Five API tests that passed only after an earlier test had created the user they log in as now set up that user themselves, so each of them also passes when run on its own [see `PR #3079 <https://www.github.com/FlexMeasures/flexmeasures/pull/3079>`_]
 * A pre-commit hook (also run in CI) catches database migrations with more than one head, such as after merging two branches that each added a migration, and names the ``flexmeasures db merge`` command that joins them [see `PR #3078 <https://www.github.com/FlexMeasures/flexmeasures/pull/3078>`_]
+* Plugins that import data of an outside party, such as a market or weather service, can name that party's organisation (by overwriting ``get_provider_account`` in their data generator), so that the data their automations record on public assets can be filtered by organisation with ``source-account`` [see `PR #3094 <https://www.github.com/FlexMeasures/flexmeasures/pull/3094>`_]
 
 Bugfixes
 -----------
@@ -41,6 +44,26 @@ v1.2.2 | January xx, 2027
 Infrastructure / Support
 -------------------------
 * Schedules with reaction rules no longer serve the undocumented ``react`` and ``band`` of the v1.2.0 release candidates: each reaction object holds the ``reference`` and ``curve`` (and any ``groups``), from which clients can derive both [see `PR #3097 <https://www.github.com/FlexMeasures/flexmeasures/pull/3097>`_]
+
+Bugfixes
+-----------
+* Polling a job that waits for another one (such as each device's job in a sequential schedule, or a forecast over several cycles) tells the client what it waits for, rather than failing with a server error, and the job id returned for a sequential schedule serves each device's schedule [see `PR #3074 <https://www.github.com/FlexMeasures/flexmeasures/pull/3074>`_]
+
+
+v1.1.6 | January xx, 2027
+============================
+
+Bugfixes
+-----------
+* Polling a job that waits for another one (such as each device's job in a sequential schedule, or a forecast over several cycles) tells the client what it waits for, rather than failing with a server error, and the job id returned for a sequential schedule serves each device's schedule [see `PR #3074 <https://www.github.com/FlexMeasures/flexmeasures/pull/3074>`_]
+
+
+v1.0.6 | January xx, 2027
+============================
+
+Bugfixes
+-----------
+* Polling a job that waits for another one (such as each device's job in a sequential schedule, or a forecast over several cycles) tells the client what it waits for, rather than failing with a server error, and the job id returned for a sequential schedule serves each device's schedule [see `PR #3074 <https://www.github.com/FlexMeasures/flexmeasures/pull/3074>`_]
 
 
 v1.2.1 | December 21, 2026

@@ -317,5 +317,6 @@ It checks in every few seconds, so it can take some seconds before it answers, s
 
 With a connector, it shows the connector's health, its paired devices (and whether each is connected now) and the devices waiting to pair, as described under :ref:`admin_connectors`.
 Everyone who may read the asset can look. Adding and removing connectors, and pairing and unpairing devices, take the role ``account-admin`` in the asset's organisation, or ``consultant`` for it.
+The asset's audit log shows who added or removed a connector, asked for a pairing code, sent a code to a device, or unpaired a device.
 
 |

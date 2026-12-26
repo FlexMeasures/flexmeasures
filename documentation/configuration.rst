@@ -243,6 +243,8 @@ The path can be a complete URL or a relative from the app root.
 
 .. note:: You can also add extra styles for plugins with the usual Blueprint method. That is more elegant but only applies to the Blueprint's views.
 
+.. note:: Users can switch the UI to a dark theme. To have your styles follow along, use the CSS variables of the UI (such as ``--fm-surface``, ``--fm-text`` and ``--primary-text-color``) instead of fixed colours, or add rules under ``[data-bs-theme="dark"]``.
+
 Default: ``""``
 
 
