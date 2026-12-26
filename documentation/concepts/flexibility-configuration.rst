@@ -545,6 +545,7 @@ Where ``operation-modes`` state their own efficiencies, those do count: the heat
 Storage gets no value if energy is free after the schedule, or if nothing limits how much energy it can take in.
 
 The costs of the schedule list the value that the storages lost during the schedule as ``loss of stock value``, which is negative if they gained value.
+This can far exceed what the energy cost: energy that is needed right after the schedule, and that cannot be charged in time after it, counts at up to ten times the highest energy price.
 
 
 Reaction rules
