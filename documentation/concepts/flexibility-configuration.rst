@@ -570,6 +570,7 @@ For each storage that got a value, they say what a kWh is worth in each range of
 
 The first range starts at the lowest fill level, and the last one ends at the highest fill level, that the storage can reach by the end of the schedule.
 The ``asset`` is that of the (first) device using the storage, and ``state-of-charge`` is ``null`` for a storage without a sensor for it.
+Storages that you may not read, such as those of another organisation at the same site, are left out.
 
 
 Reaction rules

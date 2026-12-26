@@ -1259,6 +1259,71 @@ def test_asset_trigger_with_group_referencing_sensor_outside_asset_tree(
     assert len(app.queues["scheduling"]) == 0
 
 
+@pytest.mark.parametrize("same_organisation", [True, False])
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_stock_values_of_another_organisation_are_left_out(
+    app,
+    fresh_db,
+    add_market_prices_fresh_db,
+    setup_accounts_fresh_db,
+    setup_roles_users_fresh_db,
+    add_charging_station_assets_fresh_db,
+    keep_scheduling_queue_empty,
+    requesting_user,
+    same_organisation,
+):
+    """The schedule of a site says what the energy in each storage is worth, but only for storages that the user may read."""
+    assets = add_charging_station_assets_fresh_db
+    stations = [
+        assets["Test charging station (bidirectional)"],
+        assets["Test charging station"],
+    ]
+    soc_sensors = [assets["bi-soc"], assets["uni-soc"]]
+    hub = stations[0].parent_asset
+    price = {"sensor": add_market_prices_fresh_db["epex_da"].id}
+    message = message_for_trigger_schedule(resolution="PT30M")
+    message["flex-context"] = {
+        "consumption-price": price,
+        "production-price": price,
+        "site-power-capacity": "1 TW",
+    }
+    message["flex-model"] = [
+        {
+            **message["flex-model"],
+            "sensor": station.sensors[0].id,
+            "state-of-charge": {"sensor": soc_sensor.id},
+        }
+        for station, soc_sensor in zip(stations, soc_sensors)
+    ]
+    message["force-new-job-creation"] = True
+    with app.test_client() as client:
+        response = client.post(
+            url_for("AssetAPI:trigger_schedule", id=hub.id), json=message
+        )
+        assert response.status_code == 202, response.json
+        work_on_rq(app.queues["scheduling"], exc_handler=handle_scheduling_exception)
+        if not same_organisation:
+            stations[1].owner = setup_accounts_fresh_db["Dummy"]
+            fresh_db.session.commit()
+        response = client.get(
+            url_for(
+                "SensorAPI:get_schedule",
+                id=stations[0].sensors[0].id,
+                uuid=response.json["schedule"],
+            )
+        )
+    assert response.status_code == 200, response.json
+    stocks = response.json["scheduler_info"]["stock-values"]
+    n_readable = 2 if same_organisation else 1
+    assert [(stock["asset"], stock["state-of-charge"]) for stock in stocks] == [
+        (station.id, {"sensor": soc_sensor.id})
+        for station, soc_sensor in zip(stations[:n_readable], soc_sensors)
+    ]
+    assert all(stock["values"] for stock in stocks)
+
+
 @pytest.mark.parametrize("infeasible_device", [0, 1])
 @pytest.mark.parametrize(
     "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
