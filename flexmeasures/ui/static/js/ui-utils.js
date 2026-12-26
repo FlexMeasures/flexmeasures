@@ -356,7 +356,7 @@ export function flattenErrorPayload(payload, parentKey = null) {
   ) {
     return [
       parentKey
-        ? `\n <b>${parentKey}</b>: ${String(payload)}`
+        ? `${parentKey}: ${String(payload)}`
         : String(payload),
     ];
   }
