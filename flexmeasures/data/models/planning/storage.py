@@ -5751,7 +5751,13 @@ class StorageScheduler(MetaStorageScheduler):
 
         options: list[list[ModeOption]] = []
         costs_at_connection = []
+        # Per slot, the stock changes a reaction can make there: a deviation may leave room for more than a hard site capacity allows in the plan.
+        reach = []
         for t in range(n):
+            changes = [own_changes[t]]
+            for least, most, rate in mode_stretches(t, -np.inf, np.inf):
+                changes += [rate * least, rate * most]
+            reach.append((min(changes), max(changes)))
             cost, bends, limit_low, limit_high = connection_costs(t)
             costs_at_connection.append((cost, np.array(bends)))
             # The plan itself is always an option, whatever the solver's tolerance made of it.
@@ -5796,6 +5802,7 @@ class StorageScheduler(MetaStorageScheduler):
                 )
                 for limits in soft_limits
             ],
+            reach,
         )
 
         # Differences this small are left out of the curves, as they only add breakpoints.

@@ -140,7 +140,7 @@ def _site_rules(
         load,
         price_fields,
         end,
-        site_power_capacity="100 kW",
+        site_power_capacity=f"{site.get('capacity', 100)} kW",
         flex_model=[*before, device, *after],
         flex_context_extra=flex_context,
     )
@@ -364,6 +364,29 @@ def test_charger_reacts_as_well_as_the_best_plan(app, db, kind, seed):
         assert np.isfinite(best), "some plan must meet the target"
         cost = _least_cost(site, modes, deviation, setpoint)
         assert cost - best < REGRET_TOLERANCE, (deviation, setpoint)
+
+
+def test_charger_planned_at_the_site_capacity_uses_room_that_opens_up(app, db):
+    """A charger that the site's capacity holds back in the plan charges faster once the load drops, although its plan could not have filled the stock that far."""
+    site = dict(
+        load=[7.5, 3.4, 5.6],
+        import_price=[0.065, 0.18, 0.126],
+        export_price=[0, 0.043, -0.068],
+        usage=[0, 0, 0],
+        soc_start=0.6,
+        soc_max=12,
+        capacity=12,
+    )
+    row = _rules(db, "Charger at the site capacity", site, CHARGER).iloc[0]
+    assert 1000 * row["p"] == pytest.approx(4.5), "the capacity binds in the plan"
+    for deviation, expected in [(-0.1, 4.6), (-0.2, 4.7), (-0.3, 4.8), (-3, 4.8)]:
+        setpoint = _setpoint(row, site["load"][0] + deviation)
+        assert setpoint == pytest.approx(expected, abs=2e-3), deviation
+        # Here, the capacity does not bind in the least costly plan, so the program can leave it out.
+        if deviation <= -0.3:
+            best = _least_cost(site, CHARGER, deviation)
+            cost = _least_cost(site, CHARGER, deviation, setpoint)
+            assert cost - best < REGRET_TOLERANCE, deviation
 
 
 def test_heat_pump_reaction_moves_a_later_hour_to_another_mode(app, db):

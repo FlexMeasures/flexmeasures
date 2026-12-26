@@ -363,6 +363,7 @@ def costs_of_later_slots(
     changes: np.ndarray,
     counted: np.ndarray,
     soft_costs: list[tuple[Callable, np.ndarray] | None],
+    reach: list[tuple[float, float]] | None = None,
 ) -> list[StockCost | None]:
     """Per slot, the least that all later slots cost, by the stock at the end of the slot (including what that stock itself costs), or None where they cannot keep to the stock limits.
 
@@ -376,6 +377,8 @@ def costs_of_later_slots(
     :param changes:     Per slot, the stock change from anything else.
     :param counted:     Per slot, the share of a stock change that storage losses leave.
     :param soft_costs:  Per slot, a continuous piecewise-linear cost of the stock at its end, and where it bends, or None.
+    :param reach:       Per slot, the least and greatest stock change that a reaction in that slot can make.
+                        That can be more than its options hold, as those keep to the site's capacity where nothing deviates. By default, that of the options.
     """
     n = len(options)
     slack = COST_SLACK * cost_scale(options)
@@ -383,8 +386,11 @@ def costs_of_later_slots(
     low, high = np.array(low, dtype=float), np.array(high, dtype=float)
     least = greatest = initial
     for k in range(n):
-        smallest = min(option.low for option in options[k]) + changes[k]
-        largest = max(option.high for option in options[k]) + changes[k]
+        smallest = min(option.low for option in options[k])
+        largest = max(option.high for option in options[k])
+        if reach is not None:
+            smallest, largest = min(smallest, reach[k][0]), max(largest, reach[k][1])
+        smallest, largest = smallest + changes[k], largest + changes[k]
         least = kept[k] * least + counted[k] * smallest
         greatest = kept[k] * greatest + counted[k] * largest
         margin = 1e-3 * (greatest - least) + STOCK_NOISE
