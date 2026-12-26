@@ -618,9 +618,27 @@ However, here are some tips to model a buffer correctly:
    - Describe the thermal energy content in kWh or MWh.
    - Set ``soc-minima`` to the accumulative usage forecast.
    - Set ``charging-efficiency`` to the sensor describing the :abbr:`COP (coefficient of performance)` values.
+   - If the COP depends on how the device runs, such as for a heat pump with a resistive backup heater, list its ``operation-modes`` and set the ``charging-efficiency`` of each mode.
    - Set ``storage-efficiency`` to a value below 100% to model (heat) loss.
 
    For a hands-on example of a heat buffer fed by multiple devices, see :ref:`tut_multi_feed_storage`.
+
+Losses that do not scale with power, such as what an inverter uses just to be running, weigh heavier at low power, which a single (dis)charging efficiency cannot express.
+They can be approximated by splitting a power range into several ``operation-modes``, each with the efficiency around the middle of its range.
+For example, a battery that loses 0.1 kW whenever it charges (at up to 5 kW) stores about 90% at 1 kW and about 97% at 3.5 kW:
+
+.. code-block:: json
+
+    {
+        "operation-modes": [
+            {"consumption-range": ["0 kW", "0 kW"]},
+            {"consumption-range": ["0.2 kW", "2 kW"], "charging-efficiency": "90%"},
+            {"consumption-range": ["2 kW", "5 kW"], "charging-efficiency": "97%"},
+            {"production-range": ["0 kW", "5 kW"]}
+        ]
+    }
+
+More modes make for a closer approximation, and for a longer solve time.
 
 If the flex model describes an infeasible problem for the storage scheduler, the failure should remain visible.
 By default, ``soc-minima`` and ``soc-maxima`` are relaxed into soft constraints, so the scheduler can still return a useful schedule when these boundaries cannot be fully met.

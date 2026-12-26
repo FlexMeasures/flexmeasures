@@ -435,7 +435,7 @@ def typical_bounds(
     for d, constraints in enumerate(device_constraints):
         bands = constraints.attrs.get("operation_modes")
         if bands:
-            lows, highs = zip(*bands)
+            lows, highs = zip(*(band[:2] for band in bands))
             during.derivative_min[d] = np.maximum(during.derivative_min[d], min(lows))
             during.derivative_max[d] = np.minimum(during.derivative_max[d], max(highs))
     after = DeviceBounds(
