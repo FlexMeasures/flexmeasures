@@ -20,6 +20,11 @@
       {% else %}
       {% include "connectors/_no_connector.html" %}
       {% endfor %}
+      {% if user_may_register %}
+      {% include "connectors/_register_connector.html" %}
+      {% elif registration_error %}
+      <div class="alert alert-danger" role="alert">{{ registration_error }}</div>
+      {% endif %}
     </div>
     <div class="col-md-2"></div>
   </div>

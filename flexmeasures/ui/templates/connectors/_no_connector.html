@@ -1,15 +1,17 @@
 {# What the Connectors page of an asset shows when the asset has no connector: where to find one, or how to get one.
-   Takes: asset and ancestor_with_connector (the nearest asset above it with a connector, or None). #}
+   Takes: asset and ancestor_with_connector (the nearest asset above it with a connector, or None), and user_may_register (whether the page also offers to register one). #}
 <div class="card mb-3" id="noConnector">
   <h3>Connectors</h3>
   <p>A connector links devices, such as a charger, a battery or a heat pump, to FlexMeasures over a protocol such as S2. Once a device is paired with it, FlexMeasures can plan for that device and send it limits.</p>
   {% if ancestor_with_connector %}
   <p>{{ asset.name }} has no connector of its own. Devices here are paired through <a href="{{ url_for('AssetCrudUI:connectors', id=ancestor_with_connector.id) }}">the connectors of {{ ancestor_with_connector.name }}</a>.</p>
+  {% elif user_may_register %}
+  <p>{{ asset.name }} has no connector yet. Add one below.</p>
   {% elif user_has_admin_reader_rights %}
   <p>{{ asset.name }} has no connector yet. To add one, run a connector for this asset and list it in the <code>FLEXMEASURES_CONNECTORS</code> setting of this server, with this asset's ID:</p>
   <pre><code>{"name": "{{ asset.name }}", "admin_url": "https://...", "token": "...", "asset": {{ asset.id }}}</code></pre>
   <p>See <a href="https://flexmeasures.readthedocs.io/latest/configuration.html#connectors-config" target="_blank" rel="noopener">the documentation of this setting</a>.</p>
   {% else %}
-  <p>{{ asset.name }} has no connector yet. Ask the host of this server to set one up for it, and mention asset ID {{ asset.id }}.</p>
+  <p>{{ asset.name }} has no connector yet. Ask {% if link_origin %}an admin of its organisation, or {% endif %}the host of this server to set one up for it, and mention asset ID {{ asset.id }}.</p>
   {% endif %}
 </div>

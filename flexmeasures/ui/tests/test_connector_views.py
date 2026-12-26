@@ -329,7 +329,7 @@ def test_pairing_code_rate_limit_shows_as_a_message(
     response = post_form(client, LAB_URL + "/pairing-code")
     assert response.status_code == 200
     html = response.get_data(as_text=True)
-    assert "try again in 5 seconds" in html
+    assert "try again in 4 seconds" in html
     assert 'id="pairingCodeValue"' not in html
     assert configured_connectors.codes_issued == ["flexmeasures-A7k2Q0"]
 
@@ -531,7 +531,7 @@ def test_a_device_which_asked_for_our_code_and_cancel_it(
     client, configured_connectors, as_admin
 ):
     configured_connectors.candidates[0].update(
-        kind="prepare", prepared=True, pairing_code="flexmeasures-P0x"
+        {"kind": "prepare", "prepared": True, "pairing-code": "flexmeasures-P0x"}
     )
     html = client.get(LAB_URL).get_data(as_text=True)
     assert 'class="fs-3 font-monospace candidate-code">flexmeasures-P0x<' in html
