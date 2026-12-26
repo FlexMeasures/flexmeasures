@@ -47,6 +47,39 @@ function getTimeZoneOffset(date, timeZone) {
  * @param {number} increment - The number of days to increment between iterations.
  * @returns {number} The count of DST transitions within the specified range.
  */
+/** Read the clock of a timezone at a given moment, as if it were UTC. Both are in milliseconds since the epoch. */
+function toWallClock(ms, timeZone) {
+    const parts = {};
+    // hourCycle h23 writes midnight as 00:00, rather than as 24:00
+    const format = new Intl.DateTimeFormat('en-US', {
+        timeZone, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric',
+    });
+    for (const { type, value } of format.formatToParts(ms)) parts[type] = Number(value);
+    return Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second) + (((ms % 1000) + 1000) % 1000);
+}
+
+/**
+ * Add calendar months and days to a moment, on the calendar of a timezone.
+ *
+ * For example, adding a day to midnight gives the next midnight, also if the clock changes in between.
+ *
+ * @param {number} ms - The moment, in milliseconds since the epoch.
+ * @param {{months: number, days: number, timezone: string}} calendar - What to add, and whose calendar to use.
+ * @returns {number} The resulting moment, in milliseconds since the epoch.
+ */
+export function addCalendarUnits(ms, { months = 0, days = 0, timezone }) {
+    const wall = new Date(toWallClock(ms, timezone));
+    const dayOfMonth = wall.getUTCDate();
+    wall.setUTCDate(1);
+    wall.setUTCMonth(wall.getUTCMonth() + months);
+    const lastDay = new Date(Date.UTC(wall.getUTCFullYear(), wall.getUTCMonth() + 1, 0)).getUTCDate();
+    wall.setUTCDate(Math.min(dayOfMonth, lastDay) + days);
+    // Go back from the clock to the moment, using the UTC offset that applies at that moment
+    let result = ms + (wall.getTime() - toWallClock(ms, timezone));
+    for (let i = 0; i < 2; i++) result += wall.getTime() - toWallClock(result, timezone);
+    return result;
+}
+
 export function countDSTTransitions(startDate, endDate, increment) {
     let transitions = 0;
     let currentDate = new Date(startDate);

@@ -1481,6 +1481,7 @@ class GenericAsset(db.Model, AuthModelMixin):
                             "asset_id", getattr(sensor, "generic_asset_id", None)
                         ),
                         "asset_description": sensor_dict.get("asset_description", ""),
+                        **sensor.calendar,
                     }
 
                     if bdf.event_resolution > timedelta(0):

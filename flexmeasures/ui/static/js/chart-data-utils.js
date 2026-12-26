@@ -47,6 +47,7 @@ export function decompressChartData(responseData) {
           sensor_unit: sensor.unit || "",
           unit: sensor.unit || "",
           event_resolution: sensor.event_resolution,
+          ...(sensor.calendar ? { calendar: sensor.calendar } : {}),
           description: sensor.description || "",
           asset_id: sensor.asset_id,
           asset_description: sensor.asset_description || "",

@@ -17,6 +17,7 @@ from sqlalchemy.schema import UniqueConstraint
 from sqlalchemy import inspect
 from sqlalchemy.dialects.postgresql import JSONB
 import timely_beliefs as tb
+from timely_beliefs import NominalDuration
 from timely_beliefs.beliefs.materialized_views import get_most_recent_beliefs_mview
 from timely_beliefs.beliefs.probabilistic_utils import get_median_belief
 import timely_beliefs.utils as tb_utils
@@ -553,6 +554,7 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
                     "asset_id", getattr(self, "generic_asset_id", None)
                 ),
                 "asset_description": sensor_dict.get("asset_description", ""),
+                **self.calendar,
             }
 
             all_records, sources_metadata = compress_belief_records(df, self.id)
@@ -724,6 +726,23 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
             description=f"{self.name} ({self.generic_asset.name})",
             asset_description=f"{self.generic_asset.name}"
             + (f" ({parent_asset.name})" if parent_asset is not None else ""),
+            **self.calendar,
+        )
+
+    @property
+    def calendar(self) -> dict[str, dict]:
+        """What a chart needs to know to find the end of each event, in case the resolution has calendar units; empty otherwise.
+
+        The event_resolution in seconds is just an average then, as not all days, months or years last equally long.
+        """
+        if not isinstance(self.event_resolution, NominalDuration):
+            return {}
+        return dict(
+            calendar=dict(
+                months=self.event_resolution.months,
+                days=self.event_resolution.days,
+                timezone=self.timezone,
+            )
         )
 
     def to_dict(self) -> dict:

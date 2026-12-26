@@ -12,6 +12,7 @@ v3.0-45 | January xx, 2027
 - ``POST /api/v3_0/sensors/<id>/data`` for a sensor that records per day (or month or year) divides a ``duration`` in calendar units on the calendar, so three values over ``P3D`` are daily values, also if the clock changes. A ``duration`` in time is accepted if it is exactly how long those days take, such as ``PT71H`` for three days of which one has 23 hours, and is refused with a 422 otherwise. For sensors that record per month or year, the ``duration`` may be in months or years.
 - ``GET /api/v3_0/sensors/<id>/data`` returns the ``resolution`` of daily data as ``P1D`` rather than ``PT24H``, and takes a requested ``resolution`` in either form.
 - ``POST /api/v3_0/sensors/<id>/schedules/trigger`` refuses a ``resolution`` in calendar units (such as ``P1D``), as a schedule consists of steps of equal length; use ``PT24H`` instead. A ``resolution`` that does not fit the resolution of the sensor is refused with a 422, too, rather than failing with a 500. Without a ``resolution``, a schedule for a daily sensor is computed per hour.
+- The sensor details in chart data (such as ``GET /api/v3_0/assets/<id>/chart_data``) have a new field ``calendar`` for sensors that record in calendar units, with the ``months`` and ``days`` that each event lasts and the ``timezone`` to count them in; for these sensors, ``event_resolution`` is an average in seconds.
 - ``DELETE /api/v3_0/sensors/<id>/data`` and ``GET /api/v3_0/sensors/<id>/stats`` find the end of a day on the calendar of the sensor.
 
 v3.0-44 | January xx, 2027

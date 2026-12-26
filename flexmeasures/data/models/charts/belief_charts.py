@@ -3,6 +3,8 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import datetime, timedelta
 
+from timely_beliefs import NominalDuration
+
 from flexmeasures.data.models.charts.defaults import (
     FIELD_DEFINITIONS,
     REPLAY_RULER,
@@ -160,6 +162,23 @@ def create_bar_chart_or_histogram_specs(
         x = event_start_field_definition
         y = event_value_field_definition
 
+    # Not all calendar days, months or years last equally long, so for these, let each bar run from the start of its event until the end
+    event_end_transformation = []
+    x2 = {}
+    if (
+        chart_type != "histogram"
+        and mark_type == "bar"
+        and isinstance(sensor.event_resolution, NominalDuration)
+    ):
+        x = {k: v for k, v in x.items() if k != "timeUnit"}
+        x2 = {"x2": {"field": "event_end"}}
+        event_end_transformation = [
+            {
+                "calculate": f"timeOffset('day', timeOffset('month', datum.event_start, {sensor.event_resolution.months}), {sensor.event_resolution.days})",
+                "as": "event_end",
+            }
+        ]
+
     chart_specs = {
         "description": description,
         "title": capitalize(sensor.name) if sensor.name != sensor.sensor_type else None,
@@ -173,6 +192,7 @@ def create_bar_chart_or_histogram_specs(
                 },
                 "encoding": {
                     "x": x,
+                    **x2,
                     "y": y,
                     "stroke": {
                         "condition": {
@@ -212,6 +232,7 @@ def create_bar_chart_or_histogram_specs(
                         "as": "source_name_and_id",
                     },
                     *source_legend_label_transformation,
+                    *event_end_transformation,
                 ],
                 "selection": {
                     "scroll": {"type": "interval", "bind": "scales", "encodings": ["x"]}
