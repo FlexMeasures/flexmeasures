@@ -223,6 +223,7 @@ Infrastructure / Support
 
 Bugfixes
 -----------
+* Stock-only state-of-charge targets no longer trigger a zero-hour maximum scheduling horizon warning when the referenced sensor is instantaneous [see `PR #3022 <https://www.github.com/FlexMeasures/flexmeasures/pull/3022>`_]
 
 **Scheduling**
 
