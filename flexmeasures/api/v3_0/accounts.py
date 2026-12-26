@@ -21,7 +21,7 @@ from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.services.accounts import (
     create_account,
     get_accounts,
-    get_audit_log_records,
+    
 )
 from flexmeasures.api.common.responses import unprocessable_entity
 from flexmeasures.api.common.utils.api_utils import refuse_annotation_end_change
@@ -33,7 +33,7 @@ from flexmeasures.data.schemas.account import (
 )
 from flexmeasures.data.schemas.annotations import AnnotationSchema
 from flexmeasures.utils.time_utils import as_user_time_isoformat, server_now
-from flexmeasures.api.common.schemas.users import AccountAPIQuerySchema
+from flexmeasures.api.v3_0.audit import AccountAPIQuerySchema, audit_log_response
 
 """
 API endpoints to manage accounts.
@@ -511,7 +511,7 @@ class AccountAPI(FlaskView):
         ctx_loader=AuditLog.account_table_acl,
     )
     @as_json
-    def auditlog(self, id: int, account: Account):
+    def auditlog(self, id: int, account: Account, **kwargs):
         """
         .. :quickref: Accounts; Get the history of actions for a specific account.
         ---
@@ -548,7 +548,7 @@ class AccountAPI(FlaskView):
                           description: Timestamp when the event occurred, in the timezone of the requesting user.
                         active_user_id:
                           type: integer
-                          description: The ID of the user who performed the action.
+                          description: The ID of the user who performed the action. With a `page` query parameter, the response is paginated like the asset and user audit logs, and entries also carry `active_user_name`.
                   examples:
                     account_history_list:
                       summary: A list of account history events
@@ -570,17 +570,9 @@ class AccountAPI(FlaskView):
           tags:
             - Accounts
         """
-        audit_logs = get_audit_log_records(account)
-        audit_logs = [
-            {
-                "event": log.event,
-                "event_datetime": as_user_time_isoformat(log.event_datetime),
-                "active_user_id": log.active_user_id,
-            }
-            for log in audit_logs
-        ]
-        return audit_logs, 200
-
+        from flask import request
+        return audit_log_response(account, request.args), 200
+            
     @route("/<id>/annotations", methods=["POST"])
     @use_kwargs({"account": AccountIdField(data_key="id")}, location="path")
     @use_args(annotation_schema)
