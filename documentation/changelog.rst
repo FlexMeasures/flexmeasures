@@ -14,6 +14,7 @@ Infrastructure / Support
 Bugfixes
 -----------
 * Polling a job that waits for another one (such as each device's job in a sequential schedule, or a forecast over several cycles) tells the client what it waits for, rather than failing with a server error, and the job id returned for a sequential schedule serves each device's schedule [see `PR #3074 <https://www.github.com/FlexMeasures/flexmeasures/pull/3074>`_]
+* A device with reaction rules that stayed off in the plan, because its least power (as set by its ``operation-modes``) did not fit within a site capacity, reacts once the load leaves room for it [see `PR #3113 <https://www.github.com/FlexMeasures/flexmeasures/pull/3113>`_]
 
 
 v1.2.1 | December 21, 2026

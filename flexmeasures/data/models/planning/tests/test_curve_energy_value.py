@@ -443,6 +443,61 @@ def test_a_battery_discharging_all_it_can_keeps_discharging_when_the_load_drops(
     assert outcome["plan_price"]["regret_eur"] > 0.1
 
 
+@pytest.mark.parametrize("hard", [True, False], ids=["hard", "breach-priced"])
+def test_a_charger_kept_off_by_the_site_capacity_uses_room_that_opens_up(app, db, hard):
+    """A charger is planned to charge in the dear second hour, as its least power (1.4 kW) does not fit within the site's 9 kW import capacity in the cheap first one.
+
+    When the load drops by 6 kW in the first hour, it should charge there, although that saves more than charging costs there.
+    """
+    from flexmeasures.data.models.planning.tests.test_reaction import (
+        _battery_flex_model,
+        _build_site,
+        _compute_reaction,
+    )
+
+    site, power, load_sensor, price_fields, end = _build_site(
+        db,
+        site_name=f"Curve value (charger kept off, {hard})",
+        consumption_prices=[100, 300],
+        production_prices=[0, 0],
+        load_kw=[8, 0],
+        n_hours=2,
+    )
+    charger = _battery_flex_model(
+        power,
+        **{
+            "power-capacity": "5 kW",
+            "production-capacity": "0 kW",
+            "soc-at-start": "0 kWh",
+            "soc-minima": [{"datetime": end.isoformat(), "value": "4 kWh"}],
+            "charging-efficiency": "90 %",
+            "operation-modes": [
+                {"consumption-range": ["0 kW", "0 kW"]},
+                {"consumption-range": ["1.4 kW", "5 kW"]},
+            ],
+        },
+    )
+    rules = _compute_reaction(
+        site,
+        power,
+        load_sensor,
+        price_fields,
+        end,
+        site_power_capacity="9 kW" if hard else "100 kW",
+        flex_model=[charger],
+        flex_context_extra=None if hard else {"site-consumption-capacity": "9 kW"},
+    )
+    row = rules[power.id]["data"].iloc[0]
+    assert 1000 * row["p"] == pytest.approx(0, abs=1e-3)
+
+    def setpoint(load):
+        deviations, powers = row["curve"]
+        return 1000 * np.interp(load / 1000 - row["reference"], deviations, powers)
+
+    assert setpoint(7.9) == pytest.approx(0, abs=1e-3), "1.4 kW does not fit here"
+    assert setpoint(2) >= 3
+
+
 def test_pv_fills_an_import_capacity_at_a_negative_price(app, db, monkeypatch):
     """Importing pays (-50 EUR/MWh), so the plan imports up to the 4 kW hard capacity, curtailing a PV panel from 3 kW to 2 kW under a 6 kW load.
 
@@ -557,7 +612,9 @@ def test_a_value_of_energy_steps_down_where_an_exchange_runs_out():
             gain_higher=np.zeros(3),
             cost_lower=np.zeros(3),
             slope_below=np.array([50.0, 80.0, 60.0]),
+            cap_down=np.array([50.0, 80.0, 60.0]),
             slope_above=np.array([200.0, 90.0, 70.0]),
+            cap_up=np.array([200.0, 90.0, 70.0]),
         )
     }
     kinks = scheduler._device_energy_value_kinks(0, 1e-9)[0]
@@ -598,7 +655,9 @@ def test_a_soft_stock_limit_prices_an_exchange_from_where_it_is_crossed():
             ],
             stock_tolerance=1e-9,
             slope_below=np.array([50.0, 80.0, 60.0]),
+            cap_down=np.array([50.0, 80.0, 60.0]),
             slope_above=np.array([200.0, 90.0, 70.0]),
+            cap_up=np.array([200.0, 90.0, 70.0]),
         )
     }
     kinks = scheduler._device_energy_value_kinks(0, 1e-9)[0]
