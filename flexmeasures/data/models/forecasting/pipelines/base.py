@@ -143,6 +143,28 @@ def _drop_source_types(
     return df[kept]
 
 
+def _start_overlapping_reading_at(
+    event_starts: pd.DatetimeIndex, window_start: datetime
+) -> tuple[pd.DatetimeIndex, np.ndarray]:
+    """Let the reading that is ongoing at the start of the window start there.
+
+    A reading with a coarser resolution than the target's may have started before the window, while still covering its first rows.
+
+    :param event_starts:    Event starts of the loaded readings.
+    :param window_start:    Start of the window for which readings are loaded.
+    :returns:               The event starts, none of them before the window,
+                            and a mask of the readings to keep, which leaves out those that ended by the start of the window.
+    """
+    is_early = np.asarray(event_starts < window_start)
+    if not is_early.any():
+        return event_starts, np.ones(len(event_starts), dtype=bool)
+    # Only the last reading to start by the window's start is ongoing.
+    # An earlier one can be loaded, too, where a day is shorter than its sensor's resolution, due to a daylight saving time change.
+    ongoing_start = event_starts[np.asarray(event_starts <= window_start)].max()
+    is_kept = np.asarray(event_starts >= ongoing_start)
+    return event_starts.where(~is_early, pd.Timestamp(window_start)), is_kept
+
+
 def _realized_column(name: str) -> str:
     """Name of the column that flags which of a regressor's beliefs are realized."""
     return f"{name}__realized"
@@ -497,8 +519,8 @@ class BasePipeline:
             # This is computed before event starts are floored onto the target's slots, which would move the knowledge times.
             df["is_realized"] = np.asarray(df.belief_horizons <= timedelta(0))
             try:
-                # We resample regressors to the target sensor's resolution so they align in time.
-                # This ensures the resulting DataFrame can be used directly for predictions.
+                # We floor event starts to the target sensor's resolution so they align in time.
+                # Readings with a coarser resolution are repeated over the rows they cover later on, when filling missing values.
                 event_starts = df.event_starts
                 try:
                     floored = event_starts.floor(self.target_sensor.event_resolution)
@@ -509,6 +531,14 @@ class BasePipeline:
                         .floor(self.target_sensor.event_resolution)
                         .tz_convert(event_starts.tz)
                     )
+                if (
+                    self.event_starts_after is not None
+                    and sensor.event_resolution > self.target_sensor.event_resolution
+                ):
+                    floored, is_kept = _start_overlapping_reading_at(
+                        floored, self.event_starts_after
+                    )
+                    df, floored = df[is_kept], floored[is_kept]
                 df = tb_utils.replace_multi_index_level(df, "event_start", floored)
             except Exception as e:
                 logging.warning(f"Error during custom resample for {name}: {e}")
@@ -1214,7 +1244,8 @@ class BasePipeline:
         """
         Detects and fills missing values in a time series.
 
-        This method interpolates missing values in the time series using the `pd.DataFrame.interpolate()` method.
+        A reading of a sensor with a coarser resolution than the target's is repeated over the rows it covers.
+        This method then interpolates missing values in the time series using the `pd.DataFrame.interpolate()` method.
 
         Parameters:
         - df (pd.DataFrame): The input dataframe containing time series data with a "time" column.
@@ -1308,7 +1339,7 @@ class BasePipeline:
 
         Works in pandas and numpy, and converts to a Darts ``TimeSeries`` only at the end,
         because converting to Darts and back is most of the cost of preparing the inputs of a forecast step.
-        Fills gaps the way Darts' ``MissingValuesFiller`` does.
+        Repeats each reading over the rows its sensor's resolution spans, and fills the remaining gaps the way Darts' ``MissingValuesFiller`` does.
 
         :param data:                Frame with the columns "event_start" (naive UTC) and ``sensor_name``.
         :param start:               Naive UTC start of the expected window.
@@ -1340,24 +1371,20 @@ class BasePipeline:
         last = max(end, column.index[-1]) if len(column) else end
         index = pd.date_range(first, last, freq=resolution)
         values = column.reindex(index).to_numpy()
+        # A reading covers the rows its sensor's resolution spans, so an hourly regressor's reading holds for four 15-minute rows,
+        # and an instantaneous one covers just its own row.
+        rows_per_reading = max(1, sensor.event_resolution // resolution)
+        if rows_per_reading > 1:
+            values = pd.Series(values).ffill(limit=rows_per_reading - 1).to_numpy()
         is_missing = np.isnan(values)
 
         # Runs of consecutive missing rows are gaps
         edges = np.diff(np.concatenate(([0], is_missing.view(np.int8), [0])))
         gap_starts = np.flatnonzero(edges == 1)
         gap_ends = np.flatnonzero(edges == -1) - 1
-        # Count, at the target resolution, the window's rows that no reading covers.
-        # A reading covers the rows its sensor's resolution spans, so a complete hourly regressor leaves no 15-minute row uncovered,
-        # and an instantaneous one covers just its own row.
-        rows_per_reading = max(1, sensor.event_resolution // resolution)
-        is_covered = (
-            pd.Series(~is_missing)
-            .rolling(rows_per_reading, min_periods=1)
-            .max()
-            .to_numpy(dtype=bool)
-        )
+        # Count, at the target resolution, the window's rows that no reading covers
         in_window = (index >= start) & (index <= end)
-        total_missing = int((~is_covered & in_window).sum())
+        total_missing = int((is_missing & in_window).sum())
 
         # Total expected rows in full dataset
         total_expected = int((end - start) / resolution) + 1
