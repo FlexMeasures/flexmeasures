@@ -1,7 +1,7 @@
 """add connector registration
 
 Revision ID: a4d7c2e91b58
-Revises: e872b1143fef
+Revises: f3a91c5d7e20
 Create Date: 2026-12-25 12:00:00.000000
 
 """
@@ -11,7 +11,7 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision = "a4d7c2e91b58"
-down_revision = "e872b1143fef"
+down_revision = "f3a91c5d7e20"
 branch_labels = None
 depends_on = None
 

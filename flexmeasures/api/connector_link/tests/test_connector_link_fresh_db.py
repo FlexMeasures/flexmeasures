@@ -256,7 +256,7 @@ def _in_app_context(function):
 
 
 def test_a_transferred_connector_keeps_running(link_server):
-    """When its asset moves to another organisation, the connector goes on recording data with the tokens it has, under the same data source."""
+    """When its asset moves to another organisation, the connector goes on recording data with the tokens it has, under the same data sources."""
     registration_id, code = register()
     connector = StubConnector(link_server)
     connector.pair(code)
@@ -274,7 +274,7 @@ def test_a_transferred_connector_keeps_running(link_server):
     db.session.add_all([left_behind, *sensors])
     db.session.commit()
 
-    def record(sensor: Sensor, hour: int) -> int:
+    def record(sensor: Sensor, hour: int, **source) -> int:
         return connector.api(
             "POST",
             f"/api/v3_0/sensors/{sensor.id}/data",
@@ -283,16 +283,19 @@ def test_a_transferred_connector_keeps_running(link_server):
                 "duration": "PT0H",
                 "values": [1.0],
                 "unit": "kW",
+                **source,
             },
         ).status_code
 
     try:
         assert [record(sensor, 10) for sensor in sensors] == [200, 200]
+        assert record(sensors[0], 12, **{"source-type": "forecaster"}) == 200
         tokens = dict(connector.store)
         home.owner = new
         connector_pairing.hand_over_connectors(home)
         db.session.commit()
         assert [record(sensor, 11) for sensor in sensors] == [200, 403]
+        assert record(sensors[0], 13, **{"source-type": "forecaster"}) == 200
         assert admin_client(registration_id).create_pairing_code()["code"]
         assert connector.refusal is None
         assert connector.store == tokens
@@ -301,7 +304,8 @@ def test_a_transferred_connector_keeps_running(link_server):
     sources = db.session.scalars(
         db.select(DataSource).filter_by(user_id=registration.user_id)
     ).all()
-    assert [source.account for source in sources] == [new]
+    assert sorted(source.type for source in sources) == ["forecaster", "user"]
+    assert [source.account for source in sources] == [new, new]
 
 
 def test_revoking_ends_the_check_ins_and_says_why(link_server):
