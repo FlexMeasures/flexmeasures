@@ -66,6 +66,9 @@
     <span class="badge {{ section.badge }}" id="connectorStatus{{ id_suffix }}">{{ section.status }}</span>
   </h3>
   <small>{% if section.kind != "connector" %}{{ section.kind }} connector{% else %}Connector{% endif %}{% if section.registration %}, which connects to FlexMeasures by itself{% elif user_has_admin_reader_rights %}, managed at <span class="font-monospace">{{ connector.admin_url }}</span>{% endif %}{% if not origin and connector.asset_id %}, pairing the devices of {% if section.asset %}<a href="{{ url_for('AssetCrudUI:connectors', id=connector.asset_id) }}">{{ section.asset.name }}</a>{% else %}asset {{ connector.asset_id }}, which does not exist{% endif %}{% endif %}</small>
+  {% if section.last_check_in %}
+  <div class="small text-muted">Last check-in: <span title="{{ section.last_check_in | localized_datetime }}">{{ section.last_check_in | naturalized_datetime }}</span>. This page shows what the connector reported then.</div>
+  {% endif %}
   {% if section.health %}
   <div class="table-responsive mt-2">
     <table class="table table-striped">
@@ -157,7 +160,7 @@
           <td>{{ device.control_type or "–" }}</td>
           {% if section.user_may_manage %}
           <td>
-            <form method="post" action="{{ url_for('ConnectorUI:unpair', slug=connector.slug, node_id=device.node_id, **origin) }}" class="unpair-form" data-device-label="{{ device.name or device.node_id }}">
+            <form method="post" action="{{ url_for('ConnectorUI:unpair', slug=connector.slug, node_id=device.node_id, **origin) }}" class="unpair-form" data-device-label="{{ device.name or device.node_id }}"{% if section.registration %} data-check-in-interval="{{ section.check_in_interval | naturalized_timedelta }}"{% endif %}>
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <button type="submit" class="btn btn-sm btn-danger" title="Unpair this device from the connector. Its asset in FlexMeasures is kept.">Unpair</button>
             </form>
@@ -203,18 +206,18 @@
             {% if candidate.kind == "prepare" and candidate.pairing_code %}
             <div>The device asked for our code. Accept it on the device:</div>
             <div class="fs-3 font-monospace candidate-code">{{ candidate.pairing_code }}</div>
-            <form method="post" action="{{ url_for('ConnectorUI:cancel_prepare', slug=connector.slug, node_id=candidate.node_id, **origin) }}" class="d-inline">
+            <form method="post" action="{{ url_for('ConnectorUI:cancel_prepare', slug=connector.slug, node_id=candidate.node_id, **origin) }}" class="d-inline"{% if section.registration %} data-check-in-interval="{{ section.check_in_interval | naturalized_timedelta }}"{% endif %}>
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <button type="submit" class="btn btn-sm btn-secondary" title="Withdraw this code.">Cancel</button>
             </form>
             {% else %}
-            <form method="post" action="{{ url_for('ConnectorUI:pair_candidate', slug=connector.slug, node_id=candidate.node_id, **origin) }}" class="d-flex gap-1 mb-1">
+            <form method="post" action="{{ url_for('ConnectorUI:pair_candidate', slug=connector.slug, node_id=candidate.node_id, **origin) }}" class="d-flex gap-1 mb-1"{% if section.registration %} data-check-in-interval="{{ section.check_in_interval | naturalized_timedelta }}"{% endif %}>
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <input type="hidden" name="device_name" value="{{ candidate.name or '' }}">
               <input type="text" name="pairing_code" class="form-control form-control-sm font-monospace" placeholder="code on the device" autocomplete="off" required>
               <button type="submit" class="btn btn-sm btn-success" title="Send the code the device shows to the device, which pairs on its next poll if the code is right.">Pair</button>
             </form>
-            <form method="post" action="{{ url_for('ConnectorUI:prepare_candidate', slug=connector.slug, node_id=candidate.node_id, **origin) }}" class="d-inline">
+            <form method="post" action="{{ url_for('ConnectorUI:prepare_candidate', slug=connector.slug, node_id=candidate.node_id, **origin) }}" class="d-inline"{% if section.registration %} data-check-in-interval="{{ section.check_in_interval | naturalized_timedelta }}"{% endif %}>
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <input type="hidden" name="device_name" value="{{ candidate.name or '' }}">
               <button type="submit" class="btn btn-sm btn-outline-secondary" title="Ask the device to show its pairing code, then type it in here.">Ask the device for its code</button>

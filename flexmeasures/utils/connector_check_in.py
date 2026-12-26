@@ -21,7 +21,7 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 from http import HTTPStatus
 from typing import Any
 
@@ -32,6 +32,7 @@ from flexmeasures.utils.connector_admin import (
     ConnectorConfig,
     ConnectorUnavailable,
 )
+from flexmeasures.utils.time_utils import server_now
 
 KEY_PREFIX = "fm:connector-link"
 #: What a connector reports at every check-in: its answers to these ``GET`` requests.
@@ -48,11 +49,20 @@ POLL_INTERVAL = 0.05
 
 
 class ConnectorNotConnected(ConnectorUnavailable):
-    """The connector did not check in lately, or did not answer in time; unlike other transport errors, this says nothing about the server."""
+    """The connector did not check in lately, or did not pick up the request in time; unlike other transport errors, this says nothing about the server."""
+
+
+class ConnectorAnswerMissing(ConnectorNotConnected):
+    """The connector got the request, but did not answer in time, so nobody knows whether it carried it out."""
 
 
 def _key(registration_id: int, what: str) -> str:
     return f"{KEY_PREFIX}:{registration_id}:{what}"
+
+
+def _unclaimed_key(registration_id: int, request_id: str) -> str:
+    """The key which exists until the connector picks the request up, or somebody gives up on it: whoever deletes it, decides."""
+    return _key(registration_id, f"unclaimed:{request_id}")
 
 
 def _awaited_key(registration_id: int, request_id: str) -> str:
@@ -110,9 +120,12 @@ def check_in(registration_id: int, body: dict) -> dict:
         _key(registration_id, "reports"),
         json.dumps(
             {
-                path: reports[path]
-                for path in REPORTED_PATHS
-                if isinstance(reports.get(path), dict)
+                "at": server_now().isoformat(),
+                "reports": {
+                    path: reports[path]
+                    for path in REPORTED_PATHS
+                    if isinstance(reports.get(path), dict)
+                },
             }
         ),
         px=int(_online_ttl() * 1000),
@@ -138,7 +151,7 @@ def _waiting_requests(registration_id: int) -> list[dict]:
     requests = []
     while (raw := redis.lpop(_key(registration_id, "outbox"))) is not None:
         request = json.loads(raw)
-        if redis.exists(_awaited_key(registration_id, request["id"])):
+        if redis.delete(_unclaimed_key(registration_id, request["id"])):
             requests.append(request)
     return requests
 
@@ -157,6 +170,12 @@ def _file(registration_id: int, answer: Any) -> None:
     )
 
 
+def last_check_in(registration_id: int) -> datetime | None:
+    """When the connector last reported what the pages show, or None if it did not check in lately."""
+    raw = _redis().get(_key(registration_id, "reports"))
+    return None if raw is None else datetime.fromisoformat(json.loads(raw)["at"])
+
+
 def reported(registration_id: int, path: str) -> tuple[Any, Any]:
     """The status and body the connector last reported for this path.
 
@@ -167,7 +186,7 @@ def reported(registration_id: int, path: str) -> tuple[Any, Any]:
     raw = _redis().get(_key(registration_id, "reports"))
     if raw is None:
         raise ConnectorNotConnected(name, "The connector is not connected.")
-    report = json.loads(raw).get(path)
+    report = json.loads(raw)["reports"].get(path)
     if report is None:
         raise ConnectorUnavailable(name, f"The connector did not report its {path}.")
     return report.get("status"), report.get("body")
@@ -182,8 +201,9 @@ def send_request(
 ) -> tuple[Any, Any]:
     """Leave one admin request for the connector to pick up at its next check-in, and wait for its status and body.
 
-    :param answer_timeout:         Seconds the connector gets to answer, on top of the time until its next check-in.
-    :raises ConnectorNotConnected: When the connector did not check in lately, or does not answer in time.
+    :param answer_timeout:          Seconds the connector gets to answer, on top of the time until its next check-in.
+    :raises ConnectorNotConnected:  When the connector did not check in lately, or does not pick up the request in time, which it then never does.
+    :raises ConnectorAnswerMissing: When it picked up the request, but does not answer in time, so that it may still carry it out.
     """
     redis = _redis()
     name = f"connector {registration_id}"
@@ -191,10 +211,13 @@ def send_request(
         raise ConnectorNotConnected(name, "The connector is not connected.")
     request_id = str(uuid.uuid4())
     timeout = check_in_interval() + answer_timeout
+    unclaimed_key = _unclaimed_key(registration_id, request_id)
     awaited_key = _awaited_key(registration_id, request_id)
     reply_key = _reply_key(registration_id, request_id)
     outbox_key = _key(registration_id, "outbox")
-    redis.set(awaited_key, "1", px=int(timeout * 1000))
+    # These are deleted below; they expire (a bit after the deadline) only in case this process dies first.
+    for key in (unclaimed_key, awaited_key):
+        redis.set(key, "1", px=int((timeout + 5) * 1000))
     redis.rpush(
         outbox_key,
         json.dumps({"id": request_id, "method": method, "path": path, "body": body}),
@@ -211,9 +234,17 @@ def send_request(
                 # The connector may answer anything here; whoever checks the status refuses all but the ones it expects.
                 return reply.get("status"), reply.get("body")
             time.sleep(POLL_INTERVAL)
+        if redis.delete(unclaimed_key):
+            raise ConnectorNotConnected(
+                name,
+                "The connector did not check in in time, so it did not get this request. Try again once it is connected.",
+            )
+        raise ConnectorAnswerMissing(
+            name,
+            "The connector got this request, but did not answer in time. It may still have carried it out, so reload this page to check before you try again.",
+        )
     finally:
-        redis.delete(awaited_key, reply_key)
-    raise ConnectorNotConnected(name, "No answer from the connector in time.")
+        redis.delete(unclaimed_key, awaited_key, reply_key)
 
 
 class CheckInResponse:

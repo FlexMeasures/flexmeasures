@@ -9,12 +9,19 @@ import pytest
 
 from flexmeasures.api.connector_link.tests.stub_connector import StubConnector
 from flexmeasures.data import db
+from flexmeasures.data.models.audit_log import AssetAuditLog
 from flexmeasures.data.models.connector_registrations import ConnectorRegistration
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.services import connector_pairing
 from flexmeasures.ui.tests.test_connector_views import asset_url, post_form
 from flexmeasures.ui.tests.utils import login, logout
-from flexmeasures.utils.connector_check_in import KEY_PREFIX, is_online
+from flexmeasures.utils import connector_check_in
+from flexmeasures.utils.connector_check_in import (
+    KEY_PREFIX,
+    ConnectorAnswerMissing,
+    ConnectorNotConnected,
+    is_online,
+)
 
 CODE = re.compile(r"FMC-[0-9A-Z]{6}(?:-[0-9A-Z]{5}){4}")
 
@@ -124,6 +131,9 @@ def test_managing_and_removing_a_connector(
         page = client.get(asset_url(home)).get_data(as_text=True)
         assert "Stub CEM" in page
         assert "Stub heat pump" in page
+        assert "Last check-in:" in page
+        # Both buttons say how long the connector may take: the one for a pairing code, and the one to unpair the device.
+        assert page.count("data-check-in-interval=") == 2
         page = post_form(client, f"/connectors/{slug}/pairing-code").get_data(
             as_text=True
         )
@@ -150,6 +160,59 @@ def test_a_connector_which_is_not_connected_says_so_without_a_problem(
     card = page.split("Home CEM offline")[1]
     assert "not connected" in card
     assert "alert-warning" not in page
+    assert "Last check-in:" not in page
+
+
+@pytest.mark.parametrize(
+    "error, logged",
+    [(ConnectorAnswerMissing, True), (ConnectorNotConnected, False)],
+)
+@pytest.mark.parametrize(
+    "action, event",
+    [
+        ("pairing-code", "Asked for a pairing code"),
+        ("devices/one/unpair", "Asked to unpair device one"),
+        ("candidates/one/pair", "Sent a pairing code for device one"),
+    ],
+)
+def test_the_audit_log_tells_what_may_have_been_done_without_an_answer(
+    client,
+    home,
+    registered,
+    as_prosumer_account_admin,
+    monkeypatch,
+    action,
+    event,
+    error,
+    logged,
+):
+    """But not what the connector never got to hear of."""
+
+    def unanswered(*args, **kwargs):
+        raise error("connector", "This is what happened.")
+
+    monkeypatch.setattr(connector_check_in, "send_request", unanswered)
+
+    def events() -> list[str]:
+        return [
+            record.event
+            for record in db.session.scalars(
+                db.select(AssetAuditLog).filter_by(affected_asset_id=home.id)
+            )
+            if record.event.startswith(event) and registered.name in record.event
+        ]
+
+    before = len(events())
+    response = post_form(
+        client,
+        f"/connectors/{registered.slug}/{action}",
+        data={"pairing_code": "123"},
+        follow_redirects=True,
+    )
+    assert "This is what happened." in response.get_data(as_text=True)
+    assert len(events()) - before == logged
+    if logged:
+        assert "may not have been carried out" in events()[-1]
 
 
 def test_devices_without_a_node_id_do_not_break_the_page(

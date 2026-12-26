@@ -21,6 +21,7 @@ from flexmeasures.utils.connector_admin import ConnectorConfig, ConnectorUnavail
 from flexmeasures.utils.connector_check_in import (
     MAX_CHECK_IN_SIZE,
     CheckInAdminClient,
+    ConnectorAnswerMissing,
     ConnectorNotConnected,
     attend,
     is_online,
@@ -173,9 +174,42 @@ def test_a_request_nobody_waits_for_anymore_is_not_carried_out(link_server):
     connector = StubConnector(link_server)
     connector.pair(code)
     connector.check_in()
-    with pytest.raises(ConnectorNotConnected, match="in time"):
+    with pytest.raises(ConnectorNotConnected, match="did not get this request") as exc:
         send_request(registration_id, "POST", "/pairing-code", answer_timeout=0.1)
+    assert not isinstance(exc.value, ConnectorAnswerMissing)
     assert connector.check_in().json()["requests"] == []
+
+
+def test_a_request_which_was_picked_up_but_not_answered_may_have_been_carried_out(
+    link_server,
+):
+    registration_id, code = register()
+    connector = StubConnector(link_server)
+    connector.pair(code)
+    connector.check_in()
+    outcome: list = []
+
+    def ask():
+        try:
+            send_request(registration_id, "DELETE", "/devices/one", answer_timeout=1)
+        except ConnectorNotConnected as exc:
+            outcome.append(exc)
+
+    waiting = threading.Thread(target=_in_app_context(ask))
+    waiting.start()
+    picked_up: list[dict] = []
+    try:
+        assert wait_until(
+            lambda: picked_up.extend(connector.check_in().json()["requests"])
+            or picked_up
+        )
+    finally:
+        waiting.join(5)
+    assert [type(exc) for exc in outcome] == [ConnectorAnswerMissing]
+    # An answer which comes too late is not kept.
+    connector.check_in([{"id": picked_up[0]["id"], "status": 204, "body": None}])
+    for what in ("reply", "awaited", "unclaimed"):
+        assert current_app.redis_connection.keys(f"*{what}*") == []
 
 
 def test_a_connector_cannot_answer_for_another(link_server):

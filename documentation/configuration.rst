@@ -139,7 +139,9 @@ So this is about how long such an action may have to wait for the connector, and
 FlexMeasures asks a connector to check in every second for a minute after somebody who may manage it opens its page, so then an action usually takes a second or two.
 
 A shorter interval means more requests, which count towards the API's rate limit per IP address (see :ref:`rate-limiting-config`).
-A longer one means that an action keeps a web server thread waiting for longer.
+A longer one means that an action keeps a web server thread waiting for longer: until the connector answers, and at most for this interval plus 10 seconds.
+Keep that below the timeouts of your web server and of any proxy in front of it.
+For example, gunicorn by default stops a worker which has a single thread after 30 seconds, and nginx gives up on a request after 60 seconds.
 A connector counts as not connected once it missed a few check-ins (three, or half a minute if that is longer).
 
 Default: ``timedelta(seconds=10)``

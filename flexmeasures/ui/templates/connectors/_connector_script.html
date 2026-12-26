@@ -20,13 +20,21 @@
       });
     });
 
-    // A connector which connects by itself only hears of an action when it next checks in, so show that the button did something.
+    // A connector which connects by itself only hears of an action when it next checks in, so say what the page is waiting for.
     document.addEventListener("submit", function (event) {
       const button = event.submitter;
       if (event.defaultPrevented || !button || !event.target.action.includes("/connectors/")) {
         return;
       }
       const label = button.textContent;
+      const interval = event.target.dataset.checkInInterval;
+      const note = document.createElement("div");
+      if (interval) {
+        note.className = "small text-muted connector-wait";
+        note.setAttribute("role", "status");
+        note.textContent = "Waiting for the connector, which may take " + interval + " or a bit longer.";
+        event.target.insertAdjacentElement("afterend", note);
+      }
       // After the form is sent, as a disabled button keeps it from being sent.
       setTimeout(function () {
         button.disabled = true;
@@ -36,6 +44,7 @@
       window.addEventListener("pageshow", function () {
         button.disabled = false;
         button.textContent = label;
+        note.remove();
       }, { once: true });
     });
 

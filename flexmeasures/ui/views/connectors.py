@@ -47,9 +47,12 @@ from flexmeasures.utils.connector_admin import (
 )
 from flexmeasures.utils.connector_check_in import (
     CheckInAdminClient,
+    ConnectorAnswerMissing,
     ConnectorNotConnected,
     attend,
+    check_in_interval,
     is_online,
+    last_check_in,
 )
 
 #: Bootstrap badge class per health status.
@@ -170,6 +173,17 @@ def _log_on_asset(connector: ConnectorConfig, event: str) -> None:
         return
     AssetAuditLog.add_record(asset, event)
     db.session.commit()
+
+
+def _log_if_unanswered(
+    connector: ConnectorConfig, exc: ConnectorUnavailable, event: str
+) -> None:
+    """Note on the asset's audit log what the user asked of the connector, if it may have been done without us hearing of it."""
+    if isinstance(exc, ConnectorAnswerMissing):
+        _log_on_asset(
+            connector,
+            f"{event} (connector '{connector.name}' did not answer in time, so this may not have been carried out)",
+        )
 
 
 def _explain(exc: ConnectorUnavailable) -> tuple[str, str | None]:
@@ -332,6 +346,12 @@ def _connector_section(
         asset=_asset_of(connector),
         user_may_manage=user_may_manage,
         health=health,
+        last_check_in=(
+            last_check_in(registration.id)
+            if registration is not None and health is not None
+            else None
+        ),
+        check_in_interval=check_in_interval() if registration is not None else None,
         status=status,
         badge=HEALTH_BADGES[status],
         kind=_kind_label(health),
@@ -537,6 +557,7 @@ class ConnectorUI(FlaskView):
             pairing = _client(connector).create_pairing_code()
         except ConnectorUnavailable as exc:
             current_app.logger.warning(str(exc))
+            _log_if_unanswered(connector, exc, "Asked for a pairing code")
             message, details = _explain(exc)
             return _render_connector(connector, error=message, error_details=details)
         # The audit log is no place for the code itself.
@@ -574,6 +595,7 @@ class ConnectorUI(FlaskView):
             flash(exc.message, "warning")
         except ConnectorUnavailable as exc:
             current_app.logger.warning(str(exc))
+            _log_if_unanswered(connector, exc, f"Asked to unpair device {node_id}")
             flash(_explain(exc)[0], "danger")
         else:
             _log_on_asset(
@@ -613,6 +635,11 @@ class ConnectorUI(FlaskView):
             flash(f"Device {node_id} stopped waiting to be paired.", "warning")
         except ConnectorUnavailable as exc:
             current_app.logger.warning(str(exc))
+            _log_if_unanswered(
+                connector,
+                exc,
+                f"Sent a pairing code for device {_device_label(node_id)}",
+            )
             flash(_explain(exc)[0], "danger")
         else:
             _log_on_asset(
