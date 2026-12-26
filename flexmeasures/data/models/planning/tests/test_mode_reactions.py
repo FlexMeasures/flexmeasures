@@ -1,0 +1,536 @@
+"""Response curves of devices whose operation modes convert at efficiencies of their own.
+
+What a reaction is worth to such a device depends on what each mode yields, in the slot itself and in the slots it trades against.
+So the setpoints are checked against searches that know nothing of the scheduler's own way to value energy:
+every sequence of modes tried out, or a mixed-integer program of the same site.
+Their regret is what the site costs more than if it had reacted optimally, with the rest of the horizon re-planned optimally either way.
+"""
+
+from __future__ import annotations
+
+from itertools import product
+
+import numpy as np
+import pytest
+from scipy.optimize import Bounds, LinearConstraint, milp
+
+from flexmeasures.data.models.planning.mode_exchanges import (
+    ModeOption,
+    costs_of_later_slots,
+)
+from flexmeasures.data.models.planning.tests.test_curve_energy_value import _pv_sensor
+from flexmeasures.data.models.planning.tests.test_reaction import (
+    RESOLUTION,
+    START,
+    _build_site,
+    _compute_reaction,
+    _react,
+)
+
+#: Run every test in this module under both scheduler backends (see conftest).
+RUN_UNDER_EACH_SOLVER = True
+
+#: A heat pump of 1.2 kW yielding 4.2 kW of heat, with a resistive backup heater of 3 kW next to it: per mode, its least and greatest power (kW) and its efficiency.
+HEAT_PUMP = [(0, 0, 1), (1.2, 1.2, 3.5), (4.2, 4.2, 7.2 / 4.2)]
+
+#: A heat pump that modulates, and is less efficient at high power.
+MODULATING = [(0, 0, 1), (1, 2, 4), (2, 5, 2.5)]
+
+#: A battery that is less efficient at low power, both ways.
+BATTERY = [(-5, -1, 0.95), (-1, 1, 0.8), (1, 5, 0.95)]
+
+#: Regret that comes from the tiny preferences the scheduler adds to the prices, and from the rounding of its solver (EUR).
+REGRET_TOLERANCE = 2e-5
+
+
+def _operation_modes(modes) -> list[dict]:
+    fields = []
+    for low, high, efficiency in modes:
+        mode = {}
+        if high > 0 or low == high == 0:
+            mode["consumption-range"] = [f"{max(low, 0)} kW", f"{high} kW"]
+            mode["charging-efficiency"] = f"{100 * efficiency} %"
+        if low < 0:
+            mode["production-range"] = [f"{max(-high, 0)} kW", f"{-low} kW"]
+            mode["discharging-efficiency"] = f"{100 * efficiency} %"
+        fields.append(mode)
+    return fields
+
+
+def _prices(site: dict) -> tuple[list[float], list[float]]:
+    """The consumption and production prices, in EUR/MWh."""
+    return tuple(
+        [1000 * price for price in site[key]]
+        for key in ("import_price", "export_price")
+    )
+
+
+def _site_rules(
+    db,
+    name: str,
+    site: dict,
+    modes: list,
+    before=(),
+    after=(),
+    flex_context=None,
+    **flex_model,
+) -> dict:
+    """Schedule the site with a device with these operation modes, and maybe others before or after it, and return the reaction rules by sensor ID."""
+    asset, power, load, price_fields, end = _build_site(
+        db, name, *_prices(site), site["load"], n_hours=len(site["load"])
+    )
+    usage = [
+        {
+            "start": (START + t * RESOLUTION).isoformat(),
+            "duration": "PT1H",
+            "value": f"{value} kW",
+        }
+        for t, value in enumerate(site["usage"])
+    ]
+    device = {
+        "sensor": power.id,
+        "power-capacity": "5 kW",
+        "consumption-capacity": "5 kW",
+        "production-capacity": f"{max(0, -min(low for low, *_ in modes))} kW",
+        "soc-at-start": f"{site['soc_start']} kWh",
+        "soc-min": "0 kWh",
+        "soc-max": f"{site['soc_max']} kWh",
+        "soc-usage": [usage],
+        "operation-modes": _operation_modes(modes),
+        "react": True,
+        **flex_model,
+    }
+    return _compute_reaction(
+        asset,
+        power,
+        load,
+        price_fields,
+        end,
+        site_power_capacity="100 kW",
+        flex_model=[*before, device, *after],
+        flex_context_extra=flex_context,
+    )
+
+
+def _rules(db, name: str, site: dict, modes: list, **flex_model):
+    """Schedule the site with one device with these operation modes, and return its reaction rule per slot."""
+    (rule,) = _site_rules(db, name, site, modes, **flex_model).values()
+    return rule["data"]
+
+
+def _setpoint(row, load: float) -> float:
+    """The setpoint (kW) a client takes from the curve at this load: the reference need not be the forecast load where modes keep the plan from balancing the connection."""
+    return 1000 * _react(row, load / 1000 - row["reference"])
+
+
+def _stock_change(modes: list, mode: int, power: float) -> float:
+    efficiency = modes[mode][2]
+    return power * efficiency if power > 0 else power / efficiency
+
+
+def _after_losses(site: dict, stock: float, stock_before: float) -> float:
+    """The stock at the end of an hour, given what it would be without losses: a change spread over the hour loses part of what the stock before it does."""
+    kept = site.get("kept", 1)
+    if kept == 1:
+        return stock
+    return kept * stock_before + (kept - 1) / np.log(kept) * (stock - stock_before)
+
+
+def _from_slot(site: dict, modes: list, plan: np.ndarray, t: int) -> dict:
+    """The rest of the horizon from slot ``t`` on, with the slots before it run by the plan (kW)."""
+    stock = site["soc_start"]
+    for power, usage in zip(plan[:t], site["usage"]):
+        # Where modes meet, the plan runs in the one that converts best.
+        stock_before = stock
+        stock += max(
+            _stock_change(modes, mode, power)
+            for mode, (low, high, _) in enumerate(modes)
+            if low - 1e-3 <= power <= high + 1e-3
+        )
+        stock = _after_losses(site, stock - usage, stock_before)
+    rest = {key: site[key][t:] for key in ("load", "import_price", "export_price")}
+    return {**site, **rest, "usage": site["usage"][t:], "soc_start": stock}
+
+
+def _least_costs_by_mode(site: dict, modes: list, deviation: float) -> dict:
+    """Per mode of the first slot, the least the horizon costs if the load deviates in that slot, trying every sequence of modes (for modes of one power each)."""
+    load = np.array(site["load"], dtype=float)
+    load[0] += deviation
+    costs: dict = {}
+    for sequence in product(range(len(modes)), repeat=len(load)):
+        powers = [modes[mode][0] for mode in sequence]
+        changes = [_stock_change(modes, *step) for step in zip(sequence, powers)]
+        stock, stocks = site["soc_start"], []
+        for change, usage in zip(changes, site["usage"]):
+            stock = _after_losses(site, stock + change - usage, stock)
+            stocks.append(stock)
+        if min(stocks) < -1e-3 or max(stocks) > site["soc_max"] + 1e-3:
+            continue
+        net = load + powers
+        prices = np.where(net > 0, site["import_price"], site["export_price"])
+        cost = float(net @ prices)
+        costs[sequence[0]] = min(cost, costs.get(sequence[0], np.inf))
+    return costs
+
+
+def _least_cost(
+    site: dict, modes: list, deviation: float, setpoint: float | None = None
+) -> float:
+    """The least the horizon costs if the load deviates in the first slot, with the device's power there given or free, by a mixed-integer program."""
+    n, m = len(site["load"]), len(modes)
+    # Per slot and mode: whether it runs in it, its consumption and its production there; per slot: import, export and the stock at its end.
+    on = np.arange(n * m).reshape(n, m)
+    consumed, produced = on + n * m, on + 2 * n * m
+    bought, sold, stock = np.arange(3 * n).reshape(3, n) + 3 * n * m
+    size = 3 * n * m + 3 * n
+    cost, lower, upper = np.zeros(size), np.zeros(size), np.full(size, np.inf)
+    cost[bought], cost[sold] = site["import_price"], -np.array(site["export_price"])
+    # A given setpoint may miss a stock limit by a fraction of a Wh, as a schedule may.
+    slack = 0 if setpoint is None else 2e-4
+    upper[on], upper[stock], lower[stock] = 1, site["soc_max"] + slack, -slack
+    rows, least, most = [], [], []
+
+    def constrain(terms: list, low: float, high: float):
+        row = np.zeros(size)
+        for variables, factors in terms:
+            row[variables] += factors
+        rows.append(row)
+        least.append(low)
+        most.append(high)
+
+    up = np.array([efficiency for *_, efficiency in modes])
+    for k in range(n):
+        load = site["load"][k] + (0 if k else deviation)
+        constrain([(on[k], 1)], 1, 1)
+        for b, (low, high, _) in enumerate(modes):
+            flow = [(consumed[k, b], 1), (produced[k, b], -1)]
+            constrain(flow + [(on[k, b], -low)], 0, np.inf)
+            constrain(flow + [(on[k, b], -high)], -np.inf, 0)
+            # No consuming and producing at once: that would burn energy.
+            constrain([(consumed[k, b], 1), (on[k, b], -max(high, 0))], -np.inf, 0)
+            constrain([(produced[k, b], 1), (on[k, b], min(low, 0))], -np.inf, 0)
+        power = [(consumed[k], 1), (produced[k], -1)]
+        constrain(power + [(bought[k], -1), (sold[k], 1)], -load, -load)
+        before = [(stock[k - 1], -1)] if k else []
+        rhs = (0 if k else site["soc_start"]) - site["usage"][k]
+        flows = [(consumed[k], -up), (produced[k], 1 / up)]
+        constrain([(stock[k], 1), *before, *flows], rhs, rhs)
+        if k == 0 and setpoint is not None:
+            constrain(power, setpoint - 1e-7, setpoint + 1e-7)
+    result = milp(
+        cost,
+        integrality=np.isin(np.arange(size), on),
+        bounds=Bounds(lower, upper),
+        constraints=LinearConstraint(np.array(rows), least, most),
+        options={"mip_rel_gap": 1e-9},
+    )
+    return result.fun if result.status == 0 else np.inf
+
+
+def _random_site(seed: int, usage: list[float], **site) -> dict:
+    """Four hours with a random load (or surplus), prices and use of the stock."""
+    rng = np.random.default_rng(seed)
+    n = 4
+    return {
+        "load": rng.uniform(-5, 3, n).round(1).tolist(),
+        "import_price": rng.uniform(0.15, 0.45, n).round(2).tolist(),
+        "export_price": rng.uniform(0.0, 0.14, n).round(2).tolist(),
+        "usage": rng.choice(usage, n).tolist(),
+        **site,
+    }
+
+
+DEVIATIONS = [-6, -3.3, -1.7, -0.6, 0, 0.7, 1.3, 2.9, 4.6, 6.4]
+
+
+@pytest.mark.parametrize("kept", [1, 0.9], ids=["without losses", "with losses"])
+@pytest.mark.parametrize("seed", range(8))
+def test_heat_pump_reacts_as_well_as_the_best_sequence_of_modes(app, db, seed, kept):
+    """In every slot and for every deviation, a heat pump with a backup heater switches to the mode that costs the least, over every way to run the later slots."""
+    site = _random_site(
+        seed, usage=[0, 2, 4.2, 5.7], soc_start=6, soc_max=14, kept=kept
+    )
+    data = _rules(
+        db,
+        f"Heat pump reacting ({seed})",
+        site,
+        HEAT_PUMP,
+        **{"storage-efficiency": f"{100 * kept} %"},
+    )
+    powers = [low for low, *_ in HEAT_PUMP]
+    for t, (_, row) in enumerate(data.iterrows()):
+        rest = _from_slot(site, HEAT_PUMP, 1000 * data["p"].to_numpy(), t)
+        for deviation in DEVIATIONS:
+            setpoint = _setpoint(row, site["load"][t] + deviation)
+            mode = int(np.argmin([abs(power - setpoint) for power in powers]))
+            assert setpoint == pytest.approx(powers[mode], abs=1e-3)
+            costs = _least_costs_by_mode(rest, HEAT_PUMP, deviation)
+            assert mode in costs, "the rest of the horizon must be able to make up"
+            assert costs[mode] - min(costs.values()) < REGRET_TOLERANCE, (t, deviation)
+
+
+@pytest.mark.parametrize(
+    "modes, usage, stock",
+    [
+        (MODULATING, [0, 3, 6, 9], dict(soc_start=8, soc_max=20)),
+        (BATTERY, [0], dict(soc_start=5, soc_max=10)),
+    ],
+    ids=["modulating heat pump", "battery"],
+)
+@pytest.mark.parametrize("seed", [0, 1, 2, 3, 10])
+def test_modulating_modes_react_as_well_as_the_best_plan(
+    app, db, modes, usage, stock, seed
+):
+    """Where modes leave the power free within a range, the setpoint costs no more than any other, within its mode or in another one."""
+    site = _random_site(seed, usage=usage, **stock)
+    name = f"Modulating {len(usage)} ({seed})"
+    data = _rules(db, name, site, modes)
+    for t, (_, row) in enumerate(data.iterrows()):
+        rest = _from_slot(site, modes, 1000 * data["p"].to_numpy(), t)
+        for deviation in DEVIATIONS[::2]:
+            setpoint = _setpoint(row, site["load"][t] + deviation)
+            best = _least_cost(rest, modes, deviation)
+            cost = _least_cost(rest, modes, deviation, setpoint)
+            assert cost - best < REGRET_TOLERANCE, (t, deviation, setpoint)
+
+
+def test_heat_pump_reaction_moves_a_later_hour_to_another_mode(app, db):
+    """A surplus makes the heat pump run its backup now, so that a later hour that was to run the compressor can stay off.
+
+    Two hours use 4.2 kWh of heat each, from an empty buffer, which the compressor covers in either hour at 1.2 kWh.
+    The backup adds 3 kWh of heat for 3 kWh of electricity: not enough to skip the second hour's compressor, unless the buffer holds the 1.2 kWh missing.
+    """
+    site = dict(
+        load=[0, 0],
+        import_price=[0.30, 0.40],
+        export_price=[0.05, 0.05],
+        usage=[4.2, 4.2],
+        soc_start=1.2,
+        soc_max=10,
+    )
+    data = _rules(db, "Heat pump moving a later hour", site, HEAT_PUMP)
+    np.testing.assert_allclose(1000 * data["p"], [1.2, 1.2], atol=1e-3)
+    row = data.iloc[0]
+    # Running the backup now, for 3 kWh more, saves 1.2 kWh at 0.40 EUR/kWh later (0.48 EUR).
+    # With a surplus of 1.2 kW + x, those 3 kWh cost 0.05 EUR/kWh for x and 0.30 for the rest: 0.48 EUR where x is 1.68.
+    assert _setpoint(row, -2.87) == pytest.approx(1.2, abs=1e-3)
+    assert _setpoint(row, -2.89) == pytest.approx(4.2, abs=1e-3)
+    # Off is not an option: the buffer falls short.
+    assert _setpoint(row, 10) == pytest.approx(1.2, abs=1e-3)
+
+
+def test_heat_pump_fills_up_to_a_soft_minimum_when_the_sun_is_out(app, db):
+    """A soft stock minimum is worth its breach price: too little to import for, but enough to use a surplus for."""
+    site = dict(
+        load=[0],
+        import_price=[0.30],
+        export_price=[0.05],
+        usage=[0],
+        soc_start=0,
+        soc_max=10,
+    )
+    (rule,) = _site_rules(
+        db,
+        "Heat pump and a soft minimum",
+        site,
+        HEAT_PUMP,
+        flex_context={"soc-minima-breach-price": "0.04 EUR/kWh"},
+        **{
+            "soc-minima": [
+                {"datetime": (START + RESOLUTION).isoformat(), "value": "3 kWh"}
+            ]
+        },
+    ).values()
+    row = rule["data"].iloc[0]
+    assert 1000 * row["p"] == pytest.approx(0, abs=1e-3)
+    assert _setpoint(row, 0) == pytest.approx(0, abs=1e-3)
+    assert _setpoint(row, -1.2) == pytest.approx(1.2, abs=1e-3)
+
+
+def test_plan_is_kept_where_later_hours_cannot_make_up(app, db):
+    """In the last hour, less heat than used cannot be made up for, and more is worth nothing."""
+    site = dict(
+        load=[0],
+        import_price=[0.30],
+        export_price=[0.05],
+        usage=[4.2],
+        soc_start=0,
+        soc_max=10,
+    )
+    row = _rules(db, "Heat pump in its last hour", site, HEAT_PUMP).iloc[0]
+    for load in (-10, 0, 10):
+        assert _setpoint(row, load) == pytest.approx(1.2, abs=1e-3)
+
+
+@pytest.mark.parametrize("seed", [1, 2])
+def test_mode_that_converts_like_the_device_gets_the_same_curve(app, db, seed):
+    """Stating the device's efficiency on a mode that spans its whole power range changes nothing about its reaction in the first hour.
+
+    That goes where the battery keeps to charging or to discharging: values per MW take the efficiency of the planned direction beyond zero power, too.
+    """
+    rng = np.random.default_rng(seed)
+    site = dict(
+        load=[0.5, 20, 20, 20],
+        import_price=rng.uniform(0.15, 0.45, 4).round(2).tolist(),
+        export_price=rng.uniform(0, 0.14, 4).round(2).tolist(),
+        usage=[0, 0, 0, 0],
+        soc_start=5,
+        soc_max=10,
+    )
+    name = f"Battery with one mode ({seed})"
+    by_mode = _rules(db, name, site, [(-5, 5, 0.9)]).iloc[0]
+    by_device = _rules(
+        db,
+        name,
+        site,
+        [(-5, 5, 0.9)],
+        **{
+            "operation-modes": [
+                {
+                    "consumption-range": ["0 kW", "5 kW"],
+                    "production-range": ["0 kW", "5 kW"],
+                }
+            ],
+            "charging-efficiency": "90%",
+            "discharging-efficiency": "90%",
+        },
+    ).iloc[0]
+    assert by_mode["p"] == pytest.approx(by_device["p"], abs=1e-6)
+    setpoints = [
+        [_setpoint(row, load) for load in np.linspace(-12, 12, 97)]
+        for row in (by_mode, by_device)
+    ]
+    assert np.ptp(setpoints[1]) > 1, "the battery reacts"
+    np.testing.assert_allclose(*setpoints, atol=2e-3)
+
+
+@pytest.mark.parametrize("modes", [MODULATING, BATTERY], ids=["heat pump", "battery"])
+def test_curves_stay_small_over_two_days(app, db, modes):
+    """Over many slots, with prices that all differ a little, the curves keep to a few points, and to the plan where nothing deviates."""
+    rng = np.random.default_rng(0)
+    n = 48
+    import_price = 0.3 + 0.1 * np.sin(np.arange(n) / 4) + rng.normal(0, 0.01, n)
+    site = dict(
+        load=rng.uniform(-4, 3, n).round(2).tolist(),
+        import_price=import_price.round(4).tolist(),
+        export_price=(import_price / 5).round(4).tolist(),
+        usage=[4 if modes is MODULATING else 0] * n,
+        soc_start=6,
+        soc_max=14,
+    )
+    data = _rules(db, f"Two days of {len(modes)} modes ({modes[0][0]})", site, modes)
+    for _, row in data.iterrows():
+        assert _setpoint(row, 1000 * row["reference"]) == pytest.approx(
+            1000 * row["p"], abs=2e-3
+        )
+        assert row["curve"] is None or len(row["curve"][0]) <= 40
+
+
+@pytest.mark.parametrize("heat_pump_first", [True, False])
+@pytest.mark.parametrize("seed", range(3))
+def test_heat_pump_and_solar_panel_share_a_deviation(app, db, seed, heat_pump_first):
+    """In a chain with a solar panel that can be curtailed, while exporting costs money, both together react as well as the best combination."""
+    site = _random_site(seed, usage=[2, 4.2, 5.7], soc_start=6, soc_max=14)
+    # The other hours use more than the sun gives, so that the panel is curtailed in the first hour only.
+    site["load"] = [0.5, 9, 9, 9]
+    site["export_price"] = [-0.2, 0.05, 0.05, 0.05]
+    sun = 5
+    name = f"Heat pump and panel ({seed})"
+    asset, *_ = _build_site(db, name, *_prices(site), site["load"], len(site["load"]))
+    panel = _pv_sensor(db, asset)
+    panel_model = {
+        "sensor": panel.id,
+        "consumption-capacity": "0 kW",
+        "production-capacity": f"{sun} kW",
+        "power-capacity": f"{sun} kW",
+        "react": True,
+    }
+    rules = _site_rules(
+        db,
+        name,
+        site,
+        HEAT_PUMP,
+        before=[] if heat_pump_first else [panel_model],
+        after=[panel_model] if heat_pump_first else [],
+    )
+    rows = {sensor_id: rule["data"].iloc[0] for sensor_id, rule in rules.items()}
+    order = sorted(rows, key=lambda sensor_id: sensor_id == panel.id)
+    if not heat_pump_first:
+        order = order[::-1]
+    moved = set()
+    for deviation in DEVIATIONS:
+        load = site["load"][0] + deviation
+        residual = load
+        setpoints = {}
+        for sensor_id in order:
+            row = rows[sensor_id]
+            setpoints[sensor_id] = _setpoint(row, residual)
+            residual += setpoints[sensor_id] - 1000 * row["p"]
+        produced = -setpoints.pop(panel.id)
+        (power,) = setpoints.values()
+        moved.add(round(power, 1))
+        # The later hours have the panel at its full power, as in the plan.
+        rest = {**site, "load": [load, *(np.array(site["load"][1:]) - sun)]}
+
+        def least_costs(panel_power: float) -> dict:
+            return _least_costs_by_mode(rest, HEAT_PUMP, -panel_power)
+
+        balanced = [load + low for low, *_ in HEAT_PUMP]
+        options = [0, sun] + [power for power in balanced if 0 < power < sun]
+        best = min(min(least_costs(option).values()) for option in options)
+        mode = int(np.argmin([abs(low - power) for low, *_ in HEAT_PUMP]))
+        assert least_costs(produced)[mode] - best < REGRET_TOLERANCE, deviation
+    assert len(moved) > 1, "the heat pump switches between modes"
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_later_slots_cost_the_least_over_all_sequences_of_modes(seed):
+    """With storage losses, soft stock minima, changing prices and efficiencies, and any stock, the least cost of the later slots matches trying every sequence."""
+    rng = np.random.default_rng(seed)
+    n = 5
+    powers = np.array([0, 1.2, 4.2])
+    changes = powers * rng.uniform([1, 3, 1.5], [1, 4, 2], (n, 3))
+    costs = powers * rng.uniform(0.1, 0.4, (n, 1))
+    kept = np.full(n, rng.choice([1.0, 0.95]))
+    counted = np.full(n, rng.choice([1.0, 0.97]))
+    usage = rng.uniform(0, 5, n)
+    initial = rng.uniform(4, 10)
+    soft_minimum, breach_price, soc_max = 3.0, 0.15, 12.0
+
+    def shortage_cost(stock):
+        return breach_price * np.maximum(soft_minimum - stock, 0)
+
+    later = costs_of_later_slots(
+        [
+            [ModeOption(s, s, c, c) for s, c in zip(*slot)]
+            for slot in zip(changes, costs)
+        ],
+        initial,
+        np.zeros(n),
+        np.full(n, soc_max),
+        kept,
+        -usage,
+        counted,
+        [(shortage_cost, np.array([soft_minimum]))] * n,
+    )
+    compared = 0
+    for change in changes[0]:
+        stock_after_first = kept[0] * initial + counted[0] * (change - usage[0])
+        if not 0 <= stock_after_first <= soc_max:
+            continue
+        best = np.inf
+        for sequence in product(range(3), repeat=n - 1):
+            stock, cost = stock_after_first, shortage_cost(stock_after_first)
+            for k, mode in enumerate(sequence, start=1):
+                stock = kept[k] * stock + counted[k] * (changes[k, mode] - usage[k])
+                if not 0 <= stock <= soc_max:
+                    cost = np.inf
+                    break
+                cost += costs[k, mode] + shortage_cost(stock)
+            best = min(best, cost)
+        found = np.inf
+        if later[0] is not None:
+            found = later[0](np.array([stock_after_first]))[0]
+        assert found == pytest.approx(best, abs=1e-9)
+        compared += np.isfinite(best)
+    assert compared, "some mode must leave the later slots feasible"
