@@ -12,7 +12,9 @@ from flask import current_app
 
 from flexmeasures.data import db
 from flexmeasures.data.models.connector_registrations import ConnectorRegistration
+from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
+from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.models.user import Account
 from flexmeasures.data.services import connector_pairing
 from flexmeasures.utils import connector_check_in
@@ -251,6 +253,55 @@ def _in_app_context(function):
             function()
 
     return run
+
+
+def test_a_transferred_connector_keeps_running(link_server):
+    """When its asset moves to another organisation, the connector goes on recording data with the tokens it has, under the same data source."""
+    registration_id, code = register()
+    connector = StubConnector(link_server)
+    connector.pair(code)
+    connector.connect()
+    registration = db.session.get(ConnectorRegistration, registration_id)
+    home, old = registration.asset, registration.account
+    new = db.session.scalar(db.select(Account).filter(Account.id != old.id))
+    left_behind = GenericAsset(
+        name="Left behind", generic_asset_type=home.generic_asset_type, owner=old
+    )
+    sensors = [
+        Sensor("power", generic_asset=asset, unit="kW", event_resolution=timedelta(0))
+        for asset in (home, left_behind)
+    ]
+    db.session.add_all([left_behind, *sensors])
+    db.session.commit()
+
+    def record(sensor: Sensor, hour: int) -> int:
+        return connector.api(
+            "POST",
+            f"/api/v3_0/sensors/{sensor.id}/data",
+            json={
+                "start": f"2026-12-01T{hour:02}:00:00+01:00",
+                "duration": "PT0H",
+                "values": [1.0],
+                "unit": "kW",
+            },
+        ).status_code
+
+    try:
+        assert [record(sensor, 10) for sensor in sensors] == [200, 200]
+        tokens = dict(connector.store)
+        home.owner = new
+        connector_pairing.hand_over_connectors(home)
+        db.session.commit()
+        assert [record(sensor, 11) for sensor in sensors] == [200, 403]
+        assert admin_client(registration_id).create_pairing_code()["code"]
+        assert connector.refusal is None
+        assert connector.store == tokens
+    finally:
+        connector.stop()
+    sources = db.session.scalars(
+        db.select(DataSource).filter_by(user_id=registration.user_id)
+    ).all()
+    assert [source.account for source in sources] == [new]
 
 
 def test_revoking_ends_the_check_ins_and_says_why(link_server):

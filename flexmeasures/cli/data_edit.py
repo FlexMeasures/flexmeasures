@@ -42,7 +42,8 @@ from flexmeasures.data.services.automations import (
     update_automation,
 )
 from flexmeasures.data.services.connector_pairing import (
-    revoke_connectors_of_other_organisations,
+    hand_over_connectors,
+    registrations,
 )
 from flexmeasures.data.services.generic_assets import cross_account_parent_warning
 from flexmeasures.data.services.plan_quotas import get_organisations_over_plan_quotas
@@ -915,8 +916,7 @@ def transfer_ownership(asset: Asset, new_owner: Account):
     """
     Transfer the ownership of an asset and its children to an account.
 
-    Connectors which the old owner added to these assets are removed, as they act for the old owner.
-    The new owner can add their own.
+    Connectors which were added to these assets move along, and keep running.
     """
 
     transferred: list[Asset] = []
@@ -942,11 +942,21 @@ def transfer_ownership(asset: Asset, new_owner: Account):
     if warning:
         click.secho(warning, **MsgStyle.WARN)
     for moved_asset in transferred:
-        for connector in revoke_connectors_of_other_organisations(moved_asset):
+        for connector in hand_over_connectors(moved_asset):
             click.secho(
-                f"Removed connector '{connector.name}' of asset {moved_asset.id}, as it acts for account `{connector.account}`. The new owner can add a connector of their own.",
+                f"Connector '{connector.name}' of asset {moved_asset.id} moves along and keeps running, so whoever runs it has access to the assets of `{new_owner}` from now on. "
+                f"If that should be somebody else, get a new installation code on the asset's Connectors page, or remove the connector there.",
                 **MsgStyle.WARN,
             )
+    ancestor = asset.parent_asset
+    while ancestor is not None:
+        for connector in registrations(ancestor.id):
+            if connector.account != new_owner:
+                click.secho(
+                    f"Connector '{connector.name}' stays with asset {ancestor.id} of `{connector.account}`, so it can no longer reach the transferred assets.",
+                    **MsgStyle.WARN,
+                )
+        ancestor = ancestor.parent_asset
     db.session.commit()
     click.secho(
         f"Success! Asset `{asset}` ownership was transferred to account `{new_owner}`.",

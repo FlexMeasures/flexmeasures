@@ -40,8 +40,9 @@ from sqlalchemy import func, select
 from flexmeasures.data import db
 from flexmeasures.data.models.audit_log import AssetAuditLog
 from flexmeasures.data.models.connector_registrations import ConnectorRegistration
+from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.generic_assets import GenericAsset
-from flexmeasures.data.models.user import User
+from flexmeasures.data.models.user import Account, User
 from flexmeasures.data.services.plan_quotas import PlanQuotaExceeded
 from flexmeasures.utils.connector_admin import slugify
 from flexmeasures.utils.connector_check_in import REPORTED_PATHS, forget
@@ -196,14 +197,7 @@ def create_registration(
         raise ValueError(
             "A connector acts for an organisation, so it cannot be registered for a public asset."
         )
-    taken = db.session.scalar(
-        select(ConnectorRegistration.id).filter(
-            ConnectorRegistration.account_id == asset.owner.id,
-            ConnectorRegistration.status != "revoked",
-            func.lower(ConnectorRegistration.name) == name.lower(),
-        )
-    )
-    if taken is not None:
+    if _name_is_taken(name, asset.owner):
         raise ValueError(f"This organisation already has a connector named '{name}'.")
     registration = ConnectorRegistration(
         name=name,
@@ -514,22 +508,56 @@ def authenticate(access_token: str | None) -> ConnectorRegistration:
     return registration
 
 
-def revoke_connectors_of_other_organisations(
-    asset: GenericAsset,
-) -> list[ConnectorRegistration]:
-    """Revoke the connectors of an asset which act for another organisation than the asset's owner, and return them.
+def hand_over_connectors(asset: GenericAsset) -> list[ConnectorRegistration]:
+    """Have the connectors of an asset act for the asset's owner, after the asset moved to another organisation, and return those which changed hands.
 
-    A connector acts as a user of the organisation which registered it.
-    So when its asset moves to another organisation, whose admins would manage it from then on, they need a connector of their own.
+    They keep running without noticing: each keeps its tokens and its user, who moves along to the new organisation, and so do the data sources of that user.
+    An installation code which was not used yet is withdrawn, as the old owner may still have it.
+    Does not commit.
     """
-    left_behind = [
+    changed = [
         registration
         for registration in registrations(asset.id)
         if registration.account != asset.owner
     ]
-    for registration in left_behind:
-        revoke(registration)
-    return left_behind
+    for registration in changed:
+        registration.name = _free_name(registration.name, asset.owner)
+        registration.account = asset.owner
+        registration.installation_lookup = None
+        _withdraw_code(registration)
+        if registration.user is not None:
+            registration.user.account = asset.owner
+            for source in db.session.scalars(
+                select(DataSource).filter(DataSource.user_id == registration.user_id)
+            ):
+                source.account = asset.owner
+        _log(registration, f"Handed over to '{asset.owner.name}'")
+        # Such that the next connector does not get the same name.
+        db.session.flush()
+    return changed
+
+
+def _free_name(name: str, account: Account) -> str:
+    """This name, or else the first one with a number behind it, which no connector of the organisation has yet."""
+    candidate, number = name, 1
+    while _name_is_taken(candidate, account):
+        number += 1
+        suffix = f" ({number})"
+        candidate = name[: MAX_NAME_LENGTH - len(suffix)] + suffix
+    return candidate
+
+
+def _name_is_taken(name: str, account: Account) -> bool:
+    return (
+        db.session.scalar(
+            select(ConnectorRegistration.id).filter(
+                ConnectorRegistration.account_id == account.id,
+                ConnectorRegistration.status != "revoked",
+                func.lower(ConnectorRegistration.name) == name.lower(),
+            )
+        )
+        is not None
+    )
 
 
 def revoke(registration: ConnectorRegistration) -> None:

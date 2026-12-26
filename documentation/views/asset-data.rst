@@ -315,6 +315,8 @@ The connector then connects to FlexMeasures by itself, so your network needs no 
 It checks in every few seconds, so it can take some seconds before it answers, such as when you ask for a pairing code.
 The page shows what the connector reported at its last check-in, and says when that was.
 **Remove connector** disconnects it for good, while the assets of its devices are kept.
+When the host transfers the asset to another organisation, the connector moves along and keeps running.
+If somebody else should run it from then on, press **New installation code** and install the connector with that code, which locks out the earlier installation.
 
 With a connector, it shows the connector's health, its paired devices (and whether each is connected now) and the devices waiting to pair, as described under :ref:`admin_connectors`.
 Everyone who may read the asset can look. Adding and removing connectors, and pairing and unpairing devices, take the role ``account-admin`` in the asset's organisation, or ``consultant`` for it.
