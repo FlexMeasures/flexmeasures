@@ -65,9 +65,9 @@ def connector_pairs(code: str, origin: str = ORIGIN, tamper: bool = False) -> di
         lookup, base64.b64encode(client_challenge).decode()
     )
     server_proof = pairing.pairing_proof(key, "server", client_challenge, origin)
-    assert base64.b64decode(answer["server_response"]) == server_proof
+    assert base64.b64decode(answer["server-response"]) == server_proof
     response = pairing.pairing_proof(
-        key, "client", base64.b64decode(answer["server_challenge"]), origin
+        key, "client", base64.b64decode(answer["server-challenge"]), origin
     )
     if tamper:
         response = bytes([response[0] ^ 1]) + response[1:]
@@ -86,12 +86,12 @@ def test_installation_code_pairs_the_connector_and_creates_its_user(registered):
         registration.installation_key
     )
     result = connector_pairs(code)
-    assert result["connector_id"] == registration.id
+    assert result["connector-id"] == registration.id
     assert registration.status == "paired"
     assert registration.connector_kind == "s2connect"
     # Tokens are kept as digests only.
-    assert registration.access_token_hash == pairing.hash_token(result["access_token"])
-    assert result["access_token"] not in (registration.access_token_hash or "")
+    assert registration.access_token_hash == pairing.hash_token(result["access-token"])
+    assert result["access-token"] not in (registration.access_token_hash or "")
     # The code is used up.
     assert registration.installation_key is None
     assert registration.installation_lookup is None
@@ -119,7 +119,7 @@ def test_an_answer_for_another_origin_is_refused(registered):
     response = pairing.pairing_proof(
         key,
         "client",
-        base64.b64decode(answer["server_challenge"]),
+        base64.b64decode(answer["server-challenge"]),
         "https://relay.example",
     )
     with pytest.raises(PairingError) as exc:
@@ -151,7 +151,7 @@ def test_a_challenge_is_answered_once(registered):
     key = pairing.installation_key(secret)
     answer = pairing.request_pairing(lookup, base64.b64encode(b"c" * 32).decode())
     response = pairing.pairing_proof(
-        key, "client", base64.b64decode(answer["server_challenge"]), ORIGIN
+        key, "client", base64.b64decode(answer["server-challenge"]), ORIGIN
     )
     wrong = bytes([response[0] ^ 1]) + response[1:]
     with pytest.raises(PairingError):
@@ -181,16 +181,16 @@ def test_pairing_needs_a_configured_origin(registered, app):
 
 def test_the_old_token_stays_valid_until_the_renewed_one_is_confirmed(registered):
     registration, code = registered
-    old = connector_pairs(code)["access_token"]
-    pending = pairing.initiate_session(old)["pending_token"]
+    old = connector_pairs(code)["access-token"]
+    pending = pairing.initiate_session(old)["pending-token"]
     # Not confirmed yet (say, the connector crashed before storing it): the old token still opens a session.
-    pending = pairing.initiate_session(old)["pending_token"]
+    pending = pairing.initiate_session(old)["pending-token"]
     pairing.confirm_session(pending)
     with pytest.raises(PairingError) as exc:
         pairing.initiate_session(old)
     assert exc.value.status == 401
     # The renewed token is now the access token, and a pending token cannot be confirmed twice.
-    assert pairing.initiate_session(pending)["pending_token"]
+    assert pairing.initiate_session(pending)["pending-token"]
     with pytest.raises(PairingError):
         pairing.confirm_session(pending)
     assert pairing.authenticate(pending) == registration
@@ -200,8 +200,8 @@ def test_the_old_token_stays_valid_until_the_renewed_one_is_confirmed(registered
 
 def test_a_pending_token_expires(registered):
     registration, code = registered
-    old = connector_pairs(code)["access_token"]
-    pending = pairing.initiate_session(old)["pending_token"]
+    old = connector_pairs(code)["access-token"]
+    pending = pairing.initiate_session(old)["pending-token"]
     registration.pending_token_expires_at = server_now() - timedelta(seconds=1)
     with pytest.raises(PairingError):
         pairing.confirm_session(pending)
@@ -211,7 +211,7 @@ def test_a_pending_token_expires(registered):
 def test_an_idle_access_token_expires(registered, app):
     """An access token unused for longer than ``FLEXMEASURES_CONNECTOR_ACCESS_TOKEN_MAX_IDLE`` is refused, and the connector is told to pair again."""
     registration, code = registered
-    token = connector_pairs(code)["access_token"]
+    token = connector_pairs(code)["access-token"]
     max_idle = app.config["FLEXMEASURES_CONNECTOR_ACCESS_TOKEN_MAX_IDLE"]
     assert max_idle == timedelta(days=7)
     registration.access_token_used_at = server_now() - max_idle - timedelta(seconds=1)
@@ -226,18 +226,18 @@ def test_an_idle_access_token_expires(registered, app):
 def test_using_the_access_token_keeps_it_alive(registered, app):
     """Each use of the access token, including renewing it, restarts its idle period."""
     registration, code = registered
-    token = connector_pairs(code)["access_token"]
+    token = connector_pairs(code)["access-token"]
     max_idle = app.config["FLEXMEASURES_CONNECTOR_ACCESS_TOKEN_MAX_IDLE"]
     almost_idle = max_idle - timedelta(hours=1)
     just_now = timedelta(minutes=1)
     assert registration.access_token_used_at > server_now() - just_now
 
     registration.access_token_used_at = server_now() - almost_idle
-    assert pairing.renew_api_token(token)["api_token"]
+    assert pairing.renew_api_token(token)["api-token"]
     assert registration.access_token_used_at > server_now() - just_now
 
     registration.access_token_used_at = server_now() - almost_idle
-    pending = pairing.initiate_session(token)["pending_token"]
+    pending = pairing.initiate_session(token)["pending-token"]
     assert registration.access_token_used_at > server_now() - just_now
 
     # The renewed token starts its own idle period.
@@ -248,7 +248,7 @@ def test_using_the_access_token_keeps_it_alive(registered, app):
 
 def test_the_access_token_idle_expiry_is_configurable(registered, app):
     registration, code = registered
-    token = connector_pairs(code)["access_token"]
+    token = connector_pairs(code)["access-token"]
     previous = app.config["FLEXMEASURES_CONNECTOR_ACCESS_TOKEN_MAX_IDLE"]
     app.config["FLEXMEASURES_CONNECTOR_ACCESS_TOKEN_MAX_IDLE"] = timedelta(hours=1)
     try:
@@ -262,9 +262,9 @@ def test_the_access_token_idle_expiry_is_configurable(registered, app):
 
 def test_a_new_installation_code_replaces_the_token(registered):
     registration, code = registered
-    old = connector_pairs(code)["access_token"]
+    old = connector_pairs(code)["access-token"]
     new_code = pairing.new_installation_code(registration).code
-    new = connector_pairs(new_code)["access_token"]
+    new = connector_pairs(new_code)["access-token"]
     with pytest.raises(PairingError):
         pairing.initiate_session(old)
     assert pairing.initiate_session(new)
@@ -272,8 +272,8 @@ def test_a_new_installation_code_replaces_the_token(registered):
 
 def test_revoking_invalidates_every_token_and_the_user(registered, fresh_db):
     registration, code = registered
-    access = connector_pairs(code)["access_token"]
-    pending = pairing.initiate_session(access)["pending_token"]
+    access = connector_pairs(code)["access-token"]
+    pending = pairing.initiate_session(access)["pending-token"]
     user = registration.user
     uniquifier = user.fs_uniquifier
     pairing.revoke(registration)
@@ -354,7 +354,7 @@ def test_a_full_plan_refuses_the_connector_and_keeps_its_code(registered, fresh_
     assert registration.user is None
     plan.max_users = None
     fresh_db.session.commit()
-    assert connector_pairs(code)["access_token"]
+    assert connector_pairs(code)["access-token"]
 
 
 @pytest.mark.parametrize("deleted", [True, False])
@@ -363,7 +363,7 @@ def test_a_connector_without_an_active_user_has_to_pair_again(
 ):
     """An organisation may delete or deactivate the connector's user, as any other user of theirs."""
     registration, code = registered
-    token = connector_pairs(code)["access_token"]
+    token = connector_pairs(code)["access-token"]
     if deleted:
         fresh_db.session.delete(registration.user)
     else:
@@ -375,7 +375,7 @@ def test_a_connector_without_an_active_user_has_to_pair_again(
             use(token)
         assert (exc.value.status, exc.value.code) == (401, "user_inactive")
     new_code = pairing.new_installation_code(registration).code
-    assert pairing.initiate_session(connector_pairs(new_code)["access_token"])
+    assert pairing.initiate_session(connector_pairs(new_code)["access-token"])
 
 
 def test_deleting_the_asset_leaves_the_connector_to_revoke(registered, fresh_db, home):
@@ -426,7 +426,7 @@ def test_the_origin_may_be_configured_in_other_ways(registered, app, configured)
     """The connector writes the origin it dials in one way only, so FlexMeasures should do the same."""
     _, code = registered
     app.config["FLEXMEASURES_CONNECTOR_LINK_ORIGIN"] = configured
-    assert connector_pairs(code)["access_token"]
+    assert connector_pairs(code)["access-token"]
 
 
 @pytest.mark.parametrize(
@@ -452,7 +452,7 @@ def test_pairing_is_refused_when_the_configured_origin_is_none(
 def test_check_ins_keep_the_access_token_from_expiring(registered, app):
     """Checking in every few seconds does not write to the database every time, but often enough."""
     registration, code = registered
-    token = connector_pairs(code)["access_token"]
+    token = connector_pairs(code)["access-token"]
     just_now = server_now() - timedelta(seconds=30)
     registration.access_token_used_at = just_now
     pairing.authenticate(token)

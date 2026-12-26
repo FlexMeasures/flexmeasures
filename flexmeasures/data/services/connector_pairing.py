@@ -311,9 +311,9 @@ def _withdraw_code(registration: ConnectorRegistration) -> None:
 def request_pairing(lookup, client_challenge) -> dict:
     """Step 1: prove to the connector that we know the code, and challenge it in turn."""
     origin = link_origin()
-    challenge = _unb64(client_challenge, "client_challenge")
+    challenge = _unb64(client_challenge, "client-challenge")
     if len(challenge) < 16:
-        raise PairingError(400, "bad_request", "client_challenge is too short.")
+        raise PairingError(400, "bad_request", "client-challenge is too short.")
     registration = _registration_by_lookup(lookup)
     key = bytes.fromhex(registration.installation_key)
     server_challenge = secrets.token_bytes(CHALLENGE_BYTES)
@@ -321,8 +321,8 @@ def request_pairing(lookup, client_challenge) -> dict:
     registration.pairing_challenge_expires_at = server_now() + CHALLENGE_TTL
     db.session.commit()
     return {
-        "server_response": _b64(pairing_proof(key, "server", challenge, origin)),
-        "server_challenge": _b64(server_challenge),
+        "server-response": _b64(pairing_proof(key, "server", challenge, origin)),
+        "server-challenge": _b64(server_challenge),
         "origin": origin,
     }
 
@@ -330,7 +330,7 @@ def request_pairing(lookup, client_challenge) -> dict:
 def finalize_pairing(lookup, client_response, connector: dict | None = None) -> dict:
     """Step 2: check the connector's answer; on success, create its user and hand out its first access token."""
     origin = link_origin()
-    response = _unb64(client_response, "client_response")
+    response = _unb64(client_response, "client-response")
     registration = _registration_by_lookup(lookup)
     if (
         registration.pairing_challenge is None
@@ -385,7 +385,7 @@ def finalize_pairing(lookup, client_response, connector: dict | None = None) -> 
     db.session.commit()
     # What an earlier installation of the connector reported does not hold for this one.
     forget(registration.id)
-    return {"access_token": access_token, "connector_id": registration.id}
+    return {"access-token": access_token, "connector-id": registration.id}
 
 
 def _short(value) -> str | None:
@@ -452,7 +452,7 @@ def initiate_session(access_token: str | None) -> dict:
     registration.pending_token_hash = hash_token(pending_token)
     registration.pending_token_expires_at = server_now() + PENDING_TOKEN_TTL
     db.session.commit()
-    return {"pending_token": pending_token}
+    return {"pending-token": pending_token}
 
 
 def confirm_session(pending_token: str | None) -> dict:
@@ -470,9 +470,9 @@ def confirm_session(pending_token: str | None) -> dict:
     registration.pending_token_expires_at = None
     db.session.commit()
     return {
-        "connector_id": registration.id,
+        "connector-id": registration.id,
         # What to report at every check-in: the connector's answers to GET requests for these paths.
-        "reported_paths": list(REPORTED_PATHS),
+        "reported-paths": list(REPORTED_PATHS),
         **_api_token(registration),
     }
 
@@ -488,8 +488,8 @@ def _api_token(registration: ConnectorRegistration) -> dict:
         # Depending on the Flask-Security version, the setting is normalized to a timedelta, see normalize_security_durations.
         max_age = int(max_age.total_seconds())
     return {
-        "api_token": registration.user.get_auth_token(),
-        "api_token_max_age": max_age,
+        "api-token": registration.user.get_auth_token(),
+        "api-token-max-age": max_age,
     }
 
 

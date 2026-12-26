@@ -41,30 +41,30 @@ class StubConnector:
             self.origin + API + "/pairing/request",
             json={
                 "installation": lookup,
-                "client_challenge": base64.b64encode(challenge).decode(),
+                "client-challenge": base64.b64encode(challenge).decode(),
             },
             timeout=5,
         )
         answer.raise_for_status()
         body = answer.json()
-        if base64.b64decode(body["server_response"]) != pairing_proof(
+        if base64.b64decode(body["server-response"]) != pairing_proof(
             key, "server", challenge, origin
         ):
             raise ValueError("The server does not know the installation code.")
         response = pairing_proof(
-            key, "client", base64.b64decode(body["server_challenge"]), origin
+            key, "client", base64.b64decode(body["server-challenge"]), origin
         )
         result = requests.post(
             self.origin + API + "/pairing/finalize",
             json={
                 "installation": lookup,
-                "client_response": base64.b64encode(response).decode(),
+                "client-response": base64.b64encode(response).decode(),
                 "connector": {"kind": "s2connect", "version": "stub"},
             },
             timeout=5,
         )
         if result.status_code == 200:
-            self.store["access_token"] = result.json()["access_token"]
+            self.store["access_token"] = result.json()["access-token"]
         return result
 
     def _post(self, path: str, token: str) -> requests.Response:
@@ -93,13 +93,13 @@ class StubConnector:
                 return details
         initiated = self._post("/session/initiate", self.store["access_token"])
         initiated.raise_for_status()
-        self.store["pending_token"] = initiated.json()["pending_token"]
+        self.store["pending_token"] = initiated.json()["pending-token"]
         confirmed = self._post("/session/confirm", self.store["pending_token"])
         confirmed.raise_for_status()
         if crash_after_confirm:
             return confirmed.json()
         self.store["access_token"] = self.store.pop("pending_token")
-        self.store["api_token"] = confirmed.json()["api_token"]
+        self.store["api_token"] = confirmed.json()["api-token"]
         return confirmed.json()
 
     def api(self, method: str, path: str, **kwargs) -> requests.Response:
@@ -127,7 +127,7 @@ class StubConnector:
 
     def connect(self) -> None:
         """Start a session, check in, and keep checking in from a thread until stopped or refused."""
-        self.reported_paths = self.start_session()["reported_paths"]
+        self.reported_paths = self.start_session()["reported-paths"]
         response = self.check_in()
         response.raise_for_status()
         self.thread = threading.Thread(
@@ -144,7 +144,7 @@ class StubConnector:
                     request["method"], request["path"], request["body"]
                 )
                 answers.append({"id": request["id"], "status": status, "body": body})
-            if not answers and self.stopped.wait(instructions["next_check_in"]):
+            if not answers and self.stopped.wait(instructions["next-check-in"]):
                 return
             response = self.check_in(answers)
             if response.status_code != 200:
@@ -158,22 +158,22 @@ class StubConnector:
                 "status": "ok",
                 "connector": "s2connect",
                 "version": "stub",
-                "endpoint_name": "Stub CEM",
-                "node_id": "11111111-2222-3333-4444-555555555555",
+                "endpoint-name": "Stub CEM",
+                "node-id": "11111111-2222-3333-4444-555555555555",
                 "fingerprint": "SHA256:AB:CD",
-                "pairing_url": "https://cem.local:8443/pairing/",
+                "pairing-url": "https://cem.local:8443/pairing/",
                 "deployment": "LAN",
-                "devices_paired": 1,
-                "devices_connected": 1,
+                "devices-paired": 1,
+                "devices-connected": 1,
             }
         if (method, path) == ("GET", "/devices"):
             return 200, [
                 {
-                    "node_id": "rm-stub-1",
+                    "node-id": "rm-stub-1",
                     "name": "Stub heat pump",
-                    "asset_id": None,
+                    "asset-id": None,
                     "connected": True,
-                    "control_type": "PEBC",
+                    "control-type": "PEBC",
                 }
             ]
         if (method, path) == ("POST", "/pairing-code"):
@@ -182,8 +182,8 @@ class StubConnector:
                 "code": f"flexmeasures-STUB{self.pairing_codes_issued}",
                 "ttl": 300,
                 "fingerprint": "SHA256:AB:CD",
-                "pairing_url": "https://cem.local:8443/pairing/",
-                "qr_svg": None,
+                "pairing-url": "https://cem.local:8443/pairing/",
+                "qr-svg": None,
             }
         if path in ("/pairing-attempts", "/pairing-candidates"):
             return 404, {"error": "not_found"}

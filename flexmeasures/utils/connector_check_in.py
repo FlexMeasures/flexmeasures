@@ -8,7 +8,7 @@ Each check-in goes both ways:
   and its answers to the admin requests it got earlier:
   ``{"reports": {"/health": {"status": 200, "body": {...}}}, "answers": [{"id": "<uuid>", "status": 201, "body": {...}}]}``
 - FlexMeasures answers with the admin requests which wait for the connector, and in how many seconds it should check in again:
-  ``{"requests": [{"id": "<uuid>", "method": "POST", "path": "/pairing-code", "body": null}], "next_check_in": 10}``
+  ``{"requests": [{"id": "<uuid>", "method": "POST", "path": "/pairing-code", "body": null}], "next-check-in": 10}``
 
 So the pages show what the connector last reported, without waiting for it, and only an action (such as asking for a pairing code) waits for the next check-in.
 While somebody has the connector's page open, or an action waits, FlexMeasures asks the connector to check in more often.
@@ -143,7 +143,7 @@ def check_in(registration_id: int, body: dict) -> dict:
     interval = check_in_interval()
     return {
         "requests": requests,
-        "next_check_in": min(BUSY_INTERVAL, interval) if busy else interval,
+        "next-check-in": min(BUSY_INTERVAL, interval) if busy else interval,
     }
 
 

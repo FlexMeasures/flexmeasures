@@ -2,12 +2,12 @@
 
 Routes, under ``/api/connector-link/v1``:
 
-- ``POST pairing/request``   ``{"installation": <lookup>, "client_challenge": <base64>}`` -> ``{"server_response", "server_challenge", "origin"}``
-- ``POST pairing/finalize``  ``{"installation", "client_response": <base64>, "connector": {"kind", "version"}}`` -> ``{"access_token", "connector_id"}``
-- ``POST session/initiate``  (bearer: the access token) -> ``{"pending_token"}``
-- ``POST session/confirm``   (bearer: the pending token) -> ``{"connector_id", "reported_paths", "api_token", "api_token_max_age"}`` (the age in seconds)
-- ``POST session/api-token`` (bearer: the access token) -> ``{"api_token", "api_token_max_age"}``
-- ``POST check-in``          (bearer: the access token) ``{"reports", "answers"}`` -> ``{"requests", "next_check_in"}``, see ``flexmeasures.utils.connector_check_in``
+- ``POST pairing/request``   ``{"installation": <lookup>, "client-challenge": <base64>}`` -> ``{"server-response", "server-challenge", "origin"}``
+- ``POST pairing/finalize``  ``{"installation", "client-response": <base64>, "connector": {"kind", "version"}}`` -> ``{"access-token", "connector-id"}``
+- ``POST session/initiate``  (bearer: the access token) -> ``{"pending-token"}``
+- ``POST session/confirm``   (bearer: the pending token) -> ``{"connector-id", "reported-paths", "api-token", "api-token-max-age"}`` (the age in seconds)
+- ``POST session/api-token`` (bearer: the access token) -> ``{"api-token", "api-token-max-age"}``
+- ``POST check-in``          (bearer: the access token) ``{"reports", "answers"}`` -> ``{"requests", "next-check-in"}``, see ``flexmeasures.utils.connector_check_in``
 
 See ``flexmeasures.data.services.connector_pairing`` for the exchange.
 These routes take no session or API login, as the connector proves itself with the code, then with its tokens.
@@ -52,7 +52,7 @@ def request_pairing():
     body = _body()
     return jsonify(
         connector_pairing.request_pairing(
-            body.get("installation"), body.get("client_challenge")
+            body.get("installation"), body.get("client-challenge")
         )
     )
 
@@ -64,7 +64,7 @@ def finalize_pairing():
     return jsonify(
         connector_pairing.finalize_pairing(
             body.get("installation"),
-            body.get("client_response"),
+            body.get("client-response"),
             connector if isinstance(connector, dict) else None,
         )
     )

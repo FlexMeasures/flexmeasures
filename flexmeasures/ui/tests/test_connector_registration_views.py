@@ -226,7 +226,7 @@ def test_devices_without_a_node_id_do_not_break_the_page(
 
     def handle(method, path, body):
         if path in ("/devices", "/pairing-candidates"):
-            return 200, [{}, {"node_id": None}, {"node_id": 5}, {"node_id": "fine"}]
+            return 200, [{}, {"node-id": None}, {"node-id": 5}, {"node-id": "fine"}]
         return normal(method, path, body)
 
     monkeypatch.setattr(connector, "handle", handle)
@@ -242,10 +242,10 @@ def test_devices_without_a_node_id_do_not_break_the_page(
 @pytest.mark.parametrize(
     "odd",
     [
-        {"last_seen": "0001-01-01T00:00:00Z"},
-        {"paired_at": "9999-12-31T23:59:59Z"},
-        {"asset_id": float("inf")},
-        {"asset_id": "none"},
+        {"last-seen": "0001-01-01T00:00:00Z"},
+        {"paired-at": "9999-12-31T23:59:59Z"},
+        {"asset-id": float("inf")},
+        {"asset-id": "none"},
         {"name": "half a character: \ud800"},
     ],
     ids=lambda odd: next(iter(odd.items()))[0],
@@ -258,7 +258,7 @@ def test_odd_values_do_not_break_the_page(
     registration.status = "paired"
     db.session.commit()
     ok = {"status": 200, "body": {"status": "ok"}}
-    devices = {"status": 200, "body": [{"node_id": "fine", **odd}]}
+    devices = {"status": 200, "body": [{"node-id": "fine", **odd}]}
     try:
         check_in(registration.id, {"reports": {"/health": ok, "/devices": devices}})
         response = client.get(asset_url(home))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from datetime import timedelta
@@ -99,13 +100,57 @@ def test_pairs_checks_in_and_answers_admin_requests(link_server):
         connector.stop()
 
 
+def test_field_names_on_the_wire_are_in_kebab_case(link_server, monkeypatch):
+    """In what the connector and FlexMeasures send each other, reports and answers included."""
+    names: set[str] = set()
+
+    def collect(data):
+        if isinstance(data, dict):
+            for name, value in data.items():
+                names.add(name)
+                collect(value)
+        elif isinstance(data, list):
+            for item in data:
+                collect(item)
+
+    send = requests.Session.send
+
+    def recording(session, request, **kwargs):
+        response = send(session, request, **kwargs)
+        if request.body:
+            collect(json.loads(request.body))
+        collect(response.json())
+        return response
+
+    monkeypatch.setattr(requests.Session, "send", recording)
+    registration_id, code = register()
+    connector = StubConnector(link_server)
+    connector.pair(code)
+    connector.connect()
+    try:
+        admin_client(registration_id).create_pairing_code()
+    finally:
+        connector.stop()
+    connector._post("/session/api-token", connector.store["access_token"])
+    assert {
+        "client-challenge",
+        "server-response",
+        "pending-token",
+        "api-token-max-age",
+        "next-check-in",
+        "node-id",
+        "qr-svg",
+    } <= names
+    assert [name for name in names if "_" in name] == []
+
+
 def test_whoever_waits_for_an_answer_finds_the_state_after_it(link_server, monkeypatch):
     """The page shows the devices right after unpairing one, so the unpaired one should not be among them anymore."""
     registration_id, code = register()
     connector = StubConnector(link_server)
     connector.pair(code)
     normal = connector.handle
-    devices = [{"node_id": "one"}, {"node_id": "two"}]
+    devices = [{"node-id": "one"}, {"node-id": "two"}]
 
     def handle(method, path, body):
         if (method, path) == ("DELETE", "/devices/one"):
@@ -135,9 +180,9 @@ def test_the_server_says_when_to_check_in_again(link_server, monkeypatch):
     registration_id, code = register()
     connector = StubConnector(link_server)
     connector.pair(code)
-    assert connector.check_in().json() == {"requests": [], "next_check_in": 10}
+    assert connector.check_in().json() == {"requests": [], "next-check-in": 10}
     attend(registration_id)
-    assert connector.check_in().json() == {"requests": [], "next_check_in": 1}
+    assert connector.check_in().json() == {"requests": [], "next-check-in": 1}
 
 
 def test_pairing_again_drops_what_the_connector_reported_before(link_server):
@@ -352,7 +397,7 @@ def test_a_newer_session_ends_an_older_one(link_server):
     first.connect()
     pending = first._post("/session/initiate", first.store["access_token"]).json()
     second.store["access_token"] = first.store["access_token"]
-    assert second._post("/session/confirm", pending["pending_token"]).status_code == 200
+    assert second._post("/session/confirm", pending["pending-token"]).status_code == 200
     try:
         assert wait_until(lambda: first.refusal == "unauthorized")
     finally:
@@ -385,7 +430,7 @@ def test_pairing_answers_errors_as_json(link_server, installation, error):
         link_server + API + "/pairing/request",
         json={
             "installation": installation,
-            "client_challenge": "Y2hhbGxlbmdlY2hhbGxlbmdlY2hhbGxlbmdl",
+            "client-challenge": "Y2hhbGxlbmdlY2hhbGxlbmdlY2hhbGxlbmdl",
         },
         timeout=5,
     )
@@ -408,8 +453,8 @@ def test_a_session_hands_out_an_api_token_for_the_connectors_user(link_server):
         timeout=5,
     )
     assert renewed.status_code == 200
-    assert renewed.json()["api_token_max_age"] > 0
-    connector.store["api_token"] = renewed.json()["api_token"]
+    assert renewed.json()["api-token-max-age"] > 0
+    connector.store["api_token"] = renewed.json()["api-token"]
     assert connector.api("GET", f"/api/v3_0/users/{user.id}").status_code == 200
 
     connector_pairing.revoke(db.session.get(ConnectorRegistration, registration_id))
@@ -432,7 +477,7 @@ def test_token_responses_are_not_cached(link_server):
     responses["/session/initiate"] = connector._post(
         "/session/initiate", connector.store["access_token"]
     )
-    pending = responses["/session/initiate"].json()["pending_token"]
+    pending = responses["/session/initiate"].json()["pending-token"]
     responses["/session/confirm"] = connector._post("/session/confirm", pending)
     responses["/session/api-token"] = connector._post("/session/api-token", pending)
     for path, response in responses.items():

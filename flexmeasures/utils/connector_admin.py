@@ -4,6 +4,7 @@ Client for the admin API which a connector daemon exposes.
 A connector daemon (an S2 Connect CEM, an OCPP central system, ...) runs as its own process,
 and FlexMeasures manages it through a small HTTP API the daemon exposes:
 health, the paired devices, pairing codes, unpairing and recent pairing attempts.
+Field names are in kebab-case there, such as ``node-id``; ``ConnectorAdminClient`` returns them with underscores.
 FlexMeasures calls this API server-side, so the daemon's admin token never reaches a browser.
 
 The daemons are configured in ``FLEXMEASURES_CONNECTORS``, a list of dicts::
@@ -54,7 +55,7 @@ ALLOWED_CONFIG_KEYS = {
 
 logger = logging.getLogger(__name__)
 
-# Timestamp fields per route, which are parsed into timezone-aware datetimes.
+# Timestamp fields per route (by their Python names), which are parsed into timezone-aware datetimes.
 TIMESTAMP_FIELDS = {
     "health": ("started_at",),
     "devices": ("paired_at", "last_seen"),
@@ -373,7 +374,7 @@ def qr_svg_data_uri(value: Any) -> str | None:
     an SVG shown as an image runs no scripts, handlers or links and loads nothing else,
     so the page needs no trust in the daemon's markup, rather than a filter which tries to recognise every dangerous construct.
 
-    :param value: The ``qr_svg`` field of the daemon's answer.
+    :param value: The ``qr-svg`` field of the daemon's answer.
     :returns:     A base64 ``data:image/svg+xml`` URI, or None when the value is no SVG document or is too large.
     """
     if not isinstance(value, str) or not _SVG_START.match(value):
@@ -399,6 +400,25 @@ def _reason(exc: requests.exceptions.RequestException) -> str:
         else:
             reason = reason.__cause__ or reason.__context__
     return str(exc)
+
+
+def _python_names(data: Any) -> Any:
+    """Spell the fields of a daemon's answer (an object, or a list of them) as Python and the templates do, such as ``node_id`` for ``node-id``.
+
+    A field which a daemon spells with an underscore is not part of the contract, so it is left out.
+
+    >>> _python_names([{"node-id": "a", "asset_id": 1}])
+    [{'node_id': 'a'}]
+    """
+    if isinstance(data, list):
+        return [
+            _python_names(item) if isinstance(item, dict) else item for item in data
+        ]
+    if not isinstance(data, dict):
+        return data
+    return {
+        name.replace("-", "_"): value for name, value in data.items() if "_" not in name
+    }
 
 
 def _has_node_id(device: Any) -> bool:
@@ -454,7 +474,7 @@ class ConnectorAdminClient:
         return self.config.name
 
     def health(self) -> dict:
-        """``GET /health``: the daemon's status and facts, with ``started_at`` parsed."""
+        """``GET /health``: the daemon's status and facts, with ``started-at`` parsed, as ``started_at``."""
         data = self._json(self._request("GET", "/health", expected=(200,)))
         if not isinstance(data, dict):
             raise ConnectorUnavailable(
@@ -463,7 +483,7 @@ class ConnectorAdminClient:
         return self._with_timestamps(data, TIMESTAMP_FIELDS["health"])
 
     def devices(self) -> list[dict]:
-        """``GET /devices``: the paired devices, with ``paired_at`` and ``last_seen`` parsed."""
+        """``GET /devices``: the paired devices, with ``paired-at`` and ``last-seen`` parsed, as ``paired_at`` and ``last_seen``."""
         data = self._json(self._request("GET", "/devices", expected=(200,)))
         if not isinstance(data, list):
             raise ConnectorUnavailable(self.name, "The devices response is not a list.")
@@ -474,7 +494,7 @@ class ConnectorAdminClient:
         ]
 
     def create_pairing_code(self) -> dict:
-        """``POST /pairing-code``: a fresh pairing code, with ``expires_at`` parsed and ``qr_svg`` turned into an image URI, ``qr_src``.
+        """``POST /pairing-code``: a fresh pairing code, with ``expires-at`` parsed, as ``expires_at``, and ``qr-svg`` turned into an image URI, ``qr_src``.
 
         :raises ConnectorRateLimited: When codes are requested faster than the daemon allows.
         """
@@ -546,7 +566,7 @@ class ConnectorAdminClient:
             "POST",
             f"/pairing-candidates/{quote(node_id, safe='')}/pair",
             expected=(200, 202, 400, 404),
-            json={"pairing_code": pairing_code},
+            json={"pairing-code": pairing_code},
         )
         if response.status_code == 400:
             raise ConnectorInvalidPairingCode(self.name, node_id)
@@ -571,7 +591,7 @@ class ConnectorAdminClient:
     def cancel_prepare(self, node_id: str) -> None:
         """``DELETE /pairing-candidates/{node_id}/prepare``: withdraw the request for a pairing code (S2 Connect ``cancelPreparePairing``).
 
-        A device of kind ``"prepare"`` asked the daemon for its code (``pairing_code``), to be accepted on the device; this withdraws that code.
+        A device of kind ``"prepare"`` asked the daemon for its code (``pairing-code``), to be accepted on the device; this withdraws that code.
 
         :raises ConnectorDeviceNotFound: When the device is no longer waiting (404).
         """
@@ -665,7 +685,7 @@ class ConnectorAdminClient:
 
     def _json(self, response: Any) -> Any:
         try:
-            return response.json()
+            return _python_names(response.json())
         except ValueError as exc:
             raise ConnectorUnavailable(
                 self.name, f"{response.url} did not answer with JSON."
@@ -674,7 +694,7 @@ class ConnectorAdminClient:
     @staticmethod
     def _json_or_none(response: Any) -> dict:
         try:
-            data = response.json()
+            data = _python_names(response.json())
         except ValueError:
             return {}
         return data if isinstance(data, dict) else {}
