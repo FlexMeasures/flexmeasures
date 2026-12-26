@@ -13,6 +13,7 @@ from flexmeasures.data.models.audit_log import AssetAuditLog
 from flexmeasures.data.models.connector_registrations import ConnectorRegistration
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.services import connector_pairing
+from flexmeasures.data.services.announced_devices import announce_devices
 from flexmeasures.ui.tests.test_connector_views import asset_url, post_form
 from flexmeasures.ui.tests.utils import login, logout
 from flexmeasures.utils import connector_check_in
@@ -415,3 +416,125 @@ def test_opening_the_page_has_the_connector_check_in_more_often(
     client.get(asset_url(home))
     key = f"{KEY_PREFIX}:{registered.id}:attention"
     assert bool(app.redis_connection.exists(key)) is attended
+
+
+@pytest.fixture
+def announced(home, setup_generic_asset_types):
+    """A connector on the home of the Prosumer organisation, which announced two chargers."""
+    registration, _ = connector_pairing.create_registration("Home CEM chargers", home)
+    registration.status = "paired"
+    db.session.flush()
+    devices = announce_devices(
+        registration,
+        [
+            {
+                "protocol": "ocpp",
+                "identifier": f"CP00{i}",
+                "details": {"vendor": "<b>ACME</b>"},
+                "template": {
+                    "asset-type": "battery",
+                    "name": f"Charger {i}",
+                    "sensors": [
+                        {"name": "power", "unit": "kW", "event-resolution": "PT15M"}
+                    ],
+                },
+            }
+            for i in (1, 2)
+        ],
+    )
+    db.session.commit()
+    yield registration, devices
+    db.session.rollback()
+    for device in devices:
+        if device.asset is not None:
+            db.session.delete(device.asset)
+        db.session.delete(device)
+    connector_pairing.revoke(registration)
+
+
+def test_organisation_admins_approve_and_reject_announced_devices(
+    client, home, announced, as_prosumer_account_admin
+):
+    registration, (one, two) = announced
+    page = client.get(asset_url(home)).get_data(as_text=True)
+    assert "Waiting for approval" in page
+    assert "Charger 1" in page and "ocpp CP001" in page
+    assert "vendor: &lt;b&gt;ACME&lt;/b&gt;" in page
+    url = f"/connectors/{registration.slug}/announced-devices"
+
+    # The name of the home's other device is taken.
+    post_form(client, f"{url}/{one.id}/approve?origin=asset", data={"name": "Garage 1"})
+    page = post_form(
+        client, f"{url}/{two.id}/approve?origin=asset", data={"name": "Garage 1"}
+    ).get_data(as_text=True)
+    assert "Give this one another name" in page
+    assert one.asset.name == "Garage 1"
+    assert one.asset.parent_asset == home
+    assert two.status == "pending"
+
+    response = post_form(client, f"{url}/{two.id}/reject?origin=asset")
+    assert response.status_code == 302
+    page = client.get(asset_url(home)).get_data(as_text=True)
+    assert "ocpp CP001" not in page
+    assert "ocpp CP002" in page and ">rejected<" in page
+    assert f"{two.id}/approve" in page and f"{two.id}/reject" not in page
+    event = db.session.scalars(
+        db.select(AssetAuditLog)
+        .filter_by(affected_asset_id=home.id)
+        .order_by(AssetAuditLog.id.desc())
+    ).first()
+    assert event.event.startswith("Rejected ocpp device 'CP002'")
+    assert event.active_user_name
+
+
+def test_organisation_admins_let_a_connector_add_devices_without_asking(
+    client, home, announced, as_prosumer_account_admin
+):
+    registration, _ = announced
+    url = f"/connectors/{registration.slug}/device-approval?origin=asset"
+    assert "Add devices without asking" in client.get(asset_url(home)).get_data(
+        as_text=True
+    )
+    post_form(client, url, data={"automatic": "1"})
+    assert registration.approves_devices_automatically
+    assert "Ask before adding devices" in client.get(asset_url(home)).get_data(
+        as_text=True
+    )
+    post_form(client, url, data={"automatic": "0"})
+    assert not registration.approves_devices_automatically
+
+
+def test_a_device_is_only_found_with_its_own_connector(
+    client, home, announced, as_prosumer_account_admin
+):
+    registration, (device, _) = announced
+    other, _ = connector_pairing.create_registration("Home CEM without devices", home)
+    db.session.commit()
+    for slug, device_id in ((other.slug, device.id), (registration.slug, "9" * 12)):
+        response = post_form(
+            client, f"/connectors/{slug}/announced-devices/{device_id}/approve"
+        )
+        assert response.status_code == 404
+    assert device.status == "pending"
+
+
+def test_others_do_not_approve_announced_devices(client, home, announced):
+    """Members of the organisation see which devices wait, and admins of another organisation do not get to the connector at all."""
+    registration, (device, _) = announced
+    paths = [
+        f"/connectors/{registration.slug}/announced-devices/{device.id}/approve",
+        f"/connectors/{registration.slug}/announced-devices/{device.id}/reject",
+        f"/connectors/{registration.slug}/device-approval",
+    ]
+    login(client, "test_prosumer_user@seita.nl", "testtest")
+    page = client.get(asset_url(home)).get_data(as_text=True)
+    assert "ocpp CP001" in page
+    assert "announced-devices" not in page and "device-approval" not in page
+    for path in paths:
+        assert post_form(client, path).status_code == 403
+    logout(client)
+    login(client, "test_supplier_user_4@seita.nl", "testtest")
+    for path in paths:
+        assert post_form(client, path).status_code == 403
+    logout(client)
+    assert device.status == "pending"
