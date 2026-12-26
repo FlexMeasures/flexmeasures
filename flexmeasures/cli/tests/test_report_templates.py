@@ -16,6 +16,7 @@ from flexmeasures.data.models.reporting.aggregator import AggregatorReporter
 from flexmeasures.data.models.reporting.pandas_reporter import PandasReporter
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
 from flexmeasures.data.services.automations import prepare_report_parameters
+from flexmeasures.data.services.generator_results import save_generator_results
 from flexmeasures.data.services.report_templates import (
     PLACEHOLDER,
     find_placeholders,
@@ -660,7 +661,64 @@ def test_regularise_template_interpolates_onto_a_grid(
     )
 
 
-def test_show_report_templates(app):
+@pytest.mark.parametrize(
+    "template_name, output_resolution",
+    [
+        ("regularise", timedelta(0)),
+        ("regularise", timedelta(minutes=15)),
+        ("meter-readings-to-flow", timedelta(0)),
+        ("meter-readings-to-flow", timedelta(minutes=15)),
+    ],
+)
+def test_templates_without_resolution_check_record_the_report_belief_time(
+    app, fresh_db, setup_dummy_asset_fresh_db, template_name, output_resolution
+):
+    """A template that does not check the output resolution records its results as believed at the time of the report, on an instantaneous or an interval sensor.
+
+    The belief horizon is saved from the frame's resolution and read back with the sensor's,
+    so a frame keeping the resolution of its instantaneous input would be recorded as believed one interval later,
+    and a flow keeping the belief time of its opening reading as believed before its closing reading.
+    """
+    template = get_report_template(template_name)
+    config = deepcopy(template["config"])
+    if template_name == "meter-readings-to-flow":
+        config["transformations"][2]["args"] = [0]
+        config["transformations"][3]["args"] = [5]
+
+    asset = fresh_db.session.get(GenericAsset, setup_dummy_asset_fresh_db)
+    quarter = timedelta(minutes=15)
+    readings = Sensor(
+        "readings", generic_asset=asset, event_resolution=timedelta(0), unit="kWh"
+    )
+    output = Sensor(
+        "output", generic_asset=asset, event_resolution=output_resolution, unit="kWh"
+    )
+    fresh_db.session.add_all([readings, output])
+    fresh_db.session.flush()
+    start = datetime(2023, 4, 10, tzinfo=timezone.utc)
+    _save_values(fresh_db, readings, start, [10, 11, 13, 14, 16], quarter)
+    fresh_db.session.commit()
+
+    belief_time = datetime(2023, 4, 11, 2, tzinfo=timezone.utc)
+    parameters = _fill_sensors(template["parameters"], [readings.id], [output.id])
+    results = PandasReporter(config=config).compute(
+        parameters={
+            **{
+                field: value
+                for field, value in parameters.items()
+                if field not in ("start-offset", "end-offset")
+            },
+            "start": "2023-04-10T00:00:00+00:00",
+            "end": "2023-04-10T01:00:00+00:00",
+            "prior": belief_time.isoformat(),
+        }
+    )
+    save_generator_results(results)
+    fresh_db.session.commit()
+
+    stored = output.search_beliefs(most_recent_beliefs_only=False)
+    assert not stored.empty
+    assert set(stored.belief_times) == {pd.Timestamp(belief_time)}
     """The show command lists all packaged templates, and prints a single template in full."""
     from flexmeasures.cli.data_show import show_report_templates
 

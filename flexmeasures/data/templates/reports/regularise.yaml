@@ -68,7 +68,8 @@ parameters:
     - name: regular
       sensor: FILL_IN
   # The values are moments on the grid, rather than events lasting a grid interval,
-  # so they can be stored on a sensor recording instantaneous readings, like the input sensor.
+  # so they can be stored on a sensor recording instantaneous readings, like the input sensor,
+  # or on a sensor with the grid step as its resolution: they are recorded with the output sensor's resolution.
   check-output-resolution: false
   # Rolling reporting window, which a report automation needs, as it refuses a fixed period:
   # each run covers the four hours either side of the hour it runs in, so run it every hour, such as at minute 5.
