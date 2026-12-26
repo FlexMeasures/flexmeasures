@@ -3386,7 +3386,7 @@ def _assemble_plugin_automation_payload(
     help="Minutes the installation code is valid.",
 )
 def add_connector(name: str, asset: GenericAsset, code_ttl: int):
-    """Register a connector daemon, which pairs with this server by the installation code printed here, and then dials in.
+    """Register a connector daemon, which pairs with this server by the installation code printed here, and then checks in.
 
     The code is shown once; start the connector with this server's address (FLEXMEASURES_CONNECTOR_LINK_ORIGIN) and the code.
     """

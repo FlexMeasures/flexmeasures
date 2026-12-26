@@ -1,4 +1,4 @@
-"""Connector registrations: connector daemons which paired with FlexMeasures by an installation code, and dial in over a channel."""
+"""Connector registrations: connector daemons which paired with FlexMeasures by an installation code, and check in."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ class ConnectorRegistration(db.Model):
     The admin creates the registration and hands its one-time installation code to whoever installs the connector.
     The connector proves it knows the code in a challenge-response, so the code itself never travels,
     and receives an access token in return, which it renews at the start of every session.
-    From then on, the connector keeps a WebSocket open to FlexMeasures, over which FlexMeasures sends it admin requests.
+    From then on, the connector checks in with FlexMeasures every few seconds, and FlexMeasures' admin requests travel with these check-ins.
     This way FlexMeasures is always the server, and a connector behind a home router needs no open port.
 
     Secrets are kept as SHA-256 digests only, apart from the installation key,
@@ -62,21 +62,17 @@ class ConnectorRegistration(db.Model):
     pairing_challenge_expires_at = db.Column(db.DateTime(timezone=True), nullable=True)
 
     access_token_hash = db.Column(db.String(64), nullable=True, unique=True)
-    # When the connector last used its access token (or got a new one), from which it expires after FLEXMEASURES_CONNECTOR_ACCESS_TOKEN_MAX_IDLE.
+    # When the connector last used its access token (or got a new one), from which it expires after FLEXMEASURES_CONNECTOR_ACCESS_TOKEN_MAX_IDLE; precise to a minute.
     access_token_used_at = db.Column(db.DateTime(timezone=True), nullable=True)
     # A renewed access token, which replaces the current one only once the connector confirms it has stored it.
     pending_token_hash = db.Column(db.String(64), nullable=True, unique=True)
     pending_token_expires_at = db.Column(db.DateTime(timezone=True), nullable=True)
-    # A one-time token for opening the channel, handed out when the connector confirms its renewed access token.
-    connection_token_hash = db.Column(db.String(64), nullable=True, unique=True)
-    connection_token_expires_at = db.Column(db.DateTime(timezone=True), nullable=True)
 
     # What the connector said about itself when it paired, such as {"kind": "s2connect", "version": "0.10.0"}.
     connector_kind = db.Column(db.String(40), nullable=True)
     connector_version = db.Column(db.String(40), nullable=True)
     created_at = db.Column(db.DateTime(timezone=True), nullable=False)
     paired_at = db.Column(db.DateTime(timezone=True), nullable=True)
-    last_session_at = db.Column(db.DateTime(timezone=True), nullable=True)
     revoked_at = db.Column(db.DateTime(timezone=True), nullable=True)
 
     @property

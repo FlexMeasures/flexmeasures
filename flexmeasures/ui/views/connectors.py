@@ -2,7 +2,7 @@
 Connector pages: manage connector daemons through their admin API.
 
 A connector is either configured by the host, in ``FLEXMEASURES_CONNECTORS``,
-or registered on an asset's Connectors page, after which it pairs with FlexMeasures by an installation code and dials in (see ``connector_pairing``).
+or registered on an asset's Connectors page, after which it pairs with FlexMeasures by an installation code and checks in (see ``connector_pairing``).
 
 The server-wide pages are for platform admins. An admin reader can look, only an admin can hand out pairing codes and unpair devices.
 A connector with an ``asset`` also shows on that asset's own Connectors page, to everyone who may read the asset,
@@ -44,9 +44,10 @@ from flexmeasures.utils.connector_admin import (
     connectors_of_asset,
     get_connector,
 )
-from flexmeasures.utils.connector_channel import (
-    ChannelAdminClient,
+from flexmeasures.utils.connector_check_in import (
+    CheckInAdminClient,
     ConnectorNotConnected,
+    attend,
     is_online,
 )
 
@@ -193,7 +194,7 @@ def _registration_or_404(slug: str) -> ConnectorRegistration:
 
 def _client(connector: ConnectorConfig) -> ConnectorAdminClient:
     if connector.registration_id is not None:
-        return ChannelAdminClient(connector)
+        return CheckInAdminClient(connector)
     return ConnectorAdminClient(connector)
 
 
@@ -242,8 +243,7 @@ def _overview(connector: ConnectorConfig) -> dict:
 def _registration_overview(registration: ConnectorRegistration) -> dict:
     """One row of the connectors list, for a registered connector.
 
-    The connector itself is not asked for its health:
-    there may be many of them, run by the organisations themselves, and none of them should keep the list waiting.
+    It says whether the connector checks in; what the connector reports is on its own page.
     """
     if registration.status == "awaiting_installation":
         status = "awaiting installation"
@@ -283,7 +283,11 @@ def _connector_section(
     devices: list[dict] = []
     attempts: list[dict] = []
     candidates: list[dict] | None = None
+    user_may_manage = _user_may_manage(connector)
     if registration is None or registration.status == "paired":
+        if registration is not None and user_may_manage:
+            # They may want something from the connector next, which then takes less time.
+            attend(registration.id)
         try:
             health = client.health()
         except ConnectorNotConnected as exc:
@@ -316,7 +320,7 @@ def _connector_section(
         installation=installation,
         link_origin=current_app.config.get("FLEXMEASURES_CONNECTOR_LINK_ORIGIN"),
         asset=_asset_of(connector),
-        user_may_manage=_user_may_manage(connector),
+        user_may_manage=user_may_manage,
         health=health,
         status=status,
         badge=HEALTH_BADGES[status],
@@ -491,7 +495,7 @@ class ConnectorUI(FlaskView):
     @connector_manager_required
     @csrf_protected
     def revoke_connector(self, slug: str):
-        """POST /connectors/<slug>/revoke: invalidate the connector's tokens, deactivate its user and close its channel."""
+        """POST /connectors/<slug>/revoke: invalidate the connector's tokens and deactivate its user."""
         registration = _registration_or_404(slug)
         asset = _asset_acted_from(_registration_config(registration))
         connector_pairing.revoke(registration)

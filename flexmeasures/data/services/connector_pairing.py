@@ -12,12 +12,12 @@ This follows the S2 Connect 1.0.0 pairing and token handling, with FlexMeasures 
 4. FlexMeasures creates the connector's user, as a member of the organisation, and hands out an access token.
 5. At the start of every session, the connector trades its access token for a pending one (``initiate_session``),
    stores it, and confirms it (``confirm_session``), which only then invalidates the old token,
-   and returns a one-time connection token for opening the channel,
-   along with an API token for the connector's user, with which it calls the FlexMeasures API (``renew_api_token`` hands out a fresh one).
+   and returns an API token for the connector's user, with which it calls the FlexMeasures API (``renew_api_token`` hands out a fresh one).
+6. From then on, the connector checks in every few seconds with its access token (``authenticate``), see ``flexmeasures.utils.connector_check_in``.
 
 Tokens are stored as SHA-256 digests only.
 An access token which the connector leaves unused for ``FLEXMEASURES_CONNECTOR_ACCESS_TOKEN_MAX_IDLE`` (7 days by default) expires,
-and the connector then has to pair again; a connector keeps it alive by starting a session or renewing its API token now and then.
+and the connector then has to pair again; a connector keeps it alive by checking in.
 Five wrong answers in a row withdraw the installation code; the admin then hands out a new one.
 
 Organisations register connectors themselves, so FlexMeasures should not trust what a connector says any more than what another API client says.
@@ -44,6 +44,7 @@ from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.models.user import User
 from flexmeasures.data.services.plan_quotas import PlanQuotaExceeded
 from flexmeasures.utils.connector_admin import slugify
+from flexmeasures.utils.connector_check_in import REPORTED_PATHS, forget
 from flexmeasures.utils.time_utils import server_now
 
 #: Characters of an installation code: no 0/O, 1/I/L, so that a code read aloud or typed is not misread.
@@ -55,7 +56,8 @@ CODE_PREFIX = "FMC"
 DEFAULT_CODE_TTL = timedelta(minutes=15)
 CHALLENGE_TTL = timedelta(seconds=30)
 PENDING_TOKEN_TTL = timedelta(seconds=60)
-CONNECTION_TOKEN_TTL = timedelta(seconds=60)
+#: Note the use of an access token at most this often, as a connector uses it at every check-in.
+TOKEN_USE_RESOLUTION = timedelta(minutes=1)
 MAX_FAILED_ATTEMPTS = 5
 MAX_NAME_LENGTH = 80
 CHALLENGE_BYTES = 32
@@ -383,11 +385,12 @@ def finalize_pairing(lookup, client_response, connector: dict | None = None) -> 
     registration.access_token_hash = hash_token(access_token)
     registration.access_token_used_at = server_now()
     registration.pending_token_hash = None
-    registration.connection_token_hash = None
     registration.status = "paired"
     registration.paired_at = server_now()
     _log(registration, "Paired")
     db.session.commit()
+    # What an earlier installation of the connector reported does not hold for this one.
+    forget(registration.id)
     return {"access_token": access_token, "connector_id": registration.id}
 
 
@@ -413,6 +416,8 @@ def _registration_by_token(column, token: str | None) -> ConnectorRegistration:
     registration = db.session.execute(
         select(ConnectorRegistration).filter(column == hash_token(token))
     ).scalar_one_or_none()
+    if registration is not None and registration.status == "revoked":
+        raise PairingError(401, "revoked", "This connector was removed.")
     if registration is None or registration.status != "paired":
         raise PairingError(401, "unauthorized", "Unknown token.")
     if registration.user is None or not registration.user.active:
@@ -438,7 +443,8 @@ def _registration_by_access_token(access_token: str | None) -> ConnectorRegistra
             "access_token_expired",
             "The access token expired, as it was not used for too long; pair again with a new installation code.",
         )
-    registration.access_token_used_at = now
+    if last_used is None or now - last_used >= min(TOKEN_USE_RESOLUTION, max_idle / 10):
+        registration.access_token_used_at = now
     return registration
 
 
@@ -453,7 +459,7 @@ def initiate_session(access_token: str | None) -> dict:
 
 
 def confirm_session(pending_token: str | None) -> dict:
-    """The connector has stored its renewed token: make it the access token, and hand out a one-time connection token."""
+    """The connector has stored its renewed token: make it the access token, and hand out an API token."""
     registration = _registration_by_token(
         ConnectorRegistration.pending_token_hash, pending_token
     )
@@ -465,19 +471,11 @@ def confirm_session(pending_token: str | None) -> dict:
     registration.access_token_used_at = server_now()
     registration.pending_token_hash = None
     registration.pending_token_expires_at = None
-    connection_token = secrets.token_urlsafe(32)
-    registration.connection_token_hash = hash_token(connection_token)
-    registration.connection_token_expires_at = server_now() + CONNECTION_TOKEN_TTL
     db.session.commit()
     return {
-        "connection_token": connection_token,
         "connector_id": registration.id,
-        # How soon the connector should use its access token again, however long its channel stays open.
-        "access_token_max_idle": int(
-            current_app.config[
-                "FLEXMEASURES_CONNECTOR_ACCESS_TOKEN_MAX_IDLE"
-            ].total_seconds()
-        ),
+        # What to report at every check-in: the connector's answers to GET requests for these paths.
+        "reported_paths": list(REPORTED_PATHS),
         **_api_token(registration),
     }
 
@@ -509,37 +507,27 @@ def renew_api_token(access_token: str | None) -> dict:
     return result
 
 
-def open_channel(connection_token: str | None) -> ConnectorRegistration:
-    """Spend a connection token, returning the connector it belongs to."""
-    registration = _registration_by_token(
-        ConnectorRegistration.connection_token_hash, connection_token
-    )
-    expired = registration.connection_token_expires_at <= server_now()
-    registration.connection_token_hash = None
-    registration.connection_token_expires_at = None
-    if expired:
-        db.session.commit()
-        raise PairingError(401, "unauthorized", "The connection token expired.")
-    registration.last_session_at = server_now()
+def authenticate(access_token: str | None) -> ConnectorRegistration:
+    """The connector which checks in with this access token, which keeps the token from expiring."""
+    registration = _registration_by_access_token(access_token)
     db.session.commit()
     return registration
 
 
 def revoke(registration: ConnectorRegistration) -> None:
-    """Invalidate every token of the connector, deactivate its user and close its channel."""
-    from flexmeasures.utils.connector_channel import kick
+    """Invalidate every token of the connector, and deactivate its user.
 
+    The digest of the access token is kept, to tell the connector at its next check-in that it was revoked.
+    """
     registration.status = "revoked"
     registration.revoked_at = server_now()
     _log(registration, "Revoked")
     registration.installation_lookup = None
     _withdraw_code(registration)
-    registration.access_token_hash = None
     registration.pending_token_hash = None
-    registration.connection_token_hash = None
     if registration.user is not None:
         registration.user.active = False
         # A new uniquifier invalidates the API auth tokens Flask-Security issued to the connector's user.
         registration.user.fs_uniquifier = secrets.token_hex(32)
     db.session.commit()
-    kick(registration.id)
+    forget(registration.id)

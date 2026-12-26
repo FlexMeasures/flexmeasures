@@ -180,12 +180,12 @@ def test_pairing_needs_a_configured_origin(registered, app):
 
 
 def test_the_old_token_stays_valid_until_the_renewed_one_is_confirmed(registered):
-    _, code = registered
+    registration, code = registered
     old = connector_pairs(code)["access_token"]
     pending = pairing.initiate_session(old)["pending_token"]
     # Not confirmed yet (say, the connector crashed before storing it): the old token still opens a session.
     pending = pairing.initiate_session(old)["pending_token"]
-    connection = pairing.confirm_session(pending)["connection_token"]
+    pairing.confirm_session(pending)
     with pytest.raises(PairingError) as exc:
         pairing.initiate_session(old)
     assert exc.value.status == 401
@@ -193,10 +193,9 @@ def test_the_old_token_stays_valid_until_the_renewed_one_is_confirmed(registered
     assert pairing.initiate_session(pending)["pending_token"]
     with pytest.raises(PairingError):
         pairing.confirm_session(pending)
-    # The connection token opens the channel once.
-    assert pairing.open_channel(connection).status == "paired"
+    assert pairing.authenticate(pending) == registration
     with pytest.raises(PairingError):
-        pairing.open_channel(connection)
+        pairing.authenticate(old)
 
 
 def test_a_pending_token_expires(registered):
@@ -450,9 +449,19 @@ def test_pairing_is_refused_when_the_configured_origin_is_none(
     assert (exc.value.status, exc.value.code) == (503, "not_configured")
 
 
-def test_a_session_tells_how_long_the_access_token_lasts_unused(registered, app):
-    _, code = registered
+def test_check_ins_keep_the_access_token_from_expiring(registered, app):
+    """Checking in every few seconds does not write to the database every time, but often enough."""
+    registration, code = registered
     token = connector_pairs(code)["access_token"]
-    pending = pairing.initiate_session(token)["pending_token"]
-    max_idle = pairing.confirm_session(pending)["access_token_max_idle"]
-    assert timedelta(seconds=max_idle) == timedelta(days=7)
+    just_now = server_now() - timedelta(seconds=30)
+    registration.access_token_used_at = just_now
+    pairing.authenticate(token)
+    assert registration.access_token_used_at == just_now
+    registration.access_token_used_at = server_now() - timedelta(days=6)
+    pairing.authenticate(token)
+    assert server_now() - registration.access_token_used_at < timedelta(minutes=1)
+    # Also where the host lets tokens expire soon.
+    app.config["FLEXMEASURES_CONNECTOR_ACCESS_TOKEN_MAX_IDLE"] = timedelta(seconds=40)
+    registration.access_token_used_at = just_now
+    pairing.authenticate(token)
+    assert registration.access_token_used_at > just_now

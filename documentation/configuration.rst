@@ -117,29 +117,39 @@ Default: ``[]``
 FLEXMEASURES_CONNECTOR_LINK_ORIGIN
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-The origin which connectors dial to pair with this server, such as ``"https://flexmeasures.example.com"``.
+The origin at which connectors reach this server to pair with it, such as ``"https://flexmeasures.example.com"``.
 Setting it lets the admins of an organisation add connectors themselves, on the :ref:`Connectors page of an asset <view_asset_connectors>`
 (as a host can with ``flexmeasures add connector``).
-Such a connector needs no entry in ``FLEXMEASURES_CONNECTORS``: it pairs with FlexMeasures by a one-time installation code and dials in, rather than being called at an admin URL.
+Such a connector needs no entry in ``FLEXMEASURES_CONNECTORS``: it pairs with FlexMeasures by a one-time installation code and then checks in every few seconds (see below), rather than being called at an admin URL.
+So it needs no open port, and FlexMeasures needs no WebSockets or long-lived connections.
 
 Put the origin at which connectors reach this server: scheme and host, plus the port if it is not the scheme's default, without a path.
 It goes into the proofs both sides exchange while pairing, so a connector which was led to another address (a relay) cannot pair;
 for the same reason it comes from this setting, and never from a request's ``Host`` header.
 
-A paired connector keeps a WebSocket open to ``/api/connector-link/v1/channel``.
-A reverse proxy in front of FlexMeasures must pass WebSocket upgrades on to it, and the web server must allow long-lived connections.
-Each connected connector occupies one thread of the web server for as long as it is connected.
-The Docker image starts gunicorn with 2 workers of 4 threads, so 8 connectors would leave none for other requests:
-start it with (many) more threads than the connectors you expect, for example ``--threads 32``.
-
 Default: ``None`` (connectors cannot be added in the UI, nor pair with this server)
+
+
+FLEXMEASURES_CONNECTOR_CHECK_IN_INTERVAL
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+How often a connector which an organisation added itself checks in with FlexMeasures.
+With each check-in, the connector reports its health and devices, and picks up what somebody asked of it on its page, such as a pairing code.
+So this is about how long such an action may have to wait for the connector, and how old the devices on the page may be.
+FlexMeasures asks a connector to check in every second for a minute after somebody who may manage it opens its page, so then an action usually takes a second or two.
+
+A shorter interval means more requests, which count towards the API's rate limit per IP address (see :ref:`rate-limiting-config`).
+A longer one means that an action keeps a web server thread waiting for longer.
+A connector counts as not connected once it missed a few check-ins (three, or half a minute if that is longer).
+
+Default: ``timedelta(seconds=10)``
 
 
 FLEXMEASURES_CONNECTOR_ACCESS_TOKEN_MAX_IDLE
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-How long the access token of a connector which dials in lasts unused.
-The connector uses its access token to start a session and to renew its API token, and each use restarts this period.
+How long the access token of a connector which checks in lasts unused.
+Each check-in restarts this period.
 A connector which stays offline for longer has to pair again, with a new installation code.
 
 Default: ``timedelta(days=7)``

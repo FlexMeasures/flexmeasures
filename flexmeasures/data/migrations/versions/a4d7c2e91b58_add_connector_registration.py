@@ -39,15 +39,10 @@ def upgrade():
         sa.Column(
             "pending_token_expires_at", sa.DateTime(timezone=True), nullable=True
         ),
-        sa.Column("connection_token_hash", sa.String(length=64), nullable=True),
-        sa.Column(
-            "connection_token_expires_at", sa.DateTime(timezone=True), nullable=True
-        ),
         sa.Column("connector_kind", sa.String(length=40), nullable=True),
         sa.Column("connector_version", sa.String(length=40), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("paired_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("last_session_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("revoked_at", sa.DateTime(timezone=True), nullable=True),
         sa.CheckConstraint(
             "status IN ('awaiting_installation', 'paired', 'revoked')",
@@ -83,10 +78,6 @@ def upgrade():
         sa.UniqueConstraint(
             "pending_token_hash",
             name=op.f("connector_registration_pending_token_hash_key"),
-        ),
-        sa.UniqueConstraint(
-            "connection_token_hash",
-            name=op.f("connector_registration_connection_token_hash_key"),
         ),
     )
 

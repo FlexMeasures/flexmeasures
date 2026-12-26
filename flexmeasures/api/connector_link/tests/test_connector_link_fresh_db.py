@@ -1,7 +1,8 @@
-"""A connector pairs with a running FlexMeasures over HTTP, dials in over the channel, and FlexMeasures manages it over that channel."""
+"""A connector pairs with a running FlexMeasures over HTTP, checks in, and FlexMeasures manages it by way of those check-ins."""
 
 from __future__ import annotations
 
+import threading
 import time
 from datetime import timedelta
 
@@ -14,18 +15,23 @@ from flexmeasures.data.models.connector_registrations import ConnectorRegistrati
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
 from flexmeasures.data.models.user import Account
 from flexmeasures.data.services import connector_pairing
+from flexmeasures.utils import connector_check_in
 from flexmeasures.utils.time_utils import server_now
 from flexmeasures.utils.connector_admin import ConnectorConfig, ConnectorUnavailable
-from flexmeasures.utils.connector_channel import (
-    ChannelAdminClient,
+from flexmeasures.utils.connector_check_in import (
+    MAX_CHECK_IN_SIZE,
+    CheckInAdminClient,
+    ConnectorNotConnected,
+    attend,
     is_online,
+    send_request,
 )
 from flexmeasures.api.connector_link.tests.stub_connector import API, StubConnector
 
 
 @pytest.fixture
 def link_server(fresh_db, setup_accounts_fresh_db, connector_link_server):
-    """The test app served for a connector to dial in to, on a fresh database with the test organisations."""
+    """The test app served for a connector to check in with, on a fresh database with the test organisations."""
     return connector_link_server
 
 
@@ -45,15 +51,15 @@ def register(name: str = "Home CEM") -> tuple[int, str]:
     return registration.id, code.code
 
 
-def channel_client(registration_id: int) -> ChannelAdminClient:
-    return ChannelAdminClient(
+def admin_client(registration_id: int) -> CheckInAdminClient:
+    return CheckInAdminClient(
         ConnectorConfig(
             name="Home CEM",
             slug="home-cem",
-            admin_url="channel",
+            admin_url="",
             registration_id=registration_id,
         ),
-        timeout=5,
+        answer_timeout=5,
     )
 
 
@@ -66,85 +72,167 @@ def wait_until(condition, timeout: float = 5.0) -> bool:
     return False
 
 
-def test_pairs_dials_in_and_answers_admin_requests_over_the_channel(link_server):
+def test_pairs_checks_in_and_answers_admin_requests(link_server):
     registration_id, code = register()
     connector = StubConnector(link_server)
     assert connector.pair(code).status_code == 200
+    assert not is_online(registration_id)
     connector.connect()
     try:
-        assert wait_until(lambda: is_online(registration_id))
-        # The open channel holds no transaction (and so no locks) in the database.
-        db.session.commit()
-        assert (
-            db.session.execute(
-                db.text(
-                    "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"
-                    " AND state = 'idle in transaction' AND pid <> pg_backend_pid()"
-                )
-            ).scalar()
-            == 0
-        )
-        client = channel_client(registration_id)
-        health = client.health()
-        assert health["endpoint_name"] == "Stub CEM"
+        assert is_online(registration_id)
+        client = admin_client(registration_id)
+        # What the connector reported is there without asking it.
+        assert client.health()["endpoint_name"] == "Stub CEM"
         assert [d["name"] for d in client.devices()] == ["Stub heat pump"]
+        assert client.pairing_attempts() == []
+        assert client.pairing_candidates() is None
+        assert connector.requests == []
         pairing = client.create_pairing_code()
         assert pairing["code"] == "flexmeasures-STUB1"
-        assert connector.pairing_codes_issued == 1
-        assert client.pairing_attempts() == []
-        assert [(r["method"], r["path"]) for r in connector.requests][:3] == [
-            ("GET", "/health"),
-            ("GET", "/devices"),
-            ("POST", "/pairing-code"),
+        assert [(r["method"], r["path"]) for r in connector.requests] == [
+            ("POST", "/pairing-code")
         ]
     finally:
         connector.stop()
 
 
-def test_revoking_closes_the_channel_and_invalidates_the_token(link_server):
+def test_whoever_waits_for_an_answer_finds_the_state_after_it(link_server, monkeypatch):
+    """The page shows the devices right after unpairing one, so the unpaired one should not be among them anymore."""
     registration_id, code = register()
     connector = StubConnector(link_server)
     connector.pair(code)
+    normal = connector.handle
+    devices = [{"node_id": "one"}, {"node_id": "two"}]
+
+    def handle(method, path, body):
+        if (method, path) == ("DELETE", "/devices/one"):
+            devices.pop(0)
+            return 204, None
+        if path == "/devices":
+            return 200, list(devices)
+        return normal(method, path, body)
+
+    monkeypatch.setattr(connector, "handle", handle)
     connector.connect()
-    assert wait_until(lambda: is_online(registration_id))
-    connector_pairing.revoke(db.session.get(ConnectorRegistration, registration_id))
-    # Faster than the database backstop (every 5 s), so the kick in Redis is what closes it.
-    assert connector.closed.wait(3)
-    assert connector.close_reason == "revoked"
-    assert wait_until(lambda: not is_online(registration_id))
-    with pytest.raises(ConnectorUnavailable):
-        channel_client(registration_id).health()
-    refused = requests.post(
-        link_server + API + "/session/initiate",
-        headers={"Authorization": f"Bearer {connector.store['access_token']}"},
-        timeout=5,
+    try:
+        client = admin_client(registration_id)
+        client.unpair("one")
+        assert [device["node_id"] for device in client.devices()] == ["two"]
+    finally:
+        connector.stop()
+
+
+def test_the_server_says_when_to_check_in_again(link_server, monkeypatch):
+    """Seldom while nobody needs the connector, and often once somebody opened its page."""
+    monkeypatch.setitem(
+        current_app.config,
+        "FLEXMEASURES_CONNECTOR_CHECK_IN_INTERVAL",
+        timedelta(seconds=10),
     )
-    assert refused.status_code == 401
+    registration_id, code = register()
+    connector = StubConnector(link_server)
+    connector.pair(code)
+    assert connector.check_in().json() == {"requests": [], "next_check_in": 10}
+    attend(registration_id)
+    assert connector.check_in().json() == {"requests": [], "next_check_in": 1}
 
 
-def test_a_revoke_reaches_the_channel_through_the_database_too(
+def test_pairing_again_drops_what_the_connector_reported_before(link_server):
+    registration_id, code = register()
+    connector = StubConnector(link_server)
+    connector.pair(code)
+    connector.check_in()
+    assert is_online(registration_id)
+    registration = db.session.get(ConnectorRegistration, registration_id)
+    db.session.refresh(registration)
+    new_code = connector_pairing.new_installation_code(registration)
+    db.session.commit()
+    connector.pair(new_code.code)
+    assert not is_online(registration_id)
+
+
+def test_a_connector_which_stops_checking_in_counts_as_not_connected(
     link_server, monkeypatch
 ):
-    """Should the kick in Redis get lost, the worker holding the channel still notices the revoke in the database."""
-    import flexmeasures.api.connector_link as link
-    import flexmeasures.utils.connector_channel as channel
-
     registration_id, code = register()
     connector = StubConnector(link_server)
     connector.pair(code)
-    original = link.serve_channel
-    monkeypatch.setattr(
-        link,
-        "serve_channel",
-        lambda ws, rid, still_paired: original(
-            ws, rid, still_paired, db_check_interval=0.2
-        ),
+    monkeypatch.setattr(connector_check_in, "_online_ttl", lambda: 0.3)
+    connector.check_in()
+    assert is_online(registration_id)
+    assert wait_until(lambda: not is_online(registration_id))
+    with pytest.raises(ConnectorNotConnected):
+        admin_client(registration_id).health()
+    with pytest.raises(ConnectorNotConnected):
+        admin_client(registration_id).create_pairing_code()
+
+
+def test_a_request_nobody_waits_for_anymore_is_not_carried_out(link_server):
+    """An admin who was told that the connector did not answer does not expect it to act later on."""
+    registration_id, code = register()
+    connector = StubConnector(link_server)
+    connector.pair(code)
+    connector.check_in()
+    with pytest.raises(ConnectorNotConnected, match="in time"):
+        send_request(registration_id, "POST", "/pairing-code", answer_timeout=0.1)
+    assert connector.check_in().json()["requests"] == []
+
+
+def test_a_connector_cannot_answer_for_another(link_server):
+    registration_id, code = register("One")
+    connector = StubConnector(link_server)
+    connector.pair(code)
+    connector.check_in()
+    _, other_code = register("Other")
+    other = StubConnector(link_server)
+    other.pair(other_code)
+    answers: list = []
+    waiting = threading.Thread(
+        target=_in_app_context(
+            lambda: answers.append(send_request(registration_id, "POST", "/x"))
+        )
     )
+    waiting.start()
+    try:
+        requests_: list[dict] = []
+        assert wait_until(
+            lambda: requests_.extend(connector.check_in().json()["requests"])
+            or requests_
+        )
+        answer = {"id": requests_[0]["id"], "status": 200}
+        other.check_in([{**answer, "body": "forged"}])
+        time.sleep(0.2)
+        assert answers == []
+        connector.check_in([{**answer, "body": "real"}])
+    finally:
+        waiting.join(5)
+    assert answers == [(200, "real")]
+
+
+def _in_app_context(function):
+    app = current_app._get_current_object()
+
+    def run():
+        with app.app_context():
+            function()
+
+    return run
+
+
+def test_revoking_ends_the_check_ins_and_says_why(link_server):
+    registration_id, code = register()
+    connector = StubConnector(link_server)
+    connector.pair(code)
     connector.connect()
-    assert wait_until(lambda: is_online(registration_id))
-    monkeypatch.setattr(channel, "kick", lambda registration_id: None)
     connector_pairing.revoke(db.session.get(ConnectorRegistration, registration_id))
-    assert connector.closed.wait(5)
+    assert not is_online(registration_id)
+    with pytest.raises(ConnectorUnavailable):
+        admin_client(registration_id).health()
+    assert wait_until(lambda: connector.refusal is not None)
+    assert connector.refusal == "revoked"
+    for path in ("/session/initiate", "/session/api-token"):
+        refused = connector._post(path, connector.store["access_token"])
+        assert (refused.status_code, refused.json()["error"]) == (401, "revoked")
 
 
 def test_the_token_rotation_survives_a_crash_after_confirming(link_server):
@@ -159,42 +247,33 @@ def test_the_token_rotation_survives_a_crash_after_confirming(link_server):
     restarted = StubConnector(link_server, store)
     restarted.connect()
     try:
-        assert wait_until(lambda: is_online(registration_id))
-        assert channel_client(registration_id).health()["status"] == "ok"
+        assert admin_client(registration_id).create_pairing_code()["code"]
         assert store["access_token"] != original
         assert "pending_token" not in store
     finally:
         restarted.stop()
 
 
-def test_a_newer_session_replaces_an_older_one(link_server):
-    registration_id, code = register()
-    store: dict = {}
-    first = StubConnector(link_server, store)
+def test_a_newer_session_ends_an_older_one(link_server):
+    """A copy of a connector does not check in along with it."""
+    _, code = register()
+    first = StubConnector(link_server)
     first.pair(code)
+    second = StubConnector(link_server, dict(first.store))
     first.connect()
-    assert wait_until(lambda: is_online(registration_id))
-    second = StubConnector(link_server, store)
-    second.connect()
+    pending = first._post("/session/initiate", first.store["access_token"]).json()
+    second.store["access_token"] = first.store["access_token"]
+    assert second._post("/session/confirm", pending["pending_token"]).status_code == 200
     try:
-        assert first.closed.wait(5)
-        assert first.close_reason == "replaced"
-        assert channel_client(registration_id).health()["status"] == "ok"
-        assert second.requests and not first.requests
+        assert wait_until(lambda: first.refusal == "unauthorized")
     finally:
-        second.stop()
+        first.stop()
 
 
-def test_the_channel_needs_a_connection_token(link_server):
-    handshake = {
-        "Upgrade": "websocket",
-        "Connection": "Upgrade",
-        "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
-        "Sec-WebSocket-Version": "13",
-    }
+def test_a_check_in_needs_an_access_token(link_server):
     for headers in ({}, {"Authorization": "Bearer forged"}):
-        response = requests.get(
-            link_server + API + "/channel", headers={**handshake, **headers}, timeout=5
+        response = requests.post(
+            link_server + API + "/check-in", json={}, headers=headers, timeout=5
         )
         assert response.status_code == 401
 
@@ -328,29 +407,46 @@ def test_a_nonsensical_answer_counts_as_no_answer(link_server, monkeypatch, answ
     monkeypatch.setattr(connector, "handle", lambda method, path, body: answer)
     connector.connect()
     try:
-        assert wait_until(lambda: is_online(registration_id))
         with pytest.raises(ConnectorUnavailable):
-            channel_client(registration_id).health()
+            admin_client(registration_id).health()
+        with pytest.raises(ConnectorUnavailable):
+            admin_client(registration_id).create_pairing_code()
     finally:
         connector.stop()
 
 
-def test_frames_which_make_no_sense_are_ignored_and_a_huge_one_closes_the_channel(
-    link_server,
-):
+def test_a_check_in_which_makes_no_sense_does_no_harm(link_server):
     registration_id, code = register()
     connector = StubConnector(link_server)
     connector.pair(code)
-    connector.connect()
-    try:
-        assert wait_until(lambda: is_online(registration_id))
-        for frame in ("no JSON", "[]", '{"type": "response", "id": 5}', "{}"):
-            connector.ws.send(frame)
-        assert channel_client(registration_id).health()["status"] == "ok"
-        connector.ws.send(
-            "x" * (current_app.config["SOCK_SERVER_OPTIONS"]["max_message_size"] + 1)
-        )
-        assert connector.closed.wait(5)
-        assert wait_until(lambda: not is_online(registration_id))
-    finally:
-        connector.stop()
+    for body in (
+        {},
+        {"reports": None, "answers": None},
+        {"reports": ["x"], "answers": {"x": 1}},
+        {"reports": {"/health": 5, "/other": {}}, "answers": [None, {}, {"id": 5}]},
+        {"answers": [{"id": "never-asked", "status": 200, "body": "x"}]},
+    ):
+        response = connector.check_in(**{"reports": {}, **body})
+        assert response.status_code == 200, body
+        assert response.json()["requests"] == []
+        with pytest.raises(ConnectorUnavailable, match="did not report"):
+            admin_client(registration_id).health()
+    # An answer nobody asked for is not kept.
+    keys = current_app.redis_connection.keys("*reply*")
+    assert keys == []
+
+
+def test_a_huge_check_in_is_refused_unread(link_server):
+    registration_id, code = register()
+    connector = StubConnector(link_server)
+    connector.pair(code)
+    response = connector.check_in(padding="x" * MAX_CHECK_IN_SIZE)
+    assert (response.status_code, response.json()["error"]) == (413, "too_large")
+    unsized = requests.post(
+        link_server + API + "/check-in",
+        headers={"Authorization": f"Bearer {connector.store['access_token']}"},
+        data=iter([b"{}"]),
+        timeout=5,
+    )
+    assert unsized.status_code == 411
+    assert not is_online(registration_id)

@@ -2456,7 +2456,7 @@ def fake_connector_admin(requests_mock):
 
 @pytest.fixture
 def connector_link_server(app, monkeypatch):
-    """The test app served on a free local port in a thread, with FLEXMEASURES_CONNECTOR_LINK_ORIGIN pointing at it, so a connector can dial in.
+    """The test app served on a free local port in a thread, with FLEXMEASURES_CONNECTOR_LINK_ORIGIN pointing at it, so a connector can check in, which it does often.
 
     A thread rather than pytest-flask's live server (a process), so that both share the fake Redis and the database.
     Data the server should see must be committed.
@@ -2475,6 +2475,9 @@ def connector_link_server(app, monkeypatch):
     origin = f"http://127.0.0.1:{server.server_port}"
     previous = app.config.get("FLEXMEASURES_CONNECTOR_LINK_ORIGIN")
     app.config["FLEXMEASURES_CONNECTOR_LINK_ORIGIN"] = origin
+    monkeypatch.setitem(
+        app.config, "FLEXMEASURES_CONNECTOR_CHECK_IN_INTERVAL", timedelta(seconds=0.1)
+    )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     yield origin

@@ -121,7 +121,7 @@ class ConnectorDeviceNotFound(ConnectorUnavailable):
 
 @dataclass(frozen=True)
 class ConnectorConfig:
-    """One entry of ``FLEXMEASURES_CONNECTORS``, validated and with its slug derived, or a connector which paired with FlexMeasures and dials in."""
+    """One entry of ``FLEXMEASURES_CONNECTORS``, validated and with its slug derived, or a connector which paired with FlexMeasures and checks in."""
 
     name: str
     slug: str
@@ -135,7 +135,7 @@ class ConnectorConfig:
     ca_bundle: str | None = None
     #: The ID of the asset whose devices this connector pairs, on whose Connectors page it shows; None for a connector on the server-wide page only.
     asset_id: int | None = None
-    #: Set for a connector which paired with FlexMeasures and dials in, see ``flexmeasures.utils.connector_channel``; its admin requests travel over that channel.
+    #: Set for a connector which paired with FlexMeasures and checks in, see ``flexmeasures.utils.connector_check_in``; its admin requests travel with its check-ins.
     registration_id: int | None = None
 
     @property

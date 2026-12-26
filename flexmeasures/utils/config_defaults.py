@@ -175,15 +175,15 @@ class Config(object):
     )  # str will be checked for commas
     # Connector daemons the UI manages through their admin API, see flexmeasures.utils.connector_admin
     FLEXMEASURES_CONNECTORS: list[dict] = []
-    # The origin connectors dial to pair with this server, such as "https://flexmeasures.example.com"; without it, connectors cannot be registered.
+    # The origin at which connectors reach this server, to pair, such as "https://flexmeasures.example.com"; without it, connectors cannot be registered.
     # It goes into every pairing proof, so a connector led to another origin cannot pair, see flexmeasures.data.services.connector_pairing
     FLEXMEASURES_CONNECTOR_LINK_ORIGIN: str | None = None
     # How long a paired connector's access token lasts unused, before the connector has to pair again with a new installation code;
     # each use restarts it, as for the API's refresh tokens (SECURITY_REFRESH_TOKEN_MAX_IDLE)
     FLEXMEASURES_CONNECTOR_ACCESS_TOKEN_MAX_IDLE: timedelta = timedelta(days=7)
-    # Options of the WebSocket server connectors keep their channel open on (flask-sock);
-    # pings keep home routers from dropping idle connections, and a connector's answer needs far less than the largest message (in bytes)
-    SOCK_SERVER_OPTIONS: dict = {"ping_interval": 25, "max_message_size": 1024**2}
+    # How often a paired connector checks in while nobody needs it, which is also how long an action on its page may have to wait for it;
+    # see flexmeasures.utils.connector_check_in
+    FLEXMEASURES_CONNECTOR_CHECK_IN_INTERVAL: timedelta = timedelta(seconds=10)
     FLEXMEASURES_PROFILE_REQUESTS: bool = False
     FLEXMEASURES_PROFILER_CONFIG: dict = dict(
         async_mode="disabled",

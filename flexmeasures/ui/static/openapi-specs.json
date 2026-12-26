@@ -6759,7 +6759,7 @@
     "/api/connector-link/v1/session/initiate": {},
     "/api/connector-link/v1/session/confirm": {},
     "/api/connector-link/v1/session/api-token": {},
-    "/api/connector-link/v1/channel": {},
+    "/api/connector-link/v1/check-in": {},
     "/": {}
   },
   "openapi": "3.1.2",

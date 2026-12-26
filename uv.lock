@@ -1313,19 +1313,6 @@ fsqla = [
 ]
 
 [[package]]
-name = "flask-sock"
-version = "1.0.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "flask" },
-    { name = "simple-websocket" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/4f/59/372d2e7100fb3b9ceb78eb9692d6d80e3a594d5523377b5b9218228f68ec/flask_sock-1.0.0.tar.gz", hash = "sha256:3fdf1f211ecd614dd546c49b3ef64343b7aa5dbfd22eafac76d1127ab9466174", size = 10116, upload-time = "2026-12-21T11:13:32.753Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/64/50/bcbda2c20f05974ff97fc06cb0207c15e186706698a88479720651b94db3/flask_sock-1.0.0-py3-none-any.whl", hash = "sha256:2da82407290b62f73a27c4185b6079a0171a037389a3a335610493f8eb3b7ba8", size = 4350, upload-time = "2026-12-21T11:13:31.697Z" },
-]
-
-[[package]]
 name = "flask-sqlalchemy"
 version = "3.1.1"
 source = { registry = "https://pypi.org/simple" }
@@ -1413,7 +1400,6 @@ dependencies = [
     { name = "flask-marshmallow" },
     { name = "flask-migrate" },
     { name = "flask-security-too", extra = ["fsqla"] },
-    { name = "flask-sock" },
     { name = "flask-sqlalchemy" },
     { name = "flask-sslify" },
     { name = "flask-swagger-ui" },
@@ -1542,7 +1528,6 @@ requires-dist = [
     { name = "flask-marshmallow", specifier = ">=1.4.0" },
     { name = "flask-migrate", specifier = ">=4.1.0" },
     { name = "flask-security-too", extras = ["fsqla"], specifier = ">=5.9" },
-    { name = "flask-sock", specifier = ">=0.7.0" },
     { name = "flask-sqlalchemy", specifier = ">=2.5.2" },
     { name = "flask-sslify", specifier = ">=0.1.5" },
     { name = "flask-swagger-ui", specifier = ">=5.21.0" },
@@ -4488,18 +4473,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/28/59/e59a449a53217840fa21c7072d6535d85805b77c9f27ab10cedba8e3d5ca/shap-0.52.0-cp314-cp314t-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:fb34bf01572048213d60d75d9329c62112d77a5190c18c05f572044dda8e0d83", size = 499315, upload-time = "2026-05-28T14:17:44.528Z" },
     { url = "https://files.pythonhosted.org/packages/7c/7f/60c047319846fd144bb9ed1adcb1121a3ff1f36158847d0dfe9c94c7f241/shap-0.52.0-cp314-cp314t-musllinux_1_2_aarch64.whl", hash = "sha256:09fca6cc9d8d4b9921bf6b56d381a5df0e26cb1b3cd572b2b2f6e48cf9c5d4ad", size = 1576710, upload-time = "2026-05-28T14:17:46.051Z" },
     { url = "https://files.pythonhosted.org/packages/63/90/e676b9315bee9f6278ac6662c276710c41a3c5b8fb6c21aa89240e04356e/shap-0.52.0-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:59b201ef00ce38359997eb9363ff561c89a98461bd81d9fdae8b5350a176eee5", size = 1633807, upload-time = "2026-05-28T14:17:47.544Z" },
-]
-
-[[package]]
-name = "simple-websocket"
-version = "1.2.2"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "wsproto" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/aa/f7/7d61a1cdd0ac8de968d79aacdc1957b0cf5d4d6f8537654409d7c178ccb4/simple_websocket-1.2.2.tar.gz", hash = "sha256:740d281a7463ffdcb924b4ac8e02b08a2b117fcee4379f7dfc465939a2cb72a4", size = 23482, upload-time = "2026-12-22T20:29:40.719Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/63/18/39905e4fe02ad94018537dffc0c9a4ec5dabf12e33625d7ecacf4e00f4c4/simple_websocket-1.2.2-py3-none-any.whl", hash = "sha256:65067de39736424528ed91ec68406cea5c02502ebc3123726169715a2ddea45e", size = 15778, upload-time = "2026-12-22T20:29:39.616Z" },
 ]
 
 [[package]]

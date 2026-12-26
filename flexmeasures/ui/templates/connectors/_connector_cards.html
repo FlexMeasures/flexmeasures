@@ -92,7 +92,7 @@
     {% if section.registration.status == "awaiting_installation" %}
     The connector is not installed yet. Start it with its installation code; if that expired, get a new one.
     {% else %}
-    The connector is not connected right now, so its devices and pairing attempts cannot be shown. Check that it runs and has internet access.{% if section.registration.last_session_at %} It last connected <span title="{{ section.registration.last_session_at | localized_datetime }}">{{ section.registration.last_session_at | naturalized_datetime }}</span>.{% endif %} If it says that it has to pair again, get a new installation code.
+    The connector is not connected right now, so its devices and pairing attempts cannot be shown. Check that it runs and has internet access.{% if section.registration.access_token_used_at %} It was last connected <span title="{{ section.registration.access_token_used_at | localized_datetime }}">{{ section.registration.access_token_used_at | naturalized_datetime }}</span>.{% endif %} If it says that it has to pair again, get a new installation code.
     {% endif %}
   </div>
   {% else %}

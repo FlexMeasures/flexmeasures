@@ -1,4 +1,4 @@
-"""Registering a connector on the Connectors page of an asset, managing it over its channel, and removing it."""
+"""Registering a connector on the Connectors page of an asset, managing it by way of its check-ins, and removing it."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.services import connector_pairing
 from flexmeasures.ui.tests.test_connector_views import asset_url, post_form
 from flexmeasures.ui.tests.utils import login, logout
-from flexmeasures.utils.connector_channel import is_online
+from flexmeasures.utils.connector_check_in import KEY_PREFIX, is_online
 
 CODE = re.compile(r"FMC-[0-9A-Z]{6}(?:-[0-9A-Z]{5}){4}")
 
@@ -109,7 +109,7 @@ def test_a_refused_name_is_explained_on_the_page(
     assert not CODE.search(page)
 
 
-def test_managing_and_removing_a_connector_over_its_channel(
+def test_managing_and_removing_a_connector(
     client, home, connector_link_server, as_prosumer_account_admin
 ):
     page = register(client, home, "Home CEM B").get_data(as_text=True)
@@ -120,7 +120,7 @@ def test_managing_and_removing_a_connector_over_its_channel(
     db.session.refresh(registration)
     slug = registration.slug
     try:
-        assert wait_until(lambda: is_online(registration.id))
+        assert is_online(registration.id)
         page = client.get(asset_url(home)).get_data(as_text=True)
         assert "Stub CEM" in page
         assert "Stub heat pump" in page
@@ -132,9 +132,7 @@ def test_managing_and_removing_a_connector_over_its_channel(
         response = post_form(client, f"/connectors/{slug}/revoke?origin=asset")
         assert response.status_code == 302
         assert response.headers["Location"].endswith(asset_url(home))
-        # Faster than the database backstop (every 5 s), so the kick in Redis is what closes it.
-        assert connector.closed.wait(3)
-        assert connector.close_reason == "revoked"
+        assert wait_until(lambda: connector.refusal == "revoked")
     finally:
         connector.stop()
     # The first page shows the message on the removal, which names the connector.
@@ -169,9 +167,7 @@ def test_devices_without_a_node_id_do_not_break_the_page(
 
     monkeypatch.setattr(connector, "handle", handle)
     connector.connect()
-    registration = registration_named("Home CEM odd")
     try:
-        assert wait_until(lambda: is_online(registration.id))
         response = client.get(asset_url(home))
         assert response.status_code == 200
         assert "fine" in response.get_data(as_text=True)
@@ -285,7 +281,9 @@ def test_platform_admins_find_registered_connectors_without_waiting_for_them(
     def no_request(*args, **kwargs):
         raise AssertionError("The list asked a registered connector.")
 
-    monkeypatch.setattr("flexmeasures.utils.connector_channel.send_request", no_request)
+    monkeypatch.setattr(
+        "flexmeasures.utils.connector_check_in.send_request", no_request
+    )
     registered.status = "paired"
     db.session.commit()
     page = client.get("/connectors").get_data(as_text=True)
@@ -307,3 +305,19 @@ def test_platform_admins_manage_a_registered_connector_on_its_own_page(
     response = post_form(client, url + "/revoke")
     assert response.headers["Location"].endswith("/connectors")
     assert client.get(url).status_code == 404
+
+
+@pytest.mark.parametrize(
+    "user, attended",
+    [("as_prosumer_account_admin", True), ("as_prosumer_user1", False)],
+)
+def test_opening_the_page_has_the_connector_check_in_more_often(
+    client, app, request, home, registered, user, attended
+):
+    """Only for whoever may ask something of the connector."""
+    request.getfixturevalue(user)
+    registered.status = "paired"
+    db.session.commit()
+    client.get(asset_url(home))
+    key = f"{KEY_PREFIX}:{registered.id}:attention"
+    assert bool(app.redis_connection.exists(key)) is attended

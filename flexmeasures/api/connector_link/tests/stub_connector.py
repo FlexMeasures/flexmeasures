@@ -1,14 +1,12 @@
-"""A stub connector which pairs with a running FlexMeasures over HTTP, dials in over the channel and answers admin requests."""
+"""A stub connector which pairs with a running FlexMeasures over HTTP, checks in and answers admin requests."""
 
 from __future__ import annotations
 
 import base64
-import json
 import secrets
 import threading
 
 import requests
-from simple_websocket import Client, ConnectionClosed
 
 from flexmeasures.data.services.connector_pairing import (
     installation_key,
@@ -26,12 +24,11 @@ class StubConnector:
         self.origin = origin
         self.store = store if store is not None else {}
         self.requests: list[dict] = []
-        # Events FlexMeasures pushed unasked, such as device-approved.
-        self.events: list[dict] = []
         self.pairing_codes_issued = 0
-        self.ws: Client | None = None
-        self.closed = threading.Event()
-        self.close_reason: str | None = None
+        self.reported_paths: list[str] = []
+        self.stopped = threading.Event()
+        # The error with which FlexMeasures refused a check-in, which ends the thread.
+        self.refusal: str | None = None
         self.thread: threading.Thread | None = None
 
     def pair(self, code: str, origin: str | None = None) -> requests.Response:
@@ -115,47 +112,45 @@ class StubConnector:
             **kwargs,
         )
 
-    def connect(self, details: dict | None = None) -> None:
-        details = details or self.start_session()
-        self.ws = Client.connect(
-            details["channel_url"],
-            headers={"Authorization": f"Bearer {details['connection_token']}"},
+    def check_in(self, answers: list[dict] | None = None, **body) -> requests.Response:
+        """Check in once, with the given answers, reporting what the server asked for (or else the given body)."""
+        reports = {}
+        for path in self.reported_paths:
+            status, answer = self.handle("GET", path, None)
+            reports[path] = {"status": status, "body": answer}
+        return requests.post(
+            self.origin + API + "/check-in",
+            headers={"Authorization": f"Bearer {self.store['access_token']}"},
+            json={"reports": reports, "answers": answers or [], **body},
+            timeout=5,
         )
-        self.ws.send(json.dumps({"type": "status", "body": {"status": "ok"}}))
-        self.thread = threading.Thread(target=self._serve, daemon=True)
+
+    def connect(self) -> None:
+        """Start a session, check in, and keep checking in from a thread until stopped or refused."""
+        self.reported_paths = self.start_session()["reported_paths"]
+        response = self.check_in()
+        response.raise_for_status()
+        self.thread = threading.Thread(
+            target=self._serve, args=(response.json(),), daemon=True
+        )
         self.thread.start()
 
-    def _serve(self) -> None:
-        try:
-            while True:
-                message = self.ws.receive()
-                if message is None:
-                    continue
-                frame = json.loads(message)
-                if frame["type"] == "close":
-                    self.close_reason = frame.get("reason")
-                    continue
-                if frame["type"] == "event":
-                    self.events.append(frame)
-                    continue
-                self.requests.append(frame)
+    def _serve(self, instructions: dict) -> None:
+        while True:
+            answers = []
+            for request in instructions["requests"]:
+                self.requests.append(request)
                 status, body = self.handle(
-                    frame["method"], frame["path"], frame["body"]
+                    request["method"], request["path"], request["body"]
                 )
-                self.ws.send(
-                    json.dumps(
-                        {
-                            "type": "response",
-                            "id": frame["id"],
-                            "status": status,
-                            "body": body,
-                        }
-                    )
-                )
-        except ConnectionClosed:
-            pass
-        finally:
-            self.closed.set()
+                answers.append({"id": request["id"], "status": status, "body": body})
+            if not answers and self.stopped.wait(instructions["next_check_in"]):
+                return
+            response = self.check_in(answers)
+            if response.status_code != 200:
+                self.refusal = response.json()["error"]
+                return
+            instructions = response.json()
 
     def handle(self, method: str, path: str, body) -> tuple[int, object]:
         if (method, path) == ("GET", "/health"):
@@ -195,9 +190,6 @@ class StubConnector:
         return 404, {"error": "not_found"}
 
     def stop(self) -> None:
-        if self.ws is not None:
-            try:
-                self.ws.close()
-            except ConnectionClosed:
-                pass
-        self.closed.wait(5)
+        self.stopped.set()
+        if self.thread is not None:
+            self.thread.join(5)

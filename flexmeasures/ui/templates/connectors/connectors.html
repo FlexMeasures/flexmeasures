@@ -46,7 +46,7 @@
                 <td>{{ row.health.devices_paired if row.health else "–" }}</td>
                 <td>{{ row.health.devices_connected if row.health else "–" }}</td>
                 <td>{{ row.health.endpoint_name if row.health else "–" }}</td>
-                <td>{% if row.registration %}dials in, for {% if row.registration.asset %}<a href="{{ url_for('AssetCrudUI:connectors', id=row.registration.asset_id) }}">{{ row.registration.asset.name }}</a> ({{ row.registration.account.name }}){% else %}{{ row.registration.account.name }} (its asset was deleted){% endif %}{% else %}<span class="font-monospace">{{ row.connector.admin_url }}</span>{% endif %}</td>
+                <td>{% if row.registration %}connects by itself, for {% if row.registration.asset %}<a href="{{ url_for('AssetCrudUI:connectors', id=row.registration.asset_id) }}">{{ row.registration.asset.name }}</a> ({{ row.registration.account.name }}){% else %}{{ row.registration.account.name }} (its asset was deleted){% endif %}{% else %}<span class="font-monospace">{{ row.connector.admin_url }}</span>{% endif %}</td>
               </tr>
               {% endfor %}
             </tbody>

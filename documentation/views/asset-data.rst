@@ -312,6 +312,7 @@ On an asset without a connector, the page leads to the connector of an asset hig
 To add a connector, name it and press **Get installation code**.
 Start the connector with that code and the address of the server, within 15 minutes; the page shows the code only once, and **New installation code** gives another one.
 The connector then connects to FlexMeasures by itself, so your network needs no open port, and it works on behalf of your organisation as a user of its own (which counts as a user in your organisation's plan).
+It checks in every few seconds, so it can take some seconds before it answers, such as when you ask for a pairing code.
 **Remove connector** disconnects it for good, while the assets of its devices are kept.
 
 With a connector, it shows the connector's health, its paired devices (and whether each is connected now) and the devices waiting to pair, as described under :ref:`admin_connectors`.

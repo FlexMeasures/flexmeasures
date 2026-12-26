@@ -780,7 +780,7 @@ def delete_sensor(
     help="Slug of the registered connector, as in its page's address (/connectors/<slug>).",
 )
 def delete_connector(slug: str):
-    """Revoke a registered connector: close its channel, invalidate its tokens and deactivate its user.
+    """Revoke a registered connector: invalidate its tokens and deactivate its user.
 
     The registration is kept, as a record; installing the connector again takes a new registration.
     """

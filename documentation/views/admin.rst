@@ -41,7 +41,7 @@ Connectors
 
 When the host configured connector daemons, or lets organisations add their own (see :ref:`connectors-config`), admins find a **Connectors** item in the menu.
 The list shows every connector with a health badge (*ok*, *degraded* or *unreachable*) and how many devices are paired and connected right now.
-A connector which an organisation added itself is listed with its asset and whether it is connected right now; its own page asks it for the rest.
+A connector which an organisation added itself is listed with its asset and whether it is connected right now; its own page shows the rest.
 A connector that cannot be reached is shown as such, with the reason, rather than breaking the page.
 
 A connector's own page shows what its daemon reports: the endpoint name, node ID and certificate fingerprint it presents to devices,
