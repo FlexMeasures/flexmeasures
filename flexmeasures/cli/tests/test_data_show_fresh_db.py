@@ -1,3 +1,8 @@
+from datetime import datetime, timedelta, timezone
+import time
+
+import pytest
+
 from flexmeasures.cli.tests.utils import check_command_ran_without_error
 
 
@@ -61,3 +66,30 @@ def test_show_accounts(app, fresh_db, setup_accounts_fresh_db):
     )
     assert result.output.index("Plan:") < result.output.index("No users in account")
     check_command_ran_without_error(result)
+
+
+@pytest.mark.parametrize("system_timezone", ["UTC", "America/New_York", "Asia/Seoul"])
+def test_show_account_logins_ignore_the_system_timezone(
+    app, fresh_db, setup_roles_users_fresh_db, monkeypatch, system_timezone
+):
+    """How long ago users logged in does not depend on the timezone of the operating system."""
+    from flexmeasures.cli.data_show import show_account
+    from flexmeasures.data.models.user import User
+
+    user = fresh_db.session.get(User, setup_roles_users_fresh_db["Test Prosumer User"])
+    user.last_login_at = datetime.now(timezone.utc) - timedelta(hours=2, minutes=5)
+    fresh_db.session.commit()
+
+    monkeypatch.setenv("TZ", system_timezone)
+    time.tzset()
+    try:
+        result = app.test_cli_runner().invoke(
+            show_account, ["--id", str(user.account_id)]
+        )
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+    check_command_ran_without_error(result)
+    [row] = [line for line in result.output.splitlines() if user.email in line]
+    assert "2 hours ago" in row
