@@ -102,6 +102,11 @@ and exposes a small admin API through which FlexMeasures reads its health and de
   Setting it to ``False`` lets anyone between FlexMeasures and the daemon read the admin token, so FlexMeasures logs a warning at startup; pin the certificate with ``tls_fingerprint`` instead.
 * ``allow_http``: whether to accept a plain ``http`` ``admin_url`` on an address other than the loopback interface (optional, default ``False``).
   Set it to ``True`` only for a daemon on a network you trust, as the admin token then travels unencrypted. FlexMeasures logs a warning at startup for each connector which uses it.
+* ``asset``: the ID of the asset whose devices the connector pairs (optional), such as a building.
+  The connector then also shows on the :ref:`Connectors page of that asset <view_asset_connectors>`,
+  where the admins of the asset's organisation can pair and unpair devices themselves.
+  This does not tell the daemon where to create the assets of new devices, so configure the daemon for the same asset.
+  Leave it out for a connector which several organisations share, as that page shows all of the connector's devices.
 
 The setting is checked when FlexMeasures starts, which refuses to run on an entry with a problem rather than discovering it on the page.
 FlexMeasures calls the admin API server-side, so the token never reaches a browser.

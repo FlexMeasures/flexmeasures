@@ -16,6 +16,7 @@ from flexmeasures.ui.utils.view_utils import clear_session
 ASSET_VIEWS = [
     "Audit Log",
     "Automations",
+    "Connectors",
     "Context",
     "Graphs",
     "Properties",
