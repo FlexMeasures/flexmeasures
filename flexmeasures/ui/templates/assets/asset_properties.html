@@ -1459,9 +1459,10 @@
             active
         ) {
             this.id = id;
-            this.name = name;
-            this.unit = unit === '' ? '<span title="A sensor recording numbers rather than physical or economical quantities.">dimensionless</span>' : unit;
-            this.resolution = humanizeIsoDuration(resolution);
+            // Names and units are user-defined, and DataTables inserts cells as HTML.
+            this.name = escapeHtml(name);
+            this.unit = unit === '' ? '<span title="A sensor recording numbers rather than physical or economical quantities.">dimensionless</span>' : escapeHtml(unit);
+            this.resolution = escapeHtml(humanizeIsoDuration(resolution));
             this.url = `/sensors/${id}`;
         }
 
