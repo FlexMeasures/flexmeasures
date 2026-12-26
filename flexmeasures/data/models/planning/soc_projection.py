@@ -12,6 +12,7 @@ import pandas as pd
 
 from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.schemas.scheduling.utils import is_on_schedule_tick
+from flexmeasures.utils.time_utils import ceil_to_resolution, floor_to_resolution
 from flexmeasures.utils.unit_utils import ur
 
 logger = logging.getLogger(__name__)
@@ -162,7 +163,7 @@ def _reachable_energy(
     """
     if end <= start:
         return 0
-    tick = start.floor(resolution)
+    tick = floor_to_resolution(start, resolution)
     if capacity.index.tz is not None:
         tick = tick.tz_convert(capacity.index.tz)
     capacity_in_mw = capacity.get(tick)
@@ -191,10 +192,13 @@ def _add_soc_bound(
     If an event with the same start and end already exists, the stricter bound wins:
     the maximum of two lower bounds, or the minimum of two upper bounds.
     """
+    # Compare as pandas timestamps: Python's datetimes in the hour that occurs twice never equal those in another timezone.
+    start, end = pd.Timestamp(soc_event["start"]), pd.Timestamp(soc_event["end"])
     for existing_event in soc_events:
-        if existing_event.get("start") == soc_event.get("start") and existing_event.get(
-            "end"
-        ) == soc_event.get("end"):
+        if (
+            pd.Timestamp(existing_event["start"]) == start
+            and pd.Timestamp(existing_event["end"]) == end
+        ):
             existing_value = _soc_value_in_mwh(existing_event["value"])
             soc_value = _soc_value_in_mwh(soc_event["value"])
             existing_event["value"] = (
@@ -282,8 +286,8 @@ class _SocProjection:
         SoC limits, and merges it into the projected minima or maxima (keeping
         the stricter bound if one already exists on the same tick).
         """
-        previous_tick = event_time.floor(self.resolution)
-        next_tick = event_time.ceil(self.resolution)
+        previous_tick = floor_to_resolution(event_time, self.resolution)
+        next_tick = ceil_to_resolution(event_time, self.resolution)
         if rule.tick == "previous":
             tick, period = previous_tick, (previous_tick, event_time)
         else:
@@ -399,7 +403,7 @@ def project_off_tick_soc_constraints(
             projected_targets.append(
                 _soc_event_at(
                     soc_target,
-                    target_time.ceil(resolution),
+                    ceil_to_resolution(target_time, resolution),
                     _soc_value_in_mwh(soc_target["value"]),
                 )
             )

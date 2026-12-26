@@ -294,3 +294,49 @@ def test_post_sensor_data_refuses_an_unknown_cell_method(
     response = client.post(url_for("SensorAPI:post_data", id=sensor.id), json=post_data)
     assert response.status_code == 422
     assert "cell-method" in str(response.json)
+
+
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+@pytest.mark.parametrize(
+    "written_in", ["UTC", "local time with UTC offset", "local time"]
+)
+def test_upload_sensor_data_through_repeated_hour(
+    client,
+    setup_api_fresh_test_data,
+    requesting_user,
+    db,
+    written_in: str,
+):
+    """A file covering the night the clocks go back can be uploaded to a sensor in a region's timezone."""
+    sensor = setup_api_fresh_test_data["some gas sensor"]
+    sensor.timezone = "Europe/Amsterdam"
+    db.session.commit()
+    event_starts = pd.date_range("2026-10-24T23:00Z", "2026-10-25T03:00Z", freq="10min")
+    # The file's times are a few seconds off, so they are floored
+    written_starts = event_starts + pd.Timedelta(seconds=5)
+    if written_in != "UTC":
+        written_starts = written_starts.tz_convert(sensor.timezone)
+    if written_in == "local time":
+        written_starts = written_starts.tz_localize(None)
+    rows = [
+        f"{written_start.isoformat()},{i}"
+        for i, written_start in enumerate(written_starts)
+    ]
+    csv_content = "\n".join(["event_start,event_value", *rows])
+
+    response = client.post(
+        url_for("SensorAPI:upload_data", id=sensor.id),
+        data={
+            "uploaded-files": (io.BytesIO(csv_content.encode("utf-8")), "test.csv"),
+            "prior": "2026-10-24T12:00:00+02:00",
+        },
+        content_type="multipart/form-data",
+    )
+    assert response.status_code == 200, response.json
+
+    bdf = sensor.search_beliefs(
+        event_starts_after=event_starts[0],
+        event_ends_before=event_starts[-1] + sensor.event_resolution,
+    )
+    assert list(bdf.event_starts) == list(event_starts)
+    assert bdf["event_value"].tolist() == list(range(len(event_starts)))

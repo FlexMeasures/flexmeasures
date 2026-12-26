@@ -68,6 +68,7 @@ from flexmeasures.utils.calculations import (
     apply_stock_changes_and_losses,
     integrate_time_series,
 )
+from flexmeasures.utils.time_utils import ceil_to_resolution
 from flexmeasures.utils.time_utils import get_max_planning_horizon
 from flexmeasures.utils.time_utils import determine_minimum_resampling_resolution
 from flexmeasures.utils.time_utils import to_calendar_offset
@@ -2763,9 +2764,9 @@ class MetaStorageScheduler(Scheduler):
             # schedule (instead of being disregarded as beyond its end).
             resolution = self.resolution or sensor.event_resolution
             if resolution not in (None, timedelta(0)):
-                max_target_datetime = (
-                    pd.Timestamp(max_target_datetime).ceil(resolution).to_pydatetime()
-                )
+                max_target_datetime = ceil_to_resolution(
+                    pd.Timestamp(max_target_datetime), resolution
+                ).to_pydatetime()
             if max_target_datetime > self.end:
                 max_server_horizon = get_max_planning_horizon(sensor.event_resolution)
                 if max_server_horizon:

@@ -15,6 +15,7 @@ Bugfixes
 -----------
 * Polling a job that waits for another one (such as each device's job in a sequential schedule, or a forecast over several cycles) tells the client what it waits for, rather than failing with a server error, and the job id returned for a sequential schedule serves each device's schedule [see `PR #3074 <https://www.github.com/FlexMeasures/flexmeasures/pull/3074>`_]
 * A device with reaction rules that stayed off in the plan, because its least power (as set by its ``operation-modes``) did not fit within a site capacity, reacts once the load leaves room for it [see `PR #3113 <https://www.github.com/FlexMeasures/flexmeasures/pull/3113>`_]
+* Around a daylight saving time change, a schedule can start from a state-of-charge reading in the hour that occurs twice, or just before the hour that is skipped, and a file with values in the hour that occurs twice can be uploaded, for sensors in a region's timezone; a file whose times have different UTC offsets, such as before and after the change, can be uploaded to any sensor; these used to fail with ``Cannot infer dst time``, ``nonexistent time`` or ``Mixed timezones detected`` [see `PR #3115 <https://www.github.com/FlexMeasures/flexmeasures/pull/3115>`_]
 
 
 v1.2.1 | December 21, 2026
