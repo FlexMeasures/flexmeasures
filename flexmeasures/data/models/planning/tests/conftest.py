@@ -9,15 +9,21 @@ import pandas as pd
 from sqlalchemy import select
 
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
+from flexmeasures.data.models.planning.storage import StorageScheduler
 from flexmeasures.data.models.planning.utils import initialize_index
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
 from flexmeasures.utils.unit_utils import ur
 
 
+@pytest.fixture
+def no_value_after_the_schedule(monkeypatch):
+    """Give the energy left at the end of the schedule no value, for tests that work out a plan by hand over a few hours with nothing after them."""
+    monkeypatch.setattr(StorageScheduler, "_value_stocks_at_end", lambda *args: [])
+
+
 @pytest.fixture(autouse=True)
 def check_response_curve_segments(monkeypatch):
     """Every response curve a test builds checks that each of its segments gives the best setpoint, and raises where one does not (see ``StorageScheduler.CHECK_CURVE_SEGMENTS``)."""
-    from flexmeasures.data.models.planning.storage import StorageScheduler
 
     monkeypatch.setattr(StorageScheduler, "CHECK_CURVE_SEGMENTS", True)
 

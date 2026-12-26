@@ -292,9 +292,10 @@ def test_asset_trigger_and_get_schedule(
             assert any(
                 [s == flex_model["soc-max"] / 1000 for s in soc_schedule]
             ), "we should reach soc-max at least once, because we expect at least one full cycle"
-            assert (
-                soc_schedule[-1] * 1000 == flex_model["soc-min"]
-            ), "we should end empty"
+            # Planned by itself, its schedule ends before a day with much higher prices, so we expect it to end full.
+            # Planned jointly, its schedule is extended until just before hours with negative prices, so we expect it to end empty.
+            expected_final_soc = flex_model["soc-max" if sequential else "soc-min"]
+            assert soc_schedule[-1] * 1000 == expected_final_soc
         else:
             # We expect no cycling for the uni-directional Charge Point
             s = pd.Series(soc_schedule)
