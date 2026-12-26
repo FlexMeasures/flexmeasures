@@ -1,7 +1,7 @@
 """The response curve builder takes a device's setpoint to be linear between the breakpoints it enumerates: tests that guard that assumption.
 
 With ``StorageScheduler.CHECK_CURVE_SEGMENTS`` on (as for every test here, see conftest.py), the builder checks each segment and raises where one does not give the best setpoint.
-These tests drop breakpoints on purpose, to see that check raise.
+These tests drop breakpoints on purpose, to see that check raise, and see it accept setpoints that cost the same.
 """
 
 from __future__ import annotations
@@ -81,3 +81,29 @@ def test_a_breakpoint_the_builder_misses_makes_the_check_raise(monkeypatch, site
     )
     with pytest.raises(ResponseCurveSegmentError, match="a breakpoint is missing"):
         _curve(site)
+
+
+def test_a_tie_between_ranges_is_no_missing_breakpoint():
+    """A PV panel before a charger, while an export pays nothing: curtailing 1.4 kW costs as much as letting the charger take it.
+
+    Which of the two is nearest the plan changes along the curve, but both are right, so the check lets the curve keep to one.
+    """
+    curve = StorageScheduler._response_curve(
+        [(-6.0, 0.0)],
+        -0.8,
+        0.0,
+        [(0.0, 190.0), (12.0, HARD, 1), (-12.0, HARD, -1)],
+        TOLERANCE,
+        device_kinks=[],
+        energy_value=(-27.0, 163.0, 0.0, 0.0),
+        downstream=[
+            dict(
+                ranges=[(-4.8, -1.4), (0.0, 0.0)],
+                p=-4.8,
+                value_up=0.0,
+                value_down=0.0,
+                device_kinks=[(0.45, HARD)],
+            ),
+        ],
+    )
+    assert len(curve[0]) > 1

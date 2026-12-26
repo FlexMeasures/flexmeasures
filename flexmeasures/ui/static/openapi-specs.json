@@ -6754,6 +6754,12 @@
     },
     "/api/v3_0/docs/{path}": {},
     "/api/v2_0/user/{id}/password-reset": {},
+    "/api/connector-link/v1/pairing/request": {},
+    "/api/connector-link/v1/pairing/finalize": {},
+    "/api/connector-link/v1/session/initiate": {},
+    "/api/connector-link/v1/session/confirm": {},
+    "/api/connector-link/v1/session/api-token": {},
+    "/api/connector-link/v1/check-in": {},
     "/": {}
   },
   "openapi": "3.1.2",
@@ -8992,6 +8998,16 @@
               "PostWeatherDataRequest"
             ],
             "description": "Obsolete message type from [<abbr title='Universal Smart Energy Framework'>USEF</abbr>](https://www.usef.energy/)."
+          },
+          "source-type": {
+            "type": "string",
+            "default": "user",
+            "enum": [
+              "user",
+              "forecaster"
+            ],
+            "description": "The type of data source to record the values under, such as `forecaster` for forecasts. Either way, the data source is the posting user's own, so the data stays traceable to who posted it; each type is a separate data source of that user, which a GET request can filter on with its own `source-type`. Accepted types: user, forecaster. Defaults to `user`.",
+            "example": "forecaster"
           },
           "repeat": {
             "type": "string",

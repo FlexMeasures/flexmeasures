@@ -16,8 +16,11 @@ from scipy.optimize import Bounds, LinearConstraint, milp
 
 from flexmeasures.data.models.planning.mode_exchanges import (
     ModeOption,
+    StockCost,
+    convex_pieces,
     costs_of_later_slots,
 )
+from flexmeasures.data.models.planning.storage import StorageScheduler
 from flexmeasures.data.models.planning.tests.test_curve_energy_value import _pv_sensor
 from flexmeasures.data.models.planning.tests.test_reaction import (
     RESOLUTION,
@@ -30,6 +33,33 @@ from flexmeasures.data.models.planning.tests.test_reaction import (
 #: Run every test in this module under both scheduler backends (see conftest).
 RUN_UNDER_EACH_SOLVER = True
 
+
+@pytest.fixture
+def end_values(monkeypatch) -> list[tuple[float, float]]:
+    """What the scheduler takes the stock at the end of its last schedule to be worth: per step, a stock (kWh) and the price of ending short of it (EUR/kWh)."""
+    value_stocks_at_end = StorageScheduler._value_stocks_at_end
+    steps: list[tuple[float, float]] = []
+
+    def record(
+        self, start, end, resolution, belief_time, soc_at_start, *args, **kwargs
+    ):
+        commitments = value_stocks_at_end(
+            self, start, end, resolution, belief_time, soc_at_start, *args, **kwargs
+        )
+        # The slots last an hour, so the quantities are in MWh.
+        steps[:] = [
+            (
+                1000 * (soc_at_start[c.device.iloc[0]] + c.quantity.iloc[-1]),
+                -c.downwards_deviation_price.iloc[-1] / 1000,
+            )
+            for c in commitments
+        ]
+        return commitments
+
+    monkeypatch.setattr(StorageScheduler, "_value_stocks_at_end", record)
+    return steps
+
+
 #: A heat pump of 1.2 kW yielding 4.2 kW of heat, with a resistive backup heater of 3 kW next to it: per mode, its least and greatest power (kW) and its efficiency.
 HEAT_PUMP = [(0, 0, 1), (1.2, 1.2, 3.5), (4.2, 4.2, 7.2 / 4.2)]
 
@@ -39,20 +69,52 @@ MODULATING = [(0, 0, 1), (1, 2, 4), (2, 5, 2.5)]
 #: A battery that is less efficient at low power, both ways.
 BATTERY = [(-5, -1, 0.95), (-1, 1, 0.8), (1, 5, 0.95)]
 
+#: A two-way charger with a minimum power, which is less efficient at low power.
+CHARGER = [
+    (-4.8, -2.5, 0.95),
+    (-2.5, -1.4, 0.8),
+    (0, 0, 1),
+    (1.4, 2.5, 0.8),
+    (2.5, 4.8, 0.95),
+]
+
+#: The same charger, with its low-power modes starting at zero and overlapping the better ones.
+OVERLAPPING_CHARGER = [
+    (-4.8, -1.4, 0.9),
+    (-3, 0, 0.7),
+    (0, 0, 1),
+    (0, 3, 0.7),
+    (1.4, 4.8, 0.9),
+]
+
 #: Regret that comes from the tiny preferences the scheduler adds to the prices, and from the rounding of its solver (EUR).
 REGRET_TOLERANCE = 2e-5
 
 
 def _operation_modes(modes) -> list[dict]:
+    """The modes as a flex-model field, where an efficiency given as a list varies per hour."""
+
+    def percentage(efficiency):
+        if not isinstance(efficiency, list):
+            return f"{100 * efficiency} %"
+        return [
+            {
+                "start": (START + t * RESOLUTION).isoformat(),
+                "duration": "PT1H",
+                "value": f"{100 * value} %",
+            }
+            for t, value in enumerate(efficiency)
+        ]
+
     fields = []
     for low, high, efficiency in modes:
         mode = {}
         if high > 0 or low == high == 0:
             mode["consumption-range"] = [f"{max(low, 0)} kW", f"{high} kW"]
-            mode["charging-efficiency"] = f"{100 * efficiency} %"
+            mode["charging-efficiency"] = percentage(efficiency)
         if low < 0:
             mode["production-range"] = [f"{max(-high, 0)} kW", f"{-low} kW"]
-            mode["discharging-efficiency"] = f"{100 * efficiency} %"
+            mode["discharging-efficiency"] = percentage(efficiency)
         fields.append(mode)
     return fields
 
@@ -106,7 +168,7 @@ def _site_rules(
         load,
         price_fields,
         end,
-        site_power_capacity="100 kW",
+        site_power_capacity=f"{site.get('capacity', 100)} kW",
         flex_model=[*before, device, *after],
         flex_context_extra=flex_context,
     )
@@ -169,6 +231,8 @@ def _least_costs_by_mode(site: dict, modes: list, deviation: float) -> dict:
         net = load + powers
         prices = np.where(net > 0, site["import_price"], site["export_price"])
         cost = float(net @ prices)
+        for level, price in site.get("end_values", ()):
+            cost += price * max(level - stock, 0)
         costs[sequence[0]] = min(cost, costs.get(sequence[0], np.inf))
     return costs
 
@@ -176,7 +240,10 @@ def _least_costs_by_mode(site: dict, modes: list, deviation: float) -> dict:
 def _least_cost(
     site: dict, modes: list, deviation: float, setpoint: float | None = None
 ) -> float:
-    """The least the horizon costs if the load deviates in the first slot, with the device's power there given or free, by a mixed-integer program."""
+    """The least the horizon costs if the load deviates in the first slot, with the device's power there given or free, by a mixed-integer program.
+
+    The stock has to end at the site's ``target`` or higher, if it has one.
+    """
     n, m = len(site["load"]), len(modes)
     # Per slot and mode: whether it runs in it, its consumption and its production there; per slot: import, export and the stock at its end.
     on = np.arange(n * m).reshape(n, m)
@@ -188,6 +255,7 @@ def _least_cost(
     # A given setpoint may miss a stock limit by a fraction of a Wh, as a schedule may.
     slack = 0 if setpoint is None else 2e-4
     upper[on], upper[stock], lower[stock] = 1, site["soc_max"] + slack, -slack
+    lower[stock[-1]] = site.get("target", 0) - slack
     rows, least, most = [], [], []
 
     def constrain(terms: list, low: float, high: float):
@@ -198,8 +266,8 @@ def _least_cost(
         least.append(low)
         most.append(high)
 
-    up = np.array([efficiency for *_, efficiency in modes])
     for k in range(n):
+        up = np.array([e[k] if isinstance(e, list) else e for *_, e in modes])
         load = site["load"][k] + (0 if k else deviation)
         constrain([(on[k], 1)], 1, 1)
         for b, (low, high, _) in enumerate(modes):
@@ -217,6 +285,16 @@ def _least_cost(
         constrain([(stock[k], 1), *before, *flows], rhs, rhs)
         if k == 0 and setpoint is not None:
             constrain(power, setpoint - 1e-7, setpoint + 1e-7)
+    for level, price in site.get("end_values", ()):
+        short = len(cost)
+        cost, lower, upper = (
+            np.append(cost, price),
+            np.append(lower, 0),
+            np.append(upper, np.inf),
+        )
+        rows = [np.append(row, 0) for row in rows]
+        size += 1
+        constrain([(stock[-1], 1), (short, 1)], level, np.inf)
     result = milp(
         cost,
         integrality=np.isin(np.arange(size), on),
@@ -245,7 +323,9 @@ DEVIATIONS = [-6, -3.3, -1.7, -0.6, 0, 0.7, 1.3, 2.9, 4.6, 6.4]
 
 @pytest.mark.parametrize("kept", [1, 0.9], ids=["without losses", "with losses"])
 @pytest.mark.parametrize("seed", range(8))
-def test_heat_pump_reacts_as_well_as_the_best_sequence_of_modes(app, db, seed, kept):
+def test_heat_pump_reacts_as_well_as_the_best_sequence_of_modes(
+    app, db, end_values, seed, kept
+):
     """In every slot and for every deviation, a heat pump with a backup heater switches to the mode that costs the least, over every way to run the later slots."""
     site = _random_site(
         seed, usage=[0, 2, 4.2, 5.7], soc_start=6, soc_max=14, kept=kept
@@ -257,6 +337,7 @@ def test_heat_pump_reacts_as_well_as_the_best_sequence_of_modes(app, db, seed, k
         HEAT_PUMP,
         **{"storage-efficiency": f"{100 * kept} %"},
     )
+    site["end_values"] = end_values
     powers = [low for low, *_ in HEAT_PUMP]
     for t, (_, row) in enumerate(data.iterrows()):
         rest = _from_slot(site, HEAT_PUMP, 1000 * data["p"].to_numpy(), t)
@@ -279,12 +360,13 @@ def test_heat_pump_reacts_as_well_as_the_best_sequence_of_modes(app, db, seed, k
 )
 @pytest.mark.parametrize("seed", [0, 1, 2, 3, 10])
 def test_modulating_modes_react_as_well_as_the_best_plan(
-    app, db, modes, usage, stock, seed
+    app, db, end_values, modes, usage, stock, seed
 ):
     """Where modes leave the power free within a range, the setpoint costs no more than any other, within its mode or in another one."""
     site = _random_site(seed, usage=usage, **stock)
     name = f"Modulating {len(usage)} ({seed})"
     data = _rules(db, name, site, modes)
+    site["end_values"] = end_values
     for t, (_, row) in enumerate(data.iterrows()):
         rest = _from_slot(site, modes, 1000 * data["p"].to_numpy(), t)
         for deviation in DEVIATIONS[::2]:
@@ -294,7 +376,69 @@ def test_modulating_modes_react_as_well_as_the_best_plan(
             assert cost - best < REGRET_TOLERANCE, (t, deviation, setpoint)
 
 
-def test_heat_pump_reaction_moves_a_later_hour_to_another_mode(app, db):
+@pytest.mark.parametrize("kind", ["plain", "varying", "overlapping", "with a target"])
+@pytest.mark.parametrize("seed", range(6))
+def test_charger_reacts_as_well_as_the_best_plan(app, db, end_values, kind, seed):
+    """A two-way charger with holes next to zero gets setpoints that cost no more than any other, also with a stock near one of its limits, or with a target for it.
+
+    Every slot's curve is checked for missing breakpoints, too (see conftest).
+    """
+    rng = np.random.default_rng(seed)
+    some_stock, other_stock = rng.uniform(0, 12, 2).round(1).tolist()
+    soc_start = [0.6, 11.5, some_stock, other_stock][seed % 4]
+    site = _random_site(seed, usage=[0], soc_start=soc_start, soc_max=12)
+    modes = OVERLAPPING_CHARGER if kind == "overlapping" else CHARGER
+    flex_model = {}
+    if kind == "varying":
+        modes = [
+            (low, high, rng.uniform(0.6, 1, 4).round(2).tolist() if low or high else 1)
+            for low, high, _ in CHARGER
+        ]
+    elif kind == "with a target":
+        target = np.clip(soc_start + rng.uniform(-3, 6), 0, 12).round(1)
+        site["target"] = float(target)
+        end = START + len(site["load"]) * RESOLUTION
+        flex_model["soc-minima"] = [
+            {"datetime": end.isoformat(), "value": f"{target} kWh"}
+        ]
+    data = _rules(db, f"Charger {kind} ({seed})", site, modes, **flex_model)
+    site["end_values"] = end_values
+    for deviation in DEVIATIONS:
+        setpoint = _setpoint(data.iloc[0], site["load"][0] + deviation)
+        best = _least_cost(site, modes, deviation)
+        assert np.isfinite(best), "some plan must meet the target"
+        cost = _least_cost(site, modes, deviation, setpoint)
+        assert cost - best < REGRET_TOLERANCE, (deviation, setpoint)
+
+
+def test_charger_planned_at_the_site_capacity_uses_room_that_opens_up(
+    app, db, no_value_after_the_schedule
+):
+    """A charger that the site's capacity holds back in the plan charges faster once the load drops, although its plan could not have filled the stock that far."""
+    site = dict(
+        load=[7.5, 3.4, 5.6],
+        import_price=[0.065, 0.18, 0.126],
+        export_price=[0, 0.043, -0.068],
+        usage=[0, 0, 0],
+        soc_start=0.6,
+        soc_max=12,
+        capacity=12,
+    )
+    row = _rules(db, "Charger at the site capacity", site, CHARGER).iloc[0]
+    assert 1000 * row["p"] == pytest.approx(4.5), "the capacity binds in the plan"
+    for deviation, expected in [(-0.1, 4.6), (-0.2, 4.7), (-0.3, 4.8), (-3, 4.8)]:
+        setpoint = _setpoint(row, site["load"][0] + deviation)
+        assert setpoint == pytest.approx(expected, abs=2e-3), deviation
+        # Here, the capacity does not bind in the least costly plan, so the program can leave it out.
+        if deviation <= -0.3:
+            best = _least_cost(site, CHARGER, deviation)
+            cost = _least_cost(site, CHARGER, deviation, setpoint)
+            assert cost - best < REGRET_TOLERANCE, deviation
+
+
+def test_heat_pump_reaction_moves_a_later_hour_to_another_mode(
+    app, db, no_value_after_the_schedule
+):
     """A surplus makes the heat pump run its backup now, so that a later hour that was to run the compressor can stay off.
 
     Two hours use 4.2 kWh of heat each, from an empty buffer, which the compressor covers in either hour at 1.2 kWh.
@@ -347,7 +491,9 @@ def test_heat_pump_fills_up_to_a_soft_minimum_when_the_sun_is_out(app, db):
     assert _setpoint(row, -1.2) == pytest.approx(1.2, abs=1e-3)
 
 
-def test_plan_is_kept_where_later_hours_cannot_make_up(app, db):
+def test_plan_is_kept_where_later_hours_cannot_make_up(
+    app, db, no_value_after_the_schedule
+):
     """In the last hour, less heat than used cannot be made up for, and more is worth nothing."""
     site = dict(
         load=[0],
@@ -362,7 +508,7 @@ def test_plan_is_kept_where_later_hours_cannot_make_up(app, db):
         assert _setpoint(row, load) == pytest.approx(1.2, abs=1e-3)
 
 
-@pytest.mark.parametrize("seed", [1, 2])
+@pytest.mark.parametrize("seed", [2, 5])
 def test_mode_that_converts_like_the_device_gets_the_same_curve(app, db, seed):
     """Stating the device's efficiency on a mode that spans its whole power range changes nothing about its reaction in the first hour.
 
@@ -428,7 +574,9 @@ def test_curves_stay_small_over_two_days(app, db, modes):
 
 @pytest.mark.parametrize("heat_pump_first", [True, False])
 @pytest.mark.parametrize("seed", range(3))
-def test_heat_pump_and_solar_panel_share_a_deviation(app, db, seed, heat_pump_first):
+def test_heat_pump_and_solar_panel_share_a_deviation(
+    app, db, end_values, seed, heat_pump_first
+):
     """In a chain with a solar panel that can be curtailed, while exporting costs money, both together react as well as the best combination."""
     site = _random_site(seed, usage=[2, 4.2, 5.7], soc_start=6, soc_max=14)
     # The other hours use more than the sun gives, so that the panel is curtailed in the first hour only.
@@ -453,6 +601,7 @@ def test_heat_pump_and_solar_panel_share_a_deviation(app, db, seed, heat_pump_fi
         before=[] if heat_pump_first else [panel_model],
         after=[panel_model] if heat_pump_first else [],
     )
+    site["end_values"] = end_values
     rows = {sensor_id: rule["data"].iloc[0] for sensor_id, rule in rules.items()}
     order = sorted(rows, key=lambda sensor_id: sensor_id == panel.id)
     if not heat_pump_first:
@@ -481,6 +630,32 @@ def test_heat_pump_and_solar_panel_share_a_deviation(app, db, seed, heat_pump_fi
         mode = int(np.argmin([abs(low - power) for low, *_ in HEAT_PUMP]))
         assert least_costs(produced)[mode] - best < REGRET_TOLERANCE, deviation
     assert len(moved) > 1, "the heat pump switches between modes"
+
+
+def _cost_through(points: list[tuple[float, float]]) -> StockCost:
+    """A continuous cost through these points."""
+    x, y = np.array(points, dtype=float).T
+    left, right = y.copy(), y.copy()
+    left[0] = right[-1] = np.inf
+    return StockCost(x, y, left, right)
+
+
+def test_a_steep_sliver_of_a_cost_is_a_jump():
+    """Breakpoints within the tolerance of each other are one to the curve builder, so a cost that soars in between has to jump there."""
+    cost = _cost_through([(0, 5), (2, 1), (2.0005, 9), (4, 13)])
+    before, after = convex_pieces(cost, tolerance=1e-3)
+    assert before.ys == pytest.approx((5, 1), abs=2e-3)
+    assert after.ys == pytest.approx((9, 13), abs=2e-3)
+    # Both sides of the jump are at one place.
+    assert before.xs[-1] == after.xs[0] == pytest.approx(2, abs=1e-3)
+
+
+def test_an_ordinary_sliver_of_a_cost_adds_no_breakpoint():
+    """A bend within the tolerance of the start or of another bend is left out, where the cost changes no more than around it, and the others stay."""
+    cost = _cost_through([(0, 0), (0.0005, 0), (2, 1), (2.0005, 1.0004), (4, 5)])
+    (piece,) = convex_pieces(cost, tolerance=1e-3)
+    assert piece.xs == (0, 2, 4)
+    assert piece.ys == pytest.approx((0, 1, 5))
 
 
 @pytest.mark.parametrize("seed", range(20))

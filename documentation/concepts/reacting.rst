@@ -171,6 +171,7 @@ The reaction curve
 
 The curve is linear between two points and flat beyond its first and last point.
 A repeated deviation is a jump between two of the device's operation modes; right at a jump, the setpoint on the side of zero deviation applies, so the device moves only once it must.
+A deviation within a rounding error of a jump (FlexMeasures uses 1e-9, in the curve's unit) counts as right at the jump.
 A jump at exactly zero deviation has no such side: there, the device keeps its scheduled value (one of the jump's two setpoints).
 No segment between two different deviations runs through a hole between the device's modes.
 Where the curve jumps between two operation modes, a device (a charger with a minimum power, say) can switch on and off as the deviation changes a little; near a group limit this shows too.
@@ -205,6 +206,10 @@ For a device with ``operation-modes`` that state a ``charging-efficiency`` or ``
 So the curve weighs each setpoint by what it saves or costs in the rest of the schedule, over every mode the device can run in later, each at its own efficiency, with its stock within its limits throughout:
 a heat pump with a backup heater, say, runs its backup on a large surplus if the extra heat lets it leave its compressor off in a later hour.
 Hours before the slot count as run by the plan.
+A setpoint is a power, and does not say in which mode to run.
+Where such modes overlap, or meet at that power, the curve counts on the one that suits the device best there.
+A client that runs the device in another one may fill or empty the stock faster than the curve counted on.
+The same goes for a client that holds a setpoint back (to keep a group within its range, say) and so ends up in a less efficient mode.
 Where several powers cost the same, the one nearest the plan wins.
 So at a hard capacity a device jumps to its next mode exactly where its current mode stops keeping the connection within it,
 at a breach-priced one where the breach costs as much as over-absorbing past another kink, and on the price kink halfway across the hole.

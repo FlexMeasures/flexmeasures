@@ -363,6 +363,7 @@ def costs_of_later_slots(
     changes: np.ndarray,
     counted: np.ndarray,
     soft_costs: list[tuple[Callable, np.ndarray] | None],
+    reach: list[tuple[float, float]] | None = None,
 ) -> list[StockCost | None]:
     """Per slot, the least that all later slots cost, by the stock at the end of the slot (including what that stock itself costs), or None where they cannot keep to the stock limits.
 
@@ -376,6 +377,8 @@ def costs_of_later_slots(
     :param changes:     Per slot, the stock change from anything else.
     :param counted:     Per slot, the share of a stock change that storage losses leave.
     :param soft_costs:  Per slot, a continuous piecewise-linear cost of the stock at its end, and where it bends, or None.
+    :param reach:       Per slot, the least and greatest stock change that a reaction in that slot can make.
+                        That can be more than its options hold, as those keep to the site's capacity where nothing deviates. By default, that of the options.
     """
     n = len(options)
     slack = COST_SLACK * cost_scale(options)
@@ -383,8 +386,11 @@ def costs_of_later_slots(
     low, high = np.array(low, dtype=float), np.array(high, dtype=float)
     least = greatest = initial
     for k in range(n):
-        smallest = min(option.low for option in options[k]) + changes[k]
-        largest = max(option.high for option in options[k]) + changes[k]
+        smallest = min(option.low for option in options[k])
+        largest = max(option.high for option in options[k])
+        if reach is not None:
+            smallest, largest = min(smallest, reach[k][0]), max(largest, reach[k][1])
+        smallest, largest = smallest + changes[k], largest + changes[k]
         least = kept[k] * least + counted[k] * smallest
         greatest = kept[k] * greatest + counted[k] * largest
         margin = 1e-3 * (greatest - least) + STOCK_NOISE
@@ -505,6 +511,45 @@ def _with_shared_ends(pieces: list[ConvexPWL], tolerance: float) -> list[ConvexP
     return [move(piece) for piece in pieces]
 
 
+def _with_jumps_for_slivers(
+    cost: StockCost, tolerance: float, slack: float
+) -> StockCost:
+    """The same cost, but with a jump (a hole) wherever it soars or plunges between two breakpoints within the tolerance of each other.
+
+    The curve builder takes such breakpoints for one, so it would miss what happens in between:
+    a soft stock limit right next to a hard one, say, which costs a breach price over less than a Wh.
+    That is, the cost changes by more there (and by more than ``slack``) than the slopes of the nearest wider stretches on either side account for.
+    """
+    widths = np.diff(cost.x)
+    with np.errstate(invalid="ignore"):
+        changes = np.abs(cost.left[1:] - cost.right[:-1])
+        slivers = np.flatnonzero((widths <= tolerance) & (changes > slack))
+    if not len(slivers):
+        return cost
+    # The steepest slope among the nearest wider stretches, with none beyond the ends.
+    wide = np.flatnonzero(widths > tolerance)
+    slopes = np.concatenate([[0.0], np.abs(cost.slopes[wide]), [0.0]])
+    after = np.searchsorted(wide, slivers) + 1
+    around = np.maximum(slopes[after - 1], slopes[after])
+    jumps = slivers[changes[slivers] > around * widths[slivers] + slack]
+    left, right = cost.left.copy(), cost.right.copy()
+    right[jumps] = np.inf
+    left[jumps + 1] = np.inf
+    return StockCost(cost.x, cost.at, left, right)
+
+
+def _without_close_bends(
+    xs: np.ndarray, ys: np.ndarray, tolerance: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """A convex piece without the inner breakpoints within the tolerance of the one before them, or of the end of the piece, as the curve builder takes those for one."""
+    kept = [0]
+    for i in range(1, len(xs) - 1):
+        if xs[i] - xs[kept[-1]] > tolerance and xs[-1] - xs[i] > tolerance:
+            kept.append(i)
+    kept.append(len(xs) - 1)
+    return xs[kept], ys[kept]
+
+
 def convex_pieces(
     cost: StockCost, tolerance: float, slack: float = 0.0
 ) -> list[ConvexPWL]:
@@ -514,6 +559,7 @@ def convex_pieces(
     :param slack:      Costs this close count as the same, so jumps and drops in slope that make no more difference are smoothed out, by rounding the cost up.
     """
     slack = max(slack, 10 * COST_NOISE)
+    cost = _with_jumps_for_slivers(cost, tolerance, slack)
     pieces: list[tuple[np.ndarray, np.ndarray]] = []
     # The stretches without a jump or hole.
     with np.errstate(invalid="ignore"):
@@ -536,6 +582,8 @@ def convex_pieces(
         if len(xs) > 1 and xs[-1] - xs[0] <= tolerance:
             best = int(np.argmin(ys))
             xs, ys = xs[best : best + 1], ys[best : best + 1]
+        elif len(xs) > 2:
+            xs, ys = _without_close_bends(xs, ys, tolerance)
         result.append(ConvexPWL(tuple(xs.tolist()), tuple(ys.tolist())))
     wide = [piece for piece in result if len(piece.xs) > 1]
     points = sorted(

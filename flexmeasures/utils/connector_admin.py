@@ -4,6 +4,7 @@ Client for the admin API which a connector daemon exposes.
 A connector daemon (an S2 Connect CEM, an OCPP central system, ...) runs as its own process,
 and FlexMeasures manages it through a small HTTP API the daemon exposes:
 health, the paired devices, pairing codes, unpairing and recent pairing attempts.
+Field names are in kebab-case there, such as ``node-id``; ``ConnectorAdminClient`` returns them with underscores.
 FlexMeasures calls this API server-side, so the daemon's admin token never reaches a browser.
 
 The daemons are configured in ``FLEXMEASURES_CONNECTORS``, a list of dicts::
@@ -54,7 +55,7 @@ ALLOWED_CONFIG_KEYS = {
 
 logger = logging.getLogger(__name__)
 
-# Timestamp fields per route, which are parsed into timezone-aware datetimes.
+# Timestamp fields per route (by their Python names), which are parsed into timezone-aware datetimes.
 TIMESTAMP_FIELDS = {
     "health": ("started_at",),
     "devices": ("paired_at", "last_seen"),
@@ -121,7 +122,7 @@ class ConnectorDeviceNotFound(ConnectorUnavailable):
 
 @dataclass(frozen=True)
 class ConnectorConfig:
-    """One entry of ``FLEXMEASURES_CONNECTORS``, validated and with its slug derived."""
+    """One entry of ``FLEXMEASURES_CONNECTORS``, validated and with its slug derived, or a connector which paired with FlexMeasures and checks in."""
 
     name: str
     slug: str
@@ -135,6 +136,8 @@ class ConnectorConfig:
     ca_bundle: str | None = None
     #: The ID of the asset whose devices this connector pairs, on whose Connectors page it shows; None for a connector on the server-wide page only.
     asset_id: int | None = None
+    #: Set for a connector which paired with FlexMeasures and checks in, see ``flexmeasures.utils.connector_check_in``; its admin requests travel with its check-ins.
+    registration_id: int | None = None
 
     @property
     def requests_verify(self) -> bool | str:
@@ -343,7 +346,7 @@ def connectors_of_asset(asset_id: int) -> list[ConnectorConfig]:
 
 
 def parse_timestamp(value: Any) -> datetime | None:
-    """Parse an RFC 3339 timestamp into a timezone-aware datetime, taking a missing offset as UTC; None when it cannot be parsed."""
+    """Parse an RFC 3339 timestamp into a timezone-aware datetime, taking a missing offset as UTC; None when it cannot be parsed, or stands for "never"."""
     if not isinstance(value, str) or not value:
         return None
     try:
@@ -352,6 +355,9 @@ def parse_timestamp(value: Any) -> datetime | None:
         return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
+    if not 1 < parsed.year < 9999:
+        # Some daemons write 0001-01-01 for "never"; at either end, there is no room left to convert to another timezone.
+        return None
     return parsed
 
 
@@ -368,7 +374,7 @@ def qr_svg_data_uri(value: Any) -> str | None:
     an SVG shown as an image runs no scripts, handlers or links and loads nothing else,
     so the page needs no trust in the daemon's markup, rather than a filter which tries to recognise every dangerous construct.
 
-    :param value: The ``qr_svg`` field of the daemon's answer.
+    :param value: The ``qr-svg`` field of the daemon's answer.
     :returns:     A base64 ``data:image/svg+xml`` URI, or None when the value is no SVG document or is too large.
     """
     if not isinstance(value, str) or not _SVG_START.match(value):
@@ -394,6 +400,34 @@ def _reason(exc: requests.exceptions.RequestException) -> str:
         else:
             reason = reason.__cause__ or reason.__context__
     return str(exc)
+
+
+def _python_names(data: Any) -> Any:
+    """Spell the fields of a daemon's answer (an object, or a list of them) as Python and the templates do, such as ``node_id`` for ``node-id``.
+
+    A field which a daemon spells with an underscore is not part of the contract, so it is left out.
+
+    >>> _python_names([{"node-id": "a", "asset_id": 1}])
+    [{'node_id': 'a'}]
+    """
+    if isinstance(data, list):
+        return [
+            _python_names(item) if isinstance(item, dict) else item for item in data
+        ]
+    if not isinstance(data, dict):
+        return data
+    return {
+        name.replace("-", "_"): value for name, value in data.items() if "_" not in name
+    }
+
+
+def _has_node_id(device: Any) -> bool:
+    """Whether a daemon's entry for a device names the device, without which the pages can neither show nor act on it."""
+    return (
+        isinstance(device, dict)
+        and isinstance(device.get("node_id"), str)
+        and bool(device["node_id"])
+    )
 
 
 class FingerprintPinningAdapter(HTTPAdapter):
@@ -440,7 +474,7 @@ class ConnectorAdminClient:
         return self.config.name
 
     def health(self) -> dict:
-        """``GET /health``: the daemon's status and facts, with ``started_at`` parsed."""
+        """``GET /health``: the daemon's status and facts, with ``started-at`` parsed, as ``started_at``."""
         data = self._json(self._request("GET", "/health", expected=(200,)))
         if not isinstance(data, dict):
             raise ConnectorUnavailable(
@@ -449,18 +483,18 @@ class ConnectorAdminClient:
         return self._with_timestamps(data, TIMESTAMP_FIELDS["health"])
 
     def devices(self) -> list[dict]:
-        """``GET /devices``: the paired devices, with ``paired_at`` and ``last_seen`` parsed."""
+        """``GET /devices``: the paired devices, with ``paired-at`` and ``last-seen`` parsed, as ``paired_at`` and ``last_seen``."""
         data = self._json(self._request("GET", "/devices", expected=(200,)))
         if not isinstance(data, list):
             raise ConnectorUnavailable(self.name, "The devices response is not a list.")
         return [
             self._with_timestamps(device, TIMESTAMP_FIELDS["devices"])
             for device in data
-            if isinstance(device, dict)
+            if _has_node_id(device)
         ]
 
     def create_pairing_code(self) -> dict:
-        """``POST /pairing-code``: a fresh pairing code, with ``expires_at`` parsed and ``qr_svg`` turned into an image URI, ``qr_src``.
+        """``POST /pairing-code``: a fresh pairing code, with ``expires-at`` parsed, as ``expires_at``, and ``qr-svg`` turned into an image URI, ``qr_src``.
 
         :raises ConnectorRateLimited: When codes are requested faster than the daemon allows.
         """
@@ -469,7 +503,7 @@ class ConnectorAdminClient:
             retry_after = self._json_or_none(response).get("retry_after", 5)
             try:
                 retry_after = int(retry_after)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 retry_after = 5
             raise ConnectorRateLimited(self.name, retry_after)
         data = self._json(response)
@@ -520,7 +554,7 @@ class ConnectorAdminClient:
             raise ConnectorUnavailable(
                 self.name, "The pairing-candidates response is not a list."
             )
-        return [candidate for candidate in data if isinstance(candidate, dict)]
+        return [candidate for candidate in data if _has_node_id(candidate)]
 
     def pair_candidate(self, node_id: str, pairing_code: str) -> None:
         """``POST /pairing-candidates/{node_id}/pair``: pair a waiting device with the code it shows.
@@ -532,7 +566,7 @@ class ConnectorAdminClient:
             "POST",
             f"/pairing-candidates/{quote(node_id, safe='')}/pair",
             expected=(200, 202, 400, 404),
-            json={"pairing_code": pairing_code},
+            json={"pairing-code": pairing_code},
         )
         if response.status_code == 400:
             raise ConnectorInvalidPairingCode(self.name, node_id)
@@ -557,7 +591,7 @@ class ConnectorAdminClient:
     def cancel_prepare(self, node_id: str) -> None:
         """``DELETE /pairing-candidates/{node_id}/prepare``: withdraw the request for a pairing code (S2 Connect ``cancelPreparePairing``).
 
-        A device of kind ``"prepare"`` asked the daemon for its code (``pairing_code``), to be accepted on the device; this withdraws that code.
+        A device of kind ``"prepare"`` asked the daemon for its code (``pairing-code``), to be accepted on the device; this withdraws that code.
 
         :raises ConnectorDeviceNotFound: When the device is no longer waiting (404).
         """
@@ -575,8 +609,16 @@ class ConnectorAdminClient:
         path: str,
         expected: tuple[int, ...],
         json: dict | None = None,
-    ) -> requests.Response:
+    ) -> Any:
         """Send one request, mapping transport errors and unexpected statuses to ``ConnectorUnavailable``."""
+        response = self._send(method, path, json=json)
+        return self._check(response, method, path, expected)
+
+    def _send(self, method: str, path: str, json: dict | None = None) -> Any:
+        """Send one request over HTTP, mapping transport errors to ``ConnectorUnavailable``.
+
+        A subclass may carry the request differently, as long as it returns something shaped like a ``requests.Response``.
+        """
         headers = {"Accept": "application/json"}
         if self.config.token:
             headers["Authorization"] = f"Bearer {self.config.token}"
@@ -614,6 +656,12 @@ class ConnectorAdminClient:
                 f"Could not reach {self.config.admin_url}: {_reason(exc)}",
                 details=str(exc),
             ) from exc
+        return response
+
+    def _check(
+        self, response: Any, method: str, path: str, expected: tuple[int, ...]
+    ) -> Any:
+        """Pass on a response with an expected status, and explain any other as ``ConnectorUnavailable``."""
         if response.status_code in expected:
             return response
         if response.status_code == 401:
@@ -635,18 +683,18 @@ class ConnectorAdminClient:
             status_code=response.status_code,
         )
 
-    def _json(self, response: requests.Response) -> Any:
+    def _json(self, response: Any) -> Any:
         try:
-            return response.json()
+            return _python_names(response.json())
         except ValueError as exc:
             raise ConnectorUnavailable(
                 self.name, f"{response.url} did not answer with JSON."
             ) from exc
 
     @staticmethod
-    def _json_or_none(response: requests.Response) -> dict:
+    def _json_or_none(response: Any) -> dict:
         try:
-            data = response.json()
+            data = _python_names(response.json())
         except ValueError:
             return {}
         return data if isinstance(data, dict) else {}
