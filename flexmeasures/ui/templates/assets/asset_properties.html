@@ -459,9 +459,7 @@
         }
 
         // Parse available units
-        let availableUnitsRawJSON = "{{ available_units | safe }}";
-        availableUnitsRawJSON = availableUnitsRawJSON.replace(/'/g, '"');
-        const availableUnits = JSON.parse(availableUnitsRawJSON);
+        const availableUnits = {{ available_units | tojson }};
 
 
         // This variable is used to prevent reRenderForm from running on initial load
@@ -503,7 +501,7 @@
             FlexModelFieldValidTypes[key] = validTypes;
         }
 
-        const [assetFlexModelRawJSON, extraFields] = processResourceRawJSON({ ...assetFlexModelSchema }, '{{ asset_flexmodel | safe }}', true);
+        const [assetFlexModelRawJSON, extraFields] = processResourceRawJSON({ ...assetFlexModelSchema }, {{ (asset_flexmodel or {}) | tojson }}, true);
 
         document.addEventListener('DOMContentLoaded', async function () {
             const flexOptionsContainer = document.getElementById('flexOptionsContainer');
@@ -1160,7 +1158,7 @@
                                 <div class="col-4 ps-0">
                                     <select id="flexUnitsSelect" class="form-select">
                                         <option value="${null}" selected>Units</option>
-                                        ${availableUnits.map(unit => '<option value="' + unit + '">' + unit + '</option>').join('')}
+                                        ${availableUnits.map(unit => '<option value="' + escapeHtml(unit) + '">' + escapeHtml(unit) + '</option>').join('')}
                                     </select>
                                 </div>
                             </div>
@@ -1414,9 +1412,10 @@
             active
         ) {
             this.id = id;
-            this.name = name;
-            this.unit = unit === '' ? '<span title="A sensor recording numbers rather than physical or economical quantities.">dimensionless</span>' : unit;
-            this.resolution = humanizeIsoDuration(resolution);
+            // Names and units are user-defined, and DataTables inserts cells as HTML.
+            this.name = escapeHtml(name);
+            this.unit = unit === '' ? '<span title="A sensor recording numbers rather than physical or economical quantities.">dimensionless</span>' : escapeHtml(unit);
+            this.resolution = escapeHtml(humanizeIsoDuration(resolution));
             this.url = `/sensors/${id}`;
         }
 

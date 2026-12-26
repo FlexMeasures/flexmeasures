@@ -71,16 +71,19 @@ export async function getSensor(id) {
 
 export function processResourceRawJSON(schema, rawJSON, allowExtra = false) {
   /*
-    allowExtra - whether to allow extra fields in the rawJSON that are not in the schema. 
+    rawJSON - the resource's fields, either as an object or as the Python representation of a dict.
+    allowExtra - whether to allow extra fields in the rawJSON that are not in the schema.
     If false, those fields will be ignored.
   */
-  let processedJSON = rawJSON.replace(/'/g, '"');
-  // change None to null, True to true and False to false
-  processedJSON = processedJSON.replaceAll("None", "null");
-  processedJSON = processedJSON.replaceAll("True", "true");
-  processedJSON = processedJSON.replaceAll("False", "false");
-  // update the assetFlexModel fields
-  processedJSON = JSON.parse(processedJSON);
+  let processedJSON = rawJSON;
+  if (typeof rawJSON === "string") {
+    processedJSON = rawJSON.replace(/'/g, '"');
+    // change None to null, True to true and False to false
+    processedJSON = processedJSON.replaceAll("None", "null");
+    processedJSON = processedJSON.replaceAll("True", "true");
+    processedJSON = processedJSON.replaceAll("False", "false");
+    processedJSON = JSON.parse(processedJSON);
+  }
   const extraFields = {};
 
   for (const [key, value] of Object.entries(processedJSON)) {
@@ -138,12 +141,12 @@ export async function renderSensor(sensorId) {
                 <b>Unit:</b> ${
                   sensorData.unit === ""
                     ? '<span title="A sensor recording numbers rather than physical or economical quantities.">dimensionless</span>'
-                    : sensorData.unit
+                    : escapeHtml(sensorData.unit)
                 },
-                <b>Name:</b> ${sensorData.name},
+                <b>Name:</b> ${escapeHtml(sensorData.name)},
                 <div style="padding-top: 1px;"></div>
-                <b>Asset:</b> ${Asset.name},
-                <b>Account:</b> ${Account?.name ? Account.name : "PUBLIC"}
+                <b>Asset:</b> ${escapeHtml(Asset.name)},
+                <b>Account:</b> ${Account?.name ? escapeHtml(Account.name) : "PUBLIC"}
             </div>
         </div>
     `;
@@ -220,7 +223,7 @@ export function renderSensorSearchResults(
     col.innerHTML = `
                 <div class="card m-0">
                     <div class="card-body p-0 result-sensor-card">
-                        <h5 class="card-title">${sensor.name}</h5>
+                        <h5 class="card-title">${escapeHtml(sensor.name)}</h5>
                         <p class="card-text">
                             <b>ID:</b> <a href="${apiBasePath}/sensors/${
                               sensor.id
@@ -228,11 +231,11 @@ export function renderSensorSearchResults(
                             <b>Unit:</b> ${
                               sensor.unit === ""
                                 ? '<span title="A sensor recording numbers rather than physical or economical quantities.">dimensionless</span>'
-                                : sensor.unit
+                                : escapeHtml(sensor.unit)
                             },
-                            <b>Asset:</b> ${Asset.name},
+                            <b>Asset:</b> ${escapeHtml(Asset.name)},
                             <b>Account:</b> ${
-                              Account?.name ? Account.name : "PUBLIC"
+                              Account?.name ? escapeHtml(Account.name) : "PUBLIC"
                             }
                         </p>
                     </div>

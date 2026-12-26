@@ -63,9 +63,9 @@ Sensors shown on this page are the ones relevant for correct functioning of the 
     const refreshIcon = `<i class="fa fa-refresh sensor_refresh" id="sensor_refresh_${sensor.id}"></i>`;
 
     return {
-      sensor_info: `${sensor.name} (<a href="/sensors/${sensor.id}">${sensor.id}</a>)
-        <span class="fa fa-info" title="Resolution: ${sensor.resolution}, Asset: '${sensor.asset_name}', Reason: ${sensor.relation}" style="margin-left: 10px;"></span>`,
-      source_type: sensor.source_type || "None",
+      sensor_info: `${escapeHtml(sensor.name)} (<a href="/sensors/${sensor.id}">${sensor.id}</a>)
+        <span class="fa fa-info" title="Resolution: ${escapeHtml(sensor.resolution)}, Asset: '${escapeHtml(sensor.asset_name)}', Reason: ${escapeHtml(sensor.relation)}" style="margin-left: 10px;"></span>`,
+      source_type: escapeHtml(sensor.source_type || "None"),
       staleness_since: `
         <span title="${sensor.staleness_since ? sensor.staleness_since : 'Never'}"> 
           ${

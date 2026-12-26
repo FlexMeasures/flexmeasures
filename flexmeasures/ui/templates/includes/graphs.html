@@ -1070,10 +1070,10 @@
                     const label = labelMap[kpi.downsample_function];
                     card.innerHTML = `
                   <div class="card-body d-flex flex-column justify-content-between">
-                      <h5 class="card-title">${kpi.title}</h5>
+                      <h5 class="card-title">${escapeHtml(kpi.title)}</h5>
                       <h5 class="card-text">
                           <strong>
-                              ${label}: ${kpi.downsample_value} ${kpi.unit}
+                              ${label}: ${escapeHtml(kpi.downsample_value)} ${escapeHtml(kpi.unit)}
                           </strong>
                       </h5>
                   </div>
