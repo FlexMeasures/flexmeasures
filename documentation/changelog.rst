@@ -26,7 +26,7 @@ New features
 
 Infrastructure / Support
 -------------------------
-* Support rq 3, on which ``flexmeasures jobs run-job`` crashed because ``SimpleWorker.perform_job`` was removed; jobs now run through ``execute_job``, which rq 2 and 3 both provide, and the rq cap is lifted to ``<4``
+* Support rq 3, on which ``flexmeasures jobs run-job`` crashed because ``SimpleWorker.perform_job`` was removed; jobs now run through ``execute_job``, which rq 2 and 3 both provide, and the rq cap is lifted to ``<4`` [see `PR #3111 <https://github.com/FlexMeasures/flexmeasures/pull/3111>`_]
 * Five API tests that passed only after an earlier test had created the user they log in as now set up that user themselves, so each of them also passes when run on its own [see `PR #3079 <https://www.github.com/FlexMeasures/flexmeasures/pull/3079>`_]
 * A pre-commit hook (also run in CI) catches database migrations with more than one head, such as after merging two branches that each added a migration, and names the ``flexmeasures db merge`` command that joins them [see `PR #3078 <https://www.github.com/FlexMeasures/flexmeasures/pull/3078>`_]
 * Plugins that import data of an outside party, such as a market or weather service, can name that party's organisation (by overwriting ``get_provider_account`` in their data generator), so that the data their automations record on public assets can be filtered by organisation with ``source-account`` [see `PR #3094 <https://www.github.com/FlexMeasures/flexmeasures/pull/3094>`_]
