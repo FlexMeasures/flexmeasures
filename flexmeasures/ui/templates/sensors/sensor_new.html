@@ -45,6 +45,21 @@ sensor {% endblock %} {% block divs %}
         </div>
       </div>
     </div>
+    <div class="mb-3">
+      <label for="timezone" class="form-label">Timezone
+
+        <i class="fa fa-info-circle ps-2" data-bs-toggle="tooltip" data-bs-placement="bottom"
+          title="The timezone in which the sensor's data is shown, such as Europe/Amsterdam. Days, months and years start at midnight in this timezone, for a sensor with a resolution such as P1D or P1M."
+          style="font-size: 16px"></i>
+      </label>
+      <input type="text" class="form-control" id="timezone" name="timezone" list="sensorTimezones"
+        value="{{ default_timezone }}" placeholder="E.g. Europe/Amsterdam" required />
+      <datalist id="sensorTimezones">
+        {% for timezone in available_timezones %}
+        <option value="{{ timezone }}"></option>
+        {% endfor %}
+      </datalist>
+    </div>
     <button type="submit" class="btn btn-primary create-button" onclick="createSensor(event)" id="createSensorButton">
       Create
     </button>
@@ -70,8 +85,9 @@ sensor {% endblock %} {% block divs %}
     const name = document.getElementById("name").value;
     const eventResolution = document.getElementById("eventResolution").value;
     const unit = document.getElementById("unit").value;
+    const timezone = document.getElementById("timezone").value;
 
-    if (!name || !eventResolution || !unit) {
+    if (!name || !eventResolution || !unit || !timezone) {
       showToast("Please fill in all fields.", "error");
       return;
     }
@@ -80,6 +96,7 @@ sensor {% endblock %} {% block divs %}
       name: name,
       event_resolution: eventResolution,
       unit: unit,
+      timezone: timezone,
       generic_asset_id: "{{ asset.id }}",
     };
 

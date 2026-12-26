@@ -630,3 +630,27 @@ def test_sensor_deletion_notes_are_for_whoever_may_delete_the_sensor(
 def test_sensor_deletion_notes_need_a_sensor_id(client, as_admin):
     """An id that is not a number names no sensor."""
     assert client.get("/sensors/not-a-number/deletion-notes").status_code == 404
+
+
+@pytest.mark.parametrize("asset_timezone", [None, "Asia/Tokyo"])
+def test_new_sensor_form_suggests_a_timezone(
+    db, client, setup_assets, as_admin, asset_timezone
+):
+    """The form suggests the timezone of the asset, or else that of the user, and sends along whichever is filled in."""
+    user = find_user_by_email("flexmeasures-admin@seita.nl")
+    user.timezone = "America/New_York"
+    asset = GenericAsset(
+        name=f"asset without sensors in {asset_timezone}",
+        generic_asset_type=setup_assets["wind-asset-1"].generic_asset_type,
+        owner=setup_assets["wind-asset-1"].owner,
+        attributes={"timezone": asset_timezone} if asset_timezone else {},
+    )
+    db.session.add(asset)
+    db.session.flush()
+
+    page = client.get(url_for("AssetCrudUI:create_sensor", id=asset.id)).text
+
+    field = re.search(r'<input[^>]*id="timezone"[^>]*>', page).group()
+    assert f'value="{asset_timezone or "America/New_York"}"' in field
+    assert '<option value="Europe/Amsterdam">' in page
+    assert "timezone: timezone," in page
