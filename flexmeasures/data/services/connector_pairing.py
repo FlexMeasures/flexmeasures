@@ -514,6 +514,24 @@ def authenticate(access_token: str | None) -> ConnectorRegistration:
     return registration
 
 
+def revoke_connectors_of_other_organisations(
+    asset: GenericAsset,
+) -> list[ConnectorRegistration]:
+    """Revoke the connectors of an asset which act for another organisation than the asset's owner, and return them.
+
+    A connector acts as a user of the organisation which registered it.
+    So when its asset moves to another organisation, whose admins would manage it from then on, they need a connector of their own.
+    """
+    left_behind = [
+        registration
+        for registration in registrations(asset.id)
+        if registration.account != asset.owner
+    ]
+    for registration in left_behind:
+        revoke(registration)
+    return left_behind
+
+
 def revoke(registration: ConnectorRegistration) -> None:
     """Invalidate every token of the connector, and deactivate its user.
 

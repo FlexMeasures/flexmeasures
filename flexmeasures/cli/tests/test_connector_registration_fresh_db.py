@@ -4,6 +4,7 @@ import re
 
 from flexmeasures.data.models.connector_registrations import ConnectorRegistration
 from flexmeasures.data.models.generic_assets import GenericAsset
+from flexmeasures.data.services import connector_pairing
 
 CODE = re.compile(r"Installation code: (FMC-[0-9A-Z-]+)")
 
@@ -61,3 +62,45 @@ def test_register_recode_and_revoke_a_connector(
     assert (
         runner.invoke(args=["delete", "connector", "--connector", slug]).exit_code != 0
     )
+
+
+def test_transferring_an_asset_removes_the_connectors_of_the_old_owner(
+    app, fresh_db, setup_accounts_fresh_db, setup_generic_asset_types_fresh_db
+):
+    """A connector acts as a user of the organisation which added it, so the new owner of its asset should not get to manage it."""
+    runner = app.test_cli_runner()
+    old, new = (setup_accounts_fresh_db[name] for name in ("Prosumer", "Supplier"))
+    asset_type = setup_generic_asset_types_fresh_db["battery"]
+    site = GenericAsset(name="Site", owner=old, generic_asset_type=asset_type)
+    home = GenericAsset(
+        name="Home", owner=old, generic_asset_type=asset_type, parent_asset=site
+    )
+    other = GenericAsset(name="Other", owner=old, generic_asset_type=asset_type)
+    fresh_db.session.add_all([site, home, other])
+    fresh_db.session.commit()
+    connectors = {}
+    for asset in (home, other):
+        connectors[asset.name], _ = connector_pairing.create_registration(
+            f"CEM of {asset.name}", asset
+        )
+    fresh_db.session.commit()
+
+    def transfer(account) -> str:
+        result = runner.invoke(
+            args=["edit", "transfer-ownership"]
+            + ["--asset", str(site.id), "--new-owner", str(account.id)]
+        )
+        assert result.exit_code == 0, result.output
+        return result.output
+
+    assert "Removed connector" not in transfer(old)
+    assert connectors["Home"].status == "awaiting_installation"
+    assert "Removed connector 'CEM of Home'" in transfer(new)
+    assert home.owner == new
+    assert connectors["Home"].status == "revoked"
+    assert connectors["Other"].status == "awaiting_installation"
+    # The new owner's own connector stays when the asset is transferred to them again.
+    own, _ = connector_pairing.create_registration("CEM of Home", home)
+    fresh_db.session.commit()
+    assert "Removed connector" not in transfer(new)
+    assert own.status == "awaiting_installation"

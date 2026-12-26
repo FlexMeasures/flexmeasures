@@ -41,6 +41,9 @@ from flexmeasures.data.services.automations import (
     run_user_problem,
     update_automation,
 )
+from flexmeasures.data.services.connector_pairing import (
+    revoke_connectors_of_other_organisations,
+)
 from flexmeasures.data.services.generic_assets import cross_account_parent_warning
 from flexmeasures.data.services.plan_quotas import get_organisations_over_plan_quotas
 from flexmeasures.data.models.time_series import TimedBelief
@@ -911,7 +914,12 @@ def resample_sensor_data(
 def transfer_ownership(asset: Asset, new_owner: Account):
     """
     Transfer the ownership of an asset and its children to an account.
+
+    Connectors which the old owner added to these assets are removed, as they act for the old owner.
+    The new owner can add their own.
     """
+
+    transferred: list[Asset] = []
 
     def transfer_ownership_recursive(asset: Asset, account: Account):
         AssetAuditLog.add_record(
@@ -924,6 +932,7 @@ def transfer_ownership(asset: Asset, new_owner: Account):
         )
 
         asset.owner = account
+        transferred.append(asset)
         for child in asset.child_assets:
             transfer_ownership_recursive(child, account)
 
@@ -932,6 +941,12 @@ def transfer_ownership(asset: Asset, new_owner: Account):
     warning = cross_account_parent_warning(asset, asset.parent_asset, new_owner.id)
     if warning:
         click.secho(warning, **MsgStyle.WARN)
+    for moved_asset in transferred:
+        for connector in revoke_connectors_of_other_organisations(moved_asset):
+            click.secho(
+                f"Removed connector '{connector.name}' of asset {moved_asset.id}, as it acts for account `{connector.account}`. The new owner can add a connector of their own.",
+                **MsgStyle.WARN,
+            )
     db.session.commit()
     click.secho(
         f"Success! Asset `{asset}` ownership was transferred to account `{new_owner}`.",
