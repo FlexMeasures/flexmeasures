@@ -640,7 +640,7 @@ def test_worker_success_is_recorded_durably(
     wrap_up = next(i for i in run.job_intents if i.kind == "forecast-wrap-up")
 
     worker = SimpleWorker([queue], connection=queue.connection)
-    worker.perform_job(queue.fetch_job(wrap_up.rq_job_id), queue)
+    worker.execute_job(queue.fetch_job(wrap_up.rq_job_id), queue)
 
     fresh_db.session.refresh(run)
     fresh_db.session.refresh(wrap_up)
@@ -671,7 +671,7 @@ def test_worker_failure_is_recorded_durably(
     # Make the wrap-up job fail by taking away one of the cycle jobs it reports on.
     queue.fetch_job(cycle.rq_job_id).delete()
     worker = SimpleWorker([queue], connection=queue.connection)
-    worker.perform_job(queue.fetch_job(wrap_up.rq_job_id), queue)
+    worker.execute_job(queue.fetch_job(wrap_up.rq_job_id), queue)
 
     fresh_db.session.refresh(run)
     fresh_db.session.refresh(wrap_up)

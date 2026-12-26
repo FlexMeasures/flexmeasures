@@ -76,7 +76,7 @@ def perform_job(app, intent):
 
     queue = app.queues["forecasting"]
     worker = SimpleWorker([queue], connection=queue.connection)
-    worker.perform_job(queue.fetch_job(intent.rq_job_id), queue)
+    worker.execute_job(queue.fetch_job(intent.rq_job_id), queue)
 
 
 def add_run(
