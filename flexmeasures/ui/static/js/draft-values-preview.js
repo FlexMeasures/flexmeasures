@@ -13,7 +13,7 @@
  */
 
 import { DRAFT_VALUES_RECORDED_EVENT, formatIsoDuration } from "./draft-values.js";
-import { extractApiErrorMessage } from "./ui-utils.js";
+import { apiErrorText } from "./ui-utils.js";
 
 // The repeat choices, as POST /sensors/<id>/data names them ("none" means saving the draft values only).
 export const REPEAT_CHOICES = ["none", "daily", "workdays", "weekends", "same-weekday"];
@@ -420,10 +420,9 @@ export async function requestJson(url, init) {
   return { ok: response.ok, status: response.status, body: body };
 }
 
-// The API's message for a refused request, as plain text (extractApiErrorMessage marks field names up in HTML).
+// The API's message for a refused request, as plain text.
 export function errorText(answer) {
-  const message = extractApiErrorMessage(answer.body, "The request failed (" + answer.status + ").");
-  return message.replace(/<\/?b>/g, "").replace(/\s+/g, " ").trim();
+  return apiErrorText(answer.body, "The request failed (" + answer.status + ").");
 }
 
 /**

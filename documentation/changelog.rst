@@ -74,6 +74,7 @@ v1.0.6 | January xx, 2027
 Bugfixes
 -----------
 * Polling a job that waits for another one (such as each device's job in a sequential schedule, or a forecast over several cycles) tells the client what it waits for, rather than failing with a server error, and the job id returned for a sequential schedule serves each device's schedule [see `PR #3074 <https://www.github.com/FlexMeasures/flexmeasures/pull/3074>`_]
+* The *New sensor* form accepts a resolution of a day or longer in the usual notation, such as ``P1D`` (which it refused, where ``PT24H`` worked), and when a new sensor or an edit to a sensor is refused, the message says which field is wrong and why, rather than ``[object Object]`` [see `PR #XXXX <https://www.github.com/FlexMeasures/flexmeasures/pull/XXXX>`_]
 
 
 v1.2.1 | December 21, 2026

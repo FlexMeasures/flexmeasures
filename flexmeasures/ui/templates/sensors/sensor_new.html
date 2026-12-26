@@ -16,11 +16,11 @@ sensor {% endblock %} {% block divs %}
       <label for="eventResolution" class="form-label">Event Resolution
 
         <i class="fa fa-info-circle ps-2" data-bs-toggle="tooltip" data-bs-placement="bottom"
-          title="Enter an ISO 8601 duration (e.g., PT1H for one hour, PT15M for 15 minutes)."
+          title="Enter an ISO 8601 duration (e.g. PT15M for 15 minutes, PT1H for one hour or P1D for one day). Use PT0M for a sensor that records instantaneous values."
           style="font-size: 16px"></i>
       </label>
       <input type="text" class="form-control" id="eventResolution" name="event_resolution"
-        placeholder="Expected resolution of the sensor's data. E.g. PT1H (which is one hour) or PT15M (15 minutes)"
+        placeholder="Expected resolution of the sensor's data. E.g. PT15M (15 minutes), PT1H (one hour) or P1D (one day)"
         required />
     </div>
     <div class="mb-3">
@@ -51,36 +51,11 @@ sensor {% endblock %} {% block divs %}
   </form>
 </div>
 
-<script type="text/javascript">
-  const apiBasePath = window.location.origin;
+<script type="module">
+  import { apiBasePath, apiErrorText, escapeHtml, isFixedDuration } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
+
   const sensorForm = document.getElementById("sensorForm");
   const alertBox = document.getElementById("alertbox");
-
-  function validateEventResolution(eventResolution) {
-    // Regular expression to match duration format (PT[H|M|S])
-    const regex = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/;
-
-    if (!regex.test(eventResolution)) {
-      return false;
-    }
-
-    const matches = regex.exec(eventResolution);
-
-    // At least one of H, M, or S must be present.
-    if (!matches[1] && !matches[2] && !matches[3]) {
-      return false;
-    }
-
-    let hours = parseInt(matches[1]) || 0;
-    let minutes = parseInt(matches[2]) || 0;
-    let seconds = parseInt(matches[3]) || 0;
-
-    if (hours > 24) {
-      return false;
-    }
-
-    return true;
-  }
 
   // When "Enter" is pressed create sensor
   document.addEventListener("keydown", function (event) {
@@ -101,9 +76,9 @@ sensor {% endblock %} {% block divs %}
       return;
     }
 
-    if (!validateEventResolution(eventResolution)) {
+    if (!isFixedDuration(eventResolution)) {
       showToast(
-        `Invalid event resolution format "${eventResolution}". Please use ISO 8601 duration format (PT[H|M|S]).`,
+        `Invalid event resolution "${escapeHtml(eventResolution)}". Please use an ISO 8601 duration in weeks, days, hours and/or minutes, such as PT15M, PT1H or P1D.`,
         "error"
       );
       return;
@@ -133,20 +108,13 @@ sensor {% endblock %} {% block divs %}
       // set name field to empty string, ready to enter a new one
       document.getElementById("name").value = "";
     } else {
-      const errorData = await response.json();
-      let errorMessage = response.statusText; // Default to statusText
-
-      const messageUnitError = errorData?.message?.json?.unit?.[0];
-      if (messageUnitError) {
-        errorMessage = messageUnitError;
-      } else if (errorData?.message) {
-        errorMessage = errorData.message;
-      } else if (errorData?.error) {
-        errorMessage = errorData.error;
-      }
-      showToast("Error: " + errorMessage, "error");
+      const errorData = await response.json().catch(() => null); // not every error answer is JSON
+      showToast("Error: " + escapeHtml(apiErrorText(errorData, response.statusText)), "error");
     }
   }
+
+  // The Create button calls this from its onclick attribute, which only sees globals.
+  window.createSensor = createSensor;
 </script>
 
 {% endblock %}
