@@ -2057,7 +2057,7 @@ class MetaStorageScheduler(Scheduler):
             return getattr(np, f"f{how}").reduce(steps, axis=1)
 
         slots_per_hour = timedelta(hours=1) / resolution
-        bounds, bounds_after = typical_bounds(device_constraints, clock)
+        bounds, bounds_after, modes_after = typical_bounds(device_constraints, clock)
         stocks = {}
         changeable = {}
         for stock_key, devices in self.stock_groups.items():
@@ -2150,6 +2150,7 @@ class MetaStorageScheduler(Scheduler):
                 ],
                 coupling_groups=self.coupling_groups,
                 balance_groups=self.balance_groups,
+                modes=modes_after,
             )
         )
         if values is None:
@@ -5786,7 +5787,7 @@ class StorageScheduler(MetaStorageScheduler):
 
         In those later slots, a power costs what the connection's commitments and those on the device's groups make of it, with the other devices at their plans;
         a hard site capacity limits it, and soft stock limits count at their breach price from where they are crossed.
-        Storage losses count too. The stock left at the end of the horizon is worth nothing, as in the plan.
+        Storage losses count too, and the stock left at the end of the horizon is worth what it is in the plan (see :meth:`_value_stocks_at_end`).
 
         No setpoint saves the device more than it costs at the connection where nothing deviates, so that the plan stays its best choice there.
 

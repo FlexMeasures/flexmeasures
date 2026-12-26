@@ -3,7 +3,8 @@
 A schedule that gives no value to the energy left at the end of its horizon sells or uses it all before then.
 Here, we estimate that value from a typical period after the horizon:
 the last day of the schedule, at known prices or else those of the last day of known prices, :data:`NUMBER_OF_DAYS` times over.
-We plan that period for the whole site at once, as a linear problem without operation modes, from a number of fill levels.
+We plan that period for the whole site at once, as a linear problem, from a number of fill levels.
+Devices can split their time between their operation modes there, each at its own efficiency, but the minimum power of a mode does not count.
 At each fill level, the shadow price of a stock is what one more unit of it at the end of the schedule would save after the horizon.
 All stocks are filled alike, so devices that could serve the same demand share its value, rather than each of them counting it in full.
 
@@ -27,6 +28,7 @@ from flexmeasures.data.models.planning import (
 )
 from flexmeasures.data.models.planning.scheduling_problem import (
     DeviceBounds,
+    PowerBand,
     device_bounds,
     loss_coefficient_arrays,
 )
@@ -59,6 +61,19 @@ class TypicalStock:
 
 
 @dataclass
+class TypicalMode:
+    """An operation mode of a device whose modes convert at efficiencies of their own (one value per time step each).
+
+    The powers are the most that the mode can consume and produce, both zero or positive.
+    """
+
+    consumption: np.ndarray
+    production: np.ndarray
+    up_efficiency: np.ndarray
+    down_efficiency: np.ndarray
+
+
+@dataclass
 class TypicalDeviation:
     """The deviation of the summed power of a set of devices from a quantity, with a price per time step for each direction (per MW)."""
 
@@ -85,6 +100,8 @@ class TypicalPeriod:
     )
     coupling_groups: dict[str, list[tuple[int, float]]] = field(default_factory=dict)
     balance_groups: dict[str, list[int]] = field(default_factory=dict)
+    #: The operation modes of each device whose modes convert at efficiencies of their own, which then count instead of the device's.
+    modes: dict[int, list[TypicalMode]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -294,6 +311,47 @@ def value_stocks(  # noqa: C901
     def power(devices: list[int], t: int) -> list[tuple[int, float]]:
         return [term for d in devices for term in ((up[d, t], 1.0), (down[d, t], -1.0))]
 
+    # The same per operation mode, for devices whose modes convert at efficiencies of their own.
+    mode_flows = {}
+    for d, modes in period.modes.items():
+        for t in range(n_steps):
+            flows = []
+            for total, limits, efficiencies in (
+                (
+                    up[d, t],
+                    [m.consumption[t] for m in modes],
+                    [m.up_efficiency[t] for m in modes],
+                ),
+                (
+                    down[d, t],
+                    [m.production[t] for m in modes],
+                    [
+                        -1 / m.down_efficiency[t] if m.production[t] > 0 else 0
+                        for m in modes
+                    ],
+                ),
+            ):
+                parts = [
+                    (columns.add(0, limit), limit, efficiency)
+                    for limit, efficiency in zip(limits, efficiencies)
+                    if limit > 0
+                ]
+                rows.add([(total, -1.0)] + [(part, 1.0) for part, *_ in parts], 0, 0)
+                if parts:
+                    # Together, the modes fill at most the whole step.
+                    rows.add([(part, 1 / limit) for part, limit, _ in parts], -inf, 1)
+                flows += [(part, efficiency) for part, _, efficiency in parts]
+            mode_flows[d, t] = flows
+
+    def stock_changes(d: int, t: int) -> list[tuple[int, float]]:
+        """How much of the device's flows ends up in its stock."""
+        if d in period.modes:
+            return mode_flows[d, t]
+        return [
+            (up[d, t], b.derivative_up_efficiency[d, t]),
+            (down[d, t], -1 / b.derivative_down_efficiency[d, t]),
+        ]
+
     first_rows = {}
     for key, stock in period.stocks.items():
         previous = None
@@ -305,8 +363,9 @@ def value_stocks(  # noqa: C901
             change = 0.0
             for d in stock.devices:
                 factor = gain[stock.devices[0], t] * period.step
-                terms.append((up[d, t], -factor * b.derivative_up_efficiency[d, t]))
-                terms.append((down[d, t], factor / b.derivative_down_efficiency[d, t]))
+                terms += [
+                    (column, -factor * rate) for column, rate in stock_changes(d, t)
+                ]
                 change += factor * b.stock_delta[d, t]
             row = rows.add(terms, change, change)
             if previous is None:
@@ -424,20 +483,24 @@ def reachable_levels(
 
 def typical_bounds(
     device_constraints: list[pd.DataFrame], clock: TypicalClock
-) -> tuple[DeviceBounds, DeviceBounds]:
-    """The devices' bounds during the schedule, and those after it.
+) -> tuple[DeviceBounds, DeviceBounds, dict[int, list[TypicalMode]]]:
+    """The devices' bounds during the schedule, those after it, and the operation modes after it of devices whose modes convert at efficiencies of their own.
 
     Operation modes only narrow down the lowest and highest power:
     whether a device can run at a power in between does not matter much for the value of its stock.
+    Where modes convert at efficiencies of their own, the bounds during the schedule get the efficiency at which full power moves the stock the fastest.
     """
     during = device_bounds(device_constraints)
     during.stock_delta = np.nan_to_num(during.stock_delta)
+    modes: dict[int, list[TypicalMode]] = {}
     for d, constraints in enumerate(device_constraints):
         bands = constraints.attrs.get("operation_modes")
         if bands:
             lows, highs = zip(*(band[:2] for band in bands))
             during.derivative_min[d] = np.maximum(during.derivative_min[d], min(lows))
             during.derivative_max[d] = np.minimum(during.derivative_max[d], max(highs))
+            if any(band.has_own_efficiency for band in bands):
+                modes[d] = _modes_with_efficiencies(d, bands, during, clock)
     after = DeviceBounds(
         **{
             f.name: np.array(
@@ -448,7 +511,46 @@ def typical_bounds(
     )
     # A stock that loses everything still needs a positive efficiency for its losses to be computed.
     after.efficiency = np.maximum(after.efficiency**clock.slots_per_step, 1e-9)
-    return during, after
+    return during, after, modes
+
+
+def _modes_with_efficiencies(
+    d: int, bands: list[PowerBand], during: DeviceBounds, clock: TypicalClock
+) -> list[TypicalMode]:
+    """The operation modes of device ``d`` after the schedule, at the power that its capacity leaves them.
+
+    Also sets the device's efficiencies in the given bounds to those at which it moves its stock the fastest, relative to its full power.
+    """
+    most_in, most_out = during.derivative_max[d], -during.derivative_min[d]
+    modes = []
+    fastest_in, fastest_out = np.zeros_like(most_in), np.zeros_like(most_out)
+    for band in bands:
+        # A mode that needs more power than the device's capacity allows cannot run.
+        consumption = np.where(band.min <= most_in, np.minimum(band.max, most_in), 0)
+        production = np.where(-band.max <= most_out, np.minimum(-band.min, most_out), 0)
+        consumption, production = np.maximum(consumption, 0), np.maximum(production, 0)
+        up, down = np.asarray(band.up_efficiency), np.asarray(band.down_efficiency)
+        fastest_in = np.maximum(fastest_in, consumption * up)
+        lost = np.divide(
+            production, down, out=np.zeros_like(production), where=production > 0
+        )
+        fastest_out = np.maximum(fastest_out, lost)
+        modes.append(
+            TypicalMode(
+                *(
+                    clock.repeat_last_day(values)
+                    for values in (consumption, production, up, down)
+                )
+            )
+        )
+    can_consume, can_produce = most_in > 0, fastest_out > 0
+    during.derivative_up_efficiency[d][can_consume] = (
+        fastest_in[can_consume] / most_in[can_consume]
+    )
+    during.derivative_down_efficiency[d][can_produce] = (
+        most_out[can_produce] / fastest_out[can_produce]
+    )
+    return modes
 
 
 def stock_value_commitments(

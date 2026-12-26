@@ -406,3 +406,56 @@ def test_a_stock_that_cannot_change_gets_no_value(app, db):
     )
     scheduler = _scheduler([car], {"consumption-price": "100 EUR/MWh"})
     assert _values(scheduler) == {}
+
+
+def _heat_buffer(sensor: Sensor, modes: list[tuple[float, float]], **extra) -> dict:
+    """A buffer of 40 kWh of heat, a quarter full, which 2 kW of heat is drawn from, with a heat pump that has the given modes: each a power (kW) and an efficiency."""
+    return {
+        "sensor": sensor.id,
+        "soc-at-start": "10 kWh",
+        "soc-min": "0 kWh",
+        "soc-max": "40 kWh",
+        "consumption-capacity": "5 kW",
+        "production-capacity": "0 kW",
+        "power-capacity": "5 kW",
+        "soc-usage": ["2 kW"],
+        "operation-modes": [{"consumption-range": ["0 kW", "0 kW"]}]
+        + [
+            {
+                "consumption-range": [f"{power} kW", f"{power} kW"],
+                "charging-efficiency": f"{100 * efficiency} %",
+            }
+            for power, efficiency in modes
+        ],
+        **extra,
+    }
+
+
+def test_heat_is_worth_what_the_mode_that_makes_it_uses(app, db):
+    """A heat pump that states its efficiency on its operation mode only values its heat at the electricity it saves, as if the device stated it."""
+    prices = {"consumption-price": "200 EUR/MWh", "production-price": "0 EUR/MWh"}
+    sensor = _sensor(db, "heat pump valued by its mode")
+    by_mode = _values(_scheduler([_heat_buffer(sensor, [(1.2, 3.5)])], prices))
+    by_device = _heat_buffer(sensor, [(1.2, 3.5)])
+    del by_device["operation-modes"][1]["charging-efficiency"]
+    by_device["charging-efficiency"] = "350 %"
+    by_device = _values(_scheduler([by_device], prices))
+    ((d, pieces),) = by_mode.items()
+    assert max(value for _, value in pieces) == pytest.approx(
+        200 / 3.5 * (1 - DISCOUNT)
+    )
+    np.testing.assert_allclose(pieces, by_device[d])
+
+
+def test_backup_heater_counts_only_where_the_compressor_falls_short(app, db):
+    """A backup heater makes heat expensive after the schedule only if the compressor alone cannot keep up with the use of heat."""
+    prices = {"consumption-price": "200 EUR/MWh", "production-price": "0 EUR/MWh"}
+    sensor = _sensor(db, "heat pump with a backup heater")
+    modes = [(1.2, 3.5), (4.2, 7.2 / 4.2)]
+    # The compressor makes 4.2 kW of heat, and the backup heater adds 3 kW, for as much electricity.
+    for usage, worth in ((2, 200 / 3.5), (5, 200)):
+        buffer = _heat_buffer(sensor, modes, **{"soc-usage": [f"{usage} kW"]})
+        ((_, pieces),) = _values(_scheduler([buffer], prices)).items()
+        assert max(value for _, value in pieces) == pytest.approx(
+            worth * (1 - DISCOUNT)
+        )
