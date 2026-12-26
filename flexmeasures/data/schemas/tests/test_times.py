@@ -98,7 +98,7 @@ def test_duration_field_invalid(duration_input, error_msg):
         ("P1W", NominalDuration(days=7)),
         ("P1M", NominalDuration(months=1)),
         ("P1Y", NominalDuration(months=12)),
-        ("P1M1D", NominalDuration(months=1, days=1)),
+        ("P3M", NominalDuration(months=3)),
     ],
 )
 def test_resolution_field_positive(resolution_input, exp_deserialization):
@@ -116,7 +116,6 @@ def test_resolution_field_positive(resolution_input, exp_deserialization):
         "-PT15M",
         "-P1D",
         "-P1M",
-        "-P1M1D",
     ],
 )
 def test_resolution_field_not_positive(resolution_input):
@@ -138,7 +137,9 @@ def test_event_resolution_field_writes_what_it_read(text):
     assert field._serialize(field.deserialize(text), None, None) == text
 
 
-@pytest.mark.parametrize("text", ["P1DT12H", "P1MT1H", "P0.5D", "P1.5M"])
+@pytest.mark.parametrize(
+    "text", ["P1DT12H", "P1MT1H", "P0.5D", "P1.5M", "P2M", "P6M", "P1M1D", "P1Y6M"]
+)
 def test_event_resolution_field_refuses_what_sensors_cannot_have(text):
     with pytest.raises(DurationValidationError, match="only supports a resolution"):
         EventResolutionField().deserialize(text)

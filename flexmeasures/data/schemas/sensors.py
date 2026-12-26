@@ -1185,14 +1185,23 @@ class SensorDataFileSchema(SensorDataFileDescriptionSchema):
 def follow_the_calendar(
     event_starts: pd.DatetimeIndex, resolution: timedelta | NominalDuration
 ) -> bool:
-    """Whether each event starts where the one before it ends, given a resolution with calendar units.
+    """Whether most events start where the one before them ends, given a resolution with calendar units.
 
     Such events are not evenly spaced in time, so we cannot infer their resolution from the time between them.
+    Gaps are fine as long as each event starts with a period of the calendar.
     """
     if not isinstance(resolution, NominalDuration):
         return False
     starts = pd.DatetimeIndex(event_starts).unique().sort_values()
-    return bool((starts[:-1] + resolution == starts[1:]).all())
+    follows_up = starts[:-1] + resolution == starts[1:]
+    if follows_up.all():
+        return True
+    if not resolution.months or follows_up.mean() <= 0.5:
+        return False
+    return all(
+        start == floor_to_event_start(start, resolution, str(starts.tz))
+        for start in starts
+    )
 
 
 def describe_file_error(error: Exception) -> str:

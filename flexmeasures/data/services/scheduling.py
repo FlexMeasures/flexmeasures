@@ -365,6 +365,25 @@ def _fail_deferred_job(job: Job, reason: str) -> None:
     )
 
 
+def _refuse_to_schedule_per_month(
+    asset_or_sensor: Asset | Sensor, flex_model: dict | list[dict] | None
+):
+    """Refuse to save a schedule on a sensor that records per calendar month or year.
+
+    A schedule usually covers a few days, whose average would be recorded as that of the whole month.
+    """
+    device_models = flex_model if isinstance(flex_model, list) else [flex_model or {}]
+    for sensor in [asset_or_sensor, *(model.get("sensor") for model in device_models)]:
+        if (
+            isinstance(sensor, Sensor)
+            and isinstance(sensor.event_resolution, tb.NominalDuration)
+            and sensor.event_resolution.months
+        ):
+            raise ValueError(
+                f"Scheduling is not supported for sensors that record values per calendar month or year, such as sensor {sensor.id} with a resolution of {sensor.event_resolution}."
+            )
+
+
 @job_cache("scheduling")
 def create_scheduling_job(
     asset_or_sensor: Asset | Sensor | None = None,
@@ -431,6 +450,7 @@ def create_scheduling_job(
     scheduler_kwargs["flex_context"] = scheduler.flex_context
     scheduler_kwargs["flex_model"] = scheduler.flex_model
     scheduler.deserialize_config()
+    _refuse_to_schedule_per_month(asset_or_sensor, scheduler.flex_model)
 
     # Set consumption_is_positive on output sensors now (at trigger time) so that any
     # attribute conflict raises an error immediately, before the job is enqueued.

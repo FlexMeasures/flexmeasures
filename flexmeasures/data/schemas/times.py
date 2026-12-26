@@ -116,6 +116,14 @@ class EventResolutionField(DurationField):
             raise DurationValidationError(
                 f"FlexMeasures only supports a resolution in either calendar units (such as P1D) or time (such as PT36H), got: {value}."
             )
+        if isinstance(resolution, NominalDuration) and resolution.months:
+            # Other periods cannot be resampled: there is no telling with which month (or day) they start
+            if resolution.days or (
+                resolution.months not in (1, 3) and resolution.months % 12
+            ):
+                raise DurationValidationError(
+                    f"FlexMeasures only supports a resolution of P1M, P3M or a whole number of years for periods longer than a number of days, got: {value}."
+                )
         if self.allow_zero and resolution < timedelta(0):
             raise DurationValidationError(
                 f"FlexMeasures does not support a negative resolution, got: {value}."
