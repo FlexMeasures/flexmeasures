@@ -4791,11 +4791,16 @@ class StorageScheduler(MetaStorageScheduler):
             # Just inside an end means a few times the tolerance in (past a jump that a breach within the tolerance moves by as much),
             # or a millionth of the segment, past a jump that rounding errors in large costs (such as the sentinel slope of a hard capacity) move by as much.
             # A segment shorter than four such insets is not checked.
+            # Where another range's best power costs the same (curtailing a PV panel by as much as a charger would take, say), the one nearest the plan can change along the segment,
+            # but the segment is right as long as its own range's best power is still among the best.
             inset = np.maximum(4 * tolerance, 1e-6 * widths)
             checks = [(lefts + 0.5 * widths, chosen, mid_powers)]
             for at in (lefts + inset, rights - inset):
-                costs, ties, powers_at, breaches, errors = options_many(at)
-                checks.append((at, best_keys(costs, ties, breaches, errors), powers_at))
+                costs, _, powers_at, breaches, errors = options_many(at)
+                # Among ranges whose costs tie, this takes the segment's own.
+                others = np.arange(len(keys)) != chosen[:, None]
+                best = best_keys(costs, others.astype(float), breaches, errors)
+                checks.append((at, best, powers_at))
             for at, best, powers_at in checks:
                 line = (
                     first_powers + (last_powers - first_powers) * (at - lefts) / widths
