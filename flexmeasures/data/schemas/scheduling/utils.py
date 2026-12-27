@@ -5,13 +5,14 @@ from datetime import datetime, timedelta
 import pandas as pd
 
 from flexmeasures.data.models.time_series import Sensor
+from flexmeasures.utils.time_utils import floor_to_resolution
 
 SOC_TIMED_EVENT_FIELDS = ("soc-targets", "soc-minima", "soc-maxima")
 
 
 def is_on_schedule_tick(dt: datetime, resolution: timedelta) -> bool:
     timestamp = pd.Timestamp(dt)
-    return timestamp == timestamp.floor(resolution)
+    return timestamp == floor_to_resolution(timestamp, resolution)
 
 
 def get_soc_constraint_resolution(

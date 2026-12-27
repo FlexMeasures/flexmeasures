@@ -427,6 +427,12 @@ def _aggregate_events(
     return BeliefsDataFrame(df, sensor=bdf.sensor, event_resolution=resolution)
 
 
+#: The types of source that posted sensor data may be recorded under.
+#: Types that FlexMeasures records its own computations under, such as scheduler and reporter, are left out,
+#: so that posted data cannot pass for a schedule or report made by FlexMeasures itself.
+POSTABLE_SOURCE_TYPES = ("user", "forecaster")
+
+
 class PostSensorDataSchema(SensorDataDescriptionSchema):
     """
     This schema includes data (values) and still describes it.
@@ -466,6 +472,24 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
         ),
         metadata=dict(
             description="Obsolete message type from [<abbr title='Universal Smart Energy Framework'>USEF</abbr>](https://www.usef.energy/).",
+        ),
+    )
+    source_type = fields.Str(
+        data_key="source-type",
+        required=False,
+        load_default="user",
+        validate=OneOf(
+            POSTABLE_SOURCE_TYPES,
+            error="Sensor data can be posted under these source types only: {choices}.",
+        ),
+        metadata=dict(
+            description=(
+                "The type of data source to record the values under, such as `forecaster` for forecasts. "
+                "Either way, the data source is the posting user's own, so the data stays traceable to who posted it; "
+                "each type is a separate data source of that user, which a GET request can filter on with its own `source-type`. "
+                f"Accepted types: {', '.join(POSTABLE_SOURCE_TYPES)}. Defaults to `user`."
+            ),
+            example="forecaster",
         ),
     )
     repeat = fields.Str(
@@ -826,7 +850,10 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
         self, s: pd.Series, sensor_data: dict, event_resolution: timedelta
     ) -> BeliefsDataFrame:
         """Turn values indexed by event start into beliefs of the posting user, timed as the sensor data says."""
-        source = get_or_create_source(self.source_user or current_user)
+        source = get_or_create_source(
+            self.source_user or current_user,
+            source_type=sensor_data.get("source_type", "user"),
+        )
 
         # Work out what the recording time should be
         belief_timing = {}
@@ -896,6 +923,9 @@ class PostSensorDataRequestSchema(PostSensorDataSchema):
             sensor_data["prior"] = datetime_isoformat(server_now())
         if "type" in data:
             sensor_data["type"] = data["type"]
+        if data.get("source_type", "user") != "user":
+            # Only another type than the default is passed on, so the default leaves the payload of an ingestion job as it was.
+            sensor_data["source-type"] = data["source_type"]
         if "repeat" in data:
             sensor_data["repeat"] = data["repeat"]
             sensor_data["until"] = data["until"].isoformat()

@@ -167,6 +167,16 @@ def test_user_role_editor_shows_role_descriptions(client, as_admin):
     assert option_positions == sorted(option_positions)
 
 
+def test_user_page_shows_no_time_for_a_user_who_never_logged_in(db, client, as_admin):
+    """Regression test: hovering over "never" showed the current time."""
+    user = find_user_by_email("test_prosumer_user_2@seita.nl")
+    user.last_login_at = None
+    user.last_seen_at = None
+    db.session.commit()
+    html = client.get(url_for("UserCrudUI:get", id=user.id)).get_data(as_text=True)
+    assert len(re.findall(r'<td title="">\s*never\s*</td>', html)) == 2
+
+
 def test_user_page_breadcrumb(client, as_admin, setup_accounts):
     """User page should show account name and username in a breadcrumb."""
     user2 = find_user_by_email("test_prosumer_user_2@seita.nl")

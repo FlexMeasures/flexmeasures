@@ -160,6 +160,20 @@ def test_startup_warns_about_allow_http_off_loopback(app, mocker):
         app.config["FLEXMEASURES_CONNECTORS"] = []
 
 
+def test_a_connector_can_name_the_asset_whose_devices_it_pairs():
+    entry = {"name": "x", "admin_url": "https://a/admin"}
+    assert normalize_connectors([entry])[0].asset_id is None
+    assert normalize_connectors([{**entry, "asset": 42}])[0].asset_id == 42
+
+
+@pytest.mark.parametrize("asset", ["42", 0, -1, True, 4.2, {"asset": 42}])
+def test_the_asset_of_a_connector_must_be_an_id(asset):
+    with pytest.raises(ValueError, match="'asset' must be the ID of an asset"):
+        normalize_connectors(
+            [{"name": "x", "admin_url": "https://a/admin", "asset": asset}]
+        )
+
+
 def test_slugify():
     assert slugify("S2 Connect lab") == "s2-connect-lab"
     assert slugify("--Ocpp__2.0.1--") == "ocpp-2-0-1"
@@ -176,6 +190,9 @@ def test_parse_timestamp():
     assert parse_timestamp("2026-10-17T08:00:00").tzinfo is timezone.utc
     assert parse_timestamp("yesterday") is None
     assert parse_timestamp(None) is None
+    # What some daemons write for "never", and what no page can show in another timezone
+    assert parse_timestamp("0001-01-01T00:00:00Z") is None
+    assert parse_timestamp("9999-12-31T23:59:59Z") is None
 
 
 def test_qr_svg_becomes_an_image_uri_and_never_markup():
@@ -307,9 +324,9 @@ def test_pairing_code_is_created_once_per_interval(fake_connector_admin):
     assert "qr_svg" not in pairing, "the daemon's markup is not passed on"
     assert pairing["expires_at"] > datetime.now(timezone.utc)
     assert fake_connector_admin.requests[-1].method == "POST"
-    with pytest.raises(ConnectorRateLimited, match="try again in 5 seconds") as info:
+    with pytest.raises(ConnectorRateLimited, match="try again in 4 seconds") as info:
         client.create_pairing_code()
-    assert info.value.retry_after == 5
+    assert info.value.retry_after == 4
     assert info.value.status_code == 429
     assert fake_connector_admin.codes_issued == ["flexmeasures-A7k2Q0"]
 
@@ -322,9 +339,9 @@ def test_pairing_code_without_qr_or_with_something_else(
         status_code=201,
         json={
             "code": "flexmeasures-X",
-            "expires_at": "2026-10-17T09:00:00Z",
+            "expires-at": "2026-10-17T09:00:00Z",
             "ttl": 300,
-            "qr_svg": None,
+            "qr-svg": None,
         },
     )
     client = ConnectorAdminClient(make_config(fake_connector_admin))
@@ -334,8 +351,8 @@ def test_pairing_code_without_qr_or_with_something_else(
         status_code=201,
         json={
             "code": "flexmeasures-X",
-            "expires_at": "2026-10-17T09:00:00Z",
-            "qr_svg": "<div>no svg</div>",
+            "expires-at": "2026-10-17T09:00:00Z",
+            "qr-svg": "<div>no svg</div>",
         },
     )
     assert client.create_pairing_code()["qr_src"] is None
@@ -360,7 +377,7 @@ def test_unpair_sends_delete_and_knows_unknown_devices(fake_connector_admin):
 
 
 def test_unpair_quotes_the_node_id(fake_connector_admin):
-    fake_connector_admin.devices[0]["node_id"] = "rm/odd id"
+    fake_connector_admin.devices[0]["node-id"] = "rm/odd id"
     client = ConnectorAdminClient(make_config(fake_connector_admin))
     client.unpair("rm/odd id")
     assert (
@@ -401,7 +418,7 @@ def test_pair_candidate_posts_the_code_and_maps_refusals(fake_connector_admin):
     client = ConnectorAdminClient(make_config(fake_connector_admin))
     with pytest.raises(ConnectorInvalidPairingCode, match="refused this pairing code"):
         client.pair_candidate(CANDIDATE, "wrong")
-    assert fake_connector_admin.requests[-1].json() == {"pairing_code": "wrong"}
+    assert fake_connector_admin.requests[-1].json() == {"pairing-code": "wrong"}
     assert fake_connector_admin.paired_candidates == []
     assert client.pair_candidate(CANDIDATE, "rm-7Hk3Pz") is None
     assert fake_connector_admin.paired_candidates == [(CANDIDATE, "rm-7Hk3Pz")]

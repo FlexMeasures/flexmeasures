@@ -255,6 +255,52 @@ def test_upload_sensor_data_with_prior(
 
 
 @pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+@pytest.mark.parametrize(
+    "written_in", ["UTC", "local time with UTC offset", "local time"]
+)
+def test_upload_sensor_data_through_repeated_hour(
+    client,
+    setup_api_fresh_test_data,
+    requesting_user,
+    db,
+    written_in: str,
+):
+    """A file covering the night the clocks go back can be uploaded to a sensor in a region's timezone."""
+    sensor = setup_api_fresh_test_data["some gas sensor"]
+    sensor.timezone = "Europe/Amsterdam"
+    db.session.commit()
+    event_starts = pd.date_range("2026-10-24T23:00Z", "2026-10-25T03:00Z", freq="10min")
+    # The file's times are a few seconds off, so they are floored
+    written_starts = event_starts + pd.Timedelta(seconds=5)
+    if written_in != "UTC":
+        written_starts = written_starts.tz_convert(sensor.timezone)
+    if written_in == "local time":
+        written_starts = written_starts.tz_localize(None)
+    rows = [
+        f"{written_start.isoformat()},{i}"
+        for i, written_start in enumerate(written_starts)
+    ]
+    csv_content = "\n".join(["event_start,event_value", *rows])
+
+    response = client.post(
+        url_for("SensorAPI:upload_data", id=sensor.id),
+        data={
+            "uploaded-files": (io.BytesIO(csv_content.encode("utf-8")), "test.csv"),
+            "prior": "2026-10-24T12:00:00+02:00",
+        },
+        content_type="multipart/form-data",
+    )
+    assert response.status_code == 200, response.json
+
+    bdf = sensor.search_beliefs(
+        event_starts_after=event_starts[0],
+        event_ends_before=event_starts[-1] + sensor.event_resolution,
+    )
+    assert list(bdf.event_starts) == list(event_starts)
+    assert bdf["event_value"].tolist() == list(range(len(event_starts)))
+
+
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
 def test_upload_sensor_data_refuses_replacement(
     client,
     setup_api_fresh_test_data,
@@ -294,3 +340,120 @@ def test_post_sensor_data_refuses_an_unknown_cell_method(
     response = client.post(url_for("SensorAPI:post_data", id=sensor.id), json=post_data)
     assert response.status_code == 422
     assert "cell-method" in str(response.json)
+
+
+POSTED_START = "2021-06-07T00:00:00+02:00"
+
+
+def _posted_beliefs(db, sensor) -> list[TimedBelief]:
+    """The beliefs on the sensor from the start of the posted data on, leaving out those set up for other tests."""
+    return db.session.scalars(
+        select(TimedBelief).filter(
+            TimedBelief.sensor_id == sensor.id,
+            TimedBelief.event_start >= pd.Timestamp(POSTED_START),
+        )
+    ).all()
+
+
+def _post_gas_data(client, sensor, start: str, **fields):
+    """Post an hour of gas data, starting at the given start, with the given extra fields."""
+    post_data = make_sensor_data_request_for_gas_sensor(num_values=6, unit="m³/h")
+    post_data.update(start=start, **fields)
+    return client.post(url_for("SensorAPI:post_data", id=sensor.id), json=post_data)
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_supplier_user_4@seita.nl"], indirect=True
+)
+def test_post_sensor_data_records_under_the_users_source_by_default(
+    client, setup_api_fresh_test_data, requesting_user, db
+):
+    """Without a source-type, posted data is recorded under the posting user's source of type user."""
+    sensor = setup_api_fresh_test_data["some gas sensor"]
+    response = _post_gas_data(client, sensor, POSTED_START)
+    assert response.status_code == 200, response.json
+
+    sources = {belief.source for belief in _posted_beliefs(db, sensor)}
+    assert [(s.type, s.user_id) for s in sources] == [("user", requesting_user.id)]
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_supplier_user_4@seita.nl"], indirect=True
+)
+def test_post_sensor_data_as_forecaster(
+    client, setup_api_fresh_test_data, requesting_user, db
+):
+    """Data posted with source-type forecaster is recorded under a forecaster source of the posting user, which a second post reuses."""
+    sensor = setup_api_fresh_test_data["some gas sensor"]
+    for start in (POSTED_START, "2021-06-07T01:00:00+02:00"):
+        response = _post_gas_data(
+            client, sensor, start, **{"source-type": "forecaster"}
+        )
+        assert response.status_code == 200, response.json
+
+    beliefs = _posted_beliefs(db, sensor)
+    assert len(beliefs) == 12
+    sources = {belief.source for belief in beliefs}
+    assert len(sources) == 1, "the second post should reuse the source of the first"
+    source = sources.pop()
+    assert source.type == "forecaster"
+    assert source.user_id == requesting_user.id
+    assert source.account_id == requesting_user.account_id
+    # It is another source than the one the same user posts under by default.
+    user_source = db.session.scalars(
+        select(Source).filter_by(user_id=requesting_user.id, type="user")
+    ).one_or_none()
+    assert user_source is None or user_source.id != source.id
+
+
+@pytest.mark.parametrize("source_type", ["scheduler", "reporter", "gateway", ""])
+@pytest.mark.parametrize(
+    "requesting_user", ["test_supplier_user_4@seita.nl"], indirect=True
+)
+def test_post_sensor_data_refuses_other_source_types(
+    client, setup_api_fresh_test_data, requesting_user, source_type, db
+):
+    """Posted data cannot be recorded under a type of source that FlexMeasures records its own computations under, among others."""
+    sensor = setup_api_fresh_test_data["some gas sensor"]
+    response = _post_gas_data(
+        client, sensor, POSTED_START, **{"source-type": source_type}
+    )
+    assert response.status_code == 422, response.json
+    message = response.json["message"]["combined_sensor_data_description"][
+        "source-type"
+    ]
+    assert message == [
+        "Sensor data can be posted under these source types only: user, forecaster."
+    ]
+    assert _posted_beliefs(db, sensor) == []
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_supplier_user_4@seita.nl"], indirect=True
+)
+def test_get_sensor_data_tells_apart_what_a_user_posted_per_source_type(
+    client, setup_api_fresh_test_data, requesting_user
+):
+    """A GET filtering on source-type returns what the same user posted under that type only."""
+    sensor = setup_api_fresh_test_data["some gas sensor"]
+    measured = make_sensor_data_request_for_gas_sensor(num_values=6, unit="m³/h")
+    measured.update(start=POSTED_START, values=[1.0] * 6)
+    forecast = dict(measured, values=[2.0] * 6, **{"source-type": "forecaster"})
+    for post_data in (measured, forecast):
+        response = client.post(
+            url_for("SensorAPI:post_data", id=sensor.id), json=post_data
+        )
+        assert response.status_code == 200, response.json
+
+    for source_type, expected_value in (("user", 1.0), ("forecaster", 2.0)):
+        response = client.get(
+            url_for("SensorAPI:get_data", id=sensor.id),
+            query_string={
+                "start": POSTED_START,
+                "duration": "PT1H",
+                "unit": "m³/h",
+                "source-type": source_type,
+            },
+        )
+        assert response.status_code == 200, response.json
+        assert response.json["values"] == [expected_value] * 6
