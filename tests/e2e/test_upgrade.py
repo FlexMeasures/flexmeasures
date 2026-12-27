@@ -352,6 +352,20 @@ def test_upgrade_keeps_a_used_host_working(host):  # noqa: C901
     assert report(costs_after_upgrade) == pytest.approx(before["costs"])
     assert sources(costs_after_upgrade) == source
 
+    # The owner can now record forecasts too, under a data source of their own next to the one of the prices posted before the upgrade.
+    forecasts = add_sensor("our own price forecasts", "EUR/kWh")
+    call(
+        "POST",
+        f"/sensors/{forecasts}/data",
+        {
+            **window,
+            "values": PRICES,
+            "unit": "EUR/kWh",
+            "source-type": "forecaster",
+        },
+    )
+    wait_for_values("the forecasts can be read back", forecasts, "EUR/kWh")
+
     # Expensive hours have moved, and the new version schedules the battery around them.
     # The server would answer a repeated request with the job it already did, so ask for a new one.
     call(
