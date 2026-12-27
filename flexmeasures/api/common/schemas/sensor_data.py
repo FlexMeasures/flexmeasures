@@ -46,6 +46,7 @@ from flexmeasures.utils.recurrence import (
 from flexmeasures.utils.time_utils import (
     decide_resolution,
     duration_isoformat,
+    floor_to_resolution,
     server_now,
 )
 from flexmeasures.data.schemas.attributes import get_cell_method
@@ -418,7 +419,9 @@ def _aggregate_events(
     df = pd.DataFrame(bdf.reset_index().to_dict(orient="list")).sort_values(
         "event_start"
     )
-    df["event_start"] = df["event_start"].dt.floor(resolution)
+    df["event_start"] = floor_to_resolution(
+        pd.DatetimeIndex(df["event_start"]), resolution
+    )
     df = (
         df.groupby(["event_start", "source", "cumulative_probability"], sort=True)
         .agg(belief_time=("belief_time", "max"), event_value=("event_value", method))
@@ -819,8 +822,9 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
         if sensor.event_resolution != timedelta(0) and sensor.get_attribute(
             "floor_datetimes_to_resolution", True
         ):
-            return pd.Timestamp(start).floor(sensor.event_resolution)
+            return floor_to_resolution(pd.Timestamp(start), sensor.event_resolution)
         elif frequency := sensor.get_attribute("frequency"):
+            # time-code-ok: the start of posted data has a fixed UTC offset, for which no hour occurs twice
             return pd.Timestamp(start).round(frequency)
         return start
 
@@ -953,7 +957,9 @@ class PostSensorDataRequestSchema(PostSensorDataSchema):
         )
         values = pd.Series(data["values"], index=index, dtype=float)
         if timedelta(0) < resolution < sensor.event_resolution:
-            grouped = values.groupby(values.index.floor(sensor.event_resolution))
+            grouped = values.groupby(
+                floor_to_resolution(values.index, sensor.event_resolution)
+            )
             values = (
                 grouped.sum(min_count=1) if method == "sum" else grouped.agg(method)
             )

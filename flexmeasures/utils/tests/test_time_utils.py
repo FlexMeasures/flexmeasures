@@ -16,6 +16,7 @@ from flexmeasures.utils.time_utils import (
     exact_duration_str,
     localized_datetime_str,
     floor_to_resolution,
+    get_first_day_of_next_month,
     server_now,
     naturalized_datetime_str,
     get_most_recent_clocktime_window,
@@ -475,6 +476,22 @@ def test_localized_datetime_str_ignores_the_system_timezone(
         monkeypatch.undo()
         time.tzset()
     assert shown == "2026-12-26 03:00 PM"
+
+
+def test_first_day_of_next_month_ignores_the_system_timezone(monkeypatch):
+    """Two servers agree on the next month, also when it is a month later already in the timezone of one of their operating systems."""
+    months = []
+    try:
+        # These two are 26 hours apart, so a server in one of them is always a day ahead, and now and then a month
+        for system_timezone in ("Etc/GMT+12", "Etc/GMT-14"):
+            monkeypatch.setenv("TZ", system_timezone)
+            time.tzset()
+            months.append(get_first_day_of_next_month())
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    assert months[0].tzinfo == months[1].tzinfo == timezone.utc
+    assert timedelta(0) <= months[1] - months[0] < timedelta(minutes=1)
 
 
 @pytest.mark.parametrize(
