@@ -124,7 +124,7 @@ Bounding runs after missing values are filled, so a value interpolated across a 
 
 These three fields belong to the sensor reference itself, rather than to forecasting, so a flex-model or flex-context reference takes them too, and the scheduler cleans what it reads in the same way: see :ref:`cleaning_referenced_data`. How data is referenced, cleaned and bounded across forecasting, scheduling and reporting is described in :ref:`data_pipelining`.
 
-.. [#interpolation] Filling first also means that an out-of-range reading is used to interpolate its neighbours before it is itself corrected. Given readings of ``10``, ``-9999``, a gap, and ``14`` with ``lower: 0``, the gap interpolates from ``-9999`` and is then clipped to ``0``, rather than filling to roughly ``12``. Where readings are wrong rather than merely out of range, correcting them at the source is still the better fix.
+.. [#interpolation] Filling first also means that an out-of-range reading is used to interpolate its neighbours before it is itself corrected. Given readings of ``10``, ``-9999``, a gap, and ``14`` with ``lower: 0``, the gap interpolates from ``-9999`` and is then clipped to ``0``, rather than filling to roughly ``12``. If the sensor asks for a smooth curve (see :ref:`forecasting_regressors`), such a reading also bends the curve of the readings next to it, which keep their averages. Where readings are wrong rather than merely out of range, correcting them at the source is still the better fix.
 
 Forecasting via the UI
 -----------------------

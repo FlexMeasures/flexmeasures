@@ -410,8 +410,11 @@ def test_other_attributes_hold_readings(attributes):
 def test_smooth_averages_of_readings_cut_short():
     """A first reading that started before the window shows its last part, and a day of 23 hours preserves its average."""
     nan = np.nan
-    full = smooth_averages(np.array([1, nan, nan, nan, 3, nan, nan, nan]), 4)
-    cut = smooth_averages(np.array([1, nan, 3, nan, nan, nan]), 4)
+    # The first reading lies within the range of the readings, or its curve would be flattened
+    later = [5, nan, nan, nan, 0, nan, nan, nan]
+    full = smooth_averages(np.array([2, nan, nan, nan, *later]), 4)
+    cut = smooth_averages(np.array([2, nan, *later]), 4)
+    assert full[2] < full[3]
     np.testing.assert_allclose(cut, full[2:])
 
     days = np.full(24 + 23 + 24, nan)
@@ -420,6 +423,21 @@ def test_smooth_averages_of_readings_cut_short():
     np.testing.assert_allclose(
         [smoothed[:24].mean(), smoothed[24:47].mean(), smoothed[47:].mean()], [5, 8, 6]
     )
+
+
+def test_smoothing_ignores_readings_beyond_a_missing_one():
+    """The curve before a missing reading is the same, whatever is read after it (within the same range)."""
+    nan = np.nan
+    before = [5, nan, nan, nan, 3, nan, nan, nan, 4, nan, nan, nan]
+    missing = [nan] * 4
+    low_first = [0, nan, nan, nan, 9, nan, nan, nan]
+    high_first = [9, nan, nan, nan, 0, nan, nan, nan]
+    one, other = (
+        smooth_averages(np.array(before + missing + after), 4)
+        for after in (low_first, high_first)
+    )
+    np.testing.assert_allclose(one[:12], other[:12])
+    assert np.isnan(one[12:16]).all()
 
 
 def test_instantaneous_readings_are_interpolated():
