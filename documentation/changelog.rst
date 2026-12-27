@@ -45,6 +45,7 @@ Bugfixes
 * The audit log no longer says a change to an organisation or an automation was made "via API" when it may have been made in the UI, which makes its changes through the API, too; it now says "via the API or UI" [see `PR #3024 <https://www.github.com/FlexMeasures/flexmeasures/pull/3024>`_]
 * After saving the graphs of an asset, limits shown from a flex-context or flex-model stay in the graph they were added to, rather than moving to a graph of their own until the page is reloaded [see `PR #3093 <https://www.github.com/FlexMeasures/flexmeasures/pull/3093>`_]
 * When the operating system of the server is set to another timezone than UTC, hovering over the last login of a user shows the right time in ``FLEXMEASURES_TIMEZONE``, and ``flexmeasures show account`` tells correctly how long ago users logged in, where both used to be off by the difference; hovering over *never* no longer shows the current time [see `PR #3107 <https://www.github.com/FlexMeasures/flexmeasures/pull/3107>`_ and `PR #3112 <https://www.github.com/FlexMeasures/flexmeasures/pull/3112>`_]
+* Forecasts no longer fail for hourly sensors in a timezone that is not a whole number of hours from UTC (such as Adelaide's) when the data they learn from includes the hour that occurs twice, and a pre-commit hook (also run in CI) catches time code that fails when the clocks change or depends on the timezone of the server's operating system [see `PR #XXXX <https://www.github.com/FlexMeasures/flexmeasures/pull/XXXX>`_]
 
 
 v1.2.2 | January xx, 2027
