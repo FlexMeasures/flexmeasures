@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 import rq_dashboard
 from flask_security import login_user, logout_user
+from redis.connection import parse_url
 from werkzeug.exceptions import Forbidden
 
 from flexmeasures.data import db
@@ -89,3 +90,25 @@ def test_rq_dashboard_guard_survives_another_app(app):
 
     guards = rq_dashboard.blueprint.before_request_funcs.get(None, [])
     assert [guard.__name__ for guard in guards].count("rq_dashboard_admin_auth") == 1
+
+
+@pytest.mark.parametrize("password", [None, "", "p@ss/w:rd%"])
+def test_rq_dashboard_uses_the_configured_redis_password(monkeypatch, password):
+    """Without a password, the dashboard sends none, and characters with a meaning in URLs are kept as they are."""
+    monkeypatch.setattr(rq_dashboard, "blueprint", RecordingBlueprint())
+    host_app = SimpleNamespace(
+        config={
+            "FLEXMEASURES_REDIS_PASSWORD": password,
+            "FLEXMEASURES_REDIS_URL": "localhost",
+            "FLEXMEASURES_REDIS_PORT": 6380,
+            "FLEXMEASURES_REDIS_DB_NR": 2,
+        },
+        register_blueprint=lambda *args, **kwargs: None,
+    )
+    register_rq_dashboard(host_app)
+
+    connection = parse_url(host_app.config["RQ_DASHBOARD_REDIS_URL"][0])
+    assert (connection.get("password") or None) == (password or None)
+    assert connection["host"] == "localhost"
+    assert connection["port"] == 6380
+    assert connection["db"] == 2

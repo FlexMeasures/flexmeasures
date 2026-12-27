@@ -1,0 +1,14 @@
+{# The form to register a connector for an asset. Takes: asset, sections, registration_error and csrf_token. #}
+<div class="card mb-3" id="registerConnector">
+  <h3>{{ "Add another connector" if sections else "Add a connector" }}</h3>
+  <small>You get a code to install the connector with. The connector then connects to FlexMeasures by itself, so your network needs no open port.</small>
+  {% if registration_error %}
+  <div class="alert alert-danger mt-2" role="alert">{{ registration_error }}</div>
+  {% endif %}
+  <form method="post" action="{{ url_for('ConnectorUI:register_connector') }}" class="d-flex gap-2 mt-2">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="asset_id" value="{{ asset.id }}">
+    <input type="text" name="name" class="form-control form-control-sm" aria-label="Name of the connector" placeholder="name, such as Home connector" maxlength="80" required>
+    <button type="submit" class="btn btn-sm btn-success text-nowrap" title="Register this connector, and get its installation code.">Get installation code</button>
+  </form>
+</div>
