@@ -196,6 +196,8 @@ Unlike previous rolling forecasts, where each prediction covers the same relativ
 - Predictions are made for multiple future horizons from that point.
 - Periodic retraining ensures forecasts remain accurate.
 
+.. _forecasting_regressors:
+
 Regressors
 -------------
 
@@ -207,6 +209,29 @@ If you want to take regressors into account, in addition to merely past measurem
 
 A regressor may have a coarser resolution than the sensor being forecast: each of its readings then holds for the whole time it covers, so a daily value applies to every quarter-hour of its day.
 Readings of an instantaneous sensor are interpolated instead.
+
+Holding suits signals that move in steps, such as prices, tariffs and weekend flags.
+For a signal that changes gradually, such as the weather, set attributes on the regressor's sensor, to let the forecaster estimate how the signal moves between its readings:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 25 50
+
+   * - ``interpolate``
+     - ``cell-method``
+     - Each reading
+   * - ``monotone``
+     - ``mean`` (the default)
+     - is spread along a smooth curve that preserves its average, and stays within the range of the readings
+   * - ``linear``
+     - ``point``
+     - stands for the start of the time it covers, with straight lines in between
+   * - anything else, or not set
+     - any
+     - holds for the whole time it covers
+
+The attributes affect what the forecaster sees, not the recorded data.
+See :ref:`cell_method` for what each ``cell-method`` stands for.
 
 Including regressors can significantly improve forecasting accuracy, especially when they are highly correlated with the target variable. For example, using irradiation forecasts as regressors can substantially improve solar production predictions.
 In `this weather forecast plugin <https://github.com/flexmeasures/flexmeasures-weather>`_, we enable you to collect regressor data for ``["temperature", "wind speed", "cloud cover", "irradiance"]``, at a location you select.
