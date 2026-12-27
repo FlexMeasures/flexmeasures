@@ -214,7 +214,7 @@ This suits values that were measured or predicted for a moment, such as the temp
 Holding suits signals that move in steps, such as prices, tariffs and weekend flags.
 For averages of a signal that changes gradually, such as the hourly average wind speed, set the attribute ``interpolate`` to ``monotone`` on the regressor's sensor.
 The forecaster then sees a smooth curve, which preserves the average of each reading and stays within the range of the readings.
-This applies to sensors whose ``cell-method`` is ``mean`` (the default, see :ref:`cell_method`), and does not change the recorded data.
+This applies to sensors whose ``cell-method`` is ``mean`` (the default, see :ref:`how data is resampled <cell_method>`), and does not change the recorded data.
 
 Including regressors can significantly improve forecasting accuracy, especially when they are highly correlated with the target variable. For example, using irradiation forecasts as regressors can substantially improve solar production predictions.
 In `this weather forecast plugin <https://github.com/flexmeasures/flexmeasures-weather>`_, we enable you to collect regressor data for ``["temperature", "wind speed", "cloud cover", "irradiance"]``, at a location you select.
