@@ -7,6 +7,10 @@ FlexMeasures Changelog
 v1.3.0 | January xx, 2027
 ============================
 
+.. warning:: Forecasts now hold each reading of a regressor with a coarser resolution, such as hourly weather for a 15-minute solar forecast, where they used to interpolate between readings.
+             If you use the `weather plugin <https://github.com/FlexMeasures/flexmeasures-weather>`_, upgrade it as well, and run ``flexmeasures weather update-sensors`` once, to let forecasts interpolate the weather.
+             For other regressors that change gradually, see :ref:`forecasting_regressors`.
+
 New features
 -------------
 * Admins can manage the connector daemons a host lists in ``FLEXMEASURES_CONNECTORS``, such as an S2 Connect CEM, from a **Connectors** page in the UI: each connector's health and paired devices, a one-time pairing code with its QR code and the certificate fingerprint to compare on the device, pairing a device which waits for the connector by typing its code, and unpairing a device while its asset is kept; a daemon with a self-signed certificate is trusted by pinning its fingerprint (``tls_fingerprint``), and plain HTTP is only allowed per connector (``allow_http``) [see `PR #3029 <https://www.github.com/FlexMeasures/flexmeasures/pull/3029>`_]
