@@ -145,34 +145,30 @@ def test_upgrade_keeps_a_used_host_working(host):  # noqa: C901
     call("POST", f"/sensors/{battery}/schedules/trigger", trigger)
     wait_for_values("the released version computes a schedule", battery, "kW")
 
+    reporter = "ProfitOrLossReporter"
+    config = {"consumption_price_sensor": price, "loss_is_positive": True}
+
+    def parameters(output):
+        return {"input": [{"sensor": battery}], "output": [{"sensor": output}]}
+
+    def report(output):
+        """Have a report computed on what the schedule costs, and return the costs."""
+        end = start + timedelta(days=1)
+        period = {"start": start.isoformat(), "end": end.isoformat()}
+        call(
+            "POST",
+            f"/assets/{building_asset}/reports/trigger",
+            {
+                "reporter": reporter,
+                "config": config,
+                "parameters": {**parameters(output), **period},
+            },
+        )
+        return wait_for_values("the report is computed", output, "EUR")
+
     def write(name, content):
         (host.home / name).write_text(json.dumps(content))
         return name
-
-    reporter = [
-        "--reporter",
-        "ProfitOrLossReporter",
-        "--config",
-        write(
-            "config.json", {"consumption_price_sensor": price, "loss_is_positive": True}
-        ),
-    ]
-
-    def parameters(output):
-        return [
-            "--parameters",
-            write(
-                f"parameters-{output}.json",
-                {"input": [{"sensor": battery}], "output": [{"sensor": output}]},
-            ),
-        ]
-
-    def report(output):
-        host.cli(
-            *("add", "report", *reporter, *parameters(output)),
-            *("--start", start.isoformat()),
-            *("--end", (start + timedelta(days=1)).isoformat()),
-        )
 
     def sources(sensor):
         """The IDs of the data sources that the sensor's data is recorded under."""
@@ -184,13 +180,14 @@ def test_upgrade_keeps_a_used_host_working(host):  # noqa: C901
     report(costs)
 
     # Let the automation run by its recurrence, as only that leaves a record of the run in v1.1.5, and change the recurrence afterwards.
+    # The API only lets admins have an automation run each minute, so add it with the CLI.
     host.cli(
         *("add", "automation", "--asset", str(building_asset)),
         *("--name", "costs of tomorrow", "--type", "reporting"),
         *("--cron", "* * * * *", "--timezone", "UTC"),
         *("--start-offset", "1D,DB", "--duration", "P1D"),
-        *reporter,
-        *parameters(automated_costs),
+        *("--reporter", reporter, "--config", write("config.json", config)),
+        *("--parameters", write("parameters.json", parameters(automated_costs))),
     )
 
     [automation] = call("GET", f"/assets/{building_asset}/automations")["automations"]
@@ -209,6 +206,7 @@ def test_upgrade_keeps_a_used_host_working(host):  # noqa: C901
     call("PATCH", automation_path, {"cron": "15 2 * * *"})
 
     # Manage the organisation and its users, which leaves audit logs.
+    # The API mails a user it adds, for which there is no server here, so add the user with the CLI.
     account = call("GET", f"/assets/{building_asset}")["account_id"]
     host.cli(
         *("add", "user", "--username", "planner", "--email", COLLEAGUE[0]),
@@ -351,8 +349,7 @@ def test_upgrade_keeps_a_used_host_working(host):  # noqa: C901
 
     # The same report still computes the same, and is recorded under the source it already had.
     costs_after_upgrade = add_sensor("battery costs, after the upgrade", "EUR")
-    report(costs_after_upgrade)
-    assert values(costs_after_upgrade, "EUR") == pytest.approx(before["costs"])
+    assert report(costs_after_upgrade) == pytest.approx(before["costs"])
     assert sources(costs_after_upgrade) == source
 
     # Expensive hours have moved, and the new version schedules the battery around them.
@@ -387,8 +384,7 @@ def test_upgrade_keeps_a_used_host_working(host):  # noqa: C901
 
     # The automation made before the upgrade computes the same as a new report does, now on the new schedule and prices.
     new_costs = add_sensor("battery costs, with the new prices", "EUR")
-    report(new_costs)
-    expected = values(new_costs, "EUR")
+    expected = report(new_costs)
     assert expected != pytest.approx(before["costs"])
     call("POST", f"{automation_path}/trigger")
     host.wait_for(
