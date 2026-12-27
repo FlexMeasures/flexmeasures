@@ -22,6 +22,7 @@
  */
 
 import { convertToCSV } from "./data-utils.js";
+import { drawingColor, themedOption } from "./chart-theme.js";
 
 // Global text style matching Vega-Lite: Poppins font, 16 px labels (Vega's FONT_SIZE = 16)
 const CHART_FONT = "Poppins, sans-serif";
@@ -257,7 +258,7 @@ function numericRows(data) {
  * by the spec — and all rows when there is no spec — are grouped by unit.
  *
  * @param {Object[]} data - Decompressed chart data rows.
- * @param {Object[]} [groupSpec] - Optional subplot structure: [{ title, sensorIds, sensorType }].
+ * @param {Object[]} [groupSpec] - Optional subplot structure: [{ title, "sensor-ids", "sensor-type", "y-axis" }].
  * @returns {Object[]} - List of groups: { title, units, sensorType, multiSensor, series }.
  */
 export function groupData(data, groupSpec) {
@@ -282,8 +283,8 @@ export function groupData(data, groupSpec) {
 
   if (Array.isArray(groupSpec)) {
     for (const entry of groupSpec) {
-      const group = newGroup(entry.title || "", entry.sensorType || "", entry.yAxis);
-      for (const sensorId of entry.sensorIds || []) {
+      const group = newGroup(entry.title || "", entry["sensor-type"] || "", entry["y-axis"]);
+      for (const sensorId of entry["sensor-ids"] || []) {
         if (!groupsBySensorId.has(sensorId)) {
           groupsBySensorId.set(sensorId, []);
         }
@@ -677,7 +678,7 @@ function refreshRoundedSteps(instance) {
   if (maxIdx < 0) return;
   const patch = [];
   for (let i = 0; i <= maxIdx; i++) patch.push(dataByIndex.has(i) ? { data: dataByIndex.get(i) } : {});
-  chart.setOption({ series: patch });
+  chart.setOption(themedOption({ series: patch }));
 }
 
 // The data per pixel along a subplot's axes, as the chart currently lays them out, or null if they can't be told.
@@ -766,7 +767,7 @@ function refreshBarWidths(instance) {
   if (maxIdx < 0) return;
   const patch = [];
   for (let i = 0; i <= maxIdx; i++) patch.push(widthByIndex.has(i) ? { barWidth: widthByIndex.get(i) } : {});
-  chart.setOption({ series: patch });
+  chart.setOption(themedOption({ series: patch }));
 }
 
 // Nearest human-friendly time step (ms) giving about `target` gridlines for `span`.
@@ -989,7 +990,7 @@ function applyChartMode(instance, { recolour = true } = {}) {
     update.dataZoom = dataZoom.map((dz) => (dz.type === "inside" ? { moveOnMouseMove: !instance._drawMode } : {}));
   }
   // Recolour the buttons first, then set the marquee (so the merge can't clear it).
-  if (Object.keys(update).length > 0) chart.setOption(update);
+  if (Object.keys(update).length > 0) chart.setOption(themedOption(update));
   // The global cursor goes to one tool at a time: taking it for the brush turns the marquee off, and vice versa.
   if (selectActive && instance.lastOption && instance.lastOption.brush) {
     chart.dispatchAction({ type: "takeGlobalCursor", key: "brush", brushOption: { brushType: "lineX", brushMode: "single" } });
@@ -2226,12 +2227,14 @@ function buildHistogramOption(elementId, data, opts) {
   const start = Math.floor(lo / width) * width;
   const numBins = Math.max(Math.ceil((hi - start) / width), 1);
   const unit = rows[0].sensor ? rows[0].sensor.unit || "" : "";
-  const sensorType = (opts.groupSpec && opts.groupSpec[0] && opts.groupSpec[0].sensorType) || "";
+  const sensorType = (opts.groupSpec && opts.groupSpec[0] && opts.groupSpec[0]["sensor-type"]) || "";
 
   // Count values per bin, per source
+  const sourceLabels = computeSourceLabels(rows.map((row) => row.source));
   const sources = new Map(); // label -> counts array
   for (const row of rows) {
-    const label = sourceLabel(row.source || {});
+    const source = row.source || {};
+    const label = sourceLabels.get(source.id) || sourceLabel(source);
     if (!sources.has(label)) {
       sources.set(label, new Array(numBins).fill(0));
     }
@@ -2318,7 +2321,7 @@ function buildHeatmapOption(elementId, data, opts) {
   const slotsPerDay = Math.max(Math.round((24 * 60 * 60 * 1000) / resMs), 1);
   const numSlots = split === "daily" ? slotsPerDay : 7 * slotsPerDay;
   const unit = rows[0].sensor ? rows[0].sensor.unit || "" : "";
-  const sensorType = (opts.groupSpec && opts.groupSpec[0] && opts.groupSpec[0].sensorType) || "";
+  const sensorType = (opts.groupSpec && opts.groupSpec[0] && opts.groupSpec[0]["sensor-type"]) || "";
   const source = rows[0].source || {};
 
   // y categories: one row per day (daily) or per week starting Sunday (weekly)
@@ -2379,7 +2382,7 @@ function buildHeatmapOption(elementId, data, opts) {
       data: yKeys.map(formatDate),
       inverse: true, // earliest at the top, as in the Vega-Lite heatmaps
       name: yAxisTitle(sensorType, [unit]),
-      nameLocation: "end",
+      nameLocation: "start", // the top of an inverse axis; at its end, the title would overlap the x-axis labels
       nameTextStyle: { fontSize: FONT_SIZE, fontWeight: "bold", color: "#222", align: "left", padding: [0, 0, 4, -94] },
     },
     visualMap: {
@@ -2644,7 +2647,7 @@ export function buildChargePointSessionsOption(elementId, data, opts) {
   const companionSpec = (opts.groupSpec || []).filter((g) => isChargePointCompanionTitle(g.title, chargePointChart));
   let companionGroups = companionSpec.length > 0 ? groupData(data, companionSpec) : [];
   // groupData() falls back to grouping any row not covered by companionSpec's
-  // sensorIds by unit, producing extra ad-hoc groups for the asset's other
+  // sensor-ids by unit, producing extra ad-hoc groups for the asset's other
   // sensors (soc, power, ...) — drop everything except the two intended titles.
   companionGroups = companionGroups
     .filter((g) => isChargePointCompanionTitle(g.title, chargePointChart))
@@ -2932,7 +2935,8 @@ export function renderFastChart(elementId, data, options) {
   preRoundSteps(instance, option);
   instance.lastOption = option;
   instance.chart.resize(); // pick up container size changes before drawing
-  instance.chart.setOption(option, { notMerge: true });
+  // Only what is drawn on the page follows the theme: lastOption stays light, and with it the exported images.
+  instance.chart.setOption(themedOption(option, { complete: true }), { notMerge: true });
 
   wireAnnotationHover(instance);
   wirePointerTracking(instance);
@@ -2991,7 +2995,7 @@ function drawReplayRuler(instance) {
     const lane = document.createElement("div");
     lane.style.cssText = `position: absolute; left: ${rect.x}px; top: ${rect.y}px; width: ${rect.width}px; height: ${rect.height}px; overflow: hidden;`;
     const rule = document.createElement("div");
-    rule.style.cssText = `position: absolute; left: 0; top: 0; width: ${REPLAY_RULER_WIDTH}px; height: 100%; background: ${REPLAY_RULER_COLOR}; will-change: transform;`;
+    rule.style.cssText = `position: absolute; left: 0; top: 0; width: ${REPLAY_RULER_WIDTH}px; height: 100%; background: ${drawingColor(REPLAY_RULER_COLOR)}; will-change: transform;`;
     rule.style.transform = `translateX(${x(time)}px)`;
     if (motion.rate !== 0 && time !== motion.end && typeof rule.animate === "function") {
       const animation = rule.animate(
@@ -3380,6 +3384,11 @@ export function refreshFastChartPreview(elementId, previewValues) {
   rerenderKeepingZoom(elementId, { previewValues });
 }
 
+// Redraw the charts in the colours of the theme the user switched to, without discarding the zoom.
+document.addEventListener("flexmeasures:theme-changed", () => {
+  Object.keys(instances).forEach((elementId) => rerenderKeepingZoom(elementId, {}));
+});
+
 function rerenderKeepingZoom(elementId, changedOptions) {
   const instance = instances[elementId];
   if (!instance || instance.chart.isDisposed() || !instance.lastArgs) return;
@@ -3738,7 +3747,7 @@ export function wireAnnotationHover(instance) {
       "Start: " + formatFullDate(annotation.start),
       "End: " + formatFullDate(annotation.end),
     ].join("\n");
-    label.style.color = ANNOTATION_TEXT_COLOR;
+    label.style.color = drawingColor(ANNOTATION_TEXT_COLOR);
     label.style.maxWidth = plotWidth + "px";
     label.style.display = "inline-block";
     // Measure after showing it, then shift a right-edge label left instead of
@@ -3826,7 +3835,7 @@ export function wireAnnotationHover(instance) {
       for (let i = 0; i <= maxSeriesIdx; i++) {
         seriesPatch.push(patches.get(i) || {});
       }
-      chart.setOption({ series: seriesPatch });
+      chart.setOption(themedOption({ series: seriesPatch }));
     }
     if (pinChanged) renderPinLabels(newPins);
     renderHoverLabel(newHover, newPins);

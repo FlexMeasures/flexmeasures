@@ -1200,6 +1200,21 @@ def test_trigger_schedule_inflexible_conflicts(
 
 
 @pytest.mark.parametrize(
+    "operation_modes",
+    [
+        None,
+        [
+            {
+                "consumption-range": ["0 MW", "1 MW"],
+                "production-range": ["0 MW", "2 MW"],
+                "charging-efficiency": "80%",
+            },
+            {"consumption-range": ["1 MW", "2 MW"], "charging-efficiency": "95%"},
+        ],
+    ],
+    ids=["no modes", "modes with their own efficiency"],
+)
+@pytest.mark.parametrize(
     "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
 )
 def test_trigger_and_get_schedule_with_reaction(
@@ -1208,6 +1223,7 @@ def test_trigger_and_get_schedule_with_reaction(
     add_battery_assets_fresh_db,
     keep_scheduling_queue_empty,
     requesting_user,
+    operation_modes,
 ):
     """The GET schedule payload gains per-slot "reaction" objects when the flex-model sets ``react``,
     and is exactly today's payload otherwise.
@@ -1233,6 +1249,8 @@ def test_trigger_and_get_schedule_with_reaction(
             "production-price": {"sensor": price_sensor_id},
             "site-power-capacity": "1 TW",  # big enough to avoid infeasibilities
         }
+        if operation_modes:
+            message["flex-model"]["operation-modes"] = operation_modes
         if opt_in:
             message["flex-model"]["react"] = True
         with app.test_client() as client:

@@ -48,6 +48,7 @@ from flexmeasures.data.services.automations import (
 from flexmeasures.data.services.time_series import simplify_index
 from flexmeasures.utils.time_utils import (
     determine_minimum_resampling_resolution,
+    naive_utc_from,
     server_now,
 )
 from flexmeasures.cli.utils import (
@@ -226,13 +227,15 @@ def show_account(account):
         click.secho("No users in account ...", **MsgStyle.WARN)
     else:
         click.echo("All users:\n ")
+        # Logins are stored as naive UTC times, which naturaltime would otherwise compare to the time of the operating system
+        now = naive_utc_from(server_now())
         user_data = [
             (
                 user.id,
                 user.username,
                 user.email,
-                naturaltime(user.last_login_at),
-                naturaltime(user.last_seen_at),
+                naturaltime(user.last_login_at, when=now),
+                naturaltime(user.last_seen_at, when=now),
                 ",".join([role.name for role in user.roles]),
             )
             for user in users

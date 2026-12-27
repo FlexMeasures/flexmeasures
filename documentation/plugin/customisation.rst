@@ -601,20 +601,20 @@ and which a host lists in :ref:`FLEXMEASURES_CONNECTORS <connectors-config>`.
 FlexMeasures calls it server-side with ``flexmeasures.utils.connector_admin.ConnectorAdminClient``, sending ``Authorization: Bearer <token>``.
 A daemon which answers these routes shows up on the page without any further code in FlexMeasures:
 
-* ``GET /health`` answers ``200`` with ``status`` (``"ok"`` or ``"degraded"``, with a ``detail``), ``connector`` (its kind, such as ``"s2connect"``), ``version``, ``started_at``,
-  ``endpoint_name``, ``node_id``, ``fingerprint`` (``SHA256:...``), ``pairing_url``, ``deployment``, ``devices_paired`` and ``devices_connected``.
-* ``GET /devices`` answers a list of ``{"node_id", "name", "asset_id", "paired_at", "connected", "last_seen", "control_type", "address"}``, where ``asset_id`` is the FlexMeasures asset the device maps to (``null`` until its first connection).
-* ``POST /pairing-code`` (empty body) answers ``201`` with ``code``, ``expires_at``, ``ttl`` (seconds), ``fingerprint``, ``pairing_url`` and ``qr_svg`` (an SVG document, or ``null``),
-  or ``429 {"error": "rate_limited", "retry_after": 5}`` when codes are requested faster than once per 5 seconds.
-* ``DELETE /devices/{node_id}`` answers ``204`` once the device is unpaired (its FlexMeasures asset is kept), or ``404 {"error": "not_found"}``.
+* ``GET /health`` answers ``200`` with ``status`` (``"ok"`` or ``"degraded"``, with a ``detail``), ``connector`` (its kind, such as ``"s2connect"``), ``version``, ``started-at``,
+  ``endpoint-name``, ``node-id``, ``fingerprint`` (``SHA256:...``), ``pairing-url``, ``deployment``, ``devices-paired`` and ``devices-connected``.
+* ``GET /devices`` answers a list of ``{"node-id", "name", "asset-id", "paired-at", "connected", "last-seen", "control-type", "address"}``, where ``asset-id`` is the FlexMeasures asset the device maps to (``null`` until its first connection).
+* ``POST /pairing-code`` (empty body) answers ``201`` with ``code``, ``expires-at``, ``ttl`` (seconds), ``fingerprint``, ``pairing-url`` and ``qr-svg`` (an SVG document, or ``null``),
+  or ``429 {"error": "rate_limited", "retry-after": 5}`` when codes are requested faster than once per 5 seconds.
+* ``DELETE /devices/{node-id}`` answers ``204`` once the device is unpaired (its FlexMeasures asset is kept), or ``404 {"error": "not_found"}``.
 * ``GET /pairing-attempts`` (optional, FlexMeasures tolerates a ``404``) answers a list of ``{"at", "address", "outcome", "detail"}``, with ``outcome`` one of ``paired``, ``rejected`` or ``expired``.
 * ``GET /pairing-candidates`` (optional: on a ``404`` the page leaves out its *Waiting to pair* section) answers a list of the devices which wait to be paired,
-  ``{"node_id", "kind", "name", "brand", "model", "address", "prepared", "error"}``, where ``kind`` is ``"longpolling"`` for a device which waits for a code to be typed in,
-  or ``"prepare"`` for a device which asked the daemon for a code (S2 Connect ``preparePairing``), which the daemon then also lists as ``pairing_code`` (to be accepted on the device).
-* ``POST /pairing-candidates/{node_id}/pair`` with ``{"pairing_code": "..."}``, the code the device shows, answers ``202`` once the daemon starts pairing,
+  ``{"node-id", "kind", "name", "brand", "model", "address", "prepared", "error"}``, where ``kind`` is ``"longpolling"`` for a device which waits for a code to be typed in,
+  or ``"prepare"`` for a device which asked the daemon for a code (S2 Connect ``preparePairing``), which the daemon then also lists as ``pairing-code`` (to be accepted on the device).
+* ``POST /pairing-candidates/{node-id}/pair`` with ``{"pairing-code": "..."}``, the code the device shows, answers ``202`` once the daemon starts pairing,
   ``400 {"error": "invalid_pairing_code"}`` when it refuses the code, or ``404 {"error": "not_found"}`` when the device no longer waits.
-* ``POST /pairing-candidates/{node_id}/prepare`` (empty body) asks the device, on its next poll, to show its own pairing code (S2 Connect ``preparePairing``), for the admin to type in with ``pair``,
-  and ``DELETE /pairing-candidates/{node_id}/prepare`` withdraws a request for a code (S2 Connect ``cancelPreparePairing``), also the code offered to a device of kind ``"prepare"``;
+* ``POST /pairing-candidates/{node-id}/prepare`` (empty body) asks the device, on its next poll, to show its own pairing code (S2 Connect ``preparePairing``), for the admin to type in with ``pair``,
+  and ``DELETE /pairing-candidates/{node-id}/prepare`` withdraws a request for a code (S2 Connect ``cancelPreparePairing``), also the code offered to a device of kind ``"prepare"``;
   both answer ``202`` (the ``DELETE`` also ``204``), or ``404 {"error": "not_found"}`` when the device no longer waits.
 
 Timestamps are RFC 3339 with an offset. A wrong or missing token answers ``401 {"error": "unauthorized"}``;

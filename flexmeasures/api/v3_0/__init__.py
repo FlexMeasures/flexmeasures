@@ -7,7 +7,7 @@ from typing import Any, Type
 import inspect
 import re
 
-from flask import Flask
+from flask import Flask, Response, url_for
 import json
 
 from apispec import APISpec
@@ -367,7 +367,34 @@ def register_swagger_ui(app: Flask):
         },  # Swagger UI config overrides
     )
 
+    swaggerui_blueprint.after_request(add_theme_to_swagger_ui)
     app.register_blueprint(swaggerui_blueprint)
+
+
+def add_theme_to_swagger_ui(response: Response) -> Response:
+    """Let the Swagger UI page follow the light or dark theme that the user chose in the UI.
+
+    The page comes from the flask-swagger-ui package, whose template has no place for extra scripts,
+    so they are added to the page's head.
+
+    :param response:    The response of the Swagger UI blueprint: its page, or one of its static files.
+    :returns:           The response, with the theme scripts added if it is the page.
+    """
+    # Static files are passed through as they are streamed, and so is the package's oauth2-redirect.html.
+    if response.mimetype != "text/html" or response.direct_passthrough:
+        return response
+    scripts = "".join(
+        f'<script src="{url_for("flexmeasures_ui.static", filename=filename)}?v={fm_version}"></script>\n'
+        for filename in ("js/theme.js", "js/swagger-theme.js")
+    )
+    # The page's own stylesheet gives the body a light background, also in Swagger UI's dark mode.
+    style = "<style>html.dark-mode body { background: inherit; }</style>\n"
+    response.set_data(
+        response.get_data(as_text=True).replace(
+            "</head>", scripts + style + "</head>", 1
+        )
+    )
+    return response
 
 
 def register_path_id_field(

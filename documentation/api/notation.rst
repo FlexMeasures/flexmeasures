@@ -49,6 +49,23 @@ For the ``GET /api/v3_0/sensors/<id>/data`` endpoint specifically, source filter
    On public assets, a plugin that imports data of an outside party, such as a market or weather service, can record under a data source belonging to that party's organisation.
    A data source belonging to no organisation is one the host runs for everyone.
 
+Data posted with ``POST /api/v3_0/sensors/<id>/data`` is recorded under a data source of the posting user.
+By default, that source is of type ``user``.
+To record forecasts, posting ``"source-type": "forecaster"`` records them under another source of that user, of type ``forecaster``,
+so that measurements and forecasts posted to the same sensor can be told apart with the ``source-type`` filter above.
+Both sources keep the user's ID and organisation, so the data stays traceable to who posted it.
+Only ``user`` and ``forecaster`` are accepted, so that posted data cannot pass for a schedule or report made by FlexMeasures itself.
+
+.. code-block:: json
+
+    {
+        "values": [21.5, 21.8, 22.0, 22.1],
+        "start": "2026-12-23T00:00:00+01:00",
+        "duration": "PT1H",
+        "unit": "°C",
+        "source-type": "forecaster"
+    }
+
 .. note::
 
    If schedules are recorded on the same sensor as measurements or forecasts, source filtering can be used to distinguish them.
