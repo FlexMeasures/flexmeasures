@@ -39,9 +39,7 @@ NAIVE = (
     "takes a datetime without a timezone to be in the timezone of the server's operating system;"
     " first say which timezone it is in, such as with `.replace(tzinfo=timezone.utc)`"
 )
-TO_SYSTEM = (
-    "converts to the timezone of the server's operating system; pass a timezone"
-)
+TO_SYSTEM = "converts to the timezone of the server's operating system; pass a timezone"
 ROUNDING = (
     "fails on times in the hour that occurs twice, when the clocks go back;"
     " use `floor_to_resolution` or `ceil_to_resolution` from flexmeasures.utils.time_utils, or round in UTC"
