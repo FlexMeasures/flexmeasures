@@ -20,6 +20,7 @@ from flexmeasures.data.models.forecasting.pipelines.base import (
     BasePipeline,
     _bound_input_series,
 )
+from flexmeasures.data.models.forecasting.utils import smooth_averages
 from flexmeasures.data.models.time_series import Sensor
 
 
@@ -160,8 +161,12 @@ def _reference_detect_and_fill_missing_values(
 class _SensorStub:
     """A stand-in for a sensor, with only the attributes the filling step reads."""
 
-    def __init__(self, resolution: pd.Timedelta = pd.Timedelta(hours=1)):
+    def __init__(self, resolution: pd.Timedelta = pd.Timedelta(hours=1), **attributes):
         self.event_resolution = resolution
+        self.attributes = {k.replace("_", "-"): v for k, v in attributes.items()}
+
+    def get_attribute(self, attribute: str, default=None):
+        return self.attributes.get(attribute, default)
 
 
 def _pipeline(threshold: float = 1.0, resolution=pd.Timedelta(hours=1)):
@@ -276,12 +281,13 @@ def _fill_one_sensor(
     sensor_resolution,
     threshold,
     end=START + pd.Timedelta(hours=24) - pd.Timedelta(minutes=15),
+    **attributes,
 ):
     """Fill the "a" column of a regressor with the given resolution, for a target with a 15-minute resolution."""
     return BasePipeline.detect_and_fill_missing_values(
         _pipeline(threshold, resolution=pd.Timedelta(minutes=15)),
         df=df,
-        sensors=[_SensorStub(sensor_resolution)],
+        sensors=[_SensorStub(sensor_resolution, **attributes)],
         sensor_names=["a"],
         start=START,
         end=end,
@@ -315,6 +321,119 @@ def test_coarser_readings_are_repeated_over_the_rows_they_span():
     np.testing.assert_array_equal(filled[36:40], 9.0)
     np.testing.assert_allclose(filled[40:44], [9.4, 9.8, 10.2, 10.6])
     np.testing.assert_array_equal(filled[44:48], 11.0)
+
+
+def _hourly(values) -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "event_start": pd.date_range(START, periods=len(values), freq="h"),
+            "a": np.asarray(values, dtype=float),
+        }
+    )
+
+
+# Irradiance over a day with a cloudy hour, and night on both sides
+SUNNY_DAY = (
+    [0] * 6 + [40, 180, 350, 520, 150, 740, 760, 720, 610, 450, 260, 90] + [0] * 6
+)
+
+
+@pytest.mark.parametrize("cell_method", [{}, {"cell_method": "mean"}])
+def test_averages_are_smoothed_on_request(cell_method):
+    """A curve through hourly averages preserves each of them, stays within their range, and keeps rising through the morning."""
+    filled = _values(
+        _fill_one_sensor(
+            _hourly(SUNNY_DAY),
+            pd.Timedelta(hours=1),
+            threshold=0.0,
+            interpolate="monotone",
+            **cell_method,
+        )
+    )
+    np.testing.assert_allclose(filled.reshape(-1, 4).mean(axis=1), SUNNY_DAY)
+    assert filled.min() >= 0
+    assert filled.max() <= max(SUNNY_DAY)
+    np.testing.assert_array_equal(filled[:24], 0)
+    assert (np.diff(filled[24:36]) > 0).all()
+
+
+def test_smoothing_stops_at_a_missing_reading():
+    """The readings next to a missing one preserve their averages, and only the missing one's rows are interpolated."""
+    readings = _hourly([1, 2, 4, 7, 11, 16]).drop(index=[3])
+    end = START + pd.Timedelta(hours=5, minutes=45)
+    filled = _values(
+        _fill_one_sensor(
+            readings,
+            pd.Timedelta(hours=1),
+            threshold=0.2,
+            end=end,
+            interpolate="monotone",
+        )
+    )
+    hourly = filled.reshape(-1, 4)
+    np.testing.assert_allclose(hourly.mean(axis=1)[[0, 1, 2, 4, 5]], [1, 2, 4, 11, 16])
+    np.testing.assert_allclose(
+        hourly[3], np.interp([1, 2, 3, 4], [0, 5], [hourly[2, 3], hourly[4, 0]])
+    )
+    with pytest.raises(NotEnoughDataException, match="16.7% missing values"):
+        _fill_one_sensor(
+            readings,
+            pd.Timedelta(hours=1),
+            threshold=0.1,
+            end=end,
+            interpolate="monotone",
+        )
+
+
+def test_instants_are_joined_by_straight_lines_on_request():
+    """Hourly instants are interpolated, without their rows in between counting as missing."""
+    filled = _values(
+        _fill_one_sensor(
+            _hourly(range(24)),
+            pd.Timedelta(hours=1),
+            threshold=0.0,
+            interpolate="linear",
+            cell_method="point",
+        )
+    )
+    np.testing.assert_allclose(filled[:93], np.arange(93) / 4)
+    np.testing.assert_array_equal(filled[93:], 23)
+
+
+@pytest.mark.parametrize(
+    "attributes",
+    [
+        {"cell_method": "mean"},
+        {"cell_method": "point"},
+        {"interpolate": "step-after"},
+        {"interpolate": "linear"},
+        {"interpolate": "monotone", "cell_method": "point"},
+        {"interpolate": "monotone", "cell_method": "maximum"},
+        {"interpolate": "monotone", "cell_method": "sum"},
+    ],
+)
+def test_other_attributes_hold_readings(attributes):
+    filled = _values(
+        _fill_one_sensor(
+            _hourly(range(24)), pd.Timedelta(hours=1), threshold=0.0, **attributes
+        )
+    )
+    np.testing.assert_array_equal(filled, np.repeat(np.arange(24.0), 4))
+
+
+def test_smooth_averages_of_readings_cut_short():
+    """A first reading that started before the window shows its last part, and a day of 23 hours preserves its average."""
+    nan = np.nan
+    full = smooth_averages(np.array([1, nan, nan, nan, 3, nan, nan, nan]), 4)
+    cut = smooth_averages(np.array([1, nan, 3, nan, nan, nan]), 4)
+    np.testing.assert_allclose(cut, full[2:])
+
+    days = np.full(24 + 23 + 24, nan)
+    days[[0, 24, 47]] = [5, 8, 6]
+    smoothed = smooth_averages(days, 24)
+    np.testing.assert_allclose(
+        [smoothed[:24].mean(), smoothed[24:47].mean(), smoothed[47:].mean()], [5, 8, 6]
+    )
 
 
 def test_instantaneous_readings_are_interpolated():

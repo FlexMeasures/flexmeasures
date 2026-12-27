@@ -498,6 +498,106 @@ def test_daily_regressor_holds_for_the_whole_day(
     )
 
 
+@pytest.mark.parametrize("as_reference", [False, True])
+@pytest.mark.parametrize(
+    "attributes, expected",
+    [
+        ({}, "hold"),
+        ({"interpolate": "monotone"}, "curve"),
+        ({"interpolate": "linear", "cell-method": "point"}, "line"),
+    ],
+)
+def test_hourly_regressor_is_spread_as_its_sensor_says(
+    setup_fresh_test_forecast_data, fresh_db, as_reference, attributes, expected
+):
+    """The model sees hourly readings held, on a curve or on straight lines, also if the regressor is a reference to the sensor."""
+    timezone = "Europe/Amsterdam"
+    window_start = pd.Timestamp("2025-01-01 00:30", tz=timezone)
+    now = pd.Timestamp("2025-01-03 00:00", tz=timezone)
+    asset = setup_fresh_test_forecast_data["solar-sensor"].generic_asset
+    target_sensor, hourly_sensor = (
+        Sensor(
+            name=name,
+            generic_asset=asset,
+            unit="kW",
+            event_resolution=resolution,
+            timezone=timezone,
+            attributes=sensor_attributes,
+        )
+        for name, resolution, sensor_attributes in (
+            ("quarter-hourly load", timedelta(minutes=15), {}),
+            ("hourly weather", timedelta(hours=1), attributes),
+        )
+    )
+    source = fresh_db.session.execute(
+        select(DataSource).filter_by(name="Seita", type="demo script")
+    ).scalar_one()
+    fresh_db.session.add_all([target_sensor, hourly_sensor])
+    hours = pd.date_range("2025-01-01", periods=80, freq="h", tz=timezone)
+    readings = pd.Series([float(hour.hour**2) for hour in hours], index=hours)
+    fresh_db.session.add_all(
+        [
+            TimedBelief(
+                sensor=hourly_sensor,
+                event_start=hour,
+                belief_time=hours[0] - pd.Timedelta(days=1),
+                event_value=value,
+                source=source,
+            )
+            for hour, value in readings.items()
+        ]
+        + [
+            TimedBelief(
+                sensor=target_sensor,
+                event_start=event_start,
+                belief_horizon=timedelta(0),
+                event_value=1.0,
+                source=source,
+            )
+            for event_start in pd.date_range(
+                window_start, now, freq="15min", inclusive="left"
+            )
+        ]
+    )
+    fresh_db.session.commit()
+
+    pipeline = BasePipeline(
+        target_sensor=target_sensor,
+        future_regressors=[
+            SensorReference(sensor=hourly_sensor) if as_reference else hourly_sensor
+        ],
+        past_regressors=[],
+        n_steps_to_predict=1,
+        max_forecast_horizon=96,
+        forecast_frequency=1,
+        event_starts_after=window_start,
+        event_ends_before=now,
+        predict_start=now,
+    )
+    _, future_covariates, _, _ = pipeline.split_data_all_beliefs(
+        pipeline.load_data_all_beliefs(), is_predict_pipeline=True
+    )
+    seen = future_covariates[0].to_series()
+    seen.index = seen.index.tz_localize("UTC").tz_convert(timezone)
+    assert seen.index[0] == window_start
+
+    first_full_hour = pd.Timestamp("2025-01-01 01:00", tz=timezone)
+    full_hours = seen[first_full_hour : now + timedelta(hours=23, minutes=45)]
+    averages = full_hours.resample("h").mean()
+    recorded = readings[averages.index]
+    steps_within_hours = full_hours.groupby(full_hours.index.floor("h")).nunique()
+    if expected == "line":
+        at_the_hour = full_hours[full_hours.index.minute == 0]
+        np.testing.assert_allclose(at_the_hour, recorded)
+        np.testing.assert_allclose(
+            full_hours[pd.Timestamp("2025-01-02 10:30", tz=timezone)],
+            (10**2 + 11**2) / 2,
+        )
+    else:
+        np.testing.assert_allclose(averages, recorded, atol=1e-9)
+        assert (steps_within_hours.max() == 1) == (expected == "hold")
+
+
 def test_load_data_all_beliefs_resolves_source_collisions_by_list_order(
     setup_fresh_test_forecast_data,
     fresh_db,
