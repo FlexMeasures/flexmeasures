@@ -385,21 +385,6 @@ def test_smoothing_stops_at_a_missing_reading():
         )
 
 
-def test_instants_are_joined_by_straight_lines_on_request():
-    """Hourly instants are interpolated, without their rows in between counting as missing."""
-    filled = _values(
-        _fill_one_sensor(
-            _hourly(range(24)),
-            pd.Timedelta(hours=1),
-            threshold=0.0,
-            interpolate="linear",
-            cell_method="point",
-        )
-    )
-    np.testing.assert_allclose(filled[:93], np.arange(93) / 4)
-    np.testing.assert_array_equal(filled[93:], 23)
-
-
 @pytest.mark.parametrize(
     "attributes",
     [
@@ -407,6 +392,7 @@ def test_instants_are_joined_by_straight_lines_on_request():
         {"cell_method": "point"},
         {"interpolate": "step-after"},
         {"interpolate": "linear"},
+        {"interpolate": "linear", "cell_method": "point"},
         {"interpolate": "monotone", "cell_method": "point"},
         {"interpolate": "monotone", "cell_method": "maximum"},
         {"interpolate": "monotone", "cell_method": "sum"},

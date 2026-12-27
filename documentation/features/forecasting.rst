@@ -208,30 +208,13 @@ If you want to take regressors into account, in addition to merely past measurem
 - regressors : sensors that have both historical data and forecasts (e.g. weather forecasts).
 
 A regressor may have a coarser resolution than the sensor being forecast: each of its readings then holds for the whole time it covers, so a daily value applies to every quarter-hour of its day.
-Readings of an instantaneous sensor are interpolated instead.
+Readings of an instantaneous sensor (one with a resolution of zero) are interpolated instead.
+This suits values that were measured or predicted for a moment, such as the temperature at the start of each hour, better than an hourly resolution does.
 
 Holding suits signals that move in steps, such as prices, tariffs and weekend flags.
-For a signal that changes gradually, such as the weather, set attributes on the regressor's sensor, to let the forecaster estimate how the signal moves between its readings:
-
-.. list-table::
-   :header-rows: 1
-   :widths: 25 25 50
-
-   * - ``interpolate``
-     - ``cell-method``
-     - Each reading
-   * - ``monotone``
-     - ``mean`` (the default)
-     - is spread along a smooth curve that preserves its average, and stays within the range of the readings
-   * - ``linear``
-     - ``point``
-     - stands for the start of the time it covers, with straight lines in between
-   * - anything else, or not set
-     - any
-     - holds for the whole time it covers
-
-The attributes affect what the forecaster sees, not the recorded data.
-See :ref:`cell_method` for what each ``cell-method`` stands for.
+For averages of a signal that changes gradually, such as the hourly average wind speed, set the attribute ``interpolate`` to ``monotone`` on the regressor's sensor.
+The forecaster then sees a smooth curve, which preserves the average of each reading and stays within the range of the readings.
+This applies to sensors whose ``cell-method`` is ``mean`` (the default, see :ref:`cell_method`), and does not change the recorded data.
 
 Including regressors can significantly improve forecasting accuracy, especially when they are highly correlated with the target variable. For example, using irradiation forecasts as regressors can substantially improve solar production predictions.
 In `this weather forecast plugin <https://github.com/flexmeasures/flexmeasures-weather>`_, we enable you to collect regressor data for ``["temperature", "wind speed", "cloud cover", "irradiance"]``, at a location you select.

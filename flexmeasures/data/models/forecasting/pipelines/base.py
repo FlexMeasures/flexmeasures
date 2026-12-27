@@ -11,10 +11,7 @@ from timely_beliefs import utils as tb_utils
 
 from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.models.forecasting.exceptions import NotEnoughDataException
-from flexmeasures.data.models.forecasting.utils import (
-    get_upsampling_method,
-    smooth_averages,
-)
+from flexmeasures.data.models.forecasting.utils import should_smooth, smooth_averages
 from flexmeasures.data.schemas.sensors import SensorReference
 
 
@@ -538,8 +535,6 @@ class BasePipeline:
                 if (
                     self.event_starts_after is not None
                     and sensor.event_resolution > self.target_sensor.event_resolution
-                    # An instant keeps its own time, rather than move to the window's start.
-                    and get_upsampling_method(sensor) != "line"
                 ):
                     floored, is_kept = _start_overlapping_reading_at(
                         floored, self.event_starts_after
@@ -1251,7 +1246,7 @@ class BasePipeline:
         Detects and fills missing values in a time series.
 
         A reading of a sensor with a coarser resolution than the target's is spread over the rows it covers:
-        repeated, or smoothed if the sensor's attributes ask for that (see `get_upsampling_method`).
+        repeated, or smoothed if the sensor's attributes ask for that (see `should_smooth`).
         This method then interpolates missing values in the time series using the `pd.DataFrame.interpolate()` method.
 
         Parameters:
@@ -1382,16 +1377,11 @@ class BasePipeline:
         # and an instantaneous one covers just its own row.
         rows_per_reading = max(1, sensor.event_resolution // resolution)
         if rows_per_reading > 1:
-            held = pd.Series(values).ffill(limit=rows_per_reading - 1).to_numpy()
-            is_missing = np.isnan(held)
-            upsampling_method = get_upsampling_method(sensor)
-            if upsampling_method == "curve":
+            if should_smooth(sensor):
                 values = smooth_averages(values, rows_per_reading)
-            elif upsampling_method == "hold":
-                values = held
-            # For "line", the rows between readings stay empty, and are interpolated below.
-        else:
-            is_missing = np.isnan(values)
+            else:
+                values = pd.Series(values).ffill(limit=rows_per_reading - 1).to_numpy()
+        is_missing = np.isnan(values)
 
         # Runs of consecutive missing rows are gaps
         edges = np.diff(np.concatenate(([0], is_missing.view(np.int8), [0])))
@@ -1412,9 +1402,9 @@ class BasePipeline:
                 f"Sensor {sensor_name} has {missing_rows_fraction * 100:.1f}% missing values "
                 f"which exceeds the allowed threshold of {self.missing_threshold * 100:.1f}%"
             )
-        if np.isnan(values).any():
+        if len(gap_starts):
             if constant_fill is not None:
-                values = np.where(np.isnan(values), constant_fill, values)
+                values = np.where(is_missing, constant_fill, values)
             else:
                 values = (
                     pd.Series(values, index=index)
@@ -1423,7 +1413,7 @@ class BasePipeline:
                     )
                     .to_numpy(dtype=float)
                 )
-            if len(gap_starts) and logging.getLogger().isEnabledFor(logging.DEBUG):
+            if logging.getLogger().isEnabledFor(logging.DEBUG):
                 gap_table = pd.DataFrame(
                     {
                         "gap_start": index[gap_starts],

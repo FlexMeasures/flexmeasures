@@ -500,17 +500,22 @@ def test_daily_regressor_holds_for_the_whole_day(
 
 @pytest.mark.parametrize("as_reference", [False, True])
 @pytest.mark.parametrize(
-    "attributes, expected",
+    "resolution, attributes, expected",
     [
-        ({}, "hold"),
-        ({"interpolate": "monotone"}, "curve"),
-        ({"interpolate": "linear", "cell-method": "point"}, "line"),
+        (timedelta(hours=1), {}, "hold"),
+        (timedelta(hours=1), {"interpolate": "monotone"}, "curve"),
+        (timedelta(0), {}, "line"),
     ],
 )
 def test_hourly_regressor_is_spread_as_its_sensor_says(
-    setup_fresh_test_forecast_data, fresh_db, as_reference, attributes, expected
+    setup_fresh_test_forecast_data,
+    fresh_db,
+    as_reference,
+    resolution,
+    attributes,
+    expected,
 ):
-    """The model sees hourly readings held, on a curve or on straight lines, also if the regressor is a reference to the sensor."""
+    """The model sees hourly readings held or on a curve, and hourly instants on straight lines, also if the regressor is a reference to the sensor."""
     timezone = "Europe/Amsterdam"
     window_start = pd.Timestamp("2025-01-01 00:30", tz=timezone)
     now = pd.Timestamp("2025-01-03 00:00", tz=timezone)
@@ -520,13 +525,13 @@ def test_hourly_regressor_is_spread_as_its_sensor_says(
             name=name,
             generic_asset=asset,
             unit="kW",
-            event_resolution=resolution,
+            event_resolution=sensor_resolution,
             timezone=timezone,
             attributes=sensor_attributes,
         )
-        for name, resolution, sensor_attributes in (
+        for name, sensor_resolution, sensor_attributes in (
             ("quarter-hourly load", timedelta(minutes=15), {}),
-            ("hourly weather", timedelta(hours=1), attributes),
+            ("hourly weather", resolution, attributes),
         )
     )
     source = fresh_db.session.execute(
@@ -595,7 +600,7 @@ def test_hourly_regressor_is_spread_as_its_sensor_says(
         )
     else:
         np.testing.assert_allclose(averages, recorded, atol=1e-9)
-        assert (steps_within_hours.max() == 1) == (expected == "hold")
+        assert (steps_within_hours.max() > 1) == (expected == "curve")
 
 
 def test_load_data_all_beliefs_resolves_source_collisions_by_list_order(

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from typing import Literal
 
 import numpy as np
 import pandas as pd
@@ -205,22 +204,14 @@ def refresh_data_source(data_source: DataSource) -> DataSource:
     )
 
 
-def get_upsampling_method(
-    sensor_or_reference: Sensor | SensorReference,
-) -> Literal["hold", "line", "curve"]:
-    """Tell how to spread a regressor's readings over the rows of a target with a finer resolution.
+def should_smooth(sensor_or_reference: Sensor | SensorReference) -> bool:
+    """Tell whether to smooth a regressor's readings over the rows of a target with a finer resolution, rather than hold them.
 
-    Readings hold for the time they cover, unless the sensor's ``interpolate`` attribute says how its signal moves between readings.
-    What to do then depends on what each reading stands for, as told by the sensor's ``cell-method`` attribute:
-
-    - ``interpolate: monotone`` smooths averages (``cell-method: mean``, the default) with a curve that preserves them;
-    - ``interpolate: linear`` draws straight lines between instants (``cell-method: point``).
-
-    Any other combination holds each reading.
+    Readings hold for the time they cover, unless the sensor's attribute ``interpolate: monotone`` asks for a smooth signal.
+    That only applies to averages (``cell-method: mean``, the default), as the curve preserves them.
 
     :param sensor_or_reference: The regressor, whose attributes are those of its sensor.
-    :returns:                   "hold", "line" or "curve".
-    :raises ValidationError:    If the sensor asks for interpolation, and its ``cell-method`` is unknown.
+    :raises ValidationError:    If the sensor asks for a smooth signal, and its ``cell-method`` is unknown.
     """
     sensor = (
         sensor_or_reference.sensor
@@ -228,15 +219,9 @@ def get_upsampling_method(
         else sensor_or_reference
     )
     get_attribute = getattr(sensor, "get_attribute", None)
-    interpolate = get_attribute("interpolate") if get_attribute is not None else None
-    if interpolate is None:
-        return "hold"
-    cell_method = get_cell_method(sensor) or "mean"
-    if (interpolate, cell_method) == ("monotone", "mean"):
-        return "curve"
-    if (interpolate, cell_method) == ("linear", "point"):
-        return "line"
-    return "hold"
+    if get_attribute is None or get_attribute("interpolate") != "monotone":
+        return False
+    return get_cell_method(sensor) in (None, "mean")
 
 
 def smooth_averages(values: np.ndarray, rows_per_reading: int) -> np.ndarray:
