@@ -278,7 +278,13 @@ class SensorSchemaMixin(Schema):
                 "(`sum`) are split and summed, levels, flows and prices (`mean`, the "
                 "default) are repeated and averaged, bounds (`maximum`, `minimum`) are "
                 "repeated and aggregated by maximum or minimum, and instants (`point`) "
-                "are repeated and the last value per interval is kept."
+                "are repeated and the last value per interval is kept. "
+                "`interpolate` lets forecasts of a sensor with a finer resolution "
+                "interpolate this sensor's values rather than hold them: `monotone` "
+                "draws a smooth curve that preserves averages (`cell-method: mean`), "
+                "and `linear` draws straight lines between instants (`cell-method: "
+                "point`). On charts of instantaneous sensors, it sets how the line is "
+                "drawn."
             ),
             example='{"consumption_is_positive": true, "floor_datetimes_to_resolution": true}',
         ),
