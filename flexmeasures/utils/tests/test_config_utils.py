@@ -471,3 +471,18 @@ def test_read_flexmeasures_env_from_missing_cfg(tmp_path):
         config_utils.read_flexmeasures_env_from_cfg(str(tmp_path / "missing.cfg"))
         is None
     )
+
+
+def test_check_connectors_refuses_to_start_on_a_bad_setting(capsys):
+    app = Flask("check-connectors")
+    app.config["FLEXMEASURES_CONNECTORS"] = [
+        {"name": "Lab", "admin_url": "http://cem.local/admin"}
+    ]
+    with pytest.raises(SystemExit) as info:
+        config_utils.check_connectors(app)
+    assert info.value.code == 2
+    assert "Invalid FLEXMEASURES_CONNECTORS setting" in capsys.readouterr().out
+    app.config["FLEXMEASURES_CONNECTORS"] = [
+        {"name": "Lab", "admin_url": "https://cem.local/admin"}
+    ]
+    config_utils.check_connectors(app)

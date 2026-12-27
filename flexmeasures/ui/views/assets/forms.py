@@ -146,7 +146,7 @@ class NewAssetForm(AssetForm):
         if account:
             self.account_id.data = account.id
         else:
-            account_error = f"Account {self.account_id.data} could not be found."
+            account_error = f"Organisation {self.account_id.data} could not be found."
             current_app.logger.error(account_error)
         return account, account_error
 

@@ -7,7 +7,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta, timezone
 
-from flask import current_app
+from flask import current_app, has_request_context
 from flask_security.core import current_user
 from humanize import naturaldate, naturaltime
 import numpy as np
@@ -43,6 +43,25 @@ def as_server_time(dt: datetime) -> datetime:
     If dt is naive, we assume it is UTC time.
     """
     return naive_utc_from(dt).replace(tzinfo=pytz.utc).astimezone(get_timezone())
+
+
+def as_user_time(dt: datetime | None) -> datetime | None:
+    """The datetime represented in the timezone of the user making the request.
+
+    If dt is naive, we assume it is UTC time, as columns without a timezone store it.
+    Outside a request (such as in the CLI), or for a user without a known timezone,
+    this is the timezone of the FlexMeasures platform.
+    """
+    if dt is None:
+        return None
+    timezone = get_timezone(of_user=has_request_context())
+    return naive_utc_from(dt).replace(tzinfo=pytz.utc).astimezone(timezone)
+
+
+def as_user_time_isoformat(dt: datetime | None) -> str | None:
+    """An ISO-formatted string of the datetime in the timezone of the user making the request (see as_user_time)."""
+    user_time = as_user_time(dt)
+    return user_time.isoformat() if user_time is not None else None
 
 
 def localized_datetime(dt: datetime) -> datetime:
@@ -99,9 +118,7 @@ def localized_datetime_str(dt: datetime, dt_format: str = "%Y-%m-%d %I:%M %p") -
     """
     if dt is None:
         dt = server_now()
-    local_tz = get_timezone()
-    local_dt = naive_utc_from(dt).astimezone(local_tz)
-    return local_dt.strftime(dt_format)
+    return as_server_time(dt).strftime(dt_format)
 
 
 def naturalized_datetime_str(
@@ -384,6 +401,50 @@ def _floor_on_wall_clock(dt: pd.Timestamp, freq: str) -> pd.Timestamp:
         .floor(freq)
         .tz_localize(dt.tz, ambiguous=bool(dt.dst()), nonexistent="shift_forward")
     )
+
+
+def floor_to_resolution(
+    dt: pd.Timestamp | pd.DatetimeIndex, resolution: timedelta
+) -> pd.Timestamp | pd.DatetimeIndex:
+    """Floor to a multiple of the resolution, also next to a DST transition.
+
+    See `_snap_to_resolution` for how this differs from pandas' own ``floor``.
+    """
+    return _snap_to_resolution(dt, resolution, "floor")
+
+
+def ceil_to_resolution(
+    dt: pd.Timestamp | pd.DatetimeIndex, resolution: timedelta
+) -> pd.Timestamp | pd.DatetimeIndex:
+    """Ceil to a multiple of the resolution, also next to a DST transition.
+
+    See `_snap_to_resolution` for how this differs from pandas' own ``ceil``.
+    """
+    return _snap_to_resolution(dt, resolution, "ceil")
+
+
+def _snap_to_resolution(
+    dt: pd.Timestamp | pd.DatetimeIndex, resolution: timedelta, method: str
+) -> pd.Timestamp | pd.DatetimeIndex:
+    """Floor or ceil to a multiple of the resolution, keeping the timezone.
+
+    Pandas does so on the local wall clock, and then looks up which time that was.
+    That raises if the wall-clock time occurs twice or not at all, and it makes ``ceil`` skip the second pass through an hour that occurs twice.
+
+    Here, we keep to the UTC offset at the given time, as if it were given with that fixed offset,
+    so the result is always less than one resolution away.
+    A resolution of whole days still snaps to local midnights.
+    """
+    if dt.tz is None:
+        return getattr(dt, method)(resolution)
+    wall_clock = dt.tz_localize(None)
+    snapped = getattr(wall_clock, method)(resolution)
+    if resolution and resolution % timedelta(days=1) == timedelta(0):
+        # A day starts at the first of two midnights, or when the DST gap ends if it has no midnight.
+        first = True if isinstance(dt, pd.Timestamp) else np.ones(len(dt), dtype=bool)
+        return snapped.tz_localize(dt.tz, ambiguous=first, nonexistent="shift_forward")
+    utc_offset = wall_clock - dt.tz_convert("UTC").tz_localize(None)
+    return (snapped - utc_offset).tz_localize("UTC").tz_convert(dt.tz)
 
 
 def to_calendar_offset(resolution: timedelta | str | pd.DateOffset) -> pd.DateOffset:

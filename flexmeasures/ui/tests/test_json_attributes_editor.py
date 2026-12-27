@@ -248,3 +248,36 @@ def test_account_page_shows_secret_paths_without_values(db, client, as_prosumer_
     finally:
         account.secrets = original_secrets
         db.session.commit()
+
+
+# ---------------------------------------------------------------------------
+# Saving
+# ---------------------------------------------------------------------------
+
+
+def test_saving_attributes_reloads_the_page_to_show_them(app):
+    """After a successful save, the page reloads, so its attribute tables show what was saved.
+
+    The success toast would vanish with the reload, so it waits in session storage,
+    where base.html picks it up on the reloaded page.
+    """
+    with app.test_request_context():
+        macros = app.jinja_env.get_template("_macros.html").module
+        modal = str(
+            macros.json_attributes_editor_modal(
+                api_url="/api/v3_0/assets/1",
+                initial_attributes={"s2": {"node-id": "n"}},
+            )
+        )
+    success_branch = re.search(
+        r"if \(resp\.id !== undefined\) \{([\s\S]*?)\} else \{", modal
+    )
+    assert success_branch is not None
+    success_branch = success_branch.group(1)
+    assert "window.location.reload()" in success_branch
+    assert (
+        'sessionStorage.setItem("flexmeasures-toast-after-redirect"' in success_branch
+    )
+    assert success_branch.index("sessionStorage.setItem") < success_branch.index(
+        "window.location.reload()"
+    )

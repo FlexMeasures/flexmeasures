@@ -51,7 +51,7 @@ from flexmeasures.data.schemas.utils import (
     convert_to_quantity,
 )
 from flexmeasures.data.services.data_sources import get_or_create_source
-from flexmeasures.utils.time_utils import get_timezone
+from flexmeasures.utils.time_utils import floor_to_resolution, get_timezone
 from flexmeasures.utils.bound_utils import (
     apply_bounds_to_values,
     bound_validation_errors,
@@ -65,7 +65,10 @@ from flexmeasures.utils.unit_utils import (
     is_currency_unit,
     is_energy_unit,
 )
-from flexmeasures.data.schemas.attributes import JSON, validate_special_attributes
+from flexmeasures.data.schemas.attributes import (
+    JSONObject,
+    validate_special_attributes,
+)
 from flexmeasures.data.schemas.times import (
     DurationField,
     AwareDateTimeField,
@@ -256,7 +259,7 @@ class SensorSchemaMixin(Schema):
             description="Obsolete identifier from [<abbr title='Universal Smart Energy Framework'>USEF</abbr>](https://www.usef.energy/).",
         ),
     )
-    attributes = JSON(
+    attributes = JSONObject(
         required=False,
         metadata=dict(
             description=(
@@ -1168,8 +1171,8 @@ class SensorDataFileSchema(SensorDataFileDescriptionSchema):
 def floor_bdf_event_starts(
     bdf: tb.BeliefsDataFrame, event_resolution: timedelta
 ) -> tb.BeliefsDataFrame:
-    floored_event_starts = bdf.index.get_level_values("event_start").floor(
-        event_resolution
+    floored_event_starts = floor_to_resolution(
+        bdf.index.get_level_values("event_start"), event_resolution
     )
 
     new_index = pd.MultiIndex.from_arrays(

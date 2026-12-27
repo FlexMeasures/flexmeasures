@@ -3,7 +3,7 @@ from pytz import all_timezones
 
 from flexmeasures.data import db, ma
 from flexmeasures.data.models.user import User as UserModel
-from flexmeasures.data.schemas.times import AwareDateTimeField
+from flexmeasures.data.schemas.times import StoredUTCDateTimeField
 
 
 class SQLAlchemySchema(ma.SQLAlchemySchema):
@@ -33,5 +33,5 @@ class UserSchema(SQLAlchemySchema):
     active = ma.auto_field()
     timezone = ma.auto_field()
     flexmeasures_roles = ma.auto_field()
-    last_login_at = AwareDateTimeField()
-    last_seen_at = AwareDateTimeField()
+    last_login_at = StoredUTCDateTimeField()
+    last_seen_at = StoredUTCDateTimeField()

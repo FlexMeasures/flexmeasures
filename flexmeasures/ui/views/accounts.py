@@ -15,7 +15,10 @@ from flexmeasures.auth.policy import (
     CONSULTANCY_ACCOUNT_ROLE,
 )
 
-from flexmeasures.ui.utils.view_utils import render_flexmeasures_template, ICON_MAPPING
+from flexmeasures.ui.utils.view_utils import (
+    asset_type_icons,
+    render_flexmeasures_template,
+)
 from flexmeasures.ui.utils.breadcrumb_utils import get_breadcrumb_info
 from flexmeasures.data.models.audit_log import AuditLog
 from flexmeasures.data.models.user import Account, AccountRole, Plan
@@ -210,7 +213,7 @@ class AccountCrudUI(FlaskView):
             user_can_update_account=user_can_update_account,
             user_can_create_children=user_can_create_children,
             can_view_account_auditlog=user_can_view_account_auditlog,
-            asset_icon_map=ICON_MAPPING,
+            asset_type_icons=asset_type_icons(),
             attributes_label=ATTRIBUTES_FIELD_LABEL,
             attributes_description=ATTRIBUTES_FIELD_DESCRIPTION,
             stored_secrets=get_secret_overview(account.secrets),

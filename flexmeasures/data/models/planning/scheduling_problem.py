@@ -21,7 +21,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
 from functools import cached_property
-from typing import TypedDict
+from typing import NamedTuple, TypedDict
 
 import numpy as np
 import pandas as pd
@@ -667,6 +667,92 @@ def loss_coefficient_arrays(efficiency: np.ndarray) -> tuple[np.ndarray, np.ndar
     return a, b
 
 
+class PowerBand(NamedTuple):
+    """One operation mode of a device, as the device scheduler sees it: a signed power band, and what holds only while the device runs in it.
+
+    The power is in flow units (e.g. MW), positive for consumption.
+    An efficiency left at None is the device's own ("derivative up efficiency" or "derivative down efficiency").
+    """
+
+    min: float
+    max: float
+
+    #: Conversion efficiency of flow into the device (stock increase : flow in), constant or one value per time step.
+    up_efficiency: float | Sequence[float] | None = None
+
+    #: Conversion efficiency of flow out of the device (flow out : stock decrease), constant or one value per time step.
+    down_efficiency: float | Sequence[float] | None = None
+
+    @property
+    def has_own_efficiency(self) -> bool:
+        return self.up_efficiency is not None or self.down_efficiency is not None
+
+
+def resolve_band_efficiencies(
+    bands: Sequence[PowerBand], up_efficiency: np.ndarray, down_efficiency: np.ndarray
+) -> list[PowerBand]:
+    """The bands with both efficiencies filled in, as one value per time step, taking the device's own where a band states none.
+
+    :raises ValueError: When a band's efficiency makes no sense for the direction(s) the band can flow in,
+                        or does not have one value per time step.
+    """
+
+    def resolve(own, device_level: np.ndarray) -> np.ndarray:
+        values = device_level if own is None else np.asarray(own, dtype=float)
+        if values.ndim and values.shape != device_level.shape:
+            raise ValueError(
+                f"An operation mode's efficiency has {len(values)} values, for {len(device_level)} time steps."
+            )
+        return np.broadcast_to(values, device_level.shape)
+
+    resolved = []
+    for band in bands:
+        band = band._replace(
+            up_efficiency=resolve(band.up_efficiency, up_efficiency),
+            down_efficiency=resolve(band.down_efficiency, down_efficiency),
+        )
+        if band.max > 0 and not (band.up_efficiency >= 0).all():
+            raise ValueError(
+                "The charging efficiency of an operation mode cannot be negative."
+            )
+        if band.min < 0 and not (band.down_efficiency > 0).all():
+            raise ValueError(
+                "The discharging efficiency of an operation mode must be positive."
+            )
+        resolved.append(band)
+    return resolved
+
+
+def banded_stock_change_interval(
+    bands: Sequence[PowerBand], flow_lower: np.ndarray, flow_upper: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """The least and the greatest stock change of a device whose bands convert at their own (resolved) efficiencies.
+
+    Takes the device's flow to lie between ``flow_lower`` and ``flow_upper``, and within one of its bands.
+    Where no band fits in between, nothing is claimed: the interval is unbounded.
+    """
+    lowest = np.full(flow_lower.shape, infinity)
+    highest = np.full(flow_lower.shape, -infinity)
+    for band in bands:
+        lower = np.maximum(flow_lower, band.min)
+        upper = np.minimum(flow_upper, band.max)
+        fits = lower <= upper
+        # The division only counts where the band can flow out, which is where its efficiency was checked to be positive.
+        down_efficiency = band.down_efficiency if band.min < 0 else 1.0
+        change_lower, change_upper = (
+            np.minimum(flow, 0) / down_efficiency
+            + np.maximum(flow, 0) * band.up_efficiency
+            for flow in (lower, upper)
+        )
+        lowest = np.where(fits, np.minimum(lowest, change_lower), lowest)
+        highest = np.where(fits, np.maximum(highest, change_upper), highest)
+    nothing_fits = lowest > highest
+    return (
+        np.where(nothing_fits, -infinity, lowest),
+        np.where(nothing_fits, infinity, highest),
+    )
+
+
 @dataclass
 class DeviceBounds:
     """The devices' bounds and coefficients, as arrays of shape (devices, time steps).
@@ -910,6 +996,13 @@ def _stock_intervals(
     senseless = ~(up_efficiency > 0) | ~(down_efficiency > 0)
     change_lower = np.where(senseless | np.isnan(change_lower), -infinity, change_lower)
     change_upper = np.where(senseless | np.isnan(change_upper), infinity, change_upper)
+    # A device whose bands have efficiencies of their own does not convert at the device's.
+    for d, bands in problem.converting_bands.items():
+        lowest, highest = banded_stock_change_interval(
+            bands, flow_lower[d], flow_upper[d]
+        )
+        change_lower[d] = lowest + bounds.stock_delta[d]
+        change_upper[d] = highest + bounds.stock_delta[d]
     for d, spec in problem.stock_delta_slack_specs.items():
         change_lower[d] += spec.lower
         change_upper[d] += spec.upper
@@ -1076,6 +1169,8 @@ def loose_commitment_big_m(problem: SchedulingProblem) -> float:
     up_efficiency = bounds.derivative_up_efficiency
     down_efficiency = bounds.derivative_down_efficiency
     sensible = (up_efficiency > 0) & (down_efficiency > 0)
+    # The efficiencies of a device's own bands were checked already (see resolve_band_efficiencies).
+    sensible[list(problem.converting_bands)] = True
     unbounded = not (np.isfinite(lower).all() and np.isfinite(upper).all())
     unbounded = unbounded or not sensible.all()
 
@@ -1084,6 +1179,13 @@ def loose_commitment_big_m(problem: SchedulingProblem) -> float:
         gain = np.where(
             sensible, np.maximum(1, np.maximum(up_efficiency, 1 / down_efficiency)), 1
         )
+    for d, bands in problem.converting_bands.items():
+        gain[d] = 1
+        for band in bands:
+            if band.max > 0:
+                gain[d] = np.maximum(gain[d], band.up_efficiency)
+            if band.min < 0:
+                gain[d] = np.maximum(gain[d], 1 / band.down_efficiency)
     flows = np.maximum(np.abs(lower), np.abs(upper))
     total = float(np.sum(np.where(np.isfinite(flows), flows, 0) * gain))
     total += float(np.sum(np.abs(bounds.stock_delta)))
@@ -1279,7 +1381,7 @@ class SchedulingProblem:
     Md: float
 
     #: device index -> its signed power bands (S2 operation modes)
-    band_lookup: dict[int, list[tuple[float, float]]]
+    band_lookup: dict[int, list[PowerBand]]
 
     #: (group index, device index, coefficient) triples for hard flow-coupling constraints
     coupling_device_specs: list[tuple[int, int, float]]
@@ -1322,6 +1424,24 @@ class SchedulingProblem:
     def loose_Mc(self) -> float:
         """One big-M that is safe for the deviations of every sub-commitment, to fall back on (see :func:`loose_commitment_big_m`)."""
         return loose_commitment_big_m(self)
+
+    @cached_property
+    def converting_bands(self) -> dict[int, list[PowerBand]]:
+        """device index -> its power bands, for the devices with a band that states an efficiency of its own.
+
+        The efficiencies are resolved to one value per time step (see :func:`resolve_band_efficiencies`).
+        The stock of these devices depends on which band they run in,
+        so the model needs their power per band, and these devices are the only ones to get variables for it.
+        """
+        return {
+            d: resolve_band_efficiencies(
+                bands,
+                self.device_bounds.derivative_up_efficiency[d],
+                self.device_bounds.derivative_down_efficiency[d],
+            )
+            for d, bands in self.band_lookup.items()
+            if any(band.has_own_efficiency for band in bands)
+        }
 
     @cached_property
     def device_bounds(self) -> DeviceBounds:
@@ -1374,7 +1494,9 @@ def prepare_scheduling_problem(  # noqa C901
     initial_stock: float | list[float] = 0,
     stock_groups: dict[int, list[int]] | None = None,
     ems_constraint_groups: list[list[int]] | None = None,
-    device_power_bands: list[list[tuple[float, float]] | None] | None = None,
+    device_power_bands: (
+        list[list[PowerBand | tuple[float, float]] | None] | None
+    ) = None,
     coupling_groups: dict[str, list[tuple[int, float]]] | None = None,
     balance_groups: dict[str, list[int]] | None = None,
 ) -> SchedulingProblem:
@@ -1664,18 +1786,15 @@ def prepare_scheduling_problem(  # noqa C901
             f"device_power_bands lists {len(device_power_bands)} devices, "
             f"while device_constraints lists {len(device_constraints)} devices."
         )
-    band_lookup: dict[int, list[tuple[float, float]]] = {
-        d: list(bands)
-        for d, bands in enumerate(device_power_bands)
-        if bands is not None and len(bands) > 0
-    }
-    for d, bands in band_lookup.items():
-        for band in bands:
-            if len(band) != 2 or band[0] > band[1]:
+    band_lookup: dict[int, list[PowerBand]] = {}
+    for d, bands in enumerate(device_power_bands):
+        for band in bands or []:
+            if not (isinstance(band, PowerBand) or len(band) == 2) or band[0] > band[1]:
                 raise ValueError(
                     f"Invalid power band {band} for device {d}: "
                     f"expected a (min, max) pair with min <= max."
                 )
+            band_lookup.setdefault(d, []).append(PowerBand(*band))
 
     problem = SchedulingProblem(
         start=start,

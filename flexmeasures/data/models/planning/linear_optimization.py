@@ -19,6 +19,7 @@ from flexmeasures.data.models.planning.utils import (
     solver_output_kept_off_our_log_handlers,
 )
 from flexmeasures.data.models.planning.scheduling_problem import (  # noqa F401
+    PowerBand,
     aggregate_commodity_costs,
     aggregate_subcommitment_costs,
     convert_commitments_to_subcommitments,
@@ -133,7 +134,9 @@ def device_scheduler(  # noqa C901
     coupling_groups: dict[str, list[tuple[int, float]]] | None = None,
     balance_groups: dict[str, list[int]] | None = None,
     ems_constraint_groups: list[list[int]] | None = None,
-    device_power_bands: list[list[tuple[float, float]] | None] | None = None,
+    device_power_bands: (
+        list[list[PowerBand | tuple[float, float]] | None] | None
+    ) = None,
 ) -> tuple[list[pd.Series], float, SolverResults, ConcreteModel]:
     """This generic device scheduler is able to handle an EMS with multiple devices,
     with various types of constraints on the EMS level and on the device level,
@@ -186,6 +189,9 @@ def device_scheduler(  # noqa C901
                                 one of its bands at every time step (see S2 operation modes); this introduces
                                 binary variables (one per device per band per time step). Use None (per device
                                 or for the whole argument) for devices without band restrictions.
+                                A band may also be a :class:`~flexmeasures.data.models.planning.scheduling_problem.PowerBand`,
+                                with an up and/or down efficiency that applies instead of the device's own while the device runs in that band.
+                                A device with such a band gets a power variable per band, direction and time step, too.
 
     :param balance_groups:      Flow-balance constraints for internal commodity nodes (e.g. a heat or steam network without a grid connection).
                                 Each entry maps a node name to a list of device indices whose commodity-side flows must balance at every time step:
@@ -288,6 +294,7 @@ def device_scheduler(  # noqa C901
     merged_constituents = problem.merged_constituents
     Md = problem.Md
     band_lookup = problem.band_lookup
+    converting_bands = problem.converting_bands
     _initial_stock_of = problem.initial_stock_of
     coupling_device_specs = problem.coupling_device_specs
     balance_group_specs = problem.balance_group_specs
@@ -527,11 +534,54 @@ def device_scheduler(  # noqa C901
         model.sd, model.j, domain=Reals, bounds=stock_delta_slack_bounds, initialize=0
     )
 
+    # Power per band and direction, for the devices whose bands convert at their own efficiency.
+    # A band gets a variable only for the direction(s) it can flow in.
+    model.dbu = Set(
+        dimen=2,
+        initialize=[
+            (d, b)
+            for d, bands in converting_bands.items()
+            for b, band in enumerate(bands)
+            if band.max > 0
+        ],
+        doc="Set of (device, band) pairs that can flow upwards at an efficiency of their own",
+    )
+    model.dbd = Set(
+        dimen=2,
+        initialize=[
+            (d, b)
+            for d, bands in converting_bands.items()
+            for b, band in enumerate(bands)
+            if band.min < 0
+        ],
+        doc="Set of (device, band) pairs that can flow downwards at an efficiency of their own",
+    )
+    model.band_power_up = Var(model.dbu, model.j, domain=NonNegativeReals, initialize=0)
+    model.band_power_down = Var(
+        model.dbd, model.j, domain=NonPositiveReals, initialize=0
+    )
+
+    def _converted_flow_at(m, d, j):
+        """Stock change of device d during time step j that comes from its own flow."""
+        if d in converting_bands:
+            return sum(
+                m.band_power_down[d, b, j] / float(band.down_efficiency[j])
+                for b, band in enumerate(converting_bands[d])
+                if band.min < 0
+            ) + sum(
+                m.band_power_up[d, b, j] * float(band.up_efficiency[j])
+                for b, band in enumerate(converting_bands[d])
+                if band.max > 0
+            )
+        return (
+            m.device_power_down[d, j] / m.device_derivative_down_efficiency[d, j]
+            + m.device_power_up[d, j] * m.device_derivative_up_efficiency[d, j]
+        )
+
     def _stock_change_at(m, g, j):
         """Stock change of stock group g during time step j (before losses)."""
         return sum(
-            m.device_power_down[dev, j] / m.device_derivative_down_efficiency[dev, j]
-            + m.device_power_up[dev, j] * m.device_derivative_up_efficiency[dev, j]
+            _converted_flow_at(m, dev, j)
             + m.stock_delta[dev, j]
             + (m.stock_delta_slack[dev, j] if dev in stock_delta_slack_specs else 0)
             for dev in group_to_devices[g]
@@ -804,12 +854,79 @@ def device_scheduler(  # noqa C901
             for b in range(len(band_lookup[d]))
         )
 
+    # The device-level bounds follow from the bounds per band, for devices with power variables per band.
+    model.bd_shared = Set(
+        initialize=sorted(set(band_lookup) - set(converting_bands)),
+        doc="Set of devices whose power bands all convert at the device's own efficiency",
+    )
     model.device_band_choice = Constraint(model.bd, model.j, rule=device_band_choice)
     model.device_band_power_lower = Constraint(
-        model.bd, model.j, rule=device_band_power_lower
+        model.bd_shared, model.j, rule=device_band_power_lower
     )
     model.device_band_power_upper = Constraint(
-        model.bd, model.j, rule=device_band_power_upper
+        model.bd_shared, model.j, rule=device_band_power_upper
+    )
+
+    # Power per band: zero unless the device runs in the band, and then within the band.
+    # A band through zero needs no lower limit on either direction;
+    # the device's sign constraints keep it from flowing in both directions at once.
+    def band_power_up_lower(m, d, b, j):
+        lowest = converting_bands[d][b].min
+        if lowest <= 0:
+            return Constraint.Skip
+        return m.band_power_up[d, b, j] >= lowest * m.device_band[d, b, j]
+
+    def band_power_up_upper(m, d, b, j):
+        return (
+            m.band_power_up[d, b, j]
+            <= converting_bands[d][b].max * m.device_band[d, b, j]
+        )
+
+    def band_power_down_lower(m, d, b, j):
+        return (
+            m.band_power_down[d, b, j]
+            >= converting_bands[d][b].min * m.device_band[d, b, j]
+        )
+
+    def band_power_down_upper(m, d, b, j):
+        highest = converting_bands[d][b].max
+        if highest >= 0:
+            return Constraint.Skip
+        return m.band_power_down[d, b, j] <= highest * m.device_band[d, b, j]
+
+    def band_power_up_sum(m, d, j):
+        """The upwards power of a device is that of the band it runs in."""
+        return m.device_power_up[d, j] == sum(
+            m.band_power_up[d, b, j]
+            for b, band in enumerate(converting_bands[d])
+            if band.max > 0
+        )
+
+    def band_power_down_sum(m, d, j):
+        """The downwards power of a device is that of the band it runs in."""
+        return m.device_power_down[d, j] == sum(
+            m.band_power_down[d, b, j]
+            for b, band in enumerate(converting_bands[d])
+            if band.min < 0
+        )
+
+    model.bd_converting = Set(
+        initialize=sorted(converting_bands),
+        doc="Set of devices with a power band that converts at an efficiency of its own",
+    )
+    model.band_power_up_lower = Constraint(model.dbu, model.j, rule=band_power_up_lower)
+    model.band_power_up_upper = Constraint(model.dbu, model.j, rule=band_power_up_upper)
+    model.band_power_down_lower = Constraint(
+        model.dbd, model.j, rule=band_power_down_lower
+    )
+    model.band_power_down_upper = Constraint(
+        model.dbd, model.j, rule=band_power_down_upper
+    )
+    model.band_power_up_sum = Constraint(
+        model.bd_converting, model.j, rule=band_power_up_sum
+    )
+    model.band_power_down_sum = Constraint(
+        model.bd_converting, model.j, rule=band_power_down_sum
     )
 
     # Add objective

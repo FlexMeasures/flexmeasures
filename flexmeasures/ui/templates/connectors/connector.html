@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% set active_page = "connectors" %}
+{% block title %} Connector: {{ section.connector.name }} {% endblock %}
+{% block divs %}
+{% set id_suffix = "" %}
+
+<div class="container-fluid px-0">
+  <div class="row gx-0">
+
+    <div class="col-md-2 col-action-left">
+      <div class="header-action-button mt-3">
+        <div>
+          <a href="{{ url_for('ConnectorUI:index') }}" class="btn btn-sm btn-responsive btn-info nav-button mb-3" title="Back to all connectors">All connectors</a>
+        </div>
+        <div>
+          {% include "connectors/_new_pairing_code.html" %}
+        </div>
+      </div>
+    </div>
+
+    <div class="col-md-8">
+      {% include "connectors/_connector_cards.html" %}
+    </div>
+    <div class="col-md-2"></div>
+  </div>
+</div>
+
+{% include "connectors/_connector_script.html" %}
+
+{% endblock %}

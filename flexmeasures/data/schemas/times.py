@@ -12,6 +12,7 @@ from pytz import all_timezones_set
 import pandas as pd
 
 from flexmeasures.data.schemas.utils import FMValidationError, MarshmallowClickMixin
+from flexmeasures.utils.time_utils import as_user_time
 
 
 class DurationValidationError(FMValidationError):
@@ -134,6 +135,17 @@ class AwareDateTimeField(MarshmallowClickMixin, fields.AwareDateTime):
         """
         value = value.replace(" ", "+")
         return super()._deserialize(value, attr, data, **kwargs)
+
+
+class StoredUTCDateTimeField(AwareDateTimeField):
+    """Like AwareDateTimeField, for a column that stores UTC time without a timezone.
+
+    Serializes in the timezone of the user making the request (see as_user_time),
+    so a naive value from such a column is not passed on as if it were local time.
+    """
+
+    def _serialize(self, value: datetime | None, attr, obj, **kwargs):
+        return super()._serialize(as_user_time(value), attr, obj, **kwargs)
 
 
 def validate_storable_belief_time(value: datetime):

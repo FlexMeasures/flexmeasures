@@ -634,6 +634,21 @@ def test_post_and_patch_automation_monitoring(
             AssetAuditLog.event.contains("monitoring switched on"),
         )
     ).all()
+    # The UI edits through the API too, so the audit log does not claim it was "via API" (#2858).
+    events = db.session.scalars(
+        select(AssetAuditLog.event).where(
+            AssetAuditLog.affected_asset_id == battery.id,
+            AssetAuditLog.event.contains(f"({automation.id})"),
+        )
+    ).all()
+    assert any(
+        e.startswith("Created automation") and e.endswith(" via the API or UI.")
+        for e in events
+    ), events
+    assert any(
+        e.startswith("Updated automation") and e.endswith(" Via the API or UI.")
+        for e in events
+    ), events
 
 
 @pytest.mark.parametrize(
@@ -1305,6 +1320,26 @@ def test_automation_min_interval_defaults():
     assert automation_min_interval("reporting", setting) == timedelta(minutes=15)
     assert automation_min_interval("ingestion", setting) == timedelta(minutes=1)
     assert automation_min_interval("a-plugin-type", setting) == timedelta(minutes=15)
+
+
+def test_automation_min_interval_of_a_type_follows_its_queue(app, monkeypatch):
+    """A type without a key of its own gets the minimum interval of the queue its jobs go to, before the default."""
+    from flexmeasures.data.services.automations import automation_min_interval
+    from flexmeasures.data.tests.plugins.mock_ingestion import __automation_types__
+    from flexmeasures.utils.config_defaults import Config
+
+    handler = __automation_types__[0]
+    monkeypatch.setattr(
+        app,
+        "automation_handlers",
+        {**app.automation_handlers, handler.type_id: handler},
+    )
+    setting = Config.FLEXMEASURES_AUTOMATION_MIN_INTERVAL
+    assert automation_min_interval(handler.type_id, setting) == timedelta(minutes=1)
+    # The key of the type itself goes before the key of its queue.
+    assert automation_min_interval(
+        handler.type_id, {**setting, handler.type_id: timedelta(minutes=5)}
+    ) == timedelta(minutes=5)
 
 
 @pytest.mark.parametrize(

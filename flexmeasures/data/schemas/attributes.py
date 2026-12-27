@@ -25,6 +25,34 @@ class JSON(fields.Field):
         return json.dumps(value)
 
 
+class JSONObject(JSON):
+    """A JSON object (a dict), such as attributes, which are stored as a dict in a JSONB column.
+
+    Like ``JSON``, it also accepts a JSON-encoded string, for backward compatibility.
+    """
+
+    def _deserialize(self, value, attr, data, **kwargs) -> dict:
+        value = super()._deserialize(value, attr, data, **kwargs)
+        if not isinstance(value, dict):
+            raise ValidationError(
+                f'Must be a JSON object, such as {{"key": "value"}}, not {_describe_json_type(value)}.'
+            )
+        return value
+
+
+def _describe_json_type(value) -> str:
+    """Name the JSON type of a deserialized value, for an error message, such as "a list"."""
+    if isinstance(value, bool):
+        return "a boolean"
+    if isinstance(value, (int, float)):
+        return "a number"
+    if isinstance(value, str):
+        return "a string"
+    if isinstance(value, list):
+        return "a list"
+    return "null"
+
+
 # How each of a sensor's values relates to its interval (the sensor attribute ``cell-method``),
 # following the cell methods of the CF Conventions (section 7.3, with the method names in Appendix E), such as ``time: sum``:
 # https://cfconventions.org/Data/cf-conventions/cf-conventions-1.11/cf-conventions.html#cell-methods

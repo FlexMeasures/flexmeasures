@@ -17,6 +17,7 @@ from flexmeasures.data.models.automations import Automation, AutomationRun
 from flexmeasures.data.services.automation_monitoring import (
     unalerted_failure_criterion,
 )
+from flexmeasures.data.services.automations import setting_for_automation_type
 from flexmeasures.utils.time_utils import server_now
 
 # Pruning runs at most this often, however often `flexmeasures jobs run-automations` runs.
@@ -32,30 +33,32 @@ def _expired(
     """Return the criterion for a run scheduled longer ago than the time-to-live of its automation type.
 
     :param ttl_setting: FLEXMEASURES_AUTOMATION_DBLOGS_TTL:
-                        a timedelta for all types, or a timedelta per type, with "default" for types not named.
+                        a timedelta for all types, or a timedelta per type or per queue of a type, with "default" for types named neither way.
                         None keeps runs forever, whether for all types or for one type.
     """
     if ttl_setting is None:
         return false()
     if isinstance(ttl_setting, timedelta):
         return AutomationRun.scheduled_at < now - ttl_setting
-    named_types = [
-        automation_type
-        for automation_type in ttl_setting
-        if automation_type != "default"
-    ]
-    criteria = [
-        and_(
-            AutomationRun.automation_type == automation_type,
-            AutomationRun.scheduled_at < now - ttl_setting[automation_type],
-        )
-        for automation_type in named_types
-        if ttl_setting[automation_type] is not None
-    ]
+    # The types named in the setting, and the registered types, which the setting may name by their queue.
+    listed_types = sorted(
+        (set(ttl_setting) - {"default"})
+        | set(getattr(current_app, "automation_handlers", {}))
+    )
+    criteria = []
+    for automation_type in listed_types:
+        ttl = setting_for_automation_type(ttl_setting, automation_type)
+        if ttl is not None:
+            criteria.append(
+                and_(
+                    AutomationRun.automation_type == automation_type,
+                    AutomationRun.scheduled_at < now - ttl,
+                )
+            )
     if ttl_setting.get("default") is not None:
         criteria.append(
             and_(
-                AutomationRun.automation_type.notin_(named_types),
+                AutomationRun.automation_type.notin_(listed_types),
                 AutomationRun.scheduled_at < now - ttl_setting["default"],
             )
         )

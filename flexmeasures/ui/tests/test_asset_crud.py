@@ -199,6 +199,33 @@ def test_asset_page(db, client, setup_assets, as_prosumer_user1, view):
         assert "Location".encode() in asset_page.data
 
 
+def highlighted_menu_links(html: bytes) -> list[str]:
+    """The links of the menu items marked active."""
+    return re.findall(r'class="nav-item active".*?href="/([^"]*)"', html.decode(), re.S)
+
+
+@pytest.mark.parametrize(
+    "email, expected",
+    [
+        # Without the Assets item, a user reaches assets through My Account (#2864).
+        ("test_prosumer_user@seita.nl", "accounts/{account_id}"),
+        ("flexmeasures-admin@seita.nl", "assets"),
+    ],
+)
+def test_asset_page_highlights_the_menu_item_leading_to_it(
+    db, client, setup_assets, email, expected
+):
+    asset = find_user_by_email("test_prosumer_user@seita.nl").account.generic_assets[0]
+    expected = expected.format(account_id=asset.account_id)
+    login(client, email, "testtest")
+    asset_page = client.get(
+        url_for("AssetCrudUI:properties", id=asset.id), follow_redirects=True
+    )
+    logout(client)
+    assert asset_page.status_code == 200
+    assert highlighted_menu_links(asset_page.data) == [expected]
+
+
 @pytest.mark.parametrize("default_view", ["Automations", "Graphs"])
 def test_asset_page_opens_the_view_set_as_default(
     db, client, setup_assets, as_prosumer_user1, default_view
@@ -510,6 +537,35 @@ def test_assets_of_an_account_need_read_access_to_it(
     response = client.get(f"/assets/owned_by/{other_account.id}")
     assert response.status_code == 403
     assert other_account.name.encode() not in response.data
+
+
+def test_assets_of_an_account_offer_to_create_one_there(
+    client, db, setup_assets, as_admin
+):
+    """The page listing an organisation's assets is titled after it, and creates new assets in it."""
+    from flexmeasures.data.services.users import find_user_by_email
+
+    account = find_user_by_email("test_prosumer_user@seita.nl").account
+    response = client.get(f"/assets/owned_by/{account.id}")
+    assert response.status_code == 200
+    assert (
+        f'<h2 class="fm-listing-title">Assets of {account.name}</h2>'.encode()
+        in response.data
+    )
+    assert f'href="/assets/new?account_id={account.id}"'.encode() in response.data
+
+
+def test_asset_listing_shows_asset_type_icons(client, db, setup_assets, as_admin):
+    """The asset listing gets the icon of each asset type, the same as the asset tree shows."""
+    from flexmeasures.ui.utils.view_utils import svg_asset_icon_name
+
+    response = client.get(url_for("AssetCrudUI:index"))
+    assert response.status_code == 200
+    icons = re.search(rb"assetTypeIcons: (\{.*?\}),", response.data)
+    assert icons is not None, "the asset listing does not embed the asset type icons"
+    icons = json.loads(icons.group(1))
+    assert icons["battery"] == svg_asset_icon_name("battery")
+    assert icons["battery"] != svg_asset_icon_name("no-such-type")
 
 
 def test_inherited_flex_context_in_editor(

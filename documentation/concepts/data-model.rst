@@ -55,6 +55,18 @@ However, in practice (for now), we default to storage scheduling for everything 
 You can add default types (and other useful things like data sources and user roles) by running ``flexmeasures add initial-structure``.
 You can add your own types, which is useful for plugin logic (an example is the ``"weather station"`` type for a plugin that reads in weather forecasts). The CLI command for this is ``flexmeasures add asset-type``.
 
+About attributes and their namespaces
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Assets and sensors have attributes: a JSON object for details and settings that have no field of their own.
+A top-level key of the attributes can act as a namespace, grouping the details of one connector or plugin (for example, ``s2`` for an S2 connector).
+Through the API, a client can read and update one namespace alone, with the ``namespace`` parameter of ``GET`` and ``PATCH`` on ``/api/v3_0/assets/<id>`` and ``/api/v3_0/sensors/<id>`` (e.g. ``?namespace=s2``).
+Its ETag then covers only that namespace, so clients that each keep to their own namespace do not get in each other's way.
+
+Every change to the attributes is recorded in the asset's audit log, per namespace (e.g. ``attributes.s2``), with its old and new value (an entry of over 500 characters is shortened in the middle).
+So attributes are meant for fairly steady details and settings.
+Values that change often (such as a state of charge or a status that changes many times a day) belong in sensors, as time series data.
+
 Sensors
 ---------
 
