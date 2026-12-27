@@ -300,6 +300,9 @@ source = "vcs"
 
 [tool.pytest.ini_options]
 addopts = "--strict-markers --ignore=docker-compose-data"
+# The upgrade test needs a Redis and a PostgreSQL server of its own, so it only runs when named, as in .github/workflows/e2e.yml.
+# The other patterns are pytest's defaults, which this setting replaces.
+norecursedirs = ["*.egg", ".*", "_darcs", "build", "CVS", "dist", "node_modules", "venv", "{arch}", "tests/e2e"]
 markers = [
     "skip_github: skip test in GitHub Actions. Useful in case the test passes, but breaks the test suite on GH Actions."
 ]

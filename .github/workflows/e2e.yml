@@ -1,0 +1,58 @@
+name: e2e
+on:
+  push:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    name: "Upgrade a database that is in use"
+    # The test waits for midnight (UTC) when that is less than ten minutes away.
+    timeout-minutes: 30
+    steps:
+      - name: Check out src from Git
+        uses: actions/checkout@v6
+
+      - name: Set up test environment
+        uses: ./.github/actions/setup-test-env
+        with:
+          python-version: "3.12"
+
+      - name: Run the upgrade test
+        run: uv run pytest -v --noconftest --durations=0 tests/e2e/test_upgrade.py
+        env:
+          FM_E2E_ADMIN_DB_URI: postgresql://flexmeasures_test:flexmeasures_test@127.0.0.1:5432/postgres
+          FM_E2E_REDIS: "127.0.0.1:6379::0"
+          FM_E2E_VENV: ${{ runner.temp }}/e2e-venv
+    env:
+      PGHOST: 127.0.0.1
+      PGPORT: 5432
+      PGUSER: flexmeasures_test
+      PGDB: flexmeasures_test
+      PGPASSWORD: flexmeasures_test
+    services:
+      postgres:
+        image: postgres:17.4
+        env:
+          POSTGRES_USER: flexmeasures_test
+          POSTGRES_PASSWORD: flexmeasures_test
+          POSTGRES_DB: flexmeasures_test
+        ports:
+          - 5432:5432
+        # needed because the postgres container does not provide a healthcheck
+        options: >-
+          --health-cmd "pg_isready -U flexmeasures_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
