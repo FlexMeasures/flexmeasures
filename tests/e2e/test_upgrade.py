@@ -57,8 +57,8 @@ def host(request, tmp_path):
     s = Stack(tmp_path)
     s.install_release(request.param)
     s.empty_redis()
-    s.create_database()
     try:
+        s.create_database()
         s.cli("db", "upgrade")
         s.add_toy_account()
         s.serve()

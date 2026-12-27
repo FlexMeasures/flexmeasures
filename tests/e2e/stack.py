@@ -50,9 +50,6 @@ class Stack:
         redis_host, redis_port, redis_password, redis_db = os.environ[
             "FM_E2E_REDIS"
         ].split(":")
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            self.port = s.getsockname()[1]
         for name in ("wsgi.py", "gunicorn.conf.py"):
             shutil.copy(REPO / name, self.home / name)
         self.processes = []
@@ -222,6 +219,9 @@ class Stack:
 
     def serve(self):
         """Start the server and a worker, and wait until the server answers."""
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
         gunicorn = f"--bind 127.0.0.1:{self.port} --workers 2 --threads 4 --preload --config gunicorn.conf.py"
         self.start(
             "server", f"{self.venv}/bin/gunicorn", *gunicorn.split(), "wsgi:application"
