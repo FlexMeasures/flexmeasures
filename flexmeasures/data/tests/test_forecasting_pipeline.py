@@ -295,6 +295,61 @@ def _load_target_values(target_sensor, regressor_sensor) -> pd.Series:
     return pipeline.load_data_all_beliefs()[pipeline.target]
 
 
+@pytest.mark.parametrize(
+    "timezone, utc_offsets",
+    [
+        ("Europe/Amsterdam", ["+02:00", "+01:00"]),
+        # Hours start at half past the hour in UTC
+        ("Australia/Adelaide", ["+10:30", "+09:30"]),
+    ],
+)
+def test_load_data_all_beliefs_keeps_event_starts_around_a_clock_change(
+    setup_fresh_test_forecast_data, fresh_db, timezone, utc_offsets
+):
+    """Hourly data that includes the hour that occurs twice keeps its event starts, as they are on the sensor's own slots already."""
+    source = fresh_db.session.scalars(
+        select(DataSource).filter_by(name="Seita", type="demo script")
+    ).one()
+    sensor = Sensor(
+        name="hourly sensor",
+        generic_asset=setup_fresh_test_forecast_data["solar-sensor"].generic_asset,
+        unit="kW",
+        event_resolution=timedelta(hours=1),
+        timezone=timezone,
+    )
+    day = "2025-10-26" if timezone == "Europe/Amsterdam" else "2025-04-06"
+    event_starts = pd.date_range(day, periods=25, freq="h", tz=timezone)
+    assert [str(t)[-6:] for t in event_starts if t.hour == 2] == utc_offsets
+    fresh_db.session.add_all(
+        TimedBelief(
+            sensor=sensor,
+            source=source,
+            event_start=event_start,
+            belief_horizon=timedelta(0),
+            event_value=value,
+        )
+        for value, event_start in enumerate(event_starts.tz_convert("UTC"))
+    )
+    fresh_db.session.flush()
+
+    pipeline = BasePipeline(
+        target_sensor=sensor,
+        future_regressors=[],
+        past_regressors=[],
+        n_steps_to_predict=1,
+        max_forecast_horizon=1,
+        forecast_frequency=1,
+        event_starts_after=event_starts[0],
+        event_ends_before=event_starts[-1] + timedelta(hours=1),
+    )
+    loaded_data = pipeline.load_data_all_beliefs()
+
+    assert loaded_data["event_start"].dt.tz_localize("UTC").tolist() == list(
+        event_starts
+    )
+    assert loaded_data[pipeline.target].tolist() == list(range(25))
+
+
 def test_load_data_all_beliefs_applies_target_source_filters(
     setup_fresh_test_forecast_data,
     fresh_db,

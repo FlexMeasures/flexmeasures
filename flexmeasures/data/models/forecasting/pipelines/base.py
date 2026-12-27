@@ -12,6 +12,7 @@ from timely_beliefs import utils as tb_utils
 from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.models.forecasting.exceptions import NotEnoughDataException
 from flexmeasures.data.schemas.sensors import SensorReference
+from flexmeasures.utils.time_utils import floor_to_resolution
 
 
 class _AnnotationRegressorProxy:
@@ -499,16 +500,9 @@ class BasePipeline:
             try:
                 # We resample regressors to the target sensor's resolution so they align in time.
                 # This ensures the resulting DataFrame can be used directly for predictions.
-                event_starts = df.event_starts
-                try:
-                    floored = event_starts.floor(self.target_sensor.event_resolution)
-                except Exception:
-                    # DST ambiguity: convert to UTC, floor, convert back to original tz.
-                    floored = (
-                        event_starts.tz_convert("UTC")
-                        .floor(self.target_sensor.event_resolution)
-                        .tz_convert(event_starts.tz)
-                    )
+                floored = floor_to_resolution(
+                    df.event_starts, self.target_sensor.event_resolution
+                )
                 df = tb_utils.replace_multi_index_level(df, "event_start", floored)
             except Exception as e:
                 logging.warning(f"Error during custom resample for {name}: {e}")
