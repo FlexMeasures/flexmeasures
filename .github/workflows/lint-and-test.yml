@@ -157,13 +157,23 @@ jobs:
                    SELECT sensor.id, data_source.id, t, interval '0', 0.5, random()
                      FROM sensor, data_source,
                           generate_series(date_trunc('hour', now()) - interval '120 days', date_trunc('hour', now()), interval '1 hour') AS t;"
-          beliefs=$(psql -Atc "SELECT count(*) FROM timed_belief")
+          contents() {
+            psql -At -c "SELECT count(*), sum(event_value::numeric) FROM timed_belief"
+          }
+          structure() {
+            psql -At -c "SELECT indexdef FROM pg_indexes WHERE tablename = 'timed_belief' ORDER BY 1" \
+                     -c "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'timed_belief'::regclass AND contype IN ('p', 'f') ORDER BY 1" \
+                     -c "SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgrelid = 'timed_belief'::regclass AND NOT tgisinternal ORDER BY 1"
+          }
+          contents > contents_before.txt
+          structure > structure_before.txt
           uv run flexmeasures db-ops enable-timescaledb --force --chunk-time-interval "7 days"
           # Down past d4a7c1e93b52 and b7e5a2c40f18, which change timed_belief's primary key and indexes, and up again.
           uv run flexmeasures db downgrade 3bc1e29ca1f4
           uv run flexmeasures db upgrade
           uv run flexmeasures db-ops disable-timescaledb --force
-          test "$(psql -Atc "SELECT count(*) FROM timed_belief")" = "$beliefs"
+          contents | diff contents_before.txt -
+          structure | diff structure_before.txt -
     env:
       PGHOST: 127.0.0.1
       PGPORT: 5432
