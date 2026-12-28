@@ -33,7 +33,13 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import INTERVAL, REGCLASS
 from sqlalchemy.orm import Session
-from sqlalchemy.schema import AddConstraint, CreateSchema, CreateTable, DropSchema
+from sqlalchemy.schema import (
+    AddConstraint,
+    CreateSchema,
+    CreateTable,
+    DropConstraint,
+    DropSchema,
+)
 from sqlalchemy.sql.elements import Cast
 
 from flexmeasures.data.models.time_series import (
@@ -368,7 +374,8 @@ def convert_to_plain_table(session: Session) -> int:
     a plain timed_belief is created from the data model in its place (with the same primary key, indexes, foreign keys and trigger),
     the beliefs are copied over (decompressing on the way),
     and the hypertable is dropped, with its chunks and compression policy.
-    The indexes and foreign keys are added after the copy, as building them in one go is faster than maintaining them row by row.
+    The primary key, indexes and foreign keys are added after the copy,
+    as building them in one go is faster than maintaining them row by row, and leaves the indexes compact.
     The trigger is installed last, as sensor_data_source already lists every sensor and source that has beliefs.
     It all happens in the session's transaction, which holds an exclusive lock on timed_belief from the start,
     so reads and writes wait until it is committed or rolled back.
@@ -405,6 +412,8 @@ def convert_to_plain_table(session: Session) -> int:
     )
 
     session.execute(CreateTable(TIMED_BELIEF, include_foreign_key_constraints=[]))
+    primary_key = TIMED_BELIEF.primary_key
+    session.execute(DropConstraint(primary_key))
     # SQLAlchemy only keeps the row count of an INSERT when asked to.
     n_copied = session.execute(
         insert(TIMED_BELIEF)
@@ -414,10 +423,12 @@ def convert_to_plain_table(session: Session) -> int:
         )
         .execution_options(preserve_rowcount=True)
     ).rowcount
+    # Without isolate_from_table=False, SQLAlchemy would leave the constraint out of any CREATE TABLE that follows in this process.
+    session.execute(AddConstraint(primary_key, isolate_from_table=False))
     for index in TIMED_BELIEF.indexes:
         index.create(bind=connection)
     for foreign_key in TIMED_BELIEF.foreign_key_constraints:
-        session.execute(AddConstraint(foreign_key))
+        session.execute(AddConstraint(foreign_key, isolate_from_table=False))
     create_sensor_data_source_trigger(TIMED_BELIEF, connection)
     session.execute(DropSchema(OLD_HYPERTABLE_SCHEMA, cascade=True))
     session.execute(DDL("ANALYZE %(fullname)s").against(TIMED_BELIEF))

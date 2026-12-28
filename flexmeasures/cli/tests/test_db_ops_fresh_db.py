@@ -4,7 +4,7 @@ import pandas as pd
 import pytest
 import timely_beliefs as tb
 from pytz import utc
-from sqlalchemy import column, inspect, select, table
+from sqlalchemy import column, func, insert, inspect, literal, select, table, text, true
 from sqlalchemy.schema import DropSchema
 
 from flexmeasures.cli.tests.utils import check_command_ran_without_error
@@ -37,6 +37,10 @@ def plain_timed_belief_afterwards(fresh_db):
         TimedBelief.__table__.drop(bind=connection, checkfirst=True)
         TimedBelief.__table__.create(bind=connection)
         create_sensor_data_source_trigger(None, connection)
+        # Converting must not make SQLAlchemy leave constraints out of tables it creates later in this process.
+        timed_belief = inspect(connection)
+        assert timed_belief.get_pk_constraint("timed_belief")["constrained_columns"]
+        assert len(timed_belief.get_foreign_keys("timed_belief")) == 2
 
 
 @pytest.fixture(scope="function")
@@ -219,6 +223,49 @@ def test_disable_timescaledb(
     result = app.test_cli_runner().invoke(disable_timescaledb, ["--force"])
     check_command_ran_without_error(result)
     assert "not a hypertable" in result.output
+
+
+def test_disable_timescaledb_leaves_compact_indexes(
+    app,
+    fresh_db,
+    setup_dummy_data_fresh_db,
+    timescaledb_server,
+    plain_timed_belief_afterwards,
+):
+    """The indexes of the plain table, including its primary key, are as small as freshly built ones."""
+    from flexmeasures.cli.db_ops import disable_timescaledb, enable_timescaledb
+
+    # Enough beliefs for the indexes to span many pages.
+    beliefs = TimedBelief.__table__
+    shifts = func.generate_series(1, 50).table_valued("shift").render_derived()
+    values = {c.name: c for c in beliefs.columns}
+    values["belief_horizon"] = beliefs.c.belief_horizon + shifts.c.shift * literal(
+        timedelta(minutes=1)
+    )
+    fresh_db.session.execute(
+        insert(beliefs).from_select(
+            list(values), select(*values.values()).join(shifts, true())
+        )
+    )
+    fresh_db.session.commit()
+    for command, options in (
+        (enable_timescaledb, ["--force", "--chunk-time-interval", "1 day"]),
+        (disable_timescaledb, ["--force"]),
+    ):
+        check_command_ran_without_error(app.test_cli_runner().invoke(command, options))
+
+    def index_sizes() -> dict[str, int]:
+        names = [*_index_names(fresh_db.engine), beliefs.primary_key.name]
+        return {
+            name: fresh_db.session.execute(
+                select(func.pg_relation_size(name))
+            ).scalar_one()
+            for name in names
+        }
+
+    sizes = index_sizes()
+    fresh_db.session.execute(text("REINDEX TABLE timed_belief"))
+    assert sizes == index_sizes()
 
 
 def test_enable_timescaledb_without_timescaledb(
