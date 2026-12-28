@@ -4,6 +4,11 @@
 FlexMeasures CLI Changelog
 **************************
 
+since v1.3.0 | January xx, 2027
+=================================
+
+* Add ``flexmeasures db-ops enable-timescaledb`` to convert the ``timed_belief`` table into a compressed TimescaleDB hypertable (with ``--chunk-time-interval`` and ``--compress-after``), and ``flexmeasures db-ops disable-timescaledb`` to go back to a plain table. See :ref:`host-data-timescaledb`.
+
 since v1.2.1 | December 21, 2026
 =================================
 
