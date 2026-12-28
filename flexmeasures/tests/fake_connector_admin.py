@@ -51,23 +51,23 @@ class FakeConnectorAdmin:
         self.deployment = "LAN"
         self.devices: list[dict] = [
             {
-                "node_id": "rm-11111111-aaaa-bbbb-cccc-000000000001",
+                "node-id": "rm-11111111-aaaa-bbbb-cccc-000000000001",
                 "name": "Heat pump RM",
-                "asset_id": 42,
-                "paired_at": "2026-10-10T09:15:00+00:00",
+                "asset-id": 42,
+                "paired-at": "2026-10-10T09:15:00+00:00",
                 "connected": True,
-                "last_seen": "2026-10-17T08:59:30+00:00",
-                "control_type": "PEBC",
+                "last-seen": "2026-10-17T08:59:30+00:00",
+                "control-type": "PEBC",
                 "address": "192.168.1.23",
             },
             {
-                "node_id": "rm-22222222-aaaa-bbbb-cccc-000000000002",
+                "node-id": "rm-22222222-aaaa-bbbb-cccc-000000000002",
                 "name": None,
-                "asset_id": None,
-                "paired_at": "2026-10-16T17:40:00+00:00",
+                "asset-id": None,
+                "paired-at": "2026-10-16T17:40:00+00:00",
                 "connected": False,
-                "last_seen": "2026-10-16T17:41:12+00:00",
-                "control_type": "FRBC",
+                "last-seen": "2026-10-16T17:41:12+00:00",
+                "control-type": "FRBC",
                 "address": None,
             },
         ]
@@ -89,7 +89,7 @@ class FakeConnectorAdmin:
         self.candidates_supported = True
         self.candidates: list[dict] = [
             {
-                "node_id": "rm-33333333-aaaa-bbbb-cccc-000000000003",
+                "node-id": "rm-33333333-aaaa-bbbb-cccc-000000000003",
                 "kind": "longpolling",
                 "name": "Boiler RM",
                 "brand": "Acme",
@@ -153,14 +153,14 @@ class FakeConnectorAdmin:
             "status": self.status,
             "connector": self.connector,
             "version": "0.10.0",
-            "started_at": self.started_at.isoformat(),
-            "endpoint_name": self.endpoint_name,
-            "node_id": self.node_id,
+            "started-at": self.started_at.isoformat(),
+            "endpoint-name": self.endpoint_name,
+            "node-id": self.node_id,
             "fingerprint": self.fingerprint,
-            "pairing_url": self.pairing_url,
+            "pairing-url": self.pairing_url,
             "deployment": self.deployment,
-            "devices_paired": len(self.devices),
-            "devices_connected": sum(1 for d in self.devices if d["connected"]),
+            "devices-paired": len(self.devices),
+            "devices-connected": sum(1 for d in self.devices if d["connected"]),
         }
         if self.detail is not None:
             health["detail"] = self.detail
@@ -182,7 +182,7 @@ class FakeConnectorAdmin:
             and now - self.last_code_at < self.min_code_interval
         ):
             context.status_code = 429
-            return {"error": "rate_limited", "retry_after": 5}
+            return {"error": "rate_limited", "retry-after": 4}
         self.last_code_at = now
         code = f"flexmeasures-A7k2Q{len(self.codes_issued)}"
         self.codes_issued.append(code)
@@ -190,11 +190,11 @@ class FakeConnectorAdmin:
         expires_at = datetime.now(timezone.utc) + timedelta(seconds=300)
         return {
             "code": code,
-            "expires_at": expires_at.isoformat(),
+            "expires-at": expires_at.isoformat(),
             "ttl": 300,
             "fingerprint": self.fingerprint,
-            "pairing_url": self.pairing_url,
-            "qr_svg": self.qr_svg,
+            "pairing-url": self.pairing_url,
+            "qr-svg": self.qr_svg,
         }
 
     def _unpair(self, request, context):
@@ -202,7 +202,7 @@ class FakeConnectorAdmin:
         if error is not None:
             return error
         node_id = unquote(request.path.rsplit("/", 1)[-1])
-        remaining = [d for d in self.devices if d["node_id"] != node_id]
+        remaining = [d for d in self.devices if d["node-id"] != node_id]
         if len(remaining) == len(self.devices):
             context.status_code = 404
             return {"error": "not_found"}
@@ -212,7 +212,7 @@ class FakeConnectorAdmin:
         return None
 
     def _find_candidate(self, node_id: str) -> dict | None:
-        return next((c for c in self.candidates if c["node_id"] == node_id), None)
+        return next((c for c in self.candidates if c["node-id"] == node_id), None)
 
     def _candidates(self, request, context):
         error = self._guard(request, context)
@@ -237,7 +237,7 @@ class FakeConnectorAdmin:
             context.status_code = 404
             return {"error": "not_found"}
         if action == "pair":
-            code = (request.json() or {}).get("pairing_code")
+            code = (request.json() or {}).get("pairing-code")
             if code != self.candidate_codes.get(node_id):
                 context.status_code = 400
                 return {"error": "invalid_pairing_code"}
@@ -249,7 +249,7 @@ class FakeConnectorAdmin:
         else:
             # Withdraw the code of a device which asked for ours (kind "prepare"), as cemlib queues cancelPreparePairing to it.
             candidate.update(kind="longpolling", prepared=False)
-            candidate.pop("pairing_code", None)
+            candidate.pop("pairing-code", None)
         context.status_code = 202
         return {}
 

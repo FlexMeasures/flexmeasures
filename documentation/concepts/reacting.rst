@@ -171,6 +171,7 @@ The reaction curve
 
 The curve is linear between two points and flat beyond its first and last point.
 A repeated deviation is a jump between two of the device's operation modes; right at a jump, the setpoint on the side of zero deviation applies, so the device moves only once it must.
+A deviation within a rounding error of a jump (FlexMeasures uses 1e-9, in the curve's unit) counts as right at the jump.
 A jump at exactly zero deviation has no such side: there, the device keeps its scheduled value (one of the jump's two setpoints).
 No segment between two different deviations runs through a hole between the device's modes.
 Where the curve jumps between two operation modes, a device (a charger with a minimum power, say) can switch on and off as the deviation changes a little; near a group limit this shows too.
@@ -200,7 +201,16 @@ a device with a stock values a kWh more (or less) by the best trade the plan lea
 and only where its stock stays within its limits in between (a soft limit counts at its breach price).
 Where the plan holds a device strictly within its own bounds, that value equals the plan's marginal price, so a deviation between the kinks around the plan passes.
 Where the plan holds it at one of its own bounds, the value may differ: a battery discharging all it can into a dear hour, before a cheap one, keeps discharging when the load drops, rather than holding the import at a capacity.
+Likewise, a charger that is off in the plan because its least power does not fit within a site capacity starts to charge once a drop in load makes room for it, if the energy is worth it.
 And at a kink the plan sits on, the value decides the side: a curtailed PV panel at an export limit produces more when the load rises, but is not curtailed further to fill an import capacity at a positive price.
+For a device with ``operation-modes`` that state a ``charging-efficiency`` or ``discharging-efficiency`` of their own, a kWh has no single value, as it depends on the mode the device moves to.
+So the curve weighs each setpoint by what it saves or costs in the rest of the schedule, over every mode the device can run in later, each at its own efficiency, with its stock within its limits throughout:
+a heat pump with a backup heater, say, runs its backup on a large surplus if the extra heat lets it leave its compressor off in a later hour.
+Hours before the slot count as run by the plan.
+A setpoint is a power, and does not say in which mode to run.
+Where such modes overlap, or meet at that power, the curve counts on the one that suits the device best there.
+A client that runs the device in another one may fill or empty the stock faster than the curve counted on.
+The same goes for a client that holds a setpoint back (to keep a group within its range, say) and so ends up in a less efficient mode.
 Where several powers cost the same, the one nearest the plan wins.
 So at a hard capacity a device jumps to its next mode exactly where its current mode stops keeping the connection within it,
 at a breach-priced one where the breach costs as much as over-absorbing past another kink, and on the price kink halfway across the hole.
@@ -216,7 +226,7 @@ The peak breach of a breach-priced site capacity (the "any breach" part of its b
 seen from one slot, with the other slots keeping their plans, it costs its price beyond the largest breach the plan has in the other slots, or beyond the capacity where they breach nothing.
 So a device absorbs a deviation that would raise the peak more readily than one that stays within a breach the window has anyway.
 Breaches before the schedule's start, such as an earlier peak in the same billing month, are not known to the curve.
-Not yet counted in the curve, in a device's value: storage losses, the device's own commitments, and trades through other devices.
+Not yet counted in the curve, in a device's value: storage losses (except for a device whose modes state their own efficiencies), the device's own commitments, and trades through other devices.
 
 The curve says which mode the cost prefers at each deviation; whether and when the device actually changes mode is up to the client's own policy for the device,
 such as a minimum time between two mode changes, or a minimum time in a mode, against flapping around a jump.

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import time
 
 from isodate import duration_isoformat as original_duration_isoformat
 import pandas as pd
@@ -10,8 +11,11 @@ import pytest
 
 from flexmeasures.utils.time_utils import (
     as_utc_isoformat,
+    ceil_to_resolution,
     duration_isoformat,
     exact_duration_str,
+    localized_datetime_str,
+    floor_to_resolution,
     server_now,
     naturalized_datetime_str,
     get_most_recent_clocktime_window,
@@ -454,3 +458,121 @@ def test_to_calendar_offset_steps_by_local_midnights_across_dst():
         tz="Europe/Amsterdam",
     )
     assert all(t.hour == 0 for t in index)
+
+
+@pytest.mark.parametrize("system_timezone", ["UTC", "Europe/Amsterdam", "Asia/Seoul"])
+@pytest.mark.parametrize("tzinfo", [None, timezone.utc])
+def test_localized_datetime_str_ignores_the_system_timezone(
+    app, monkeypatch, system_timezone, tzinfo
+):
+    """Pages show times in FLEXMEASURES_TIMEZONE, whatever the timezone of the operating system."""
+    monkeypatch.setitem(app.config, "FLEXMEASURES_TIMEZONE", "Europe/Amsterdam")
+    monkeypatch.setenv("TZ", system_timezone)
+    time.tzset()
+    try:
+        shown = localized_datetime_str(datetime(2026, 12, 26, 14, 0, tzinfo=tzinfo))
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    assert shown == "2026-12-26 03:00 PM"
+
+
+@pytest.mark.parametrize(
+    "tz, dt, resolution, floored, ceiled",
+    [
+        # Both passes through the hour that occurs twice, when the clocks go back
+        (
+            "Europe/Amsterdam",
+            "2026-10-25T02:50+02:00",
+            timedelta(minutes=15),
+            "2026-10-25T02:45+02:00",
+            "2026-10-25T02:00+01:00",
+        ),
+        (
+            "Europe/Amsterdam",
+            "2026-10-25T02:50+01:00",
+            timedelta(minutes=15),
+            "2026-10-25T02:45+01:00",
+            "2026-10-25T03:00+01:00",
+        ),
+        # On a tick already
+        (
+            "Europe/Amsterdam",
+            "2026-10-25T02:45+02:00",
+            timedelta(minutes=15),
+            "2026-10-25T02:45+02:00",
+            "2026-10-25T02:45+02:00",
+        ),
+        # Just before the hour that is skipped, when the clocks go forward
+        (
+            "Europe/Amsterdam",
+            "2026-03-29T01:50+01:00",
+            timedelta(minutes=15),
+            "2026-03-29T01:45+01:00",
+            "2026-03-29T03:00+02:00",
+        ),
+        # Hours start on the local hour, also where the UTC offset is not in whole hours
+        (
+            "Asia/Kolkata",
+            "2026-10-25T02:50+05:30",
+            timedelta(hours=1),
+            "2026-10-25T02:00+05:30",
+            "2026-10-25T03:00+05:30",
+        ),
+        # Days start at local midnight, also if they last 25 hours
+        (
+            "Europe/Amsterdam",
+            "2026-10-25T12:00+01:00",
+            timedelta(days=1),
+            "2026-10-25T00:00+02:00",
+            "2026-10-26T00:00+01:00",
+        ),
+        # ... at the first midnight, if there are two
+        (
+            "America/Havana",
+            "2025-11-02T12:00-05:00",
+            timedelta(days=1),
+            "2025-11-02T00:00-04:00",
+            "2025-11-03T00:00-05:00",
+        ),
+        # ... or when the clocks have gone forward, if there is no midnight
+        (
+            "America/Havana",
+            "2025-03-09T12:00-04:00",
+            timedelta(days=1),
+            "2025-03-09T01:00-04:00",
+            "2025-03-10T00:00-04:00",
+        ),
+    ],
+)
+def test_floor_and_ceil_to_resolution_around_dst_change(
+    tz: str, dt: str, resolution: timedelta, floored: str, ceiled: str
+):
+    timestamp = pd.Timestamp(dt).tz_convert(tz)
+    for snap, expected in (
+        (floor_to_resolution, floored),
+        (ceil_to_resolution, ceiled),
+    ):
+        result = snap(timestamp, resolution)
+        assert result == pd.Timestamp(expected)
+        assert str(result.tz) == tz
+
+        # The same for an index
+        index = snap(pd.DatetimeIndex([timestamp]), resolution)
+        assert list(index) == [pd.Timestamp(expected)]
+        assert str(index.tz) == tz
+
+
+@pytest.mark.parametrize("tz", ["Europe/Amsterdam", "Asia/Kolkata", "UTC", None])
+@pytest.mark.parametrize("resolution", ["5min", "15min", "1h", "6h", "1D"])
+def test_floor_and_ceil_to_resolution_match_pandas_away_from_dst_change(
+    tz: str | None, resolution: str
+):
+    index = pd.date_range("2026-07-01", periods=200, freq="37min", tz=tz)
+    resolution = pd.Timedelta(resolution).to_pytimedelta()
+    pd.testing.assert_index_equal(
+        floor_to_resolution(index, resolution), index.floor(resolution)
+    )
+    pd.testing.assert_index_equal(
+        ceil_to_resolution(index, resolution), index.ceil(resolution)
+    )

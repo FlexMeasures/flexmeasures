@@ -82,6 +82,8 @@ Symbol                                      Variable in the Code               D
 :math:`D(d,j)`                              stock_delta                        Explicit stock gain or loss of device :math:`d` during time period :math:`j`.
 :math:`\gamma(k,d)`                         coupling_device_specs              Fixed proportion of device :math:`d` within coupling group :math:`k`. Positive for inputs (consuming), negative for outputs (producing).
 :math:`B_{min}(d,b)`, :math:`B_{max}(d,b)`  band_lookup                        Lower and upper flow bound of power band :math:`b` of device :math:`d`.
+:math:`\eta_{up}(d,b,j)`                    converting_bands                   Upwards conversion efficiency of device :math:`d` while it runs in power band :math:`b`: the band's own, or else :math:`\eta_{up}(d,j)`.
+:math:`\eta_{down}(d,b,j)`                  converting_bands                   Downwards conversion efficiency of device :math:`d` while it runs in power band :math:`b`: the band's own, or else :math:`\eta_{down}(d,j)`.
 :math:`M_d`                                 Md                                 Big-M bounding device power: the largest absolute device flow limit (at least 1 MW).
 :math:`M_c(c)`                              commitment_big_m                   Big-M bounding the deviations of sub-commitment :math:`c`, derived from the bounds on the flows or stocks it binds (at least 1 MW).
 ==========================================  =================================  ========================================================================================================================================
@@ -103,6 +105,8 @@ Symbol                     Variable in the Code            Description
 :math:`\Delta Stock(s,j)`  n/a                             Auxiliary symbol used below: the stock change of stock group :math:`s` during time period :math:`j`, before losses.
 :math:`\alpha(k,j)`        coupling_alpha                  Common normalised flow level of coupling group :math:`k` during time period :math:`j`.
 :math:`y(d,b,j)`           device_band                     Binary. Device :math:`d` operates in power band :math:`b` during time period :math:`j`.
+:math:`P_{up}(d,b,j)`      band_power_up                   Upwards power of device :math:`d` in power band :math:`b` (:math:`\geq 0`). Only for devices with a band that has its own efficiency.
+:math:`P_{down}(d,b,j)`    band_power_down                 Downwards power of device :math:`d` in power band :math:`b` (:math:`\leq 0`). Only for devices with a band that has its own efficiency.
 =========================  ==============================  =====================================================================================================================
 
 Commitments and sub-commitments
@@ -147,6 +151,8 @@ change of :math:`Stock(s,j)`, taking into account conversion efficiencies but no
   :name: stock
 
     \Delta Stock(s,j) = \sum_{d \in s} \left[ \frac{P_{down}(d,j)}{\eta_{down}(d,j)} + P_{up}(d,j) \cdot \eta_{up}(d,j) + D(d,j) \right]
+
+For a device with a power band that has its own conversion efficiency, the flow terms are summed per band instead (see `Power bands (S2 operation modes)`_).
 
 The stock is then defined recursively, rather than as a running sum over all preceding time steps, which keeps the number of nonzeros in the model linear (rather than quadratic) in the scheduling horizon:
 
@@ -358,3 +364,32 @@ Which band it runs in is a free binary decision:
 
 Because exactly one band binary is 1, each sum selects the bound of the chosen band.
 Bands are what make a device's feasible operating region non-convex (for instance, "off, or between 40% and 100%"), at the cost of one binary variable per device per band per time step.
+
+A band may have conversion efficiencies of its own, which apply instead of the device's while the device runs in that band.
+For a device with at least one such band, the model has the power per band, which is zero in every band but the chosen one:
+
+.. math::
+    :name: band_power_bounds
+
+    y(d,b,j) \cdot \max(B_{min}(d,b), 0) \leq P_{up}(d,b,j) \leq y(d,b,j) \cdot \max(B_{max}(d,b), 0)
+
+.. math::
+    :name: band_power_down_bounds
+
+    y(d,b,j) \cdot \min(B_{min}(d,b), 0) \leq P_{down}(d,b,j) \leq y(d,b,j) \cdot \min(B_{max}(d,b), 0)
+
+.. math::
+    :name: band_power_sum
+
+    P_{up}(d,j) = \sum_{b} P_{up}(d,b,j) \qquad P_{down}(d,j) = \sum_{b} P_{down}(d,b,j)
+
+These replace the bounds on the device's power above, which follow from them.
+In the stock change :math:`\Delta Stock(s,j)`, the flow terms of such a device become:
+
+.. math::
+    :name: band_stock_change
+
+    \sum_{b} \left[ \frac{P_{down}(d,b,j)}{\eta_{down}(d,b,j)} + P_{up}(d,b,j) \cdot \eta_{up}(d,b,j) \right]
+
+This keeps the model linear, at the cost of one continuous variable per band, direction the band can flow in, and time step.
+Other devices, including those whose bands all convert at the device's own efficiency, get none of these variables.
