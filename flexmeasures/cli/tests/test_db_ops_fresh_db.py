@@ -288,7 +288,50 @@ def test_disable_timescaledb_while_beliefs_are_read(
         assert reads[0].result(timeout=10) == 400
 
 
-def test_disable_timescaledb_while_tables_are_in_use(
+@pytest.mark.parametrize("command", ["enable-timescaledb", "disable-timescaledb"])
+@pytest.mark.parametrize(
+    "use",
+    [
+        "SELECT 1 FROM timed_belief LIMIT 1",
+        "UPDATE data_source SET model = 'new' WHERE name = 'source1'",
+    ],
+)
+def test_converting_while_tables_are_in_use(
+    app,
+    fresh_db,
+    setup_dummy_data_fresh_db,
+    timescaledb_server,
+    plain_timed_belief_afterwards,
+    monkeypatch,
+    command,
+    use,
+):
+    """If another connection keeps using one of the tables involved, converting gives up before it moves anything, and says what to do."""
+    from flexmeasures.cli.db_ops import disable_timescaledb, enable_timescaledb
+
+    disabling = command == "disable-timescaledb"
+    if disabling:
+        check_command_ran_without_error(
+            app.test_cli_runner().invoke(enable_timescaledb, ["--force"])
+        )
+    fresh_db.session.rollback()
+    monkeypatch.setattr(timescaledb, "LOCK_TIMEOUT", 0.2)
+
+    with fresh_db.engine.connect() as other:
+        # Were the command to wait for this connection after all, the server would end it, rather than let the test hang.
+        other.execute(text("SET idle_in_transaction_session_timeout = '20s'"))
+        other.execute(text(use))
+        result = app.test_cli_runner().invoke(
+            disable_timescaledb if disabling else enable_timescaledb, ["--force"]
+        )
+
+    assert result.exit_code != 0
+    assert "Nothing was changed" in result.output
+    assert "Stop the web server, workers and cron jobs" in result.output
+    assert timescaledb.is_hypertable(fresh_db.session) == disabling
+
+
+def test_waiting_for_tables_does_not_block_others(
     app,
     fresh_db,
     setup_dummy_data_fresh_db,
@@ -296,27 +339,32 @@ def test_disable_timescaledb_while_tables_are_in_use(
     plain_timed_belief_afterwards,
     monkeypatch,
 ):
-    """If another connection keeps using one of the tables involved, the command gives up before it copies anything, and says what to do."""
+    """A transaction that has read beliefs can still read sensors while the command waits for it, so the two cannot deadlock."""
     from flexmeasures.cli.db_ops import disable_timescaledb, enable_timescaledb
 
     check_command_ran_without_error(
-        app.test_cli_runner().invoke(
-            enable_timescaledb, ["--force", "--chunk-time-interval", "1 day"]
-        )
+        app.test_cli_runner().invoke(enable_timescaledb, ["--force"])
     )
     fresh_db.session.rollback()
-    monkeypatch.setattr(timescaledb, "LOCK_TIMEOUT", "200ms")
 
     with fresh_db.engine.connect() as reader:
-        # Were the command to wait for this connection after all, the server would end it, rather than let the test hang.
-        reader.execute(text("SET idle_in_transaction_session_timeout = '20s'"))
-        reader.execute(text("SELECT id FROM sensor LIMIT 1"))
+        reader.execute(text("SET lock_timeout = '5s'"))
+        reader.execute(text("SELECT 1 FROM timed_belief LIMIT 1"))
+        attempts = []
+
+        def finish_reading(seconds: float):
+            """Go on with the reader's transaction once the command has found timed_belief in use."""
+            attempts.append(seconds)
+            if len(attempts) == 1:
+                reader.execute(text("SELECT 1 FROM sensor LIMIT 1"))
+                reader.commit()
+
+        monkeypatch.setattr(timescaledb.time, "sleep", finish_reading)
         result = app.test_cli_runner().invoke(disable_timescaledb, ["--force"])
 
-    assert result.exit_code != 0
-    assert "Nothing was changed" in result.output
-    assert "Stop the web server, workers and cron jobs" in result.output
-    assert timescaledb.is_hypertable(fresh_db.session)
+    check_command_ran_without_error(result)
+    assert attempts
+    assert not timescaledb.is_hypertable(fresh_db.session)
 
 
 def test_disable_timescaledb_leaves_compact_indexes(

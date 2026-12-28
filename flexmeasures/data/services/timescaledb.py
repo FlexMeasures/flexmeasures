@@ -10,7 +10,7 @@ This is deliberately an explicit operation (see ``flexmeasures db-ops enable-tim
 not a migration.
 TimescaleDB's own Docker images install the extension into every new database,
 so the extension being present says nothing about whether a host chose this.
-And converting a populated table moves every row into chunks under a lock that blocks writes,
+And converting a populated table moves every row into chunks under a lock that blocks reads and writes,
 which no host should get as a side effect of a routine ``flexmeasures db upgrade``.
 The way back (``flexmeasures db-ops disable-timescaledb``) copies the beliefs into a new plain table.
 
@@ -20,6 +20,8 @@ are DDL elements bound to the timed_belief table, so that its name is quoted by 
 """
 
 from __future__ import annotations
+
+import time
 
 from sqlalchemy import (
     DDL,
@@ -78,11 +80,12 @@ COMPRESS_ORDER_BY = (
 #: Moving it there frees the names of timed_belief's indexes for the new plain table.
 OLD_HYPERTABLE_SCHEMA = "flexmeasures_timescaledb_old"
 
-#: How long disable-timescaledb waits for other connections to let go of the tables it needs, before it gives up.
-#: Queries that arrive meanwhile queue up behind it, so this should stay short.
-LOCK_TIMEOUT = "10s"
+#: How many seconds converting (either way) keeps trying to lock the tables it needs, before it gives up.
+LOCK_TIMEOUT = 10.0
+#: How many seconds to wait between two attempts.
+LOCK_RETRY_INTERVAL = 0.1
 
-#: The error code PostgreSQL gives when lock_timeout runs out.
+#: The error code PostgreSQL gives when a lock cannot be had right away.
 LOCK_NOT_AVAILABLE = "55P03"
 
 # The catalog views we read, declared with just the columns we use.
@@ -220,8 +223,13 @@ def convert_to_hypertable(session: Session, chunk_time_interval: str) -> None:
     the existing indexes cover it,
     and an index that the data model does not declare would make ``flexmeasures db migrate`` propose dropping it.
 
+    Each chunk gets its own foreign keys, which blocks writes to the tables they refer to, too.
+    So all locks are taken at the start, for the rest of the transaction.
+
     :param chunk_time_interval: how much event time each chunk spans, as a PostgreSQL interval (e.g. '30 days').
+    :raises TablesInUse:        if other connections keep using those tables. Nothing has been moved then.
     """
+    _lock_tables(session, referred_tables_mode="SHARE ROW EXCLUSIVE")
     # SQLAlchemy cannot pass PostgreSQL's named arguments (name => value),
     # so the flags go by position, in the order of create_hypertable's signature.
     session.execute(
@@ -379,40 +387,52 @@ def decompressed_size(session: Session) -> int:
     return size["table"] + size["indexes"] - after + before
 
 
-def _lock_tables_exclusively(session: Session) -> None:
-    """Lock timed_belief and the tables its foreign keys refer to, for the rest of the transaction.
+def _lock_tables(session: Session, referred_tables_mode: str) -> None:
+    """Lock timed_belief exclusively, and the tables its foreign keys refer to in the given mode, for the rest of the transaction.
 
-    Dropping a table with foreign keys needs an exclusive lock on the tables they refer to, too.
-    Taking those locks only then, after the copy, invites a deadlock:
-    a query that joins sensors to their beliefs holds sensor while it waits for timed_belief,
-    and that would undo the whole conversion at the very end.
+    Taking these locks only once they are needed invites a deadlock, which would undo the whole conversion.
+    For instance, a query that joins sensors to their beliefs holds sensor while it waits for timed_belief.
     With all locks taken at the start, such queries wait for the conversion instead.
-    The tables referred to go first, as queries usually reach timed_belief through them.
+
+    It is all locks or none: if one of them cannot be had right away, the others are let go before trying again.
+    So this never holds one table while it waits for another, which rules out a deadlock here, too.
+    And queries that arrive meanwhile do not queue up behind it.
+
+    :raises TablesInUse: if other connections keep using the tables for longer than LOCK_TIMEOUT.
     """
     referred_tables = {
         foreign_key.referred_table
         for foreign_key in TIMED_BELIEF.foreign_key_constraints
     }
     preparer = session.connection().dialect.identifier_preparer
-    table_names = [
-        preparer.format_table(t)
-        for t in [*sorted(referred_tables, key=lambda t: t.name), TIMED_BELIEF]
-    ]
-    previous_timeout = setting(session, "lock_timeout")
-    # The last argument makes the setting last until the end of the transaction only.
-    session.execute(select(func.set_config("lock_timeout", LOCK_TIMEOUT, True)))
-    try:
-        session.execute(
-            DDL(f"LOCK TABLE {', '.join(table_names)} IN ACCESS EXCLUSIVE MODE")
-        )
-    except DBAPIError as e:
-        if getattr(e.orig, "sqlstate", None) != LOCK_NOT_AVAILABLE:
-            raise
-        raise TablesInUse(
-            f"Other connections kept using {', '.join(table_names)} for {LOCK_TIMEOUT}."
-            " Stop the web server, workers and cron jobs, and try again."
-        ) from e
-    session.execute(select(func.set_config("lock_timeout", previous_timeout, True)))
+    referred_names = ", ".join(
+        preparer.format_table(t) for t in sorted(referred_tables, key=lambda t: t.name)
+    )
+    belief_table_name = preparer.format_table(TIMED_BELIEF)
+    deadline = time.monotonic() + LOCK_TIMEOUT
+    while True:
+        try:
+            # Rolling back to a savepoint lets go of the locks taken since.
+            with session.begin_nested():
+                for names, mode in (
+                    (referred_names, referred_tables_mode),
+                    (belief_table_name, "ACCESS EXCLUSIVE"),
+                ):
+                    session.execute(DDL(f"LOCK TABLE {names} IN {mode} MODE NOWAIT"))
+            return
+        except DBAPIError as e:
+            # The attribute is called sqlstate in psycopg, and pgcode in psycopg2.
+            error_code = getattr(e.orig, "sqlstate", None) or getattr(
+                e.orig, "pgcode", None
+            )
+            if error_code != LOCK_NOT_AVAILABLE:
+                raise
+            if time.monotonic() >= deadline:
+                raise TablesInUse(
+                    f"Other connections kept using {referred_names} or {belief_table_name} for {LOCK_TIMEOUT:g} seconds."
+                    " Stop the web server, workers and cron jobs, and try again."
+                ) from e
+        time.sleep(LOCK_RETRY_INTERVAL)
 
 
 def convert_to_plain_table(session: Session) -> int:
@@ -449,7 +469,8 @@ def convert_to_plain_table(session: Session) -> int:
         raise TimescaleDBUnavailable(
             f"{TABLE} is in schema {old_schema}, which is not the first schema in the search path."
         )
-    _lock_tables_exclusively(session)
+    # Dropping a table with foreign keys needs an exclusive lock on the tables they refer to, too.
+    _lock_tables(session, referred_tables_mode="ACCESS EXCLUSIVE")
     session.execute(CreateSchema(OLD_HYPERTABLE_SCHEMA))
     session.execute(
         DDL(

@@ -357,7 +357,9 @@ and refuses to run on TimescaleDB's Apache-licensed edition (offered by some man
 Before you run it
 ^^^^^^^^^^^^^^^^^
 
-- Converting moves all existing beliefs into chunks, and blocks writes to the table until it is done. Plan a maintenance window for a large database.
+- Converting moves all existing beliefs into chunks. Until it is done, queries on time series data wait, and so do changes to sensors and data sources. Plan a maintenance window for a large database, and stop the web server, workers and cron jobs first. If other connections keep using those tables, the command gives up after 10 seconds, before it moves anything.
+- The table is stored twice until the conversion is done, and PostgreSQL's write-ahead log needs room, too. Have at least 1.5 times the current size of the table and its indexes free on the database server. If the disk fills up nonetheless, everything is rolled back.
+- The database user needs the ``CREATE`` privilege on the database, for this command as well as for going back.
 - Backups of a converted database need TimescaleDB's own procedure: a full dump, restored with ``timescaledb_pre_restore()`` and ``timescaledb_post_restore()`` into a database with the same TimescaleDB version. A data-only dump (as made by ``flexmeasures db-ops dump``) holds the beliefs in TimescaleDB's chunk tables, so restoring it into a plain database brings back none of them.
 - TimescaleDB does not build or drop indexes ``CONCURRENTLY`` on hypertables, which some migrations do to let writes go on meanwhile. FlexMeasures' own migrations on ``timed_belief`` (``d4a7c1e93b52`` and ``b7e5a2c40f18``) leave it out on a hypertable, and so should migrations in plugins that change indexes on ``timed_belief``: ``flexmeasures.data.migration_utils`` has helpers for that.
 - If you later move a compressed database to a server with the Apache-licensed edition, its compressed chunks can still be read, but writing into them fails.

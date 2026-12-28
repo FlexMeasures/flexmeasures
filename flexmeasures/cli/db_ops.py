@@ -150,8 +150,10 @@ def enable_timescaledb(
     """Store time series data in a compressed TimescaleDB hypertable (optional, needs TimescaleDB on the server).
 
     Converting moves all existing beliefs into time chunks, and compresses the older ones.
-    Writes to the table are blocked while that runs,
-    so on a large database, plan a maintenance window.
+    Until that is done, queries on time series data wait, and so do changes to sensors and data sources,
+    so plan a maintenance window, and stop the web server, workers and cron jobs first.
+    If other connections keep using those tables, the command gives up before it moves anything.
+    The database needs room for a second copy of the table until the conversion is done.
     Running it again on a hypertable changes its chunk time interval (for new chunks) or its compression age.
     To go back to a plain table, use disable-timescaledb.
     """
@@ -184,11 +186,15 @@ def enable_timescaledb(
             chunk_time_interval or timescaledb.DEFAULT_CHUNK_TIME_INTERVAL
         )
         compress_after = compress_after or timescaledb.DEFAULT_COMPRESS_AFTER
+        size = timescaledb.table_size(db.session)
         prompt = [
             f"This converts the {table} table on {db.engine.url.render_as_string(hide_password=True)}"
             f" into a TimescaleDB {version} hypertable with chunks of {chunk_time_interval},"
             f" and compresses the chunks whose events are all older than {compress_after}, now and from now on."
-            " Writes to the table are blocked until it is done.",
+            " Queries on time series data wait until it is done, and so do changes to sensors and data sources,"
+            " so stop the web server, workers and cron jobs first.",
+            f"The table takes {(size['table'] + size['indexes']) / 2**20:.0f} MiB now, and is stored twice until it is done."
+            " Make sure the database server has at least 1.5 times that much disk space free.",
             "Going back takes `flexmeasures db-ops disable-timescaledb`, which copies all beliefs into a new table.",
         ]
     if compress_after is not None and not timescaledb.supports_compression(db.session):
@@ -220,6 +226,8 @@ def enable_timescaledb(
                 f"Compressed {n_compressed} chunk(s) older than {compress_after}."
             )
         db.session.commit()
+    except timescaledb.TablesInUse as e:
+        _abort(f"Nothing was changed: {e}")
     except DBAPIError as e:
         _abort(f"Nothing was changed: {e.orig}")
 
