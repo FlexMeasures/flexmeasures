@@ -99,6 +99,7 @@ See the ``aggregate-consumption`` field for the full description of the split lo
 )
 COMMITMENTS = MetaData(
     description="""Prior commitments. Each commitment needs a ``name`` and a ``baseline``, plus at least one deviation price (``up-price`` and/or ``down-price``); its ``commodity`` defaults to electricity.
+To penalise falling short of the baseline, give a negative ``down-price``: a positive one rewards it.
 You can find more information in :ref:`commitments`.
 """,
     example=[
