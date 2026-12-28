@@ -293,6 +293,8 @@ def disable_timescaledb(force: bool):
     so plan a maintenance window, and stop the web server, workers and cron jobs first.
     If other connections keep using those tables, the command gives up before it copies anything.
     Until the hypertable is dropped, the database needs room for both.
+    Views, indexes, constraints and triggers you added to timed_belief yourself are dropped with the hypertable;
+    the command lists the SQL to recreate them.
     The timescaledb extension stays installed.
     """
     from flexmeasures.data.utils import get_database_schema_revision_status
@@ -309,6 +311,11 @@ def disable_timescaledb(force: bool):
             f" The plain {table} table is created from the current data model, so run `flexmeasures db upgrade` first."
         )
 
+    try:
+        timescaledb.check_can_go_back(db.session)
+    except timescaledb.CannotGoBack as e:
+        _abort(f"Nothing was changed: {e}")
+
     size = timescaledb.table_size(db.session)
     needed = timescaledb.decompressed_size(db.session)
     message = (
@@ -319,6 +326,14 @@ def disable_timescaledb(force: bool):
         f" The copy needs about {needed / 2**20:.0f} MiB of disk space on the database server,"
         f" next to the {(size['table'] + size['indexes']) / 2**20:.0f} MiB the hypertable takes now."
     )
+    lost_objects = timescaledb.objects_lost_by_going_back(db.session)
+    if lost_objects:
+        message += (
+            "\nThis also drops what was added to the table outside of FlexMeasures' data model."
+            " Save these statements, to recreate it afterwards:\n\n"
+            + "\n".join(lost_objects)
+            + "\n"
+        )
     if not force and not click.confirm(f"{message}\nDo you want to continue?"):
         db.session.rollback()
         click.secho("I did nothing.", **MsgStyle.WARN)
@@ -329,7 +344,11 @@ def disable_timescaledb(force: bool):
     try:
         n_copied = timescaledb.convert_to_plain_table(db.session)
         db.session.commit()
-    except (timescaledb.TimescaleDBUnavailable, timescaledb.TablesInUse) as e:
+    except (
+        timescaledb.TimescaleDBUnavailable,
+        timescaledb.TablesInUse,
+        timescaledb.CannotGoBack,
+    ) as e:
         _abort(f"Nothing was changed: {e}")
     except DBAPIError as e:
         _abort(f"Nothing was changed: {e.orig}")

@@ -29,7 +29,9 @@ from sqlalchemy import (
     column,
     func,
     insert,
+    inspect,
     literal,
+    or_,
     select,
     table,
 )
@@ -88,6 +90,10 @@ LOCK_RETRY_INTERVAL = 0.1
 #: The error code PostgreSQL gives when a lock cannot be had right away.
 LOCK_NOT_AVAILABLE = "55P03"
 
+#: The trigger and function that the data model installs on timed_belief.
+TRIGGER = "timed_belief_record_sensor_data_sources"
+TRIGGER_FUNCTION = "record_sensor_data_sources"
+
 # The catalog views we read, declared with just the columns we use.
 pg_extension = table(
     "pg_extension", column("extname"), column("extversion"), schema="pg_catalog"
@@ -106,15 +112,62 @@ hypertables = table(
 )
 chunks = table(
     "chunks",
+    column("hypertable_schema"),
+    column("hypertable_name"),
     column("chunk_schema"),
     column("chunk_name"),
     column("is_compressed"),
     schema="timescaledb_information",
 )
+pg_class = table("pg_class", column("oid"), column("relkind"), schema="pg_catalog")
+pg_constraint = table(
+    "pg_constraint",
+    column("oid"),
+    column("conname"),
+    column("contype"),
+    column("conrelid"),
+    column("confrelid"),
+    schema="pg_catalog",
+)
+pg_depend = table(
+    "pg_depend",
+    column("classid"),
+    column("objid"),
+    column("refclassid"),
+    column("refobjid"),
+    schema="pg_catalog",
+)
+pg_index = table(
+    "pg_index", column("indexrelid"), column("indrelid"), schema="pg_catalog"
+)
+pg_namespace = table(
+    "pg_namespace", column("oid"), column("nspname"), schema="pg_catalog"
+)
+pg_proc = table(
+    "pg_proc",
+    column("oid"),
+    column("proowner"),
+    column("pronamespace"),
+    schema="pg_catalog",
+)
+pg_rewrite = table("pg_rewrite", column("oid"), column("ev_class"), schema="pg_catalog")
+pg_trigger = table(
+    "pg_trigger",
+    column("oid"),
+    column("tgname"),
+    column("tgrelid"),
+    column("tgfoid"),
+    column("tgisinternal"),
+    schema="pg_catalog",
+)
 
 
 class TimescaleDBUnavailable(Exception):
     """The database server cannot run TimescaleDB, or runs a version or edition that cannot do what was asked."""
+
+
+class CannotGoBack(Exception):
+    """Going back to a plain table would lose data, or is bound to fail."""
 
 
 class TablesInUse(Exception):
@@ -375,6 +428,9 @@ def decompressed_size(session: Session) -> int:
     Compressed chunks count with the size they had before compression.
     """
     size = table_size(session)
+    if not has_compressed_chunks(session):
+        # TimescaleDB may have no statistics then, or refuse to give them.
+        return size["table"] + size["indexes"]
     stats = func.hypertable_compression_stats(_timed_belief_regclass()).table_valued(
         "before_compression_total_bytes", "after_compression_total_bytes"
     )
@@ -385,6 +441,207 @@ def decompressed_size(session: Session) -> int:
         )
     ).one()
     return size["table"] + size["indexes"] - after + before
+
+
+def has_compressed_chunks(session: Session) -> bool:
+    """Whether any chunk of the timed_belief hypertable is compressed."""
+    return (
+        session.execute(
+            select(func.count())
+            .select_from(chunks)
+            .where(
+                _qualified_regclass(
+                    chunks.c.hypertable_schema, chunks.c.hypertable_name
+                )
+                == _timed_belief_regclass(),
+                chunks.c.is_compressed.is_(True),
+            )
+        ).scalar_one()
+        > 0
+    )
+
+
+def check_can_go_back(session: Session) -> None:
+    """Check that the plain table would hold everything the hypertable holds, and that this role may set it up.
+
+    :raises CannotGoBack: if not.
+    """
+    if not supports_compression(session) and has_compressed_chunks(session):
+        # Depending on its version, this edition reads compressed chunks as if they were empty, without an error.
+        raise CannotGoBack(
+            f"{TABLE} holds compressed data, which this server cannot read,"
+            " because it runs the Apache-licensed edition of TimescaleDB."
+            " Going back would lose that data."
+            " First run the database on the community edition (timescaledb.license = 'timescale')."
+        )
+    extra_columns = [
+        c["name"]
+        for c in inspect(session.connection()).get_columns(TABLE)
+        if c["name"] not in TIMED_BELIEF.columns
+    ]
+    if extra_columns:
+        raise CannotGoBack(
+            f"{TABLE} has columns that are not in the data model, whose data would be lost: {', '.join(extra_columns)}."
+        )
+    may_replace_function = session.execute(
+        select(func.pg_has_role(pg_proc.c.proowner, "USAGE")).where(
+            pg_proc.c.oid == func.to_regproc(TRIGGER_FUNCTION)
+        )
+    ).scalar_one_or_none()
+    if may_replace_function is False:
+        raise CannotGoBack(
+            f"The database user does not own the function {TRIGGER_FUNCTION}, which the plain table's trigger needs."
+        )
+
+
+def objects_lost_by_going_back(session: Session) -> list[str]:
+    """Return the SQL to recreate whatever hosts added to timed_belief, as that goes away together with the hypertable.
+
+    That covers views (including materialized ones with their indexes, and views on such views),
+    indexes, constraints (including foreign keys from other tables) and triggers that are not in the data model.
+    The statements come in an order in which they can be run.
+    """
+    return [
+        f"{statement};"
+        for statement in [
+            *_added_indexes(session),
+            *_added_constraints(session),
+            *_added_triggers(session),
+            *_dependent_views(session),
+        ]
+    ]
+
+
+def _added_indexes(session: Session) -> list[str]:
+    """Return the definitions of indexes on timed_belief that are not in the data model.
+
+    Indexes are compared by their columns, as older databases may have them under other names.
+    """
+    in_model = {
+        (
+            tuple(c.name for c in index.columns),
+            tuple(index.dialect_options["postgresql"]["include"] or ()),
+        )
+        for index in TIMED_BELIEF.indexes
+    }
+    inspector = inspect(session.connection())
+    definitions = []
+    for index in inspector.get_indexes(TABLE):
+        if index.get("duplicates_constraint"):
+            continue  # it comes with its constraint
+        options = dict(index.get("dialect_options", {}))
+        included = tuple(options.pop("postgresql_include", None) or ())
+        is_special = index["unique"] or any(options.values())
+        if (tuple(index["column_names"]), included) in in_model and not is_special:
+            continue
+        name = func.format("%I.%I", inspector.default_schema_name, index["name"])
+        definitions.append(
+            session.execute(
+                select(func.pg_get_indexdef(cast(name, REGCLASS)))
+            ).scalar_one()
+        )
+    return definitions
+
+
+def _added_constraints(session: Session) -> list[str]:
+    """Return statements to recreate constraints on timed_belief that are not in the data model, and foreign keys that refer to it.
+
+    Foreign keys are compared by their columns, as older databases may have them under other names.
+    """
+    in_model = {
+        tuple(foreign_key.column_keys)
+        for foreign_key in TIMED_BELIEF.foreign_key_constraints
+    }
+    names_in_model = [
+        foreign_key["name"]
+        for foreign_key in inspect(session.connection()).get_foreign_keys(TABLE)
+        if tuple(foreign_key["constrained_columns"]) in in_model
+    ]
+    return list(
+        session.scalars(
+            select(
+                func.format(
+                    "ALTER TABLE %s ADD CONSTRAINT %I %s",
+                    cast(pg_constraint.c.conrelid, REGCLASS),
+                    pg_constraint.c.conname,
+                    func.pg_get_constraintdef(pg_constraint.c.oid),
+                )
+            )
+            .where(
+                or_(
+                    (pg_constraint.c.conrelid == _timed_belief_regclass())
+                    & pg_constraint.c.conname.not_in(names_in_model),
+                    pg_constraint.c.confrelid == _timed_belief_regclass(),
+                ),
+                # Check, foreign key, unique and exclusion constraints; the primary key is in the data model.
+                pg_constraint.c.contype.in_(["c", "f", "u", "x"]),
+            )
+            .order_by(pg_constraint.c.oid)
+        )
+    )
+
+
+def _added_triggers(session: Session) -> list[str]:
+    """Return the definitions of triggers on timed_belief that neither FlexMeasures nor TimescaleDB put there."""
+    return list(
+        session.scalars(
+            select(func.pg_get_triggerdef(pg_trigger.c.oid))
+            .join_from(pg_trigger, pg_proc, pg_proc.c.oid == pg_trigger.c.tgfoid)
+            .join(pg_namespace, pg_namespace.c.oid == pg_proc.c.pronamespace)
+            .where(
+                pg_trigger.c.tgrelid == _timed_belief_regclass(),
+                pg_trigger.c.tgisinternal.is_(False),
+                pg_trigger.c.tgname != TRIGGER,
+                pg_namespace.c.nspname.not_like(r"\_timescaledb\_%"),
+            )
+            .order_by(pg_trigger.c.oid)
+        )
+    )
+
+
+def _dependent_views(session: Session) -> list[str]:
+    """Return statements to recreate the views that read timed_belief, directly or through other views.
+
+    Materialized views come with their indexes.
+    """
+
+    def views_on(relation):
+        """Select the views that read the given relation, which they depend on through their rewrite rule."""
+        return (
+            select(pg_rewrite.c.ev_class.label("oid"))
+            .join_from(pg_depend, pg_rewrite, pg_rewrite.c.oid == pg_depend.c.objid)
+            .where(
+                pg_depend.c.classid == cast(literal("pg_rewrite"), REGCLASS),
+                pg_depend.c.refclassid == cast(literal("pg_class"), REGCLASS),
+                pg_depend.c.refobjid == relation,
+                pg_rewrite.c.ev_class != relation,
+            )
+        )
+
+    views = views_on(_timed_belief_regclass()).cte("views", recursive=True)
+    views = views.union(views_on(views.c.oid))
+    statements = []
+    # A view is created after the views it reads, so it usually has a higher oid.
+    for view, kind in session.execute(
+        select(pg_class.c.oid, pg_class.c.relkind)
+        .where(pg_class.c.oid.in_(select(views.c.oid)))
+        .order_by(pg_class.c.oid)
+    ).all():
+        statements += session.scalars(
+            select(
+                func.format(
+                    f"CREATE {'MATERIALIZED ' if kind == 'm' else ''}VIEW %s AS %s",
+                    cast(literal(view), REGCLASS),
+                    func.rtrim(func.pg_get_viewdef(view), ";"),
+                )
+            )
+        )
+        statements += session.scalars(
+            select(func.pg_get_indexdef(pg_index.c.indexrelid))
+            .where(pg_index.c.indrelid == view)
+            .order_by(pg_index.c.indexrelid)
+        )
+    return statements
 
 
 def _lock_tables(session: Session, referred_tables_mode: str) -> None:
@@ -451,9 +708,11 @@ def convert_to_plain_table(session: Session) -> int:
 
     The new table is owned by the role that runs this,
     so privileges granted on the hypertable to other roles must be granted again.
+    What hosts added to the hypertable themselves is dropped with it (see ``objects_lost_by_going_back``).
 
     :returns: the number of beliefs copied.
-    :raises TablesInUse: if other connections keep using those tables. Nothing has been copied then.
+    :raises TablesInUse:  if other connections keep using those tables. Nothing has been copied then.
+    :raises CannotGoBack: if the plain table would not hold everything. Nothing has been copied then.
     """
     connection = session.connection()
     old_schema = session.execute(
@@ -471,6 +730,7 @@ def convert_to_plain_table(session: Session) -> int:
         )
     # Dropping a table with foreign keys needs an exclusive lock on the tables they refer to, too.
     _lock_tables(session, referred_tables_mode="ACCESS EXCLUSIVE")
+    check_can_go_back(session)
     session.execute(CreateSchema(OLD_HYPERTABLE_SCHEMA))
     session.execute(
         DDL(

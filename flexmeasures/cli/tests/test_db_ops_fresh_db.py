@@ -36,7 +36,8 @@ def plain_timed_belief_afterwards(fresh_db):
         connection.execute(
             DropSchema(timescaledb.OLD_HYPERTABLE_SCHEMA, cascade=True, if_exists=True)
         )
-        TimedBelief.__table__.drop(bind=connection, checkfirst=True)
+        # Tests may have left views on it.
+        connection.execute(text("DROP TABLE IF EXISTS timed_belief CASCADE"))
         TimedBelief.__table__.create(bind=connection)
         create_sensor_data_source_trigger(None, connection)
         # Converting must not make SQLAlchemy leave constraints out of tables it creates later in this process.
@@ -200,6 +201,8 @@ def test_disable_timescaledb(
 
     result = app.test_cli_runner().invoke(disable_timescaledb, ["--force"])
     check_command_ran_without_error(result)
+    # Nothing was added to the table, so there is nothing to recreate.
+    assert "Save these statements" not in result.output
     assert "holding 400 beliefs" in result.output
     assert not timescaledb.is_hypertable(fresh_db.session)
     plain_table = inspect(fresh_db.engine)
@@ -365,6 +368,138 @@ def test_waiting_for_tables_does_not_block_others(
     check_command_ran_without_error(result)
     assert attempts
     assert not timescaledb.is_hypertable(fresh_db.session)
+
+
+@pytest.mark.parametrize("has_beliefs", [True, False])
+def test_disable_timescaledb_on_apache_edition(
+    app,
+    fresh_db,
+    setup_dummy_data_fresh_db,
+    timescaledb_server,
+    plain_timed_belief_afterwards,
+    monkeypatch,
+    has_beliefs,
+):
+    """Going back is refused where compressed beliefs cannot be read, even when forced, but not if nothing is compressed."""
+    from flexmeasures.cli.db_ops import disable_timescaledb, enable_timescaledb
+
+    if not has_beliefs:
+        fresh_db.session.execute(text("DELETE FROM timed_belief"))
+        fresh_db.session.commit()
+    check_command_ran_without_error(
+        app.test_cli_runner().invoke(enable_timescaledb, ["--force"])
+    )
+    monkeypatch.setattr(timescaledb, "supports_compression", lambda session: False)
+
+    result = app.test_cli_runner().invoke(disable_timescaledb, ["--force"])
+
+    assert timescaledb.is_hypertable(fresh_db.session) == has_beliefs
+    if has_beliefs:
+        assert result.exit_code != 0
+        assert "Going back would lose that data" in result.output
+        assert len(_search(setup_dummy_data_fresh_db[0])) == 200
+    else:
+        check_command_ran_without_error(result)
+        assert "holding 0 beliefs" in result.output
+
+
+def test_disable_timescaledb_refuses_to_drop_columns(
+    app,
+    fresh_db,
+    setup_dummy_data_fresh_db,
+    timescaledb_server,
+    plain_timed_belief_afterwards,
+):
+    """Going back is refused if the hypertable has a column that the plain table would not get."""
+    from flexmeasures.cli.db_ops import disable_timescaledb, enable_timescaledb
+
+    fresh_db.session.execute(text("ALTER TABLE timed_belief ADD COLUMN remark text"))
+    fresh_db.session.commit()
+    check_command_ran_without_error(
+        app.test_cli_runner().invoke(enable_timescaledb, ["--force"])
+    )
+
+    result = app.test_cli_runner().invoke(disable_timescaledb, ["--force"])
+
+    assert result.exit_code != 0
+    assert "whose data would be lost: remark" in result.output
+    assert timescaledb.is_hypertable(fresh_db.session)
+
+
+def test_going_back_needs_ownership_of_trigger_function(
+    fresh_db, setup_dummy_data_fresh_db, timescaledb_server
+):
+    """A database user who may not replace the trigger's function hears so before the beliefs are copied."""
+    session = fresh_db.session
+    timescaledb.ensure_extension(session)
+    timescaledb.check_can_go_back(session)
+    session.execute(text("CREATE ROLE fm_test_not_the_owner"))
+    session.execute(text("SET LOCAL ROLE fm_test_not_the_owner"))
+    with pytest.raises(
+        timescaledb.CannotGoBack, match="does not own the function record_sensor"
+    ):
+        timescaledb.check_can_go_back(session)
+    session.rollback()
+
+
+def test_disable_timescaledb_lists_what_it_drops(
+    app,
+    fresh_db,
+    setup_dummy_data_fresh_db,
+    timescaledb_server,
+    plain_timed_belief_afterwards,
+):
+    """Whatever a host added to the table goes away with the hypertable, but the command prints working SQL to recreate it."""
+    from flexmeasures.cli.db_ops import disable_timescaledb, enable_timescaledb
+
+    session = fresh_db.session
+    for statement in (
+        "CREATE INDEX host_idx ON timed_belief (event_value)",
+        # The same columns as an index in the data model, but only part of the rows.
+        "CREATE INDEX host_partial_idx ON timed_belief (sensor_id, event_start) WHERE event_value > 0",
+        "ALTER TABLE timed_belief ADD CONSTRAINT host_check CHECK (event_value > '-Infinity')",
+        "CREATE TRIGGER host_trigger BEFORE UPDATE ON timed_belief"
+        " FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()",
+        "CREATE VIEW host_view AS SELECT sensor_id, event_value FROM timed_belief",
+        "CREATE MATERIALIZED VIEW host_mview AS SELECT sensor_id, count(*) AS n FROM host_view GROUP BY sensor_id",
+        "CREATE UNIQUE INDEX host_mview_idx ON host_mview (sensor_id)",
+    ):
+        session.execute(text(statement))
+    session.commit()
+
+    def host_objects() -> list[str]:
+        """List the names of the host's objects that exist."""
+        return sorted(
+            session.scalars(
+                text(
+                    "SELECT relname FROM pg_class WHERE relname LIKE 'host%'"
+                    " UNION ALL SELECT conname FROM pg_constraint"
+                    " WHERE conrelid = 'timed_belief'::regclass AND conname LIKE 'host%'"
+                    " UNION ALL SELECT tgname FROM pg_trigger"
+                    " WHERE tgrelid = 'timed_belief'::regclass AND tgname LIKE 'host%'"
+                )
+            )
+        )
+
+    added = host_objects()
+    assert len(added) == 7
+    check_command_ran_without_error(
+        app.test_cli_runner().invoke(enable_timescaledb, ["--force"])
+    )
+    assert host_objects() == added
+    statements = timescaledb.objects_lost_by_going_back(session)
+    assert len(statements) == 7
+
+    result = app.test_cli_runner().invoke(disable_timescaledb, ["--force"])
+
+    check_command_ran_without_error(result)
+    assert host_objects() == []
+    for statement in statements:
+        assert statement in result.output
+        session.execute(text(statement))
+    assert host_objects() == added
+    assert session.execute(text("SELECT sum(n) FROM host_mview")).scalar_one() == 400
+    session.rollback()
 
 
 def test_disable_timescaledb_leaves_compact_indexes(

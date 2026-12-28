@@ -362,7 +362,7 @@ Before you run it
 - The database user needs the ``CREATE`` privilege on the database, for this command as well as for going back.
 - Backups of a converted database need TimescaleDB's own procedure: a full dump, restored with ``timescaledb_pre_restore()`` and ``timescaledb_post_restore()`` into a database with the same TimescaleDB version. A data-only dump (as made by ``flexmeasures db-ops dump``) holds the beliefs in TimescaleDB's chunk tables, so restoring it into a plain database brings back none of them.
 - TimescaleDB does not build or drop indexes ``CONCURRENTLY`` on hypertables, which some migrations do to let writes go on meanwhile. FlexMeasures' own migrations on ``timed_belief`` (``d4a7c1e93b52`` and ``b7e5a2c40f18``) leave it out on a hypertable, and so should migrations in plugins that change indexes on ``timed_belief``: ``flexmeasures.data.migration_utils`` has helpers for that.
-- If you later move a compressed database to a server with the Apache-licensed edition, its compressed chunks can still be read, but writing into them fails.
+- Do not move a compressed database to a server with the Apache-licensed edition, nor set ``timescaledb.license = apache`` on its server: that edition cannot read compressed chunks. Depending on the TimescaleDB version, queries then fail, or silently leave out the compressed beliefs. The beliefs are still there, and can be read again on the community edition.
 - TimescaleDB sends anonymous usage data by default. To turn that off, set ``timescaledb.telemetry_level = off`` in your ``postgresql.conf``. The command warns while it is on.
 
 Changing the settings later
@@ -387,6 +387,9 @@ queries on time series data, sensors and data sources wait until it is done, whi
 If other connections keep using those tables, the command gives up after 10 seconds, before it copies anything.
 The database needs room for the decompressed beliefs and their indexes next to the hypertable, which the command estimates before it asks to continue.
 The new table is owned by the database user FlexMeasures runs as, so privileges granted on the hypertable to other users need to be granted again.
+Views (including materialized ones), indexes, constraints and triggers that you added to ``timed_belief`` yourself are dropped with the hypertable.
+The command lists the SQL statements to recreate them before it asks to continue, so save those first.
+It refuses to run if beliefs would be lost, as on the Apache-licensed edition of TimescaleDB, which cannot read compressed chunks.
 The database needs to be migrated to the latest revision first (``flexmeasures db upgrade``), as the plain table is created from the current data model.
 
 
