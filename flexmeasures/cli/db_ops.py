@@ -281,8 +281,9 @@ def disable_timescaledb(force: bool):
 
     Copies all beliefs from the hypertable into a new plain timed_belief table, decompressing them on the way,
     and then drops the hypertable.
-    Reads and writes of time series data wait until that is done,
-    so on a large database, plan a maintenance window.
+    Queries on time series data, sensors and data sources wait until that is done,
+    so plan a maintenance window, and stop the web server, workers and cron jobs first.
+    If other connections keep using those tables, the command gives up before it copies anything.
     Until the hypertable is dropped, the database needs room for both.
     The timescaledb extension stays installed.
     """
@@ -305,7 +306,8 @@ def disable_timescaledb(force: bool):
     message = (
         f"This copies all beliefs in the {table} hypertable on {db.engine.url.render_as_string(hide_password=True)}"
         " into a new plain table, and then drops the hypertable."
-        " Reads and writes of time series data wait until it is done."
+        " Queries on time series data, sensors and data sources wait until it is done,"
+        " so stop the web server, workers and cron jobs first."
         f" The copy needs about {needed / 2**20:.0f} MiB of disk space on the database server,"
         f" next to the {(size['table'] + size['indexes']) / 2**20:.0f} MiB the hypertable takes now."
     )
@@ -319,7 +321,7 @@ def disable_timescaledb(force: bool):
     try:
         n_copied = timescaledb.convert_to_plain_table(db.session)
         db.session.commit()
-    except timescaledb.TimescaleDBUnavailable as e:
+    except (timescaledb.TimescaleDBUnavailable, timescaledb.TablesInUse) as e:
         _abort(f"Nothing was changed: {e}")
     except DBAPIError as e:
         _abort(f"Nothing was changed: {e.orig}")

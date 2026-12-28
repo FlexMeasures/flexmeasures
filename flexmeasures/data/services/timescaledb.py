@@ -32,6 +32,7 @@ from sqlalchemy import (
     table,
 )
 from sqlalchemy.dialects.postgresql import INTERVAL, REGCLASS
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from sqlalchemy.schema import (
     AddConstraint,
@@ -77,6 +78,13 @@ COMPRESS_ORDER_BY = (
 #: Moving it there frees the names of timed_belief's indexes for the new plain table.
 OLD_HYPERTABLE_SCHEMA = "flexmeasures_timescaledb_old"
 
+#: How long disable-timescaledb waits for other connections to let go of the tables it needs, before it gives up.
+#: Queries that arrive meanwhile queue up behind it, so this should stay short.
+LOCK_TIMEOUT = "10s"
+
+#: The error code PostgreSQL gives when lock_timeout runs out.
+LOCK_NOT_AVAILABLE = "55P03"
+
 # The catalog views we read, declared with just the columns we use.
 pg_extension = table(
     "pg_extension", column("extname"), column("extversion"), schema="pg_catalog"
@@ -104,6 +112,10 @@ chunks = table(
 
 class TimescaleDBUnavailable(Exception):
     """The database server cannot run TimescaleDB, or runs a version or edition that cannot do what was asked."""
+
+
+class TablesInUse(Exception):
+    """Other connections keep using the tables that need to be locked."""
 
 
 def _timed_belief_regclass() -> Cast:
@@ -367,6 +379,42 @@ def decompressed_size(session: Session) -> int:
     return size["table"] + size["indexes"] - after + before
 
 
+def _lock_tables_exclusively(session: Session) -> None:
+    """Lock timed_belief and the tables its foreign keys refer to, for the rest of the transaction.
+
+    Dropping a table with foreign keys needs an exclusive lock on the tables they refer to, too.
+    Taking those locks only then, after the copy, invites a deadlock:
+    a query that joins sensors to their beliefs holds sensor while it waits for timed_belief,
+    and that would undo the whole conversion at the very end.
+    With all locks taken at the start, such queries wait for the conversion instead.
+    The tables referred to go first, as queries usually reach timed_belief through them.
+    """
+    referred_tables = {
+        foreign_key.referred_table
+        for foreign_key in TIMED_BELIEF.foreign_key_constraints
+    }
+    preparer = session.connection().dialect.identifier_preparer
+    table_names = [
+        preparer.format_table(t)
+        for t in [*sorted(referred_tables, key=lambda t: t.name), TIMED_BELIEF]
+    ]
+    previous_timeout = setting(session, "lock_timeout")
+    # The last argument makes the setting last until the end of the transaction only.
+    session.execute(select(func.set_config("lock_timeout", LOCK_TIMEOUT, True)))
+    try:
+        session.execute(
+            DDL(f"LOCK TABLE {', '.join(table_names)} IN ACCESS EXCLUSIVE MODE")
+        )
+    except DBAPIError as e:
+        if getattr(e.orig, "sqlstate", None) != LOCK_NOT_AVAILABLE:
+            raise
+        raise TablesInUse(
+            f"Other connections kept using {', '.join(table_names)} for {LOCK_TIMEOUT}."
+            " Stop the web server, workers and cron jobs, and try again."
+        ) from e
+    session.execute(select(func.set_config("lock_timeout", previous_timeout, True)))
+
+
 def convert_to_plain_table(session: Session) -> int:
     """Replace the timed_belief hypertable with a plain table holding the same beliefs.
 
@@ -377,13 +425,15 @@ def convert_to_plain_table(session: Session) -> int:
     The primary key, indexes and foreign keys are added after the copy,
     as building them in one go is faster than maintaining them row by row, and leaves the indexes compact.
     The trigger is installed last, as sensor_data_source already lists every sensor and source that has beliefs.
-    It all happens in the session's transaction, which holds an exclusive lock on timed_belief from the start,
-    so reads and writes wait until it is committed or rolled back.
+    It all happens in the session's transaction,
+    which holds exclusive locks on timed_belief and on the tables its foreign keys refer to from the start,
+    so queries on any of them wait until it is committed or rolled back.
 
     The new table is owned by the role that runs this,
     so privileges granted on the hypertable to other roles must be granted again.
 
     :returns: the number of beliefs copied.
+    :raises TablesInUse: if other connections keep using those tables. Nothing has been copied then.
     """
     connection = session.connection()
     old_schema = session.execute(
@@ -399,6 +449,7 @@ def convert_to_plain_table(session: Session) -> int:
         raise TimescaleDBUnavailable(
             f"{TABLE} is in schema {old_schema}, which is not the first schema in the search path."
         )
+    _lock_tables_exclusively(session)
     session.execute(CreateSchema(OLD_HYPERTABLE_SCHEMA))
     session.execute(
         DDL(

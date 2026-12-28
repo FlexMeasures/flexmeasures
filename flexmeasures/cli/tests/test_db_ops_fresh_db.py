@@ -1,4 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+import time
 
 import pandas as pd
 import pytest
@@ -223,6 +225,98 @@ def test_disable_timescaledb(
     result = app.test_cli_runner().invoke(disable_timescaledb, ["--force"])
     check_command_ran_without_error(result)
     assert "not a hypertable" in result.output
+
+
+def _wait_until_blocked(engine, pid: int, timeout: float = 10):
+    """Wait until the given database connection is waiting for a lock that another connection holds."""
+    deadline = time.monotonic() + timeout
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+        while time.monotonic() < deadline:
+            if connection.execute(select(func.pg_blocking_pids(pid))).scalar_one():
+                return
+            time.sleep(0.05)
+    raise AssertionError(f"Connection {pid} was not blocked within {timeout} seconds.")
+
+
+def test_disable_timescaledb_while_beliefs_are_read(
+    app,
+    fresh_db,
+    setup_dummy_data_fresh_db,
+    timescaledb_server,
+    plain_timed_belief_afterwards,
+    monkeypatch,
+):
+    """A query that joins sensors to their beliefs during the conversion waits for it, rather than deadlocking with it."""
+    from flexmeasures.cli.db_ops import disable_timescaledb, enable_timescaledb
+
+    check_command_ran_without_error(
+        app.test_cli_runner().invoke(
+            enable_timescaledb, ["--force", "--chunk-time-interval", "1 day"]
+        )
+    )
+
+    engine = fresh_db.engine
+    install_trigger = timescaledb.create_sensor_data_source_trigger
+    with engine.connect() as reader, ThreadPoolExecutor(max_workers=1) as executor:
+        reader_pid = reader.execute(select(func.pg_backend_pid())).scalar_one()
+        reader.rollback()
+        reads = []
+
+        def start_reading_then_install_trigger(*args):
+            """Let the query start once the beliefs are copied, right before the hypertable is dropped."""
+            reads.append(
+                executor.submit(
+                    lambda: reader.execute(
+                        text(
+                            "SELECT count(*) FROM sensor JOIN timed_belief ON timed_belief.sensor_id = sensor.id"
+                        )
+                    ).scalar_one()
+                )
+            )
+            _wait_until_blocked(engine, reader_pid)
+            install_trigger(*args)
+
+        monkeypatch.setattr(
+            timescaledb,
+            "create_sensor_data_source_trigger",
+            start_reading_then_install_trigger,
+        )
+        result = app.test_cli_runner().invoke(disable_timescaledb, ["--force"])
+
+        check_command_ran_without_error(result)
+        assert not timescaledb.is_hypertable(fresh_db.session)
+        assert reads[0].result(timeout=10) == 400
+
+
+def test_disable_timescaledb_while_tables_are_in_use(
+    app,
+    fresh_db,
+    setup_dummy_data_fresh_db,
+    timescaledb_server,
+    plain_timed_belief_afterwards,
+    monkeypatch,
+):
+    """If another connection keeps using one of the tables involved, the command gives up before it copies anything, and says what to do."""
+    from flexmeasures.cli.db_ops import disable_timescaledb, enable_timescaledb
+
+    check_command_ran_without_error(
+        app.test_cli_runner().invoke(
+            enable_timescaledb, ["--force", "--chunk-time-interval", "1 day"]
+        )
+    )
+    fresh_db.session.rollback()
+    monkeypatch.setattr(timescaledb, "LOCK_TIMEOUT", "200ms")
+
+    with fresh_db.engine.connect() as reader:
+        # Were the command to wait for this connection after all, the server would end it, rather than let the test hang.
+        reader.execute(text("SET idle_in_transaction_session_timeout = '20s'"))
+        reader.execute(text("SELECT id FROM sensor LIMIT 1"))
+        result = app.test_cli_runner().invoke(disable_timescaledb, ["--force"])
+
+    assert result.exit_code != 0
+    assert "Nothing was changed" in result.output
+    assert "Stop the web server, workers and cron jobs" in result.output
+    assert timescaledb.is_hypertable(fresh_db.session)
 
 
 def test_disable_timescaledb_leaves_compact_indexes(

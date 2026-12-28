@@ -380,7 +380,9 @@ Going back to a plain table
 This copies all beliefs into a new plain ``timed_belief`` table, decompressing them on the way,
 gives it its primary key, indexes, foreign keys and trigger,
 and drops the hypertable.
-Reads and writes of time series data wait until it is done.
+Stop the web server, workers and cron jobs first:
+queries on time series data, sensors and data sources wait until it is done, which is most of what FlexMeasures does.
+If other connections keep using those tables, the command gives up after 10 seconds, before it copies anything.
 The database needs room for the decompressed beliefs and their indexes next to the hypertable, which the command estimates before it asks to continue.
 The new table is owned by the database user FlexMeasures runs as, so privileges granted on the hypertable to other users need to be granted again.
 The database needs to be migrated to the latest revision first (``flexmeasures db upgrade``), as the plain table is created from the current data model.
