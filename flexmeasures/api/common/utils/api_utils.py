@@ -10,6 +10,7 @@ from typing import Sequence
 from datetime import timedelta
 
 from flask import Response, current_app
+from marshmallow import ValidationError
 from redis.exceptions import ConnectionError as RedisConnectionError, RedisError
 from werkzeug.exceptions import Forbidden, Unauthorized
 from numpy import array
@@ -51,6 +52,7 @@ from flexmeasures.api.common.responses import (
     already_received_and_successfully_processed,
 )
 from flexmeasures.data.schemas.generic_assets import GenericAssetSchema as AssetSchema
+from flexmeasures.data.schemas.utils import FMValidationError
 from flexmeasures.utils.error_utils import error_handling_router
 
 
@@ -154,6 +156,8 @@ def process_sensor_data_ingestion(
     job and return ``202 Accepted``. If no worker is available, process the data
     synchronously and return the resulting ingestion response. As a compatibility
     exception, callers can force synchronous processing for compatibility purposes.
+
+    :raises FMValidationError: if the data is processed directly and turns out invalid, such as a file that cannot be read.
     """
     ingestion_queue = current_app.queues.get("ingestion")
     if force_synchronous:
@@ -224,15 +228,24 @@ def process_sensor_data_ingestion(
             "No workers connected to the ingestion queue. Processing sensor data directly."
         )
 
-    status = add_beliefs_to_db_and_enqueue_forecasting_jobs(
-        sensor_id=sensor_id,
-        user_id=user_id,
-        sensor_data=sensor_data,
-        uploaded_files=uploaded_files,
-        upload_data=upload_data,
-        forecasting_jobs=forecasting_jobs,
-        save_changed_beliefs_only=save_changed_beliefs_only,
-    )
+    try:
+        status = add_beliefs_to_db_and_enqueue_forecasting_jobs(
+            sensor_id=sensor_id,
+            user_id=user_id,
+            sensor_data=sensor_data,
+            uploaded_files=uploaded_files,
+            upload_data=upload_data,
+            forecasting_jobs=forecasting_jobs,
+            save_changed_beliefs_only=save_changed_beliefs_only,
+        )
+    except ValidationError as error:
+        # The data itself is only validated here, after the request was: answer as if the request was refused.
+        location = (
+            "combined_sensor_data_description"
+            if uploaded_files is None
+            else "combined_sensor_data_upload"
+        )
+        raise FMValidationError({location: error.normalized_messages()}) from error
 
     if status == SAVE_TO_DB_SUCCESS:
         return request_processed()
