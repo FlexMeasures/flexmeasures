@@ -424,7 +424,7 @@ def delete_prognoses(
     required=False,
     multiple=True,
     type=AssetIdField(),
-    help="Delete all beliefs associated with (sensors of) this asset.",
+    help="Delete all beliefs associated with (sensors of) this asset. Add --offspring to include its child assets.",
 )
 @click.option(
     "--sensor",
@@ -460,7 +460,14 @@ def delete_prognoses(
 @click.option(
     "--force/--no-force", default=False, help="Skip warning about consequences."
 )
-@click.option("--offspring", type=bool, required=False, default=False, is_flag=True)
+@click.option(
+    "--offspring",
+    type=bool,
+    required=False,
+    default=False,
+    is_flag=True,
+    help="Together with --asset, also delete the beliefs associated with its child assets, their child assets, and so on.",
+)
 def delete_beliefs(  # noqa: C901
     generic_assets: list[GenericAsset],
     sensors: list[Sensor],
@@ -498,13 +505,10 @@ def delete_beliefs(  # noqa: C901
     if sensors:
         entity_filters += [TimedBelief.sensor_id.in_([sensor.id for sensor in sensors])]
     if generic_assets:
-
-        # get the offspring of all generic assets
-        generic_assets_offspring = []
-
-        for asset in generic_assets:
-            generic_assets_offspring.extend(asset.offspring)
-        generic_assets = list(generic_assets) + generic_assets_offspring
+        if offspring:
+            generic_assets = list(generic_assets) + [
+                child for asset in generic_assets for child in asset.offspring
+            ]
 
         entity_filters += [
             TimedBelief.sensor_id == Sensor.id,

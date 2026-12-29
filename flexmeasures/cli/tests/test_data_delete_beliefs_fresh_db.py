@@ -5,6 +5,7 @@ from sqlalchemy import func, select
 
 from flexmeasures.cli.tests.utils import check_command_ran_without_error
 from flexmeasures.data.models.data_sources import DataSource
+from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
 
 
@@ -144,6 +145,59 @@ def test_delete_beliefs_for_asset_says_which_beliefs(
     where = f"on sensors of {asset_repr}"
     assert f"Delete 400 beliefs from {source_repr} {where}? [y/N]" in result.output
     assert f"\n0 beliefs from {source_repr} left {where}." in result.output
+
+
+@pytest.mark.parametrize(
+    "with_offspring, num_deleted, num_kept", [(False, 400, 10), (True, 410, 0)]
+)
+def test_delete_beliefs_of_child_assets_only_with_offspring(
+    app, fresh_db, setup_dummy_data_fresh_db, with_offspring, num_deleted, num_kept
+):
+    """Without --offspring, the beliefs of child assets are kept, and the prompt does not name the child assets."""
+    from flexmeasures.cli.data_delete import delete_beliefs
+
+    asset = fresh_db.session.get(Sensor, setup_dummy_data_fresh_db[0]).generic_asset
+    source = fresh_db.session.scalar(select(DataSource).filter_by(name="source1"))
+    child_asset = GenericAsset(
+        name="child asset",
+        generic_asset_type=asset.generic_asset_type,
+        parent_asset=asset,
+    )
+    child_sensor = Sensor(
+        "child sensor",
+        generic_asset=child_asset,
+        event_resolution=timedelta(hours=1),
+    )
+    fresh_db.session.add_all([child_asset, child_sensor])
+    fresh_db.session.add_all(
+        TimedBelief(
+            event_start=datetime(2023, 4, 10, tzinfo=timezone.utc) + timedelta(hours=t),
+            belief_time=datetime(2023, 4, 9, tzinfo=timezone.utc),
+            event_value=t,
+            sensor=child_sensor,
+            source=source,
+        )
+        for t in range(10)
+    )
+    fresh_db.session.commit()
+    child_sensor_id = child_sensor.id
+    options = ["--asset", str(asset.id)]
+    if with_offspring:
+        options += ["--offspring"]
+
+    result = app.test_cli_runner().invoke(delete_beliefs, options, input="y\n")
+
+    check_command_ran_without_error(result)
+    assert f"Delete all {num_deleted} beliefs on sensors of" in result.output
+    assert ("child asset" in result.output) == with_offspring
+    assert (
+        fresh_db.session.scalar(
+            select(func.count())
+            .select_from(TimedBelief)
+            .where(TimedBelief.sensor_id == child_sensor_id)
+        )
+        == num_kept
+    )
 
 
 def test_delete_beliefs_until_an_end_keeps_events_that_end_later(

@@ -55,6 +55,7 @@ Bugfixes
 * After saving the graphs of an asset, limits shown from a flex-context or flex-model stay in the graph they were added to, rather than moving to a graph of their own until the page is reloaded [see `PR #3093 <https://www.github.com/FlexMeasures/flexmeasures/pull/3093>`_]
 * When the operating system of the server is set to another timezone than UTC, hovering over the last login of a user shows the right time in ``FLEXMEASURES_TIMEZONE``, and ``flexmeasures show account`` tells correctly how long ago users logged in, where both used to be off by the difference; hovering over *never* no longer shows the current time [see `PR #3107 <https://www.github.com/FlexMeasures/flexmeasures/pull/3107>`_ and `PR #3112 <https://www.github.com/FlexMeasures/flexmeasures/pull/3112>`_]
 * ``flexmeasures delete beliefs`` says which data sources and period it deletes beliefs of, rather than suggesting that a sensor lost all its data, and with ``--end`` it keeps the events still going on at that time, some of which it used to delete without counting them [see `PR #3124 <https://www.github.com/FlexMeasures/flexmeasures/pull/3124>`_]
+* ``flexmeasures delete beliefs --asset`` deletes the beliefs of child assets only if ``--offspring`` is given, where it used to delete them anyway [see `PR #3124 <https://www.github.com/FlexMeasures/flexmeasures/pull/3124>`_]
 
 
 v1.2.2 | December 29, 2026
