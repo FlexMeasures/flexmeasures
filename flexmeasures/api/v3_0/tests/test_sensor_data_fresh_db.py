@@ -4,13 +4,14 @@ import io
 
 import pandas as pd
 import pytest
-from flask import url_for
+from flask import current_app, url_for
 from timely_beliefs.tests.utils import equal_lists
 from sqlalchemy import select
 
 from flexmeasures import Source
 from flexmeasures.api.v3_0.tests.utils import make_sensor_data_request_for_gas_sensor
-from flexmeasures.data.models.time_series import TimedBelief
+from flexmeasures.data.models.time_series import Sensor, TimedBelief
+from flexmeasures.utils.job_utils import work_on_rq
 
 
 @pytest.mark.parametrize(
@@ -457,3 +458,122 @@ def test_get_sensor_data_tells_apart_what_a_user_posted_per_source_type(
         )
         assert response.status_code == 200, response.json
         assert response.json["values"] == [expected_value] * 6
+
+
+def count_beliefs(db, sensor: Sensor) -> int:
+    return len(
+        db.session.scalars(select(TimedBelief).filter_by(sensor_id=sensor.id)).all()
+    )
+
+
+INVALID_FILES = [
+    ("2022-12-16T05:00:00Z,4\n2022-12-16T05:10:00Z,four\n", "should be numeric"),
+    ("2022-12-16T05:00:00Z,4\nyesterday,2\n", 'time data "yesterday"'),
+]
+
+
+@pytest.mark.parametrize(
+    "csv_content, expected_reason",
+    [
+        *[
+            ("event_start,event_value\n" + rows, reason)
+            for rows, reason in INVALID_FILES
+        ],
+        ("event_start;event_value\n2022-12-16T05:00:00Z;4\n", "a column is missing"),
+        ("", "No columns"),
+    ],
+)
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_upload_sensor_data_says_what_is_wrong_with_a_file(
+    client, setup_api_fresh_test_data, requesting_user, db, csv_content, expected_reason
+):
+    """A file that cannot be read is refused by name, with the reason, and nothing is saved, not even from a valid file sent along."""
+    sensor = setup_api_fresh_test_data["some gas sensor"]
+    n_beliefs = count_beliefs(db, sensor)
+    valid_content = "event_start,event_value\n2022-12-16T05:00:00Z,4\n"
+
+    response = client.post(
+        url_for("SensorAPI:upload_data", id=sensor.id),
+        data={
+            "uploaded-files": [
+                (io.BytesIO(valid_content.encode()), "valid.csv"),
+                (io.BytesIO(csv_content.encode()), "invalid.csv"),
+            ]
+        },
+        content_type="multipart/form-data",
+    )
+    assert response.status_code == 422
+    assert response.json["status"] == "UNPROCESSABLE_ENTITY"
+    errors = response.json["message"]["combined_sensor_data_upload"]["uploaded-files"]
+    assert list(errors) == ["1"], "only the second file is invalid"
+    (message,) = errors["1"]
+    assert "invalid.csv" in message
+    assert expected_reason in message
+    assert "You might want to try" not in message
+    assert count_beliefs(db, sensor) == n_beliefs
+
+
+@pytest.mark.parametrize("rows, expected_reason", INVALID_FILES)
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_failed_upload_job_says_what_is_wrong_with_a_file(
+    client,
+    setup_api_fresh_test_data,
+    requesting_user,
+    monkeypatch,
+    rows,
+    expected_reason,
+):
+    """With a worker, the upload is accepted, and the status of the failed job names the file and the reason."""
+    from flexmeasures.cli.jobs import get_exception_handler  # needs the app
+
+    monkeypatch.setattr(
+        "flexmeasures.api.common.utils.api_utils.Worker.all",
+        lambda queue: [object()],
+    )
+    queue = current_app.queues["ingestion"]
+    queue.empty()
+    sensor = setup_api_fresh_test_data["some gas sensor"]
+    csv_content = "event_start,event_value\n" + rows
+    response = client.post(
+        url_for("SensorAPI:upload_data", id=sensor.id),
+        data={"uploaded-files": (io.BytesIO(csv_content.encode()), "invalid.csv")},
+        content_type="multipart/form-data",
+    )
+    assert response.status_code == 202
+    work_on_rq(queue, exc_handler=get_exception_handler("ingestion"))
+
+    status = client.get(url_for("JobAPI:get_job_status", uuid=response.json["job"]))
+    assert status.json["status"] == "FAILED"
+    assert "invalid.csv" in status.json["message"]
+    assert expected_reason in status.json["message"]
+
+
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_post_sensor_data_refused_after_request_validation(
+    client, setup_api_fresh_test_data, requesting_user, db
+):
+    """Posted data that turns out invalid only when it is processed is refused with the reason, too."""
+    sensor = Sensor(
+        name="power",
+        generic_asset=setup_api_fresh_test_data["some gas sensor"].generic_asset,
+        event_resolution=pd.Timedelta(minutes=10).to_pytimedelta(),
+        unit="MW",
+    )
+    db.session.add(sensor)
+    db.session.commit()
+
+    response = client.post(
+        url_for("SensorAPI:post_data", id=sensor.id),
+        json={
+            "type": "PostMeterDataRequest",
+            "values": [1, 2],
+            "start": "2099-01-01T00:00:00+00:00",
+            "duration": "PT20M",
+            "unit": "MW",
+        },
+    )
+    assert response.status_code == 422
+    assert response.json["message"]["combined_sensor_data_description"] == {
+        "_schema": ["Meter data must lie in the past."]
+    }
+    assert count_beliefs(db, sensor) == 0
