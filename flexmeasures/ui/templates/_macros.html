@@ -539,3 +539,15 @@
 }());
 </script>
 {% endmacro %}
+
+{#
+  Render a sensor unit, explaining the empty unit of a dimensionless sensor.
+  Scripts use unitHtml from ui-utils.js for this.
+#}
+{% macro unit_html(unit) %}
+{%- if unit == "" -%}
+<span title="A sensor recording numbers rather than physical or economical quantities.">dimensionless</span>
+{%- else -%}
+{{ unit }}
+{%- endif -%}
+{% endmacro %}
