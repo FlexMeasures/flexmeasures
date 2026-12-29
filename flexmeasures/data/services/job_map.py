@@ -36,7 +36,8 @@ class JobMap:
     get() fetches all matching jobs. get_enqueued_at() reads only the fields
     needed to check that each job exists and sort it by enqueue time. This lets
     a paginated listing fetch full records only for the requested page with
-    fetch_jobs().
+    fetch_jobs(). get_many() and get_enqueued_at_many() do the same for many
+    entries at once, in a fixed number of Redis round trips.
     """
 
     def __init__(self, connection: redis.Redis):
@@ -66,10 +67,33 @@ class JobMap:
         )
         self.connection.sadd(index_key, job_id)
 
-    def _get_job_ids(self, index_key: str) -> list[str]:
-        return [
-            job_id.decode("utf-8") for job_id in self.connection.smembers(index_key)
-        ]
+    def _read_indexes(
+        self, entries: Iterable[tuple[int, str, str]]
+    ) -> dict[tuple[int, str, str], list[str]]:
+        """Read the job IDs indexed under each entry, in one Redis round trip."""
+        entries = list(dict.fromkeys(entries))
+        with self.connection.pipeline(transaction=False) as pipeline:
+            for entry in entries:
+                pipeline.smembers(self._redis_index_key(*entry))
+            return {
+                entry: [job_id.decode("utf-8") for job_id in job_ids]
+                for entry, job_ids in zip(entries, pipeline.execute())
+            }
+
+    def _remove_from_indexes(
+        self,
+        job_ids_per_entry: dict[tuple[int, str, str], list[str]],
+        expired_ids: set[str],
+    ):
+        """Remove the IDs of expired jobs from the indexes they were read from, in one Redis round trip (none if no job expired)."""
+        if not expired_ids:
+            return
+        with self.connection.pipeline(transaction=False) as pipeline:
+            for entry, job_ids in job_ids_per_entry.items():
+                expired = [job_id for job_id in job_ids if job_id in expired_ids]
+                if expired:
+                    pipeline.srem(self._redis_index_key(*entry), *expired)
+            pipeline.execute()
 
     def get(
         self, asset_or_sensor_id: int, queue: str, asset_or_sensor_type: str
@@ -89,19 +113,11 @@ class JobMap:
         A job indexed under several entries is fetched once.
         An ID whose job can no longer be found, because its RQ job expired, is removed from its index.
         """
-        entries = list(dict.fromkeys(entries))
         self._check_redis_connection()
-        index_keys = [self._redis_index_key(*entry) for entry in entries]
-
-        with self.connection.pipeline(transaction=False) as pipeline:
-            for index_key in index_keys:
-                pipeline.smembers(index_key)
-            job_ids_per_entry = [
-                [job_id.decode("utf-8") for job_id in job_ids]
-                for job_ids in pipeline.execute()
-            ]
-
-        unique_job_ids = list(dict.fromkeys(chain.from_iterable(job_ids_per_entry)))
+        job_ids_per_entry = self._read_indexes(entries)
+        unique_job_ids = list(
+            dict.fromkeys(chain.from_iterable(job_ids_per_entry.values()))
+        )
         jobs_by_id = (
             dict(
                 zip(
@@ -113,23 +129,18 @@ class JobMap:
             else {}
         )
 
-        jobs: dict[tuple[int, str, str], list[Job]] = {}
-        expired_job_ids: dict[str, list[str]] = {}
-        for entry, index_key, job_ids in zip(entries, index_keys, job_ids_per_entry):
-            jobs[entry] = [
+        self._remove_from_indexes(
+            job_ids_per_entry,
+            {job_id for job_id, job in jobs_by_id.items() if job is None},
+        )
+        return {
+            entry: [
                 jobs_by_id[job_id]
                 for job_id in job_ids
                 if jobs_by_id[job_id] is not None
             ]
-            expired = [job_id for job_id in job_ids if jobs_by_id[job_id] is None]
-            if expired:
-                expired_job_ids[index_key] = expired
-        if expired_job_ids:
-            with self.connection.pipeline(transaction=False) as pipeline:
-                for index_key, job_ids in expired_job_ids.items():
-                    pipeline.srem(index_key, *job_ids)
-                pipeline.execute()
-        return jobs
+            for entry, job_ids in job_ids_per_entry.items()
+        }
 
     def get_enqueued_at(
         self, asset_or_sensor_id: int, queue: str, asset_or_sensor_type: str
@@ -139,26 +150,50 @@ class JobMap:
         Only these fields are read, rather than the full jobs, so that all jobs can be sorted cheaply.
         A job that was created but not enqueued yet (e.g. one waiting on another job) comes with None.
         """
+        entry = (asset_or_sensor_id, queue, asset_or_sensor_type)
+        return self.get_enqueued_at_many([entry])[entry]
+
+    def get_enqueued_at_many(
+        self, entries: Iterable[tuple[int, str, str]]
+    ) -> dict[tuple[int, str, str], list[tuple[str, datetime | None]]]:
+        """List the job IDs indexed under several assets or sensors, each with its enqueue time, in a fixed number of Redis round trips.
+
+        This is to get_enqueued_at() what get_many() is to get(): however many entries and jobs there are,
+        it pings Redis once, reads every index in one pipeline and the enqueue times of every job in another,
+        so that a page listing the jobs of a whole asset tree does not pay a few round trips per asset or sensor and queue.
+        A job indexed under several entries is read once.
+        An ID whose job can no longer be found, because its RQ job expired, is removed from its index.
+        """
         self._check_redis_connection()
-        index_key = self._redis_index_key(
-            asset_or_sensor_id, queue, asset_or_sensor_type
+        job_ids_per_entry = self._read_indexes(entries)
+        unique_job_ids = list(
+            dict.fromkeys(chain.from_iterable(job_ids_per_entry.values()))
         )
-        job_ids = self._get_job_ids(index_key)
-        pipeline = self.connection.pipeline()
-        for job_id in job_ids:
-            pipeline.hmget(Job.key_for(job_id), "created_at", "enqueued_at")
-        job_ids_to_remove, enqueued_ats = list(), list()
-        for job_id, (created_at, enqueued_at) in zip(job_ids, pipeline.execute()):
-            # Every RQ job records when it was created, so both fields missing means the job has expired.
-            if created_at is None and enqueued_at is None:
-                job_ids_to_remove.append(job_id)
-                continue
-            enqueued_ats.append(
-                (job_id, str_to_date(enqueued_at) if enqueued_at else None)
-            )
-        if job_ids_to_remove:
-            self.connection.srem(index_key, *job_ids_to_remove)
-        return enqueued_ats
+        enqueued_at_by_id: dict[str, datetime | None] = {}
+        expired_ids: set[str] = set()
+        if unique_job_ids:
+            with self.connection.pipeline(transaction=False) as pipeline:
+                for job_id in unique_job_ids:
+                    pipeline.hmget(Job.key_for(job_id), "created_at", "enqueued_at")
+                fields = pipeline.execute()
+            for job_id, (created_at, enqueued_at) in zip(unique_job_ids, fields):
+                # Every RQ job records when it was created, so both fields missing means the job has expired.
+                if created_at is None and enqueued_at is None:
+                    expired_ids.add(job_id)
+                    continue
+                enqueued_at_by_id[job_id] = (
+                    str_to_date(enqueued_at) if enqueued_at else None
+                )
+
+        self._remove_from_indexes(job_ids_per_entry, expired_ids)
+        return {
+            entry: [
+                (job_id, enqueued_at_by_id[job_id])
+                for job_id in job_ids
+                if job_id not in expired_ids
+            ]
+            for entry, job_ids in job_ids_per_entry.items()
+        }
 
     def fetch_jobs(self, job_ids: list[str]) -> list[Job | None]:
         """Fetch the given jobs, in order, with None for each job that has expired meanwhile."""

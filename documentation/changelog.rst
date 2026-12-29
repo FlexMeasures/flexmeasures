@@ -32,9 +32,11 @@ New features
 
 Infrastructure / Support
 -------------------------
+* Speed up the paths that look up all assets below an asset (such as the *Automations* page and automations listing of an asset with its child assets, checking the sensors of a schedule trigger, and deleting an asset), by fetching the whole asset tree with one database query instead of one query per asset in it [see `PR #3080 <https://www.github.com/FlexMeasures/flexmeasures/pull/3080>`_]
 * The documentation on commitments explains the sign of the deviation prices (a negative ``down-price`` penalises falling short of the baseline), with an example that rewards charging on own solar power [see `PR #3121 <https://www.github.com/FlexMeasures/flexmeasures/pull/3121>`_]
 * Five API tests that passed only after an earlier test had created the user they log in as now set up that user themselves, so each of them also passes when run on its own [see `PR #3079 <https://www.github.com/FlexMeasures/flexmeasures/pull/3079>`_]
 * A pre-commit hook (also run in CI) catches database migrations with more than one head, such as after merging two branches that each added a migration, and names the ``flexmeasures db merge`` command that joins them [see `PR #3078 <https://www.github.com/FlexMeasures/flexmeasures/pull/3078>`_]
+* Speed up the jobs table on an asset's status page, which now reads the job indexes of the asset, its child assets and all their sensors in a fixed number of Redis round trips, rather than three per asset or sensor and queue; for a site with 10 child assets of 5 sensors each, a page now loads in ~30 ms instead of ~1 s when a Redis round trip takes 1 ms [see `PR #3081 <https://www.github.com/FlexMeasures/flexmeasures/pull/3081>`_]
 * Hosts whose database server provides TimescaleDB can store time series data in a compressed hypertable, which takes far less disk space, using the new ``flexmeasures db-ops enable-timescaledb`` command (and go back with ``flexmeasures db-ops disable-timescaledb``) [see `PR #2909 <https://www.github.com/FlexMeasures/flexmeasures/pull/2909>`_]
 * Plugins that import data of an outside party, such as a market or weather service, can name that party's organisation (by overwriting ``get_provider_account`` in their data generator), so that the data their automations record on public assets can be filtered by organisation with ``source-account`` [see `PR #3094 <https://www.github.com/FlexMeasures/flexmeasures/pull/3094>`_]
 
@@ -55,6 +57,7 @@ Bugfixes
 * After saving the graphs of an asset, limits shown from a flex-context or flex-model stay in the graph they were added to, rather than moving to a graph of their own until the page is reloaded [see `PR #3093 <https://www.github.com/FlexMeasures/flexmeasures/pull/3093>`_]
 * When the operating system of the server is set to another timezone than UTC, hovering over the last login of a user shows the right time in ``FLEXMEASURES_TIMEZONE``, and ``flexmeasures show account`` tells correctly how long ago users logged in, where both used to be off by the difference; hovering over *never* no longer shows the current time [see `PR #3107 <https://www.github.com/FlexMeasures/flexmeasures/pull/3107>`_ and `PR #3112 <https://www.github.com/FlexMeasures/flexmeasures/pull/3112>`_]
 * Copying a site whose groups are given by asset (``"group": {"asset": 7}``) points the copied devices and commitments at the copied groups, rather than at those of the original site, so that the copy can be scheduled; groups on private assets outside the copy are left out [see `PR #3126 <https://www.github.com/FlexMeasures/flexmeasures/pull/3126>`_]
+* ``flexmeasures edit transfer-parenthood`` refuses to give an asset itself or one of its descendants as its parent, instead of running forever [see `PR #3127 <https://www.github.com/FlexMeasures/flexmeasures/pull/3127>`_]
 
 
 v1.2.2 | December 29, 2026
