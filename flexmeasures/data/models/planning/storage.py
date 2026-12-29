@@ -4897,14 +4897,25 @@ class StorageScheduler(MetaStorageScheduler):
         # so that a device leaves a mode right where it starts to cross a hard capacity, rather than up to a tolerance past it.
         breach_noise = 1e-9 * max(1.0, power_scale)
 
+        # How many times their rounding errors two costs may differ and still count as equal.
+        # That leaves headroom for the roundings the errors leave out (summing several terms, interpolating a chain's breakpoints, which carry rounding errors of their own).
+        # It is bounded on both sides: with the segment check on, as in the tests, the curve, reaction and linearity tests pass with any factor from 4 to 1e3;
+        # at 2, a near-tie is missed as a breakpoint, and at 1e4, costs that really differ are tied, and either way a segment is not straight.
+        rounding_headroom = 16
+
         def options_many(
             deviations: np.ndarray,
-        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-            """Per deviation and per range (and combination of the later devices' ranges), its best power, that power's cost, its tie-break, its breach of a hard site capacity and its cost's rounding error, as arrays ``(cost, tie, power, breach, error)`` of shape (deviations, keys).
+            within: tuple[np.ndarray, np.ndarray] | None = None,
+        ) -> tuple[
+            np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
+        ]:
+            """Per deviation and per range (and combination of the later devices' ranges), its best power, that power's cost, its tie-break, its breach of a hard site capacity, its cost's rounding error and which candidate it is (see `candidate_powers`), as arrays ``(cost, tie, power, breach, error, candidate)`` of shape (deviations, keys).
 
             The best power crosses a hard site capacity least; among those, the cost is convex and piecewise linear in the device's power,
             so its minimum within a range lies at a range end, at a kink, at a hard capacity, or (where it is flat) nearest the plan.
             Costs within their rounding errors of each other count as equal (see `ties_within_error`), and so do breaches within float noise of each other.
+
+            With ``within``, a lowest and highest power per deviation, only the powers between those count: a range without any costs infinitely much.
             """
             x = np.asarray(deviations, dtype=float)[:, None] + offset
             costs = np.empty((x.shape[0], len(keys)))
@@ -4912,9 +4923,13 @@ class StorageScheduler(MetaStorageScheduler):
             powers = np.empty_like(costs)
             breaches = np.empty_like(costs)
             errors = np.empty_like(costs)
+            picks = np.empty(costs.shape, dtype=int)
             rows = np.arange(x.shape[0])
             for key, (i, c) in enumerate(keys):
                 lo, hi = ranges[i]
+                if within is not None:
+                    lo = np.maximum(lo, within[0])[:, None]
+                    hi = np.minimum(hi, within[1])[:, None]
                 unclipped = np.concatenate(
                     [
                         np.broadcast_to(
@@ -4987,7 +5002,28 @@ class StorageScheduler(MetaStorageScheduler):
                 powers[:, key] = power[rows, j]
                 breaches[:, key] = breach[rows, j]
                 errors[:, key] = error[rows, j]
-            return costs, ties, powers, breaches, errors
+                picks[:, key] = j
+                if within is not None:
+                    outside = (lo > hi)[:, 0]
+                    costs[outside, key] = breaches[outside, key] = np.inf
+                    errors[outside, key] = 0.0
+            return costs, ties, powers, breaches, errors, picks
+
+        def candidate_powers(
+            deviations: np.ndarray, chosen: np.ndarray, picks: np.ndarray
+        ) -> np.ndarray:
+            """Per deviation, the power of one candidate (a column of the candidates in `options_many`) of one key, clipped to the key's range."""
+            powers = np.empty(len(deviations))
+            for k, (deviation, key, pick) in enumerate(zip(deviations, chosen, picks)):
+                static = static_candidates[key]
+                if pick < len(static):
+                    power = static[pick]
+                else:
+                    power = moving_candidates[key][pick - len(static)] - (
+                        deviation + offset
+                    )
+                powers[k] = np.clip(power, *ranges[key_range[key]])
+            return powers
 
         def ties_within_error(
             costs: np.ndarray, errors: np.ndarray, ties: np.ndarray
@@ -5000,10 +5036,7 @@ class StorageScheduler(MetaStorageScheduler):
             """
             rows = np.arange(costs.shape[0])
             lowest = np.argmin(costs, axis=1)
-            # The factor 16 is headroom for the roundings the bound leaves out (summing several terms, interpolating a chain's breakpoints, which carry rounding errors of their own).
-            # It is bounded on both sides: with the segment check on, as in the tests, the curve, reaction and linearity tests pass with any factor from 4 to 1e3;
-            # at 2, a near-tie is missed as a breakpoint, and at 1e4, costs that really differ are tied, and either way a segment is not straight.
-            margin = 16 * (errors + errors[rows, lowest][:, None])
+            margin = rounding_headroom * (errors + errors[rows, lowest][:, None])
             within = costs <= costs[rows, lowest][:, None] + margin
             return np.argmin(np.where(within, ties, np.inf), axis=1)
 
@@ -5053,8 +5086,8 @@ class StorageScheduler(MetaStorageScheduler):
             # Probed just inside each interval, where no other range ties at an end; a crossing lies on the line through the probes.
             starts = starts + 1e-9 * span
             ends = ends - 1e-9 * span
-            c0, _, _, b0, _ = options_many(starts)
-            c1, _, _, b1, _ = options_many(ends)
+            c0, _, _, b0, *_ = options_many(starts)
+            c1, _, _, b1, *_ = options_many(ends)
             # Where two ranges' costs cross, and where two ranges that both cross a hard site capacity cross it equally far.
             for v0, v1 in ((c0, c1), (b0, b1)):
                 for a in range(len(keys)):
@@ -5079,49 +5112,55 @@ class StorageScheduler(MetaStorageScheduler):
         rights = np.array([d1 for _, d1 in segments])
         widths = rights - lefts
         rows = np.arange(len(segments))
-        mid_costs, mid_ties, mid_powers, mid_breaches, mid_errors = options_many(
+        mid_costs, mid_ties, _, mid_breaches, mid_errors, mid_picks = options_many(
             lefts + 0.5 * widths
         )
         chosen = best_keys(mid_costs, mid_ties, mid_breaches, mid_errors)
-        # The chosen range's power at two inner points, as right at an end its best power may tie with another.
-        powers_a = options_many(lefts + 0.25 * widths)[2][rows, chosen]
-        powers_b = options_many(lefts + 0.75 * widths)[2][rows, chosen]
-        # The chosen range's power is linear within each segment, as the points above bound every breakpoint of the convex piecewise-linear costs:
-        # extend it to both ends from the inner points, clipped to the range.
-        slopes = (powers_b - powers_a) / (0.5 * widths)
-        bounds = np.array([ranges[key_range[int(i)]] for i in chosen]).reshape(-1, 2)
-        first_powers = np.clip(
-            powers_a - 0.25 * widths * slopes, bounds[:, 0], bounds[:, 1]
-        )
-        last_powers = np.clip(
-            powers_b + 0.25 * widths * slopes, bounds[:, 0], bounds[:, 1]
-        )
+        # Within a segment, the power and cost of each candidate are linear, as the points above bound every breakpoint of the convex piecewise-linear costs.
+        # The least cost of a range is then linear, too, so the candidate that is best at the midpoint is among the best along the whole segment: follow that one to both ends.
+        # (Looking up the best power at two points instead, and drawing a line through them, goes wrong where candidates tie:
+        # rounding errors can then make the two points pick different candidates, and the line through those is best at neither end.)
+        picks = mid_picks[rows, chosen]
+        first_powers = candidate_powers(lefts, chosen, picks)
+        last_powers = candidate_powers(rights, chosen, picks)
         if StorageScheduler.CHECK_CURVE_SEGMENTS:
-            # Each segment as served must give the best power at its midpoint and just inside both ends, within a few times the tolerance;
+
+            def best_option(at: np.ndarray, within=None) -> tuple[np.ndarray, ...]:
+                """Per deviation, the best power of all ranges (or of those within some powers, see `options_many`), as arrays ``(cost, power, breach, error)``."""
+                costs, ties, powers, breaches, errors, _ = options_many(at, within)
+                best = best_keys(costs, ties, breaches, errors)
+                return tuple(v[rows, best] for v in (costs, powers, breaches, errors))
+
+            # Each segment as served must give a best power at its midpoint and just inside both ends, within a few times the tolerance;
             # otherwise a breakpoint is missing from the ones enumerated above.
             # Just inside an end means a few times the tolerance in (past a jump that a breach within the tolerance moves by as much),
             # or a millionth of the segment, past a jump that rounding errors in large costs (such as the sentinel slope of a hard capacity) move by as much.
             # A segment shorter than four such insets is not checked.
-            # Where another range's best power costs the same (curtailing a PV panel by as much as a charger would take, say), the one nearest the plan can change along the segment,
-            # but the segment is right as long as its own range's best power is still among the best.
+            # Several powers can cost the same (curtailing a PV panel by as much as a charger would take, say), and then any of them is right.
+            # So this compares costs, not powers: the best power near the served one may cost no more than the best power of all, beyond rounding errors.
+            # Beyond rounding errors means three times what makes a tie: a candidate that costs up to that much more than the best at the midpoint counts as tied there,
+            # and can cost up to twice that much more at an end, as costs are linear along the segment; the third is for the rounding errors at the end itself.
+            # It is the best power near the served one, as at a steep kink (a breach price, say), a power within the tolerance of the best one can still cost clearly more.
             inset = np.maximum(4 * tolerance, 1e-6 * widths)
-            checks = [(lefts + 0.5 * widths, chosen, mid_powers)]
-            for at in (lefts + inset, rights - inset):
-                costs, _, powers_at, breaches, errors = options_many(at)
-                # Among ranges whose costs tie, this takes the segment's own.
-                others = np.arange(len(keys)) != chosen[:, None]
-                best = best_keys(costs, others.astype(float), breaches, errors)
-                checks.append((at, best, powers_at))
-            for at, best, powers_at in checks:
+            for at in (lefts + 0.5 * widths, lefts + inset, rights - inset):
                 line = (
                     first_powers + (last_powers - first_powers) * (at - lefts) / widths
                 )
-                offsets = np.abs(powers_at[rows, best] - line)
-                offsets[widths <= 4 * inset] = 0.0
-                if np.any(offsets > 4 * tolerance):
-                    k = int(np.argmax(offsets))
+                best_cost, best_power, best_breach, best_error = best_option(at)
+                cost, _, breach, error = best_option(
+                    at, within=(line - 4 * tolerance, line + 4 * tolerance)
+                )
+                excess = cost - best_cost
+                missed = (breach > best_breach + breach_noise) | (
+                    excess > 3 * rounding_headroom * (error + best_error)
+                )
+                missed[widths <= 4 * inset] = False
+                if np.any(missed):
+                    k = int(
+                        np.argmax(np.where(missed, np.abs(best_power - line), -1.0))
+                    )
                     raise ResponseCurveSegmentError(
-                        f"The response segment from deviation {lefts[k]} to {rights[k]} (setpoints {first_powers[k]} to {last_powers[k]}) is off the best setpoint by {offsets[k]} at deviation {at[k]}: "
+                        f"The response segment from deviation {lefts[k]} to {rights[k]} (setpoints {first_powers[k]} to {last_powers[k]}) is off the best setpoint by {abs(best_power[k] - line[k])} at deviation {at[k]}, and costs {excess[k]} more there: "
                         f"a breakpoint is missing (ranges {ranges}, plan {p}, planned connection power {planned_connection_power}, kinks {kinks}, device kinks {device_kinks})."
                     )
 
