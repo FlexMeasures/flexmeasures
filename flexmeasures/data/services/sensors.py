@@ -35,7 +35,7 @@ from flexmeasures.data.models.planning.devices import INFLEXIBLE_DEVICE_KEYS
 from flexmeasures.data.schemas.generic_assets import SensorsToShowSchema
 from flexmeasures.data.schemas.reporting import StatusSchema
 from flexmeasures.data.schemas.sensors import (
-    sensor_reference_keys,
+    flex_config_sensor_reference_keys,
     unset_sensor_reference_paths,
 )
 from flexmeasures.utils.time_utils import server_now
@@ -48,11 +48,11 @@ _REMOVE = object()
 
 
 def _is_reference_to(value: Any, sensor_id: int) -> bool:
-    """Whether a value is a sensor reference to the given sensor, possibly with source filters, a default or bounds."""
+    """Whether a value is a sensor reference to the given sensor, possibly with source filters, a default, bounds or a share (in a group)."""
     return (
         isinstance(value, dict)
         and value.get("sensor") == sensor_id
-        and set(value.keys()) <= sensor_reference_keys()
+        and set(value.keys()) <= flex_config_sensor_reference_keys()
     )
 
 
@@ -108,7 +108,8 @@ def _prune_flex_config_sensor_refs(
 
             new_v, was_changed = _prune_flex_config_sensor_refs(v, sensor_id)
             changed = changed or was_changed
-            if new_v is _REMOVE:
+            if new_v is _REMOVE or (k == "group" and was_changed and new_v == []):
+                # a device that is left without groups has no `group` field
                 changed = True
                 continue
             pruned_dict[k] = new_v

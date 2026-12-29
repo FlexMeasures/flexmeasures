@@ -421,6 +421,11 @@ def sensor_reference_keys() -> frozenset[str]:
     )
 
 
+def flex_config_sensor_reference_keys() -> frozenset[str]:
+    """Every key that may sit next to a sensor in a flex-config: those of a sensor reference, and the ``share`` of a membership of a group (see GroupMembershipSchema)."""
+    return sensor_reference_keys() | {"share"}
+
+
 def is_unset_sensor_reference(value: Any) -> bool:
     """Whether a value is a sensor reference whose sensor was unset, which deleting the sensor leaves behind.
 
@@ -432,7 +437,7 @@ def is_unset_sensor_reference(value: Any) -> bool:
         isinstance(value, dict)
         and "sensor" in value
         and value["sensor"] is None
-        and set(value) <= sensor_reference_keys()
+        and set(value) <= flex_config_sensor_reference_keys()
     )
 
 

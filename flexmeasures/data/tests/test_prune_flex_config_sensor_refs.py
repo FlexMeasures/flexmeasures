@@ -1,6 +1,9 @@
 import pytest
 
-from flexmeasures.data.schemas.sensors import sensor_reference_keys
+from flexmeasures.data.schemas.sensors import (
+    sensor_reference_keys,
+    unset_sensor_reference_paths,
+)
 from flexmeasures.data.services.sensors import _prune_flex_config_sensor_refs
 
 
@@ -57,3 +60,32 @@ def test_dict_with_an_unknown_key_is_not_a_reference():
     pruned, changed = _prune_flex_config_sensor_refs(config, sensor_id=42)
     assert changed is False
     assert pruned == config
+
+
+def test_membership_of_a_group_with_a_share():
+    """A share next to the group's sensor is kept for a new sensor, and the UI is told that the field needs one."""
+    config = {"group": {"sensor": 42, "share": "1/3"}, "power-capacity": "11 kW"}
+    pruned, changed = _prune_flex_config_sensor_refs(config, sensor_id=42)
+    assert changed is True
+    assert pruned == {
+        "group": {"sensor": None, "share": "1/3"},
+        "power-capacity": "11 kW",
+    }
+    assert unset_sensor_reference_paths(pruned) == ["group"]
+
+
+def test_membership_of_several_groups():
+    """The device leaves the deleted group and keeps the others; without any group left, the field is removed, as an empty list is refused."""
+    config = {
+        "group": [{"sensor": 42, "share": "1/3"}, {"sensor": 7, "share": "1/3"}],
+        "power-capacity": "11 kW",
+    }
+    pruned, changed = _prune_flex_config_sensor_refs(config, sensor_id=42)
+    assert changed is True
+    assert pruned == {
+        "group": [{"sensor": 7, "share": "1/3"}],
+        "power-capacity": "11 kW",
+    }
+    pruned, changed = _prune_flex_config_sensor_refs(pruned, sensor_id=7)
+    assert changed is True
+    assert pruned == {"power-capacity": "11 kW"}

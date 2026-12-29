@@ -132,7 +132,11 @@ REVIEWED: list[dict[str, dict[str, int]]] = [
         },
         "templates/assets/asset_graph.html": {"configField": 2},
         "templates/assets/asset_new.html": {"accountLabel": 2, "description": 2},
-        "templates/assets/asset_properties.html": {"parentAssetNameEsc": 5},
+        "templates/assets/asset_properties.html": {
+            "assetName": 1,
+            "parentAssetNameEsc": 5,
+            "share": 1,
+        },
         "templates/base.html": {"pendingToast": 1},
     },
     # HTML that our own code builds, whose parts are checked where it is built.
@@ -175,9 +179,11 @@ REVIEWED: list[dict[str, dict[str, int]]] = [
         "templates/assets/asset_new.html": {'badges.join("")': 3},
         "templates/assets/asset_properties.html": {
             "availableUnits.map(unit => '<option value=\"' + escapeHtml(unit) + '\">' + escapeHtml(unit) + '</option>').join('')": 1,
+            "await groupMembershipsHtml(value)": 1,
             'await renderSensor(value["sensor"])': 1,
             "groupParentHint": 1,
             "powerCapacityNote": 1,
+            "reference": 1,
             "sensor": 1,
             "useParentAsGroupButton": 1,
         },
