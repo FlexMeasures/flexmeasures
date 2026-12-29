@@ -317,7 +317,7 @@ def test_user_creation_with_refused_email(
     requesting_user,
 ):
     """An email address the datastore refuses should not cause a 500."""
-    account = setup_accounts_fresh_db["Test Prosumer Account"]
+    account = setup_accounts_fresh_db["Prosumer"]
     response = client.post(
         url_for("UserAPI:post"),
         json={
