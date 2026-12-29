@@ -2,6 +2,7 @@
 
 import json
 
+import pandas as pd
 import pytest
 
 from flexmeasures.data.models.charts.chart_types import CHARGE_POINT_CHART_NAMES
@@ -731,6 +732,62 @@ def test_yearly_bars_crossing_the_window_are_both_drawn(assert_js, echarts_avail
 
         await zoomTo(chart, Date.parse("2026-12-29T00:00:00Z"), Date.parse("2026-12-30T00:00:00Z"));
         eq("zoomed into the middle of the first event, it is still drawn", shownStarts(chart, half), ["2026-01-01"]);
+        """
+    )
+
+
+@pytest.mark.parametrize(
+    "calendar, starts",
+    [
+        ({"months": 1, "days": 0}, ["2026-01-01", "2026-02-01", "2026-03-01"]),
+        ({"months": 0, "days": 1}, ["2026-03-28", "2026-03-29", "2026-03-30"]),
+    ],
+)
+def test_bars_of_calendar_months_and_days_touch(
+    assert_js, echarts_available, calendar, starts
+):
+    """Each bar runs until the next one starts, without a gap or an overlap, although not all months and days last equally long."""
+    midnights = pd.DatetimeIndex(starts).tz_localize("Europe/Amsterdam")
+    end = midnights[-1] + pd.DateOffset(**calendar)
+    rows = [
+        {
+            "event_start": int(start.timestamp() * 1000),
+            "event_value": 10 + i,
+            "belief_horizon": 0,
+            "sensor": {
+                "id": 1,
+                "name": "Energy",
+                "unit": "kWh",
+                "event_resolution": 2629746 if calendar["months"] else 86400,
+                "calendar": {**calendar, "timezone": "Europe/Amsterdam"},
+            },
+            "source": {"id": 1, "name": "Meter", "type": "other"},
+        }
+        for i, start in enumerate(midnights)
+    ]
+    assert_js(
+        LOAD_ECHARTS
+        + f"""
+        const rows = {json.dumps(rows)};
+        const end = {int(end.timestamp() * 1000)};
+    """
+        + """
+        const { renderFastChart } = await import("/js/fast-chart.js?calendar-bars");
+        const container = document.createElement("div");
+        container.id = "calendar-bars";
+        container.style.cssText = "width: 1000px; height: 500px;";
+        document.body.appendChild(container);
+        const timeWindow = {start: rows[0].event_start, end: end};
+        renderFastChart("calendar-bars", rows, {chartType: "bar-chart", groupSpec: [], isSensorPage: true, datasetName: "energy", timeWindow});
+        const chart = echarts.getInstanceByDom(container);
+        const data = chart.getModel().getSeriesByIndex(0).getData();
+        const at = (t) => chart.convertToPixel({xAxisIndex: 0}, t).toFixed(1);
+        const edges = [...rows.map((row) => row.event_start), end];
+        rows.forEach((row, i) => {
+            const shape = data.getItemGraphicEl(i).shape;
+            eq(`bar ${i} runs from the start of its event until the next one starts`,
+               [shape.x.toFixed(1), (shape.x + shape.width).toFixed(1)], [at(edges[i]), at(edges[i + 1])]);
+        });
         """
     )
 

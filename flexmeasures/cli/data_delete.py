@@ -26,6 +26,7 @@ from flexmeasures.data.services.automations import (
     get_automations_involving_sensor,
 )
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
+from flexmeasures.data.queries.utils import event_end
 from flexmeasures.data.schemas import (
     AccountIdField,
     AssetIdField,
@@ -486,7 +487,7 @@ def delete_beliefs(  # noqa: C901
     if start is not None:
         event_filters += [TimedBelief.event_start >= start]
     if end is not None:
-        event_filters += [TimedBelief.event_start + Sensor.event_resolution <= end]
+        event_filters += [event_end(TimedBelief.event_start, Sensor) <= end]
 
     # Entity filter
     entity_filters = []
@@ -621,7 +622,7 @@ def delete_unchanged_beliefs(
         q = q.filter(TimedBelief.event_start >= start)
     if end:
         q = q.join(Sensor, TimedBelief.sensor_id == Sensor.id)
-        q = q.filter(TimedBelief.event_start <= end - Sensor.event_resolution)
+        q = q.filter(event_end(TimedBelief.event_start, Sensor) <= end)
     num_beliefs_before = db.session.scalar(
         select(func.count()).select_from(q.subquery())
     )

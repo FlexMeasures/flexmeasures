@@ -413,7 +413,7 @@
       },
       "patch": {
         "summary": "Update a sensor",
-        "description": "This endpoint updates the descriptive data of an existing sensor.\n\nAny subset of sensor fields can be sent.\nHowever, the following fields are not allowed to be updated:\n- id\n- generic_asset_id\n- entity_address\n\nOnly admin users have rights to update the sensor fields. Be aware that changing unit, event resolution and knowledge horizon should currently only be done on sensors without existing belief data (to avoid a serious mismatch), or if you really know what you are doing.\n\nSend the ETag from GET in an If-Match header to have the update refused (412) if the sensor changed since you read it.\nAttributes are replaced as a whole, so this keeps you from overwriting what another client changed meanwhile.\n\nWith the namespace parameter (e.g. ?namespace=s2), the body holds only that top-level key's new contents, which replace that namespace alone.\nClients that each keep to their own namespace then do not get in each other's way.\n",
+        "description": "This endpoint updates the descriptive data of an existing sensor.\n\nAny subset of sensor fields can be sent.\nHowever, the following fields are not allowed to be updated:\n- id\n- generic_asset_id\n- entity_address\n\nOnly admin users have rights to update the sensor fields. Be aware that changing unit, event resolution and knowledge horizon should currently only be done on sensors without existing belief data (to avoid a serious mismatch), or if you really know what you are doing.\nChanging the timezone of a sensor that records per day, month or year (such as `P1D`) is refused (422) once it has data.\n\nSend the ETag from GET in an If-Match header to have the update refused (412) if the sensor changed since you read it.\nAttributes are replaced as a whole, so this keeps you from overwriting what another client changed meanwhile.\n\nWith the namespace parameter (e.g. ?namespace=s2), the body holds only that top-level key's new contents, which replace that namespace alone.\nClients that each keep to their own namespace then do not get in each other's way.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -8509,7 +8509,7 @@
           },
           "timezone": {
             "type": "string",
-            "description": "The sensor's [<abbr title='Internet Assigned Numbers Authority'>IANA</abbr> timezone](https://en.wikipedia.org/wiki/Tz_database). When getting sensor data out of the platform, you'll notice that the timezone offsets of datetimes correspond to this timezone, and includes offset changes due to <abbr title='Daylight Saving Time'>DST</abbr> transitions.",
+            "description": "The sensor's [<abbr title='Internet Assigned Numbers Authority'>IANA</abbr> timezone](https://en.wikipedia.org/wiki/Tz_database). When getting sensor data out of the platform, you'll notice that the timezone offsets of datetimes correspond to this timezone, and includes offset changes due to <abbr title='Daylight Saving Time'>DST</abbr> transitions. Days, months and years start at midnight in this timezone, also when data is resampled to them. The timezone of a sensor with a resolution of `P1D` (or in months or years) can no longer be changed once it has data.",
             "example": "Europe/Amsterdam",
             "enum": [
               "Africa/Abidjan",
@@ -8949,7 +8949,7 @@
           },
           "event_resolution": {
             "type": "string",
-            "description": "The duration of events recorded by the sensor.",
+            "description": "The duration of events recorded by the sensor, in ISO 8601 duration format. Calendar units differ from time: `P1D` is a day on the calendar of the sensor's timezone, which lasts 23 or 25 hours when the clock changes, whereas `PT24H` always lasts 24 hours. Likewise, `P1M` is a calendar month and `P1Y` a calendar year. Use `PT0M` for a sensor that records instantaneous values.",
             "example": "PT15M",
             "format": "duration"
           },

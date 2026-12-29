@@ -33,6 +33,7 @@ from flexmeasures.utils import geo_utils
 from flexmeasures.utils.time_utils import (
     determine_minimum_resampling_resolution,
     truncated_integer_epochs,
+    typical_length,
     with_epoch_milliseconds,
 )
 from flexmeasures.utils.unit_utils import find_smallest_common_unit
@@ -86,7 +87,7 @@ def _fixed_value_timestamps_ms(
     end_ms = int(event_ends_before.timestamp() * 1000)
 
     if resolution is not None and resolution > timedelta(0):
-        step_ms = int(resolution.total_seconds() * 1000)
+        step_ms = int(typical_length(resolution).total_seconds() * 1000)
         timestamps_ms = list(range(start_ms, end_ms + 1, step_ms))
         if not timestamps_ms or timestamps_ms[-1] != end_ms:
             timestamps_ms.append(end_ms)
@@ -691,7 +692,9 @@ class GenericAsset(db.Model, AuthModelMixin):
                 id=fixed_value_sensor.id,
                 name=sensor_name,
                 sensor_unit=ref["unit"],
-                event_resolution=fixed_value_sensor.event_resolution.total_seconds(),
+                event_resolution=typical_length(
+                    fixed_value_sensor.event_resolution
+                ).total_seconds(),
                 description=sensor_name,
                 asset_id=parent_asset.id,
                 asset_description=parent_asset.name,
@@ -1239,7 +1242,7 @@ class GenericAsset(db.Model, AuthModelMixin):
                         # renders their row with linear interpolation like Vega-Lite.
                         "event_resolution": as_dict.get(
                             "event_resolution",
-                            sensor.event_resolution.total_seconds(),
+                            typical_length(sensor.event_resolution).total_seconds(),
                         ),
                         "description": as_dict.get("description", sensor.name),
                         "asset_id": as_dict.get("asset_id"),
@@ -1470,13 +1473,15 @@ class GenericAsset(db.Model, AuthModelMixin):
                         "name": sensor_dict.get("name", ""),
                         "unit": sensor_dict.get("unit", sensor.unit),
                         "event_resolution": sensor_dict.get(
-                            "event_resolution", sensor.event_resolution.total_seconds()
+                            "event_resolution",
+                            typical_length(sensor.event_resolution).total_seconds(),
                         ),
                         "description": sensor_dict.get("description", ""),
                         "asset_id": sensor_dict.get(
                             "asset_id", getattr(sensor, "generic_asset_id", None)
                         ),
                         "asset_description": sensor_dict.get("asset_description", ""),
+                        **sensor.calendar,
                     }
 
                     if bdf.event_resolution > timedelta(0):
