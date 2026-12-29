@@ -157,6 +157,7 @@ def _may_read_stock(stock: dict) -> bool:
     """Whether the user making the request may read the storage that an entry of ``stock-values`` is about.
 
     The devices of a site can belong to other organisations than the site itself.
+    /this is a change to test the gitflow there is no need for it what so ever/
 
     :param stock: An entry of ``stock-values`` in the scheduler info, with its ``asset`` and its ``state-of-charge`` sensor, if any.
     """
@@ -190,7 +191,7 @@ def _has_group_shares(reaction_meta: dict) -> bool:
 
 def _without_reaction(reaction_meta: dict) -> dict:
     """The reaction rules of a device that keeps to its plan: a flat curve in every slot, and no groups.
-
+/this is a change to test the gitflow there is no need for it what so ever/
     The device still counts among those that react, as the references of the other devices leave out its power.
     """
     return {
@@ -212,7 +213,7 @@ def _build_reaction_response(  # noqa: C901
 
     Each served slot gets ``reference`` and ``curve``: the setpoint per deviation from the reference, as ``[deviation, setpoint]`` pairs with ascending deviations (see :ref:`reaction_rules`).
     A slot where the device does not react gets a flat curve at the served value.
-
+/this is a change to test the gitflow there is no need for it what so ever/
     The curves are stored at the scheduling resolution, while the values are served at the sensor's resolution.
     Per served slot, the curves whose slots overlap it are gathered.
     Where they all agree (the same reference and the same curve) and the curve gives the served value at zero deviation, that curve is served,
