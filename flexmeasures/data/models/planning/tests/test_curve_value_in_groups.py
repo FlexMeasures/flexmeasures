@@ -154,6 +154,86 @@ def test_a_battery_saves_no_energy_for_an_hour_in_which_its_feeder_is_full(
     assert setpoint == pytest.approx(-0.004, abs=1e-6)
 
 
+@pytest.mark.parametrize(
+    "feeder_limits",
+    [
+        {"power-capacity": "4 kW"},
+        {
+            "power-capacity": "50 kW",
+            "consumption-capacity": "4 kW",
+            "production-capacity": "4 kW",
+        },
+    ],
+    ids=["hard", "breach-priced"],
+)
+@pytest.mark.parametrize("own_efficiencies", [False, True])
+@pytest.mark.parametrize(
+    "soc_kwh, cheap_hour_kw, setpoint_kw",
+    [(20, -8, -4), (18, -6, -2)],
+    ids=["feeder full later", "room later"],
+)
+def test_a_battery_with_a_share_counts_on_its_share_of_the_room_later(
+    app,
+    db,
+    no_value_after_the_schedule,
+    feeder_limits,
+    own_efficiencies,
+    soc_kwh,
+    cheap_hour_kw,
+    setpoint_kw,
+):
+    """Half of a 10 kW battery's power counts towards a 4 kW feeder, so the feeder is full once the battery runs at 8 kW.
+
+    The battery discharges 4 kW into a 60 EUR/MWh hour, what it has left into a 50 EUR/MWh hour, and 8 kW into a 100 EUR/MWh hour.
+    If the load turns out 2 kW lower in the first hour, saving that energy for the second hour beats exporting it at 10 EUR/MWh:
+
+    - with 20 kWh, the battery already runs at 8 kW in the second hour, so its feeder has no room for more, and it keeps its plan;
+    - with 18 kWh, it runs at 6 kW there, so its feeder has room for 2 kW more of the battery's power, and it saves the 2 kW.
+      Counting its power in full, the feeder would seem full already.
+    """
+    site, battery, load, prices, end = _build_site(
+        db,
+        site_name="Battery with half its power behind a feeder",
+        consumption_prices=[60, 50, 100],
+        production_prices=[10, 5, 5],
+        load_kw=[4, 20, 20],
+        n_hours=3,
+    )
+    (feeder,) = _sensors(db, site, "feeder")
+    fields = {
+        "soc-at-start": f"{soc_kwh / 1000} MWh",
+        "group": [{"sensor": feeder.id, "share": "1/2"}],
+    }
+    if own_efficiencies:
+        fields["operation-modes"] = [
+            {
+                "consumption-range": ["0 kW", "10 kW"],
+                "charging-efficiency": "100%",
+                "production-range": ["0 kW", "10 kW"],
+                "discharging-efficiency": "100%",
+            }
+        ]
+    rules = _compute_reaction(
+        site,
+        battery,
+        load,
+        prices,
+        end,
+        site_power_capacity="100 kW",
+        flex_model=[
+            _battery_flex_model(battery, **fields),
+            {"sensor": feeder.id, **feeder_limits},
+        ],
+    )
+    data = rules[battery.id]["data"]
+    assert list(data["p"]) == pytest.approx(
+        [-0.004, cheap_hour_kw / 1000, -0.008], abs=1e-6
+    )
+    curve = data["curve"].iloc[0]
+    setpoint = -0.004 if curve is None else evaluate(curve, -0.002)
+    assert setpoint == pytest.approx(setpoint_kw / 1000, abs=1e-6)
+
+
 @pytest.mark.parametrize("seed", [0, 3, 16])
 def test_curves_of_batteries_behind_feeders_miss_no_breakpoint(app, db, seed):
     """Three batteries of different efficiencies behind two 8 kW feeders, with sun in the first hours and load in the last: every curve passes the check of its segments.
