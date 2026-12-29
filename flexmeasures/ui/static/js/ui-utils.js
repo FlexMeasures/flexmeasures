@@ -964,7 +964,7 @@ export function pollJobStatus(jobUuid, options = {}) {
             }
         } catch (err) {
             stop();
-            showToast("Could not reach job status endpoint: " + escapeHtml(err.message), "error");
+            showToast("Could not reach job status endpoint: " + err.message, "error");
             if (onFailed) onFailed(null);
             return;
         }
@@ -978,13 +978,12 @@ export function pollJobStatus(jobUuid, options = {}) {
             if (onFinished) onFinished(data);
         } else if (status === "FAILED" || status === "STOPPED" || status === "CANCELED") {
             stop();
-            // The reason may quote the data of the job, such as an uploaded file, and toasts render HTML
-            const msg = errorMessage || escapeHtml(data.message || "Job failed.");
+            const msg = errorMessage || data.message || "Job failed.";
             showToast(msg, "error");
             if (onFailed) onFailed(data);
         } else if (status === "STARTED") { // This is the shown status when ingestion is in progress
               // show a inprogress message
-              const inProgressMessage = escapeHtml(data.message || "Job is in progress.");
+              const inProgressMessage = data.message || "Job is in progress.";
               showToast(inProgressMessage, "info");
         } else {
             // QUEUED / STARTED / DEFERRED / SCHEDULED → keep polling, show status updates
