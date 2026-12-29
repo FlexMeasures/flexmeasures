@@ -7,7 +7,13 @@
  * should be defined here to promote reusability and cleaner template files.
  */
 
-import { getAsset, getAccount, getSensor, apiBasePath } from "./ui-utils.js";
+import {
+  getAsset,
+  getAccount,
+  getSensor,
+  apiBasePath,
+  unitHtml,
+} from "./ui-utils.js";
 
 /**
  * Helper function to add key-value information to a container.
@@ -213,7 +219,8 @@ export async function renderSensorCard(
     true,
   );
   infoDiv.appendChild(document.createTextNode(", "));
-  addInfo("Unit", Sensor.unit, infoDiv, Sensor);
+  addInfo("Unit", "", infoDiv, Sensor);
+  infoDiv.insertAdjacentHTML("beforeend", unitHtml(Sensor.unit));
   infoDiv.appendChild(document.createTextNode(", "));
   addInfo("Name", Sensor.name, infoDiv, Sensor);
 
