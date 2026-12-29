@@ -307,6 +307,7 @@ The client caps the device's setpoint so that the group's flow stays within ``re
 given what the group's other members (``members``, by power sensor) run at that moment: the setpoints of those before it in the order of the flex-model, and the power of the others.
 A member the client does not control counts at its measured power, or at its plan where the client does not measure it.
 An inflexible device joins a group through its own flex-model entry (see :ref:`inflexible_devices_in_flex_model`); it is then among the members, and its forecast counts in the group's reference.
+A member of which only a share of its power counts towards the group comes with that ``share`` (see :ref:`reaction_group_shares`).
 What the cap leaves of the deviation passes to the devices after it, like anything a device does not absorb;
 so with a charger and a battery behind a feeder, and a PV panel outside it, extra sun the feeder cannot take is curtailed.
 A device held from moving (by its own mode policy, say) leaves the group's room to the devices after it.
@@ -364,6 +365,47 @@ FlexMeasures may serve something for that later.
 The group's ``range`` and ``curve`` come with the reaction object of each of its members, rather than with a schedule of the group itself:
 a group referenced by its ``asset`` has no power sensor, so no schedule of its own, and the client caps each member by the group as it walks the chain,
 so it finds what it needs with the device it is setting, in the one response it already reads for it.
+
+.. _reaction_group_shares:
+
+Devices in several groups
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A device may belong to several groups, each with a share of its power, such as the phases of a connection (see :ref:`several_groups`).
+Its reaction object then holds each of these groups, and the device has to stay within the room of all of them.
+A member that does not count in full comes with its ``share``, as a number between 0 and 1; a member without a ``share`` counts in full.
+
+For example, take a three-phase battery (sensor 1) planned to charge 3 kW and a single-phase charger (sensor 3) planned to charge 2 kW on the first phase, on a connection with 5.75 kW per phase.
+The battery's groups are then
+
+.. code-block:: json
+
+    [
+        {"group": {"sensor": 11}, "members": [{"sensor": 1, "share": 0.3333333333333333}, {"sensor": 3}], "reference": 3.0, "range": [-8.75, 2.75]},
+        {"group": {"sensor": 12}, "members": [{"sensor": 1, "share": 0.3333333333333333}], "reference": 1.0, "range": [-6.75, 4.75]},
+        {"group": {"sensor": 13}, "members": [{"sensor": 1, "share": 0.3333333333333333}], "reference": 1.0, "range": [-6.75, 4.75]}
+    ]
+
+The reference and range are in the group's own flow, here the flow on one phase.
+A member that deviates from its plan moves that flow by its share of the deviation,
+so the room for a device in its own power is the group's range, less the shares of what the other members deviate, divided by the device's own share.
+Here, the battery may charge up to 8.25 kW more while the charger keeps to its plan, limited by the first phase.
+If the charger takes 1 kW more, the battery may charge up to 5.25 kW more.
+
+.. warning::
+
+    A client that does not read ``share`` counts each member in full.
+    It then takes the battery to have a third of the room it has, and, worse, may count too much room when another member moves the other way:
+    a battery that discharges 3 kW more makes 1 kW of room on each phase, not 3 kW.
+    So use shares together with ``react`` only with a client that applies them.
+
+    The `FlexMeasures client <https://github.com/FlexMeasures/flexmeasures-client>`_ applies them from v0.12.0.
+    It names its version in the ``FlexMeasures-Client-Version`` header of each request, so FlexMeasures recognises older versions:
+    a device with a ``share`` in its groups (its own, or that of another member) then gets a flat curve at its plan, without its groups, and the server logs a warning.
+    The device follows its schedule, and the devices without shares in their groups still react.
+    A request without that header is served the shares, so a client of your own has to apply them.
+
+A reacting device in several groups takes groups with a ``power-capacity`` only; breach-priced limits are refused (see :ref:`several_groups`).
 
 
 .. _reaction_new_schedule:

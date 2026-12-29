@@ -137,6 +137,7 @@ def device_scheduler(  # noqa C901
     device_power_bands: (
         list[list[PowerBand | tuple[float, float]] | None] | None
     ) = None,
+    ems_constraint_shares: list[dict[int, float] | None] | None = None,
 ) -> tuple[list[pd.Series], float, SolverResults, ConcreteModel]:
     """This generic device scheduler is able to handle an EMS with multiple devices,
     with various types of constraints on the EMS level and on the device level,
@@ -167,6 +168,9 @@ def device_scheduler(  # noqa C901
     :param ems_constraint_groups: For each EMS constraint DataFrame, the list of device indices it applies to. When omitted,
                                 each EMS constraint is applied to the summed flow of all devices (legacy behaviour). A device
                                 may appear in more than one group.
+    :param ems_constraint_shares: For each EMS constraint DataFrame, the share of each device's flow that counts, by device index,
+                                such as ``{0: 1/3, 1: 1}`` for a three-phase and a single-phase device on one phase of a connection.
+                                A device left out counts in full, as does every device where the shares are None (the default).
     :param commitments:         Commitments are on an EMS level by default. Handled parameters (listed by column name):
                                     quantity:                   for example, 5.5
                                     downwards deviation price:  10.1
@@ -277,6 +281,7 @@ def device_scheduler(  # noqa C901
         device_power_bands=device_power_bands,
         coupling_groups=coupling_groups,
         balance_groups=balance_groups,
+        ems_constraint_shares=ems_constraint_shares,
     )
 
     # Local aliases,
@@ -453,7 +458,10 @@ def device_scheduler(  # noqa C901
         if commitments[c]["class"].apply(lambda cl: cl == StockCommitment).all():
             center -= sum(_get_stock_change(m, d, j) for d in devices_in_group)
         else:
-            center -= sum(m.ems_power[d, j] for d in devices_in_group)
+            center -= sum(
+                problem.commitment_share(c, d) * m.ems_power[d, j]
+                for d in devices_in_group
+            )
 
         return (
             0 if "upwards deviation price" in commitments[c].columns else None,
@@ -665,7 +673,10 @@ def device_scheduler(  # noqa C901
             return Constraint.Skip
         return (
             m.ems_derivative_min[g, j],
-            sum(m.ems_power[d, j] for d in devices),
+            sum(
+                share * m.ems_power[d, j]
+                for d, share in zip(devices, problem.ems_shares(g))
+            ),
             m.ems_derivative_max[g, j],
         )
 

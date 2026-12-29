@@ -61,7 +61,12 @@ from flexmeasures.api.common.utils.api_utils import (
     process_sensor_data_ingestion,
     refuse_annotation_end_change,
 )
-from flexmeasures.api.v3_0.utils import use_legacy_job_responses
+from flexmeasures.api.v3_0.utils import (
+    CLIENT_VERSION_HEADER,
+    MIN_CLIENT_VERSION_FOR_GROUP_SHARES,
+    client_ignores_group_shares,
+    use_legacy_job_responses,
+)
 from flexmeasures.data.services.utils import job_status_description
 from flexmeasures.api.common.utils.deprecation_utils import (
     _add_headers as add_deprecation_header,
@@ -171,6 +176,28 @@ def _may_read_stock(stock: dict) -> bool:
         except (Forbidden, Unauthorized):
             return False
     return True
+
+
+def _has_group_shares(reaction_meta: dict) -> bool:
+    """Whether the device belongs to a group of which a member (the device itself or another one) counts for a share of its power only."""
+    return any(
+        "share" in member
+        for groups in reaction_meta.get("groups") or []
+        for group in groups or []
+        for member in group["members"]
+    )
+
+
+def _without_reaction(reaction_meta: dict) -> dict:
+    """The reaction rules of a device that keeps to its plan: a flat curve in every slot, and no groups.
+
+    The device still counts among those that react, as the references of the other devices leave out its power.
+    """
+    return {
+        **reaction_meta,
+        "curve": [None] * len(reaction_meta["reference"]),
+        "groups": None,
+    }
 
 
 def _build_reaction_response(  # noqa: C901
@@ -1809,6 +1836,7 @@ class SensorAPI(FlaskView):
                                 The capacities of groups the device belongs to are left to the client, by way of ``groups``.
                                 Whether and when the device changes mode near a jump is the client's policy. Clients must evaluate curves of any number of points.
                                 A slot where the device does not react gets a single point at the scheduled value.
+                                So does every slot of a device in a group with a ``share`` among its members, if the ``FlexMeasures-Client-Version`` header names a version of the FlexMeasures Client that ignores shares (before v0.12.0); its ``groups`` are then left out.
                               items:
                                 type: array
                                 items:
@@ -1818,9 +1846,10 @@ class SensorAPI(FlaskView):
                             groups:
                               type: array
                               description: |
-                                Only present where the device belongs to a group of devices with its own capacities, such as a feeder or a hybrid inverter.
+                                Only present where the device belongs to a group of devices with its own capacities, such as a feeder or a hybrid inverter,
+                                or to several groups, such as the phases of a connection.
                                 Per group, its own reference (its planned flow) and the range within which its flow may deviate from it.
-                                The client caps the device's setpoint so that the group's flow stays within ``reference + range``,
+                                The client caps the device's setpoint so that each group's flow stays within its ``reference + range``,
                                 given what the group's other members (``members``, by power sensor) run at that moment, and their plans for those it does not know;
                                 what the cap leaves of the deviation passes to the devices after it in the order of the flex-model, as any deviation a device does not absorb.
                               items:
@@ -1833,7 +1862,19 @@ class SensorAPI(FlaskView):
                                     type: array
                                     items:
                                       type: object
-                                    description: 'The power sensors of the group''s devices, as sensor references, such as ``{"sensor": 15}``.'
+                                      properties:
+                                        sensor:
+                                          type: integer
+                                          description: The member's power sensor.
+                                        share:
+                                          type: number
+                                          description: |
+                                            The share of the member's power that counts towards the group, above 0 and below 1.
+                                            Only present for a member that does not count in full.
+                                    description: |
+                                      The power sensors of the group's devices, as sensor references, such as ``{"sensor": 15}``.
+                                      A member of which only a share of its power counts towards the group (such as a three-phase device on one phase) comes with that ``share``, such as ``{"sensor": 15, "share": 0.5}``:
+                                      a deviation of the member from its plan then moves the group's flow by that share of it, so in the member's own power, the group's room is divided by the share.
                                   reference:
                                     type: number
                                     description: The group's planned flow.
@@ -2102,6 +2143,15 @@ class SensorAPI(FlaskView):
                     and not db_consumption_is_positive
                 ):
                     response_sign = -1
+            if _has_group_shares(reaction_meta) and client_ignores_group_shares():
+                current_app.logger.warning(
+                    "The FlexMeasures Client %s ignores the share for which a device counts in a group, and may see room in a group that is not there. "
+                    "Sensor %s has such a group, so it is served a flat reaction curve at its schedule. Upgrade the client to v%s or later to let it react.",
+                    request.headers[CLIENT_VERSION_HEADER],
+                    sensor.id,
+                    MIN_CLIENT_VERSION_FOR_GROUP_SHARES,
+                )
+                reaction_meta = _without_reaction(reaction_meta)
             response["reaction"] = _build_reaction_response(
                 reaction_meta,
                 values=consumption_schedule,

@@ -1637,7 +1637,7 @@ _UI_FLEX_MODEL_PRESENTATION: Dict[str, Dict[str, Any]] = {
         "description": rst_to_openapi(metadata.GROUP.description),
         "types": {
             "backend": "typeTwo",
-            "ui": "A power sensor or an asset representing a group of devices; a sensor-referenced group also records the group's scheduled aggregate power, while an asset-referenced group records it via its own consumption/production output sensors.",
+            "ui": "One or more power sensors or assets, each representing a group of devices, with the share of the device's power that counts towards the group (in full by default); a sensor-referenced group also records the group's scheduled aggregate power, while an asset-referenced group records it via its own consumption/production output sensors.",
         },
         "example-units": EXAMPLE_UNIT_TYPES["power"],
     },

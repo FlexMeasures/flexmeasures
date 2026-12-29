@@ -526,7 +526,8 @@ def _replace_sensor_refs(data, sensor_id_map: dict[int, int]):
         return _replace_sensor_refs_in_dict(data, sensor_id_map)
     if isinstance(data, list):
         # Update the ids in the list with the new ones, except for sensors from public assets, which are kept as is.
-        return [
+        # Entries that refer to a private sensor outside the copied subtree are dropped.
+        entries = [
             (
                 _resolve_sensor_id(sensor_id, sensor_id_map)
                 if isinstance(sensor_id, int)
@@ -534,6 +535,7 @@ def _replace_sensor_refs(data, sensor_id_map: dict[int, int]):
             )
             for sensor_id in data
         ]
+        return [entry for entry in entries if entry is not _REMOVED]
     return data
 
 
@@ -581,6 +583,8 @@ def _replace_sensor_refs_in_dict(data: dict, sensor_id_map: dict[int, int]):
             result[key] = _replace_sensors_list(value, sensor_id_map)
         else:
             processed = _replace_sensor_refs(value, sensor_id_map)
+            if key == "group" and value and processed == []:
+                continue  # a device that is left without groups has no `group` field
             if processed is not _REMOVED:
                 result[key] = processed
             # else: drop this key entirely

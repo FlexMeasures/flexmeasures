@@ -403,6 +403,9 @@
         import {
             flexConfigSensorIds, isUnsetSensorReference, unsetSensorReferencePaths, referenceWithSensor, unsetSensorReferenceNote
         } from "{{ url_for('flexmeasures_ui.static', filename='js/flex-context-utils.js') }}?v={{ flexmeasures_version }}";
+        import {
+            groupMemberships, joinGroup, leaveGroup, namesGroupAsset, setGroupShare
+        } from "{{ url_for('flexmeasures_ui.static', filename='js/flex-group-utils.js') }}?v={{ flexmeasures_version }}";
 
         const sensorsApiUrl = `${apiBasePath}/api/v3_0/sensors?page=1&per_page=100&asset_id={{ site_asset.id }}`;
         const senSearchResEle = document.getElementById("sensorsSearchResults")
@@ -571,6 +574,11 @@
 
                 const card = activeCard();
                 const name = card.id.replace('-control', '');
+                if (name === "group") {
+                    // A device can belong to several groups, so a picked sensor is one more group.
+                    setGroup(joinGroup(getFlexModel()["group"], "sensor", sensorId));
+                    return;
+                }
                 const flexModel = getFlexModel()
                 const currentValue = FlexModelFieldValidTypes[name].includes(Array) ? flexModel[name][selectedIndex()] : flexModel[name];
                 const sensorReference = referenceWithSensor(currentValue, sensorId);
@@ -591,14 +599,13 @@
                 senSearchResEle.style.display = 'none';
             }
 
-            function setCardGroupAsset(assetId) {
-                if (!assetId) {
-                    return;
-                }
-
+            // Set the `group` field, and keep its card open, so that more groups and their shares can be set.
+            function setGroup(value) {
                 const flexModel = getFlexModel();
-                flexModel["group"] = { "asset": assetId };
+                // Keep the card of a field without groups left, so that another group can be picked.
+                flexModel["group"] = value === null ? "Not Set" : value;
                 setFlexModel(flexModel);
+                senSearchResEle.style.display = 'none';
 
                 setTimeout(() => {
                     const card = document.getElementById('group-control');
@@ -610,6 +617,101 @@
                     renderSelectInfoCards('group');
                     renderFlexInputOptions();
                 }, 500);
+            }
+
+            // The groups the device belongs to, for the field's card.
+            async function groupMembershipsHtml(value) {
+                const memberships = groupMemberships(value);
+                if (memberships.length === 0) {
+                    return `<p class="card-text fs-4">Not Set</p>`;
+                }
+                const items = await Promise.all(memberships.map(async (membership) => {
+                    let reference;
+                    if (isUnsetSensorReference(membership)) {
+                        reference = `<div class="text-warning-emphasis">${escapeHtml(unsetSensorReferenceNote(membership))}</div>`;
+                    } else if ("sensor" in membership) {
+                        reference = await renderSensor(membership["sensor"]);
+                    } else {
+                        const groupAsset = await getAsset(membership["asset"]);
+                        const assetName = groupAsset === null ? "" : `, <b>Name:</b> ${escapeHtml(groupAsset.name)}`;
+                        reference = `<div><b>Asset:</b> ${escapeHtml(membership["asset"])}${assetName}</div>`;
+                    }
+                    const share = membership["share"] === undefined ? "" : `<div><b>Share:</b> ${escapeHtml(membership["share"])}</div>`;
+                    return `<div class="py-1">${reference}${share}</div>`;
+                }));
+                return items.join("");
+            }
+
+            // The part of the input options in which to set the share in each group, leave a group, or join the group of an asset.
+            function renderGroupMembershipOptions() {
+                const container = document.createElement('div');
+                container.id = 'groupMembershipOptions';
+                container.className = 'pb-3';
+
+                groupMemberships(getFlexModel()["group"]).forEach((membership, index) => {
+                    const kind = "sensor" in membership ? "sensor" : "asset";
+                    const row = document.createElement('div');
+                    row.className = 'input-group input-group-sm mb-1';
+
+                    const label = document.createElement('span');
+                    label.className = 'input-group-text';
+                    label.textContent = `Share in the group of ${kind} ${membership[kind] ?? "(deleted)"}`;
+
+                    const shareInput = document.createElement('input');
+                    shareInput.type = 'text';
+                    shareInput.className = 'form-control group-share-input';
+                    shareInput.placeholder = '100%';
+                    shareInput.setAttribute('aria-label', label.textContent);
+                    shareInput.title = 'The share of this device\'s power that counts towards the group, such as 1/3 or 50%.';
+                    shareInput.value = membership["share"] ?? "";
+                    shareInput.onchange = function () {
+                        setGroup(setGroupShare(getFlexModel()["group"], index, shareInput.value));
+                    };
+
+                    const leaveBtn = document.createElement('button');
+                    leaveBtn.type = 'button';
+                    leaveBtn.className = 'btn btn-secondary';
+                    leaveBtn.textContent = 'Leave group';
+                    leaveBtn.onclick = function () {
+                        setGroup(leaveGroup(getFlexModel()["group"], index));
+                    };
+
+                    row.append(label, shareInput, leaveBtn);
+                    container.appendChild(row);
+                });
+
+                const joinRow = document.createElement('div');
+                joinRow.className = 'input-group input-group-sm mt-2';
+                const assetInput = document.createElement('input');
+                assetInput.type = 'number';
+                assetInput.min = '1';
+                assetInput.id = 'groupAssetInput';
+                assetInput.className = 'form-control';
+                assetInput.placeholder = 'ID of the asset that represents the group';
+                assetInput.setAttribute('aria-label', assetInput.placeholder);
+                const joinBtn = document.createElement('button');
+                joinBtn.type = 'button';
+                joinBtn.id = 'joinGroupAssetBtn';
+                joinBtn.className = 'btn btn-secondary';
+                joinBtn.textContent = 'Join group';
+                joinBtn.onclick = function () {
+                    const assetId = Number(assetInput.value);
+                    if (!Number.isInteger(assetId) || assetId <= 0) {
+                        showToast("Please enter the ID of an asset", "error");
+                        return;
+                    }
+                    setGroup(joinGroup(getFlexModel()["group"], "asset", assetId));
+                };
+                assetInput.onkeydown = function (event) {
+                    if (event.key === 'Enter') {
+                        event.preventDefault();
+                        joinBtn.click();
+                    }
+                };
+                joinRow.append(assetInput, joinBtn);
+                container.appendChild(joinRow);
+
+                return container;
             }
 
             async function searchSensors() {
@@ -722,15 +824,12 @@
                         const parentAssetNameEsc = escapeHtmlText(parentAssetName);
                         // Read the group as it stands now: it may have been edited since the page loaded.
                         const currentGroup = getFlexModel()["group"];
-                        const joinedParentGroup = Boolean(
-                            currentGroup && typeof currentGroup === "object"
-                            && String(currentGroup["asset"]) === String(parentAssetId)
-                        );
+                        const joinedParentGroup = namesGroupAsset(currentGroup, parentAssetId);
                         let powerCapacityNote;
                         if (joinedParentGroup) {
                             powerCapacityNote = parentHasPowerCapacity
-                                ? `This device's group is the parent asset <b>${parentAssetNameEsc}</b>, so it counts toward the parent's <code>power-capacity</code>.`
-                                : `This device's group is the parent asset <b>${parentAssetNameEsc}</b>.`;
+                                ? `This device is in the group of the parent asset <b>${parentAssetNameEsc}</b>, so it counts toward the parent's <code>power-capacity</code>.`
+                                : `This device is in the group of the parent asset <b>${parentAssetNameEsc}</b>.`;
                         } else {
                             powerCapacityNote = parentHasPowerCapacity
                                 ? `The parent asset <b>${parentAssetNameEsc}</b> defines a <code>power-capacity</code>. Consider joining that group so this device counts toward the parent's limit.`
@@ -784,7 +883,7 @@
                     const useParentAsGroupBtn = document.getElementById('useParentAsGroupBtn');
                     if (useParentAsGroupBtn) {
                         useParentAsGroupBtn.onclick = function () {
-                            setCardGroupAsset(parentAssetId);
+                            setGroup(joinGroup(getFlexModel()["group"], "asset", parentAssetId));
                         };
                     }
                 } else {
@@ -905,12 +1004,14 @@
                     }
                 }
 
-                const isString = typeof value === "string";
-                const isArray = Array.isArray(value);
+                const isGroup = name === "group";
+                const isString = typeof value === "string" && !isGroup;
+                const isArray = Array.isArray(value) && !isGroup; // the groups are listed on the card, and edited in the input options
                 const isBool = typeof value === "boolean";
                 const isNumber = typeof value === "number";
                 const isKeyValueObject = typeof value === "object" &&
                     value !== null &&
+                    !isGroup &&
                     !Array.isArray(value) && // Exclude arrays
                     Object.keys(value).length > 0;
 
@@ -928,7 +1029,10 @@
 
                 let fieldIconClass = '';
                 let fieldIconTitle = '';
-                if (isKeyValueObject) {
+                if (isGroup) {
+                    fieldIconClass = iconMap["array"];
+                    fieldIconTitle = "The group or groups this device belongs to";
+                } else if (isKeyValueObject) {
                     fieldIconClass = iconMap["sensor"];
                     fieldIconTitle = "A dynamic signal (via a sensor)";
                 } else if (isBool) {
@@ -1010,7 +1114,8 @@
 
                 const contentContainer = document.createElement('div');
                 contentContainer.innerHTML = `
-                    ${isUnsetSensorReference(value) ? `<div class="text-warning-emphasis">${escapeHtml(unsetSensorReferenceNote(value))}</div>`
+                    ${isGroup ? await groupMembershipsHtml(value)
+                        : isUnsetSensorReference(value) ? `<div class="text-warning-emphasis">${escapeHtml(unsetSensorReferenceNote(value))}</div>`
                         : isKeyValueObject ? await renderSensor(value["sensor"]) : ''}
                     ${isBool ? `<i>${String(value).charAt(0).toUpperCase() + String(value).slice(1)} </i>` : ''}
                     ${isNumber || isString ? `<p class="card-text fs-4">${escapeHtml(value)}</p>` : ''}
@@ -1034,7 +1139,7 @@
                 const name = card.id.replace('-control', '');
                 const flexModel = getFlexModel()
                 let value = flexModel[name];
-                const isArrayField = Array.isArray(value);
+                const isArrayField = Array.isArray(value) && name !== "group";
 
                 if (isArrayField && selectedIndex() === null) {
                     showToast("Please select an item from the array to edit", "info");
@@ -1109,7 +1214,8 @@
                     tabContent.querySelector('.flex-input-group').appendChild(boolTabContentSaveBtn);
                 } else if (dataType == Object) { // Object/Senosr Tab =================
                     btn.textContent = 'A sensor';
-                    const supportsSensorDefault = FlexModelFieldValidTypes[name].includes(Object);
+                    // A group is no data to look up, so it has no fallback.
+                    const supportsSensorDefault = FlexModelFieldValidTypes[name].includes(Object) && name !== "group";
 
                     tabContent.innerHTML = `
                         <div class="flex-input-group mb-1 p-2">
@@ -1316,6 +1422,9 @@
                 tabsContainer.appendChild(tabContent);
 
                 flexOptionsContainer.innerHTML = ""; // Clear previous content
+                if (name === "group") {
+                    flexOptionsContainer.appendChild(renderGroupMembershipOptions());
+                }
                 flexOptionsContainer.appendChild(tabsContainer);
 
                 if (fieldDataTypes[0] !== Boolean) {
