@@ -445,10 +445,8 @@ def test_account_audit_log_shows_acting_user_name_and_id(db, client, as_admin):
     assert b"accountAuditLog" in audit_log_page.data
     assert b"audit-log.js" in audit_log_page.data
     # The time is stored in UTC without a timezone, and the page gives it with the user's offset.
-    assert b"/auditlog" in audit_log_page.data
+    assert b"/auditlog" in audit_log_page.data       
         
-        
-
 
 def test_account_audit_log_shows_system_for_unattributed_event(db, client, as_admin):
     account = find_user_by_email("test_prosumer_user@seita.nl").account
@@ -498,9 +496,7 @@ def test_account_audit_log_is_for_whoever_may_read_it(
     response = client.get(url_for("AccountCrudUI:auditlog", account_id=account.id))
 
     assert response.status_code == (200 if may_read else 403)
-    assert (
-        b"accountAuditLog" in response.data
-    ) == may_read
+    assert ( b"accountAuditLog" in response.data) == may_read
 
 
 def test_account_page_forbidden_for_different_account_user(
