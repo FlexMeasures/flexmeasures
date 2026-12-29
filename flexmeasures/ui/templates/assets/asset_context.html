@@ -228,8 +228,8 @@
         tableBody.innerHTML = "";
 
         if (sensors && sensors.length > 0) {
-            let keys = Object.keys(sensors[0]); // e.g., ['name', 'unit']
-            keys.pop("link"); // Remove the 'link' from the table
+            // The link goes on the name, rather than in a column of its own.
+            const keys = Object.keys(sensors[0]).filter(key => key !== "link");
 
             // Create table header row
             let headerRow = document.createElement("tr");
