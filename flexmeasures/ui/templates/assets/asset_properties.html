@@ -1407,7 +1407,7 @@
     </script>
 
     <script type="module">
-        import { escapeHtml } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
+        import { escapeHtml, unitHtml } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
         import { initListingTable, initLocalListingTable } from "{{ url_for('flexmeasures_ui.static', filename='js/listing-table.js') }}?v={{ flexmeasures_version }}";
         import { assetColumns, assetRow } from "{{ url_for('flexmeasures_ui.static', filename='js/listings.js') }}?v={{ flexmeasures_version }}";
 
@@ -1428,9 +1428,7 @@
             mapRow: (sensor) => ({
                 id: sensor.id,
                 name: `<span class="fm-name">${escapeHtml(sensor.name)}</span>`,
-                unit: sensor.unit === ""
-                    ? '<span class="fm-muted" title="A sensor recording numbers rather than physical or economical quantities.">dimensionless</span>'
-                    : `<span class="fm-badge">${escapeHtml(sensor.unit)}</span>`,
+                unit: `<span class="${sensor.unit === "" ? "fm-muted" : "fm-badge"}">${unitHtml(sensor.unit)}</span>`,
                 resolution: escapeHtml(humanizeIsoDuration(sensor.event_resolution)),
                 url: `/sensors/${Number(sensor.id)}`,
             }),
