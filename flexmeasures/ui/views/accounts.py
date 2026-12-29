@@ -25,7 +25,6 @@ from flexmeasures.data.models.user import Account, AccountRole, Plan
 from flexmeasures.data.services.accounts import (
     get_account_by_id_or_raise_notfound,
     get_accounts,
-    
 )
 from flexmeasures.data.services.plan_quotas import (
     get_plan_quota_warning,
@@ -224,12 +223,9 @@ class AccountCrudUI(FlaskView):
     def auditlog(self, account_id: str):
         """/accounts/auditlog/<account_id>"""
         account = get_account_by_id_or_raise_notfound(account_id)
-        check_access(AuditLog.account_table_acl(account), "read")
-
-        
+        check_access(AuditLog.account_table_acl(account), "read")        
 
         return render_flexmeasures_template(
-            "accounts/account_audit_log.html",
-            
+            "accounts/account_audit_log.html",            
             account=account,
         )
