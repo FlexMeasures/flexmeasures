@@ -468,7 +468,7 @@ def _copy_direct_sensors(
     return sensor_id_map
 
 
-# Sentinel returned by _replace_sensor_refs to signal that a containing entry
+# Sentinel returned by _replace_refs to signal that a containing entry
 # should be omitted entirely (used when a sensor reference points to a private
 # asset that is neither public nor part of the copied subtree).
 _REMOVED = object()
@@ -503,14 +503,80 @@ def _resolve_sensor_id(sensor_id: int, sensor_id_map: dict[int, int]) -> int | o
     return _REMOVED
 
 
-def _replace_sensor_refs(data, sensor_id_map: dict[int, int]):
-    """Recursively replace sensor IDs inside a nested JSON structure.
+def _resolve_group_asset_id(
+    asset_id: int, asset_id_map: dict[int, int]
+) -> int | object:
+    """Resolve the ID of an asset that identifies a group, by the same rules as :func:`_resolve_sensor_id`."""
+    if asset_id in asset_id_map:
+        return asset_id_map[asset_id]
+    asset = db.session.get(GenericAsset, asset_id)
+    if asset is not None and asset.account_id is None:
+        return asset_id
+    return _REMOVED
 
-    Handles the two reference patterns used in flex_context, flex_model and
+
+def _is_group_sensor_kept(
+    group, sensor_id_map: dict[int, int], asset_id_map: dict[int, int]
+) -> bool:
+    """Whether a group is given by a sensor that was not copied, on an asset that groups may still refer to after the copy."""
+    sensor_id = _as_id(group.get("sensor")) if isinstance(group, dict) else None
+    if sensor_id is None or sensor_id in sensor_id_map:
+        return False
+    sensor = db.session.get(Sensor, sensor_id)
+    if sensor is None:
+        return False
+    asset_id = sensor.generic_asset_id
+    return asset_id_map.get(asset_id) == asset_id
+
+
+def _get_kept_group_asset_ids(
+    parent_asset_id: int | None, account_id: int | None
+) -> dict[int, int]:
+    """Map each asset that groups in a copy placed under the given parent may keep referring to, to itself.
+
+    These are the assets of the site that the copy becomes part of, in the account of the copy.
+    A copied device then stays within the limits of the groups it shares with the original, such as a feeder.
+    """
+    if parent_asset_id is None:
+        return {}
+    site = db.session.get(GenericAsset, parent_asset_id).find_site_asset()
+    return {
+        asset.id: asset.id
+        for asset in [site, *site.offspring]
+        if asset.account_id == account_id
+    }
+
+
+def _replace_group_refs(
+    group, sensor_id_map: dict[int, int], asset_id_map: dict[int, int]
+):
+    """Replace the references in a ``group`` field: one group, or a list of them, each given by asset or by sensor.
+
+    Groups that were not copied are kept if *asset_id_map* maps their asset to itself (see :func:`_get_kept_group_asset_ids`).
+
+    Returns :data:`_REMOVED` if no group is left, as an empty list of groups is refused.
+    """
+    if isinstance(group, list):
+        groups = [_replace_group_refs(g, sensor_id_map, asset_id_map) for g in group]
+        return [g for g in groups if g is not _REMOVED] or _REMOVED
+    asset_id = _as_id(group.get("asset")) if isinstance(group, dict) else None
+    if asset_id is None:
+        if _is_group_sensor_kept(group, sensor_id_map, asset_id_map):
+            return group
+        return _replace_refs(group, sensor_id_map, asset_id_map)
+    resolved = _resolve_group_asset_id(asset_id, asset_id_map)
+    return _REMOVED if resolved is _REMOVED else {**group, "asset": resolved}
+
+
+def _replace_refs(data, sensor_id_map: dict[int, int], asset_id_map: dict[int, int]):
+    """Recursively replace sensor IDs, and the asset IDs of groups, inside a nested JSON structure.
+
+    Handles the reference patterns used in flex_context, flex_model and
     sensors_to_show:
 
     * ``{"sensor": <id>}``          – single sensor reference
     * ``{"sensors": [<id>, ...]}``  – list of sensor IDs
+    * ``{"group": {"asset": <id>}}`` – group given by asset (see :func:`_replace_group_refs`)
 
     For each sensor ID encountered:
 
@@ -523,7 +589,7 @@ def _replace_sensor_refs(data, sensor_id_map: dict[int, int]):
     """
 
     if isinstance(data, dict):
-        return _replace_sensor_refs_in_dict(data, sensor_id_map)
+        return _replace_refs_in_dict(data, sensor_id_map, asset_id_map)
     if isinstance(data, list):
         # Update the ids in the list with the new ones, except for sensors from public assets, which are kept as is.
         # Entries that refer to a private sensor outside the copied subtree are dropped.
@@ -531,7 +597,7 @@ def _replace_sensor_refs(data, sensor_id_map: dict[int, int]):
             (
                 _resolve_sensor_id(sensor_id, sensor_id_map)
                 if isinstance(sensor_id, int)
-                else _replace_sensor_refs(sensor_id, sensor_id_map)
+                else _replace_refs(sensor_id, sensor_id_map, asset_id_map)
             )
             for sensor_id in data
         ]
@@ -539,8 +605,8 @@ def _replace_sensor_refs(data, sensor_id_map: dict[int, int]):
     return data
 
 
-def _as_sensor_id(value) -> int | None:
-    """A sensor id given as an int or as a string of digits (as SensorIdField accepts it), or None."""
+def _as_id(value) -> int | None:
+    """An id given as an int or as a string of digits (as SensorIdField accepts it), or None."""
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
@@ -562,15 +628,20 @@ def _is_sensors_key(key) -> bool:
     return normalized_key == "sensors" or normalized_key.endswith("-sensors")
 
 
-def _replace_sensor_refs_in_dict(data: dict, sensor_id_map: dict[int, int]):
-    """Handle the dict case for :func:`_replace_sensor_refs`.
+def _replace_refs_in_dict(
+    data: dict, sensor_id_map: dict[int, int], asset_id_map: dict[int, int]
+):
+    """Handle the dict case for :func:`_replace_refs`.
 
     Sensor ids under ``sensor`` or ``*-sensor`` keys, and in lists under ``sensors`` or ``*-sensors`` keys,
     are resolved whether they are given as ints or as strings of digits.
+
+    A commitment (recognized by its ``baseline``) that loses its group is dropped as a whole,
+    as without the ``group`` field it would apply to all devices.
     """
     result: dict = {}
     for key, value in data.items():
-        sensor_id = _as_sensor_id(value) if _is_sensor_key(key) else None
+        sensor_id = _as_id(value) if _is_sensor_key(key) else None
         if sensor_id is not None:
             resolved = _resolve_sensor_id(sensor_id, sensor_id_map)
             if resolved is _REMOVED:
@@ -582,9 +653,10 @@ def _replace_sensor_refs_in_dict(data: dict, sensor_id_map: dict[int, int]):
         elif _is_sensors_key(key) and isinstance(value, list):
             result[key] = _replace_sensors_list(value, sensor_id_map)
         else:
-            processed = _replace_sensor_refs(value, sensor_id_map)
-            if key == "group" and value and processed == []:
-                continue  # a device that is left without groups has no `group` field
+            replace = _replace_group_refs if key == "group" else _replace_refs
+            processed = replace(value, sensor_id_map, asset_id_map)
+            if key == "group" and processed is _REMOVED and "baseline" in data:
+                return _REMOVED
             if processed is not _REMOVED:
                 result[key] = processed
             # else: drop this key entirely
@@ -595,7 +667,7 @@ def _replace_sensors_list(value: list, sensor_id_map: dict[int, int]) -> list:
     """Replace/filter integer IDs in a ``{"sensors": [...]}`` list."""
     new_list = []
     for v in value:
-        sensor_id = _as_sensor_id(v)
+        sensor_id = _as_id(v)
         if sensor_id is None:
             new_list.append(v)
             continue
@@ -606,28 +678,34 @@ def _replace_sensors_list(value: list, sensor_id_map: dict[int, int]) -> list:
     return new_list
 
 
-def _update_sensor_refs_in_subtree(
-    asset: GenericAsset, sensor_id_map: dict[int, int]
+def _update_refs_in_subtree(
+    asset: GenericAsset, sensor_id_map: dict[int, int], asset_id_map: dict[int, int]
 ) -> None:
-    """Update sensor references in flex_context, flex_model and sensors_to_show
+    """Update sensor references, and groups given by asset, in flex_context, flex_model and sensors_to_show
     for the given asset and all its descendants.
 
     Sensor references that were copied are replaced with their new IDs.
     References to public (account_id = None) sensors are kept unchanged.
     References to private external sensors are removed.
+    The same goes for the assets that groups are given by,
+    except that groups in the site that the copy becomes part of are kept, whether given by asset or by sensor.
     """
     if asset.flex_context:
-        result = _replace_sensor_refs(deepcopy(asset.flex_context), sensor_id_map)
+        result = _replace_refs(
+            deepcopy(asset.flex_context), sensor_id_map, asset_id_map
+        )
         asset.flex_context = result if result is not _REMOVED else {}
     if asset.flex_model:
-        result = _replace_sensor_refs(deepcopy(asset.flex_model), sensor_id_map)
+        result = _replace_refs(deepcopy(asset.flex_model), sensor_id_map, asset_id_map)
         asset.flex_model = result if result is not _REMOVED else {}
     if asset.sensors_to_show:
-        result = _replace_sensor_refs(deepcopy(asset.sensors_to_show), sensor_id_map)
+        result = _replace_refs(
+            deepcopy(asset.sensors_to_show), sensor_id_map, asset_id_map
+        )
         asset.sensors_to_show = result if result is not _REMOVED else []
     if asset.sensors_to_show_as_kpis:
-        result = _replace_sensor_refs(
-            deepcopy(asset.sensors_to_show_as_kpis), sensor_id_map
+        result = _replace_refs(
+            deepcopy(asset.sensors_to_show_as_kpis), sensor_id_map, asset_id_map
         )
         asset.sensors_to_show_as_kpis = result if result is not _REMOVED else []
 
@@ -635,7 +713,7 @@ def _update_sensor_refs_in_subtree(
         select(GenericAsset).filter(GenericAsset.parent_asset_id == asset.id)
     ).all()
     for child in children:
-        _update_sensor_refs_in_subtree(child, sensor_id_map)
+        _update_refs_in_subtree(child, sensor_id_map, asset_id_map)
 
 
 def _check_copied_flex_config_references(
@@ -872,7 +950,14 @@ def copy_asset(
             add_copy_suffix=True,
         )
         # Always remap: references to private sensors outside the copied subtree are dropped, also without copied sensors
-        _update_sensor_refs_in_subtree(copied_root, sensor_id_map)
+        _update_refs_in_subtree(
+            copied_root,
+            sensor_id_map,
+            {
+                **_get_kept_group_asset_ids(target_parent_asset_id, target_account_id),
+                **asset_id_map,
+            },
+        )
         _check_copied_flex_config_references(
             copied_root, target_account_id, set(sensor_id_map.values())
         )
