@@ -1729,8 +1729,9 @@ def site_with_groups_by_asset(
     def add_asset(name: str, parent: GenericAsset | None = None) -> GenericAsset:
         asset = GenericAsset(
             name=name,
-            generic_asset_type=asset_type,
-            owner=account,
+            # Use ids: the shared account and type may be detached, and adding them can clash with assets in this session.
+            generic_asset_type_id=asset_type.id,
+            account_id=account.id,
             parent_asset=parent,
         )
         db.session.add(asset)
