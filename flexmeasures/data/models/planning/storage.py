@@ -7627,6 +7627,8 @@ class StorageScheduler(MetaStorageScheduler):
         The client keeps such a group within its breach-priced range, unless the curve takes it further at the deviation it sees (up to the hard range):
         then breaching the group's limit costs less than what the connection would cost otherwise, so the group gives way.
         The curve walks the chain with each device's curve counting its groups' breach-priced kinks, and sums the moves of the group's members.
+        Where the members count for different shares, that walk may let a member with a small share move before one with a large share, as it breaches the limit for less.
+        A client cannot know: it gives the group's room to the devices in their order. So the group then gets the room for the same summed move, made in that order (see ``client_walk``).
         The curve is exact: every device's curve is piecewise linear in the residual deviation it sees, so the walk is piecewise linear in the deviation,
         and its breakpoints are found device by device, in chain order:
         where the residual a device sees crosses a point of its curves, where a member's cap starts or stops binding, and where the group meets its hard range.
@@ -7713,10 +7715,11 @@ class StorageScheduler(MetaStorageScheduler):
 
                         With a ``stage``, stop at that device of the chain and return what decides its move:
                         first the residual it sees, then (for a member) the quantities whose sign change makes its cap start or stop binding.
-                        Without one, return the members' summed move, each counting for its share.
+                        Without one, return the members' summed move, each counting for its share, and the same with each counting in full.
                         """
                         residual = float(x)
                         moved = 0.0
+                        moved_in_full = 0.0
                         for k, d in enumerate(chain):
                             curve = curve_of(d)
                             if curve is None:
@@ -7753,12 +7756,42 @@ class StorageScheduler(MetaStorageScheduler):
                                     return quantities
                                 move = min(max(move, down), up)
                                 moved += share * move
+                                moved_in_full += move
                             elif k == stage:
                                 return [residual]
                             residual += move
+                        return [moved, moved_in_full]
+
+                    def client_walk(x: float, stage: int | None = None) -> list[float]:
+                        """Walk the chain at deviation ``x`` as a client does: each device makes the move of its served curve, until the members have moved as much as in ``walk``.
+
+                        With a ``stage``, stop at that device of the chain and return what decides its move, as ``walk`` does.
+                        Without one, return the members' summed move, each counting for its share.
+                        """
+                        residual = float(x)
+                        moved = 0.0
+                        left = walk(x)[1]
+                        for k, d in enumerate(chain):
+                            curve = curve_of(d)
+                            if curve is None:
+                                if k == stage:
+                                    return [residual]
+                                continue
+                            p = float(ems_schedule[d].iloc[t])
+                            move = evaluate_curve(list(zip(*curve)), residual) - p
+                            share = member_shares.get(by_device[d]["sensor"])
+                            if k == stage:
+                                return [residual] + (
+                                    [] if share is None else [left, move, move - left]
+                                )
+                            if share is not None:
+                                move = min(max(move, min(left, 0.0)), max(left, 0.0))
+                                left -= move
+                                moved += share * move
+                            residual += move
                         return [moved]
 
-                    def ends(a: float, b: float, stage: int | None = None):
+                    def ends(a: float, b: float, stage: int | None = None, walk=walk):
                         """The walk's quantities at both ends of a piece ``(a, b)`` on which it is linear, as the limits from inside the piece."""
                         v1 = walk(a + (b - a) / 3, stage)
                         v2 = walk(a + 2 * (b - a) / 3, stage)
@@ -7768,12 +7801,12 @@ class StorageScheduler(MetaStorageScheduler):
                         )
 
                     def split(
-                        xs: list[float], stage: int | None, levels_of
+                        xs: list[float], stage: int | None, levels_of, walk=walk
                     ) -> list[float]:
                         """Add to the breakpoints ``xs`` where a quantity of the walk crosses one of its levels inside a piece."""
                         found = []
                         for a, b in zip(xs, xs[1:]):
-                            at_a, at_b = ends(a, b, stage)
+                            at_a, at_b = ends(a, b, stage, walk)
                             for i, (va, vb) in enumerate(zip(at_a, at_b)):
                                 if vb == va:
                                     continue
@@ -7811,10 +7844,38 @@ class StorageScheduler(MetaStorageScheduler):
                         # and where a member's cap starts or stops binding.
                         if by_device[d]["sensor"] in member_shares:
                             xs = split(xs, k, lambda i: [0.0] if i > 0 else [])
+                    group_walk = walk
+                    member_shares_in_chain = {
+                        member_shares[by_device[d]["sensor"]]
+                        for d in chain
+                        if by_device[d]["sensor"] in member_shares
+                    }
+                    if len(member_shares_in_chain) > 1:
+                        group_walk = client_walk
+                        for k, d in enumerate(chain):
+                            curve = curve_of(d)
+                            if curve is None:
+                                continue
+                            # Where the residual the device then sees crosses a point of its curve, and where the members' summed move is reached.
+                            curve_points = set(curve[0])
+                            xs = split(
+                                xs,
+                                k,
+                                lambda i: sorted(curve_points) if i == 0 else [],
+                                client_walk,
+                            )
+                            xs = split(
+                                xs, k, lambda i: [0.0] if i > 0 else [], client_walk
+                            )
                     # Never past the group's hard range, so that the curve's span is all a client needs of it (the hard range itself is not served).
-                    xs = split(xs, None, lambda i: [hard_low, hard_high])
+                    xs = split(
+                        xs,
+                        None,
+                        lambda i: [hard_low, hard_high] if i == 0 else [],
+                        group_walk,
+                    )
                     # Each breakpoint gets the walk's limits from either side: one point, or two at a jump.
-                    pieces = [ends(a, b) for a, b in zip(xs, xs[1:])]
+                    pieces = [ends(a, b, walk=group_walk) for a, b in zip(xs, xs[1:])]
                     points = [[xs[0], pieces[0][0][0]]]
                     for i in range(1, len(xs) - 1):
                         left, right = pieces[i - 1][1][0], pieces[i][0][0]
