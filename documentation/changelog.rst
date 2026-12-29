@@ -4,7 +4,7 @@ FlexMeasures Changelog
 **********************
 
 
-v1.0.6 | January xx, 2027
+v1.0.6 | December 29, 2026
 ============================
 
 Infrastructure / Support
