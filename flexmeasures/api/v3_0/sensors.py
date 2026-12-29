@@ -109,13 +109,14 @@ from flexmeasures.data.schemas.scheduling import (
     ScheduleSignConvention,
 )
 from flexmeasures.data.schemas.units import UnitField
+from flexmeasures.data.schemas.utils import FMValidationError
 from flexmeasures.data.services.sensors import get_sensor_stats
 from flexmeasures.data.services.automation_status import (
     commit_refreshed_automation_statuses,
 )
 from flexmeasures.data.services.automations import get_automations_involving_sensor
 from flexmeasures.data.services.sensors import delete_sensor as delete_sensor_and_data
-from flexmeasures.data.services.sensors import sensor_contains_data
+from flexmeasures.data.services.sensors import sensor_contains_data, timezone_is_fixed
 from flexmeasures.data.services.scheduling import (
     create_scheduling_job,
     find_sequential_subjob,
@@ -711,7 +712,22 @@ def update_sensor(sensor: Sensor, sensor_data: dict):
     """Set the sensor's new field values, auditing each change (changes to its attributes per namespace).
 
     Does not commit the session.
+
+    :raises FMValidationError: if the timezone would change while the sensor holds data per calendar day, month or year.
     """
+    timezone = sensor_data.get("timezone", sensor.timezone)
+    if timezone != sensor.timezone and timezone_is_fixed(sensor):
+        raise FMValidationError(
+            {
+                "json": {
+                    "timezone": [
+                        f"The timezone of this sensor cannot be changed from {sensor.timezone} to {timezone}, as it already has data per day, month or year in {sensor.timezone}. "
+                        "To record data in another timezone, create a new sensor."
+                    ]
+                }
+            }
+        )
+
     audit_log_data = list()
     attribute_changes = list()
     for k, v in sensor_data.items():
@@ -2303,6 +2319,7 @@ class SensorAPI(FlaskView):
             - entity_address
 
             Only admin users have rights to update the sensor fields. Be aware that changing unit, event resolution and knowledge horizon should currently only be done on sensors without existing belief data (to avoid a serious mismatch), or if you really know what you are doing.
+            Changing the timezone of a sensor that records per day, month or year (such as `P1D`) is refused (422) once it has data.
 
             Send the ETag from GET in an If-Match header to have the update refused (412) if the sensor changed since you read it.
             Attributes are replaced as a whole, so this keeps you from overwriting what another client changed meanwhile.

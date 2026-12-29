@@ -347,3 +347,40 @@ def test_scheduling_a_device_that_records_per_month_is_refused(
         },
     )
     assert response.status_code == status_code, response.json
+
+
+@ADMIN
+@pytest.mark.parametrize(
+    "resolution, duration, expected_status_with_data",
+    [("PT1H", "PT2H", 200), ("P1D", "P2D", 422), ("P1M", "P2M", 422)],
+)
+def test_timezone_is_fixed_once_there_is_data_per_calendar_period(
+    client, fresh_db, add_sensor, resolution, duration, expected_status_with_data
+):
+    """The timezone can change while a sensor is empty, but not once it has data per day or month, which would then not be found."""
+    sensor = add_sensor(resolution)
+
+    def patch(**fields):
+        response = client.patch(url_for("SensorAPI:patch", id=sensor.id), json=fields)
+        fresh_db.session.expire_all()
+        return response
+
+    assert patch(timezone="Asia/Tokyo").status_code == 200
+    assert patch(timezone=TIMEZONE).status_code == 200
+    values = dict(start="2026-01-01T00:00:00+01:00", duration=duration)
+    assert _post(client, sensor, values=[1, 2], **values).status_code == 200
+
+    response = patch(name="renamed", timezone="Asia/Tokyo")
+
+    assert response.status_code == expected_status_with_data, response.json
+    if expected_status_with_data == 200:
+        assert sensor.timezone == "Asia/Tokyo"
+        return
+    (message,) = response.json["message"]["json"]["timezone"]
+    assert "cannot be changed from Europe/Amsterdam to Asia/Tokyo" in message
+    assert sensor.timezone == TIMEZONE
+    assert sensor.name != "renamed", "nothing of a refused update is saved"
+    assert _get(client, sensor, **values)["values"] == [1, 2]
+    # Other fields can still be edited, also when the same timezone is sent along, as the sensor page does
+    assert patch(name="renamed", timezone=TIMEZONE).status_code == 200
+    assert sensor.name == "renamed"

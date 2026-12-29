@@ -88,7 +88,7 @@ So use ``P1D`` for daily totals. Events of a sensor with a resolution of ``PT24H
 The timezone of the sensor also matters if it records per hour or per minute, for example:
 when its data is resampled to days, months or years, these start at midnight in the timezone of the sensor.
 So choose the timezone of the place or market that the data is about.
-If you change the timezone of a sensor that records per day, month or year, the data it already has keeps its moments in time, so it may no longer start at midnight.
+Once a sensor that records per day, month or year has data, its timezone can no longer be changed, as that data belongs to days in the current timezone.
 
 A bit more intricate control is to describe when beliefs (see below) are known. You might get prices from a supplier, but the time you imported them is not the time they were known.
 A market might have a publication date you want to adhere to. More information `in the timely-beliefs documentation <https://github.com/SeitaBV/timely-beliefs/blob/main/timely_beliefs/docs/timing.md/#beliefs-in-economics>`_.

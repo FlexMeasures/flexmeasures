@@ -656,24 +656,25 @@ def test_new_sensor_form_suggests_a_timezone(
     assert '<option value="Europe/Amsterdam">' in page
     assert "timezone: timezone," in page
     assert "start at midnight in this timezone" in page
-    assert "keep their moments in time" not in page, "a new sensor has no data yet"
+    assert "can no longer be changed" not in page, "a new sensor has no data yet"
 
 
 @pytest.mark.parametrize(
-    "resolution, records_per_calendar_period",
+    "resolution, has_data, is_fixed",
     [
-        (timedelta(minutes=15), False),
-        (timedelta(hours=24), False),
-        (NominalDuration(days=1), True),
-        (NominalDuration(months=1), True),
+        (timedelta(minutes=15), True, False),
+        (timedelta(hours=24), True, False),
+        (NominalDuration(days=1), False, False),
+        (NominalDuration(days=1), True, True),
+        (NominalDuration(months=1), True, True),
     ],
 )
 def test_sensor_page_explains_the_timezone(
-    db, client, setup_assets, as_admin, resolution, records_per_calendar_period
+    db, client, setup_assets, setup_sources, as_admin, resolution, has_data, is_fixed
 ):
-    """The timezone field says where days start, and warns about existing data if the sensor records per day, month or year."""
+    """The timezone field says where days start, and is read-only once the sensor has data per day, month or year."""
     sensor = Sensor(
-        name=f"sensor recording per {resolution}",
+        name=f"sensor recording per {resolution}, {has_data=}",
         generic_asset=setup_assets["wind-asset-1"],
         event_resolution=resolution,
         unit="MW",
@@ -681,8 +682,21 @@ def test_sensor_page_explains_the_timezone(
     )
     db.session.add(sensor)
     db.session.flush()
+    if has_data:
+        db.session.add(
+            TimedBelief(
+                sensor=sensor,
+                source=setup_sources["Seita"],
+                event_start=datetime(2025, 12, 31, 23, tzinfo=timezone.utc),
+                belief_horizon=timedelta(0),
+                event_value=1,
+            )
+        )
+        db.session.flush()
 
     page = client.get(url_for("SensorUI:get", id=sensor.id)).text
 
     assert "start at midnight in this timezone" in page
-    assert ("keep their moments in time" in page) == records_per_calendar_period
+    field = re.search(r'<input[^>]*id="timezone"[^>]*>', page).group()
+    assert ("readonly" in field) == is_fixed
+    assert ("can no longer be changed" in page) == is_fixed

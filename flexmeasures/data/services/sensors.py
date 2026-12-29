@@ -1462,8 +1462,8 @@ def get_sensor_stats(
     return result
 
 
-def sensor_contains_data(sensor: Sensor, lock: bool = True) -> bool:
-    """Return whether a sensor holds beliefs or annotations."""
+def sensor_contains_beliefs(sensor: Sensor, lock: bool = True) -> bool:
+    """Return whether a sensor holds beliefs, regardless of its annotations."""
     if lock:
         db.session.scalar(
             sa.select(Sensor.id).where(Sensor.id == sensor.id).with_for_update()
@@ -1475,6 +1475,24 @@ def sensor_contains_data(sensor: Sensor, lock: bool = True) -> bool:
             .where(TimedBelief.sensor_id == sensor.id)
             .limit(1)
         )
+    )
+
+
+def timezone_is_fixed(sensor: Sensor, lock: bool = True) -> bool:
+    """Return whether the timezone of a sensor can no longer be changed.
+
+    That is the case once it holds data per calendar day, month or year.
+    Such data starts at midnight in the current timezone, and would not be found when looking for days in another timezone.
+    """
+    return isinstance(
+        sensor.event_resolution, NominalDuration
+    ) and sensor_contains_beliefs(sensor, lock=lock)
+
+
+def sensor_contains_data(sensor: Sensor, lock: bool = True) -> bool:
+    """Return whether a sensor holds beliefs or annotations."""
+    return bool(
+        sensor_contains_beliefs(sensor, lock=lock)
         or db.session.scalar(
             sa.select(sa.literal(True))
             .select_from(SensorAnnotationRelationship)

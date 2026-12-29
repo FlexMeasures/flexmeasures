@@ -39,8 +39,8 @@
 
                                          <div class="form-group pt-3">
                                             <label for="timezone" class="form-label">Timezone</label>
-                                            <input type="text" class="form-control" id="timezone" name="timezone" value="{{sensor.timezone}}" aria-describedby="timezoneHelp" required />
-                                            <div class="form-text text-white" id="timezoneHelp">{{ sensor_timezone_help(records_per_calendar_period) }}</div>
+                                            <input type="text" class="form-control{% if timezone_is_fixed %} bg-secondary-subtle{% endif %}" id="timezone" name="timezone" value="{{sensor.timezone}}" aria-describedby="timezoneHelp" {% if timezone_is_fixed %}readonly{% endif %} required />
+                                            <div class="form-text text-white" id="timezoneHelp">{{ sensor_timezone_help(sensor.timezone if timezone_is_fixed else None) }}</div>
                                         </div>
                                     
                                         <button class="btn btn-sm btn-responsive btn-success create-button" type="submit" onclick="updateSensor(event)"
