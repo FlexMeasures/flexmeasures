@@ -225,6 +225,15 @@ class GetSensorDataFilterSchemaMixin:
 
 class GetSensorDataSchema(GetSensorDataFilterSchemaMixin, SensorDataDescriptionSchema):
 
+    # Tells P7D from PT168H, as values can be recorded per calendar day
+    duration = DataDurationField(
+        required=True,
+        metadata=dict(
+            description="Duration of the full set of events described in the time series data, in ISO 8601 duration format.",
+            example="PT1H",
+        ),
+    )
+
     # Optional field that can be used for extra validation
     type = fields.Str(
         required=False,
@@ -284,7 +293,18 @@ class GetSensorDataSchema(GetSensorDataFilterSchemaMixin, SensorDataDescriptionS
         sensor: Sensor = sensor_data_description["sensor"]
         start = sensor_data_description["start"]
         duration = sensor_data_description["duration"]
-        end = sensor_data_description["start"] + duration
+        end = start + duration
+        if isinstance(duration, NominalDuration):
+            if not isinstance(sensor.event_resolution, NominalDuration):
+                # Count a day as 24 hours, as when posting
+                if not duration.months:
+                    duration = typical_length(duration)
+            elif start == floor_to_event_start(
+                start, sensor.event_resolution, sensor.timezone
+            ):
+                # Count days, months and years on the calendar of the sensor, as when posting.
+                # A start off that calendar (e.g. midnight UTC, 02:00 in Amsterdam) keeps the request's offset.
+                end = add_resolution(start, duration, sensor.timezone)
         unit = sensor_data_description["unit"]
         resolution = sensor_data_description.get("resolution")
         source = sensor_data_description.get("source")

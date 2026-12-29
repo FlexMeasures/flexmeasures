@@ -234,6 +234,43 @@ def test_energy_per_day_becomes_power_by_the_length_of_each_day(
 
 
 @pytest.mark.parametrize(
+    "event_resolution, duration, exp_duration, exp_number_of_values",
+    [
+        # Three days of which one has 23 hours
+        (NominalDuration(days=1), "P3D", "P3D", 3),
+        (NominalDuration(days=1), "PT71H", "PT71H", 3),
+        # A day counts as 24 hours if the sensor does not record per day
+        (timedelta(hours=1), "P3D", "PT72H", 72),
+        (timedelta(hours=1), "P1M", "P1M", 31 * 24),
+    ],
+)
+@pytest.mark.parametrize(
+    "requesting_user", ["test_supplier_user_4@seita.nl"], indirect=True
+)
+def test_get_data_for_a_duration_across_a_clock_change(
+    db,
+    client,
+    daily_energy_sensor,
+    requesting_user,
+    event_resolution,
+    duration,
+    exp_duration,
+    exp_number_of_values,
+):
+    daily_energy_sensor.event_resolution = event_resolution
+    db.session.flush()
+    response = client.get(
+        url_for("SensorAPI:get_data", id=daily_energy_sensor.id),
+        query_string=dict(
+            start="2026-03-28T00:00+01:00", duration=duration, unit="kWh"
+        ),
+    )
+    assert response.status_code == 200
+    assert response.json["duration"] == exp_duration
+    assert len(response.json["values"]) == exp_number_of_values
+
+
+@pytest.mark.parametrize(
     "duration, exp_status", [("PT24H", 200), ("PT48H", 422), ("PT23H", 422)]
 )
 @pytest.mark.parametrize(
@@ -294,6 +331,13 @@ def test_monthly_sensor_data(db, client, daily_energy_sensor, requesting_user):
     # The clocks go forward in March
     assert response.json["values"] == pytest.approx([744, 672, 743])
     assert response.json["resolution"] == "P1M"
+    # What was posted can be read back with the same start and duration
+    response = client.get(
+        url_for("SensorAPI:get_data", id=daily_energy_sensor.id),
+        query_string=dict(start="2026-01-01T00:00+01:00", duration="P3M", unit="kWh"),
+    )
+    assert response.json["values"] == pytest.approx([744, 672, 743])
+    assert response.json["duration"] == "P3M"
     # Statistics find the end of the month on the calendar, too
     response = client.get(url_for("SensorAPI:get_stats", id=daily_energy_sensor.id))
     (stats,) = [s for name, s in response.json.items() if name != "all_sources"][:1]
