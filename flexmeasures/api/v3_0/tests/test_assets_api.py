@@ -2,6 +2,7 @@ import json
 from datetime import datetime, timedelta
 
 from flask import url_for
+import pandas as pd
 import pytest
 from sqlalchemy import select, func, event, text
 
@@ -12,6 +13,7 @@ from flexmeasures.data.models.audit_log import AssetAuditLog
 from flexmeasures.data.models.generic_assets import GenericAssetType
 from flexmeasures.data.models.time_series import TimedBelief
 from flexmeasures.data.models.generic_assets import GenericAsset
+from flexmeasures.data.models.planning.storage import StorageScheduler
 from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.models.user import Account
 from flexmeasures.data.services.users import find_user_by_email
@@ -1714,6 +1716,164 @@ def test_copy_asset_drops_private_sensor_refs_in_lists(
         **({"group": new_groups} if new_groups else {}),
     }
     assert charger_copy.flex_context == {"inflexible-consumption": []}
+
+
+@pytest.fixture
+def site_with_groups_by_asset(
+    setup_api_test_data, setup_accounts, setup_generic_asset_types, db, request
+) -> GenericAsset:
+    """A site with two feeders as groups (given by asset), a battery on one of them and a charger on both, and a commitment on a feeder."""
+    account = setup_accounts["Prosumer"]
+    asset_type = setup_generic_asset_types["battery"]
+
+    def add_asset(name: str, parent: GenericAsset | None = None) -> GenericAsset:
+        asset = GenericAsset(
+            name=name,
+            generic_asset_type=asset_type,
+            owner=account,
+            parent_asset=parent,
+        )
+        db.session.add(asset)
+        db.session.flush()
+        return asset
+
+    site = add_asset(f"Site for {request.node.name}")
+    feeders = [add_asset(f"feeder {i}", site) for i in (1, 2)]
+    battery, charger = add_asset("battery", site), add_asset("charger", site)
+    for device in (battery, charger):
+        db.session.add(
+            Sensor(
+                name="power",
+                generic_asset=device,
+                event_resolution=timedelta(hours=1),
+                unit="kW",
+            )
+        )
+    for feeder in feeders:
+        feeder.flex_model = {"power-capacity": "3 kW"}
+    battery.flex_model = {
+        "power-capacity": "10 kW",
+        "group": {"asset": feeders[0].id},
+    }
+    charger.flex_model = {
+        "power-capacity": "10 kW",
+        "group": [{"asset": feeder.id, "share": "1/2"} for feeder in feeders],
+    }
+    site.flex_context = {
+        "consumption-price": "100 EUR/MWh",
+        "production-price": "100 EUR/MWh",
+        "site-power-capacity": "100 kW",
+        "commitments": [
+            {
+                "name": "feeder limit",
+                "baseline": "2 kW",
+                "up-price": "1 EUR/kW",
+                "group": {"asset": feeders[0].id},
+            }
+        ],
+    }
+    db.session.flush()
+    return site
+
+
+def test_copy_site_with_groups_by_asset(site_with_groups_by_asset, db):
+    """The devices and commitments of a copied site refer to the copied groups, so that the copy can be scheduled."""
+    site = site_with_groups_by_asset
+    feeder_ids = [a.id for a in site.child_assets if a.name.startswith("feeder")]
+
+    site_copy = copy_asset(site).asset
+
+    copies = {asset.name: asset for asset in site_copy.child_assets}
+    new_feeder_ids = [copies["feeder 1"].id, copies["feeder 2"].id]
+    assert not set(new_feeder_ids) & set(feeder_ids)
+    assert copies["battery"].flex_model["group"] == {"asset": new_feeder_ids[0]}
+    assert copies["charger"].flex_model["group"] == [
+        {"asset": feeder_id, "share": "1/2"} for feeder_id in new_feeder_ids
+    ]
+    (commitment,) = site_copy.flex_context["commitments"]
+    assert commitment["group"] == {"asset": new_feeder_ids[0]}
+
+    # The original is left as it was.
+    originals = {asset.name: asset for asset in site.child_assets}
+    assert originals["battery"].flex_model["group"] == {"asset": feeder_ids[0]}
+
+    # Schedule the copy, with needs that the 3 kW of each feeder only just allows.
+    start = pd.Timestamp("2026-01-15T00:00+01:00")
+    end = start + timedelta(hours=4)
+    sensors = {name: copies[name].sensors[0] for name in ("battery", "charger")}
+    needs = {"battery": "4 kWh", "charger": "16 kWh"}
+    results = StorageScheduler(
+        asset_or_sensor=site_copy,
+        start=start,
+        end=end,
+        resolution=timedelta(hours=1),
+        belief_time=start,
+        flex_model=[
+            {
+                "sensor": sensors[name].id,
+                "soc-at-start": "0 kWh",
+                "soc-min": "0 kWh",
+                "soc-max": "20 kWh",
+                "soc-targets": [{"datetime": end.isoformat(), "value": need}],
+                "production-capacity": "0 kW",
+                "roundtrip-efficiency": "100%",
+            }
+            for name, need in needs.items()
+        ],
+        flex_context={},
+        return_multiple=True,
+    ).compute()
+    schedules = {
+        result["sensor"].id: result["data"]
+        for result in results
+        if result["name"] == "storage_schedule"
+    }
+    battery, charger = (schedules[sensors[name].id] for name in needs)
+    assert battery.sum() == pytest.approx(4)
+    assert charger.sum() == pytest.approx(16)
+    assert (battery + charger / 2).max() <= 3 + 1e-6
+
+
+@pytest.mark.parametrize("public_feeder", [False, True])
+def test_copy_device_drops_private_groups_by_asset(
+    site_with_groups_by_asset, db, public_feeder
+):
+    """A device copied without its site leaves the groups on private assets, and keeps those on public ones."""
+    site = site_with_groups_by_asset
+    originals = {asset.name: asset for asset in site.child_assets}
+    if public_feeder:
+        originals["feeder 2"].account_id = None
+    charger = originals["charger"]
+    commitments = [
+        {
+            "name": name,
+            "baseline": "2 kW",
+            "up-price": "1 EUR/kW",
+            "group": group,
+        }
+        for name, group in (
+            ("by private sensor", {"sensor": originals["battery"].sensors[0].id}),
+            ("by asset 1", {"asset": originals["feeder 1"].id}),
+            ("by asset 2", {"asset": originals["feeder 2"].id}),
+        )
+    ]
+    charger.flex_context = {"commitments": commitments}
+    db.session.flush()
+
+    charger_copy = copy_asset(charger).asset
+    battery_copy = copy_asset(originals["battery"]).asset
+
+    assert battery_copy.flex_model == {"power-capacity": "10 kW"}
+    if public_feeder:
+        assert charger_copy.flex_model["group"] == [
+            {"asset": originals["feeder 2"].id, "share": "1/2"}
+        ]
+    else:
+        assert charger_copy.flex_model == {"power-capacity": "10 kW"}
+    # A commitment on a dropped group is dropped, too: without its group, it would apply to every device.
+    assert charger_copy.flex_context == {
+        "commitments": commitments[2:] if public_feeder else []
+    }
 
 
 @pytest.mark.parametrize(
