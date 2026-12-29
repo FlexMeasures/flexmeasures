@@ -486,7 +486,11 @@ def delete_beliefs(  # noqa: C901
     if start is not None:
         event_filters += [TimedBelief.event_start >= start]
     if end is not None:
-        event_filters += [TimedBelief.event_start + Sensor.event_resolution <= end]
+        # Without tying the sensor to the belief, the delete statement would take the resolution of any sensor.
+        event_filters += [
+            TimedBelief.sensor_id == Sensor.id,
+            TimedBelief.event_start + Sensor.event_resolution <= end,
+        ]
 
     # Entity filter
     entity_filters = []
