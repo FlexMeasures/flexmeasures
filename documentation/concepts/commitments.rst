@@ -94,6 +94,16 @@ Sign convention (flows vs stocks)
   - ``quantity`` is the target stock level; deviations above/below that target
     are priced via the upwards/downwards price series, respectively.
 
+The same convention holds for the prices of a deviation.
+Its cost is the price times the deviation, and a downwards deviation is negative:
+
+- An upwards deviation costs money if ``up-price`` is positive, and earns money if it is negative.
+- A downwards deviation *earns* money if ``down-price`` is positive, and costs money if it is negative.
+
+This is how tariffs work, too: with a baseline of zero, the ``production-price`` is the downwards price, and a positive price means that feeding in earns money.
+So to penalise falling short of a baseline, use a **negative** ``down-price``.
+Fields with a price for one purpose, such as ``site-production-breach-price``, are given as positive penalties; the scheduler sets their sign.
+
 
 How FlexMeasures uses commitments in the scheduler
 --------------------------------------------------
@@ -188,6 +198,11 @@ commitments the scheduler constructs.
    - *Fields used*: ``consumption-capacity`` and ``production-capacity`` (baselines), ``consumption-breach-price`` (upwards-deviation price, with 0 downwards) and ``production-breach-price`` (downwards-deviation price, with 0 upwards).
    - *Commitment*: FlowCommitment with either baseline and corresponding prices.
 
+8. **Value of stored energy at the end of the schedule**
+
+   - *Fields used*: none of its own; the scheduler derives the value from the rest of the flex-config, see :ref:`value_of_stored_energy`.
+   - *Commitment*: StockCommitments named ``"loss of stock value"``, up to five per stock, each with a fill level as baseline and a downwards-deviation price at the end of the schedule only.
+
 
 How you can use commitments for custom purposes: an example
 ------------------------------------------------------------
@@ -205,13 +220,31 @@ Then you could add this to the ``flex-context`` field of the site asset:
             {"value": "500 kW", "start": "2026-02-01T16:00:00+01:00", "end": "2026-02-01T21:00:00+01:00"}
           ],
           "up-price": "250 EUR/MW",
-          "down-price": "0 EUR/MW",
+          "down-price": "0 EUR/MW"
         }
       ]
     }
 
 
 The scheduler then takes into account that exceeding 500 kW consumption during the congested period will lead to additional costs of 0.25 EUR for every kW it goes over the limit.
+
+Conversely, suppose charging electric vehicles with the site's own solar power is worth an extra 90 EUR per MWh.
+You can then penalise charging less than the solar production forecast (here on sensor 7), with a negative ``down-price``, for the power sensors of the charge points (here 8 and 9) taken together:
+
+.. code-block:: json
+
+    {
+      "commitments": [
+        {
+          "name": "charge on own solar power",
+          "sensors": [8, 9],
+          "baseline": {"sensor": 7},
+          "down-price": "-90 EUR/MWh"
+        }
+      ]
+    }
+
+The forecast must be recorded as positive values here, because the baseline is an amount of consumption.
 
 .. note::
 

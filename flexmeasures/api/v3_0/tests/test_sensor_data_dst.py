@@ -10,6 +10,7 @@ import pytest
 
 from flexmeasures import Sensor, User
 from flexmeasures.data.models.time_series import TimedBelief
+from flexmeasures.data.services.data_sources import get_or_create_source
 
 DAYS = pd.date_range("2026-10-20", "2026-11-17", freq="D", tz="Europe/Amsterdam")
 
@@ -29,9 +30,9 @@ def daily_sensor_across_dst_end(db, setup_api_test_data, setup_roles_users) -> S
         generic_asset=gas_sensor.generic_asset,
     )
     db.session.add(sensor)
-    source = db.session.get(User, setup_roles_users["Test Supplier User"]).data_source[
-        0
-    ]
+    source = get_or_create_source(
+        db.session.get(User, setup_roles_users["Test Supplier User"])
+    )
     db.session.add_all(
         [
             TimedBelief(

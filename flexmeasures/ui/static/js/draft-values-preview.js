@@ -420,10 +420,10 @@ export async function requestJson(url, init) {
   return { ok: response.ok, status: response.status, body: body };
 }
 
-// The API's message for a refused request, as plain text (extractApiErrorMessage marks field names up in HTML).
+// The API's message for a refused request, on one line.
 export function errorText(answer) {
   const message = extractApiErrorMessage(answer.body, "The request failed (" + answer.status + ").");
-  return message.replace(/<\/?b>/g, "").replace(/\s+/g, " ").trim();
+  return message.replace(/\s+/g, " ").trim();
 }
 
 /**
