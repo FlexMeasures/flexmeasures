@@ -503,10 +503,8 @@ def _resolve_sensor_id(sensor_id: int, sensor_id_map: dict[int, int]) -> int | o
     return _REMOVED
 
 
-def _resolve_group_asset_id(
-    asset_id: int, asset_id_map: dict[int, int]
-) -> int | object:
-    """Resolve the ID of an asset that identifies a group, by the same rules as :func:`_resolve_sensor_id`."""
+def _resolve_asset_id(asset_id: int, asset_id_map: dict[int, int]) -> int | object:
+    """Resolve the ID of an asset that a group or a plot refers to, by the same rules as :func:`_resolve_sensor_id`."""
     if asset_id in asset_id_map:
         return asset_id_map[asset_id]
     asset = db.session.get(GenericAsset, asset_id)
@@ -529,13 +527,14 @@ def _is_group_sensor_kept(
     return asset_id_map.get(asset_id) == asset_id
 
 
-def _get_kept_group_asset_ids(
+def _get_kept_asset_ids(
     parent_asset_id: int | None, account_id: int | None
 ) -> dict[int, int]:
-    """Map each asset that groups in a copy placed under the given parent may keep referring to, to itself.
+    """Map each asset that groups and plots in a copy placed under the given parent may keep referring to, to itself.
 
     These are the assets of the site that the copy becomes part of, in the account of the copy.
-    A copied device then stays within the limits of the groups it shares with the original, such as a feeder.
+    A copied device then stays within the limits of the groups it shares with the original, such as a feeder,
+    and its graphs keep showing the limits of the site.
     """
     if parent_asset_id is None:
         return {}
@@ -552,7 +551,7 @@ def _replace_group_refs(
 ):
     """Replace the references in a ``group`` field: one group, or a list of them, each given by asset or by sensor.
 
-    Groups that were not copied are kept if *asset_id_map* maps their asset to itself (see :func:`_get_kept_group_asset_ids`).
+    Groups that were not copied are kept if *asset_id_map* maps their asset to itself (see :func:`_get_kept_asset_ids`).
 
     Returns :data:`_REMOVED` if no group is left, as an empty list of groups is refused.
     """
@@ -564,12 +563,12 @@ def _replace_group_refs(
         if _is_group_sensor_kept(group, sensor_id_map, asset_id_map):
             return group
         return _replace_refs(group, sensor_id_map, asset_id_map)
-    resolved = _resolve_group_asset_id(asset_id, asset_id_map)
+    resolved = _resolve_asset_id(asset_id, asset_id_map)
     return _REMOVED if resolved is _REMOVED else {**group, "asset": resolved}
 
 
 def _replace_refs(data, sensor_id_map: dict[int, int], asset_id_map: dict[int, int]):
-    """Recursively replace sensor IDs, and the asset IDs of groups, inside a nested JSON structure.
+    """Recursively replace sensor IDs, and the asset IDs of groups and plots, inside a nested JSON structure.
 
     Handles the reference patterns used in flex_context, flex_model and
     sensors_to_show:
@@ -577,6 +576,7 @@ def _replace_refs(data, sensor_id_map: dict[int, int], asset_id_map: dict[int, i
     * ``{"sensor": <id>}``          – single sensor reference
     * ``{"sensors": [<id>, ...]}``  – list of sensor IDs
     * ``{"group": {"asset": <id>}}`` – group given by asset (see :func:`_replace_group_refs`)
+    * ``{"asset": <id>, "flex-context": <field>}`` (or ``"flex-model"``) – plot of a flex-config field
 
     For each sensor ID encountered:
 
@@ -586,6 +586,8 @@ def _replace_refs(data, sensor_id_map: dict[int, int], asset_id_map: dict[int, i
     * Otherwise (sensor on a private asset not in the copied subtree) →
       the containing ``{"sensor": id}`` dict is dropped (returns :data:`_REMOVED`)
       and plain integer IDs in ``{"sensors": [...]}`` lists are filtered out.
+
+    The asset of a plot is resolved by the same rules, except that assets in the site that the copy becomes part of are kept.
     """
 
     if isinstance(data, dict):
@@ -628,6 +630,13 @@ def _is_sensors_key(key) -> bool:
     return normalized_key == "sensors" or normalized_key.endswith("-sensors")
 
 
+def _get_plotted_asset_id(data: dict) -> int | None:
+    """The asset whose flex-context or flex-model a plot in sensors_to_show takes a field from, or None if this is no such plot."""
+    if "flex-context" in data or "flex-model" in data:
+        return _as_id(data.get("asset"))
+    return None
+
+
 def _replace_refs_in_dict(
     data: dict, sensor_id_map: dict[int, int], asset_id_map: dict[int, int]
 ):
@@ -639,6 +648,12 @@ def _replace_refs_in_dict(
     A commitment (recognized by its ``baseline``) that loses its group is dropped as a whole,
     as without the ``group`` field it would apply to all devices.
     """
+    plotted_asset_id = _get_plotted_asset_id(data)
+    if plotted_asset_id is not None:
+        resolved_asset_id = _resolve_asset_id(plotted_asset_id, asset_id_map)
+        if resolved_asset_id is _REMOVED:
+            return _REMOVED
+        data = {**data, "asset": resolved_asset_id}
     result: dict = {}
     for key, value in data.items():
         sensor_id = _as_id(value) if _is_sensor_key(key) else None
@@ -681,14 +696,14 @@ def _replace_sensors_list(value: list, sensor_id_map: dict[int, int]) -> list:
 def _update_refs_in_subtree(
     asset: GenericAsset, sensor_id_map: dict[int, int], asset_id_map: dict[int, int]
 ) -> None:
-    """Update sensor references, and groups given by asset, in flex_context, flex_model and sensors_to_show
+    """Update sensor references, and the assets that groups and plots refer to, in flex_context, flex_model and sensors_to_show
     for the given asset and all its descendants.
 
     Sensor references that were copied are replaced with their new IDs.
     References to public (account_id = None) sensors are kept unchanged.
     References to private external sensors are removed.
-    The same goes for the assets that groups are given by,
-    except that groups in the site that the copy becomes part of are kept, whether given by asset or by sensor.
+    The same goes for the assets that groups are given by, and those whose flex-config is plotted,
+    except that references to the site that the copy becomes part of are kept (for groups, whether given by asset or by sensor).
     """
     if asset.flex_context:
         result = _replace_refs(
@@ -954,7 +969,7 @@ def copy_asset(
             copied_root,
             sensor_id_map,
             {
-                **_get_kept_group_asset_ids(target_parent_asset_id, target_account_id),
+                **_get_kept_asset_ids(target_parent_asset_id, target_account_id),
                 **asset_id_map,
             },
         )
