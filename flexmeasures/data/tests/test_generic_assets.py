@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from marshmallow import ValidationError
-from sqlalchemy import event
+from sqlalchemy import event, text, update
 from sqlalchemy.exc import IntegrityError
 
 from flexmeasures.data.services.generic_assets import (
@@ -12,6 +12,7 @@ from flexmeasures.data.services.generic_assets import (
 )
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
+from flexmeasures.tests.utils import QueryCounter
 from timely_beliefs.sensors.func_store.knowledge_horizons import x_days_ago_at_y_oclock
 
 
@@ -520,6 +521,126 @@ def test_asset_contains_data_names_the_sensors_it_probes(
     [(probe, parameters)] = [s for s in statements if "from timed_belief" in s[0]]
     assert probe.count("select") == 1
     assert sensor.id in parameters.values()
+
+
+def _asset_tree(db, asset_types, prefix: str) -> dict[str, GenericAsset]:
+    """A tree of three levels below its root, created parents first, so that IDs ascend in the order of the names listed here."""
+    asset_type = asset_types["battery"]
+    parents = {"a": "root", "b": "root", "a1": "a", "a2": "a", "b1": "b", "a1x": "a1"}
+    assets = {
+        "root": GenericAsset(name=f"{prefix} root", generic_asset_type=asset_type)
+    }
+    db.session.add(assets["root"])
+    db.session.flush()
+    for name, parent in parents.items():
+        assets[name] = GenericAsset(
+            name=f"{prefix} {name}",
+            generic_asset_type=asset_type,
+            parent_asset_id=assets[parent].id,
+        )
+        db.session.add(assets[name])
+        db.session.flush()
+    return assets
+
+
+def test_offspring_is_fetched_with_one_query(
+    fresh_db, setup_generic_asset_types_fresh_db
+):
+    """An asset's offspring comes from one query, whatever the size of its subtree, and walking the subtree afterwards takes none.
+
+    The list keeps its order: for each child asset (by ID) its own offspring, then the child assets themselves.
+    """
+    assets = _asset_tree(fresh_db, setup_generic_asset_types_fresh_db, "one-query")
+    # An unrelated tree, whose assets do not belong to the offspring.
+    _asset_tree(fresh_db, setup_generic_asset_types_fresh_db, "other")
+    root = assets["root"]
+    fresh_db.session.expire_all()
+    root_id = root.id  # reloads the root itself, outside the count below
+
+    with QueryCounter(fresh_db.session.connection()) as counter:
+        offspring = root.offspring
+    assert counter.count == 1
+    assert offspring == [assets[name] for name in ("a1x", "a1", "a2", "b1", "a", "b")]
+
+    with QueryCounter(fresh_db.session.connection()) as counter:
+        assert root.offspring == offspring
+        assert assets["a"].offspring == [assets[name] for name in ("a1x", "a1", "a2")]
+        assert assets["a1x"].child_assets == []
+        assert assets["a1x"].parent_asset.parent_asset.parent_asset.id == root_id
+    assert counter.count == 0
+
+
+def test_offspring_includes_child_assets_not_yet_flushed(
+    fresh_db, setup_generic_asset_types_fresh_db
+):
+    """Child assets added in the session count as offspring before they are flushed, also below an asset that is not in the session itself."""
+    asset_type = setup_generic_asset_types_fresh_db["battery"]
+    assets = _asset_tree(fresh_db, setup_generic_asset_types_fresh_db, "pending")
+    root = assets["root"]
+    fresh_db.session.expire_all()
+    assert len(root.offspring) == 6
+
+    with fresh_db.session.no_autoflush:
+        new_leaf = GenericAsset(
+            name="pending new leaf",
+            generic_asset_type=asset_type,
+            parent_asset=assets["b1"],
+        )
+        fresh_db.session.add(new_leaf)
+        # Looking up the root's child assets again makes the offspring query run again, which must leave the unflushed leaf in place.
+        fresh_db.session.expire(root, ["child_assets"])
+        assert root.offspring == [assets[name] for name in ("a1x", "a1", "a2")] + [
+            new_leaf
+        ] + [assets[name] for name in ("b1", "a", "b")]
+        fresh_db.session.expunge(new_leaf)
+
+    grandchild = GenericAsset(
+        name="transient grandchild", generic_asset_type=asset_type
+    )
+    child = GenericAsset(
+        name="transient child",
+        generic_asset_type=asset_type,
+        child_assets=[grandchild],
+    )
+    transient_root = GenericAsset(
+        name="transient root", generic_asset_type=asset_type, child_assets=[child]
+    )
+    assert transient_root.offspring == [grandchild, child]
+
+
+def test_offspring_of_an_unflushed_move(fresh_db, setup_generic_asset_types_fresh_db):
+    """Without autoflush, a new parent ID counts from the flush on, just as it does for a child_assets relationship loaded by itself."""
+    assets = _asset_tree(fresh_db, setup_generic_asset_types_fresh_db, "move")
+    fresh_db.session.expire_all()
+    with fresh_db.session.no_autoflush:
+        assets["a1"].parent_asset_id = assets["b"].id
+        assert assets["root"].offspring == [
+            assets[name] for name in ("a1x", "a1", "a2", "b1", "a", "b")
+        ]
+    fresh_db.session.flush()
+    fresh_db.session.expire_all()
+    assert assets["root"].offspring == [
+        assets[name] for name in ("a2", "a1x", "a1", "b1", "a", "b")
+    ]
+
+
+def test_offspring_of_a_cycle_fails_rather_than_running_forever(
+    fresh_db, setup_generic_asset_types_fresh_db
+):
+    """Parents that form a cycle are refused nowadays, but a database may still hold one."""
+    assets = _asset_tree(fresh_db, setup_generic_asset_types_fresh_db, "cycle")
+    fresh_db.session.execute(
+        update(GenericAsset)
+        .where(GenericAsset.id == assets["root"].id)
+        .values(parent_asset_id=assets["a1x"].id)
+    )
+    fresh_db.session.expire_all()
+    fresh_db.session.execute(text("SET LOCAL statement_timeout = '10s'"))
+    with pytest.raises(RecursionError):
+        assets["root"].offspring
+    # The second time, the whole cycle is already loaded.
+    with pytest.raises(RecursionError):
+        assets["root"].offspring
 
 
 def test_patch_asset_refuses_a_parent_in_another_account(
