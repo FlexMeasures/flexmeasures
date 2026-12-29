@@ -8,6 +8,7 @@ since v1.3.0 | January xx, 2027
 =================================
 
 * Add ``flexmeasures db-ops enable-timescaledb`` to convert the ``timed_belief`` table into a compressed TimescaleDB hypertable (with ``--chunk-time-interval`` and ``--compress-after``), and ``flexmeasures db-ops disable-timescaledb`` to go back to a plain table. See :ref:`host-data-timescaledb`.
+* ``flexmeasures delete beliefs`` names the given ``--source``, ``--start`` and ``--end`` in its prompt and its final message, and no longer deletes events that end after ``--end`` when another sensor has a finer resolution [see `PR #3124 <https://www.github.com/FlexMeasures/flexmeasures/pull/3124>`_].
 
 since v1.2.1 | December 21, 2026
 =================================
