@@ -199,6 +199,7 @@ Against the cost of these commitments stands what the energy is worth to the dev
 a device without a stock, such as a PV panel, values its power at nothing, as the plan does;
 a device with a stock values a kWh more (or less) by the best trade the plan leaves it with another slot, such as charging less later, or discharging more later,
 and only where its stock stays within its limits in between (a soft limit counts at its breach price).
+That other slot must have room for it, too, also in the groups the device belongs to: a battery cannot make up for energy in a slot where its feeder is already full (see :ref:`reaction_groups`).
 Where the plan holds a device strictly within its own bounds, that value equals the plan's marginal price, so a deviation between the kinks around the plan passes.
 Where the plan holds it at one of its own bounds, the value may differ: a battery discharging all it can into a dear hour, before a cheap one, keeps discharging when the load drops, rather than holding the import at a capacity.
 Likewise, a charger that is off in the plan because its least power does not fit within a site capacity starts to charge once a drop in load makes room for it, if the energy is worth it.
@@ -226,7 +227,7 @@ The peak breach of a breach-priced site capacity (the "any breach" part of its b
 seen from one slot, with the other slots keeping their plans, it costs its price beyond the largest breach the plan has in the other slots, or beyond the capacity where they breach nothing.
 So a device absorbs a deviation that would raise the peak more readily than one that stays within a breach the window has anyway.
 Breaches before the schedule's start, such as an earlier peak in the same billing month, are not known to the curve.
-Not yet counted in the curve, in a device's value: storage losses (except for a device whose modes state their own efficiencies), the device's own commitments, and trades through other devices.
+Not yet counted in the curve, in a device's value: storage losses (except for a device whose modes state their own efficiencies), commitments on some devices that are priced both ways, and trades through other devices.
 
 The curve says which mode the cost prefers at each deviation; whether and when the device actually changes mode is up to the client's own policy for the device,
 such as a minimum time between two mode changes, or a minimum time in a mode, against flapping around a jump.
