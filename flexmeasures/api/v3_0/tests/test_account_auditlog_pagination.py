@@ -9,9 +9,7 @@ from flexmeasures.data.services.users import find_user_by_email
 @pytest.mark.parametrize(
     "requesting_user", ["test_prosumer_user_2@seita.nl"], indirect=True
 )
-def test_get_account_audit_log_paginated(
-    client, setup_api_test_data, requesting_user
-):
+def test_get_account_audit_log_paginated(client, setup_api_test_data, requesting_user):
     """With a page parameter, the account audit log is paginated like the asset and user audit logs."""
     account_id = find_user_by_email("test_prosumer_user@seita.nl").account.id
     response = client.get(
