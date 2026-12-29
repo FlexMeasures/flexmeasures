@@ -1450,15 +1450,17 @@
         });
     </script>
 
-    <script type="module">
-        import { escapeHtml, unitHtml } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
+    <script>
+        // Not a module, as flexmeasures.js would then set up the table before this script does.
+        const uiUtils = import("{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}");
 
         function Sensor(
             id,
             name,
             unit,
             resolution,
-            active
+            active,
+            unitHtml
         ) {
             this.id = id;
             // Names and units are user-defined, and DataTables inserts cells as HTML.
@@ -1512,7 +1514,8 @@
                     $.ajax({
                         type: "get",
                         url: url,
-                        success: function (response, text) {
+                        success: async function (response, text) {
+                            const { unitHtml } = await uiUtils;
                             let clean_response = [];
                             response["data"].forEach((element) =>
                                 clean_response.push(
@@ -1521,7 +1524,8 @@
                                         element["name"],
                                         element["unit"],
                                         element["event_resolution"],
-                                        element["active"]
+                                        element["active"],
+                                        unitHtml
                                     )
                                 )
                             );
