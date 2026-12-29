@@ -2,7 +2,7 @@
 These descriptions are used in documentation/features/scheduling.rst and in OpenAPI.
 If you need to use a new .rst directive, update make_openapi_compatible accordingly, so it shows up nicely in OpenAPI.
 For instance:
-- the ``:abbr:`X (Y)``` directive is converted to a ``<abbr title="Y">X</abbr>`` HTML tag.
+- the ``:abbr:`X (Y)``` directive is converted to "X (Y)", as Markdown has no abbreviation tag.
 - any footnote references, such as ``[#quantity_field]_``, are stripped
   (these are meant for .rst docs to explain field types, which in OpenAPI is redundant,
   given that each field is already documented as being of an explicit type).
@@ -487,7 +487,12 @@ Each operation mode declares a ``consumption-range`` (non-negative, positive is 
 This is useful for devices that cannot modulate their power freely, such as a device that is either off or running at some minimum power (or at one fixed power).
 Terminology and semantics follow the `operation modes of the S2 standard <https://docs.s2standard.org/model-reference/FRBC/FRBC.OperationMode/>`_.
 S2 fixes one sign convention for power (positive is consumption), whereas FM leaves it to the user; an S2 signed power-range therefore maps onto these fields by sign: its non-negative part corresponds to the FM ``consumption-range``, negative S2 power values (production) correspond to the FM ``production-range`` (with their sign flipped to non-negative), and an S2 range spanning zero maps to a combination of both.
-Declaring operation modes introduces binary decision variables into the optimization problem (making it a mixed-integer linear program), which may increase solve times.
+A mode may also state its own ``charging-efficiency`` (with a ``consumption-range``) and/or ``discharging-efficiency`` (with a ``production-range``), which then replaces the device's own while the device runs in that mode.
+An efficiency that a mode does not state is the device's own.
+The device's own also applies, without a warning, at time steps for which the mode's sensor or time series has no value; if the device states no efficiency either, that is 100%.
+This suits devices that convert differently per mode, such as a heat pump with a backup heater: ``[{"consumption-range": ["0 kW", "0 kW"]}, {"consumption-range": ["1.2 kW", "1.2 kW"], "charging-efficiency": "350%"}, {"consumption-range": ["4.2 kW", "4.2 kW"], "charging-efficiency": "171%"}]``.
+It also helps to approximate a loss that does not scale with power, such as the standby consumption of an inverter, which weighs heavier at low power: split the power range into several modes, each with the efficiency around its middle.
+Declaring operation modes introduces binary decision variables into the optimization problem (making it a mixed-integer linear program), which may increase solve times, and more so for modes with their own efficiencies.
 """,
     example=[
         {"consumption-range": ["0 W", "0 W"]},

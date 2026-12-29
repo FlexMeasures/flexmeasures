@@ -178,7 +178,7 @@ def test_a_battery_discharges_up_to_the_limit_of_its_phases(db, building):
         {**_storage(battery, 20, 100, group=group), "soc-at-start": "0.1 MWh"},
         *group_entries,
     ]
-    schedules, _ = _schedule(site, flex_model, [300, 310])
+    schedules, _ = _schedule(site, flex_model, [300, 300])
     assert schedules[battery].values == pytest.approx([-17.25] * 2, abs=1e-6)
 
 

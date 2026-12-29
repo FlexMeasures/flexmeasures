@@ -513,6 +513,68 @@ For more details on the possible formats for field values, see :ref:`variable_qu
 For more details on the possible formats for field values, see :ref:`variable_quantities`.
 
 
+.. _value_of_stored_energy:
+
+What stored energy is worth at the end of the schedule
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A schedule ends, but the energy left in storage can still be used after that.
+The scheduler therefore values this energy, so that it does not sell or use it all just because the schedule ends.
+There is nothing to configure: the scheduler works out the value from the flex-model and flex-context, separately for each schedule.
+
+To do so, it looks at the two days after the schedule, for the whole site at once:
+
+- Energy prices are those already known for these days.
+  From when they are not known yet, the last day of known prices repeats itself.
+- The last day of the schedule repeats itself for everything else:
+  inflexible devices, ``soc-usage`` and ``soc-gain``, capacities and efficiencies.
+- Any ``soc-minima``, ``soc-maxima`` and ``soc-targets`` after the schedule count.
+  A car that must be charged shortly after the schedule ends is therefore charged in time.
+
+The value of stored energy falls as the storage fills up.
+For example, the first kWh in a home battery may replace expensive consumption the next morning, while the last kWh may have no use before the sun is up again.
+The scheduler describes this with up to five values per storage, which never rise as the storage fills up and are never negative.
+At equal prices, it prefers using energy during the schedule over keeping it, by valuing stored energy 1% lower.
+
+Storage shared by several devices is valued once.
+Storage of a commodity without a price, such as a heat buffer behind a heat pump, gets its value from the commodities that feed it.
+Separate storages that could serve the same demand share its value.
+
+Peak prices do not count after the schedule, and neither does the minimum power of ``operation-modes``.
+Where ``operation-modes`` state their own efficiencies, those do count: the heat of a heat pump is worth what its compressor would use for it, unless the backup heater is needed, too.
+Storage gets no value if energy is free after the schedule, or if nothing limits how much energy it can take in.
+
+The costs of the schedule list the value that the storages lost during the schedule as ``loss of stock value``, which is negative if they gained value.
+This can far exceed what the energy cost: energy that is needed right after the schedule, and that cannot be charged in time after it, counts at up to ten times the highest energy price.
+
+The API returns the values themselves with the schedule (see ``GET /api/v3_0/sensors/<id>/schedules/<uuid>``), in the ``stock-values`` of the ``scheduler_info``.
+For each storage that got a value, they say what a kWh is worth in each range of fill levels:
+
+.. code-block:: json
+
+   {
+       "scheduler_info": {
+           "scheduler": "StorageScheduler",
+           "stock-values": [
+               {
+                   "asset": 42,
+                   "state-of-charge": {"sensor": 9},
+                   "values": [
+                       {"from": "0 kWh", "to": "4 kWh", "value": "0.297 EUR/kWh"},
+                       {"from": "4 kWh", "to": "10 kWh", "value": "0.099 EUR/kWh"}
+                   ]
+               }
+           ]
+       }
+   }
+
+The first range starts at the lowest fill level, and the last one ends at the highest fill level, that the storage can reach by the end of the schedule.
+The ``asset`` is that of the (first) device using the storage, and ``state-of-charge`` is ``null`` for a storage without a sensor for it.
+Storages that you may not read, such as those of another organisation at the same site, are left out.
+
+These values are not energy prices: energy that is needed right after the schedule, and that cannot be charged in time after it, is worth up to ten times the highest energy price here, too.
+
+
 Reaction rules
 ^^^^^^^^^^^^^^
 
@@ -647,9 +709,27 @@ However, here are some tips to model a buffer correctly:
    - Describe the thermal energy content in kWh or MWh.
    - Set ``soc-minima`` to the accumulative usage forecast.
    - Set ``charging-efficiency`` to the sensor describing the :abbr:`COP (coefficient of performance)` values.
+   - If the COP depends on how the device runs, such as for a heat pump with a resistive backup heater, list its ``operation-modes`` and set the ``charging-efficiency`` of each mode.
    - Set ``storage-efficiency`` to a value below 100% to model (heat) loss.
 
    For a hands-on example of a heat buffer fed by multiple devices, see :ref:`tut_multi_feed_storage`.
+
+Losses that do not scale with power, such as what an inverter uses just to be running, weigh heavier at low power, which a single (dis)charging efficiency cannot express.
+They can be approximated by splitting a power range into several ``operation-modes``, each with the efficiency around the middle of its range.
+For example, a battery that loses 0.1 kW whenever it charges (at up to 5 kW) stores about 90% at 1 kW and about 97% at 3.5 kW:
+
+.. code-block:: json
+
+    {
+        "operation-modes": [
+            {"consumption-range": ["0 kW", "0 kW"]},
+            {"consumption-range": ["0.2 kW", "2 kW"], "charging-efficiency": "90%"},
+            {"consumption-range": ["2 kW", "5 kW"], "charging-efficiency": "97%"},
+            {"production-range": ["0 kW", "5 kW"]}
+        ]
+    }
+
+More modes make for a closer approximation, and for a longer solve time.
 
 If the flex model describes an infeasible problem for the storage scheduler, the failure should remain visible.
 By default, ``soc-minima`` and ``soc-maxima`` are relaxed into soft constraints, so the scheduler can still return a useful schedule when these boundaries cannot be fully met.

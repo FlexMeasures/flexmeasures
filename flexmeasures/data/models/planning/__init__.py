@@ -519,6 +519,7 @@ class Scheduler(DataGenerator):
 
         A scheduler is always handed an asset or a sensor, so it knows this without being told,
         where a reporter or a forecaster goes by the sensors it writes to.
+        Only for a public asset does it go by the organisation the scheduler names itself, if any (see `get_provider_account`).
         """
         if self._source_account is not None:
             return self._source_account
@@ -526,7 +527,7 @@ class Scheduler(DataGenerator):
         if scheduled is None:
             return None
         asset = scheduled if self.asset is not None else scheduled.generic_asset
-        return asset.owner
+        return asset.owner or self.get_provider_account()
 
     def persist_flex_model(self):
         """

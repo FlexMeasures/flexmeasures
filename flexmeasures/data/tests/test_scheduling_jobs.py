@@ -117,6 +117,10 @@ def test_scheduling_a_battery(
         isinstance(cost, float) and np.isfinite(cost)
         for cost in commitment_costs.values()
     )
+    # The same goes for what the energy left in the battery is worth.
+    (stock,) = finished_job.meta["scheduler_info"]["stock-values"]
+    assert stock["asset"] == battery.generic_asset.id
+    assert stock["values"]
     assert (
         "commodity_costs" not in finished_job.meta["scheduler_info"]
     ), "single-commodity schedule should not emit commodity_costs"

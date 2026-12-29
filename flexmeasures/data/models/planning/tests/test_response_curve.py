@@ -1499,3 +1499,28 @@ def test_an_inflexible_load_behind_a_feeder_is_served_as_its_member(app, db):
         assert {s.id for s in alone["members"]} == {battery_power.id}
         assert group["reference"] - alone["reference"] == pytest.approx(0.001, abs=1e-9)
         assert group["range"][1] == pytest.approx(0.1 - group["reference"], abs=1e-9)
+
+
+@pytest.mark.parametrize("noise", [-1e-14, 0, 1e-14])
+@pytest.mark.parametrize(
+    "jump, plan, expected",
+    [
+        (-9.9, None, 7.4),  # inside the curve
+        (-2.5, None, 0),  # at its end
+        (2.5, None, 0),  # at its start, coming from above zero
+        (0, 1.4, 1.4),  # at zero deviation, planned on either side of the jump
+        (0, 0, 0),
+    ],
+)
+def test_a_rounding_error_does_not_decide_the_side_of_a_jump(
+    jump, plan, expected, noise
+):
+    """A device earlier in the chain may move just enough to keep the deviation right at a jump, over a whole range of loads: a solar panel curtailed at the site's capacity, say."""
+    from flexmeasures.data.models.planning.utils import evaluate_curve
+
+    curve = [[-11.5, 9], [-9.9, 9], [-9.9, 7.4], [-3.9, 1.4], [-2.5, 1.4], [-2.5, 0]]
+    if jump > 0:
+        curve = [[-deviation, setpoint] for deviation, setpoint in curve[::-1]]
+    elif jump == 0:
+        curve = [[-6, 7.4], [0, 1.4], [0, 0]]
+    assert evaluate_curve(curve, jump + noise, plan=plan) == expected
