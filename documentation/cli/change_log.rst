@@ -7,6 +7,7 @@ FlexMeasures CLI Changelog
 since v1.2.3 | January xx, 2027
 =================================
 
+* ``flexmeasures delete beliefs`` names the given ``--source``, ``--start`` and ``--end`` in its prompt and its final message, and no longer deletes events that end after ``--end`` when another sensor has a finer resolution [see `PR #3124 <https://www.github.com/FlexMeasures/flexmeasures/pull/3124>`_].
 * ``flexmeasures edit transfer-parenthood`` refuses to give an asset itself or one of its descendants as its parent, instead of running forever.
 
 since v1.2.1 | December 21, 2026
