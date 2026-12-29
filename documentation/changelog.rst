@@ -32,6 +32,7 @@ New features
 
 Infrastructure / Support
 -------------------------
+* Speed up the paths that look up all assets below an asset (such as the *Automations* page and automations listing of an asset with its child assets, checking the sensors of a schedule trigger, and deleting an asset), by fetching the whole asset tree with one database query instead of one query per asset in it [see `PR #3080 <https://www.github.com/FlexMeasures/flexmeasures/pull/3080>`_]
 * The documentation on commitments explains the sign of the deviation prices (a negative ``down-price`` penalises falling short of the baseline), with an example that rewards charging on own solar power [see `PR #3121 <https://www.github.com/FlexMeasures/flexmeasures/pull/3121>`_]
 * Five API tests that passed only after an earlier test had created the user they log in as now set up that user themselves, so each of them also passes when run on its own [see `PR #3079 <https://www.github.com/FlexMeasures/flexmeasures/pull/3079>`_]
 * A pre-commit hook (also run in CI) catches database migrations with more than one head, such as after merging two branches that each added a migration, and names the ``flexmeasures db merge`` command that joins them [see `PR #3078 <https://www.github.com/FlexMeasures/flexmeasures/pull/3078>`_]
