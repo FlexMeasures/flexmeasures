@@ -448,14 +448,14 @@ def delete_prognoses(
     "start",
     type=AwareDateTimeField(),
     required=False,
-    help="Delete beliefs about events starting at this datetime. Follow up with a timezone-aware datetime in ISO 6801 format.",
+    help="Delete only beliefs about events starting at or after this datetime. Follow up with a timezone-aware datetime in ISO 6801 format.",
 )
 @click.option(
     "--end",
     "end",
     type=AwareDateTimeField(),
     required=False,
-    help="Delete beliefs about events ending at this datetime. Follow up with a timezone-aware datetime in ISO 6801 format.",
+    help="Delete only beliefs about events ending at or before this datetime. Follow up with a timezone-aware datetime in ISO 6801 format.",
 )
 @click.option(
     "--force/--no-force", default=False, help="Skip warning about consequences."
@@ -611,7 +611,7 @@ def delete_beliefs(  # noqa: C901
     type=AwareDateTimeField(),
     required=False,
     help="Delete records of events ending on or before this datetime."
-    " Instantaneous events exactly at this datetime are kept."
+    " Instantaneous events exactly at this datetime are included."
     " Follow up with a timezone-aware datetime in ISO 6801 format.",
 )
 def delete_unchanged_beliefs(
