@@ -6535,7 +6535,8 @@ class StorageScheduler(MetaStorageScheduler):
                 values_down=None,
             )
             if self.CURVE_DEVICE_VALUES:
-                plan_below, plan_above = plan_slopes[device_commodity[d]]
+                commodity = device_commodity[d]
+                plan_below, plan_above = plan_slopes[commodity]
                 info["values_up"], info["values_down"] = self._device_energy_values(
                     d,
                     ems_schedule,
