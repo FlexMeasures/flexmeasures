@@ -190,3 +190,23 @@ def test_encode_url_query(assert_js):
            encodeUrlQuery("path?date=2025-06-16T00%3A00%3A00%2B02%3A00"), "path?date=2025-06-16T00%3A00%3A00%2B02%3A00");
         eq("other parameters survive", encodeUrlQuery("path?a=1&b=x y"), "path?a=1&b=x+y");
         """)
+
+
+def test_add_calendar_units_in_the_given_timezone(assert_js):
+    """A day later is the same time on the clock of the timezone, whichever timezone the browser is in."""
+    assert_js("""
+        import { addCalendarUnits } from "/js/daterange-utils.js";
+        const add = (start, calendar) => new Date(addCalendarUnits(Date.parse(start), calendar)).toISOString().slice(0, 16);
+        const day = {months: 0, days: 1, timezone: "Europe/Amsterdam"};
+        const month = {months: 1, days: 0, timezone: "Europe/Amsterdam"};
+        eq("a normal day", add("2026-03-28T00:00+01:00", day), "2026-03-28T23:00");
+        eq("the day the clocks go forward lasts 23 hours", add("2026-03-29T00:00+01:00", day), "2026-03-29T22:00");
+        eq("the day the clocks go back lasts 25 hours", add("2026-10-25T00:00+02:00", day), "2026-10-25T23:00");
+        eq("a week", add("2026-03-24T00:00+01:00", {...day, days: 7}), "2026-03-30T22:00");
+        eq("February", add("2026-02-01T00:00+01:00", month), "2026-02-28T23:00");
+        eq("March, in which the clocks go forward", add("2026-03-01T00:00+01:00", month), "2026-03-31T22:00");
+        eq("December", add("2026-12-01T00:00+01:00", month), "2026-12-31T23:00");
+        eq("a leap year", add("2028-01-01T00:00+01:00", {...month, months: 12}), "2028-12-31T23:00");
+        eq("from the 31st to the last day of a shorter month", add("2026-01-31T00:00+01:00", month), "2026-02-27T23:00");
+        eq("elsewhere", add("2026-03-08T00:00-05:00", {...day, timezone: "America/New_York"}), "2026-03-09T04:00");
+        """)

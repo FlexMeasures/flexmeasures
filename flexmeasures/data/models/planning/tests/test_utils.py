@@ -1,4 +1,5 @@
 import pandas as pd
+from timely_beliefs import NominalDuration
 from datetime import timedelta
 
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
@@ -65,7 +66,7 @@ def test_initialize_index_steps_by_calendar_days_across_dst():
     index = initialize_index(
         pd.Timestamp("2025-10-25", tz="Europe/Amsterdam"),
         pd.Timestamp("2025-10-29", tz="Europe/Amsterdam"),
-        timedelta(days=1),
+        NominalDuration(days=1),
     )
     assert list(index) == list(
         pd.DatetimeIndex(

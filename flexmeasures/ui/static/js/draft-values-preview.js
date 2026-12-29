@@ -12,7 +12,8 @@
  * Values are kept as slots: { start: Date, end: Date, value: number }, like draft values.
  */
 
-import { DRAFT_VALUES_RECORDED_EVENT, formatIsoDuration } from "./draft-values.js";
+import { calendarEventEdges, eventStartAfter } from "./daterange-utils.js";
+import { DRAFT_VALUES_RECORDED_EVENT, eventsDuration } from "./draft-values.js";
 import { extractApiErrorMessage } from "./ui-utils.js";
 
 // The repeat choices, as POST /sensors/<id>/data names them ("none" means saving the draft values only).
@@ -91,19 +92,31 @@ function isoInstant(ms) {
 /**
  * The draft values as one pattern, in the shape of POST /sensors/data, with null for the slots between them.
  *
- * Values are laid out in fixed steps of the resolution, as the API reads them.
- * That fails only for daily slots across a daylight saving time transition, whose day is 23 or 25 hours long.
+ * Values are laid out in steps of the resolution, as the API reads them:
+ * on the calendar of the sensor if it records per calendar day, month or year, and in fixed steps otherwise.
+ * That fails only for slots of a fixed 24 hours across a daylight saving time transition, which makes a local day 23 or 25 hours long.
  *
  * @param {Object[]} drafts - The draft values, sorted by start.
  * @param {number} resolutionMs - The sensor's event resolution, in milliseconds.
  * @param {string} unit - The unit of the values.
+ * @param {{months: number, days: number, timezone: string}|null} [calendar] - The calendar units each event lasts, if any.
  * @returns {{start: string, duration: string, values: (number|null)[], unit: string}} The pattern.
  * @throws {PreviewError} When there are no draft values, or they do not fall on one grid of fixed steps.
  */
-export function draftsToPattern(drafts, resolutionMs, unit) {
+export function draftsToPattern(drafts, resolutionMs, unit, calendar = null) {
   if (drafts.length === 0) throw new PreviewError("There are no draft values to save.");
   const t0 = drafts[0].start.getTime();
-  const steps = drafts.map((draft) => (draft.start.getTime() - t0) / resolutionMs);
+  let steps;
+  if (calendar) {
+    const starts = calendarEventEdges(t0, drafts[drafts.length - 1].end.getTime(), calendar, t0).slice(0, -1);
+    const stepOfStart = new Map(starts.map((start, i) => [start, i]));
+    steps = drafts.map((draft) => stepOfStart.get(draft.start.getTime()));
+    if (steps.includes(undefined)) {
+      throw new PreviewError("Some of these draft values do not start together with a day, month or year of the sensor. Discard them and select their time range again.");
+    }
+  } else {
+    steps = drafts.map((draft) => (draft.start.getTime() - t0) / resolutionMs);
+  }
   if (!steps.every(Number.isInteger)) {
     throw new PreviewError(
       "These draft values do not fall on one regular series of slots, as a daylight saving time transition makes one of their days longer or shorter. " +
@@ -114,7 +127,7 @@ export function draftsToPattern(drafts, resolutionMs, unit) {
   drafts.forEach((draft, k) => {
     values[steps[k]] = draft.value;
   });
-  return { start: isoInstant(t0), duration: formatIsoDuration(values.length * resolutionMs), values: values, unit: unit };
+  return { start: isoInstant(t0), duration: eventsDuration(values.length, resolutionMs, calendar), values: values, unit: unit };
 }
 
 /**
@@ -136,15 +149,16 @@ export function repeatRequestBody(pattern, repeat, until) {
  *
  * @param {{start: string, values: (number|null)[]}} series - The series, starting at an ISO 8601 time.
  * @param {number} resolutionMs - The resolution of the series, in milliseconds.
+ * @param {{months: number, days: number, timezone: string}|null} [calendar] - The calendar units each event lasts, if any.
  * @returns {Object[]} The slots, sorted by start, leaving out null values.
  */
-export function gridToPoints(series, resolutionMs) {
+export function gridToPoints(series, resolutionMs, calendar = null) {
   const t0 = Date.parse(series.start);
   const points = [];
   series.values.forEach((value, i) => {
     if (value === null || value === undefined) return;
-    const start = t0 + i * resolutionMs;
-    points.push({ start: new Date(start), end: new Date(start + resolutionMs), value: value });
+    const [start, end] = [i, i + 1].map((n) => eventStartAfter(t0, n, resolutionMs, calendar));
+    points.push({ start: new Date(start), end: new Date(end), value: value });
   });
   return points;
 }
@@ -157,11 +171,12 @@ export function gridToPoints(series, resolutionMs) {
  *
  * @param {Object[]} chunks - The dry run's `data`.
  * @param {number} resolutionMs - The sensor's event resolution, in milliseconds.
+ * @param {{months: number, days: number, timezone: string}|null} [calendar] - The calendar units each event lasts, if any.
  * @returns {Object[]} The slots, sorted by start.
  */
-export function chunksToPoints(chunks, resolutionMs) {
+export function chunksToPoints(chunks, resolutionMs, calendar = null) {
   return chunks
-    .flatMap((chunk) => gridToPoints(chunk, resolutionMs))
+    .flatMap((chunk) => gridToPoints(chunk, resolutionMs, calendar))
     .sort((a, b) => a.start - b.start);
 }
 
@@ -195,9 +210,10 @@ export function findOverlaps(newPoints, existingPoints) {
  * @param {Object[]} beliefs - The existing values of every data source, as the chart data has them: {event_start, event_value, source: {id}}.
  * @param {number|null} sourceId - The user's own data source, if they have one yet.
  * @param {number} resolutionMs - The sensor's event resolution, in milliseconds.
+ * @param {{months: number, days: number, timezone: string}|null} [calendar] - The calendar units each event lasts, if any.
  * @returns {{own: Object[], others: Object[]}} The overlapped slots, as from findOverlaps: the user's own, and one per other source and slot.
  */
-export function splitOverlapsBySource(newPoints, beliefs, sourceId, resolutionMs) {
+export function splitOverlapsBySource(newPoints, beliefs, sourceId, resolutionMs, calendar = null) {
   // One value per data source and slot (the chart data holds the most recent belief of each).
   const bySource = new Map();
   for (const belief of beliefs) {
@@ -211,7 +227,7 @@ export function splitOverlapsBySource(newPoints, beliefs, sourceId, resolutionMs
   for (const [id, values] of bySource) {
     const points = Array.from(values)
       .sort((a, b) => a[0] - b[0])
-      .map(([start, value]) => ({ start: new Date(start), end: new Date(start + resolutionMs), value: value }));
+      .map(([start, value]) => ({ start: new Date(start), end: new Date(eventStartAfter(start, 1, resolutionMs, calendar)), value: value }));
     const overlaps = findOverlaps(newPoints, points);
     if (sourceId !== null && sourceId !== undefined && id === sourceId) own = overlaps;
     else others.push(...overlaps);
@@ -226,15 +242,13 @@ export function splitOverlapsBySource(newPoints, beliefs, sourceId, resolutionMs
  * @param {Object} series - A body in the shape of posted sensor data.
  * @param {Object[]} overlaps - The existing slots it overlaps, from findOverlaps.
  * @param {number} resolutionMs - The sensor's event resolution, in milliseconds.
+ * @param {{months: number, days: number, timezone: string}|null} [calendar] - The calendar units each event lasts, if any.
  * @returns {Object} The body, with null where values already exist.
  */
-export function keepExisting(series, overlaps, resolutionMs) {
-  const values = series.values.slice();
+export function keepExisting(series, overlaps, resolutionMs, calendar = null) {
   const t0 = Date.parse(series.start);
-  for (const overlap of overlaps) {
-    const i = (overlap.start.getTime() - t0) / resolutionMs;
-    if (Number.isInteger(i) && i >= 0 && i < values.length) values[i] = null;
-  }
+  const taken = new Set(overlaps.map((overlap) => overlap.start.getTime()));
+  const values = series.values.map((value, i) => (taken.has(eventStartAfter(t0, i, resolutionMs, calendar)) ? null : value));
   return { ...series, values: values };
 }
 
@@ -479,6 +493,7 @@ export function panelStepSwitcher(panel) {
  * @param {Object} options
  * @param {number} options.sensorId - The sensor, whose hand-offs are picked up.
  * @param {number} options.resolutionMs - The sensor's event resolution, in milliseconds.
+ * @param {{months: number, days: number, timezone: string}|null} [options.calendar] - The calendar units each event lasts, if any.
  * @param {string} options.unit - The sensor's unit.
  * @param {string} options.timeZone - The sensor's timezone.
  * @param {number|null} [options.sourceId] - The user's own data source, whose earlier values new ones update, if they have one yet;
@@ -558,7 +573,7 @@ export function wirePreviewStep(root, options) {
     }
     const kept = new Set(result.overlaps.map((o) => o.start.getTime()));
     return {
-      payloads: result.chunks.map((chunk) => keepExisting(chunk, result.overlaps, opts.resolutionMs)),
+      payloads: result.chunks.map((chunk) => keepExisting(chunk, result.overlaps, opts.resolutionMs, opts.calendar)),
       points: result.points.filter((p) => !kept.has(p.start.getTime())),
       superseded: [],
       count: result.summary.toCreate - result.overlaps.length,
@@ -768,7 +783,7 @@ export function wirePreviewStep(root, options) {
       busy = true;
       render();
       try {
-        const pattern = draftsToPattern(drafts, opts.resolutionMs, opts.unit);
+        const pattern = draftsToPattern(drafts, opts.resolutionMs, opts.unit, opts.calendar);
         let report = null;
         let body = pattern;
         let chunks = [pattern];
@@ -781,14 +796,14 @@ export function wirePreviewStep(root, options) {
           chunks = answer.body.data;
           report = answer.body.report;
         }
-        const points = chunksToPoints(chunks, opts.resolutionMs);
+        const points = chunksToPoints(chunks, opts.resolutionMs, opts.calendar);
         // The values of every data source, from the chart data, which says whose each value is.
         const existingAnswer = await opts.api.fetchBeliefs(rangeOfPoints(points));
         if (thisRun !== run) return;
         if (!existingAnswer.ok) {
           return fail("The existing data could not be loaded to compare with: " + errorText(existingAnswer), true);
         }
-        const existing = splitOverlapsBySource(points, existingAnswer.body, sourceId, opts.resolutionMs);
+        const existing = splitOverlapsBySource(points, existingAnswer.body, sourceId, opts.resolutionMs, opts.calendar);
         result = {
           body: body,
           chunks: chunks,
@@ -839,7 +854,7 @@ export function wirePreviewStep(root, options) {
       const slots = handedOver.map((d) => ({ start: new Date(d.start), end: new Date(d.end), value: d.value }));
       let payload;
       try {
-        payload = draftsToPattern(slots, opts.resolutionMs, opts.unit);
+        payload = draftsToPattern(slots, opts.resolutionMs, opts.unit, opts.calendar);
       } catch (e) {
         opts.notify(e instanceof PreviewError ? e.message : "Nothing was saved: " + e.message, "error");
         return;

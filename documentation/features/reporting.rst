@@ -213,6 +213,11 @@ so a PV installation that later becomes curtailable stays in the aggregate.
 so a group's members are looked for anywhere below the site, exactly as a scheduler of that site counts them.
 A PV installation hanging directly off the site, with ``"group": {"asset": <street>}``, is part of the street's aggregate.
 
+**Members that count for a share.** A device may belong to a group for a share of its power only, such as a three-phase device on one phase of a connection (see :ref:`several_groups`).
+A report over the group then counts that share of what the device measured, so it matches the group's schedule.
+The report's data source records the shares next to the members, in ``resolved-shares``.
+That assumes the device spreads its power as configured; to know the actual load of a phase, measure that phase.
+
 **Units and resolutions.** Values are converted to the unit of the output sensor at each sensor's *own* resolution,
 before being resampled to the output's resolution.
 That order matters for a conversion between a stock and a flow: a sensor recording 1 kWh every quarter of an hour is recording 4 kW,

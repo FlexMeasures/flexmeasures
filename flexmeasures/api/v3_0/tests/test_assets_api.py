@@ -1660,6 +1660,62 @@ def test_copy_asset_drops_private_sensor_refs_in_every_shape(
     }
 
 
+@pytest.mark.parametrize("groups_copied, groups_outside", [(1, 1), (0, 2)])
+def test_copy_asset_drops_private_sensor_refs_in_lists(
+    setup_api_test_data,
+    setup_accounts,
+    setup_generic_asset_types,
+    db,
+    groups_copied,
+    groups_outside,
+):
+    """List entries that refer to private sensors outside the copy are dropped, such as when copying one device of a site whose phases are groups."""
+    prosumer_account = setup_accounts["Prosumer"]
+    asset_type = setup_generic_asset_types["battery"]
+    name = f"for sensor refs in lists ({groups_copied} copied)"
+    site, charger = (
+        GenericAsset(
+            name=f"{kind} {name}",
+            generic_asset_type_id=asset_type.id,
+            account_id=prosumer_account.id,
+        )
+        for kind in ("Site", "Charger")
+    )
+    charger.parent_asset = site
+    db.session.add_all([site, charger])
+    db.session.flush()
+    groups = [
+        Sensor(
+            name=f"group {i}",
+            generic_asset=charger if i < groups_copied else site,
+            event_resolution=timedelta(minutes=15),
+            unit="kW",
+        )
+        for i in range(groups_copied + groups_outside)
+    ]
+    db.session.add_all(groups)
+    db.session.flush()
+    charger.flex_model = {
+        "power-capacity": "11 kW",
+        "group": [{"sensor": group.id, "share": "1/2"} for group in groups],
+    }
+    charger.flex_context = {"inflexible-consumption": [{"sensor": groups[-1].id}]}
+    db.session.flush()
+
+    charger_copy = copy_asset(charger).asset
+
+    new_groups = [
+        {"sensor": sensor.id, "share": "1/2"} for sensor in charger_copy.sensors
+    ]
+    assert len(new_groups) == groups_copied
+    # Without any group left, the field is removed, as an empty list is refused.
+    assert charger_copy.flex_model == {
+        "power-capacity": "11 kW",
+        **({"group": new_groups} if new_groups else {}),
+    }
+    assert charger_copy.flex_context == {"inflexible-consumption": []}
+
+
 @pytest.mark.parametrize(
     "requesting_user", ["test_prosumer_user_2@seita.nl"], indirect=True
 )
@@ -2352,7 +2408,7 @@ def _asset_with_daily_kpi(
     sensor = Sensor(
         name=f"kpi window sensor ({days} days)",
         generic_asset=asset,
-        event_resolution=timedelta(days=1),
+        event_resolution="P1D",
         unit="MWh",
     )
     db.session.add(sensor)
@@ -2471,7 +2527,7 @@ def test_kpi_counts_an_event_once_when_two_sources_report_it(
     sensor = Sensor(
         name="kpi with two sources sensor",
         generic_asset=asset,
-        event_resolution=timedelta(days=1),
+        event_resolution="P1D",
         unit="EUR",
     )
     db.session.add(sensor)
@@ -2544,7 +2600,7 @@ def test_kpi_prefers_the_latest_source_version_over_the_most_recent_belief(
     sensor = Sensor(
         name="kpi with two source versions sensor",
         generic_asset=asset,
-        event_resolution=timedelta(days=1),
+        event_resolution="P1D",
         unit="EUR",
     )
     db.session.add(sensor)
@@ -2619,7 +2675,7 @@ def test_kpi_reports_what_the_chart_draws(
     sensor = Sensor(
         name="kpi agrees with chart sensor",
         generic_asset=asset,
-        event_resolution=timedelta(days=1),
+        event_resolution="P1D",
         unit="EUR",
     )
     db.session.add(sensor)
@@ -2715,7 +2771,7 @@ def test_kpi_counts_each_event_under_one_day_only(
     sensor = Sensor(
         name="kpi owns its events sensor",
         generic_asset=asset,
-        event_resolution=timedelta(days=1),
+        event_resolution="P1D",
         unit="EUR",
         timezone="UTC",
     )

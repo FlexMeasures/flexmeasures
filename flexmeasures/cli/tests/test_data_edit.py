@@ -335,14 +335,20 @@ def test_edit_secret_help_includes_examples(app):
 
 
 @pytest.mark.parametrize(
-    "event_starts_after, event_ends_before",
+    "event_starts_after, event_ends_before, event_resolution",
     (
-        ["", ""],
-        ["2021-03-28 15:00:00+00:00", "2021-03-28 16:00:00+00:00"],
+        ["", "", "PT30M"],
+        # An integer is a number of minutes
+        ["2021-03-28 15:00:00+00:00", "2021-03-28 16:00:00+00:00", "30"],
     ),
 )
 def test_resample_sensor_data(
-    app, db, setup_beliefs, event_starts_after: str, event_ends_before: str
+    app,
+    db,
+    setup_beliefs,
+    event_starts_after: str,
+    event_ends_before: str,
+    event_resolution: str,
 ):
     """Check resampling market data from hourly to 30 minute resolution and back."""
 
@@ -375,7 +381,7 @@ def test_resample_sensor_data(
 
     cli_input = {
         "sensor": sensor.id,
-        "event-resolution": sensor.event_resolution.seconds / 60 / 2,
+        "event-resolution": event_resolution,
     }
     runner = app.test_cli_runner()
     result = runner.invoke(
@@ -397,17 +403,17 @@ def test_resample_sensor_data(
     # Checksum
     assert beliefs_after["event_value"].sum() == 2 * beliefs_before["event_value"].sum()
 
-    assert db.session.execute(
+    assert db.session.scalars(
         select(AssetAuditLog).filter_by(
             affected_asset_id=sensor.generic_asset_id,
-            event=f"Resampled sensor data for sensor '{sensor.name}': {sensor.id} to 0:30:00 from 1:00:00",
+            event=f"Resampled sensor data for sensor '{sensor.name}': {sensor.id} to PT30M from PT1H",
             active_user_id=None,
             active_user_name=None,
         )
-    ).scalar_one_or_none()
+    ).all()
 
     # Resample back to original resolution (on behalf of the next test case)
-    cli_input["event-resolution"] = sensor.event_resolution.seconds / 60
+    cli_input["event-resolution"] = "PT1H"
     result = runner.invoke(
         resample_sensor_data, to_flags(cli_input) + ["--skip-integrity-check"]
     )

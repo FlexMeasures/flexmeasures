@@ -9,8 +9,9 @@ from flask import current_app
 from sqlalchemy import delete
 from werkzeug.exceptions import Forbidden, Unauthorized
 
-from isodate import duration_isoformat
-from timely_beliefs import BeliefsDataFrame
+from isodate import duration_isoformat as isodate_duration_isoformat
+from timely_beliefs import BeliefsDataFrame, NominalDuration
+from timely_beliefs.utils import add_resolution
 import pandas as pd
 
 from humanize.time import precisedelta
@@ -35,10 +36,11 @@ from flexmeasures.data.models.planning.devices import INFLEXIBLE_DEVICE_KEYS
 from flexmeasures.data.schemas.generic_assets import SensorsToShowSchema
 from flexmeasures.data.schemas.reporting import StatusSchema
 from flexmeasures.data.schemas.sensors import (
-    sensor_reference_keys,
+    flex_config_sensor_reference_keys,
     unset_sensor_reference_paths,
 )
-from flexmeasures.utils.time_utils import server_now
+from flexmeasures.data.queries.utils import event_end
+from flexmeasures.utils.time_utils import duration_isoformat, server_now, typical_length
 from flexmeasures.data.services.utils import failed_job_reason
 
 # Source types from which we expect data about future events.
@@ -48,11 +50,11 @@ _REMOVE = object()
 
 
 def _is_reference_to(value: Any, sensor_id: int) -> bool:
-    """Whether a value is a sensor reference to the given sensor, possibly with source filters, a default or bounds."""
+    """Whether a value is a sensor reference to the given sensor, possibly with source filters, a default, bounds or a share (in a group)."""
     return (
         isinstance(value, dict)
         and value.get("sensor") == sensor_id
-        and set(value.keys()) <= sensor_reference_keys()
+        and set(value.keys()) <= flex_config_sensor_reference_keys()
     )
 
 
@@ -108,7 +110,8 @@ def _prune_flex_config_sensor_refs(
 
             new_v, was_changed = _prune_flex_config_sensor_refs(v, sensor_id)
             changed = changed or was_changed
-            if new_v is _REMOVE:
+            if new_v is _REMOVE or (k == "group" and was_changed and new_v == []):
+                # a device that is left without groups has no `group` field
                 changed = True
                 continue
             pruned_dict[k] = new_v
@@ -718,7 +721,8 @@ def get_missing_members(
     ]
     margin = max(
         [sensor.event_resolution]
-        + [member.event_resolution for member in members if member is not None]
+        + [member.event_resolution for member in members if member is not None],
+        key=typical_length,
     )
     settled = now - max_staleness - margin
     belief_search["event_ends_before"] = min(
@@ -737,7 +741,9 @@ def get_missing_members(
     event_start = latest.index.get_level_values("event_start")[-1]
     belief_search.update(
         event_starts_after=event_start,
-        event_ends_before=event_start + sensor.event_resolution,
+        event_ends_before=add_resolution(
+            event_start, sensor.event_resolution, sensor.timezone
+        ),
         one_deterministic_belief_per_event=True,
     )
     bdf = TimedBelief.search(sensors=sensor, source=sources, **belief_search)
@@ -769,7 +775,11 @@ def get_status_specs(sensor: Sensor) -> dict:
     else:
         # Default to status specs indicating staleness after knowledge time + 2 sensor resolutions
         status_specs["staleness_search"] = {}
-        status_specs["max_staleness"] = duration_isoformat(sensor.event_resolution * 2)
+        max_staleness = 2 * typical_length(sensor.event_resolution)
+        if isinstance(sensor.event_resolution, NominalDuration):
+            # How old data may be is an amount of time, for which the average length of a month will do, rounded up to whole days
+            max_staleness = pd.Timedelta(max_staleness).ceil("D").to_pytimedelta()
+        status_specs["max_staleness"] = duration_isoformat(max_staleness)
     return status_specs
 
 
@@ -1014,7 +1024,7 @@ def serialize_sensor_status_data(
         sensor_status["name"] = sensor.name
         sensor_status["resolution"] = duration_isoformat(sensor.event_resolution)
         sensor_status["staleness"] = (
-            duration_isoformat(sensor_status["staleness"])
+            isodate_duration_isoformat(sensor_status["staleness"])
             if sensor_status["staleness"] is not None
             else None
         )
@@ -1287,9 +1297,7 @@ def _get_sensor_stats(
             sa.func.min(TimedBelief.event_start).label("min_event_start"),
             sa.func.max(TimedBelief.event_start).label("max_event_start"),
             sa.func.max(
-                TimedBelief.event_start
-                + sensor.event_resolution
-                - TimedBelief.belief_horizon
+                event_end(TimedBelief.event_start, sensor) - TimedBelief.belief_horizon
             ).label("max_belief_time"),
             filtered_agg(sa.func.min).label("min_event_value"),
             filtered_agg(sa.func.max).label("max_event_value"),
@@ -1328,7 +1336,13 @@ def _get_sensor_stats(
     ) -> dict:
         return {
             "First event start": to_local_iso(min_event_start),
-            "Last event end": to_local_iso(max_event_start + sensor.event_resolution),
+            "Last event end": to_local_iso(
+                add_resolution(
+                    pd.Timestamp(max_event_start),
+                    sensor.event_resolution,
+                    sensor.timezone,
+                )
+            ),
             "Last recorded": to_local_iso(max_belief_time),
             "Min value": min_value,
             "Max value": max_value,
@@ -1449,8 +1463,8 @@ def get_sensor_stats(
     return result
 
 
-def sensor_contains_data(sensor: Sensor, lock: bool = True) -> bool:
-    """Return whether a sensor holds beliefs or annotations."""
+def sensor_contains_beliefs(sensor: Sensor, lock: bool = True) -> bool:
+    """Return whether a sensor holds beliefs, regardless of its annotations."""
     if lock:
         db.session.scalar(
             sa.select(Sensor.id).where(Sensor.id == sensor.id).with_for_update()
@@ -1462,6 +1476,24 @@ def sensor_contains_data(sensor: Sensor, lock: bool = True) -> bool:
             .where(TimedBelief.sensor_id == sensor.id)
             .limit(1)
         )
+    )
+
+
+def timezone_is_fixed(sensor: Sensor, lock: bool = True) -> bool:
+    """Return whether the timezone of a sensor can no longer be changed.
+
+    That is the case once it holds data per calendar day, month or year.
+    Such data starts at midnight in the current timezone, and would not be found when looking for days in another timezone.
+    """
+    return isinstance(
+        sensor.event_resolution, NominalDuration
+    ) and sensor_contains_beliefs(sensor, lock=lock)
+
+
+def sensor_contains_data(sensor: Sensor, lock: bool = True) -> bool:
+    """Return whether a sensor holds beliefs or annotations."""
+    return bool(
+        sensor_contains_beliefs(sensor, lock=lock)
         or db.session.scalar(
             sa.select(sa.literal(True))
             .select_from(SensorAnnotationRelationship)
