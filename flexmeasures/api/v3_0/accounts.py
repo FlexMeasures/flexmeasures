@@ -21,7 +21,6 @@ from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.services.accounts import (
     create_account,
     get_accounts,
-    
 )
 from flexmeasures.api.common.responses import unprocessable_entity
 from flexmeasures.api.common.utils.api_utils import refuse_annotation_end_change
@@ -571,6 +570,7 @@ class AccountAPI(FlaskView):
             - Accounts
         """
         from flask import request
+        
         return audit_log_response(account, request.args), 200
             
     @route("/<id>/annotations", methods=["POST"])
