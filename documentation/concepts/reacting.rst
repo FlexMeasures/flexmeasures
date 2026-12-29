@@ -399,6 +399,12 @@ If the charger takes 1 kW more, the battery may charge up to 5.25 kW more.
     a battery that discharges 3 kW more makes 1 kW of room on each phase, not 3 kW.
     So use shares together with ``react`` only with a client that applies them.
 
+    The `FlexMeasures client <https://github.com/FlexMeasures/flexmeasures-client>`_ applies them from v0.12.0.
+    It names its version in the ``FlexMeasures-Client-Version`` header of each request, so FlexMeasures recognises older versions:
+    a device with a ``share`` in its groups (its own, or that of another member) then gets a flat curve at its plan, without its groups, and the server logs a warning.
+    The device follows its schedule, and the devices without shares in their groups still react.
+    A request without that header is served the shares, so a client of your own has to apply them.
+
 A reacting device in several groups takes groups with a ``power-capacity`` only; breach-priced limits are refused (see :ref:`several_groups`).
 
 
