@@ -515,10 +515,44 @@ def _resolve_group_asset_id(
     return _REMOVED
 
 
+def _is_group_sensor_kept(
+    group, sensor_id_map: dict[int, int], asset_id_map: dict[int, int]
+) -> bool:
+    """Whether a group is given by a sensor that was not copied, on an asset that groups may still refer to after the copy."""
+    sensor_id = _as_id(group.get("sensor")) if isinstance(group, dict) else None
+    if sensor_id is None or sensor_id in sensor_id_map:
+        return False
+    sensor = db.session.get(Sensor, sensor_id)
+    if sensor is None:
+        return False
+    asset_id = sensor.generic_asset_id
+    return asset_id_map.get(asset_id) == asset_id
+
+
+def _get_kept_group_asset_ids(
+    parent_asset_id: int | None, account_id: int | None
+) -> dict[int, int]:
+    """Map each asset that groups in a copy placed under the given parent may keep referring to, to itself.
+
+    These are the assets of the site that the copy becomes part of, in the account of the copy.
+    A copied device then stays within the limits of the groups it shares with the original, such as a feeder.
+    """
+    if parent_asset_id is None:
+        return {}
+    site = db.session.get(GenericAsset, parent_asset_id).find_site_asset()
+    return {
+        asset.id: asset.id
+        for asset in [site, *site.offspring]
+        if asset.account_id == account_id
+    }
+
+
 def _replace_group_refs(
     group, sensor_id_map: dict[int, int], asset_id_map: dict[int, int]
 ):
     """Replace the references in a ``group`` field: one group, or a list of them, each given by asset or by sensor.
+
+    Groups that were not copied are kept if *asset_id_map* maps their asset to itself (see :func:`_get_kept_group_asset_ids`).
 
     Returns :data:`_REMOVED` if no group is left, as an empty list of groups is refused.
     """
@@ -527,6 +561,8 @@ def _replace_group_refs(
         return [g for g in groups if g is not _REMOVED] or _REMOVED
     asset_id = _as_id(group.get("asset")) if isinstance(group, dict) else None
     if asset_id is None:
+        if _is_group_sensor_kept(group, sensor_id_map, asset_id_map):
+            return group
         return _replace_refs(group, sensor_id_map, asset_id_map)
     resolved = _resolve_group_asset_id(asset_id, asset_id_map)
     return _REMOVED if resolved is _REMOVED else {**group, "asset": resolved}
@@ -651,7 +687,8 @@ def _update_refs_in_subtree(
     Sensor references that were copied are replaced with their new IDs.
     References to public (account_id = None) sensors are kept unchanged.
     References to private external sensors are removed.
-    The same goes for the assets that groups are given by.
+    The same goes for the assets that groups are given by,
+    except that groups in the site that the copy becomes part of are kept, whether given by asset or by sensor.
     """
     if asset.flex_context:
         result = _replace_refs(
@@ -913,7 +950,14 @@ def copy_asset(
             add_copy_suffix=True,
         )
         # Always remap: references to private sensors outside the copied subtree are dropped, also without copied sensors
-        _update_refs_in_subtree(copied_root, sensor_id_map, asset_id_map)
+        _update_refs_in_subtree(
+            copied_root,
+            sensor_id_map,
+            {
+                **_get_kept_group_asset_ids(target_parent_asset_id, target_account_id),
+                **asset_id_map,
+            },
+        )
         _check_copied_flex_config_references(
             copied_root, target_account_id, set(sensor_id_map.values())
         )

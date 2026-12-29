@@ -1704,7 +1704,8 @@ def test_copy_asset_drops_private_sensor_refs_in_lists(
     charger.flex_context = {"inflexible-consumption": [{"sensor": groups[-1].id}]}
     db.session.flush()
 
-    charger_copy = copy_asset(charger).asset
+    # Copied out of its site: within the site, the charger would keep its groups.
+    charger_copy = copy_asset(charger, account=prosumer_account).asset
 
     new_groups = [
         {"sensor": sensor.id, "share": "1/2"} for sensor in charger_copy.sensors
@@ -1839,7 +1840,7 @@ def test_copy_site_with_groups_by_asset(site_with_groups_by_asset, db):
 def test_copy_device_drops_private_groups_by_asset(
     site_with_groups_by_asset, db, public_feeder
 ):
-    """A device copied without its site leaves the groups on private assets, and keeps those on public ones."""
+    """A device copied out of its site leaves the groups on private assets, and keeps those on public ones."""
     site = site_with_groups_by_asset
     originals = {asset.name: asset for asset in site.child_assets}
     if public_feeder:
@@ -1861,8 +1862,8 @@ def test_copy_device_drops_private_groups_by_asset(
     charger.flex_context = {"commitments": commitments}
     db.session.flush()
 
-    charger_copy = copy_asset(charger).asset
-    battery_copy = copy_asset(originals["battery"]).asset
+    charger_copy = copy_asset(charger, account=site.owner).asset
+    battery_copy = copy_asset(originals["battery"], account=site.owner).asset
 
     assert battery_copy.flex_model == {"power-capacity": "10 kW"}
     if public_feeder:
@@ -1875,6 +1876,50 @@ def test_copy_device_drops_private_groups_by_asset(
     assert charger_copy.flex_context == {
         "commitments": commitments[2:] if public_feeder else []
     }
+
+
+@pytest.mark.parametrize("by_sensor", [False, True])
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user_2@seita.nl"], indirect=True
+)
+def test_copy_in_site_keeps_groups(
+    client, site_with_groups_by_asset, requesting_user, db, by_sensor
+):
+    """A device copied within its site stays in its groups, so that their limits hold for the copy, too."""
+    site = site_with_groups_by_asset
+    originals = {asset.name: asset for asset in site.child_assets}
+    battery, feeder = originals["battery"], originals["feeder 1"]
+    if by_sensor:
+        feeder_power = Sensor(
+            name="power",
+            generic_asset=feeder,
+            event_resolution=timedelta(hours=1),
+            unit="kW",
+        )
+        db.session.add(feeder_power)
+        db.session.flush()
+        group = {"sensor": feeder_power.id}
+    else:
+        group = {"asset": feeder.id}
+    # Only the group is kept: other references to the original's sensors are still dropped.
+    battery.flex_model = {
+        "power-capacity": "10 kW",
+        "group": group,
+        "consumption": {"sensor": battery.sensors[0].id},
+        "soc-minima": {"sensor": originals["charger"].sensors[0].id},
+    }
+    db.session.flush()
+
+    for query, parent in (({}, site), ({"parent": feeder.id}, feeder)):
+        response = client.post(url_for("AssetAPI:copy_assets", id=battery.id, **query))
+        assert response.status_code == 201, response.json
+        battery_copy = db.session.get(GenericAsset, response.json["asset"])
+        assert battery_copy.parent_asset_id == parent.id
+        assert battery_copy.flex_model == {
+            "power-capacity": "10 kW",
+            "group": group,
+            "consumption": {"sensor": battery_copy.sensors[0].id},
+        }
 
 
 @pytest.mark.parametrize(
