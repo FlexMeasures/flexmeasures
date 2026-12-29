@@ -19,6 +19,7 @@ import pytest
 from flask import url_for
 from flask_security import SQLAlchemySessionUserDatastore, hash_password
 from sqlalchemy import select
+from timely_beliefs import NominalDuration
 
 from flexmeasures.auth.policy import ACCOUNT_DATA_INTEGRATOR_ROLE, ACCOUNT_READER_ROLE
 from flexmeasures.data.models.data_sources import DataSource
@@ -654,3 +655,34 @@ def test_new_sensor_form_suggests_a_timezone(
     assert f'value="{asset_timezone or "America/New_York"}"' in field
     assert '<option value="Europe/Amsterdam">' in page
     assert "timezone: timezone," in page
+    assert "start at midnight in this timezone" in page
+    assert "keep their moments in time" not in page, "a new sensor has no data yet"
+
+
+@pytest.mark.parametrize(
+    "resolution, records_per_calendar_period",
+    [
+        (timedelta(minutes=15), False),
+        (timedelta(hours=24), False),
+        (NominalDuration(days=1), True),
+        (NominalDuration(months=1), True),
+    ],
+)
+def test_sensor_page_explains_the_timezone(
+    db, client, setup_assets, as_admin, resolution, records_per_calendar_period
+):
+    """The timezone field says where days start, and warns about existing data if the sensor records per day, month or year."""
+    sensor = Sensor(
+        name=f"sensor recording per {resolution}",
+        generic_asset=setup_assets["wind-asset-1"],
+        event_resolution=resolution,
+        unit="MW",
+        timezone="Europe/Amsterdam",
+    )
+    db.session.add(sensor)
+    db.session.flush()
+
+    page = client.get(url_for("SensorUI:get", id=sensor.id)).text
+
+    assert "start at midnight in this timezone" in page
+    assert ("keep their moments in time" in page) == records_per_calendar_period

@@ -508,7 +508,7 @@ def new_user(
 @click.option(
     "--timezone",
     required=True,
-    help="Timezone as string, e.g. 'UTC' or 'Europe/Amsterdam'",
+    help="Timezone as string, e.g. 'UTC' or 'Europe/Amsterdam'. Days, months and years start at midnight in this timezone, also when data is resampled to them.",
 )
 @click.option(
     "--asset",

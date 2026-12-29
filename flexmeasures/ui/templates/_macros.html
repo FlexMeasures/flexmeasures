@@ -1,3 +1,13 @@
+{% macro sensor_timezone_help(records_per_calendar_period=False) %}
+  {# Shown below the timezone field of a new sensor and of an existing one. #}
+  Days, months and years start at midnight in this timezone, for example when hourly data is shown per day.
+  So choose the timezone of the place or market that the data is about.
+  {% if records_per_calendar_period %}
+  <span class="d-block mt-1"><strong>This sensor records whole days, months or years.</strong>
+  If you change its timezone, the values it already has keep their moments in time, so they may no longer start at midnight.</span>
+  {% endif %}
+{% endmacro %}
+
 {% macro show_tree(assets, current_asset_id) %}
   <div class="container pb-4" style="position: relative;">
     {# touch-action: none keeps the browser from scrolling/zooming the page

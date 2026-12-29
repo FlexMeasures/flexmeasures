@@ -1,6 +1,7 @@
 {% extends "base.html" %} {% set active_page = "assets" %} {% block title %} New
 sensor {% endblock %} {% block divs %}
 
+{% from "_macros.html" import sensor_timezone_help %}
 <div class="container-fluid">
 
   <h3>Creating a new sensor on asset <a href="/assets/{{asset.id}}">{{asset.name}}</a></h3>
@@ -46,14 +47,10 @@ sensor {% endblock %} {% block divs %}
       </div>
     </div>
     <div class="mb-3">
-      <label for="timezone" class="form-label">Timezone
-
-        <i class="fa fa-info-circle ps-2" data-bs-toggle="tooltip" data-bs-placement="bottom"
-          title="The timezone in which the sensor's data is shown, such as Europe/Amsterdam. Days, months and years start at midnight in this timezone, for a sensor with a resolution such as P1D or P1M."
-          style="font-size: 16px"></i>
-      </label>
+      <label for="timezone" class="form-label">Timezone</label>
       <input type="text" class="form-control" id="timezone" name="timezone" list="sensorTimezones"
-        value="{{ default_timezone }}" placeholder="E.g. Europe/Amsterdam" required />
+        value="{{ default_timezone }}" placeholder="E.g. Europe/Amsterdam" aria-describedby="timezoneHelp" required />
+      <div class="form-text" id="timezoneHelp">{{ sensor_timezone_help() }}</div>
       <datalist id="sensorTimezones">
         {% for timezone in available_timezones %}
         <option value="{{ timezone }}"></option>

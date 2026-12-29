@@ -250,7 +250,7 @@ class SensorSchemaMixin(Schema):
     timezone = ma.auto_field(
         validate=timezone_validator,
         metadata=dict(
-            description="The sensor's [<abbr title='Internet Assigned Numbers Authority'>IANA</abbr> timezone](https://en.wikipedia.org/wiki/Tz_database). When getting sensor data out of the platform, you'll notice that the timezone offsets of datetimes correspond to this timezone, and includes offset changes due to <abbr title='Daylight Saving Time'>DST</abbr> transitions.",
+            description="The sensor's [<abbr title='Internet Assigned Numbers Authority'>IANA</abbr> timezone](https://en.wikipedia.org/wiki/Tz_database). When getting sensor data out of the platform, you'll notice that the timezone offsets of datetimes correspond to this timezone, and includes offset changes due to <abbr title='Daylight Saving Time'>DST</abbr> transitions. Days, months and years start at midnight in this timezone, also when data is resampled to them. Changing the timezone of a sensor with a resolution of `P1D` (or in months or years) leaves its recorded data at the same moments in time, which may then no longer be midnight.",
             example="Europe/Amsterdam",
             enum=pytz.common_timezones,
         ),

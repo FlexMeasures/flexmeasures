@@ -5,6 +5,7 @@ from flask_classful import FlaskView, route
 from flask_security import current_user, login_required
 from sqlalchemy import select
 from markupsafe import Markup
+from timely_beliefs import NominalDuration
 from werkzeug.exceptions import Forbidden, NotFound
 from webargs.flaskparser import use_kwargs
 
@@ -186,6 +187,9 @@ class SensorUI(FlaskView):
             chart_types=chart_types,
             chart_type=initial_chart_type(chart_types),
             user_can_update_sensor=user_can_update(sensor),
+            records_per_calendar_period=isinstance(
+                sensor.event_resolution, NominalDuration
+            ),
             user_can_delete_sensor=user_can_delete(sensor),
             user_can_delete_sensor_data=user_can_access(sensor, "delete-data"),
             user_can_create_children_sensor=can_create_children,
