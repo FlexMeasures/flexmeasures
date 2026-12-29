@@ -15,7 +15,10 @@ from werkzeug.exceptions import Forbidden
 
 from flexmeasures.data import db
 from flexmeasures.data.models.data_sources import DataGenerator
-from flexmeasures.data.services.automations import record_outcome_on_automation_run
+from flexmeasures.data.services.automations import (
+    record_outcome_on_automation_run,
+    _via,
+)
 from flexmeasures.utils.job_utils import KNOWN_JOB_QUEUES, job_result_ttl
 
 
@@ -180,8 +183,11 @@ class AutomationHandler:
                 }
             }
             # As for the built-in types, the source belongs to the organisation whose asset the automation hangs off.
+            # On a public asset, it goes by the sensors written to, and then by the organisation the plugin says provides the data.
             generator._data_source = get_or_create_source(
-                **source_info, account=asset.owner
+                **source_info,
+                account=asset.owner
+                or generator.derive_source_account(sensors["output_sensors"]),
             )
         return PreparedAutomation(
             generator=generator.data_source,
@@ -231,7 +237,7 @@ class AutomationHandler:
         db.session.flush()
         AssetAuditLog.add_record(
             asset,
-            f"Created automation '{automation.name}' ({automation.id}) via {kwargs.get('origin', 'API')}.",
+            f"Created automation '{automation.name}' ({automation.id}) via {_via(kwargs.get('origin', 'API'))}.",
         )
         return automation, prepared.warnings
 

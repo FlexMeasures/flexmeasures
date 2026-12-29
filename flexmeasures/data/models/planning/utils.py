@@ -636,38 +636,44 @@ def solver_output_kept_off_our_log_handlers(solver) -> Iterator[None]:
 
 
 def evaluate_curve(
-    curve: list[list[float]], deviation: float, plan: float | None = None
+    curve: list[list[float]],
+    deviation: float,
+    plan: float | None = None,
+    tolerance: float = 1e-9,
 ) -> float:
     """The setpoint a reaction curve gives for a deviation, as a client evaluates it (see :ref:`reaction_rules`).
 
     The curve is a list of ``[deviation, setpoint]`` pairs with ascending deviations.
     The setpoint is linear between two points and flat beyond the first and last point;
     a repeated deviation is a jump, and right at a jump the setpoint on the side of zero deviation applies.
+    A deviation within ``tolerance`` of a jump counts as right at it, so that a rounding error does not decide the side.
     A jump at exactly zero deviation has no such side: there, the setpoint nearest the plan applies, so the device keeps to its plan.
     Without a plan, it is the first of the jump's points, as the scheduler stores its consumption-positive curves.
 
     :param curve:      The curve's points.
     :param deviation:  The deviation from the reference.
     :param plan:       The device's scheduled value, in the curve's unit and sign convention; needed only for a jump at exactly zero deviation.
+    :param tolerance:  The largest difference in deviation still taken as the same deviation, at a jump.
     :returns:          The setpoint.
     """
     deviations = [point[0] for point in curve]
     setpoints = [point[1] for point in curve]
-    if deviation < deviations[0]:
-        return setpoints[0]
-    if deviation > deviations[-1]:
-        return setpoints[-1]
-    # The points at exactly this deviation: one, or two or more at a jump.
-    at = [i for i, d in enumerate(deviations) if d == deviation]
-    if at:
-        if deviation == 0 and plan is not None:
+    # Two or more points at this deviation are a jump.
+    # A device earlier in the chain may move just enough to keep the deviation right there, so a rounding error must not decide the side.
+    at = [i for i, d in enumerate(deviations) if abs(d - deviation) <= tolerance]
+    if len(at) > 1:
+        if abs(deviation) <= tolerance and plan is not None:
             # A jump at exactly zero deviation: the point nearest the plan.
             return min((setpoints[i] for i in at), key=lambda s: abs(s - plan))
-        # At a jump, the point nearer zero deviation: the last one coming from below zero, the first one coming from above.
-        return setpoints[at[-1]] if deviation < 0 else setpoints[at[0]]
+        # The point nearer zero deviation: the last one coming from below zero, the first one coming from above.
+        return setpoints[at[-1]] if deviation < -tolerance else setpoints[at[0]]
+    if deviation <= deviations[0]:
+        return setpoints[0]
+    if deviation >= deviations[-1]:
+        return setpoints[-1]
     for i in range(len(deviations) - 1):
         d0, d1 = deviations[i], deviations[i + 1]
-        if d0 < deviation < d1:
+        if d0 <= deviation < d1:
             return setpoints[i] + (setpoints[i + 1] - setpoints[i]) * (
                 deviation - d0
             ) / (d1 - d0)

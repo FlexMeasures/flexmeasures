@@ -36,6 +36,7 @@ from flexmeasures.data.models.planning import (
 )
 from flexmeasures.data.models.planning.exceptions import SolverTimeLimitException
 from flexmeasures.data.models.planning.scheduling_problem import (
+    PowerBand,
     aggregate_commodity_costs,
     aggregate_subcommitment_costs,
     header_price,
@@ -124,6 +125,7 @@ class HighspyModel:
     - ``d`` and ``j``: the device and datetime index ranges
     - ``ems_power``, ``device_power_up``, ``device_power_down``, ``device_power_sign``:
       indexed variable views supporting ``var[d, j].value`` and ``var.extract_values()``
+    - ``device_band``: which of its power bands each banded device runs in (``device_band[d, b, j].value`` is 1 for the band it runs in)
     - ``sd`` and ``stock_delta_slack``: the devices with a stock delta slack, and the slack itself (an indexed variable view, too)
     """
 
@@ -137,6 +139,7 @@ class HighspyModel:
         self.device_power_up = _IndexedVarView({})
         self.device_power_down = _IndexedVarView({})
         self.device_power_sign = _IndexedVarView({})
+        self.device_band = _IndexedVarView({})
         self.sd: list = []
         self.stock_delta_slack = _IndexedVarView({})
 
@@ -217,7 +220,9 @@ def device_scheduler_highspy(  # noqa C901
     initial_stock: float | list[float] = 0,
     stock_groups: dict[int, list[int]] | None = None,
     ems_constraint_groups: list[list[int]] | None = None,
-    device_power_bands: list[list[tuple[float, float]] | None] | None = None,
+    device_power_bands: (
+        list[list[PowerBand | tuple[float, float]] | None] | None
+    ) = None,
     coupling_groups: dict[str, list[tuple[int, float]]] | None = None,
     balance_groups: dict[str, list[int]] | None = None,
 ) -> tuple[list[pd.Series], float, HighspySolverResults, HighspyModel]:
@@ -272,6 +277,7 @@ def device_scheduler_highspy(  # noqa C901
     # Only the commitment-sign constraints of a non-convex cost curve use Mc, so it is not derived otherwise.
     Mc = None if convex_cost_curve else problem.Mc
     band_lookup = problem.band_lookup
+    converting_bands = problem.converting_bands
     coupling_device_specs = problem.coupling_device_specs
     balance_group_specs = problem.balance_group_specs
     stock_delta_slack_specs = problem.stock_delta_slack_specs
@@ -337,6 +343,19 @@ def device_scheduler_highspy(  # noqa C901
         slack_col[d] = col_slack + i * T
     ncol += len(slack_devices) * T
 
+    # band_power_up[d, b, j] and band_power_down[d, b, j]: power per band and direction,
+    # only for devices whose bands convert at their own efficiency, and only for the direction(s) a band can flow in.
+    band_up_col = {}  # (d, b) -> first column of its T upwards power variables
+    band_down_col = {}  # (d, b) -> first column of its T downwards power variables
+    for d in sorted(converting_bands):
+        for b, band in enumerate(converting_bands[d]):
+            if band.max > 0:
+                band_up_col[(d, b)] = ncol
+                ncol += T
+            if band.min < 0:
+                band_down_col[(d, b)] = ncol
+                ncol += T
+
     lower = np.full(ncol, -infinity)
     upper = np.full(ncol, infinity)
     cost = np.zeros(ncol)
@@ -365,6 +384,10 @@ def device_scheduler_highspy(  # noqa C901
         lower[slack_col[d] : slack_col[d] + T] = spec.lower
         upper[slack_col[d] : slack_col[d] + T] = spec.upper
         cost[slack_col[d] : slack_col[d] + T] = spec.cost
+    for first_col in band_up_col.values():
+        lower[first_col : first_col + T] = 0
+    for first_col in band_down_col.values():
+        upper[first_col : first_col + T] = 0
 
     # Per-subcommitment data: prices (objective), quantities and bounds.
     # Prices are constant down a commitment, so they come from the headers read once by prepare_scheduling_problem,
@@ -383,6 +406,21 @@ def device_scheduler_highspy(  # noqa C901
     rows = _RowBuilder()
     k = np.arange(nd)
 
+    def _flow_terms(dev: int, b: np.ndarray) -> list[tuple[int, np.ndarray]]:
+        """The first column of each power variable that moves device ``dev``'s stock, with its coefficients in the stock balance row."""
+        if dev not in converting_bands:
+            return [
+                (col_down + dev * T, -b / down_eff[dev]),
+                (col_up + dev * T, -b * up_eff[dev]),
+            ]
+        terms = []
+        for i, band in enumerate(converting_bands[dev]):
+            if (dev, i) in band_down_col:
+                terms.append((band_down_col[(dev, i)], -b / band.down_efficiency))
+            if (dev, i) in band_up_col:
+                terms.append((band_up_col[(dev, i)], -b * band.up_efficiency))
+        return terms
+
     # group_stock_balance: group_stock[g, j] = a[j] * previous + b[j] * change[j]
     # As a row: stock[g,j] - a_j * stock[g,j-1]
     #           - b_j * sum_dev(down/down_eff + up*up_eff) = b_j * sum_dev(delta)
@@ -399,8 +437,9 @@ def device_scheduler_highspy(  # noqa C901
         idx0 = [col_stock + gi * T]
         val0 = [1.0]
         for dev in devs:
-            idx0 += [col_down + dev * T, col_up + dev * T]
-            val0 += [-b[0] / down_eff[dev, 0], -b[0] * up_eff[dev, 0]]
+            for first_col, coefficients in _flow_terms(dev, b):
+                idx0.append(first_col)
+                val0.append(coefficients[0])
             if dev in slack_col:
                 idx0.append(slack_col[dev])
                 val0.append(-b[0])
@@ -413,8 +452,9 @@ def device_scheduler_highspy(  # noqa C901
             idx_cols = [col_stock + gi * T + js, col_stock + gi * T + js - 1]
             val_cols = [np.ones(T - 1), -a[js]]
             for dev in devs:
-                idx_cols += [col_down + dev * T + js, col_up + dev * T + js]
-                val_cols += [-b[js] / down_eff[dev, js], -b[js] * up_eff[dev, js]]
+                for first_col, coefficients in _flow_terms(dev, b):
+                    idx_cols.append(first_col + js)
+                    val_cols.append(coefficients[js])
                 if dev in slack_col:
                     idx_cols.append(slack_col[dev] + js)
                     val_cols.append(-b[js])
@@ -600,6 +640,9 @@ def device_scheduler_highspy(  # noqa C901
             np.column_stack(band_cols),
             np.ones((T, len(bands))),
         )
+        if d in converting_bands:
+            # The bounds per band, below, imply the ones on the device's power.
+            continue
         # device_band_power_lower: down + up - sum_b band * band_min >= 0
         rows.add_uniform_rows(
             np.zeros(T),
@@ -618,6 +661,48 @@ def device_scheduler_highspy(  # noqa C901
                 [1.0, 1.0] + [-float(bands[b][1]) for b in range(len(bands))], (T, 1)
             ),
         )
+
+    # Power per band: zero unless the device runs in the band, and then within the band.
+    # A band through zero needs no lower limit on either direction;
+    # the device's sign constraints keep it from flowing in both directions at once.
+    js = np.arange(T)
+    for first_cols, is_up in ((band_up_col, True), (band_down_col, False)):
+        for (d, b), first_col in first_cols.items():
+            band = converting_bands[d][b]
+            idx = np.column_stack([first_col + js, band_col[(d, b)] + js])
+            # band_power_up_lower and band_power_down_lower: band power - band * band_min >= 0
+            if band.min > 0 or not is_up:
+                rows.add_uniform_rows(
+                    np.zeros(T),
+                    np.full(T, infinity),
+                    idx,
+                    np.tile([1.0, -float(band.min)], (T, 1)),
+                )
+            # band_power_up_upper and band_power_down_upper: band power - band * band_max <= 0
+            if band.max < 0 or is_up:
+                rows.add_uniform_rows(
+                    np.full(T, -infinity),
+                    np.zeros(T),
+                    idx,
+                    np.tile([1.0, -float(band.max)], (T, 1)),
+                )
+    # band_power_up_sum and band_power_down_sum: the device's power is that of the band it runs in
+    for d in sorted(converting_bands):
+        for col_device, first_cols in (
+            (col_up, band_up_col),
+            (col_down, band_down_col),
+        ):
+            own_cols = [
+                first_cols[(d, b)] + js
+                for b in range(len(converting_bands[d]))
+                if (d, b) in first_cols
+            ]
+            rows.add_uniform_rows(
+                np.zeros(T),
+                np.zeros(T),
+                np.column_stack([col_device + d * T + js] + own_cols),
+                np.tile([1.0] + [-1.0] * len(own_cols), (T, 1)),
+            )
 
     # flow_coupling_constraints: pin every coupled device's flow to the group's
     # common normalised flow, scaled by its coefficient:
@@ -798,6 +883,13 @@ def device_scheduler_highspy(  # noqa C901
     )
     model.device_power_sign = _IndexedVarView(
         {(d, j): float(sign_values[d, j]) for d in range(D) for j in range(T)}
+    )
+    model.device_band = _IndexedVarView(
+        {
+            (d, b, j): value
+            for (d, b), first_col in band_col.items()
+            for j, value in enumerate(col_value[first_col : first_col + T].tolist())
+        }
     )
     model.sd = slack_devices
     model.stock_delta_slack = _IndexedVarView(

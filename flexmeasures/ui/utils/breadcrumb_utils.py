@@ -68,6 +68,11 @@ def get_breadcrumb_info(
                     "name": "Automations",
                     "type": "Asset",
                 },
+                {
+                    "url": url_for("AssetCrudUI:connectors", id=entity.id),
+                    "name": "Connectors",
+                    "type": "Asset",
+                },
             ]
 
         except Exception as e:

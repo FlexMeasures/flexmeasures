@@ -51,7 +51,7 @@ from flexmeasures.data.schemas.utils import (
     convert_to_quantity,
 )
 from flexmeasures.data.services.data_sources import get_or_create_source
-from flexmeasures.utils.time_utils import get_timezone
+from flexmeasures.utils.time_utils import floor_to_resolution, get_timezone
 from flexmeasures.utils.bound_utils import (
     apply_bounds_to_values,
     bound_validation_errors,
@@ -1189,8 +1189,8 @@ def describe_file_error(error: Exception) -> str:
 def floor_bdf_event_starts(
     bdf: tb.BeliefsDataFrame, event_resolution: timedelta
 ) -> tb.BeliefsDataFrame:
-    floored_event_starts = bdf.index.get_level_values("event_start").floor(
-        event_resolution
+    floored_event_starts = floor_to_resolution(
+        bdf.index.get_level_values("event_start"), event_resolution
     )
 
     new_index = pd.MultiIndex.from_arrays(
