@@ -7245,7 +7245,7 @@
             "example": true
           },
           "commitments": {
-            "description": "Prior commitments. Each commitment needs a `name` and a `baseline`, plus at least one deviation price (`up-price` and/or `down-price`); its `commodity` defaults to electricity.\nYou can find more information in [the docs](/ui/static/documentation/html/search.html?q=commitments).\n",
+            "description": "Prior commitments. Each commitment needs a `name` and a `baseline`, plus at least one deviation price (`up-price` and/or `down-price`); its `commodity` defaults to electricity.\nTo penalise falling short of the baseline, give a negative `down-price`: a positive one rewards it.\nYou can find more information in [the docs](/ui/static/documentation/html/search.html?q=commitments).\n",
             "example": [
               {
                 "name": "capacity contract",
