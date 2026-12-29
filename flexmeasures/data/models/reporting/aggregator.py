@@ -7,6 +7,8 @@ from typing import Any
 import pandas as pd
 import pint
 import timely_beliefs as tb
+from timely_beliefs import NominalDuration
+from timely_beliefs.utils import resolution_to_bins, split_events
 from flask import current_app
 from marshmallow import ValidationError
 
@@ -23,7 +25,12 @@ from flexmeasures.data.schemas.reporting.aggregation import (
     AggregatorParametersSchema,
 )
 
-from flexmeasures.utils.time_utils import server_now, to_calendar_offset
+from flexmeasures.utils.time_utils import (
+    duration_isoformat,
+    server_now,
+    to_calendar_offset,
+    typical_length,
+)
 from flexmeasures.utils.unit_utils import convert_units, is_energy_unit
 
 
@@ -531,13 +538,23 @@ class AggregatorReporter(Reporter):
 
     @classmethod
     def _resample_source_type_ranks(
-        cls, ranks: pd.Series, resolution: timedelta, sensor_resolution: timedelta
+        cls,
+        ranks: pd.Series,
+        resolution: timedelta | NominalDuration,
+        sensor_resolution: timedelta | NominalDuration,
+        timezone: str | None = None,
     ) -> pd.Series:
         """Resample the ranks of one sensor's sources as its values are, so that an event takes the highest rank of the beliefs that went into it."""
-        if not ranks.empty and resolution > sensor_resolution:
-            return ranks.resample(resolution).max()
+        if not ranks.empty and typical_length(resolution) > typical_length(
+            sensor_resolution
+        ):
+            if timezone is not None and isinstance(resolution, NominalDuration):
+                ranks = ranks.tz_convert(timezone)
+            return ranks.resample(resolution_to_bins(resolution)).max()
         # a finer resolution carries each event's rank across it, as it carries a power
-        return cls._resample(ranks, resolution, sensor_resolution, unit="")
+        return cls._resample(
+            ranks, resolution, sensor_resolution, unit="", timezone=timezone
+        )
 
     def _event_source_types(self, ranks: pd.DataFrame) -> pd.Series:
         """Tell the type of source each event is saved under, from the source types of the beliefs that went into it, one column per input.
@@ -669,25 +686,47 @@ class AggregatorReporter(Reporter):
     @staticmethod
     def _resample(
         values: pd.Series,
-        resolution: timedelta,
-        sensor_resolution: timedelta,
+        resolution: timedelta | NominalDuration,
+        sensor_resolution: timedelta | NominalDuration,
         unit: str,
+        timezone: str | None = None,
     ) -> pd.Series:
         """Resample one sensor's converted values to the resolution the report is recorded at.
 
         Whether a quantity adds up or averages over a longer event depends on what it is:
         energy adds up, power averages, so the unit of the output sensor decides which.
         Going the other way, to a finer resolution, a power holds through the event it was recorded over, while an energy is divided over it.
+
+        :param timezone: the timezone of the output sensor, whose calendar decides when a day starts, in case of a report per day.
+                         If not given, this is the timezone of the values.
         """
         if values.empty or resolution == sensor_resolution:
             return values
 
         is_stock = is_energy_unit(unit)
 
-        if resolution > sensor_resolution:
-            resampler = values.resample(to_calendar_offset(resolution))
+        if typical_length(resolution) > typical_length(sensor_resolution):
+            if timezone is not None and isinstance(resolution, NominalDuration):
+                values = values.tz_convert(timezone)
+            resampler = values.resample(resolution_to_bins(resolution))
             # min_count keeps an event with no data missing, rather than reporting it as zero energy
             return resampler.sum(min_count=1) if is_stock else resampler.mean()
+
+        if isinstance(sensor_resolution, NominalDuration):
+            # Calendar days, months and years do not all hold equally many of the shorter events
+            positions, event_starts, shares = split_events(
+                values.index, sensor_resolution, resolution
+            )
+            upsampled = pd.Series(
+                values.to_numpy()[positions] * (shares if is_stock else 1),
+                index=event_starts,
+            )
+            upsampled.index.name = values.index.name
+            return upsampled
+        if isinstance(resolution, NominalDuration):
+            raise ValueError(
+                f"Cannot resample events of {duration_isoformat(sensor_resolution)} to calendar units ({resolution})."
+            )
 
         # A finer resolution than the sensor records at: carry each value across its own event.
         # The series is extended by one sensor event first, because resampling stops at the last index value,
@@ -787,10 +826,17 @@ class AggregatorReporter(Reporter):
             values = df.droplevel([1, 2, 3])["event_value"]
             values = self._to_output_unit(values, sensor, output_sensor)
             values = self._resample(
-                values, resolution, sensor.event_resolution, output_sensor.unit
+                values,
+                resolution,
+                sensor.event_resolution,
+                output_sensor.unit,
+                timezone=output_sensor.timezone,
             )
             ranks = self._resample_source_type_ranks(
-                self._source_type_ranks(df), resolution, sensor.event_resolution
+                self._source_type_ranks(df),
+                resolution,
+                sensor.event_resolution,
+                timezone=output_sensor.timezone,
             )
             # an event this sensor did not report has no say in the type of the aggregate
             ranks = ranks.reindex(values.index).where(values.notna())

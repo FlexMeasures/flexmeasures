@@ -24,6 +24,7 @@ import numpy as np
 import pandas as pd
 import pint
 import timely_beliefs as tb
+from timely_beliefs import NominalDuration
 
 # Create custom template
 custom_template = [f"{c} = [currency_{c}]" for c in list_all_currencies()]
@@ -551,11 +552,49 @@ def _convert_time_units(
         return pd.to_timedelta(data) / pd.Timedelta(to_unit)
 
 
+def _anchor_resolution(
+    resolution: NominalDuration, data: pd.Series | list | int | float
+) -> pd.TimedeltaIndex:
+    """Look up how long each event lasts, given a resolution with calendar units and data indexed by event start."""
+    index = getattr(data, "index", None)
+    if isinstance(index, pd.MultiIndex):
+        index = index.get_level_values("event_start")
+    if not isinstance(index, pd.DatetimeIndex):
+        raise ValueError(
+            f"Converting units over events of {resolution} requires knowing when each of the events starts."
+        )
+    return resolution.anchor(index)
+
+
+def _multiplier_by_duration(
+    data: pd.Series | list | int | float,
+    from_unit: str,
+    to_unit: str,
+    event_resolution: timedelta | NominalDuration | pd.TimedeltaIndex | None,
+) -> float | np.ndarray:
+    """Determine the multiplier for a conversion that uses the duration of the events: one number, or one per data point if the durations may differ."""
+    if isinstance(event_resolution, NominalDuration):
+        event_resolution = _anchor_resolution(event_resolution, data)
+    if not isinstance(event_resolution, pd.TimedeltaIndex):
+        return determine_unit_conversion_multiplier(
+            from_unit, to_unit, event_resolution
+        )
+    # Most events last equally long, so look up each duration only once
+    codes, durations = pd.factorize(event_resolution)
+    multipliers = [
+        determine_unit_conversion_multiplier(
+            from_unit, to_unit, duration.to_pytimedelta()
+        )
+        for duration in durations
+    ]
+    return np.array(multipliers, dtype=float)[codes]
+
+
 def convert_units(
     data: tb.BeliefsSeries | pd.Series | list[int | float | None] | int | float,
     from_unit: str,
     to_unit: str,
-    event_resolution: timedelta | None = None,
+    event_resolution: timedelta | NominalDuration | pd.TimedeltaIndex | None = None,
     capacity: str | None = None,
 ) -> pd.Series | list[int | float | None] | int | float:
     """Updates data values to reflect the given unit conversion.
@@ -564,6 +603,11 @@ def convert_units(
     - from_unit="datetime"          (with data point such as "2023-05-02", "2023-05-02 05:14:49" or "2023-05-02 05:14:49 +02:00")
     - from_unit="dayfirst datetime" (with data point such as "02-05-2023")
     - from_unit="timedelta"         (with data point such as "0 days 01:18:25")
+
+    Conversions between a flow and a stock change (such as from kW to kWh) use the duration of the events:
+    pass their resolution, or a duration for each data point.
+    If the resolution has calendar units (such as P1D), then not all events last equally long,
+    so the data should be a series indexed by the start of each event.
 
     During numeric list conversions, ``None`` values become ``NaN`` so gaps are preserved.
     """
@@ -609,8 +653,8 @@ def convert_units(
                 if event_resolution is None and isinstance(data, tb.BeliefsSeries):
                     event_resolution = data.event_resolution
 
-                multiplier = determine_unit_conversion_multiplier(
-                    from_unit, to_unit, event_resolution
+                multiplier = _multiplier_by_duration(
+                    data, from_unit, to_unit, event_resolution
                 )
                 to_magnitudes = from_magnitudes * multiplier
 

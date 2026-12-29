@@ -2568,7 +2568,7 @@ def _asset_with_daily_kpi(
     sensor = Sensor(
         name=f"kpi window sensor ({days} days)",
         generic_asset=asset,
-        event_resolution=timedelta(days=1),
+        event_resolution="P1D",
         unit="MWh",
     )
     db.session.add(sensor)
@@ -2687,7 +2687,7 @@ def test_kpi_counts_an_event_once_when_two_sources_report_it(
     sensor = Sensor(
         name="kpi with two sources sensor",
         generic_asset=asset,
-        event_resolution=timedelta(days=1),
+        event_resolution="P1D",
         unit="EUR",
     )
     db.session.add(sensor)
@@ -2760,7 +2760,7 @@ def test_kpi_prefers_the_latest_source_version_over_the_most_recent_belief(
     sensor = Sensor(
         name="kpi with two source versions sensor",
         generic_asset=asset,
-        event_resolution=timedelta(days=1),
+        event_resolution="P1D",
         unit="EUR",
     )
     db.session.add(sensor)
@@ -2835,7 +2835,7 @@ def test_kpi_reports_what_the_chart_draws(
     sensor = Sensor(
         name="kpi agrees with chart sensor",
         generic_asset=asset,
-        event_resolution=timedelta(days=1),
+        event_resolution="P1D",
         unit="EUR",
     )
     db.session.add(sensor)
@@ -2931,7 +2931,7 @@ def test_kpi_counts_each_event_under_one_day_only(
     sensor = Sensor(
         name="kpi owns its events sensor",
         generic_asset=asset,
-        event_resolution=timedelta(days=1),
+        event_resolution="P1D",
         unit="EUR",
         timezone="UTC",
     )

@@ -3,6 +3,8 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import datetime, timedelta
 
+from timely_beliefs import NominalDuration
+
 from flexmeasures.data.models.charts.defaults import (
     FIELD_DEFINITIONS,
     REPLAY_RULER,
@@ -16,6 +18,10 @@ from flexmeasures.utils.flexmeasures_inflection import (
 )
 from flexmeasures.utils.unit_utils import find_smallest_common_unit, get_unit_dimension
 from flexmeasures.utils.coding_utils import flatten_unique
+from flexmeasures.utils.time_utils import (
+    determine_minimum_resampling_resolution,
+    typical_length,
+)
 
 # The graph of charging-session timestamps, which only the Charge Points chart draws,
 # together with the two graphs it shows alongside them (see chart_for_chargepoint_sessions).
@@ -119,7 +125,7 @@ def create_bar_chart_or_histogram_specs(
     event_start_field_definition = FIELD_DEFINITIONS["event_start"].copy()
     event_start_field_definition["timeUnit"] = {
         "unit": "yearmonthdatehoursminutesseconds",
-        "step": sensor.event_resolution.total_seconds(),
+        "step": typical_length(sensor.event_resolution).total_seconds(),
     }
     if event_starts_after and event_ends_before:
         event_start_field_definition["scale"] = {
@@ -156,6 +162,23 @@ def create_bar_chart_or_histogram_specs(
         x = event_start_field_definition
         y = event_value_field_definition
 
+    # Not all calendar days, months or years last equally long, so for these, let each bar run from the start of its event until the end
+    event_end_transformation = []
+    x2 = {}
+    if (
+        chart_type != "histogram"
+        and mark_type == "bar"
+        and isinstance(sensor.event_resolution, NominalDuration)
+    ):
+        x = {k: v for k, v in x.items() if k != "timeUnit"}
+        x2 = {"x2": {"field": "event_end"}}
+        event_end_transformation = [
+            {
+                "calculate": f"timeOffset('day', timeOffset('month', datum.event_start, {sensor.event_resolution.months}), {sensor.event_resolution.days})",
+                "as": "event_end",
+            }
+        ]
+
     chart_specs = {
         "description": description,
         "title": capitalize(sensor.name) if sensor.name != sensor.sensor_type else None,
@@ -169,6 +192,7 @@ def create_bar_chart_or_histogram_specs(
                 },
                 "encoding": {
                     "x": x,
+                    **x2,
                     "y": y,
                     "stroke": {
                         "condition": {
@@ -208,6 +232,7 @@ def create_bar_chart_or_histogram_specs(
                         "as": "source_name_and_id",
                     },
                     *source_legend_label_transformation,
+                    *event_end_transformation,
                 ],
                 "selection": {
                     "scroll": {"type": "interval", "bind": "scales", "encodings": ["x"]}
@@ -350,7 +375,7 @@ def heatmap(
         title=None,
         timeUnit={
             "unit": x_time_unit,
-            "step": sensor.event_resolution.total_seconds(),
+            "step": typical_length(sensor.event_resolution).total_seconds(),
         },
         axis={
             "tickCount": x_axis_tick_count,
@@ -592,7 +617,7 @@ def _setup_event_start_field(
     event_start_field_definition = FIELD_DEFINITIONS["event_start"].copy()
     event_start_field_definition["timeUnit"] = {
         "unit": "yearmonthdatehoursminutesseconds",
-        "step": minimum_non_zero_resolution.total_seconds(),
+        "step": typical_length(minimum_non_zero_resolution).total_seconds(),
     }
     if event_starts_after and event_ends_before:
         event_start_field_definition["scale"] = {
@@ -781,7 +806,7 @@ def chart_for_multiple_sensors(
         for sensor in real_sensors
         if sensor.event_resolution > timedelta(0)
     )
-    minimum_non_zero_resolution = min(condition) if any(condition) else timedelta(0)
+    minimum_non_zero_resolution = determine_minimum_resampling_resolution(condition)
 
     has_fixed_values = any(
         getattr(s, "id", None) is not None and s.id < 0 for s in all_shown_sensors

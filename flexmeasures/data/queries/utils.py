@@ -7,10 +7,21 @@ from flask_security import current_user
 from werkzeug.exceptions import Forbidden
 import pandas as pd
 import timely_beliefs as tb
+from timely_beliefs.nominal_duration import calendar_end
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import BinaryExpression, or_
 from sqlalchemy.sql.expression import null
-from sqlalchemy import false, select, Select
+from sqlalchemy import (
+    Interval,
+    and_,
+    case,
+    extract,
+    false,
+    func,
+    select,
+    Select,
+    type_coerce,
+)
 
 from flexmeasures.data.config import db
 from flexmeasures.data.models.generic_assets import GenericAsset
@@ -20,6 +31,41 @@ from flexmeasures.utils import flexmeasures_inflection
 from flexmeasures.auth.policy import user_has_admin_access
 from flexmeasures.cli import is_running as running_as_cli
 import flexmeasures.data.models.time_series as ts  # noqa: F401
+
+
+def event_end(event_start, sensor):
+    """SQL expression for when an event ends, given the column with its start.
+
+    Calendar days, months and years are added on the calendar of the sensor's timezone.
+    Adding them to the start directly would use the calendar of the database session instead.
+
+    :param sensor: a sensor, or the Sensor class itself (in a query that joins the table) to look up the resolution of each sensor in the database
+    """
+    if isinstance(sensor.event_resolution, tb.NominalDuration):
+        return calendar_end(event_start, sensor.event_resolution, sensor.timezone)
+    if isinstance(sensor.event_resolution, timedelta):
+        return event_start + sensor.event_resolution
+    resolution = type_coerce(sensor.event_resolution, Interval)
+    months = extract("year", resolution) * 12 + extract("month", resolution)
+    # Postgres drivers write 36 hours as 1 day and 12 hours, so days next to a time are not calendar days
+    time = (
+        extract("hour", resolution) * 60
+        + extract("minute", resolution)
+        + extract("second", resolution)
+    )
+    has_calendar_units = or_(
+        months > 0, and_(extract("day", resolution) > 0, time == 0)
+    )
+    return case(
+        (
+            has_calendar_units,
+            func.timezone(
+                sensor.timezone,
+                func.timezone(sensor.timezone, event_start) + resolution,
+            ),
+        ),
+        else_=event_start + resolution,
+    )
 
 
 def id_prefix_filter(

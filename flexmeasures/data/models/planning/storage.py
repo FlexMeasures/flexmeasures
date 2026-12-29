@@ -9,6 +9,8 @@ from datetime import datetime, timedelta
 
 import pandas as pd
 import numpy as np
+from timely_beliefs import NominalDuration
+from timely_beliefs.utils import resolution_to_bins
 from flask import current_app
 from marshmallow import ValidationError
 
@@ -101,7 +103,11 @@ from flexmeasures.utils.calculations import (
 from flexmeasures.utils.time_utils import ceil_to_resolution
 from flexmeasures.utils.time_utils import get_max_planning_horizon
 from flexmeasures.utils.time_utils import determine_minimum_resampling_resolution
-from flexmeasures.utils.time_utils import to_calendar_offset
+from flexmeasures.utils.time_utils import (
+    floor_to_event_start,
+    to_scheduling_resolution,
+    typical_length,
+)
 from flexmeasures.utils.unit_utils import (
     ur,
     convert_units,
@@ -186,6 +192,30 @@ def _join_ranges(
         else:
             joined.append((low, high))
     return joined
+
+
+def duration_of_events_around(
+    schedule: pd.Series, sensor: Sensor
+) -> timedelta | pd.TimedeltaIndex:
+    """How long the sensor's event lasts that each value of the schedule falls in.
+
+    This is what turns a power into the energy recorded for the event.
+    For a sensor recording the energy per calendar day, the answer differs on days with a clock change.
+    """
+    resolution = sensor.event_resolution
+    if not isinstance(resolution, NominalDuration):
+        return resolution
+    event_starts = pd.DatetimeIndex(
+        [floor_to_event_start(t, resolution, sensor.timezone) for t in schedule.index]
+    )
+    return resolution.anchor(event_starts)
+
+
+def resample_schedule(schedule: pd.Series, sensor: Sensor) -> pd.Series:
+    """Resample a schedule to the resolution of the sensor it is recorded on, by the calendar of that sensor."""
+    if isinstance(sensor.event_resolution, NominalDuration):
+        schedule = schedule.tz_convert(sensor.timezone)
+    return schedule.resample(resolution_to_bins(sensor.event_resolution)).mean()
 
 
 class MetaStorageScheduler(Scheduler):
@@ -454,9 +484,11 @@ class MetaStorageScheduler(Scheduler):
                 self.flex_model = [self.flex_model]
             if resolution is None:
                 # in case of no sensors with a non-instantaneous resolution, schedule with a 15-minute resolution
-                resolution = determine_minimum_resampling_resolution(
-                    [s.event_resolution for s in sensors if s is not None],
-                    fallback_resolution=self.default_resolution,
+                resolution = to_scheduling_resolution(
+                    determine_minimum_resampling_resolution(
+                        [s.event_resolution for s in sensors if s is not None],
+                        fallback_resolution=self.default_resolution,
+                    )
                 )
 
         # Work on copies of the device flex-models (aligned with the device indices,
@@ -1889,33 +1921,34 @@ class MetaStorageScheduler(Scheduler):
             elif storage_efficiency[d] is not None:
                 device_constraints[d]["efficiency"] = storage_efficiency[d]
 
-            # Convert efficiency from sensor resolution to scheduling resolution
+            # Convert efficiency from sensor resolution to scheduling resolution,
+            # taking a calendar day to be 24 hours, as the efficiency of a day does not say how long that day was.
             if device_constraints[d]["efficiency"].dropna().eq(1).all():
                 # Only missing or unit efficiency; no resampling needed.
                 pass
             elif isinstance(storage_efficiency[d], (Sensor, SensorReference)):
                 # Resample from the resolution of the storage-efficiency sensor
-                device_constraints[d]["efficiency"] **= (
-                    resolution / storage_efficiency[d].event_resolution
+                device_constraints[d]["efficiency"] **= resolution / typical_length(
+                    storage_efficiency[d].event_resolution
                 )
             elif sensor_d is not None and sensor_d.event_resolution != timedelta(0):
                 # Resample from the resolution of the power sensor
-                device_constraints[d]["efficiency"] **= (
-                    resolution / sensor_d.event_resolution
+                device_constraints[d]["efficiency"] **= resolution / typical_length(
+                    sensor_d.event_resolution
                 )
             elif isinstance(consumption[d], (Sensor, SensorReference)) and consumption[
                 d
             ].event_resolution != timedelta(0):
                 # Resample from the resolution of the consumption sensor
-                device_constraints[d]["efficiency"] **= (
-                    resolution / consumption[d].event_resolution
+                device_constraints[d]["efficiency"] **= resolution / typical_length(
+                    consumption[d].event_resolution
                 )
             elif isinstance(production[d], (Sensor, SensorReference)) and production[
                 d
             ].event_resolution != timedelta(0):
                 # Resample from the resolution of the production sensor
-                device_constraints[d]["efficiency"] **= (
-                    resolution / production[d].event_resolution
+                device_constraints[d]["efficiency"] **= resolution / typical_length(
+                    production[d].event_resolution
                 )
             else:
                 raise ValueError(
@@ -2854,7 +2887,7 @@ class MetaStorageScheduler(Scheduler):
         """
         resolution = self.resolution
         if resolution is None and sensor is not None:
-            resolution = sensor.event_resolution
+            resolution = to_scheduling_resolution(sensor.event_resolution)
         if resolution is None:
             resolution = self.default_resolution
         return soc_lookup_radius(resolution, slack_steps)
@@ -3119,7 +3152,9 @@ class MetaStorageScheduler(Scheduler):
             # projection moves the target to the next scheduling tick. Ceil to the
             # scheduling resolution, so the projected target still falls within the
             # schedule (instead of being disregarded as beyond its end).
-            resolution = self.resolution or sensor.event_resolution
+            resolution = self.resolution or to_scheduling_resolution(
+                sensor.event_resolution
+            )
             if resolution not in (None, timedelta(0)):
                 max_target_datetime = ceil_to_resolution(
                     pd.Timestamp(max_target_datetime), resolution
@@ -3322,7 +3357,9 @@ class MetaStorageScheduler(Scheduler):
                 deserialized[field] = schema.fields[field].deserialize(
                     flex_model[data_key], data_key, flex_model
                 )
-        resolution = self.resolution or (sensor.event_resolution if sensor else None)
+        resolution = self.resolution or (
+            to_scheduling_resolution(sensor.event_resolution) if sensor else None
+        )
         return self._is_pinned_idle(
             deserialized, (self.start, self.end), resolution, self.belief_time
         )
@@ -3989,7 +4026,9 @@ class StorageScheduler(MetaStorageScheduler):
                 power_series,
                 "MW",
                 consumption_sensor.unit,
-                event_resolution=consumption_sensor.event_resolution,
+                event_resolution=duration_of_events_around(
+                    power_series, consumption_sensor
+                ),
             )
         elif production_sensor is not None and consumption_sensor is None:
             # Full power profile on the production sensor in native scheduler convention.
@@ -3998,7 +4037,9 @@ class StorageScheduler(MetaStorageScheduler):
                 power_series,
                 "MW",
                 production_sensor.unit,
-                event_resolution=production_sensor.event_resolution,
+                event_resolution=duration_of_events_around(
+                    power_series, production_sensor
+                ),
             )
         else:
             # Both sensors defined: clip to non-negative (consumption) and non-positive (production) parts.
@@ -4007,13 +4048,17 @@ class StorageScheduler(MetaStorageScheduler):
                 power_series.clip(lower=0),
                 "MW",
                 consumption_sensor.unit,
-                event_resolution=consumption_sensor.event_resolution,
+                event_resolution=duration_of_events_around(
+                    power_series.clip(lower=0), consumption_sensor
+                ),
             )
             schedules[production_sensor] = convert_units(
                 power_series.clip(upper=0),
                 "MW",
                 production_sensor.unit,
-                event_resolution=production_sensor.event_resolution,
+                event_resolution=duration_of_events_around(
+                    power_series.clip(upper=0), production_sensor
+                ),
             )
 
     def _reconstruct_commodity_to_devices(self) -> dict[str, list[int]]:
@@ -8005,7 +8050,9 @@ class StorageScheduler(MetaStorageScheduler):
                 storage_schedule[sensor],
                 "MW",
                 sensor.unit,
-                event_resolution=sensor.event_resolution,
+                event_resolution=duration_of_events_around(
+                    storage_schedule[sensor], sensor
+                ),
             )
             for sensor in storage_schedule.keys()
             if sensor is not None
@@ -8044,16 +8091,14 @@ class StorageScheduler(MetaStorageScheduler):
         # Resample each device schedule to the resolution of the device's power sensor
         if self.resolution is None:
             storage_schedule = {
-                sensor: storage_schedule[sensor]
-                .resample(to_calendar_offset(sensor.event_resolution))
-                .mean()
+                sensor: resample_schedule(storage_schedule[sensor], sensor)
                 for sensor in storage_schedule.keys()
                 if sensor is not None
             }
             consumption_production_schedule = {
-                sensor: consumption_production_schedule[sensor]
-                .resample(to_calendar_offset(sensor.event_resolution))
-                .mean()
+                sensor: resample_schedule(
+                    consumption_production_schedule[sensor], sensor
+                )
                 for sensor in consumption_production_schedule.keys()
             }
 

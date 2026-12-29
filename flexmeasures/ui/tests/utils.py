@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import copy
-from datetime import timedelta
 import json
 import re
 from sqlalchemy import select
 
 from flask import url_for
+from timely_beliefs import NominalDuration
 
 from flexmeasures.data.models.time_series import Sensor
 
@@ -103,15 +103,15 @@ def mock_asset_data_with_kpis(
         asset_id=asset_id, account_id=account_id, as_list=as_list, multiple=multiple
     )
     sensor: Sensor = db.session.execute(
-        select(Sensor).filter_by(event_resolution=timedelta(hours=24))
+        select(Sensor).filter_by(event_resolution=NominalDuration(days=1))
     ).scalar_one_or_none()
 
     if not sensor:
-        # Create a sensor first with PT24H
+        # Create a sensor first with P1D
         sensor = Sensor(
             name="KPI sensor",
             generic_asset_id=asset["id"],
-            event_resolution="PT24H",
+            event_resolution="P1D",
             unit="kWh",
             attributes={},
         )

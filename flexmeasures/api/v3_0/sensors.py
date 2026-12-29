@@ -7,6 +7,8 @@ import math
 import isodate
 import numpy as np
 import pandas as pd
+from timely_beliefs import NominalDuration
+from timely_beliefs.utils import add_resolution, fits_in, subtract_resolution
 from datetime import datetime, timedelta
 
 from flexmeasures.data.services.attribute_namespaces import attribute_namespace_changes
@@ -112,20 +114,26 @@ from flexmeasures.data.schemas.scheduling import (
     ScheduleSignConvention,
 )
 from flexmeasures.data.schemas.units import UnitField
+from flexmeasures.data.schemas.utils import FMValidationError
 from flexmeasures.data.services.sensors import get_sensor_stats
 from flexmeasures.data.services.automation_status import (
     commit_refreshed_automation_statuses,
 )
 from flexmeasures.data.services.automations import get_automations_involving_sensor
 from flexmeasures.data.services.sensors import delete_sensor as delete_sensor_and_data
-from flexmeasures.data.services.sensors import sensor_contains_data
+from flexmeasures.data.services.sensors import sensor_contains_data, timezone_is_fixed
 from flexmeasures.data.services.scheduling import (
     create_scheduling_job,
     find_sequential_subjob,
     get_data_source_for_job,
     is_sequential_wrap_up_job,
 )
-from flexmeasures.utils.time_utils import duration_isoformat, server_now
+from flexmeasures.utils.time_utils import (
+    duration_isoformat,
+    server_now,
+    to_scheduling_resolution,
+    typical_length,
+)
 from flexmeasures.utils.flexmeasures_inflection import join_words_into_a_list
 from flexmeasures.utils.unit_utils import convert_units, unit_fits
 from flexmeasures.data.models.forecasting import Forecaster
@@ -248,7 +256,11 @@ def _build_reaction_response(  # noqa: C901
             pd.Series(power_values, dtype=float),
             from_unit=from_unit,
             to_unit=to_unit,
-            event_resolution=resolution,
+            event_resolution=(
+                resolution.anchor(slot)
+                if isinstance(resolution, NominalDuration)
+                else resolution
+            ),
         )
         for value in converted:
             if not math.isfinite(value):
@@ -304,7 +316,7 @@ def _build_reaction_response(  # noqa: C901
         tolerance = abs(convert([1e-6], slot)[0])
         slot_start = pd.Timestamp(slot).tz_convert(rules.index.tz)
         window = rules[
-            (rules.index < slot_start + resolution)
+            (rules.index < slot + resolution)
             & (rules.index + rule_resolution > slot_start)
         ]
         if window.empty:
@@ -549,7 +561,9 @@ class DeleteSensorDataSchema(SupportsLegacyFieldAliases, Schema):
         sensor = self.context.get("sensor")
         if sensor is not None:
             resolution = sensor.event_resolution
-            if resolution > timedelta(0) and end < start + resolution:
+            if resolution > timedelta(0) and end < add_resolution(
+                start, resolution, sensor.timezone
+            ):
                 raise ValidationError(
                     {
                         "end": [
@@ -663,7 +677,9 @@ class TriggerScheduleKwargsSchema(SupportsLegacyFieldAliases, Schema):
     )
 
 
-def regular_series(values: pd.Series, resolution: timedelta) -> list[dict]:
+def regular_series(
+    values: pd.Series, resolution: timedelta | NominalDuration
+) -> list[dict]:
     """Split values indexed by event start into regular series, in the shape of posted sensor data.
 
     A new series starts wherever two events are not one resolution apart in absolute time,
@@ -674,9 +690,17 @@ def regular_series(values: pd.Series, resolution: timedelta) -> list[dict]:
         return []
     if resolution == timedelta(0):
         breaks = [0, len(values)]
+    elif isinstance(resolution, NominalDuration) and resolution.months:
+        # Months do not follow each other up in fixed steps, so go by the calendar
+        starts = values.index
+        breaks = [0] + [
+            i for i in range(1, len(starts)) if starts[i - 1] + resolution != starts[i]
+        ]
+        breaks.append(len(values))
     else:
         steps = values.index.to_series().diff().iloc[1:]
-        breaks = [0] + [i + 1 for i, step in enumerate(steps) if step != resolution]
+        step_of_series = typical_length(resolution)
+        breaks = [0] + [i + 1 for i, step in enumerate(steps) if step != step_of_series]
         breaks.append(len(values))
     chunks = []
     for first, last in zip(breaks[:-1], breaks[1:]):
@@ -715,7 +739,22 @@ def update_sensor(sensor: Sensor, sensor_data: dict):
     """Set the sensor's new field values, auditing each change (changes to its attributes per namespace).
 
     Does not commit the session.
+
+    :raises FMValidationError: if the timezone would change while the sensor holds data per calendar day, month or year.
     """
+    timezone = sensor_data.get("timezone", sensor.timezone)
+    if timezone != sensor.timezone and timezone_is_fixed(sensor):
+        raise FMValidationError(
+            {
+                "json": {
+                    "timezone": [
+                        f"The timezone of this sensor cannot be changed from {sensor.timezone} to {timezone}, as it already has data per day, month or year in {sensor.timezone}. "
+                        "To record data in another timezone, create a new sensor."
+                    ]
+                }
+            }
+        )
+
     audit_log_data = list()
     attribute_changes = list()
     for k, v in sensor_data.items():
@@ -1575,12 +1614,17 @@ class SensorAPI(FlaskView):
         """
 
         # Check if resolution is a multiple of the sensor resolution
-        if (
-            resolution is not None
-            and resolution % sensor.event_resolution != timedelta(0)
+        if isinstance(resolution, NominalDuration):
+            return unprocessable_entity(
+                f"Schedule resolution must be a fixed duration, such as PT1H or PT24H (rather than {resolution}, as not every one of these takes equally long)."
+            )
+        if resolution is not None and (
+            not fits_in(resolution, sensor.event_resolution)
+            if isinstance(sensor.event_resolution, NominalDuration)
+            else resolution % sensor.event_resolution != timedelta(0)
         ):
-            raise ValidationError(
-                f"Resolution of {resolution} is incompatible with the sensor's required resolution of {sensor.event_resolution}."
+            return unprocessable_entity(
+                f"Resolution of {duration_isoformat(resolution)} is incompatible with the sensor's required resolution of {duration_isoformat(sensor.event_resolution)}."
             )
 
         end_of_schedule = start_of_schedule + duration
@@ -1588,7 +1632,7 @@ class SensorAPI(FlaskView):
             asset_or_sensor=sensor,
             start=start_of_schedule,
             end=end_of_schedule,
-            resolution=resolution or sensor.event_resolution,
+            resolution=resolution or to_scheduling_resolution(sensor.event_resolution),
             belief_time=belief_time,  # server time if no prior time was sent
             flex_model=flex_model,
             flex_context=flex_context,
@@ -2044,6 +2088,8 @@ class SensorAPI(FlaskView):
 
         # Update the planning window
         resolution = sensor.event_resolution
+        # Calendar days are counted in the timezone of the sensor
+        consumption_schedule = consumption_schedule.tz_convert(sensor.timezone)
         start = consumption_schedule.index[0]
         duration = min(duration, consumption_schedule.index[-1] + resolution - start)
         consumption_schedule = consumption_schedule[
@@ -2323,6 +2369,7 @@ class SensorAPI(FlaskView):
             - entity_address
 
             Only admin users have rights to update the sensor fields. Be aware that changing unit, event resolution and knowledge horizon should currently only be done on sensors without existing belief data (to avoid a serious mismatch), or if you really know what you are doing.
+            Changing the timezone of a sensor that records per day, month or year (such as `P1D`) is refused (422) once it has data.
 
             Send the ETag from GET in an If-Match header to have the update refused (412) if the sensor changed since you read it.
             Attributes are replaced as a whole, so this keeps you from overwriting what another client changed meanwhile.
@@ -2532,7 +2579,8 @@ class SensorAPI(FlaskView):
             #   event_start + resolution <= end  ⟺  event_start <= end - resolution
             # For instantaneous sensors (resolution = 0) this becomes event_start <= end.
             query = query.where(
-                TimedBelief.event_start <= end - sensor.event_resolution
+                TimedBelief.event_start
+                <= subtract_resolution(end, sensor.event_resolution, sensor.timezone)
             )
         db.session.execute(query)
 
@@ -3215,7 +3263,7 @@ class SensorAPI(FlaskView):
         last_event_start = forecasts["event_start"].max()
 
         resolution = sensor.event_resolution
-        duration = (last_event_start + resolution) - start
+        duration = add_resolution(last_event_start, resolution, sensor.timezone) - start
 
         response = dict(
             start=start.isoformat(),
