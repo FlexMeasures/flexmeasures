@@ -4,6 +4,11 @@
 FlexMeasures CLI Changelog
 **************************
 
+since v1.1.7 | January xx, 2027
+=================================
+
+* ``flexmeasures edit transfer-parenthood`` refuses to give an asset itself or one of its descendants as its parent, instead of running forever.
+
 since v1.1.2 | November 23, 2026
 =================================
 

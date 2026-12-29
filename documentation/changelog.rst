@@ -4,6 +4,14 @@ FlexMeasures Changelog
 **********************
 
 
+v1.1.7 | January xx, 2027
+============================
+
+Bugfixes
+-----------
+* ``flexmeasures edit transfer-parenthood`` refuses to give an asset itself or one of its descendants as its parent, instead of running forever [see `PR #3127 <https://www.github.com/FlexMeasures/flexmeasures/pull/3127>`_]
+
+
 v1.1.6 | December 29, 2026
 ============================
 

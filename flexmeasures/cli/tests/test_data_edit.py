@@ -528,6 +528,48 @@ def test_transfer_parenthood_warns_about_a_parent_in_another_organisation(
 
 @pytest.mark.usefixtures("undo_new_rows")
 @pytest.mark.parametrize(
+    "option, moving, new_parent",
+    [
+        ("asset", "site", "device"),
+        ("asset", "site", "site"),
+        ("old_parent", "site", "device"),  # moves the building below its own device
+    ],
+)
+def test_transfer_parenthood_refuses_a_cycle(
+    app, db, setup_generic_asset_types, option, moving, new_parent
+):
+    """An asset cannot get itself or one of its descendants as its parent, as the API refuses, too."""
+    from flexmeasures.cli.data_edit import transfer_parenthood
+    from flexmeasures.data.models.generic_assets import GenericAsset
+
+    assets: dict[str, GenericAsset] = {}
+    parent = None
+    for name in ("site", "building", "device"):
+        assets[name] = GenericAsset(
+            name=f"cycle {name}",
+            generic_asset_type_id=setup_generic_asset_types["battery"].id,
+            parent_asset=parent,
+        )
+        db.session.add(assets[name])
+        parent = assets[name]
+    db.session.commit()
+
+    result = app.test_cli_runner().invoke(
+        transfer_parenthood,
+        to_flags({option: assets[moving].id, "new_parent": assets[new_parent].id}),
+        input="y\n",
+    )
+    assert result.exit_code == 1
+    assert "itself or one of its descendants" in _flat(result.output)
+    assert [a.parent_asset for a in assets.values()] == [
+        None,
+        assets["site"],
+        assets["building"],
+    ]
+
+
+@pytest.mark.usefixtures("undo_new_rows")
+@pytest.mark.parametrize(
     "parent_account, new_owner, warns",
     [("Prosumer", "Supplier", True), ("Prosumer", "Prosumer", False)],
 )

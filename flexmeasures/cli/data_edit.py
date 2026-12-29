@@ -15,6 +15,7 @@ from sqlalchemy import delete, select
 
 from flexmeasures import Sensor, Asset
 from flexmeasures.data import db
+from flexmeasures.data.queries.generic_assets import asset_is_in_subtree
 from flexmeasures.data.schemas.attributes import validate_special_attributes
 from flexmeasures.data.schemas import AssetIdField
 from flexmeasures.data.schemas.sensors import SensorIdField
@@ -709,7 +710,9 @@ def transfer_parenthood(
 
           flexmeasures edit transfer-parenthood --old-parent 3 --new-parent 4
     """
-    validate_options_for_editing_parenthood(asset=asset, old_parent=old_parent)
+    validate_options_for_editing_parenthood(
+        asset=asset, old_parent=old_parent, new_parent=new_parent
+    )
     if new_parent is None:
         click.confirm(
             "No new parent specified. This will orphan the asset(s). Continue?",
@@ -861,7 +864,7 @@ def single_true(iterable) -> bool:
 
 
 def validate_options_for_editing_parenthood(
-    asset: Asset | None, old_parent: Asset | None
+    asset: Asset | None, old_parent: Asset | None, new_parent: Asset | None = None
 ) -> None:
     if asset is None and old_parent is None:
         abort("Use either the `--asset` or `--old-parent` option.")
@@ -871,6 +874,14 @@ def validate_options_for_editing_parenthood(
         assets = old_parent.child_assets
         if not assets:
             abort(f"Asset {old_parent.id} has no child assets.")
+    else:
+        assets = [asset]
+    if new_parent is not None:
+        for moving_asset in assets:
+            if asset_is_in_subtree(moving_asset.id, new_parent.id):
+                abort(
+                    f"Asset {new_parent.id} cannot become the parent of asset {moving_asset.id}, as it is that asset itself or one of its descendants."
+                )
 
 
 def confirm_ownership_change(
