@@ -401,7 +401,7 @@
 <script type="module">
     import {
         getFlexFieldTitle, renderSensor, getAsset, getAccount, getSensor, createReactiveState,
-        apiBasePath, processResourceRawJSON, convertHtmlToElement, moveArrayItem
+        apiBasePath, processResourceRawJSON, convertHtmlToElement, moveArrayItem, unitHtml
     } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
 
     import { renderAssetPlotCard, renderSensorCard, renderSensorsList } from "{{ url_for('flexmeasures_ui.static', filename='js/components.js') }}?v={{ flexmeasures_version }}";
@@ -1354,7 +1354,7 @@
                     <h5 class="card-title">${escapeHtml(sensor.name)}</h5>
                     <p class="card-text">
                         <b>ID:</b> <a href="${apiBasePath}/sensors/${sensor.id}">${sensor.id}</a>,
-                        <b>Unit:</b> ${sensor.unit === '' ? '<span title="A sensor recording numbers rather than physical or economical quantities.">dimensionless</span>' : escapeHtml(sensor.unit)},
+                        <b>Unit:</b> ${unitHtml(sensor.unit)},
                         <b>Asset:</b> ${escapeHtml(Asset.name)},
                         <b>Account:</b> ${Account?.name ? escapeHtml(Account.name) : "PUBLIC"}
                     </p>
@@ -1390,7 +1390,7 @@
                         <h5 class="card-title">${escapeHtml(sensor.name)}</h5>
                         <p class="card-text">
                             <b>ID:</b> <a href="${apiBasePath}/sensors/${sensor.id}">${sensor.id}</a>,
-                            <b>Unit:</b> ${sensor.unit === '' ? '<span title="A sensor recording numbers rather than physical or economical quantities.">dimensionless</span>' : escapeHtml(sensor.unit)},
+                            <b>Unit:</b> ${unitHtml(sensor.unit)},
                             <b>Asset:</b> ${escapeHtml(Asset.name)},
                             <b>Account:</b> ${Account?.name ? escapeHtml(Account.name) : "PUBLIC"}
                         </p>

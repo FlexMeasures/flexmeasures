@@ -15,6 +15,18 @@ export function escapeHtml(value) {
     .replaceAll("'", "&#39;");
 }
 
+/**
+ * Markup for a sensor unit, explaining the empty unit of a dimensionless sensor.
+ *
+ * @param {string} unit - The sensor's unit.
+ * @returns {string} - HTML.
+ */
+export function unitHtml(unit) {
+  return unit === ""
+    ? '<span title="A sensor recording numbers rather than physical or economical quantities.">dimensionless</span>'
+    : escapeHtml(unit);
+}
+
 // Fetch Account Details
 export async function getAccount(accountId) {
   const cacheKey = `account_${accountId}`;
@@ -138,11 +150,7 @@ export async function renderSensor(sensorId) {
                 <b>Sensor:</b> <a href="${apiBasePath}/sensors/${
                   sensorData.id
                 }">${sensorData.id}</a>,
-                <b>Unit:</b> ${
-                  sensorData.unit === ""
-                    ? '<span title="A sensor recording numbers rather than physical or economical quantities.">dimensionless</span>'
-                    : escapeHtml(sensorData.unit)
-                },
+                <b>Unit:</b> ${unitHtml(sensorData.unit)},
                 <b>Name:</b> ${escapeHtml(sensorData.name)},
                 <div style="padding-top: 1px;"></div>
                 <b>Asset:</b> ${escapeHtml(Asset.name)},
@@ -228,11 +236,7 @@ export function renderSensorSearchResults(
                             <b>ID:</b> <a href="${apiBasePath}/sensors/${
                               sensor.id
                             }">${sensor.id}</a>,
-                            <b>Unit:</b> ${
-                              sensor.unit === ""
-                                ? '<span title="A sensor recording numbers rather than physical or economical quantities.">dimensionless</span>'
-                                : escapeHtml(sensor.unit)
-                            },
+                            <b>Unit:</b> ${unitHtml(sensor.unit)},
                             <b>Asset:</b> ${escapeHtml(Asset.name)},
                             <b>Account:</b> ${
                               Account?.name ? escapeHtml(Account.name) : "PUBLIC"

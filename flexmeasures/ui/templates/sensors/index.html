@@ -285,7 +285,7 @@ For the data, note the following:
                               </tr>
                               <tr>
                                   <th>Unit</th>
-                                  <td>{% if sensor.unit == "" %}<span title="A sensor recording numbers rather than physical or economical quantities.">dimensionless</span>{% else %}{{ sensor.unit }}{% endif %}</td>
+                                  <td>{% from "_macros.html" import unit_html %}{{ unit_html(sensor.unit) }}</td>
                               </tr>
                               <tr>
                                   <th>Event resolution</th>
