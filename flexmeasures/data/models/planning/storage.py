@@ -5153,6 +5153,9 @@ class StorageScheduler(MetaStorageScheduler):
         commitments: list = (),
         kinks: list[list[tuple[float, ...]]] | None = None,
         planned_connection_power: np.ndarray | None = None,
+        group_kinks: list[list[tuple]] | None = None,
+        group_low: np.ndarray | None = None,
+        group_high: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Per slot, device ``d``'s marginal value of energy: what it gains per MW it takes beyond its plan, and what it loses per MW it takes less (price per MW).
 
@@ -5162,6 +5165,8 @@ class StorageScheduler(MetaStorageScheduler):
         and a MW less costs what taking more in another slot costs there (the marginal price just above it),
         each scaled by the device's efficiencies, and only where the device has room to move that way in ``t'``
         and its stock (with its group's other devices at their plans) stays within its limits between ``t`` and ``t'``, soft limits counted as hard ones.
+        The groups the device belongs to (such as a feeder) limit that room in ``t'``, too, with their other devices at their plans (see :meth:`_exchange_room_in_groups`):
+        a battery cannot make up for energy in a slot where its feeder is full already.
         Keeping the energy to the end of the horizon (or doing without it) is worth nothing, as the plan values no stock beyond its horizon.
         Where no exchange is open, the device cannot use (or miss) the energy at any price, which counts as :attr:`HARD_KINK_PRICE`.
         Finally, each value is capped by the connection's own marginal price in slot ``t``, so that the plan stays the device's best choice where nothing deviates.
@@ -5171,7 +5176,7 @@ class StorageScheduler(MetaStorageScheduler):
         These are the device's marginal values with the other devices at their plans (a one-device exchange):
         where the plan holds a device strictly within its bounds, the value equals the connection's marginal price, as the plan traded them against each other;
         where it holds it at one of its own bounds, the value may lie anywhere beyond, and only an exchange tells.
-        Not yet counted: soft stock limits as breach-priced exchanges, the storage's losses over time, device-level commitments, and exchanges through other devices.
+        Not yet counted: soft stock limits as breach-priced exchanges, the storage's losses over time, commitments on groups that are priced both ways, and exchanges through other devices.
         """
         n = len(ems_schedule[d])
         p = ems_schedule[d].to_numpy(dtype=float)
@@ -5225,6 +5230,19 @@ class StorageScheduler(MetaStorageScheduler):
                 cap_down[t] = self._price_of_jump(
                     p[t], next_down, cap_down[t], kinks[t], offset, tolerance
                 )
+
+        # What the device's groups leave of its room to make up for energy in each slot, and what doing so costs on their breach-priced limits.
+        # The limits of its groups in the slot it reacts in are not in its value: its curve counts those, or the client keeps them (see :meth:`_group_limits`).
+        exchange_below = np.array(slope_below, dtype=float)
+        exchange_above = np.array(slope_above, dtype=float)
+        if group_kinks is not None:
+            own_lo, own_hi, price_below, price_above = self._exchange_room_in_groups(
+                p, own_lo, own_hi, group_kinks, group_low, group_high, tolerance
+            )
+            can_up = own_hi > p + tolerance
+            can_down = own_lo < p - tolerance
+            exchange_below += price_below
+            exchange_above += price_above
 
         # Stock per MW of extra (or less) power: the charging efficiency where it charges, the inverse discharging efficiency where it discharges.
         eta_up = dc["derivative up efficiency"].astype(float).fillna(1).to_numpy()
@@ -5313,8 +5331,8 @@ class StorageScheduler(MetaStorageScheduler):
             stock=stock,
             soft_limits=soft_limits,
             stock_tolerance=stock_tolerance,
-            slope_below=np.asarray(slope_below, dtype=float),
-            slope_above=np.asarray(slope_above, dtype=float),
+            slope_below=exchange_below,
+            slope_above=exchange_above,
             cap_up=cap_up,
             cap_down=cap_down,
         )
@@ -5334,12 +5352,12 @@ class StorageScheduler(MetaStorageScheduler):
                 if higher_ok and can_down[t2]:
                     value_up[t] = max(
                         value_up[t],
-                        (slope_below[t2] / rate_down[t2] + higher_gain) * rate_up[t],
+                        (exchange_below[t2] / rate_down[t2] + higher_gain) * rate_up[t],
                     )
                 if lower_ok and can_up[t2]:
                     value_down[t] = min(
                         value_down[t],
-                        (slope_above[t2] / rate_up[t2] + lower_cost) * rate_down[t],
+                        (exchange_above[t2] / rate_up[t2] + lower_cost) * rate_down[t],
                     )
             else:
                 # Keeping the energy to the end of the horizon, or doing without it, is worth only what it does on the soft limits on the way.
@@ -5365,17 +5383,65 @@ class StorageScheduler(MetaStorageScheduler):
                 if lower_ok and can_down[t2]:
                     value_up[t] = max(
                         value_up[t],
-                        (slope_below[t2] / rate_down[t2] - higher_cost) * rate_up[t],
+                        (exchange_below[t2] / rate_down[t2] - higher_cost) * rate_up[t],
                     )
                 if higher_ok and can_up[t2]:
                     value_down[t] = min(
                         value_down[t],
-                        (slope_above[t2] / rate_up[t2] - lower_gain) * rate_down[t],
+                        (exchange_above[t2] / rate_up[t2] - lower_gain) * rate_down[t],
                     )
         # The plan is the device's best choice where nothing deviates: no more is worth more than it costs, no less saves more than it is worth.
         value_up = np.minimum(value_up, cap_up)
         value_down = np.maximum(value_down, cap_down)
         return value_up, value_down
+
+    @staticmethod
+    def _exchange_room_in_groups(
+        p: np.ndarray,
+        low: np.ndarray,
+        high: np.ndarray,
+        group_kinks: list[list[tuple]],
+        group_low: np.ndarray,
+        group_high: np.ndarray,
+        tolerance: float,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Per slot, the powers a device can move to there to make up for energy it takes (or leaves) in another slot, given the limits of its groups, and what those limits add to the price of doing so.
+
+        A group's hard capacity bounds the device's power.
+        A breach-priced one (or the device's own) counts as a hard one where the plan still keeps within it;
+        where the plan sits at it, or crosses it, moving further costs its breach price, and moving back from beyond it saves that price.
+        Commitments that are priced both ways are left out.
+
+        :param p:           The device's planned power per slot (MW).
+        :param low:         The lowest power the device itself can move to per slot (MW).
+        :param high:        The highest power the device itself can move to per slot (MW).
+        :param group_kinks: Per slot, the kinks of the commitments on the device's groups, in its own power, as given by :meth:`_group_kinks`.
+        :param group_low:   The lowest power the groups' hard capacities leave the device per slot (MW).
+        :param group_high:  The highest power the groups' hard capacities leave the device per slot (MW).
+        :returns:           The lowest and highest power, and what a MW less saves and a MW more costs next to the plan (price per MW), per slot.
+        """
+        low = np.maximum(low, group_low)
+        high = np.minimum(high, group_high)
+        price_below = np.zeros(len(p))
+        price_above = np.zeros(len(p))
+        for t, slot in enumerate(group_kinks):
+            for position, slope, _, side in slot:
+                if side > 0:
+                    if position > p[t] + tolerance:
+                        high[t] = min(high[t], position)
+                    else:
+                        price_above[t] += slope
+                        if position < p[t] - tolerance:
+                            price_below[t] += slope
+                elif side < 0:
+                    if position < p[t] - tolerance:
+                        low[t] = max(low[t], position)
+                    else:
+                        price_below[t] -= slope
+                        if position > p[t] + tolerance:
+                            price_above[t] -= slope
+        # The plan itself is always within the room, whatever the solver's tolerance made of it.
+        return np.minimum(low, p), np.maximum(high, p), price_below, price_above
 
     @staticmethod
     def _price_of_jump(
@@ -6481,6 +6547,9 @@ class StorageScheduler(MetaStorageScheduler):
                     commitments=commitments,
                     kinks=kink_slopes[commodity],
                     planned_connection_power=planned_net[commodity],
+                    group_kinks=group_kinks,
+                    group_low=group_low,
+                    group_high=group_high,
                 )
                 if self.CURVE_VALUE_STEPS and self.CURVE_DEVICE_VALUES is True:
                     # Where the device's value of energy drops as it moves further, as kinks in its own power, next to its groups' ones.
