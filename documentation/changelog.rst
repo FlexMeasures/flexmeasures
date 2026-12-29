@@ -41,6 +41,7 @@ Infrastructure / Support
 * Plugins that import data of an outside party, such as a market or weather service, can name that party's organisation (by overwriting ``get_provider_account`` in their data generator), so that the data their automations record on public assets can be filtered by organisation with ``source-account`` [see `PR #3094 <https://www.github.com/FlexMeasures/flexmeasures/pull/3094>`_]
 
 * Upgrade the locked dependencies (which the Docker image installs), notably sentry-sdk to 3, python-dateutil to 4, croniter to 8, flask-security-too to 5.9.4 and highspy to 1.16; logged errors keep reaching Sentry as events and refresh-token retries within the grace period keep returning the same replacement token, as before, while descriptions in the OpenAPI spec now use Markdown instead of HTML markup, and the solver tests accept the behaviour of both HiGHS 1.15 and 1.16, so they also pass against an older highspy than the lock installs [see `PR #3043 <https://www.github.com/FlexMeasures/flexmeasures/pull/3043>`_]
+* A connection that drops, or a server that is down or busy, for a moment while fetching the UI's third-party libraries no longer fails the build of the Docker image or the fetch command: each download is tried again up to three times [see `PR #3133 <https://www.github.com/FlexMeasures/flexmeasures/pull/3133>`_]
 
 Bugfixes
 -----------
