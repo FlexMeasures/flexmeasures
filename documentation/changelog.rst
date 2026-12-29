@@ -9,6 +9,7 @@ v1.1.7 | January xx, 2027
 
 Bugfixes
 -----------
+* ``flexmeasures delete beliefs`` says which data sources and period it deletes beliefs of, rather than suggesting that a sensor lost all its data, and with ``--end`` it keeps the events still going on at that time, some of which it used to delete without counting them [see `PR #3124 <https://www.github.com/FlexMeasures/flexmeasures/pull/3124>`_]
 * ``flexmeasures edit transfer-parenthood`` refuses to give an asset itself or one of its descendants as its parent, instead of running forever [see `PR #3127 <https://www.github.com/FlexMeasures/flexmeasures/pull/3127>`_]
 
 

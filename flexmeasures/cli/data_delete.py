@@ -413,14 +413,14 @@ def delete_prognoses(
     "start",
     type=AwareDateTimeField(),
     required=False,
-    help="Delete beliefs about events starting at this datetime. Follow up with a timezone-aware datetime in ISO 6801 format.",
+    help="Delete only beliefs about events starting at or after this datetime. Follow up with a timezone-aware datetime in ISO 6801 format.",
 )
 @click.option(
     "--end",
     "end",
     type=AwareDateTimeField(),
     required=False,
-    help="Delete beliefs about events ending at this datetime. Follow up with a timezone-aware datetime in ISO 6801 format.",
+    help="Delete only beliefs about events ending at or before this datetime. Follow up with a timezone-aware datetime in ISO 6801 format.",
 )
 @click.option(
     "--force/--no-force", default=False, help="Skip warning about consequences."
@@ -452,7 +452,11 @@ def delete_beliefs(  # noqa: C901
     if start is not None:
         event_filters += [TimedBelief.event_start >= start]
     if end is not None:
-        event_filters += [TimedBelief.event_start + Sensor.event_resolution <= end]
+        # Without tying the sensor to the belief, the delete statement would take the resolution of any sensor.
+        event_filters += [
+            TimedBelief.sensor_id == Sensor.id,
+            TimedBelief.event_start + Sensor.event_resolution <= end,
+        ]
 
     # Entity filter
     entity_filters = []
@@ -488,16 +492,33 @@ def delete_beliefs(  # noqa: C901
     num_beliefs_up_for_deletion = db.session.scalar(
         select(func.count()).select_from(q.subquery())
     )
-    # repr(entity) includes the IDs, which matters for the confirmation prompt
     if num_beliefs_up_for_deletion == 0:
         done("0 beliefs found.")
         return
+
+    # Describe which beliefs were selected, so that a message about some of the beliefs does not seem to be about all of them.
+    # repr(entity) includes the IDs, which matters for the confirmation prompt
+    selection = "beliefs"
+    if sources:
+        selection += (
+            f" from {join_words_into_a_list([repr(source) for source in sources])}"
+        )
+    if start is not None:
+        selection += f" about events starting at or after {start.isoformat()}"
+    if end is not None:
+        selection += " and" if start is not None else " about events"
+        selection += f" ending at or before {end.isoformat()}"
+    if sensors:
+        location = join_words_into_a_list([repr(sensor) for sensor in sensors])
+    else:
+        location = f"sensors of {join_words_into_a_list([repr(asset) for asset in generic_assets])}"
+
     if not force:
-        if sensors:
-            prompt = f"Delete all {num_beliefs_up_for_deletion} beliefs on {join_words_into_a_list([repr(sensor) for sensor in sensors])}?"
-        elif generic_assets:
-            prompt = f"Delete all {num_beliefs_up_for_deletion} beliefs on sensors of {join_words_into_a_list([repr(asset) for asset in generic_assets])}?"
-        click.confirm(prompt, abort=True)
+        quantifier = "" if source_filters or event_filters else "all "
+        click.confirm(
+            f"Delete {quantifier}{num_beliefs_up_for_deletion} {selection} on {location}?",
+            abort=True,
+        )
     db.session.execute(
         delete(TimedBelief).where(*entity_filters, *event_filters, *source_filters)
     )
@@ -506,18 +527,7 @@ def delete_beliefs(  # noqa: C901
     num_beliefs_after = db.session.scalar(
         select(func.count()).select_from(q.subquery())
     )
-    # only show the entity names for the final confirmation
-    message = f"{num_beliefs_after} beliefs left on sensors "
-    if sensors:
-        message += f"{join_words_into_a_list([sensor.name for sensor in sensors])}"
-    elif generic_assets:
-        message += (
-            f"of {join_words_into_a_list([asset.name for asset in generic_assets])}"
-        )
-    if start is not None or end is not None:
-        message += " within the specified time window"
-    message += "."
-    done(message)
+    done(f"{num_beliefs_after} {selection} left on {location}.")
 
 
 @fm_delete_data.command("unchanged-beliefs", cls=DeprecatedOptionsCommand)
@@ -566,7 +576,7 @@ def delete_beliefs(  # noqa: C901
     type=AwareDateTimeField(),
     required=False,
     help="Delete records of events ending on or before this datetime."
-    " Instantaneous events exactly at this datetime are kept."
+    " Instantaneous events exactly at this datetime are included."
     " Follow up with a timezone-aware datetime in ISO 6801 format.",
 )
 def delete_unchanged_beliefs(
