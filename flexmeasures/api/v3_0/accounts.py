@@ -570,9 +570,9 @@ class AccountAPI(FlaskView):
             - Accounts
         """
         from flask import request
-        
+
         return audit_log_response(account, request.args), 200
-            
+
     @route("/<id>/annotations", methods=["POST"])
     @use_kwargs({"account": AccountIdField(data_key="id")}, location="path")
     @use_args(annotation_schema)
