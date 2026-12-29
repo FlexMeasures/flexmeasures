@@ -1,3 +1,4 @@
+from copy import deepcopy
 import json
 from datetime import datetime, timedelta
 
@@ -1876,6 +1877,98 @@ def test_copy_device_drops_private_groups_by_asset(
     assert charger_copy.flex_context == {
         "commitments": commitments[2:] if public_feeder else []
     }
+
+
+def _site_limits_shown(asset: GenericAsset) -> list[tuple[int, float]]:
+    """The asset and value of each fixed limit in the graphs of the given asset."""
+    return [
+        (sensor.generic_asset.id, sensor.get_attribute("graph_value"))
+        for entry in asset.validate_sensors_to_show()
+        for plot in entry["plots"]
+        for sensor in plot["sensors"]
+        if sensor.id < 0
+    ]
+
+
+@pytest.mark.parametrize("to_account", [None, "Supplier"])
+def test_copy_site_with_limits_in_graphs(
+    site_with_groups_by_asset, setup_accounts, db, to_account
+):
+    """The graphs of a copied site show the limits of the copy, also in another account, and follow changes to them."""
+    site = site_with_groups_by_asset
+    battery = next(a for a in site.child_assets if a.name == "battery")
+    site.sensors_to_show = [
+        {
+            "title": "Power",
+            "plots": [
+                {"sensor": battery.sensors[0].id},
+                {"asset": site.id, "flex-context": "site-power-capacity"},
+                {"asset": battery.id, "flex-model": "power-capacity"},
+            ],
+        }
+    ]
+    db.session.flush()
+    original_graphs = deepcopy(site.sensors_to_show)
+
+    account = setup_accounts[to_account] if to_account else None
+    site_copy = copy_asset(site, account=account).asset
+
+    battery_copy = next(a for a in site_copy.child_assets if a.name == "battery")
+    assert site_copy.sensors_to_show == [
+        {
+            "title": "Power",
+            "plots": [
+                {"sensor": battery_copy.sensors[0].id},
+                {"asset": site_copy.id, "flex-context": "site-power-capacity"},
+                {"asset": battery_copy.id, "flex-model": "power-capacity"},
+            ],
+        }
+    ]
+    assert site.sensors_to_show == original_graphs
+    assert _site_limits_shown(site_copy) == [(site_copy.id, 100), (battery_copy.id, 10)]
+
+    site_copy.flex_context["site-power-capacity"] = "50 kW"
+    db.session.flush()
+    assert _site_limits_shown(site_copy) == [(site_copy.id, 50), (battery_copy.id, 10)]
+    assert _site_limits_shown(site) == [(site.id, 100), (battery.id, 10)]
+
+
+@pytest.mark.parametrize(
+    "to_account, public_site, kept",
+    [
+        (None, False, True),  # within its site
+        ("Prosumer", False, False),  # to the top level of the same account
+        ("Supplier", False, False),
+        ("Supplier", True, True),
+    ],
+)
+def test_copy_device_with_site_limit_in_graph(
+    site_with_groups_by_asset, setup_accounts, db, to_account, public_site, kept
+):
+    """The graph of a copied device keeps the limit of its site, if the copy is part of that site or the site is public."""
+    site = site_with_groups_by_asset
+    battery = next(a for a in site.child_assets if a.name == "battery")
+    if public_site:
+        site.account_id = None
+    site_limit = {"asset": site.id, "flex-context": "site-power-capacity"}
+    battery.sensors_to_show = [
+        {
+            "title": "Power",
+            "plots": [
+                site_limit,
+                {"asset": battery.id, "flex-model": "power-capacity"},
+            ],
+        }
+    ]
+    db.session.flush()
+
+    account = setup_accounts[to_account] if to_account else None
+    battery_copy = copy_asset(battery, account=account).asset
+
+    own_limit = {"asset": battery_copy.id, "flex-model": "power-capacity"}
+    assert battery_copy.sensors_to_show == [
+        {"title": "Power", "plots": [site_limit, own_limit] if kept else [own_limit]}
+    ]
 
 
 @pytest.mark.parametrize("by_sensor", [False, True])
