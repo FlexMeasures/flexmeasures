@@ -7,6 +7,7 @@ from io import TextIOBase
 
 import click
 import pandas as pd
+from timely_beliefs import NominalDuration
 from flask import current_app as app
 from flask.cli import with_appcontext
 from marshmallow import ValidationError
@@ -48,6 +49,7 @@ from flexmeasures.data.services.connector_pairing import (
 from flexmeasures.data.services.generic_assets import cross_account_parent_warning
 from flexmeasures.data.services.plan_quotas import get_organisations_over_plan_quotas
 from flexmeasures.data.models.time_series import TimedBelief
+from flexmeasures.data.queries.utils import event_end
 from flexmeasures.data.utils import save_to_db
 from flexmeasures.cli.utils import (
     LoggedClickExceptionGroup,
@@ -57,10 +59,12 @@ from flexmeasures.cli.utils import (
     abort,
     abort_on_invalid_definition,
     assemble_automation_dependencies,
+    parse_event_resolution,
     validate_rate_limit_cli,
     warn_plan_quota_restrictions,
 )
 from flexmeasures.utils.flexmeasures_inflection import pluralize
+from flexmeasures.utils.time_utils import duration_isoformat, typical_length
 from flexmeasures.utils.secrets_utils import store_account_secret, store_asset_secret
 
 
@@ -815,10 +819,11 @@ def edit_secret(
 )
 @click.option(
     "--event-resolution",
-    "event_resolution_in_minutes",
-    type=int,
+    "event_resolution",
+    type=str,
     required=True,
-    help="New event resolution as an integer number of minutes.",
+    callback=parse_event_resolution,
+    help="New event resolution as an ISO 8601 duration, such as PT15M, PT1H or P1D (a calendar day), or as an integer number of minutes.",
 )
 @click.option(
     "--from",
@@ -841,13 +846,12 @@ def edit_secret(
 )
 def resample_sensor_data(
     sensor_ids: list[int],
-    event_resolution_in_minutes: int,
+    event_resolution: timedelta | NominalDuration,
     start_str: str | None = None,
     end_str: str | None = None,
     skip_integrity_check: bool = False,
 ):
     """Assign a new event resolution to an existing sensor and resample its data accordingly."""
-    event_resolution = timedelta(minutes=event_resolution_in_minutes)
     event_starts_after = pd.Timestamp(start_str)  # note that "" or None becomes NaT
     event_ends_before = pd.Timestamp(end_str)
     for sensor_id in sensor_ids:
@@ -865,8 +869,10 @@ def resample_sensor_data(
         )
         if not skip_integrity_check:
             message = ""
-            if sensor.event_resolution < event_resolution:
-                message += f"Downsampling {sensor} to {event_resolution} will result in a loss of data. "
+            if typical_length(sensor.event_resolution) < typical_length(
+                event_resolution
+            ):
+                message += f"Downsampling {sensor} to {duration_isoformat(event_resolution)} will result in a loss of data. "
             click.confirm(
                 message
                 + f"Data before:\n{df_original}\nData after:\n{df_resampled}\nMean before: {df_original['event_value'].mean()}\nMean after: {df_resampled['event_value'].mean()}\nContinue?",
@@ -875,7 +881,7 @@ def resample_sensor_data(
 
         AssetAuditLog.add_record(
             sensor.generic_asset,
-            f"Resampled sensor data for sensor '{sensor.name}': {sensor.id} to {event_resolution} from {sensor.event_resolution}",
+            f"Resampled sensor data for sensor '{sensor.name}': {sensor.id} to {duration_isoformat(event_resolution)} from {duration_isoformat(sensor.event_resolution)}",
         )
 
         # Update sensor
@@ -888,7 +894,7 @@ def resample_sensor_data(
             query = query.filter(TimedBelief.event_start >= event_starts_after)
         if not pd.isnull(event_ends_before):
             query = query.filter(
-                TimedBelief.event_start + sensor.event_resolution <= event_ends_before
+                event_end(TimedBelief.event_start, sensor) <= event_ends_before
             )
         db.session.execute(query)
         save_to_db(df_resampled, bulk_save_objects=True)

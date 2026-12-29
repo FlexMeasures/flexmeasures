@@ -9,7 +9,11 @@ from marshmallow import (
 )
 
 from flexmeasures.data.schemas.sensors import SensorIdField
-from flexmeasures.data.schemas import AwareDateTimeField, DurationField
+from flexmeasures.data.schemas import (
+    AwareDateTimeField,
+    DurationField,
+    ResolutionField,
+)
 from flexmeasures.data.schemas.sources import DataSourceIdField
 from flexmeasures.data.schemas.account import AccountIdOrListField
 from flexmeasures.data.schemas.utils import SupportsLegacyFieldAliases
@@ -68,7 +72,7 @@ class Input(SupportsLegacyFieldAliases, Schema):
         data_key="one-deterministic-belief-per-event-per-source"
     )
     most_recent_only = fields.Boolean(data_key="most-recent-only")
-    resolution = DurationField()
+    resolution = ResolutionField()
     sum_multiple = fields.Boolean(data_key="sum-multiple")
 
     lower = fields.Raw(
