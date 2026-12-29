@@ -35,9 +35,7 @@ Infrastructure / Support
 
 Bugfixes
 -----------
-* The UI's pop-up messages show what users typed or uploaded, such as the title of a graph or the contents of a file, as plain text, so it can no longer run a script in someone's browser. A plugin that shows a message with markup of its own now needs to pass ``{ html: true }`` to ``showToast`` [see `GHSA-8jhg-vp9f-mqwh <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-8jhg-vp9f-mqwh>`_]
-* When choosing what an asset's graphs show, a sensor without a unit is listed as dimensionless, rather than with nothing after "Unit:"
-* The list of sensors on an asset's Context page shows their units again, rather than a column with links
+* The UI's pop-up messages show what users typed or uploaded, such as the title of a graph or the contents of a file, as plain text, so it can no longer run a script in someone's browser. A plugin that shows a message with markup of its own now needs to pass ``{ html: true }`` to ``showToast``. Sensor units no longer go missing on the Context page and in the graph editor [see `GHSA-8jhg-vp9f-mqwh <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-8jhg-vp9f-mqwh>`_]
 * A ``PandasReporter`` converting power to energy (e.g. kW to kWh) for an input sensor whose resolution differs from the report's now uses the report's resolution, rather than reporting too little or too much energy [see `PR #2876 <https://www.github.com/FlexMeasures/flexmeasures/pull/2876>`_]
 * After saving attributes in the attributes editor, the asset, sensor and organisation pages reload, so they show the saved attributes rather than the ones from before [see `PR #3048 <https://www.github.com/FlexMeasures/flexmeasures/pull/3048>`_]
 * An organisation page lists its own client organisations again, rather than also their clients [see `PR #3071 <https://www.github.com/FlexMeasures/flexmeasures/pull/3071>`_]
