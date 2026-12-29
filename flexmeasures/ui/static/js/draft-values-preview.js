@@ -14,7 +14,7 @@
 
 import { calendarEventEdges, eventStartAfter } from "./daterange-utils.js";
 import { DRAFT_VALUES_RECORDED_EVENT, eventsDuration } from "./draft-values.js";
-import { apiErrorText } from "./ui-utils.js";
+import { extractApiErrorMessage } from "./ui-utils.js";
 
 // The repeat choices, as POST /sensors/<id>/data names them ("none" means saving the draft values only).
 export const REPEAT_CHOICES = ["none", "daily", "workdays", "weekends", "same-weekday"];
@@ -434,9 +434,10 @@ export async function requestJson(url, init) {
   return { ok: response.ok, status: response.status, body: body };
 }
 
-// The API's message for a refused request, as plain text.
+// The API's message for a refused request, on one line.
 export function errorText(answer) {
-  return apiErrorText(answer.body, "The request failed (" + answer.status + ").");
+  const message = extractApiErrorMessage(answer.body, "The request failed (" + answer.status + ").");
+  return message.replace(/\s+/g, " ").trim();
 }
 
 /**

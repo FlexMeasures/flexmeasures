@@ -64,7 +64,7 @@ sensor {% endblock %} {% block divs %}
 </div>
 
 <script type="module">
-  import { apiBasePath, apiErrorText, escapeHtml } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
+  import { apiBasePath, extractApiErrorMessage } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
 
   const sensorForm = document.getElementById("sensorForm");
   const alertBox = document.getElementById("alertbox");
@@ -115,7 +115,7 @@ sensor {% endblock %} {% block divs %}
       document.getElementById("name").value = "";
     } else {
       const errorData = await response.json().catch(() => null); // not every error answer is JSON
-      showToast("Error: " + escapeHtml(apiErrorText(errorData, response.statusText)), "error");
+      showToast("Error: " + extractApiErrorMessage(errorData, response.statusText), "error");
     }
   }
 

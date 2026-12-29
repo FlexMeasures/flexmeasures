@@ -42,7 +42,7 @@ def test_flatten_error_payload(assert_js):
         eq("nothing gives nothing", flattenErrorPayload(null), []);
         eq("nested fields are named by their path",
            flattenErrorPayload({flex_context: {"site-power-capacity": ["Not a valid quantity."]}}),
-           ["\\n <b>flex_context.site-power-capacity</b>: Not a valid quantity."]);
+           ["flex_context.site-power-capacity: Not a valid quantity."]);
         eq("each message in a list is kept",
            flattenErrorPayload({name: ["Too short.", "Not unique."]}).length, 2);
         """)
@@ -54,11 +54,11 @@ def test_extract_api_error_message(assert_js):
         import { extractApiErrorMessage } from "/js/ui-utils.js";
         eq("validation errors are preferred",
            extractApiErrorMessage({message: {json: {name: ["Missing data for required field."]}}, status: 422}),
-           "<b>name</b>: Missing data for required field.");
+           "name: Missing data for required field.");
         eq("then a message", extractApiErrorMessage({message: "Asset not found", status: 404}), "Asset not found");
         eq("then an error", extractApiErrorMessage({error: "Forbidden"}), "Forbidden");
         eq("several messages are joined",
-           extractApiErrorMessage({message: {json: {a: ["x"], b: ["y"]}}}), "<b>a</b>: x; <b>b</b>: y");
+           extractApiErrorMessage({message: {json: {a: ["x"], b: ["y"]}}}), "a: x; b: y");
         eq("without a body, the fallback is used", extractApiErrorMessage(null, "Bad Gateway"), "Bad Gateway");
         eq("without either, something is still said", extractApiErrorMessage(undefined), "Unknown error");
         eq("an empty body falls back too", extractApiErrorMessage({}, "Bad Request"), "Bad Request");
@@ -78,20 +78,6 @@ def test_reactive_state(assert_js):
         const [getQuiet, setQuiet] = createReactiveState("a");
         setQuiet("b");
         eq("a render function is optional", getQuiet(), "b");
-        """)
-
-
-def test_api_error_text(assert_js):
-    """Unlike extractApiErrorMessage, this gives no markup, so that it can be escaped as a whole."""
-    assert_js("""
-        import { apiErrorText } from "/js/ui-utils.js";
-        eq("a refused field is named, without markup",
-           apiErrorText({message: {json: {event_resolution: ["FlexMeasures only support multiples of 1 minute."]}}}),
-           "event_resolution: FlexMeasures only support multiples of 1 minute.");
-        eq("several fields fit on one line",
-           apiErrorText({message: {json: {name: ["Too long."], unit: ["Unknown."]}}}), "name: Too long.; unit: Unknown.");
-        eq("a message about the whole request stays as it is", apiErrorText({message: "Not allowed."}), "Not allowed.");
-        eq("without a JSON answer, the fallback is used", apiErrorText(null, "Bad Gateway"), "Bad Gateway");
         """)
 
 

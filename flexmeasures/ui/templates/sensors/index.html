@@ -454,7 +454,7 @@ For the data, note the following:
                               </tr>
                               <tr>
                                   <th>Unit</th>
-                                  <td>{% if sensor.unit == "" %}<span title="A sensor recording numbers rather than physical or economical quantities.">dimensionless</span>{% else %}{{ sensor.unit }}{% endif %}</td>
+                                  <td>{% from "_macros.html" import unit_html %}{{ unit_html(sensor.unit) }}</td>
                               </tr>
                               <tr>
                                   <th>Event resolution</th>
@@ -695,9 +695,9 @@ For the data, note the following:
             await new Promise(resolve => setTimeout(resolve, 2000));
             window.location.reload();
         } else {
-            const { apiErrorText, escapeHtml } = await import("{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}");
+            const { extractApiErrorMessage } = await import("{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}");
             const errorData = await response.json().catch(() => null); // not every error answer is JSON
-            showToast("Error: " + escapeHtml(apiErrorText(errorData, response.statusText)), "error");
+            showToast("Error: " + extractApiErrorMessage(errorData, response.statusText), "error");
         }
     }
 

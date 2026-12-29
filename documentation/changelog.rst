@@ -31,8 +31,10 @@ New features
 
 Infrastructure / Support
 -------------------------
+* The documentation on commitments explains the sign of the deviation prices (a negative ``down-price`` penalises falling short of the baseline), with an example that rewards charging on own solar power [see `PR #3121 <https://www.github.com/FlexMeasures/flexmeasures/pull/3121>`_]
 * Five API tests that passed only after an earlier test had created the user they log in as now set up that user themselves, so each of them also passes when run on its own [see `PR #3079 <https://www.github.com/FlexMeasures/flexmeasures/pull/3079>`_]
 * A pre-commit hook (also run in CI) catches database migrations with more than one head, such as after merging two branches that each added a migration, and names the ``flexmeasures db merge`` command that joins them [see `PR #3078 <https://www.github.com/FlexMeasures/flexmeasures/pull/3078>`_]
+* Hosts whose database server provides TimescaleDB can store time series data in a compressed hypertable, which takes far less disk space, using the new ``flexmeasures db-ops enable-timescaledb`` command (and go back with ``flexmeasures db-ops disable-timescaledb``) [see `PR #2909 <https://www.github.com/FlexMeasures/flexmeasures/pull/2909>`_]
 * Plugins that import data of an outside party, such as a market or weather service, can name that party's organisation (by overwriting ``get_provider_account`` in their data generator), so that the data their automations record on public assets can be filtered by organisation with ``source-account`` [see `PR #3094 <https://www.github.com/FlexMeasures/flexmeasures/pull/3094>`_]
 
 * Upgrade the locked dependencies (which the Docker image installs), notably sentry-sdk to 3, python-dateutil to 4, croniter to 8, flask-security-too to 5.9.4 and highspy to 1.16; logged errors keep reaching Sentry as events and refresh-token retries within the grace period keep returning the same replacement token, as before, while descriptions in the OpenAPI spec now use Markdown instead of HTML markup, and the solver tests accept the behaviour of both HiGHS 1.15 and 1.16, so they also pass against an older highspy than the lock installs [see `PR #3043 <https://www.github.com/FlexMeasures/flexmeasures/pull/3043>`_]
@@ -46,40 +48,53 @@ Bugfixes
 * The toy tutorial's setup on your own PC gives its database user the rights to create tables (needed from PostgreSQL 15 on), as does the database setup in the hosting docs, and the toy tutorial and the quickstart quote ``SECURITY_TOTP_SECRETS`` for the shell [see `PR #3075 <https://www.github.com/FlexMeasures/flexmeasures/pull/3075>`_]
 * The API refuses attributes of an asset, sensor or organisation that are not a JSON object (such as a list) with a message saying so, rather than failing with a server error [see `PR #3072 <https://www.github.com/FlexMeasures/flexmeasures/pull/3072>`_]
 * Posting sensor data with an empty or missing list of values, or with a request body that is not a JSON object, is refused with a message on what to send, rather than failing with a server error [see `PR #3073 <https://www.github.com/FlexMeasures/flexmeasures/pull/3073>`_]
+* Uploading a file with sensor data that cannot be read, such as one with text instead of a number, is refused with a message that names the file and says what is wrong with it, rather than failing with a server error [see `PR #3122 <https://www.github.com/FlexMeasures/flexmeasures/pull/3122>`_]
 * On asset and user pages, users whose menu has no *Assets* or *Users* item, such as users without admin rights, see *My Account* highlighted, as they reach those pages through it [see `PR #3025 <https://www.github.com/FlexMeasures/flexmeasures/pull/3025>`_]
 * The audit log no longer says a change to an organisation or an automation was made "via API" when it may have been made in the UI, which makes its changes through the API, too; it now says "via the API or UI" [see `PR #3024 <https://www.github.com/FlexMeasures/flexmeasures/pull/3024>`_]
 * After saving the graphs of an asset, limits shown from a flex-context or flex-model stay in the graph they were added to, rather than moving to a graph of their own until the page is reloaded [see `PR #3093 <https://www.github.com/FlexMeasures/flexmeasures/pull/3093>`_]
 * When the operating system of the server is set to another timezone than UTC, hovering over the last login of a user shows the right time in ``FLEXMEASURES_TIMEZONE``, and ``flexmeasures show account`` tells correctly how long ago users logged in, where both used to be off by the difference; hovering over *never* no longer shows the current time [see `PR #3107 <https://www.github.com/FlexMeasures/flexmeasures/pull/3107>`_ and `PR #3112 <https://www.github.com/FlexMeasures/flexmeasures/pull/3112>`_]
 
 
-v1.2.2 | January xx, 2027
+v1.2.2 | December 29, 2026
 ============================
 
 Infrastructure / Support
 -------------------------
 * Schedules with reaction rules no longer serve the undocumented ``react`` and ``band`` of the v1.2.0 release candidates: each reaction object holds the ``reference`` and ``curve`` (and any ``groups``), from which clients can derive both [see `PR #3097 <https://www.github.com/FlexMeasures/flexmeasures/pull/3097>`_]
+* FlexMeasures 1.2.2 requires timely-beliefs below 6, in which a resolution of 24 hours no longer means a calendar day, so that a fresh ``pip install flexmeasures`` keeps working once timely-beliefs 6 is released; support for it follows in a later minor version of FlexMeasures (see `timely-beliefs PR #291 <https://www.github.com/SeitaBV/timely-beliefs/pull/291>`_)
 
 Bugfixes
 -----------
+* The UI's pop-up messages and the list of sensors on an asset's Properties page show what users typed or uploaded, such as the name of a sensor, the title of a graph or the contents of a file, as plain text, so it can no longer run a script in someone's browser. A plugin that shows a message with markup of its own now needs to pass ``{ html: true }`` to ``showToast``. Sensor units no longer go missing on the Context page and in the graph editor [see `GHSA-8jhg-vp9f-mqwh <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-8jhg-vp9f-mqwh>`_]
 * Polling a job that waits for another one (such as each device's job in a sequential schedule, or a forecast over several cycles) tells the client what it waits for, rather than failing with a server error, and the job id returned for a sequential schedule serves each device's schedule [see `PR #3074 <https://www.github.com/FlexMeasures/flexmeasures/pull/3074>`_]
 * A device with reaction rules that stayed off in the plan, because its least power (as set by its ``operation-modes``) did not fit within a site capacity, reacts once the load leaves room for it [see `PR #3113 <https://www.github.com/FlexMeasures/flexmeasures/pull/3113>`_]
 * Around a daylight saving time change, a schedule can start from a state-of-charge reading in the hour that occurs twice, or just before the hour that is skipped, and a file with values in the hour that occurs twice can be uploaded, for sensors in a region's timezone; a file whose times have different UTC offsets, such as before and after the change, can be uploaded to any sensor; these used to fail with ``Cannot infer dst time``, ``nonexistent time`` or ``Mixed timezones detected`` [see `PR #3115 <https://www.github.com/FlexMeasures/flexmeasures/pull/3115>`_]
 
 
-v1.1.6 | January xx, 2027
+v1.1.6 | December 29, 2026
 ============================
+
+Infrastructure / Support
+-------------------------
+* FlexMeasures 1.1.6 requires timely-beliefs below 6, in which a resolution of 24 hours no longer means a calendar day, so that a fresh ``pip install flexmeasures`` keeps working once timely-beliefs 6 is released; support for it follows in a later minor version of FlexMeasures (see `timely-beliefs PR #291 <https://www.github.com/SeitaBV/timely-beliefs/pull/291>`_)
 
 Bugfixes
 -----------
+* The UI's pop-up messages and the list of sensors on an asset's Properties page show what users typed or uploaded, such as the name of a sensor, the title of a graph or the contents of a file, as plain text, so it can no longer run a script in someone's browser. A plugin that shows a message with markup of its own now needs to pass ``{ html: true }`` to ``showToast``. Sensor units no longer go missing on the Context page and in the graph editor [see `GHSA-8jhg-vp9f-mqwh <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-8jhg-vp9f-mqwh>`_]
 * Polling a job that waits for another one (such as each device's job in a sequential schedule, or a forecast over several cycles) tells the client what it waits for, rather than failing with a server error, and the job id returned for a sequential schedule serves each device's schedule [see `PR #3074 <https://www.github.com/FlexMeasures/flexmeasures/pull/3074>`_]
 * Around a daylight saving time change, a schedule can start from a state-of-charge reading in the hour that occurs twice, or just before the hour that is skipped, and a file with values in the hour that occurs twice can be uploaded, for sensors in a region's timezone; these used to fail with ``Cannot infer dst time`` or ``nonexistent time`` [see `PR #3115 <https://www.github.com/FlexMeasures/flexmeasures/pull/3115>`_]
 
 
-v1.0.6 | January xx, 2027
+v1.0.6 | December 29, 2026
 ============================
+
+Infrastructure / Support
+-------------------------
+* FlexMeasures 1.0.6 requires timely-beliefs below 6, in which a resolution of 24 hours no longer means a calendar day, so that a fresh ``pip install flexmeasures`` keeps working once timely-beliefs 6 is released; support for it follows in a later minor version of FlexMeasures (see `timely-beliefs PR #291 <https://www.github.com/SeitaBV/timely-beliefs/pull/291>`_)
 
 Bugfixes
 -----------
+* The UI's pop-up messages, lists of sensors, the asset and sensor pages and KPI cards show what users typed or uploaded, such as the name of a sensor, the title of a graph or the name of a file, as plain text, so it can no longer run a script in someone's browser. A plugin that shows a message with markup of its own now needs to pass ``{ html: true }`` to ``showToast``. Sensor units no longer go missing in the graph editor [see `GHSA-8jhg-vp9f-mqwh <https://github.com/FlexMeasures/flexmeasures/security/advisories/GHSA-8jhg-vp9f-mqwh>`_]
 * Polling a job that waits for another one (such as each device's job in a sequential schedule, or a forecast over several cycles) tells the client what it waits for, rather than failing with a server error, and the job id returned for a sequential schedule serves each device's schedule [see `PR #3074 <https://www.github.com/FlexMeasures/flexmeasures/pull/3074>`_]
 * Around a daylight saving time change, a schedule can start from a state-of-charge reading in the hour that occurs twice, or just before the hour that is skipped, and a file with values in the hour that occurs twice can be uploaded, for sensors in a region's timezone; these used to fail with ``Cannot infer dst time`` or ``nonexistent time`` [see `PR #3115 <https://www.github.com/FlexMeasures/flexmeasures/pull/3115>`_]
 

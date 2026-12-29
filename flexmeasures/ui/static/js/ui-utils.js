@@ -643,7 +643,7 @@ export function flattenErrorPayload(payload, parentKey = null) {
   ) {
     return [
       parentKey
-        ? `\n <b>${parentKey}</b>: ${String(payload)}`
+        ? `${parentKey}: ${String(payload)}`
         : String(payload),
     ];
   }
@@ -683,23 +683,6 @@ export function extractApiErrorMessage(errorData, fallbackMessage) {
     if (lines.length > 0) return lines.join("; ");
   }
   return fallbackMessage || "Unknown error";
-}
-
-/**
- * The same message as `extractApiErrorMessage`, as plain text on one line.
- *
- * `extractApiErrorMessage` marks field names up in HTML, but leaves the API's own words, which may repeat what a user typed, unescaped.
- * Use this one to set as textContent, or to pass through `escapeHtml` into markup.
- *
- * @param {any} errorData - The error response data object.
- * @param {string} fallbackMessage - Message to return if no error found (e.g., response.statusText).
- * @returns {string} Readable error message, without markup.
- */
-export function apiErrorText(errorData, fallbackMessage) {
-  return extractApiErrorMessage(errorData, fallbackMessage)
-    .replace(/<\/?b>/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
 }
 
 /** Append the local retry time from an HTTP Retry-After header, if available. */
@@ -769,9 +752,6 @@ function confirmAndFetch(confirmMessage, url, options, onSuccess, errorPrefix) {
  * Copying an asset copies its automations too, but an automation that cannot be copied safely is skipped,
  * so say which ones those were and why, rather than let the user find out when a forecast never arrives.
  *
- * An automation's name is whatever a user typed, and `showToast` renders the message as HTML,
- * so the parts that come from the response are escaped here.
- *
  * @param {object} data - The copy endpoint's response body.
  * @returns {boolean} - Whether anything was reported, so the caller can leave the toast up long enough to read.
  */
@@ -784,9 +764,9 @@ export function reportSkippedAutomations(data) {
     .map(
       (automation) =>
         '"' +
-        escapeHtml(automation.name) +
+        automation.name +
         '" — ' +
-        escapeHtml(automation.reason),
+        automation.reason,
     )
     .join(" ");
   showToast(

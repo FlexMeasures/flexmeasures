@@ -1095,6 +1095,8 @@ class SensorDataFileSchema(SensorDataFileDescriptionSchema):
         belief_time = fields.pop("prior", None)
         if belief_time is None and not belief_time_measured_instantly:
             belief_time = pd.Timestamp.now("UTC")
+        # Looked up here, so that a database error is not reported as an error in a file
+        source = get_or_create_source(self.source_user or current_user)
 
         errors = {}
         for i, file in enumerate(files):
@@ -1102,7 +1104,7 @@ class SensorDataFileSchema(SensorDataFileDescriptionSchema):
                 bdf = tb.read_csv(
                     file,
                     sensor,
-                    source=get_or_create_source(self.source_user or current_user),
+                    source=source,
                     belief_time=belief_time,
                     belief_horizon=(
                         pd.Timedelta(days=0) if belief_time_measured_instantly else None
@@ -1168,15 +1170,13 @@ class SensorDataFileSchema(SensorDataFileDescriptionSchema):
                         )
                 dfs.append(bdf)
             except Exception as e:
-                error_message = (
-                    f"Invalid content in file: {file.filename}. Failed with: {str(e)}"
-                )
+                error_message = f"Invalid content in file: {file.filename}. Failed with: {describe_file_error(e)}"
                 current_app.logger.info(
                     f"Upload failed for sensor {sensor.id}. {error_message}"
                 )
-                errors[i] = error_message
+                errors[i] = [error_message]
         if errors:
-            raise ValidationError(errors)
+            raise ValidationError({"uploaded-files": errors})
         fields["data"] = dfs
         fields["filenames"] = [file.filename for file in files]
         return fields
@@ -1193,6 +1193,24 @@ def follow_the_calendar(
         return False
     starts = pd.DatetimeIndex(event_starts).unique().sort_values()
     return bool((starts[:-1] + resolution == starts[1:]).all())
+
+
+def describe_file_error(error: Exception) -> str:
+    """Say what is wrong with an uploaded file, for a user who cannot see our code.
+
+    >>> describe_file_error(ValueError("event values should be numeric"))
+    'event values should be numeric'
+    >>> describe_file_error(ValueError("No such time. You might want to try: passing `format`"))
+    'No such time.'
+    """
+    if isinstance(error, KeyError):
+        # The message of a KeyError may be just the name of the column
+        return (
+            "a column is missing. The file should have the columns event_start (times) and event_value (numbers), "
+            "separated by commas in case of a CSV file."
+        )
+    # Leave out the advice pandas gives to programmers
+    return str(error).split(" You might want to try:")[0]
 
 
 def floor_bdf_event_starts(
