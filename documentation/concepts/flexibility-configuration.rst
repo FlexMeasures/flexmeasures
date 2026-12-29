@@ -540,6 +540,7 @@ Storage shared by several devices is valued once.
 Storage of a commodity without a price, such as a heat buffer behind a heat pump, gets its value from the commodities that feed it.
 Separate storages that could serve the same demand share its value.
 
+Limits and prices on a group of devices count after the schedule, too, with each device counting for its ``share`` (see :ref:`several_groups`).
 Peak prices do not count after the schedule, and neither does the minimum power of ``operation-modes``.
 Where ``operation-modes`` state their own efficiencies, those do count: the heat of a heat pump is worth what its compressor would use for it, unless the backup heater is needed, too.
 Storage gets no value if energy is free after the schedule, or if nothing limits how much energy it can take in.

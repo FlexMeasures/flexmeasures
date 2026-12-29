@@ -2165,9 +2165,12 @@ class MetaStorageScheduler(Scheduler):
                         devices,
                         clock.repeat_last_day(constraints["derivative min"]),
                         clock.repeat_last_day(constraints["derivative max"]),
+                        shares,
                     )
-                    for devices, constraints in zip(
-                        self.ems_constraint_groups, ems_constraints
+                    for devices, constraints, shares in zip(
+                        self.ems_constraint_groups,
+                        ems_constraints,
+                        self.ems_constraint_shares,
                     )
                 ],
                 coupling_groups=self.coupling_groups,
