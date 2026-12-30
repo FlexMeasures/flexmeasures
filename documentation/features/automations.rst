@@ -203,7 +203,7 @@ Refer to a sensor instead, which says where to look rather than what was true on
 
 Without offsets (see :ref:`automation_timing`), the start is calculated afresh from the server time on each run.
 It is floored to the fixed, positive ``resolution`` when given, or otherwise to the minute.
-The ``duration`` must be positive; ``resolution`` does not accept nominal durations such as a month.
+The ``duration`` must be positive; ``resolution`` does not accept durations in calendar units, such as ``P1D`` or a month, as not every one of these takes equally long (use ``PT24H`` for steps of 24 hours).
 As usual, the flex-context and flex-model can also (partly) live on the asset itself, in which case a minimal trigger message suffices.
 
 For example, this automation queues a scheduling job every hour, each time scheduling the next 12 hours:

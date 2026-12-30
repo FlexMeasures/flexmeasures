@@ -2,6 +2,7 @@
 
 import json
 
+import pandas as pd
 import pytest
 
 from flexmeasures.data.models.charts.chart_types import CHARGE_POINT_CHART_NAMES
@@ -318,7 +319,7 @@ def test_zooming_keeps_sessions_and_rescales_the_companion_subplots(
         }
         const names = {sessionsTitle: "Sessions", companionTitles: ["Power flow by type"], powerFlowTitle: "Power flow by type", powerSensorName: "charge points power"};
         renderFastChart("sessions-zoom", rows, {
-            groupSpec: [{title: "Power flow by type", sensorIds: [99]}], datasetName: "sessions", isSensorPage: false,
+            groupSpec: [{title: "Power flow by type", "sensor-ids": [99]}], datasetName: "sessions", isSensorPage: false,
             chartType: "charge-point-sessions", chargePointChart: names,
         });
         const chart = echarts.getInstanceByDom(container);
@@ -376,7 +377,7 @@ def test_hovering_a_session_highlights_no_other_charger(assert_js, echarts_avail
         }
         const names = {sessionsTitle: "Sessions", companionTitles: ["Power flow by type"], powerFlowTitle: "Power flow by type", powerSensorName: "charge points power"};
         renderFastChart("sessions-emphasis", rows, {
-            groupSpec: [{title: "Power flow by type", sensorIds: [99]}], datasetName: "sessions", isSensorPage: false,
+            groupSpec: [{title: "Power flow by type", "sensor-ids": [99]}], datasetName: "sessions", isSensorPage: false,
             chartType: "charge-point-sessions", chargePointChart: names,
         });
         const chart = echarts.getInstanceByDom(container);
@@ -429,7 +430,7 @@ def test_a_tooltip_describes_only_the_subplot_under_the_pointer(
         }
         const names = {sessionsTitle: "Sessions", companionTitles: ["Power flow by type"], powerFlowTitle: "Power flow by type", powerSensorName: "charge points power"};
         renderFastChart("subplot-tooltip", rows, {
-            groupSpec: [{title: "Power flow by type", sensorIds: [99]}], datasetName: "sessions", isSensorPage: false,
+            groupSpec: [{title: "Power flow by type", "sensor-ids": [99]}], datasetName: "sessions", isSensorPage: false,
             chartType: "charge-point-sessions", chargePointChart: names,
         });
         const chart = echarts.getInstanceByDom(container);
@@ -735,6 +736,62 @@ def test_yearly_bars_crossing_the_window_are_both_drawn(assert_js, echarts_avail
     )
 
 
+@pytest.mark.parametrize(
+    "calendar, starts",
+    [
+        ({"months": 1, "days": 0}, ["2026-01-01", "2026-02-01", "2026-03-01"]),
+        ({"months": 0, "days": 1}, ["2026-03-28", "2026-03-29", "2026-03-30"]),
+    ],
+)
+def test_bars_of_calendar_months_and_days_touch(
+    assert_js, echarts_available, calendar, starts
+):
+    """Each bar runs until the next one starts, without a gap or an overlap, although not all months and days last equally long."""
+    midnights = pd.DatetimeIndex(starts).tz_localize("Europe/Amsterdam")
+    end = midnights[-1] + pd.DateOffset(**calendar)
+    rows = [
+        {
+            "event_start": int(start.timestamp() * 1000),
+            "event_value": 10 + i,
+            "belief_horizon": 0,
+            "sensor": {
+                "id": 1,
+                "name": "Energy",
+                "unit": "kWh",
+                "event_resolution": 2629746 if calendar["months"] else 86400,
+                "calendar": {**calendar, "timezone": "Europe/Amsterdam"},
+            },
+            "source": {"id": 1, "name": "Meter", "type": "other"},
+        }
+        for i, start in enumerate(midnights)
+    ]
+    assert_js(
+        LOAD_ECHARTS
+        + f"""
+        const rows = {json.dumps(rows)};
+        const end = {int(end.timestamp() * 1000)};
+    """
+        + """
+        const { renderFastChart } = await import("/js/fast-chart.js?calendar-bars");
+        const container = document.createElement("div");
+        container.id = "calendar-bars";
+        container.style.cssText = "width: 1000px; height: 500px;";
+        document.body.appendChild(container);
+        const timeWindow = {start: rows[0].event_start, end: end};
+        renderFastChart("calendar-bars", rows, {chartType: "bar-chart", groupSpec: [], isSensorPage: true, datasetName: "energy", timeWindow});
+        const chart = echarts.getInstanceByDom(container);
+        const data = chart.getModel().getSeriesByIndex(0).getData();
+        const at = (t) => chart.convertToPixel({xAxisIndex: 0}, t).toFixed(1);
+        const edges = [...rows.map((row) => row.event_start), end];
+        rows.forEach((row, i) => {
+            const shape = data.getItemGraphicEl(i).shape;
+            eq(`bar ${i} runs from the start of its event until the next one starts`,
+               [shape.x.toFixed(1), (shape.x + shape.width).toFixed(1)], [at(edges[i]), at(edges[i + 1])]);
+        });
+        """
+    )
+
+
 def test_a_step_line_keeps_an_event_starting_before_the_window(
     assert_js, echarts_available
 ):
@@ -952,7 +1009,7 @@ def test_one_hover_marker_shows_while_moving_along_the_draft_values(
         }));
         const draftValues = [1, 2, 3, 4, 5, 6].map((h) => ({start: new Date(start + h * hour), end: new Date(start + (h + 1) * hour), value: 50}));
         renderFastChart(container.id, rows, {
-            chartType: "line", groupSpec: [{title: "One", sensorIds: [1]}], timeWindow: {start, end: start + 8 * hour}, draftValues,
+            chartType: "line", groupSpec: [{title: "One", "sensor-ids": [1]}], timeWindow: {start, end: start + 8 * hour}, draftValues,
             chargePointChart: CHARGE_POINT_CHART_NAMES,
         });
         const chart = echarts.getInstanceByDom(container);
@@ -1072,7 +1129,7 @@ def test_replay_ruler_moves_by_itself(assert_js, echarts_available):
         for (const chartType of ["line", "bar_chart"]) {
             const opts = {
                 chartType,
-                groupSpec: [{title: "One", sensorIds: [1]}, {title: "Two", sensorIds: [2]}],
+                groupSpec: [{title: "One", "sensor-ids": [1]}, {title: "Two", "sensor-ids": [2]}],
                 timeWindow: {start, end: start + 24 * hour},
                 chargePointChart: CHARGE_POINT_CHART_NAMES,
             };
@@ -1231,7 +1288,7 @@ def test_the_sensor_chart_types_are_drawn_by_their_public_and_legacy_names(asser
             option = undefined;
             renderFastChart(container.id, rows, {
                 chartType, isSensorPage: true,
-                groupSpec: [{title: "Power", sensorIds: [1]}],
+                groupSpec: [{title: "Power", "sensor-ids": [1]}],
                 timeWindow: {start, end: start + 2 * 86400000},
             });
             return JSON.stringify(option);
@@ -1249,6 +1306,48 @@ def test_the_sensor_chart_types_are_drawn_by_their_public_and_legacy_names(asser
         for (const [legacy, publicName] of [["bar_chart", "bar-chart"], ["daily_heatmap", "daily-heatmap"], ["weekly_heatmap", "weekly-heatmap"]]) {
             eq(`${legacy} draws the same chart as ${publicName}`, draw(legacy), draw(publicName));
         }
+        disposeFastChart(container.id);
+        container.remove();
+        """)
+
+
+def test_histogram_tells_apart_a_users_measurements_and_forecasts(assert_js):
+    """A user's sources share the user's name, so the histogram labels them by type, rather than counting them together."""
+    assert_js("""
+        import { renderFastChart, disposeFastChart } from "/js/fast-chart.js";
+        const container = document.createElement("div");
+        container.id = "histogram-sources";
+        container.style.width = "800px";
+        document.body.appendChild(container);
+        let option;
+        const zr = {on() {}, off() {}};
+        window.echarts = {init: () => ({
+            isDisposed: () => false, resize() {}, dispose() {},
+            setOption(value, opts) { if (opts?.notMerge) option = value; },
+            getOption: () => option,
+            getDom: () => container, getZr: () => zr,
+            getModel: () => ({getSeriesByIndex: () => null}),
+            on() {}, off() {}, dispatchAction() {},
+        })};
+        const start = Date.parse("2026-01-05T00:00:00Z");
+        const row = (source) => (hour) => ({
+            event_start: start + hour * 3600000, event_value: hour % 7, belief_horizon: 0,
+            sensor: {id: 1, name: "Power", unit: "kW", event_resolution: 3600},
+            source,
+        });
+        const counts = (rows) => {
+            option = undefined;
+            renderFastChart(container.id, rows, {
+                chartType: "histogram", isSensorPage: true,
+                groupSpec: [{title: "Power", sensorIds: [1]}],
+                timeWindow: {start, end: start + 2 * 86400000},
+            });
+            return option.series.map((s) => [s.name, s.data.reduce((a, b) => a + b, 0)]);
+        };
+        const measured = [...Array(24).keys()].map(row({id: 1, name: "client", type: "other", display_type: "user"}));
+        const forecast = [...Array(48).keys()].map(row({id: 2, name: "client", type: "forecaster", display_type: "forecaster"}));
+        eq("each source has its own bars", counts([...measured, ...forecast]), [["client (user)", 24], ["client (forecaster)", 48]]);
+        eq("a single source goes by its name", counts(measured), [["client", 24]]);
         disposeFastChart(container.id);
         container.remove();
         """)
@@ -1276,7 +1375,7 @@ def test_fixed_value_sensor_does_not_force_linear_interpolation(assert_js):
                 makeRow(t0, 20, -1, "soc-min", 0),
                 makeRow(t0 + step, 20, -1, "soc-min", 0),
             ],
-            [{title: "Mixed interval", sensorIds: [1, -1]}],
+            [{title: "Mixed interval", "sensor-ids": [1, -1]}],
         );
 
         // 2. Real instantaneous sensor (id=2, res=0) + fixed-value sensor (id=-1, res=0) -> linear.
@@ -1287,7 +1386,7 @@ def test_fixed_value_sensor_does_not_force_linear_interpolation(assert_js):
                 makeRow(t0, 20, -1, "soc-min", 0),
                 makeRow(t0 + step, 20, -1, "soc-min", 0),
             ],
-            [{title: "Mixed instantaneous", sensorIds: [2, -1]}],
+            [{title: "Mixed instantaneous", "sensor-ids": [2, -1]}],
         );
 
         // 3. Only fixed-value sensors (id=-1, id=-2, res=0) -> step-after.
@@ -1298,7 +1397,7 @@ def test_fixed_value_sensor_does_not_force_linear_interpolation(assert_js):
                 makeRow(t0, 80, -2, "soc-max", 0),
                 makeRow(t0 + step, 80, -2, "soc-max", 0),
             ],
-            [{title: "Bounds only", sensorIds: [-1, -2]}],
+            [{title: "Bounds only", "sensor-ids": [-1, -2]}],
         );
 
         eq("sensor ids are preserved on grouped series", mixedIntervalAndFixed[0].series.map((s) => s.sensorId), [1, -1]);
@@ -1375,9 +1474,9 @@ def test_the_charge_point_chart_names_passed_in_drive_the_sessions_chart(assert_
         renderFastChart(container.id, rows, {
             chartType: "charge-point-sessions",
             groupSpec: [
-                {title: "Renamed prices", sensorIds: [10]},
-                {title: "Renamed flows", sensorIds: [11, 12]},
-                {title: "Prices", sensorIds: [13]},
+                {title: "Renamed prices", "sensor-ids": [10]},
+                {title: "Renamed flows", "sensor-ids": [11, 12]},
+                {title: "Prices", "sensor-ids": [13]},
             ],
             datasetName: "asset_4", isSensorPage: false, chargePointChart: names,
         });
@@ -1451,7 +1550,7 @@ def test_a_re_render_takes_one_pass_where_it_can(assert_js, echarts_available):
             sensor: {id: 1, name: "Power", unit: "kW", event_resolution: hour},
             source: {id: 1, name: "Meter"},
         }));
-        const opts = {chartType: "line", groupSpec: [{title: "One", sensorIds: [1]}], timeWindow: {start, end: start + 48 * hour}, chargePointChart: CHARGE_POINT_CHART_NAMES};
+        const opts = {chartType: "line", groupSpec: [{title: "One", "sensor-ids": [1]}], timeWindow: {start, end: start + 48 * hour}, chargePointChart: CHARGE_POINT_CHART_NAMES};
         renderFastChart(container.id, rows([0, 5, 10, 5, 0, 5, 10]), opts);
         const chart = echarts.getInstanceByDom(container);
         let passes = 0;
@@ -1492,3 +1591,41 @@ def test_a_re_render_takes_one_pass_where_it_can(assert_js, echarts_available):
         eq("in Pan mode, a re-render lights the Pan button", [panning.zoomButton, panning.panButton], ["#666", "#4e91fc"]);
         check("with the marquee off", panning.marquee !== "emphasis", panning.marquee);
         """.replace("CHARGE_POINT_CHART_NAMES", json.dumps(CHARGE_POINT_CHART_NAMES)))
+
+
+def test_heatmap_axis_title_does_not_overlap_the_labels(assert_js, echarts_available):
+    """The axis title stands above the heatmap, clear of the plot and of the time labels below it."""
+    assert_js("""
+        import { renderFastChart } from "/js/fast-chart.js";
+        await new Promise((resolve) => {
+            const script = document.createElement("script");
+            script.src = "/vendor/echarts.min.js";
+            script.onload = resolve;
+            document.head.appendChild(script);
+        });
+        const start = Date.parse("2026-01-05T00:00:00Z");
+        const rows = [...Array(48).keys()].map((hour) => ({
+            event_start: start + hour * 3600000, event_value: hour % 7, belief_horizon: 0,
+            sensor: {id: 1, name: "Power", unit: "kW", event_resolution: 3600},
+            source: {id: 1, name: "Meter", type: "other"},
+        }));
+        for (const chartType of ["daily-heatmap", "weekly-heatmap"]) {
+            const container = document.createElement("div");
+            container.id = chartType;
+            container.style.width = "900px";
+            document.body.appendChild(container);
+            renderFastChart(chartType, rows, {
+                chartType, isSensorPage: true, groupSpec: [{title: "Power", sensorType: "power", sensorIds: [1]}],
+            });
+            const chart = echarts.getInstanceByDom(container);
+            const title = chart.getOption().yAxis[0].name;
+            const drawn = chart.getZr().storage.getDisplayList(true).find((el) => el.style.text === title);
+            check(`${chartType}: the title is drawn`, !!drawn, title);
+            if (!drawn) continue;
+            const box = drawn.getBoundingRect().clone();
+            if (drawn.transform) box.applyTransform(drawn.transform);
+            const plotTop = chart.getOption().grid[0].top;
+            check(`${chartType}: the title is above the plot`, box.y + box.height <= plotTop, `bottom ${box.y + box.height}, plot ${plotTop}`);
+            check(`${chartType}: the title is within the chart`, box.y >= 0 && box.x >= 0, `x ${box.x}, y ${box.y}`);
+        }
+        """)

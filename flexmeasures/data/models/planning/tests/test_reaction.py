@@ -330,7 +330,7 @@ def test_house_as_forecast_keeps_the_plan(app, db, load_kw):
             assert setpoint == row["p"]
 
 
-def test_react_classes_on_a_mixed_day(app, db):
+def test_react_classes_on_a_mixed_day(app, db, no_value_after_the_schedule):
     """The react share is classified per slot, following the rules of the reaction rules.
 
     Four hourly slots (prices in EUR/MWh as consumption/production, powers in kW):
@@ -384,7 +384,7 @@ def _mode_battery(sensor: Sensor, **extra) -> dict:
     )
 
 
-def test_mode_shaped_plan_is_balanced_at_its_miss(app, db):
+def test_mode_shaped_plan_is_balanced_at_its_miss(app, db, no_value_after_the_schedule):
     """A plan that operation modes keep 0.2 kW off zero still reacts, against the balance point rather than the forecast.
 
     Two hourly slots. In the first, 1.2 kW of surplus sun meets a feed-in price (5) below the import price (50):
@@ -905,7 +905,9 @@ def test_off_the_kink_importing_absorbs_what_crosses_the_kink(app, db):
     assert _react(row, reference - reference) == pytest.approx(0.004, abs=TOLERANCE)
 
 
-def test_off_the_kink_exporting_absorbs_what_crosses_the_kink(app, db):
+def test_off_the_kink_exporting_absorbs_what_crosses_the_kink(
+    app, db, no_value_after_the_schedule
+):
     """A battery discharging while exporting, with feed-in below import, absorbs only the extra load that would make the site import, and follows the plan against extra production.
 
     The battery starts with 8 kWh. Feed-in pays 90 in the first hour, and a 3 kW load meets an import price of 100 in the second,
@@ -957,7 +959,9 @@ def test_off_the_kink_exporting_absorbs_what_crosses_the_kink(app, db):
     assert _react(row, reference - reference) == pytest.approx(-0.005, abs=TOLERANCE)
 
 
-def test_off_the_kink_exporting_at_the_power_limit_follows_the_plan(app, db):
+def test_off_the_kink_exporting_at_the_power_limit_follows_the_plan(
+    app, db, no_value_after_the_schedule
+):
     """A battery at its discharge limit while exporting, with feed-in below import, is off the kink and follows the plan.
 
     The mirror of the charger at its limit while importing: the battery starts full (20 kWh) and feed-in pays in both hours,
@@ -2125,7 +2129,7 @@ def test_hard_site_capacity_is_a_constraint_not_a_price(
     ids=["stored-only", "stored-first", "trigger-order"],
 )
 def test_devices_react_in_flex_model_order_which_a_trigger_can_set(
-    app, db, trigger, order
+    app, db, no_value_after_the_schedule, trigger, order
 ):
     """Two equal batteries on child assets A and B, each with its flex-model stored on the asset, react in the order of the merged flex-model (as documented).
 
@@ -2437,3 +2441,83 @@ def test_device_at_its_breach_priced_capacity_moves_back_within_it_for_free(
         ), f"With a surprise of {surprise_kw} kW, the setpoint is {setpoint * 1000} kW: {curve}."
     # A re-plan with the largest surprise agrees.
     assert plan(3)["p"] == pytest.approx(sign * 0.002, abs=TOLERANCE), "re-plan"
+
+
+@pytest.mark.parametrize("commodity", ["electricity", "gas"])
+def test_a_jump_is_priced_at_the_connection_of_the_device_itself(
+    app, db, no_value_after_the_schedule, commodity
+):
+    """With reacting devices on two commodities, what a jump to another mode costs follows from the prices and plan of the device's own commodity.
+
+    A battery is idle or discharges 6 to 10 kW, and holds 24 kWh.
+    It covers a load of 8 kW in each of the last three hours, at 60 EUR/MWh, rather than the load of 1 kW in the first hour, at 100 EUR/MWh:
+    discharging at least 6 kW there would mostly be exported, at 10 EUR/MWh.
+    If the load turns out 5 kW higher in the first hour, discharging 6 kW there replaces as much import, which is worth more than discharging 2 kW less in each later hour.
+    An empty battery on the other commodity, which has no load, makes no difference.
+    """
+    site, battery, load, prices, end = _build_site(
+        db,
+        site_name=f"Site with a battery on {commodity} and one on another commodity",
+        consumption_prices=[100, 60, 60, 60],
+        production_prices="10 EUR/MWh",
+        load_kw=[1, 8, 8, 8],
+        n_hours=4,
+    )
+    other_battery = next((s for s in site.sensors if s.name == "other battery"), None)
+    if other_battery is None:
+        other_battery = Sensor(
+            name="other battery",
+            generic_asset=site,
+            unit="MW",
+            event_resolution=RESOLUTION,
+        )
+        db.session.add(other_battery)
+        db.session.commit()
+    other_commodity = {"electricity": "gas", "gas": "electricity"}[commodity]
+    modes = [
+        {"consumption-range": ["0 kW", "0 kW"]},
+        {"production-range": ["6 kW", "10 kW"]},
+    ]
+    rules = _compute_reaction(
+        site,
+        battery,
+        None,
+        {},
+        end,
+        site_power_capacity=None,
+        flex_model=[
+            _battery_flex_model(
+                sensor,
+                **{
+                    "commodity": name,
+                    "soc-at-start": soc_at_start,
+                    "soc-max": "0.03 MWh",
+                    "operation-modes": modes,
+                },
+            )
+            for sensor, name, soc_at_start in (
+                (battery, commodity, "0.024 MWh"),
+                (other_battery, other_commodity, "0 MWh"),
+            )
+        ],
+        flex_context_extra={
+            "commodities": [
+                {
+                    "commodity": commodity,
+                    "site-power-capacity": "100 kW",
+                    "inflexible-consumption": [{"sensor": load.id}],
+                    **prices,
+                },
+                {
+                    "commodity": other_commodity,
+                    "site-power-capacity": "100 kW",
+                    **prices,
+                },
+            ]
+        },
+    )
+    data = rules[battery.id]["data"]
+    np.testing.assert_allclose(data["p"], [0, -0.008, -0.008, -0.008], atol=TOLERANCE)
+    curve = list(zip(*data["curve"].iloc[0]))
+    setpoints = [evaluate_curve(curve, deviation) for deviation in (0, 0.005)]
+    np.testing.assert_allclose(setpoints, [0, -0.006], atol=TOLERANCE)

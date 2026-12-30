@@ -171,6 +171,7 @@ The reaction curve
 
 The curve is linear between two points and flat beyond its first and last point.
 A repeated deviation is a jump between two of the device's operation modes; right at a jump, the setpoint on the side of zero deviation applies, so the device moves only once it must.
+A deviation within a rounding error of a jump (FlexMeasures uses 1e-9, in the curve's unit) counts as right at the jump.
 A jump at exactly zero deviation has no such side: there, the device keeps its scheduled value (one of the jump's two setpoints).
 No segment between two different deviations runs through a hole between the device's modes.
 Where the curve jumps between two operation modes, a device (a charger with a minimum power, say) can switch on and off as the deviation changes a little; near a group limit this shows too.
@@ -198,9 +199,19 @@ Against the cost of these commitments stands what the energy is worth to the dev
 a device without a stock, such as a PV panel, values its power at nothing, as the plan does;
 a device with a stock values a kWh more (or less) by the best trade the plan leaves it with another slot, such as charging less later, or discharging more later,
 and only where its stock stays within its limits in between (a soft limit counts at its breach price).
+That other slot must have room for it, too, also in the groups the device belongs to: a battery cannot make up for energy in a slot where its feeder is already full (see :ref:`reaction_groups`).
 Where the plan holds a device strictly within its own bounds, that value equals the plan's marginal price, so a deviation between the kinks around the plan passes.
 Where the plan holds it at one of its own bounds, the value may differ: a battery discharging all it can into a dear hour, before a cheap one, keeps discharging when the load drops, rather than holding the import at a capacity.
+Likewise, a charger that is off in the plan because its least power does not fit within a site capacity starts to charge once a drop in load makes room for it, if the energy is worth it.
 And at a kink the plan sits on, the value decides the side: a curtailed PV panel at an export limit produces more when the load rises, but is not curtailed further to fill an import capacity at a positive price.
+For a device with ``operation-modes`` that state a ``charging-efficiency`` or ``discharging-efficiency`` of their own, a kWh has no single value, as it depends on the mode the device moves to.
+So the curve weighs each setpoint by what it saves or costs in the rest of the schedule, over every mode the device can run in later, each at its own efficiency, with its stock within its limits throughout:
+a heat pump with a backup heater, say, runs its backup on a large surplus if the extra heat lets it leave its compressor off in a later hour.
+Hours before the slot count as run by the plan.
+A setpoint is a power, and does not say in which mode to run.
+Where such modes overlap, or meet at that power, the curve counts on the one that suits the device best there.
+A client that runs the device in another one may fill or empty the stock faster than the curve counted on.
+The same goes for a client that holds a setpoint back (to keep a group within its range, say) and so ends up in a less efficient mode.
 Where several powers cost the same, the one nearest the plan wins.
 So at a hard capacity a device jumps to its next mode exactly where its current mode stops keeping the connection within it,
 at a breach-priced one where the breach costs as much as over-absorbing past another kink, and on the price kink halfway across the hole.
@@ -216,7 +227,7 @@ The peak breach of a breach-priced site capacity (the "any breach" part of its b
 seen from one slot, with the other slots keeping their plans, it costs its price beyond the largest breach the plan has in the other slots, or beyond the capacity where they breach nothing.
 So a device absorbs a deviation that would raise the peak more readily than one that stays within a breach the window has anyway.
 Breaches before the schedule's start, such as an earlier peak in the same billing month, are not known to the curve.
-Not yet counted in the curve, in a device's value: storage losses, the device's own commitments, and trades through other devices.
+Not yet counted in the curve, in a device's value: storage losses (except for a device whose modes state their own efficiencies), commitments on some devices that are priced both ways, and trades through other devices.
 
 The curve says which mode the cost prefers at each deviation; whether and when the device actually changes mode is up to the client's own policy for the device,
 such as a minimum time between two mode changes, or a minimum time in a mode, against flapping around a jump.
@@ -297,6 +308,7 @@ The client caps the device's setpoint so that the group's flow stays within ``re
 given what the group's other members (``members``, by power sensor) run at that moment: the setpoints of those before it in the order of the flex-model, and the power of the others.
 A member the client does not control counts at its measured power, or at its plan where the client does not measure it.
 An inflexible device joins a group through its own flex-model entry (see :ref:`inflexible_devices_in_flex_model`); it is then among the members, and its forecast counts in the group's reference.
+A member of which only a share of its power counts towards the group comes with that ``share`` (see :ref:`reaction_group_shares`).
 What the cap leaves of the deviation passes to the devices after it, like anything a device does not absorb;
 so with a charger and a battery behind a feeder, and a PV panel outside it, extra sun the feeder cannot take is curtailed.
 A device held from moving (by its own mode policy, say) leaves the group's room to the devices after it.
@@ -354,6 +366,47 @@ FlexMeasures may serve something for that later.
 The group's ``range`` and ``curve`` come with the reaction object of each of its members, rather than with a schedule of the group itself:
 a group referenced by its ``asset`` has no power sensor, so no schedule of its own, and the client caps each member by the group as it walks the chain,
 so it finds what it needs with the device it is setting, in the one response it already reads for it.
+
+.. _reaction_group_shares:
+
+Devices in several groups
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A device may belong to several groups, each with a share of its power, such as the phases of a connection (see :ref:`several_groups`).
+Its reaction object then holds each of these groups, and the device has to stay within the room of all of them.
+A member that does not count in full comes with its ``share``, as a number between 0 and 1; a member without a ``share`` counts in full.
+
+For example, take a three-phase battery (sensor 1) planned to charge 3 kW and a single-phase charger (sensor 3) planned to charge 2 kW on the first phase, on a connection with 5.75 kW per phase.
+The battery's groups are then
+
+.. code-block:: json
+
+    [
+        {"group": {"sensor": 11}, "members": [{"sensor": 1, "share": 0.3333333333333333}, {"sensor": 3}], "reference": 3.0, "range": [-8.75, 2.75]},
+        {"group": {"sensor": 12}, "members": [{"sensor": 1, "share": 0.3333333333333333}], "reference": 1.0, "range": [-6.75, 4.75]},
+        {"group": {"sensor": 13}, "members": [{"sensor": 1, "share": 0.3333333333333333}], "reference": 1.0, "range": [-6.75, 4.75]}
+    ]
+
+The reference and range are in the group's own flow, here the flow on one phase.
+A member that deviates from its plan moves that flow by its share of the deviation,
+so the room for a device in its own power is the group's range, less the shares of what the other members deviate, divided by the device's own share.
+Here, the battery may charge up to 8.25 kW more while the charger keeps to its plan, limited by the first phase.
+If the charger takes 1 kW more, the battery may charge up to 5.25 kW more.
+
+.. warning::
+
+    A client that does not read ``share`` counts each member in full.
+    It then takes the battery to have a third of the room it has, and, worse, may count too much room when another member moves the other way:
+    a battery that discharges 3 kW more makes 1 kW of room on each phase, not 3 kW.
+    So use shares together with ``react`` only with a client that applies them.
+
+    The `FlexMeasures client <https://github.com/FlexMeasures/flexmeasures-client>`_ applies them from v0.12.0.
+    It names its version in the ``FlexMeasures-Client-Version`` header of each request, so FlexMeasures recognises older versions:
+    a device with a ``share`` in its groups (its own, or that of another member) then gets a flat curve at its plan, without its groups, and the server logs a warning.
+    The device follows its schedule, and the devices without shares in their groups still react.
+    A request without that header is served the shares, so a client of your own has to apply them.
+
+A reacting device in several groups takes groups with a ``power-capacity`` only; breach-priced limits are refused (see :ref:`several_groups`).
 
 
 .. _reaction_new_schedule:

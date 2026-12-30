@@ -42,6 +42,8 @@ of which some are referred to in this documentation.
 ``flexmeasures add toy-account``                  Create a toy account, for tutorials and trying things.
 ``flexmeasures add report``                       Create a report.
 ``flexmeasures add automation``                   Add an automation: a recurring task (computing forecasts, schedules or reports) on an asset, with its own cron timezone.
+``flexmeasures add connector``                    Register a connector for an asset, which pairs with this server by the installation code printed, and then checks in.
+``flexmeasures add connector-installation-code``  Hand out a new installation code for a registered connector.
 ================================================= =======================================
 
 
@@ -78,7 +80,7 @@ of which some are referred to in this documentation.
 ``flexmeasures edit secret``                      Edit (or add) an encrypted secret on an account or asset.
 ``flexmeasures edit resample-data``               Assign a new event resolution to an existing sensor and resample its data accordingly.
 ``flexmeasures edit transfer-parenthood``         (Re)assign parent assets.
-``flexmeasures edit transfer-ownership``          Transfer the ownership of an asset and its children to a different account.
+``flexmeasures edit transfer-ownership``          Transfer the ownership of an asset and its children to a different account, along with the connectors which were added to them.
 ``flexmeasures edit automation``                  Edit an automation's name, recurrence, timezone, activation status, parameters, data generator or the user it runs as.
 ================================================= =======================================
 
@@ -99,6 +101,7 @@ of which some are referred to in this documentation.
 ``flexmeasures delete unchanged-beliefs``         Delete unchanged beliefs.
 ``flexmeasures delete nan-beliefs``               Delete NaN beliefs.
 ``flexmeasures delete automation``                Delete an automation.
+``flexmeasures delete connector``                 Revoke a registered connector: invalidate its tokens and deactivate its user.
 ================================================= =======================================
 
 
@@ -133,7 +136,9 @@ of which some are referred to in this documentation.
 ---------------------------------------------
 
 ================================================= =======================================
+``flexmeasures db-ops disable-timescaledb``       Store time series data in a plain table again, after ``enable-timescaledb``.
 ``flexmeasures db-ops dump``                      Create a dump of all current data (using ``pg_dump``).
+``flexmeasures db-ops enable-timescaledb``        Store time series data in a compressed TimescaleDB hypertable (optional, needs TimescaleDB on the server).
 ``flexmeasures db-ops load``                      Load backed-up contents (see ``db-ops save``), run ``reset`` first.
 ``flexmeasures db-ops reset``                     Reset database data and re-create tables from data model.
 ``flexmeasures db-ops restore``                   Restore the dump file, see ``db-ops dump`` (run ``reset`` first).

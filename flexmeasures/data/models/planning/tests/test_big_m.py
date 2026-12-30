@@ -504,6 +504,94 @@ def test_site_limit_bounds_the_summed_flow_rather_than_each_device(no_safety_net
     assert costs == pytest.approx(-2 * 5 * 4)
 
 
+def test_shares_weigh_the_flows_in_the_bounds(no_safety_net):
+    """Where a share of a device's flow counts, a capacity leaves the device that much more room in its own power, and a commitment sees that share of it.
+
+    With a quarter of a device's flow of up to 5 behind a capacity of 1, the device may run at 4, and at 5 with the help of a producer of up to 5 of which half counts.
+    A commitment on the same flows with the same shares sees no more than the capacity,
+    and one that sees a tenth of the first device's flow sees half of it.
+    """
+    index = make_index()
+    ems_constraints = initialize_df(COLUMNS, START, END, RESOLUTION)
+    ems_constraints["derivative max"] = 1
+    ems_constraints["derivative min"] = -1
+    producer = make_device_constraints(5)
+    producer["derivative max"] = 0
+
+    def commitment(name, devices, shares, reward=-2):
+        return FlowCommitment(
+            name=name,
+            quantity=0,
+            upwards_deviation_price=reward,
+            downwards_deviation_price=1,
+            device=pd.Series([devices] * len(index), index=index),
+            device_group=pd.Series({d: name for d in devices}),
+            device_share=shares,
+            index=index,
+        )
+
+    def arguments(device_constraints, *commitments):
+        return dict(
+            device_constraints=device_constraints,
+            ems_constraints=[ems_constraints],
+            ems_constraint_groups=[list(range(len(device_constraints)))],
+            ems_constraint_shares=[{0: 0.25, 1: 0.5}],
+            commitments=list(commitments),
+        )
+
+    # Alone behind the capacity, the device has 4 of its 5 to go.
+    alone = arguments([make_device_constraints(5)], commitment("all", [0], None))
+    np.testing.assert_allclose(
+        commitment_deviation_bounds(prepare_scheduling_problem(**alone)), 4
+    )
+    schedule, costs, results, model = device_scheduler(**alone)
+    assert results.solver.termination_condition == "optimal"
+    np.testing.assert_allclose(schedule[0].values, 4, atol=1e-6)
+
+    together = arguments(
+        [make_device_constraints(5), producer],
+        commitment("behind the capacity", [0, 1], {0: 0.25, 1: 0.5}),
+        commitment("a tenth", [0], {0: 0.1}, reward=-3),
+    )
+    bounds = commitment_deviation_bounds(prepare_scheduling_problem(**together))
+    np.testing.assert_allclose(bounds, [1] * len(index) + [0.5] * len(index))
+    schedule, costs, results, model = device_scheduler(**together)
+    assert results.solver.termination_condition == "optimal"
+    np.testing.assert_allclose(schedule[0].values, 5, atol=1e-6)
+    np.testing.assert_allclose(
+        0.25 * schedule[0].values + 0.5 * schedule[1].values, 1, atol=1e-6
+    )
+    assert costs == pytest.approx((-2 * 1 - 3 * 0.5) * len(index))
+
+
+def test_the_same_devices_with_other_shares_are_another_commitment(no_safety_net):
+    """Commitments on the same devices are only merged where they count the same shares of them, as otherwise they price different flows."""
+    index = make_index()
+
+    def commitment(name, share, up_price, down_price):
+        return FlowCommitment(
+            name=name,
+            quantity=0,
+            upwards_deviation_price=up_price,
+            downwards_deviation_price=down_price,
+            device=pd.Series(0, index=index),
+            device_share={0: share},
+            index=index,
+        )
+
+    # The second is not convex on its own, which is when merging it with another pays.
+    _, costs, results, _ = device_scheduler(
+        device_constraints=[make_device_constraints(5)],
+        ems_constraints=initialize_df(COLUMNS, START, END, RESOLUTION),
+        commitments=[
+            commitment("expensive upwards", 0.2, 100, 0),
+            commitment("rewarded downwards", 0.5, 0, 50),
+        ],
+    )
+    assert results.solver.termination_condition == "optimal"
+    assert costs == pytest.approx(-50 * 0.5 * 5 * len(index))
+
+
 def test_stock_commitment_covers_the_stock_delta_slack_under_a_non_convex_cost_curve(
     no_safety_net,
 ):
