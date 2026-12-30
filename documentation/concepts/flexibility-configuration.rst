@@ -627,6 +627,7 @@ Here, the battery and PV installation may each individually schedule up to 2 kW,
 
 A group only takes part in the schedule if at least one device in the flex-model belongs to it.
 A group without members (such as a phase of the connection with nothing on it) is left out, with a warning in the logs, as is any other entry with only settings, such as a ``power-capacity``, and no sensor to record a schedule on.
+The same goes for a group whose members are all left out, such as a phase with only a charging hub on it that has no charge points in the flex-model.
 An exception is a group without members that does have a ``consumption`` or ``production`` output sensor: it looks just like a device, and is scheduled as one, so leave its entry out of the flex-model.
 
 .. _several_groups:

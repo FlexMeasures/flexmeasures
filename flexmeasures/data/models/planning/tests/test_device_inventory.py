@@ -168,6 +168,38 @@ def test_entry_that_records_nothing_is_ignored(ignored_position):
     assert ignored.asset is fake_asset
 
 
+@pytest.mark.parametrize("phase_has_output", [False, True])
+@pytest.mark.parametrize("phase_has_device", [False, True])
+def test_group_of_ignored_entries_is_ignored(phase_has_output, phase_has_device):
+    """A group is ignored if all its members are, at any depth and in any order, but not if it still has a device."""
+    connection, phase, hub = 11, 12, 13  # asset IDs
+    phase_entry = {"asset": phase, "group": {"asset": connection}}
+    if phase_has_output:
+        phase_entry["consumption"] = {"sensor": make_sensor(3)}
+    device_entry = {"sensor": make_sensor(1)}
+    if phase_has_device:
+        device_entry["group"] = {"asset": phase}
+
+    inventory = DeviceInventory.from_flex_config(
+        [
+            {"asset": connection},
+            phase_entry,
+            {"asset": hub, "group": {"asset": phase}},
+            device_entry,
+        ]
+    )
+
+    assert inventory.device_flex_models == [device_entry]
+    ignored_assets = [entry.asset for entry in inventory.ignored_entries]
+    if phase_has_device:
+        assert ignored_assets == [hub]
+        assert inventory.group_to_devices == {("asset", 11): [0], ("asset", 12): [0]}
+    else:
+        assert ignored_assets == [connection, phase, hub]
+        assert inventory.group_to_devices == {}
+        assert inventory.referenced_group_keys == set()
+
+
 def test_converter_port_without_sensor_is_a_device():
     """A converter port that records nothing is still a device, as the converter's other ports depend on it."""
     inventory = DeviceInventory.from_flex_config(
