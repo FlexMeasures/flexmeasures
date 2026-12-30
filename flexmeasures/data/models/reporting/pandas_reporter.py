@@ -225,6 +225,36 @@ class PandasReporter(Reporter):
             # store BeliefsDataFrame as local variable
             self.data[name] = bdf
 
+    def _compute(
+        self, check_output_resolution: bool = True, as_job: bool = False, **kwargs
+    ) -> list[dict[str, Any]] | dict[str, Any]:
+        """Refuse a belief horizon for outputs that tell forecasts apart, before computing the report or queueing a job for it."""
+        if kwargs.get("belief_horizon") is not None:
+            self._refuse_belief_horizon_for_marked_outputs(kwargs["output"])
+        return super()._compute(
+            check_output_resolution=check_output_resolution, as_job=as_job, **kwargs
+        )
+
+    def _refuse_belief_horizon_for_marked_outputs(
+        self, output: list[dict[str, Any]]
+    ) -> None:
+        """Refuse a belief horizon for outputs whose config says, in `source-type-from`, which events are derived from forecasts.
+
+        The horizon would date a forecast and the report that later replaces it at the same time,
+        so the forecast could keep being taken for the most recent belief.
+
+        :raises ValueError: If any of the outputs names a frame in `source-type-from`.
+        """
+        for output_description in output:
+            name = output_description["name"]
+            marker = self._get_output_source_type_marker(name)
+            if marker is not None:
+                raise ValueError(
+                    f"Output `{name}` takes its source types from `{marker}` (in `source-type-from`), which cannot be combined with a `belief-horizon`:"
+                    " a forecast and the report that later replaces it would be recorded with the same belief time, so the forecast could keep being used."
+                    " Leave out `belief-horizon`, so that each result is recorded with the time at which it was computed."
+                )
+
     def _compute_report(self, **kwargs) -> list[dict[str, Any]]:
         """
         This method applies the transformations and outputs the dataframe

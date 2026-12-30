@@ -369,6 +369,12 @@ The known prices only cover the hours that have one, so they are reindexed like 
 the frame has to hold a boolean for every event of its output, or the report is refused.
 An output naming such a frame needs no ``derive-source-type``, which it overrides.
 
+Such a report cannot have a ``belief-horizon`` in its parameters.
+That records each result as known a fixed time before the end of its event, whenever the report ran,
+so a forecast tariff and the known tariff that later replaces it would count as known at the same time, and the forecast could keep being used.
+Without it, each result is recorded as known when the report ran, and the known tariff replaces the forecast one.
+Use ``belief-horizon`` for reports computed afterwards from measurements, for instance over last year, whose results should count as known at the time rather than only today.
+
 Both sources belong to the same reporter and configuration, so the report can be set up again from either, for instance with ``flexmeasures add report --source <id>``,
 and ``data-generator=PandasReporter`` lists both.
 

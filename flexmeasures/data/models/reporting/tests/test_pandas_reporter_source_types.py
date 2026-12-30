@@ -324,7 +324,6 @@ def _tariff_parameters(price_sensors: dict, **parameters) -> dict:
             },
         ],
         output=[{"name": "tariff", "sensor": price_sensors["tariff"].id}],
-        **{"belief-horizon": "PT0H"},
         **parameters,
     )
 
@@ -481,6 +480,27 @@ def test_a_marker_has_to_say_something_about_every_event(price_sensors):
     reporter = PandasReporter(config=config)
     with pytest.raises(ValueError, match="says nothing about 24 of its 48 events"):
         reporter.compute(parameters=_tariff_parameters(price_sensors))
+
+
+@pytest.mark.parametrize("as_job", [False, True])
+def test_a_marker_cannot_be_combined_with_a_belief_horizon(
+    app, price_sensors, clean_redis, as_job
+):
+    """A belief horizon would date a forecast and the report that later replaces it the same, so it is refused, also before queueing a job."""
+    reporter = PandasReporter(config=_tariff_config())
+    parameters = _tariff_parameters(price_sensors, **{"belief-horizon": "PT0H"})
+    with pytest.raises(ValueError, match="cannot be combined with a `belief-horizon`"):
+        reporter.compute(parameters=parameters, as_job=as_job)
+    assert app.queues["reporting"].count == 0
+
+
+def test_an_output_without_a_marker_can_have_a_belief_horizon(price_sensors):
+    """A belief horizon is only refused for outputs that tell forecasts apart per event."""
+    config = _tariff_config()
+    config["required-output"] = [{"name": "tariff"}]
+    parameters = _tariff_parameters(price_sensors, **{"belief-horizon": "PT0H"})
+    result = PandasReporter(config=config).compute(parameters=parameters)[0]["data"]
+    assert (result.belief_horizons == timedelta(0)).all()
 
 
 def test_a_marker_has_to_hold_booleans(price_sensors):
