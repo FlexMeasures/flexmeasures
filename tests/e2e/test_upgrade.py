@@ -69,6 +69,9 @@ def host(request, tmp_path):
         yield s
     finally:
         s.stop()
+        # For a failed test, pytest shows what is printed here: the server's answer to a request does not say what went wrong in it.
+        # A traceback is a few thousand characters long, and the lines of shutting down come after it.
+        print(s.logs(tail=20_000))
         s.drop_database()
 
 

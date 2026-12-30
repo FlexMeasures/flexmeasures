@@ -137,15 +137,19 @@ class Stack:
         )
 
     def start(self, name, *cmd):
-        with open(self.home / f"{name}.log", "w", encoding="utf-8") as log:
+        """Start a process, which logs to a file of its own per installed version, so that an upgrade keeps the logs of the release."""
+        log_file = self.home / f"{name}-{self.venv.name}.log"
+        with open(log_file, "w", encoding="utf-8") as log:
             process = subprocess.Popen(
                 cmd, cwd=self.home, env=self.env, stdout=log, stderr=subprocess.STDOUT
             )
         self.processes.append(process)
 
-    def logs(self):
+    def logs(self, tail=3000):
+        """The end of each log file: those of the server and the worker of each version, and the one FlexMeasures keeps itself."""
         return "\n".join(
-            f"--- {f.name}\n{f.read_text()[-3000:]}" for f in self.home.glob("*.log")
+            f"--- {f.name}\n{f.read_text()[-tail:]}"
+            for f in sorted(self.home.glob("*.log"))
         )
 
     def request(self, method, path, token=None, body=None):
