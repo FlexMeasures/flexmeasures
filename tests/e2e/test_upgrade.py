@@ -52,7 +52,7 @@ def in_utc(timestamp: str) -> datetime:
 
 # The latest release, and the last patch release of the previous minor version, each with the date to resolve its dependencies by.
 # That date also applies to the release itself, so it cannot be before the day the release came out.
-RELEASES = {"1.1.5": "2026-12-25", "1.2.1": "2026-12-25"}
+RELEASES = {"1.1.6": "2026-12-29", "1.2.2": "2026-12-29"}
 
 
 @pytest.fixture(params=RELEASES)
