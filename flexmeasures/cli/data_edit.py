@@ -825,8 +825,13 @@ def _resample_by_cell_method(
     if (is_upsampling and method != "sum") or (is_instantaneous and method == "last"):
         # Values are repeated, or, for instantaneous sensors, the ones at the start of each new event are kept, which is what the default method does.
         method = "mean"
+    if method == "sum":
+        # Missing values are not zero
+        df = df.dropna(subset=["event_value"])
     try:
-        return df.resample_events(event_resolution, method=method)
+        df = df.resample_events(event_resolution, method=method)
+        # Leave out new events without any recorded data, for which timely-beliefs gives a sum of 0 without a source
+        return df[df.index.get_level_values("source").notna()]
     except NotImplementedError:
         if method == "mean":
             raise

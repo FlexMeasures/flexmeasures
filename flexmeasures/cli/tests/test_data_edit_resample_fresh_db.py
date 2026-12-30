@@ -21,9 +21,10 @@ def add_hourly_sensor(fresh_db, setup_generic_assets_fresh_db, setup_sources_fre
     def _add_hourly_sensor(
         cell_method: str | None,
         resolution: timedelta = timedelta(hours=1),
+        values: list[float | None] = VALUES,
         **belief_timing,
     ) -> Sensor:
-        """Add a sensor with four hourly values, by default all recorded at the same time."""
+        """Add a sensor with hourly values (None if nothing was recorded), by default all recorded at the same time."""
         sensor = Sensor(
             name=f"sensor with cell method {cell_method}",
             generic_asset=setup_generic_assets_fresh_db["test_battery"],
@@ -42,7 +43,8 @@ def add_hourly_sensor(fresh_db, setup_generic_assets_fresh_db, setup_sources_fre
                 event_value=value,
                 **belief_timing,
             )
-            for i, value in enumerate(VALUES)
+            for i, value in enumerate(values)
+            if value is not None
         )
         fresh_db.session.commit()
         return sensor
@@ -94,6 +96,18 @@ def test_split_meter_readings(app, fresh_db, add_hourly_sensor):
     sensor = add_hourly_sensor("sum", belief_horizon=timedelta(0))
     check_command_ran_without_error(resample(app, sensor, "PT30M"))
     assert recorded_values(fresh_db, sensor.id) == [2, 2, 4, 4, 3, 3, 1, 1]
+
+
+@pytest.mark.parametrize("missing", [None, float("nan")])
+@pytest.mark.parametrize("answer", ["y", None])
+def test_gaps_stay_gaps(app, fresh_db, add_hourly_sensor, missing, answer):
+    """Hours without a reading are not recorded as a total of zero, whether nothing was recorded or a missing value was."""
+    sensor = add_hourly_sensor("sum", values=[4, 8, missing, missing, 6, missing])
+    result = resample(app, sensor, "PT2H", answer=answer)
+    check_command_ran_without_error(result)
+    if answer:
+        assert "Total before: 18.0\nTotal after: 18.0\n" in result.output
+    assert recorded_values(fresh_db, sensor.id) == [12, 6]
 
 
 def test_instantaneous_readings_keep_their_time(app, fresh_db, add_hourly_sensor):
