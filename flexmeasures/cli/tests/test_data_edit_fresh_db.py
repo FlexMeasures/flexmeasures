@@ -28,12 +28,17 @@ def test_resample_sensor_data_within_window(
 
     sensor = get_test_sensor(fresh_db)
     runner = app.test_cli_runner()
-    for event_resolution in (30, 60):
+    # Back to hours, the window must consist of whole hours
+    whole_hour = ("2021-03-28 15:00:00+00:00", "2021-03-28 16:00:00+00:00")
+    for event_resolution, (start, end) in (
+        (30, (event_starts_after, event_ends_before)),
+        (60, whole_hour),
+    ):
         cli_input = {
             "sensor": sensor.id,
             "event-resolution": event_resolution,
-            "from": event_starts_after,
-            "until": event_ends_before,
+            "from": start,
+            "until": end,
         }
         result = runner.invoke(
             resample_sensor_data, to_flags(cli_input) + ["--skip-integrity-check"]
@@ -192,3 +197,121 @@ def test_resample_readings_within_window(
     assert [((t - start) / timedelta(hours=1), value) for t, value in beliefs] == [
         (hour, hour + 1) for hour in range(4)
     ]
+
+
+def add_sensor(db, asset, event_resolution: str, **attributes) -> Sensor:
+    sensor = Sensor(
+        name=f"sensor recording per {event_resolution}",
+        generic_asset=asset,
+        unit="kWh",
+        event_resolution=event_resolution,
+        timezone="Europe/Amsterdam",
+        attributes=attributes,
+    )
+    db.session.add(sensor)
+    return sensor
+
+
+def get_beliefs(db, sensor: Sensor) -> list[tuple]:
+    """List the source, start, recording time and value of each belief of the sensor."""
+    db.session.expire_all()
+    beliefs = db.session.scalars(
+        select(TimedBelief).filter(TimedBelief.sensor_id == sensor.id)
+    )
+    return sorted(
+        (
+            belief.source.version or "",
+            pd.Timestamp(belief.event_start),
+            pd.Timestamp(belief.belief_time),
+            belief.event_value,
+        )
+        for belief in beliefs
+    )
+
+
+@pytest.mark.parametrize(
+    "new_resolution, option, time, earlier, later",
+    [
+        (
+            *("PT1H", "--from", "2026-01-01T01:20+01:00"),
+            *("2026-01-01T01:00:00+01:00", "2026-01-01T02:00:00+01:00"),
+        ),
+        (
+            *("PT1H", "--until", "2026-01-01T01:20+01:00"),
+            *("2026-01-01T01:00:00+01:00", "2026-01-01T02:00:00+01:00"),
+        ),
+        # The times to use instead are given in the timezone of the sensor
+        (
+            *("PT1H", "--from", "2026-01-01T00:20Z"),
+            *("2026-01-01T01:00:00+01:00", "2026-01-01T02:00:00+01:00"),
+        ),
+        # The second pass through the hour that occurs twice
+        (
+            *("PT1H", "--from", "2026-10-25T02:15+01:00"),
+            *("2026-10-25T02:00:00+01:00", "2026-10-25T03:00:00+01:00"),
+        ),
+        # Days, months and years start with the calendar, also if the clock changes meanwhile
+        (
+            *("P1D", "--until", "2026-03-29T12:00+02:00"),
+            *("2026-03-29T00:00:00+01:00", "2026-03-30T00:00:00+02:00"),
+        ),
+        (
+            *("P1M", "--from", "2026-03-15T00:00+01:00"),
+            *("2026-03-01T00:00:00+01:00", "2026-04-01T00:00:00+02:00"),
+        ),
+        (
+            *("P1Y", "--until", "2026-07-01T00:00+02:00"),
+            *("2026-01-01T00:00:00+01:00", "2027-01-01T00:00:00+01:00"),
+        ),
+    ],
+)
+def test_resample_refuses_window_that_cuts_through_new_event(
+    app,
+    fresh_db,
+    setup_generic_assets_fresh_db,
+    setup_sources_fresh_db,
+    new_resolution: str,
+    option: str,
+    time: str,
+    earlier: str,
+    later: str,
+):
+    """No sensor is changed if a new event would lie only partly within the window, not even one that comes first and would be split up."""
+    from flexmeasures.cli.data_edit import resample_sensor_data
+
+    asset = setup_generic_assets_fresh_db["test_battery"]
+    sensors = [add_sensor(fresh_db, asset, res) for res in ("P2Y", "PT15M")]
+    start = pd.Timestamp(time).floor("h")
+    fresh_db.session.add_all(
+        TimedBelief(
+            sensor=sensor,
+            source=setup_sources_fresh_db["Seita"],
+            event_start=start + i * timedelta(minutes=15),
+            event_value=i,
+            belief_time=start,
+        )
+        for sensor, n in zip(sensors, (1, 8))
+        for i in range(n)
+    )
+    fresh_db.session.commit()
+    resolutions = [sensor.event_resolution for sensor in sensors]
+    beliefs = [get_beliefs(fresh_db, sensor) for sensor in sensors]
+
+    result = app.test_cli_runner().invoke(
+        resample_sensor_data,
+        [
+            *("--sensor", sensors[0].id, "--sensor", sensors[1].id),
+            *("--event-resolution", new_resolution, option, time),
+            "--skip-integrity-check",
+        ],
+    )
+
+    assert result.exit_code == 1, result.output
+    assert (
+        f"falls within a new event. The nearest times that fit are {earlier} and {later}."
+        in result.output
+    )
+    # The aborted command must not leave changes that a later commit would save
+    fresh_db.session.commit()
+    assert [get_beliefs(fresh_db, sensor) for sensor in sensors] == beliefs
+    assert [sensor.event_resolution for sensor in sensors] == resolutions
