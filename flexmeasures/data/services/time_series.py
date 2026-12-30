@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any
 
 from flask import current_app
@@ -7,9 +8,142 @@ import numpy as np
 import pandas as pd
 from sqlalchemy import select
 import timely_beliefs as tb
+from timely_beliefs import NominalDuration
 import timely_beliefs.beliefs.utils as tb_utils
 
 from flexmeasures.data.queries.utils import simplify_index
+
+
+def resample_events(
+    bdf: tb.BeliefsDataFrame,
+    resolution: timedelta | NominalDuration,
+    keep_only_most_recent_belief: bool = False,
+) -> tb.BeliefsDataFrame:
+    """Resample events like `BeliefsDataFrame.resample_events`, without its slow track for deterministic beliefs from several sources.
+
+    That slow track derives a joint probability distribution for each new event, in Python, also if each belief is a single value,
+    in which case taking the mean of the values gives the same result.
+    When upsampling, it also repeats each belief at every later belief time in the frame, from any source,
+    so the number of rows grows with the square of the number of events if each event has a belief time of its own, as measurements do.
+    Here, each belief is only split over the new events, as timely-beliefs itself does for beliefs from one source.
+
+    Everything else is left to timely-beliefs: probabilistic beliefs, missing values, instantaneous events and resolutions in calendar units,
+    and whatever it has a fast track for.
+    """
+
+    def leave_to_timely_beliefs() -> tb.BeliefsDataFrame:
+        return bdf.resample_events(
+            resolution, keep_only_most_recent_belief=keep_only_most_recent_belief
+        )
+
+    from_resolution = bdf.event_resolution
+    if (
+        bdf.empty
+        or not all(
+            isinstance(r, timedelta) and r > timedelta(0)
+            for r in (from_resolution, resolution)
+        )
+        or from_resolution == resolution
+        or max(from_resolution, resolution) % min(from_resolution, resolution)
+        or list(bdf.index.names)
+        != ["event_start", "belief_time", "source", "cumulative_probability"]
+        or list(bdf.columns) != ["event_value"]
+        or bdf["event_value"].isna().any()
+        or not bdf.index.is_unique
+    ):
+        return leave_to_timely_beliefs()
+    probabilities = bdf.index.get_level_values("cumulative_probability").to_numpy()
+    if (probabilities != probabilities[0]).any():
+        return leave_to_timely_beliefs()
+
+    downsampling = resolution > from_resolution
+    belief_times = bdf.index.get_level_values("belief_time")
+    source_codes, sources = pd.factorize(
+        bdf.index.get_level_values("source").to_numpy()
+    )
+    one_belief_per_event_per_source = not (
+        pd.DataFrame(
+            {
+                "event_start": bdf.index.get_level_values("event_start"),
+                "source": source_codes,
+            }
+        )
+        .duplicated()
+        .any()
+    )
+    if one_belief_per_event_per_source:
+        has_fast_track = len(sources) == 1 and (
+            keep_only_most_recent_belief
+            or not downsampling
+            or belief_times.nunique() == 1
+        )
+        if has_fast_track:
+            return leave_to_timely_beliefs()
+    elif keep_only_most_recent_belief or not downsampling:
+        return leave_to_timely_beliefs()
+
+    if downsampling and not keep_only_most_recent_belief:
+        # Each new event gets a belief at each belief time, based on what was believed about its sub-events by then.
+        aligned = tb_utils.align_belief_times(bdf, np.sort(belief_times.unique()))
+        belief_times = aligned.index.get_level_values("belief_time")
+        source_codes = pd.Index(sources).get_indexer(
+            aligned.index.get_level_values("source")
+        )
+    else:
+        aligned = bdf
+    beliefs = pd.DataFrame(
+        {
+            "event_start": aligned.index.get_level_values("event_start"),
+            "belief_time": (
+                belief_times.max() if keep_only_most_recent_belief else belief_times
+            ),
+            "source": source_codes,
+            "event_value": aligned["event_value"].to_numpy(),
+        }
+    )
+    if downsampling:
+        beliefs = (
+            beliefs.assign(first_event_start=beliefs["event_start"])
+            .groupby(
+                [
+                    pd.Grouper(key="event_start", freq=pd.Timedelta(resolution)),
+                    "belief_time",
+                    "source",
+                ]
+            )
+            # A new event starts with the first event we know of, as in timely-beliefs.
+            .agg(
+                first_event_start=("first_event_start", "first"),
+                event_value=("event_value", "mean"),
+            )
+            .reset_index(["belief_time", "source"])
+            .rename(columns={"first_event_start": "event_start"})
+        )
+        # The slow track of timely-beliefs describes a joint distribution of one outcome, which thereby has all the probability.
+        probability = 1.0
+    else:
+        factor = from_resolution // resolution
+        offsets = np.tile(np.arange(factor), len(beliefs)) * pd.Timedelta(resolution)
+        beliefs = beliefs.loc[beliefs.index.repeat(factor)]
+        beliefs["event_start"] = beliefs["event_start"] + offsets
+        probability = probabilities[0]
+
+    resampled = bdf.iloc[:0].reindex(
+        pd.MultiIndex.from_arrays(
+            [
+                beliefs["event_start"],
+                beliefs["belief_time"],
+                sources[beliefs["source"]],
+                np.full(len(beliefs), probability),
+            ],
+            names=bdf.index.names,
+        )
+    )
+    resampled["event_value"] = beliefs["event_value"].to_numpy()
+    resampled = resampled.sort_index()
+    resampled.sensor = bdf.sensor
+    resampled.event_resolution = resolution
+    return resampled
 
 
 def aggregate_values(bdf_dict: dict[Any, tb.BeliefsDataFrame]) -> tb.BeliefsDataFrame:
