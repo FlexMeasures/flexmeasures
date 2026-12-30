@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any
 import json
 
@@ -59,7 +60,7 @@ def _describe_json_type(value) -> str:
 # - ``sum``: a change over the interval, such as a meter's kWh per quarter-hour: split when upsampled, summed when downsampled;
 # - ``mean``: a level or a flow, such as state-of-charge targets in kWh or power in kW: repeated and averaged;
 # - ``maximum`` and ``minimum``: bounds over the interval;
-# - ``point``: an instant.
+# - ``point``: an instant, which only a sensor with a resolution of zero can record.
 CELL_METHODS = ("sum", "mean", "maximum", "minimum", "point")
 
 
@@ -80,6 +81,22 @@ def get_cell_method(sensor) -> str | None:
 
 # Sensor attributes with a special meaning whose names are kebab-case, so a snake_case (or otherwise cased) spelling is refused.
 KEBAB_CASE_SPECIAL_ATTRIBUTES = ("cell-method",)
+
+
+def validate_cell_method_fits_resolution(attributes: dict | None, event_resolution):
+    """Refuse ``cell-method: point`` on a sensor whose resolution is not zero.
+
+    An instant has no duration, so the moment of each value would be unclear (the start of the event, its end or some time in between).
+    Sensors that already combine the two (which was possible before v1.3.0) keep working, so only call this when either one is set or changed.
+
+    :raises ValidationError: if the attributes and the resolution contradict each other
+    """
+    cell_method = (attributes or {}).get("cell-method")
+    if cell_method == "point" and event_resolution != timedelta(0):
+        raise ValidationError(
+            "'cell-method: point' says that each value stands for an instant, so it needs a sensor with a resolution of zero (`PT0M`)."
+            " If each value stands for the whole event, use another 'cell-method', such as 'mean'."
+        )
 
 
 def validate_special_attributes(key: str, value: Any):

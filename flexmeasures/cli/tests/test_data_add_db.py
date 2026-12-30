@@ -1,3 +1,4 @@
+import json
 import re
 
 import pytest
@@ -257,6 +258,48 @@ def test_add_sensor(app, db, setup_dummy_asset, event_resolution, name, success)
         sensor.unit == "kWh"
     else:
         assert result.exit_code == 1
+        assert sensor is None
+
+
+@pytest.mark.parametrize(
+    "event_resolution, attributes, message",
+    [
+        ("PT0M", '{"cell-method": "point"}', None),
+        ("PT1H", '{"cell-method": "mean"}', None),
+        (
+            "PT1H",
+            '{"cell-method": "point"}',
+            "needs a sensor with a resolution of zero",
+        ),
+        ("PT1H", '{"cell_method": "sum"}', "did you mean 'cell-method'?"),
+        ("PT1H", "[1]", "Attributes should be a dict."),
+    ],
+)
+def test_add_sensor_with_cell_method(
+    app, db, setup_dummy_asset, event_resolution, attributes, message
+):
+    """The attributes are checked like those of a sensor added through the API."""
+    from flexmeasures.cli.data_add import add_sensor
+
+    name = f"{event_resolution} {attributes}"
+    cli_input = {
+        "name": name,
+        "event-resolution": event_resolution,
+        "unit": "°C",
+        "asset": setup_dummy_asset,
+        "timezone": "UTC",
+        "attributes": attributes,
+    }
+    result = app.test_cli_runner().invoke(add_sensor, to_flags(cli_input))
+    sensor = db.session.execute(
+        select(Sensor).filter_by(name=name)
+    ).scalar_one_or_none()
+    if message is None:
+        check_command_ran_without_error(result)
+        assert sensor.attributes == json.loads(attributes)
+    else:
+        assert result.exit_code == 1
+        assert message in result.output
         assert sensor is None
 
 

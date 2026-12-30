@@ -74,7 +74,6 @@ def recorded_values(db, sensor_id: int) -> list[float]:
         ("sum", [2, 2, 4, 4, 3, 3, 1, 1], [12, 8]),
         ("maximum", [4, 4, 8, 8, 6, 6, 2, 2], [8, 6]),
         ("minimum", [4, 4, 8, 8, 6, 6, 2, 2], [4, 2]),
-        ("point", [4, 4, 8, 8, 6, 6, 2, 2], [8, 2]),
     ],
 )
 def test_resample_by_cell_method(
@@ -98,9 +97,51 @@ def test_split_meter_readings(app, fresh_db, add_hourly_sensor):
 
 def test_instantaneous_readings_keep_their_time(app, fresh_db, add_hourly_sensor):
     """Instants on a sensor with a resolution of zero keep the reading at the start of each new event."""
-    sensor = add_hourly_sensor("point", resolution=timedelta(0))
+    sensor = add_hourly_sensor(None, resolution=timedelta(0))
     check_command_ran_without_error(resample(app, sensor, "PT2H"))
     assert recorded_values(fresh_db, sensor.id) == [4, 6]
+
+
+@pytest.mark.parametrize("resolution", [timedelta(0), timedelta(hours=1)])
+def test_instants_keep_a_resolution_of_zero(
+    app, fresh_db, add_hourly_sensor, resolution
+):
+    """Values that stand for an instant cannot be given a resolution other than zero, also if they already had one."""
+    sensor = add_hourly_sensor("point", resolution=resolution)
+    result = resample(app, sensor, "PT2H")
+    assert result.exit_code == 1
+    assert "nothing was changed" in result.output
+    assert "needs a sensor with a resolution of zero" in result.output
+    assert recorded_values(fresh_db, sensor.id) == VALUES
+    assert sensor.event_resolution == resolution
+
+
+def test_cell_method_point_needs_a_resolution_of_zero(app, fresh_db, add_hourly_sensor):
+    """The attribute can only be set to 'point' on a sensor with a resolution of zero, and stays editable on a sensor that has it."""
+    from flexmeasures.cli.data_edit import edit_attribute
+
+    def set_cell_method(sensor: Sensor, cell_method: str):
+        args = ["--sensor", sensor.id, "--attribute", "cell-method"]
+        result = app.test_cli_runner().invoke(
+            edit_attribute, args + ["--str", cell_method]
+        )
+        fresh_db.session.expire_all()
+        return result
+
+    hourly = add_hourly_sensor("mean")
+    result = set_cell_method(hourly, "point")
+    assert result.exit_code == 1
+    assert "needs a sensor with a resolution of zero" in result.output
+    assert hourly.attributes["cell-method"] == "mean"
+
+    instantaneous = add_hourly_sensor(None, resolution=timedelta(0))
+    check_command_ran_without_error(set_cell_method(instantaneous, "point"))
+    assert instantaneous.attributes["cell-method"] == "point"
+
+    existing = add_hourly_sensor("point")
+    check_command_ran_without_error(set_cell_method(existing, "point"))
+    check_command_ran_without_error(set_cell_method(existing, "mean"))
+    assert existing.attributes["cell-method"] == "mean"
 
 
 def test_refuse_what_timely_beliefs_does_not_support(
