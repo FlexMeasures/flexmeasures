@@ -213,7 +213,7 @@ def test_charge_point_sessions_keep_their_own_tooltip(assert_js):
 
         check("the session chart renders", option.series.length >= 2);
         const session = option.series.find((series) => series.tooltip && series.tooltip.formatter);
-        const tooltip = session.tooltip.formatter();
+        const tooltip = session.tooltip.formatter({dataIndex: 0});
         check("session start stays visible", tooltip.includes("Arrival"));
         check("session end stays visible", tooltip.includes("Departure"));
         check("session asset stays visible", tooltip.includes("Charger 4"));
@@ -327,6 +327,7 @@ def test_zooming_keeps_sessions_and_rescales_the_companion_subplots(
             chart.dispatchAction({type: "dataZoom", dataZoomIndex: 0, startValue: start + fromHour * hour, endValue: start + toHour * hour});
             await new Promise((resolve) => setTimeout(resolve, 300));
         };
+        // Two ends, and the point that separates the session from the next one.
         const sessionPoints = () => {
             const counts = [];
             chart.getModel().eachSeries((series) => {
@@ -337,7 +338,7 @@ def test_zooming_keeps_sessions_and_rescales_the_companion_subplots(
         const powerAxisMax = () => chart.getModel().getComponent("yAxis", 1).axis.scale.getExtent()[1];
 
         await zoomTo(4, 5);
-        check("zoomed into the middle of the session, it is still drawn", sessionPoints().length > 0 && sessionPoints().every((n) => n === 2), JSON.stringify(sessionPoints()));
+        check("zoomed into the middle of the session, it is still drawn", sessionPoints().length > 0 && sessionPoints().every((n) => n === 3), JSON.stringify(sessionPoints()));
         await zoomTo(14, 22);
         check("zoomed into the low second half, the power axis rescales to it", powerAxisMax() < 100, "axis max " + powerAxisMax());
 
@@ -345,6 +346,77 @@ def test_zooming_keeps_sessions_and_rescales_the_companion_subplots(
         const visibleLine = chart.getOption().series.find((series) => series.type === "line" && series.name === "Charger 4");
         eq("a session line takes part in highlighting", visibleLine.emphasis.focus, "series");
     """)
+
+
+def test_many_sessions_share_a_few_series_and_stay_apart(assert_js, echarts_available):
+    """However many sessions a charger has, the chart draws them with a few series, as ECharts slows down with each series.
+
+    The sessions sharing a series are still separate: no line joins one to the next, also when zoomed in,
+    and hovering each of them shows its own tooltip.
+    """
+    assert_js(
+        LOAD_ECHARTS + """
+        const { renderFastChart } = await import("/js/fast-chart.js?sessions-many");
+
+        const container = document.createElement("div");
+        container.id = "sessions-many";
+        container.style.cssText = "width: 1000px; height: 500px;";
+        document.body.appendChild(container);
+        const start = Date.parse("2026-09-21T10:00:00Z");
+        const hour = 3600000;
+        const count = 50;
+        const rows = [];
+        // A 6-hour session every 10 hours.
+        for (let i = 0; i < count; i++) {
+            for (const [id, name, offset] of [[1, "arrival", 0], [2, "departure", 6]]) {
+                const sensor = {id, name, unit: "s", asset_id: 4, asset_description: "Charger 4"};
+                rows.push({sensor, event_start: start + i * 10 * hour, event_value: start + (i * 10 + offset) * hour});
+            }
+        }
+        renderFastChart("sessions-many", rows, {
+            groupSpec: [], datasetName: "sessions", isSensorPage: false,
+            chartType: "charge-point-sessions", chargePointChart: {sessionsTitle: "Sessions"},
+        });
+        const chart = echarts.getInstanceByDom(container);
+        eq("one series for the lines and one for the hover areas", chart.getOption().series.length, 2);
+
+        // The stretches of line drawn, as the runs of points that are laid out on the canvas.
+        const stretches = () => {
+            const points = chart.getModel().getSeriesByIndex(0).getData().getLayout("points");
+            const lengths = [];
+            let length = 0;
+            for (let i = 0; i < points.length; i += 2) {
+                if (isNaN(points[i]) || isNaN(points[i + 1])) { lengths.push(length); length = 0; }
+                else { length += 1; }
+            }
+            if (length > 0) lengths.push(length);
+            return lengths;
+        };
+        eq("each session is a line of its own", stretches(), new Array(count).fill(2));
+
+        chart.dispatchAction({type: "dataZoom", dataZoomIndex: 0, startValue: start + 102 * hour, endValue: start + 124 * hour});
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        eq("zoomed in, the three sessions in view are still apart", stretches(), [2, 2, 2]);
+
+        const tooltipAt = async (time) => {
+            const [x, y] = chart.convertToPixel({xAxisIndex: 0, yAxisIndex: 0}, [time, 0]);
+            const rect = container.getBoundingClientRect();
+            const canvas = container.querySelector("canvas");
+            for (const dx of [0, 1]) {
+                canvas.dispatchEvent(new MouseEvent("mousemove", {clientX: rect.left + x + dx, clientY: rect.top + y, bubbles: true}));
+            }
+            await new Promise((resolve) => setTimeout(resolve, 400));
+            const tooltip = [...container.children].find((el) => el.tagName === "DIV" && el.innerText.includes("Arrival"));
+            return tooltip && getComputedStyle(tooltip).visibility !== "hidden" && getComputedStyle(tooltip).opacity !== "0" ? tooltip.innerText : "";
+        };
+        const first = await tooltipAt(start + 105 * hour);
+        const second = await tooltipAt(start + 113 * hour);
+        // Of the 11th session (from hour 100) and the 12th (from hour 110).
+        check("a session's tooltip shows its own arrival", first.includes("14:00"), first);
+        check("the next session shows another tooltip", second !== "" && second !== first, second);
+    """,
+        timezone="UTC",
+    )
 
 
 def test_hovering_a_session_highlights_no_other_charger(assert_js, echarts_available):
