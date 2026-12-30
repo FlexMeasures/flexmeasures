@@ -129,7 +129,7 @@ class Automation(db.Model, AuthModelMixin):
     # A dispatch is retried when queueing the run's jobs fails; null keeps the defaults of `AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS` and of `_retry_delay`, which waits longer after each attempt.
     max_dispatch_attempts = db.Column(db.Integer, nullable=True)
     dispatch_retry_delay = db.Column(db.Interval, nullable=True)
-    # A job is retried when a worker ran it and it failed; by default it is not, and a set delay is waited before each retry.
+    # A job is retried when a worker ran it and it failed; by default only if the platform failed it (see `max_retries_after_platform_failure`), and a set delay is waited before each retry.
     max_job_retries = db.Column(
         db.Integer, nullable=False, default=0, server_default="0"
     )

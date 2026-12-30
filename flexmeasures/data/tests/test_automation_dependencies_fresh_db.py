@@ -309,7 +309,11 @@ def _abandon_job(app, job: Job) -> None:
 
 @pytest.mark.parametrize(
     "end_job, error_type",
-    [(_kill_job_as_rq_finds_it, None), (_lose_job, "JobLost"), (_abandon_job, None)],
+    [
+        (_kill_job_as_rq_finds_it, None),
+        (_lose_job, "JobLost"),
+        (_abandon_job, "AbandonedJobError"),
+    ],
 )
 @pytest.mark.parametrize("on_demand", [False, True])
 def test_a_killed_job_ends_its_run_and_what_waits_for_it(

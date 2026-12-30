@@ -513,6 +513,15 @@ Retrying failed jobs
 
 A job can fail for a passing reason after it was queued, such as an API call that timed out, or a worker that restarted during a deploy.
 An automation can retry such jobs, so that the work is not missing until its next run.
+
+If the platform failed the job, it is always retried, also with ``max-job-retries`` set to 0:
+
+- once if the worker running it disappeared (``AbandonedJobError``), such as when its server restarted,
+- up to twice if it lost its connection to the database or Redis, or was the victim of a deadlock in the database.
+
+For any other failure, such as missing data, a time-out, an infeasible schedule or a job that was killed for using too much memory, ``max-job-retries`` says how often to retry it.
+All retries of a job share one count, and a higher ``max-job-retries`` also applies to the failures above.
+
 For example, an automation that computes a schedule every hour, with ``max-job-retries`` set to 2 and ``job-retry-delay`` set to ``PT10M``,
 queues a failed scheduling job again at least 10 minutes after it failed, and once more at least 10 minutes after that, should it fail again.
 
@@ -546,7 +555,7 @@ Each automation has four settings for this, in the API, in ``flexmeasures add au
      - Meaning
    * - ``max-job-retries``
      - 0
-     - How often a failed job is queued again (up to 10). The default does not retry failed jobs.
+     - How often a failed job is queued again (up to 10). The default only retries jobs that the platform failed, see above.
    * - ``job-retry-delay``
      - ``PT1M``
      - How long a failed job waits before it is queued again, as an ISO 8601 duration of at most a day.

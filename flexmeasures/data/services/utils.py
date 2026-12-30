@@ -20,6 +20,7 @@ from flexmeasures import Sensor, Asset
 from flexmeasures.data import db
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
 from flexmeasures.data.models.planning import Scheduler
+from flexmeasures.data.services.platform_failures import name_error_type
 from flexmeasures.utils.flexmeasures_inflection import capitalize
 
 
@@ -83,7 +84,7 @@ def store_job_exception(
     if exc_type is None and exc_value is not None:
         exc_type = type(exc_value)
     summary: dict = {
-        "type": exc_type.__name__ if exc_type is not None else None,
+        "type": name_error_type(exc_type) if exc_type is not None else None,
         "message": str(exc_value) if exc_value is not None else "",
     }
     if hint:

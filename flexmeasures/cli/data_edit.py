@@ -238,7 +238,7 @@ def fm_edit_data():
     type=OrDefault(click.IntRange(0, MAX_JOB_RETRIES)),
     default=None,
     help="How often a failed job of a scheduled run is queued again, until the automation's next run is due."
-    " Pass 0 or 'default' to stop retrying failed jobs.",
+    " Pass 0 or 'default' to only retry a job that lost its worker, or its connection to the database or Redis, which is retried once or twice in any case.",
 )
 @click.option(
     "--job-retry-delay",
