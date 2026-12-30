@@ -130,6 +130,30 @@ def test_instants_keep_a_resolution_of_zero(
     assert sensor.event_resolution == resolution
 
 
+@pytest.mark.parametrize(
+    "belief_timing",
+    [dict(belief_horizon=timedelta(0)), dict(belief_time=START + timedelta(days=1))],
+)
+def test_give_existing_instants_a_resolution_of_zero(
+    app, fresh_db, add_hourly_sensor, belief_timing
+):
+    """Each reading stays at the start of its event, with the time at which it was recorded, and none are added."""
+
+    def recorded(sensor: Sensor) -> list[tuple]:
+        beliefs = sensor.search_beliefs(most_recent_beliefs_only=False)
+        return list(
+            zip(beliefs.event_starts, beliefs.belief_times, beliefs["event_value"])
+        )
+
+    sensor = add_hourly_sensor("point", **belief_timing)
+    before = recorded(sensor)
+    assert [value for *_, value in before] == VALUES
+    check_command_ran_without_error(resample(app, sensor, "PT0M"))
+    fresh_db.session.expire_all()
+    assert sensor.event_resolution == timedelta(0)
+    assert recorded(sensor) == before
+
+
 def test_cell_method_point_needs_a_resolution_of_zero(app, fresh_db, add_hourly_sensor):
     """The attribute can only be set to 'point' on a sensor with a resolution of zero, and stays editable on a sensor that has it."""
     from flexmeasures.cli.data_edit import edit_attribute
