@@ -20,6 +20,9 @@ from flexmeasures.data.models.forecasting.utils import (
 from flexmeasures.data.models.forecasting.pipelines.base import BasePipeline
 from flexmeasures.data.schemas.sensors import SensorReference
 
+# The quantiles a probabilistic forecast reports when none are asked for, matching what CustomLGBM trains for.
+DEFAULT_QUANTILES = (0.1, 0.5, 0.9)
+
 
 class PredictPipeline(BasePipeline):
     def __init__(
@@ -39,6 +42,7 @@ class PredictPipeline(BasePipeline):
         event_ends_before: datetime | None = None,
         save_belief_time: datetime | None = None,
         beliefs_before: datetime | None = None,
+        regressors_known_until: datetime | None = None,
         predict_start: datetime | None = None,
         predict_end: datetime | None = None,
         data_source: Source = None,
@@ -67,6 +71,7 @@ class PredictPipeline(BasePipeline):
         :param predict_end: Only save events ending before this time.
         :param forecast_frequency: Create a forecast every Nth interval.
         :param data_source: Data source to attribute the forecasts to.
+        :param regressors_known_until: Up to when the first viewpoint may read beliefs about its regressors. Defaults to where its target's history ends.
         :param probabilistic: Whether to use a probabilistic model.
         :param sensor_to_save: Sensor to which the predictions will be attributed.
         :param missing_threshold: Max fraction of missing data allowed before failure. Missing data under the threshold will be filled with our interpolation methods.
@@ -88,6 +93,7 @@ class PredictPipeline(BasePipeline):
             missing_threshold=missing_threshold,
             save_belief_time=save_belief_time,
             beliefs_before=beliefs_before,
+            regressors_known_until=regressors_known_until,
             annotation_regressors=annotation_regressors,
         )
         self.model_path = model_path
@@ -141,8 +147,16 @@ class PredictPipeline(BasePipeline):
         logging.debug(f"Preparing DataFrame for viewpoint {viewpoint}.")
 
         if self.probabilistic:
-            q_kwargs = dict(quantiles=self.quantiles) if self.quantiles else dict()
-            y_pred_df = y_pred.quantiles_df(**q_kwargs).T
+            # One row per quantile, named so that `data_to_bdf` can read the quantile off the end of the name.
+            # Darts dropped `TimeSeries.quantiles_df`, so each quantile is taken from the samples on its own.
+            y_pred_df = pd.DataFrame(
+                {
+                    f"{self.target}_{q}": y_pred.quantile(q).values()[:, 0]
+                    for q in self.quantiles or DEFAULT_QUANTILES
+                },
+                index=y_pred.time_index,
+            ).T
+            y_pred_df.index.name = "component"
         else:
             try:
                 y_pred_df = y_pred.pd_dataframe().T
@@ -159,7 +173,7 @@ class PredictPipeline(BasePipeline):
 
         # Insert the target sensor name and value at belief time forecasts are made
         y_pred_df.insert(2, self.target, value_at_belief_horizon)
-        if self.quantiles:
+        if self.probabilistic:
             y_pred_df = y_pred_df.set_index(
                 ["event_start", "belief_time", self.target, "component"]
             )

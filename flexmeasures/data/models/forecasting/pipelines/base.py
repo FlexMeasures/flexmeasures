@@ -270,6 +270,7 @@ class BasePipeline:
         event_ends_before: datetime | None = None,
         save_belief_time: datetime | None = None,
         beliefs_before: datetime | None = None,
+        regressors_known_until: datetime | None = None,
         predict_start: datetime | None = None,
         predict_end: datetime | None = None,
         missing_threshold: float = 1.0,
@@ -291,6 +292,9 @@ class BasePipeline:
         self.beliefs_before = (
             beliefs_before  # restrict input data to beliefs recorded before this time
         )
+        # Up to when the first viewpoint may read beliefs about its regressors, which defaults to where its target's history ends.
+        # The two differ if the target lags behind, as a meter that reports late does.
+        self.regressors_known_until = regressors_known_until
         self.target_sensor = target_sensor
         self.target = f"{target_sensor.name} (ID: {target_sensor.id})_target"
         self.future_regressors = [
@@ -895,6 +899,10 @@ class BasePipeline:
                 first_belief_time = pd.to_datetime(
                     self.event_ends_before, utc=True
                 ).tz_localize(None)
+            if self.regressors_known_until:
+                first_belief_time = pd.to_datetime(
+                    self.regressors_known_until, utc=True
+                ).tz_localize(None)
 
             # The forecast window ends at target_end + max_forecast_horizon (+ 1 resolution).
             first_forecast_end = (
@@ -1042,10 +1050,62 @@ class BasePipeline:
 
                 return out.sort_values("event_start").reset_index(drop=True)
 
+            def _past_regressor_delays(
+                past_slice: pd.DataFrame, target_end: pd.Timestamp
+            ) -> dict[str, pd.Timedelta]:
+                """How long before the predictions start each past regressor's last known value ends.
+
+                For example, a load regressor published 2 hours after the fact, in a price forecast made at 16:00 for the day after tomorrow,
+                ends about 34 hours before the predictions start.
+                Delays are whole multiples of the target's resolution, and zero for a regressor known up to ``target_end``.
+                """
+                delays = {}
+                for sensor, column in zip(self.past, self.past_regressors):
+                    known = past_slice.loc[past_slice[column].notna(), "event_start"]
+                    if known.empty:
+                        delays[column] = pd.Timedelta(0)
+                        continue
+                    # A reading covers its own sensor's resolution, which can be coarser than the target's.
+                    resolution = typical_length(
+                        getattr(sensor, "event_resolution", target_sensor_resolution)
+                    )
+                    last_covered = known.max() + max(
+                        resolution - target_sensor_resolution, pd.Timedelta(0)
+                    )
+                    delays[column] = max(
+                        (target_end - last_covered)
+                        // target_sensor_resolution
+                        * target_sensor_resolution,
+                        pd.Timedelta(0),
+                    )
+                return delays
+
+            def _delay_past_regressors(
+                past_slice: pd.DataFrame, delays: dict[str, pd.Timedelta]
+            ) -> pd.DataFrame:
+                """Shift each past regressor later by its delay, so that its last known value lands at ``target_end``.
+
+                Without this shift, the gap between a regressor's last known value and the predictions' start was filled with that value held flat,
+                so the lags a model reads right before its predictions were made up (#3013).
+                With it, a lag of one step means the latest known value, in training as well as in prediction,
+                because both compute the delays at their first split, from beliefs known at the same time.
+                """
+                if not any(delays.values()):
+                    return past_slice
+                columns = []
+                for column in self.past_regressors:
+                    values = past_slice.set_index("event_start")[column].dropna()
+                    values.index = values.index + delays[column]
+                    columns.append(values)
+                shifted = pd.concat(columns, axis=1).sort_index()
+                shifted.index.name = "event_start"
+                return shifted.reset_index()
+
             target_list = []
             past_covariates_list = []
             future_covariates_list = []
             belief_timestamps_list = []
+            past_delays: dict[str, pd.Timedelta] = {}
 
             # Number of prediction iterations: all steps if predict pipeline, else just 1 (training)
             end_for_loop = self.n_steps_to_predict if is_predict_pipeline else 1
@@ -1088,6 +1148,13 @@ class BasePipeline:
                         realized_only=True,
                     )
                     past_slice = _slice_closed(past_known, target_start, target_end)
+                    if index_offset == 0:
+                        past_delays = _past_regressor_delays(past_slice, target_end)
+                    past_slice = _slice_closed(
+                        _delay_past_regressors(past_slice, past_delays),
+                        target_start,
+                        target_end,
+                    )
                     past_covariates = self.detect_and_fill_missing_values(
                         df=past_slice,
                         sensors=self.past,
