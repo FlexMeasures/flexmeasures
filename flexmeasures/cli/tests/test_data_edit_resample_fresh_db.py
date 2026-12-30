@@ -154,6 +154,15 @@ def test_give_existing_instants_a_resolution_of_zero(
     assert recorded(sensor) == before
 
 
+def test_give_existing_instants_a_resolution_of_zero_without_filling_gaps(
+    app, fresh_db, add_hourly_sensor
+):
+    """A missing value that was recorded does not turn into the reading before it."""
+    sensor = add_hourly_sensor("point", values=[4, float("nan"), None, 2])
+    check_command_ran_without_error(resample(app, sensor, "PT0M"))
+    assert recorded_values(fresh_db, sensor.id) == [4, 2]
+
+
 def test_cell_method_point_needs_a_resolution_of_zero(app, fresh_db, add_hourly_sensor):
     """The attribute can only be set to 'point' on a sensor with a resolution of zero, and stays editable on a sensor that has it."""
     from flexmeasures.cli.data_edit import edit_attribute

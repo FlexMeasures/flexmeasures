@@ -846,12 +846,13 @@ def _resample_by_cell_method(
     if method == "sum":
         # Missing values are not zero
         df = df.dropna(subset=["event_value"])
+    if event_resolution == timedelta(0) and cell_method == "point":
+        # Keep each reading at the start of its event, and do not fill in missing values
+        df = df.copy()
+        df.event_resolution = event_resolution
+        return df
     try:
-        df_original = df
         df = df.resample_events(event_resolution, method=method)
-        if event_resolution == timedelta(0) and cell_method == "point":
-            # Keep each reading at the start of its event, without repeating it at the end
-            df = df[df.index.isin(df_original.index)]
         # Leave out new events without any recorded data, for which timely-beliefs gives a sum of 0 without a source
         return df[df.index.get_level_values("source").notna()]
     except NotImplementedError:
