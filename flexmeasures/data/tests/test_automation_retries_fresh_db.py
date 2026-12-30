@@ -820,10 +820,15 @@ def test_a_failure_of_the_platform_is_not_retried_next_to_a_failure_of_a_job_its
     assert all(job.retry_due_at is None for job in jobs.values())
 
 
-def test_jobs_that_failed_for_a_deadlocked_one_do_not_stop_its_retry(
-    app, fresh_db, forecast_automation_without_retries
+@pytest.mark.parametrize("dependent_first", [False, True])
+@pytest.mark.parametrize("retried", [True, False])
+def test_the_job_that_failed_first_decides_whether_a_chain_is_retried(
+    app, fresh_db, forecast_automation_without_retries, retried, dependent_first
 ):
-    """In a chain, the job that failed first decides whether to retry; the jobs that failed because of it wait for it again."""
+    """In a chain, the job that failed first decides whether to retry; the jobs that failed because of it wait for it again.
+
+    That also holds if theirs is the first failure to be recorded, as when the job before them lost its worker, and could not record its own.
+    """
     from flexmeasures.data.models.planning.exceptions import UpstreamSchedulingFailure
     from flexmeasures.data.services.automations import (
         ensure_automation_run_job_intents,
@@ -858,11 +863,18 @@ def test_jobs_that_failed_for_a_deadlocked_one_do_not_stop_its_retry(
         ],
     )
 
-    record_automation_job_failed(run.id, "device-0", _deadlock())
-    record_automation_job_failed(
-        run.id, "device-1", UpstreamSchedulingFailure("device 0 failed")
-    )
+    failures = [
+        ("device-0", _deadlock() if retried else ValueError("no data")),
+        ("device-1", UpstreamSchedulingFailure("device 0 failed")),
+    ]
+    if dependent_first:
+        failures.reverse()
+    record_automation_job_failed(run.id, *failures[0])
+    fresh_db.session.refresh(run)
+    if retried or dependent_first:
+        assert run.execution_state == "running"
+    record_automation_job_failed(run.id, *failures[1])
 
     fresh_db.session.refresh(run)
-    assert run.execution_state == "running"
-    assert all(job.retry_due_at is not None for job in run.job_intents)
+    assert run.execution_state == ("running" if retried else "failed")
+    assert all((job.retry_due_at is not None) == retried for job in run.job_intents)

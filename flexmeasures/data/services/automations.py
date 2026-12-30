@@ -1347,13 +1347,19 @@ def _job_retries_end_reason(run: AutomationRun, now: datetime) -> str | None:
     How often a job may be retried depends on the error it failed on (see `_max_job_retries_after_failure`).
     """
     automation = run.automation
-    failed = [job for job in run.job_intents if job.status == "failed"]
+    statuses = {job.logical_job_key: job.status for job in run.job_intents}
     # A job that failed for an earlier one waits for that one, so it is the earlier one that decides.
+    # The failure of the earlier one may still have to be recorded, as a job that lost its worker or the database cannot do so itself:
+    # the runner records it on its next tick, and until then nothing is decided.
     failed = [
         job
-        for job in failed
-        if job.last_error_type != UpstreamSchedulingFailure.__name__
-    ] or failed
+        for job in run.job_intents
+        if job.status == "failed"
+        and not (
+            job.last_error_type == UpstreamSchedulingFailure.__name__
+            and any(statuses.get(key) != "succeeded" for key in job.depends_on or [])
+        )
+    ]
     max_retries = {job: _max_job_retries_after_failure(job) for job in failed}
     if (
         run.trigger != "schedule"
