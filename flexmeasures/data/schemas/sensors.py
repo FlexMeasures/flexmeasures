@@ -143,9 +143,9 @@ class TimedEventSchema(Schema):
 
         for key in ("datetime", "start", "end"):
             if data.get(key) is not None:
-                data[key] = (
-                    pd.Timestamp(data[key]).floor(self.event_resolution).to_pydatetime()
-                )
+                data[key] = floor_to_resolution(
+                    pd.Timestamp(data[key]), self.event_resolution
+                ).to_pydatetime()
 
     @validates_schema
     def check_time_window(self, data, **kwargs):

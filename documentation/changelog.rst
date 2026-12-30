@@ -81,6 +81,7 @@ Bugfixes
 * Posting data with nulls, or uploading a file with empty cells, at a finer resolution than that of a sensor that records amounts (``cell-method: sum``), such as quarter-hourly readings of an hourly meter, no longer records 0 for an hour without any value, but nothing; uploading a file without any rows for such an hour no longer fails [see `PR #3146 <https://www.github.com/FlexMeasures/flexmeasures/pull/3146>`_]
 * ``flexmeasures edit resample-data`` follows the sensor attribute ``cell-method``, so that the energy recorded by a meter (``sum``) is split or summed and keeps its total, rather than being repeated or averaged [see `PR #3136 <https://www.github.com/FlexMeasures/flexmeasures/pull/3136>`_]
 * ``flexmeasures edit resample-data`` with ``--from`` or ``--until`` replaces all original data in that window, rather than keeping some of it next to the resampled data: the original event that ``--from`` falls in and, when downsampling, the original events in the last step of the window [see `PR #2927 <https://www.github.com/FlexMeasures/flexmeasures/pull/2927>`_]
+* Forecasts no longer fail for hourly sensors in a timezone that is not a whole number of hours from UTC (such as Adelaide's) when the data they learn from includes the hour that occurs twice, and a pre-commit hook (also run in CI) catches time code that fails when the clocks change or depends on the timezone of the server's operating system [see `PR #3156 <https://www.github.com/FlexMeasures/flexmeasures/pull/3156>`_]
 
 
 v1.2.2 | December 29, 2026
