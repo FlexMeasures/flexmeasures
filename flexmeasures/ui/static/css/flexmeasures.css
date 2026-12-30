@@ -2994,6 +2994,10 @@ body .dataTables_wrapper .dataTables_paginate .paginate_button.disabled:hover {
 [data-bs-theme="dark"] .rq-style :is(table, tr, td) {
     background-color: transparent;
 }
+[data-bs-theme="dark"] .rq-style th {
+    color: var(--fm-text) !important;
+    font-weight: 500;
+}
 [data-bs-theme="dark"] .rq-style :is(p.intro, #autorefresh-intro, #jobs div.job_id, #jobs span.origin, span.loading) {
     color: var(--fm-muted);
 }
@@ -3028,4 +3032,9 @@ body .dataTables_wrapper .dataTables_paginate .paginate_button.disabled:hover {
 }
 [data-bs-theme="dark"] .btn-outline-success {
     --bs-btn-color: #6fdca4;
+}
+
+/* The lines between assets of one tree on the dashboard's map. */
+[data-bs-theme="dark"] .fm-tree-line {
+    stroke: var(--white);
 }
