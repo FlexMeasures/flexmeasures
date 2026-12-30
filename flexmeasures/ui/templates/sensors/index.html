@@ -23,7 +23,7 @@
                       </div>
 
                       {% if user_can_update_sensor %}
-                        {% from "_macros.html" import json_attributes_editor_button %}
+                        {% from "_macros.html" import json_attributes_editor_button, sensor_timezone_help %}
                         <div class="sidepanel-container">
                           <div class="sidepanel-label">Edit sensor</div>
                             <div class="sidepanel-content" style="text-align: left;">
@@ -39,7 +39,8 @@
 
                                          <div class="form-group pt-3">
                                             <label for="timezone" class="form-label">Timezone</label>
-                                            <input type="text" class="form-control" id="timezone" name="timezone" value="{{sensor.timezone}}" required />
+                                            <input type="text" class="form-control{% if timezone_is_fixed %} bg-secondary-subtle{% endif %}" id="timezone" name="timezone" value="{{sensor.timezone}}" aria-describedby="timezoneHelp" {% if timezone_is_fixed %}readonly{% endif %} required />
+                                            <div class="form-text text-white" id="timezoneHelp">{{ sensor_timezone_help(sensor.timezone if timezone_is_fixed else None) }}</div>
                                         </div>
                                     
                                         <button class="btn btn-sm btn-responsive btn-success create-button" type="submit" onclick="updateSensor(event)"
@@ -453,7 +454,7 @@ For the data, note the following:
                               </tr>
                               <tr>
                                   <th>Unit</th>
-                                  <td>{% if sensor.unit == "" %}<span title="A sensor recording numbers rather than physical or economical quantities.">dimensionless</span>{% else %}{{ sensor.unit }}{% endif %}</td>
+                                  <td>{% from "_macros.html" import unit_html %}{{ unit_html(sensor.unit) }}</td>
                               </tr>
                               <tr>
                                   <th>Event resolution</th>
@@ -694,24 +695,9 @@ For the data, note the following:
             await new Promise(resolve => setTimeout(resolve, 2000));
             window.location.reload();
         } else {
-            const errorData = await response.json();
-            let errorMessage = response.statusText; // Default to statusText
-
-            const messageUnitError = errorData?.message?.json?.unit?.[0];
-            const messageTimezoneError = errorData?.message?.json?.timezone?.[0];
-            const truncate = (str, n) => {
-                return (str.length > n) ? str.substr(0, n-1) + '...' : str;
-            };
-            if (messageUnitError) {
-                errorMessage = messageUnitError;
-            } else if (messageTimezoneError) {
-                errorMessage = truncate(messageTimezoneError, 800);
-            } else if (errorData?.message) {
-                errorMessage = errorData.message;
-            } else if (errorData?.error) {
-                errorMessage = errorData.error;
-            }
-            showToast("Error: " + errorMessage, "error");
+            const { extractApiErrorMessage } = await import("{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}");
+            const errorData = await response.json().catch(() => null); // not every error answer is JSON
+            showToast("Error: " + extractApiErrorMessage(errorData, response.statusText), "error");
         }
     }
 

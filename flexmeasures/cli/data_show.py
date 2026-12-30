@@ -36,6 +36,7 @@ from flexmeasures.data.schemas.sources import DataSourceIdField
 from flexmeasures.data.schemas.times import (
     AwareDateTimeField,
     DurationField,
+    ResolutionField,
     TimezoneField,
 )
 from flexmeasures.data.services.automations import (
@@ -50,6 +51,7 @@ from flexmeasures.utils.time_utils import (
     determine_minimum_resampling_resolution,
     naive_utc_from,
     server_now,
+    typical_length,
 )
 from flexmeasures.cli.utils import (
     LoggedClickExceptionGroup,
@@ -403,7 +405,7 @@ def show_generic_asset(asset):
             sensor.id,
             sensor.name,
             sensor.unit,
-            naturaldelta(sensor.event_resolution),
+            naturaldelta(typical_length(sensor.event_resolution)),
             sensor.timezone,
             "".join([f"{k}: {v}\n" for k, v in sensor.attributes.items()]),
         )
@@ -876,9 +878,9 @@ def _list_sensors_of_source(source: DataSource):
 @click.option(
     "--resolution",
     "resolution",
-    type=DurationField(),
+    type=ResolutionField(),
     required=False,
-    help="Resolution of the data in ISO 8601 format. If not set, defaults to the minimum resolution of the sensor data. Note: Nominal durations like 'P1D' are converted to absolute timedeltas.",
+    help="Resolution of the data in ISO 8601 format. If not set, defaults to the minimum resolution of the sensor data. Note: 'P1D' stands for calendar days, and 'PT24H' for fixed periods of 24 hours.",
 )
 @click.option(
     "--combine-legend",
@@ -1034,7 +1036,7 @@ def chart(
 @click.option(
     "--resolution",
     "resolution",
-    type=DurationField(),
+    type=ResolutionField(),
     required=False,
     help="Resolution of the data. If not set, defaults to the minimum resolution of the sensor data.",
 )
@@ -1155,7 +1157,9 @@ def plot_beliefs(
     else:
         title = f"Beliefs for Sensors {join_words_into_a_list([s.name + ' (ID ' + str(s.id) + ')' for s in sensors])}.\n"
     title += f"Data spans {naturaldelta(duration)} and starts at {start}.\n"
-    title += f"The time resolution (x-axis) is {naturaldelta(resolution)}.\n"
+    title += (
+        f"The time resolution (x-axis) is {naturaldelta(typical_length(resolution))}.\n"
+    )
     if belief_time_before:
         title += f"\nOnly beliefs made before: {belief_time_before}."
     if source:

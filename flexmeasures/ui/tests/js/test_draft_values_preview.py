@@ -2,6 +2,9 @@
 
 import json
 
+import pandas as pd
+import pytest
+
 # Transitions as a dry run of POST /sensors/<id>/data reports them, for 15-minute values repeated daily in Europe/Amsterdam,
 # over both transitions of a pattern covering 01:00-04:00 (four slots per hour, all with a value).
 SPRING_FORWARD = {
@@ -169,8 +172,67 @@ def test_draft_values_become_one_pattern_with_gaps(assert_js):
         """)
 
 
+@pytest.mark.parametrize(
+    "calendar, starts, duration",
+    [
+        (
+            {"months": 1, "days": 0},
+            ["2026-01-01", "2026-02-01", "2026-03-01", "2026-04-01", "2026-05-01"],
+            "P4M",
+        ),
+        (
+            {"months": 0, "days": 1},
+            ["2026-10-23", "2026-10-24", "2026-10-25", "2026-10-26", "2026-10-27"],
+            "P4D",
+        ),
+        (
+            {"months": 0, "days": 1},
+            ["2026-03-28", "2026-03-29", "2026-03-30", "2026-03-31", "2026-04-01"],
+            "P4D",
+        ),
+    ],
+)
+def test_draft_values_of_calendar_months_and_days(
+    assert_js, calendar, starts, duration
+):
+    """Months and days make one pattern although they do not all last equally long, and that pattern is read back as the same slots."""
+    edges = [
+        int(pd.Timestamp(start, tz="Europe/Amsterdam").timestamp() * 1000)
+        for start in starts
+    ]
+    calendar = {**calendar, "timezone": "Europe/Amsterdam"}
+    average = (30.436875 * calendar["months"] + calendar["days"]) * 24 * 3600 * 1000
+    assert_js(
+        f"""
+        import {{ draftsToPattern, gridToPoints, splitOverlapsBySource, keepExisting, PreviewError }} from "/js/draft-values-preview.js";
+        const [edges, calendar, average] = [{json.dumps(edges)}, {json.dumps(calendar)}, {average}];
+        const duration = "{duration}";
+    """
+        + """
+        const slot = (i, value) => ({ start: new Date(edges[i]), end: new Date(edges[i + 1]), value: value });
+        const drafts = [slot(0, 10), slot(1, 11), slot(3, 13)];
+        const pattern = draftsToPattern(drafts, average, "kWh", calendar);
+        eq("one pattern, with null for the slot between", [Date.parse(pattern.start), pattern.duration, pattern.values], [edges[0], duration, [10, 11, null, 13]]);
+        eq("it is read back as the same slots", gridToPoints(pattern, average, calendar), drafts);
+
+        const beliefs = [1, 2, 3].map((i) => ({ event_start: edges[i], event_value: i, source: { id: 7 } }));
+        const { own } = splitOverlapsBySource(drafts, beliefs, 7, average, calendar);
+        eq("each existing value overlaps the draft value of its own slot only", own.map((o) => [o.existing, o.proposed]), [[1, 11], [3, 13]]);
+        const aroundIt = [slot(0, 10), slot(2, 12)];
+        eq("an existing value between two draft values overlaps neither, however short its slot is", splitOverlapsBySource(aroundIt, beliefs.slice(0, 1), 7, average, calendar).own, []);
+        eq("existing values are kept", keepExisting(pattern, own, average, calendar).values, [10, null, null, null]);
+
+        let refused = null;
+        const shifted = { start: new Date(edges[1] + 3600000), end: new Date(edges[2]), value: 1 };
+        try { draftsToPattern([drafts[0], shifted], average, "kWh", calendar); } catch (e) { refused = e; }
+        check("a draft value starting halfway is refused", refused instanceof PreviewError, String(refused));
+        check("with a reason that is not about clock changes", /do not start together with/.test(refused && refused.message), String(refused));
+        """
+    )
+
+
 def test_daily_draft_values_across_a_clock_change_are_refused(assert_js):
-    """Posted values are laid out in fixed steps, which local days around a clock change are not."""
+    """Without calendar days, posted values are laid out in fixed steps, which local days around a clock change are not."""
     assert_js(
         """
         import { draftsToPattern, PreviewError } from "/js/draft-values-preview.js";

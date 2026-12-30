@@ -12,6 +12,7 @@ from timely_beliefs import utils as tb_utils
 from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.models.forecasting.exceptions import NotEnoughDataException
 from flexmeasures.data.schemas.sensors import SensorReference
+from flexmeasures.utils.time_utils import typical_length
 
 
 class _AnnotationRegressorProxy:
@@ -531,10 +532,9 @@ class BasePipeline:
                         .floor(self.target_sensor.event_resolution)
                         .tz_convert(event_starts.tz)
                     )
-                if (
-                    self.event_starts_after is not None
-                    and sensor.event_resolution > self.target_sensor.event_resolution
-                ):
+                if self.event_starts_after is not None and typical_length(
+                    sensor.event_resolution
+                ) > typical_length(self.target_sensor.event_resolution):
                     floored, is_kept = _start_overlapping_reading_at(
                         floored, self.event_starts_after
                     )
@@ -1280,7 +1280,7 @@ class BasePipeline:
             constant_fill = None
             if df.empty:
                 last_event_start = end - pd.Timedelta(
-                    hours=sensor.event_resolution.total_seconds() / 3600
+                    hours=typical_length(sensor.event_resolution).total_seconds() / 3600
                 )
                 new_row_start = pd.DataFrame(
                     {"event_start": [start], sensor_name: [None]}
@@ -1373,7 +1373,7 @@ class BasePipeline:
         values = column.reindex(index).to_numpy()
         # A reading covers the rows its sensor's resolution spans, so an hourly regressor's reading holds for four 15-minute rows,
         # and an instantaneous one covers just its own row.
-        rows_per_reading = max(1, sensor.event_resolution // resolution)
+        rows_per_reading = max(1, typical_length(sensor.event_resolution) // resolution)
         if rows_per_reading > 1:
             values = pd.Series(values).ffill(limit=rows_per_reading - 1).to_numpy()
         is_missing = np.isnan(values)
