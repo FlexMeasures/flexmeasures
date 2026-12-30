@@ -17,6 +17,9 @@
     
 {% set FLEXMEASURES_PLATFORM_NAME = FLEXMEASURES_PLATFORM_NAME | find_first_applicable_config_entry("FLEXMEASURES_PLATFORM_NAME") %}
 
+{# A support page listed in the menu goes last of the items that show their title. #}
+{% set support_items = [] %}
+
 {% for view_name in FLEXMEASURES_MENU_LISTED_VIEWS %}
     {% set view_name = view_name | parse_config_entry_by_account_roles("FLEXMEASURES_MENU_LISTED_VIEWS") %}
     {% if view_name %}
@@ -27,7 +30,8 @@
         {# update specs for view icons by configuration #}
         {% do nav_bar_specs[view_name].update(dict(icon=FLEXMEASURES_MENU_LISTED_VIEW_ICONS[view_name])) if view_name in FLEXMEASURES_MENU_LISTED_VIEW_ICONS %}
         {# add view to menu if user is authenticated #}
-        {% do navigation_bar.append(
+        {% set target_items = support_items if config.FLEXMEASURES_SUPPORT_PAGE == "/" ~ view_name else navigation_bar %}
+        {% do target_items.append(
             (view_name, view_name, nav_bar_specs[view_name]["title"], nav_bar_specs[view_name]["tooltip"], nav_bar_specs[view_name]["icon"])
         ) if current_user.is_authenticated %}
     {% endif %}
@@ -39,13 +43,6 @@
 {% if current_user.is_authenticated %}
     {% set has_admin_reader_rights = True if (current_user.has_role(ADMIN_ROLE) or current_user.has_role(ADMIN_READER_ROLE) or FLEXMEASURES_MODE == "demo") %}
     {% set is_consultant = True if current_user.has_role(CONSULTANT_ROLE) %}
-    {% if has_admin_reader_rights %}
-        {% do navigation_bar.append(('tasks', 'tasks', 'Tasks', '', 'tasks')) %}
-        {% if config.FLEXMEASURES_CONNECTORS %}
-            {% do navigation_bar.append(('connectors', 'connectors', 'Connectors', '', 'plug')) %}
-        {% endif %}
-    {% endif %}
-
     {% if is_consultant or has_admin_reader_rights %}
         {% do navigation_bar.append(('accounts', 'accounts', 'Organisations', '', 'cubes')) %}
         {% do navigation_bar.append(('assets', 'assets', 'Assets', '', 'list-ul'))  %}
@@ -53,6 +50,16 @@
     {% else %}
         {#- A user who sees only their own organisation finds it under its own name. -#}
         {% do navigation_bar.append(("accounts/{}".format(current_user.account.id), 'accounts', current_user.account.name | truncate(28, true, '…', 0), current_user.account.name, 'cubes')) %}
+    {% endif %}
+
+    {% do navigation_bar.extend(support_items) %}
+
+    {# From here on, only icons, with their titles as hover text: tools for looking after the server, then the user's own settings and help. #}
+    {% if has_admin_reader_rights %}
+        {% do navigation_bar.append(('tasks/', 'tasks', '', 'Tasks', 'tasks')) %}
+        {% if config.FLEXMEASURES_CONNECTORS or config.FLEXMEASURES_CONNECTOR_LINK_ORIGIN %}
+            {% do navigation_bar.append(('connectors', 'connectors', '', 'Connectors', 'plug')) %}
+        {% endif %}
     {% endif %}
 
     {% do navigation_bar.append(('logged-in-user', 'logged-in-user', '', user_name, 'user')) %}

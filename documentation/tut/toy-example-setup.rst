@@ -99,8 +99,8 @@ Install Flexmeasures and the database
         .. code-block:: bash
 
             $ sudo -i -u postgres
-            $ createdb -U postgres flexmeasures-db
             $ createuser --pwprompt -U postgres flexmeasures-user      # enter your password, we'll use "fm-db-passwd"
+            $ createdb -U postgres --owner flexmeasures-user flexmeasures-db  # as owner, the user may create tables
             $ exit
 
         Then, we can install FlexMeasures itself, set some variables and tell FlexMeasures to create all tables:
@@ -108,8 +108,7 @@ Install Flexmeasures and the database
         .. code-block:: bash
 
             $ pip install flexmeasures
-            $ pip install highspy
-            $ export SQLALCHEMY_DATABASE_URI="postgresql://flexmeasures-user:fm-db-passwd@localhost:5432/flexmeasures-db" SECRET_KEY=notsecret SECURITY_TOTP_SECRETS={"1": "notsecret"} LOGGING_LEVEL="INFO" DEBUG=0
+            $ export SQLALCHEMY_DATABASE_URI="postgresql://flexmeasures-user:fm-db-passwd@localhost:5432/flexmeasures-db" SECRET_KEY=notsecret SECURITY_TOTP_SECRETS='{"1": "notsecret"}' LOGGING_LEVEL="INFO" DEBUG=0
             $ export FLEXMEASURES_ENV="development"
             $ flexmeasures db upgrade
 

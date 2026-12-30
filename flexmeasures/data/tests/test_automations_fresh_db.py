@@ -1363,8 +1363,10 @@ def test_resuming_a_schedule_run_leaves_the_jobs_of_its_first_attempt_as_they_we
     meta_before = dict(first_job.meta)
     assert "data_source_info" in meta_before
 
-    dispatch_automation_run(ClaimedAutomationRun(run=run, attempt=None))
+    returns = dispatch_automation_run(ClaimedAutomationRun(run=run, attempt=None))
 
+    # Two devices and the wrap-up job, of which the first attempt queued one device.
+    assert (returns["n_jobs"], returns["n_jobs_already_queued"]) == (3, 1)
     first_job = Job.fetch(first_job_id, connection=queue.connection)
     assert first_job.meta == meta_before
     assert get_data_source_for_job(first_job) is not None

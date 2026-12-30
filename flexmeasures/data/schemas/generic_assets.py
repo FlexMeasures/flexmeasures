@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from datetime import timedelta
 import json
+from timely_beliefs import NominalDuration
 from http import HTTPStatus
 from typing import Any, TYPE_CHECKING
 
@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 from flexmeasures.data import ma, db
 from flexmeasures.data.models.user import Account
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
-from flexmeasures.data.schemas.attributes import JSON
+from flexmeasures.data.schemas.attributes import JSON, JSONObject
 from flexmeasures.data.schemas.locations import LatitudeField, LongitudeField
 from flexmeasures.data.schemas.sensors import SensorIdField
 from flexmeasures.data.schemas.utils import (
@@ -398,8 +398,10 @@ class SensorKPIFieldSchema(ma.SQLAlchemySchema):
 
     @validates("sensor")
     def validate_sensor(self, value, **kwargs):
-        if value.event_resolution != timedelta(days=1):
-            raise ValidationError(f"Sensor with ID {value} is not a daily sensor.")
+        if value.event_resolution != NominalDuration(days=1):
+            raise ValidationError(
+                f"Sensor with ID {value} is not a daily sensor: its resolution should be P1D."
+            )
         return value
 
 
@@ -425,7 +427,7 @@ class GenericAssetSchema(ma.SQLAlchemySchema):
     generic_asset_type = ma.Nested(
         "GenericAssetTypeSchema", dump_only=True, only=("id", "name")
     )
-    attributes = JSON(required=False)
+    attributes = JSONObject(required=False)
     parent_asset_id = fields.Int(required=False, allow_none=True)
     child_assets = ma.Nested(
         "GenericAssetSchema",

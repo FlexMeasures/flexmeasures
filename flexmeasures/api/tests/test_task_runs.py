@@ -60,7 +60,7 @@ def test_api_task_run_get_nonexistent_task(client):
 
 
 @pytest.mark.parametrize("requesting_user", ["task_runner@seita.nl"], indirect=True)
-def test_api_task_run_post_no_name(client, requesting_user):
+def test_api_task_run_post_no_name(client, setup_api_test_data, requesting_user):
     task_run = post_task_run(client, "")
     assert task_run.status_code == 400
     assert task_run.json["status"] == "ERROR"
@@ -81,7 +81,9 @@ def test_api_task_run_get_recent_entry(client, setup_api_test_data):
 
 
 @pytest.mark.parametrize("requesting_user", ["task_runner@seita.nl"], indirect=True)
-def test_api_task_run_get_older_entry_then_update(client, requesting_user):
+def test_api_task_run_get_older_entry_then_update(
+    client, setup_api_test_data, requesting_user
+):
     task_run = get_task_run(client, "task-A")
     assert task_run.status_code == 200
     task_time = isodate.parse_datetime(task_run.json.get("lastrun"))

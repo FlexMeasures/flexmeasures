@@ -759,3 +759,18 @@ def test_patch_account_needs_account_admin(
     else:
         assert account.name == original_name
         assert account.attributes == original_attributes
+
+
+@pytest.mark.parametrize("attributes", [[1, 2], 5, "[1, 2]", '"text"'])
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_account_attributes_must_be_a_json_object(
+    client, setup_api_test_data, requesting_user, attributes
+):
+    """Attributes that are not a JSON object are refused with a 422 that says so, rather than a 500."""
+    response = client.patch(
+        url_for("AccountAPI:patch", id=requesting_user.account_id),
+        json={"attributes": attributes},
+    )
+    print(f"Response: {response.json}")
+    assert response.status_code == 422
+    assert "Must be a JSON object" in response.json["message"]["json"]["attributes"][0]

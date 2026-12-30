@@ -199,6 +199,33 @@ def test_asset_page(db, client, setup_assets, as_prosumer_user1, view):
         assert "Location".encode() in asset_page.data
 
 
+def highlighted_menu_links(html: bytes) -> list[str]:
+    """The links of the menu items marked active."""
+    return re.findall(r'class="nav-item active".*?href="/([^"]*)"', html.decode(), re.S)
+
+
+@pytest.mark.parametrize(
+    "email, expected",
+    [
+        # Without the Assets item, a user reaches assets through My Account (#2864).
+        ("test_prosumer_user@seita.nl", "accounts/{account_id}"),
+        ("flexmeasures-admin@seita.nl", "assets"),
+    ],
+)
+def test_asset_page_highlights_the_menu_item_leading_to_it(
+    db, client, setup_assets, email, expected
+):
+    asset = find_user_by_email("test_prosumer_user@seita.nl").account.generic_assets[0]
+    expected = expected.format(account_id=asset.account_id)
+    login(client, email, "testtest")
+    asset_page = client.get(
+        url_for("AssetCrudUI:properties", id=asset.id), follow_redirects=True
+    )
+    logout(client)
+    assert asset_page.status_code == 200
+    assert highlighted_menu_links(asset_page.data) == [expected]
+
+
 @pytest.mark.parametrize("default_view", ["Automations", "Graphs"])
 def test_asset_page_opens_the_view_set_as_default(
     db, client, setup_assets, as_prosumer_user1, default_view
@@ -697,7 +724,8 @@ def test_asset_pages_do_not_point_users_who_cannot_edit_at_the_editor(
 def _extract_deleted_sensor_references_toast(page_data: bytes) -> str | None:
     """Parse the message of the toast about fields whose sensor was deleted, if the page shows one."""
     match = re.search(
-        rb'showToast\(("(?:[^"\\]|\\.)*"), "info", \{ delay: 15000 \}\);', page_data
+        rb'showToast\(("(?:[^"\\]|\\.)*"), "info", \{ delay: 15000, html: true \}\);',
+        page_data,
     )
     return json.loads(match.group(1)) if match else None
 
@@ -1081,6 +1109,23 @@ def test_group_field_hints_on_properties_page(
     )
     db.session.add(grouped_child)
 
+    # A third child, which lists its parent among several groups.
+    child_in_two_groups = GenericAsset(
+        name="child-in-two-groups",
+        generic_asset_type=setup_generic_asset_types["battery"],
+        owner=setup_accounts["Prosumer"],
+        latitude=10,
+        longitude=100,
+        parent_asset_id=parent_with_capacity.id,
+        flex_model={
+            "group": [
+                {"asset": child.id, "share": "1/3"},
+                {"asset": parent_with_capacity.id, "share": "1/3"},
+            ]
+        },
+    )
+    db.session.add(child_in_two_groups)
+
     # Parent without children with power-capacity and without children (no hints).
     lone_asset = GenericAsset(
         name="lone-asset-no-hints",
@@ -1132,6 +1177,14 @@ def test_group_field_hints_on_properties_page(
     assert b"Consider setting" not in grouped_page.data
     # The page still knows the parent limits the group, for the `group` field's own info panel.
     assert b"const parentHasPowerCapacity = true;" in grouped_page.data
+
+    # (e) nor for a child that lists its parent among several groups.
+    two_groups_page = client.get(
+        url_for("AssetCrudUI:properties", id=child_in_two_groups.id),
+        follow_redirects=True,
+    )
+    assert two_groups_page.status_code == 200
+    assert b"Consider setting" not in two_groups_page.data
 
 
 def test_status_page_lists_only_real_sensors(
