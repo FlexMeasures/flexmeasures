@@ -13,6 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from flexmeasures.data.utils import save_to_db
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.time_series import TimedBelief
+from flexmeasures.data.models.forecasting.utils import data_to_bdf
 from flexmeasures.data.services.time_series import (
     drop_unchanged_beliefs,
     resample_events,
@@ -888,3 +889,38 @@ def test_resampling_probabilistic_beliefs_is_left_to_timely_beliefs(
             timedelta(hours=1),
             keep_only_most_recent_belief=keep_only_most_recent_belief,
         )
+
+
+def test_each_forecast_gets_the_value_of_its_horizon(app):
+    """A row holds the forecasts made at one time, with a column for each horizon."""
+    sensor = tb.Sensor("power", event_resolution=timedelta(hours=1))
+    sensor.id = 1
+    made_at = pd.date_range("2026-01-01", periods=2, freq="h")
+    forecasts = pd.DataFrame(
+        [[0.0, 11.0, 12.0, 13.0], [0.0, 21.0, 22.0, 23.0]],
+        columns=["power (ID: 1)", "1h", "2h", "3h"],
+        index=pd.MultiIndex.from_arrays(
+            [made_at, made_at], names=["event_start", "belief_time"]
+        ),
+    )
+    bdf = data_to_bdf(
+        data=forecasts,
+        horizon=3,
+        probabilistic=False,
+        target_sensor=sensor,
+        sensor_to_save=sensor,
+        data_source=DataSource(id=1, name="forecaster", type="forecaster"),
+        refresh_source=False,
+    )
+    values = {
+        (belief_time.hour, event_start.hour): value
+        for (event_start, belief_time, *_), value in bdf["event_value"].items()
+    }
+    assert values == {
+        (0, 1): 11,
+        (0, 2): 12,
+        (0, 3): 13,
+        (1, 2): 21,
+        (1, 3): 22,
+        (1, 4): 23,
+    }

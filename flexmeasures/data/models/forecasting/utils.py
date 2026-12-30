@@ -108,7 +108,8 @@ def data_to_bdf(
     )
 
     # Forecast values
-    expanded["forecasts"] = expanded.apply(lambda r: r[f"{r.h}h"], axis=1)
+    # The rows are repeated horizon by horizon, so the forecast columns are to be read one after the other.
+    expanded["forecasts"] = df[[f"{h}h" for h in horizons]].to_numpy().ravel(order="F")
 
     # Probabilities (repeat original values across horizons)
     expanded["cumulative_probability"] = np.repeat(probabilistic_values, horizon)
