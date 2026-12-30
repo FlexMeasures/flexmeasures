@@ -1,0 +1,137 @@
+"""Test that ``flexmeasures edit resample-data`` follows the ``cell-method`` of the sensor."""
+
+from __future__ import annotations
+
+from datetime import timedelta
+
+import pandas as pd
+import pytest
+from timely_beliefs import BeliefsDataFrame
+
+from flexmeasures import Sensor
+from flexmeasures.cli.tests.utils import check_command_ran_without_error
+from flexmeasures.data.models.time_series import TimedBelief
+
+START = pd.Timestamp("2026-01-01 10:00+01:00")
+VALUES = [4, 8, 6, 2]
+
+
+@pytest.fixture
+def add_hourly_sensor(fresh_db, setup_generic_assets_fresh_db, setup_sources_fresh_db):
+    def _add_hourly_sensor(
+        cell_method: str | None,
+        resolution: timedelta = timedelta(hours=1),
+        **belief_timing,
+    ) -> Sensor:
+        """Add a sensor with four hourly values, by default all recorded at the same time."""
+        sensor = Sensor(
+            name=f"sensor with cell method {cell_method}",
+            generic_asset=setup_generic_assets_fresh_db["test_battery"],
+            unit="kWh",
+            event_resolution=resolution,
+            timezone="Europe/Amsterdam",
+            attributes={"cell-method": cell_method} if cell_method else {},
+        )
+        fresh_db.session.add(sensor)
+        belief_timing = belief_timing or dict(belief_time=START + timedelta(days=1))
+        fresh_db.session.add_all(
+            TimedBelief(
+                sensor=sensor,
+                source=setup_sources_fresh_db["Seita"],
+                event_start=START + i * timedelta(hours=1),
+                event_value=value,
+                **belief_timing,
+            )
+            for i, value in enumerate(VALUES)
+        )
+        fresh_db.session.commit()
+        return sensor
+
+    return _add_hourly_sensor
+
+
+def resample(app, sensor: Sensor, event_resolution: str, answer: str | None = None):
+    """Run the command, which asks for confirmation if an answer is given."""
+    from flexmeasures.cli.data_edit import resample_sensor_data
+
+    args = ["--sensor", sensor.id, "--event-resolution", event_resolution]
+    if answer is None:
+        args.append("--skip-integrity-check")
+    return app.test_cli_runner().invoke(resample_sensor_data, args, input=answer)
+
+
+def recorded_values(db, sensor_id: int) -> list[float]:
+    db.session.expire_all()
+    sensor = db.session.get(Sensor, sensor_id)
+    return sensor.search_beliefs()["event_value"].tolist()
+
+
+@pytest.mark.parametrize(
+    "cell_method, finer, coarser",
+    [
+        (None, [4, 4, 8, 8, 6, 6, 2, 2], [6, 4]),
+        ("mean", [4, 4, 8, 8, 6, 6, 2, 2], [6, 4]),
+        ("sum", [2, 2, 4, 4, 3, 3, 1, 1], [12, 8]),
+        ("maximum", [4, 4, 8, 8, 6, 6, 2, 2], [8, 6]),
+        ("minimum", [4, 4, 8, 8, 6, 6, 2, 2], [4, 2]),
+        ("point", [4, 4, 8, 8, 6, 6, 2, 2], [8, 2]),
+    ],
+)
+def test_resample_by_cell_method(
+    app, fresh_db, add_hourly_sensor, cell_method, finer, coarser
+):
+    for event_resolution, expected in (("PT30M", finer), ("PT2H", coarser)):
+        sensor = add_hourly_sensor(cell_method)
+        sensor.name += event_resolution
+        result = resample(app, sensor, event_resolution)
+        check_command_ran_without_error(result)
+        assert recorded_values(fresh_db, sensor.id) == expected
+        assert sensor.event_resolution == pd.Timedelta(event_resolution)
+
+
+def test_split_meter_readings(app, fresh_db, add_hourly_sensor):
+    """Readings that were each recorded at the end of their event, as a meter does, are split."""
+    sensor = add_hourly_sensor("sum", belief_horizon=timedelta(0))
+    check_command_ran_without_error(resample(app, sensor, "PT30M"))
+    assert recorded_values(fresh_db, sensor.id) == [2, 2, 4, 4, 3, 3, 1, 1]
+
+
+def test_instantaneous_readings_keep_their_time(app, fresh_db, add_hourly_sensor):
+    """Instants on a sensor with a resolution of zero keep the reading at the start of each new event."""
+    sensor = add_hourly_sensor("point", resolution=timedelta(0))
+    check_command_ran_without_error(resample(app, sensor, "PT2H"))
+    assert recorded_values(fresh_db, sensor.id) == [4, 6]
+
+
+def test_refuse_what_timely_beliefs_does_not_support(
+    app, fresh_db, add_hourly_sensor, monkeypatch
+):
+    """Rather than recording averages, the command says why it cannot resample, and changes nothing."""
+
+    def resample_events(self, event_resolution, method="mean", **kwargs):
+        raise NotImplementedError("Please file a GitHub ticket.")
+
+    monkeypatch.setattr(BeliefsDataFrame, "resample_events", resample_events)
+    sensor = add_hourly_sensor("sum")
+    result = resample(app, sensor, "PT2H")
+    assert result.exit_code == 1
+    assert "nothing was changed" in result.output
+    assert "'cell-method: sum' asks for the sum" in result.output
+    monkeypatch.undo()
+    assert recorded_values(fresh_db, sensor.id) == VALUES
+    assert sensor.event_resolution == timedelta(hours=1)
+
+
+@pytest.mark.parametrize("cell_method", ["sum", None])
+def test_integrity_check_shows_totals_of_amounts(
+    app, fresh_db, add_hourly_sensor, cell_method
+):
+    """The total should stay the same for a sensor recording amounts, and has no meaning for other sensors."""
+    sensor = add_hourly_sensor(cell_method)
+    result = resample(app, sensor, "PT2H", answer="n")
+    assert "Mean before: 5.0\nMean after:" in result.output
+    if cell_method == "sum":
+        assert "Total before: 20.0\nTotal after: 20.0\n" in result.output
+    else:
+        assert "Total" not in result.output
+    assert recorded_values(fresh_db, sensor.id) == VALUES
