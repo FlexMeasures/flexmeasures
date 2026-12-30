@@ -1,6 +1,11 @@
+import re
+
 from flask import url_for
 from flask_login import current_user
 
+from flask_security import login_user, logout_user
+
+from flexmeasures.data.services.users import find_user_by_email
 from flexmeasures.ui.tests.utils import logout
 
 
@@ -87,7 +92,6 @@ def test_dashboard_keeps_asset_names_out_of_script(
     The popup is a JS template literal, so a raw name with ${...} or a backtick would run as code,
     and the popup and tooltip are set as HTML, so the strings hold HTML-escaped text.
     """
-    import re
 
     from flexmeasures.data.models.generic_assets import GenericAsset
 
@@ -177,3 +181,17 @@ def test_menu_lists_organisations_for_admins(client, as_admin):
     page = client.get(url_for("AssetCrudUI:index"), follow_redirects=True).data.decode()
     assert 'href="/accounts"' in page
     assert "Organisations" in page
+
+
+def test_rendering_a_page_without_its_optional_asset(app, client, as_prosumer_user1):
+    """A (plugin) page that passes None as its asset is still rendered with all our template variables."""
+    from flexmeasures.ui.utils.view_utils import render_flexmeasures_template
+
+    with app.test_request_context("/"):
+        user = find_user_by_email("test_prosumer_user@seita.nl")
+        login_user(user)
+        page = render_flexmeasures_template(
+            "admin/logged_in_user.html", asset=None, logged_in_user=user
+        )
+        logout_user()
+    assert 'title="Test Prosumer User"' in page
