@@ -26,6 +26,9 @@ Their tests put stand-ins for those libraries on `window`, then load the script 
 Logic that lives inline in a template cannot be reached this way.
 To test it, move it into a module under `flexmeasures/ui/static/js` and import that from the template,
 as `asset-tree.js` and `flex-context-utils.js` were moved out of `_macros.html` and `assets/asset_context.html`.
+Where a script has to stay in its template, because the template builds it from data,
+a test can render the page with the test client, which takes the app and the test database,
+and run that script in the browser, as `test_map_icons.py` does for the map scripts.
 
 Run them with the rest of the suite, or on their own:
 
