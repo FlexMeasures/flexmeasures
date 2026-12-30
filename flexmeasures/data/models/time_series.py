@@ -1465,9 +1465,14 @@ class TimedBelief(db.Model, tb.TimedBeliefDBMixin):
 # Sharing the text does not, on its own, make a later change to it reach an existing
 # database: like any other schema change, that needs a new migration,
 # because a migration that has already run will not run again.
+# (Migration c3e8b5f19a64 is such a one.)
+#
+# The function keeps the search path with which it is created (SET search_path FROM CURRENT),
+# because it cannot count on the one of the session that inserts: pg_restore empties that,
+# so without a search path of its own, the function would not find sensor_data_source, and no belief would be restored.
 RECORD_SENSOR_DATA_SOURCES_FUNCTION = """
 CREATE OR REPLACE FUNCTION record_sensor_data_sources() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
 BEGIN
     INSERT INTO sensor_data_source (sensor_id, source_id)
     SELECT DISTINCT sensor_id, source_id FROM inserted_beliefs

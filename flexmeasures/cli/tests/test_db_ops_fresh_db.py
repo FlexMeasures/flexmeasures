@@ -606,3 +606,32 @@ def test_enable_timescaledb_refuses(
     assert result.exit_code != 0
     assert message in result.output
     assert not converted
+
+
+def test_beliefs_are_restored_without_a_search_path(
+    app, fresh_db, setup_dummy_data_fresh_db
+):
+    """Inserting beliefs works with an empty search path, as pg_restore sets it, and still records their sources.
+
+    pg_restore itself may not be installed where the tests run, so this takes the step in which it used to fail.
+    """
+    session = fresh_db.session
+    recorded = select(SensorDataSource.sensor_id, SensorDataSource.source_id)
+    before = set(session.execute(recorded).all())
+    assert before
+    beliefs = session.execute(text("SELECT count(*) FROM timed_belief")).scalar_one()
+    session.execute(
+        text("CREATE TEMPORARY TABLE dumped_belief AS SELECT * FROM timed_belief")
+    )
+    session.execute(text("DELETE FROM timed_belief"))
+    session.execute(text("DELETE FROM sensor_data_source"))
+
+    session.execute(text("SET LOCAL search_path = ''"))
+    session.execute(
+        text("INSERT INTO public.timed_belief SELECT * FROM pg_temp.dumped_belief")
+    )
+    session.execute(text("SET LOCAL search_path TO DEFAULT"))
+
+    restored = session.execute(text("SELECT count(*) FROM timed_belief")).scalar_one()
+    assert restored == beliefs
+    assert set(session.execute(recorded).all()) == before
