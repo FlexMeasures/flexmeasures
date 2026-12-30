@@ -867,6 +867,11 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
                     required_resolution, keep_only_most_recent_belief=from_horizon
                 )
             else:
+                if method == "last":
+                    current_app.logger.warning(
+                        f"Sensor {getattr(bdf.sensor, 'id', '')} has 'cell-method: point' and a resolution other than zero, which is no longer allowed for new sensors."
+                        " Of the values posted for each event, only the last one is saved."
+                    )
                 bdf = _aggregate_events(bdf, required_resolution, method)
         return bdf
 

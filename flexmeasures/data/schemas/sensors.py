@@ -74,6 +74,7 @@ from flexmeasures.utils.unit_utils import (
 )
 from flexmeasures.data.schemas.attributes import (
     JSONObject,
+    validate_cell_method_fits_resolution,
     validate_special_attributes,
 )
 from flexmeasures.data.schemas.times import (
@@ -290,8 +291,8 @@ class SensorSchemaMixin(Schema):
                 "posted at another resolution is resampled: changes over the interval "
                 "(`sum`) are split and summed, levels, flows and prices (`mean`, the "
                 "default) are repeated and averaged, bounds (`maximum`, `minimum`) are "
-                "repeated and aggregated by maximum or minimum, and instants (`point`) "
-                "are repeated and the last value per interval is kept. "
+                "repeated and aggregated by maximum or minimum. Instants (`point`) "
+                "need a sensor with a resolution of zero (`PT0M`). "
                 "`interpolate: monotone` lets forecasts of a sensor with a finer "
                 "resolution use a smooth curve that preserves this sensor's averages, "
                 "rather than hold each value. On charts of instantaneous sensors, "
@@ -312,6 +313,21 @@ class SensorSchemaMixin(Schema):
         if isinstance(attributes, dict):
             for key, value in attributes.items():
                 validate_special_attributes(key, value)
+
+    @validates_schema
+    def validate_cell_method(self, data, partial=None, **kwargs):
+        """Refuse a new sensor with `cell-method: point` and a resolution other than zero.
+
+        A change to an existing sensor (partial data) needs its current fields, too, so `update_sensor` checks that.
+        """
+        if partial or "event_resolution" not in data:
+            return
+        try:
+            validate_cell_method_fits_resolution(
+                data.get("attributes"), data["event_resolution"]
+            )
+        except ValidationError as e:
+            raise ValidationError(e.messages, field_name="attributes")
 
     @pre_load
     def set_default_timezone(self, data, **kwargs):

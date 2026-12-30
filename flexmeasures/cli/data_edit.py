@@ -22,7 +22,10 @@ from sqlalchemy import delete, select
 from flexmeasures import Sensor, Asset
 from flexmeasures.data import db
 from flexmeasures.data.queries.generic_assets import asset_is_in_subtree
-from flexmeasures.data.schemas.attributes import validate_special_attributes
+from flexmeasures.data.schemas.attributes import (
+    validate_cell_method_fits_resolution,
+    validate_special_attributes,
+)
 from flexmeasures.data.schemas import AssetIdField
 from flexmeasures.data.schemas.sensors import SensorIdField
 from flexmeasures.data.models.generic_assets import GenericAsset
@@ -689,6 +692,16 @@ def edit_attribute(
 
     # Some attributes with special in meaning in FlexMeasures must pass validation
     validate_special_attributes(attribute_key, attribute_value)
+    if attribute_key == "cell-method":
+        for sensor in sensors:
+            if sensor.attributes.get(attribute_key) == attribute_value:
+                continue
+            try:
+                validate_cell_method_fits_resolution(
+                    {attribute_key: attribute_value}, sensor.event_resolution
+                )
+            except ValidationError as e:
+                abort(f"Cannot edit {sensor}: {' '.join(e.messages)}")
 
     # Set attribute
     for account in accounts:
@@ -815,19 +828,29 @@ def _resample_by_cell_method(
     Aborts if that is not possible.
     """
     try:
+        cell_method = sensor.get_attribute("cell-method")
         method = downsampling_method(sensor, posted_unit=sensor.unit)
+        validate_cell_method_fits_resolution(
+            {"cell-method": cell_method}, event_resolution
+        )
     except ValidationError as e:
-        abort("\n".join(e.messages))
-    is_instantaneous = sensor.event_resolution == timedelta(0)
+        abort(
+            f"Cannot resample {sensor} to {duration_isoformat(event_resolution)}, so nothing was changed. {' '.join(e.messages)}"
+        )
     is_upsampling = typical_length(event_resolution) < typical_length(
         sensor.event_resolution
     )
-    if (is_upsampling and method != "sum") or (is_instantaneous and method == "last"):
-        # Values are repeated, or, for instantaneous sensors, the ones at the start of each new event are kept, which is what the default method does.
+    if is_upsampling and method != "sum":
+        # Values are repeated, which is what the default method does.
         method = "mean"
     if method == "sum":
         # Missing values are not zero
         df = df.dropna(subset=["event_value"])
+    if event_resolution == timedelta(0) and cell_method == "point":
+        # Keep each reading at the start of its event, and do not fill in missing values
+        df = df.copy()
+        df.event_resolution = event_resolution
+        return df
     try:
         df = df.resample_events(event_resolution, method=method)
         # Leave out new events without any recorded data, for which timely-beliefs gives a sum of 0 without a source
@@ -837,7 +860,7 @@ def _resample_by_cell_method(
             raise
         abort(
             f"Cannot resample {sensor} to {duration_isoformat(event_resolution)}, so nothing was changed."
-            f" Its attribute 'cell-method: {sensor.get_attribute('cell-method')}' asks for the {method} of the values in each new event,"
+            f" Its attribute 'cell-method: {cell_method}' asks for the {method} of the values in each new event,"
             f" which the installed version of timely-beliefs does not support for this data."
         )
 
@@ -893,7 +916,9 @@ def resample_sensor_data(
     """Assign a new event resolution to an existing sensor and resample its data accordingly.
 
     The sensor attribute 'cell-method' decides how: amounts per event, such as a meter's kWh ('sum'), are split or summed,
-    and other values are repeated or averaged, unless it asks for their 'maximum', 'minimum' or 'point' value.
+    and other values are repeated or averaged, unless it asks for their 'maximum' or 'minimum'.
+    Values that stand for an instant ('point') need a resolution of zero, so they cannot be given another one.
+    A sensor from before v1.3.0 that has another resolution can be given one of zero ('PT0M'): each value then stands for the start of its event.
     """
     event_starts_after = pd.Timestamp(start_str)  # note that "" or None becomes NaT
     event_ends_before = pd.Timestamp(end_str)
