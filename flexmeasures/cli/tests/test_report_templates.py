@@ -1204,7 +1204,7 @@ def test_self_consumption_is_undefined_without_production(
 def test_self_consumption_pairs_separate_meters_on_local_day(
     app, fresh_db, setup_dummy_asset_fresh_db, month, day, expected_share
 ):
-    """Pair only measured intervals on both short and long local days."""
+    """Pair only measured intervals on both short and long local days, and record the share at the belief time of the report."""
     asset = fresh_db.session.get(GenericAsset, setup_dummy_asset_fresh_db)
     zone = ZoneInfo("Europe/Amsterdam")
     start = datetime(2023, month, day, tzinfo=zone)
@@ -1255,8 +1255,14 @@ def test_self_consumption_pairs_separate_meters_on_local_day(
         template["parameters"], [production.id, consumption.id], [share.id]
     )
     del parameters["start-offset"], parameters["end-offset"]
+    belief_time = end + 2 * hour
     results = PandasReporter(config=template["config"]).compute(
-        parameters={**parameters, "start": start.isoformat(), "end": end.isoformat()}
+        parameters={
+            **parameters,
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "prior": belief_time.isoformat(),
+        }
     )
     report = results[0]["data"]
 
@@ -1272,6 +1278,7 @@ def test_self_consumption_pairs_separate_meters_on_local_day(
         assert report.values[:, 0] == pytest.approx([expected_share])
         assert list(stored.event_starts) == [start]
         assert stored.values[:, 0] == pytest.approx([expected_share])
+        assert list(stored.belief_times) == [pd.Timestamp(belief_time)]
 
 
 def test_daily_templates_record_one_value_per_day_on_meter_data(
