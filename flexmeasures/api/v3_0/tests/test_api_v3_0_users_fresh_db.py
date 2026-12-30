@@ -304,3 +304,27 @@ def test_get_users_sorted_by_id(
     ids = [u["id"] for u in response.json]
     assert len(ids) > 1
     assert ids == sorted(ids, reverse=sort_dir == "desc")
+
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_admin_user@seita.nl"], indirect=True
+)
+def test_user_creation_with_refused_email(
+    client,
+    setup_roles_users_fresh_db,
+    setup_accounts_fresh_db,
+    requesting_user,
+):
+    """An email address the datastore refuses should not cause a 500."""
+    account = setup_accounts_fresh_db["Prosumer"]
+    response = client.post(
+        url_for("UserAPI:post"),
+        json={
+            "username": "new_user",
+            "email": "new_user@example.invalid",
+            "account_id": account.id,
+        },
+    )
+    print("Server responded with:\n%s" % response.json)
+    assert response.status_code == 422

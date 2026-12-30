@@ -133,7 +133,10 @@ def create_user(  # noqa: C901
 
     user_datastore = SQLAlchemySessionUserDatastore(db.session, User, Role)
     kwargs.update(password=hash_password(password), email=email, username=username)
-    user = user_datastore.create_user(**kwargs)
+    try:
+        user = user_datastore.create_user(**kwargs)
+    except EmailNotValidError as e:
+        raise InvalidFlexMeasuresUser(str(e))
 
     # create TOTP secret
     totp = TOTP.new()
