@@ -876,6 +876,20 @@ def test_values_posted_with_a_horizon_are_aggregated(cell_method, expected):
     assert list(bdf["event_value"]) == pytest.approx([expected])
 
 
+@pytest.mark.parametrize(
+    "values, expected",
+    [([1.0, None, 1.0, 1.0], [0.75]), ([None] * 4, []), ([0.0] * 4, [0])],
+)
+@pytest.mark.parametrize("horizon", [False, True])
+def test_missing_flows_are_not_a_total_of_zero(values, expected, horizon):
+    """kW posted per quarter-hour to an hourly kWh sensor: an hour without any value gets none, and other hours sum what there is."""
+    bdf = _post_finer(
+        values, "kW", _sensor("kWh", timedelta(hours=1), None), horizon=horizon
+    )
+    assert list(bdf["event_value"]) == pytest.approx(expected)
+    assert bdf.event_resolution == timedelta(hours=1)
+
+
 @pytest.mark.parametrize("resolution", [timedelta(minutes=15), timedelta(hours=1)])
 @pytest.mark.parametrize("cell_method", ["mean", "point", "maximum"])
 def test_a_flow_cannot_be_posted_to_a_level(resolution, cell_method):

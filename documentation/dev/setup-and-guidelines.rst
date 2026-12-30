@@ -221,6 +221,15 @@ Alternatively, if you don't feel like installing postgres for the time being, he
 
 .. warning:: This assumes that the port 5432 is not being used on your machine (for instance by an existing postgres database service).
 
+To run the tests faster, you can run them in parallel, as our CI does. Each worker then needs a test database of its own, which you create once (here for four workers):
+
+.. code-block:: bash
+
+    $ for i in 0 1 2 3; do createdb -h 127.0.0.1 -U flexmeasures_test --template=flexmeasures_test flexmeasures_test_gw$i; done
+    $ uv run pytest -n 4 --dist loadfile
+
+Keep the ``--dist loadfile`` option: the tests in a file may share a database, so they need to stay on one worker.
+
 If you want the tests to create a coverage report (printed on the terminal), you can run the ``pytest`` command like this:
 
 .. code-block:: bash

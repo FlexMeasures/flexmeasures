@@ -157,6 +157,7 @@ Technical specs
 -----------------
 
 In a nutshell, FlexMeasures uses a LightGBM regression model (``darts.models.LightGBMModel``) as its base model to forecast future values.
+Plugins can add other models, which the ``model`` field of the forecaster config then chooses (see :ref:`plugin_forecasting_models`).
 
 Note that the most important factor is often the features provided to the model ― lagged values (e.g., the value at the same time yesterday) and regressors (e.g., wind speed prediction to forecast wind power production).  
 Most assets have yearly seasonality (e.g. wind, solar) and therefore forecasts benefit from at least two years of historical data.

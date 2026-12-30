@@ -1,3 +1,8 @@
+from __future__ import annotations
+
+import logging
+from datetime import timedelta
+
 from flexmeasures.data.models.forecasting.custom_models.base_model import (
     BaseModel,
     resolve_n_jobs,
@@ -5,6 +10,22 @@ from flexmeasures.data.models.forecasting.custom_models.base_model import (
 from flexmeasures.data.models.forecasting.exceptions import NotEnoughDataException
 
 DEFAULT_SEASONAL_LAGS_STEPS = [1, 24]
+
+
+def derive_daily_lag_steps(
+    sensor_resolution: timedelta, fallback_lag_steps: int = 24
+) -> int:
+    """Return a daily lag in sensor-resolution steps, if one exists."""
+    one_day = timedelta(days=1)
+    if one_day % sensor_resolution == timedelta(0):
+        return max(int(one_day / sensor_resolution), 1)
+    logging.warning(
+        "Sensor resolution %s does not evenly divide one day. Falling back to "
+        "%s seasonal lag steps.",
+        sensor_resolution,
+        fallback_lag_steps,
+    )
+    return fallback_lag_steps
 
 
 class CustomLGBM(BaseModel):
@@ -24,6 +45,41 @@ class CustomLGBM(BaseModel):
 
     __version__ = "1"
     __author__ = "Seita"
+
+    file_tag = "lgbm"
+
+    @classmethod
+    def from_pipeline(
+        cls,
+        *,
+        max_forecast_horizon: int,
+        probabilistic: bool,
+        auto_regressive: bool,
+        use_past_covariates: bool,
+        use_future_covariates: bool,
+        ensure_positive: bool,
+        model_params: dict | None,
+        sensor_resolution: timedelta,
+        training_sample_count: int,
+    ) -> CustomLGBM:
+        """Set up LightGBM with seasonal lags of one day in the sensor's resolution, besides the default lags.
+
+        The config's model params are LightGBM parameter overrides, see ``models_params`` in ``__init__``.
+        """
+        return cls(
+            max_forecast_horizon=max_forecast_horizon,
+            probabilistic=probabilistic,
+            auto_regressive=auto_regressive,
+            use_past_covariates=use_past_covariates,
+            use_future_covariates=use_future_covariates,
+            ensure_positive=ensure_positive,
+            seasonal_lags_steps=[
+                derive_daily_lag_steps(sensor_resolution),
+                *DEFAULT_SEASONAL_LAGS_STEPS,
+            ],
+            training_sample_count=training_sample_count,
+            models_params=model_params,
+        )
 
     def __init__(
         self,
