@@ -761,6 +761,14 @@ def test_a_plugin_run_that_failed_to_be_queued_is_queued_once(
     freeze_server_now(due_at + timedelta(minutes=1))
     result = runner.invoke(run_automations)
     assert result.exit_code == 0, result.output
+    assert (
+        "queued 1 mock-ingestion job(s) for asset"
+        if failing_step == "before queueing"
+        else "queued 0 mock-ingestion job(s) for asset"
+    ) in result.output
+    assert ("(an earlier attempt already queued 1)" in result.output) == (
+        failing_step == "after queueing"
+    )
     assert queue.job_ids == [job_id]
     # The first attempt may have queued the job without indexing it, which the second one makes up for.
     assert [job.id for job in app.job_map.get(root.id, "ingestion", "asset")] == [

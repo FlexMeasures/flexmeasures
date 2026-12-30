@@ -4993,6 +4993,10 @@ def dispatch_automation_run(
             return _skip_automation_run(claimed_run, found)
         db.session.commit()
     try:
+        # Looked up before running the automation, as this attempt's own jobs cannot be told apart from those of an earlier one afterwards.
+        n_jobs_already_queued = sum(
+            reconcile_automation_job_intent(intent) for intent in run.job_intents
+        )
         returns = run_automation(run.automation, automation_run=run)
     except Exception as exc:
         mark_automation_run_dispatch_failed(run.id, claimed_run.attempt, exc)
@@ -5002,6 +5006,8 @@ def dispatch_automation_run(
         "run_id": run.id,
         "job_id": returns.get("job_id") if returns else None,
         "n_jobs": returns.get("n_jobs") if returns else 0,
+        # How many of these an earlier attempt at this run queued, and this one left alone.
+        "n_jobs_already_queued": n_jobs_already_queued,
         # Why it queued nothing, if it says so.
         "message": returns.get("message") if returns else None,
         "dispatch_state": "queued",
