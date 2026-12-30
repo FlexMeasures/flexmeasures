@@ -8,10 +8,7 @@ from flexmeasures.data.queries.generic_assets import get_asset_group_queries
 from flexmeasures.data import db
 from flexmeasures.ui.views import flexmeasures_ui
 from flexmeasures.ui.utils.view_utils import render_flexmeasures_template, clear_session
-from flexmeasures.data.models.generic_assets import (
-    GenericAssetType,
-    get_bounding_box_of_assets,
-)
+from flexmeasures.data.models.generic_assets import get_bounding_box_of_assets
 from flexmeasures.data.models.user import Account
 from flexmeasures.data.services.asset_grouping import (
     AssetGroup,
@@ -82,10 +79,12 @@ def dashboard_view():
             )
         ).all()
     )
-    # Get known asset types for making icons
-    known_asset_types = [
-        gat.name for gat in db.session.scalars(select(GenericAssetType)).all()
-    ]
+    # The asset types of the assets on the map, for making icons, which the map refers to by the ID of the asset type:
+    # the names of asset types are free text, so they make no names for JavaScript variables.
+    asset_types = sorted(
+        {asset.generic_asset_type for asset in assets if asset.location},
+        key=lambda asset_type: asset_type.id,
+    )
 
     bounding_box = get_bounding_box_of_assets(user=current_user)
 
@@ -101,7 +100,7 @@ def dashboard_view():
         mapboxAccessToken=current_app.config.get("MAPBOX_ACCESS_TOKEN", ""),
         bounding_box=bounding_box,
         prompt_user_for_location=prompt_user_for_location,
-        known_asset_types=known_asset_types,
+        asset_types=asset_types,
         assets=assets,
         groupings=groupings,
         selected_grouping=selected_grouping,
