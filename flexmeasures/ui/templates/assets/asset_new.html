@@ -6,6 +6,8 @@
 
 {% block divs %}
 
+{% block breadcrumbs %} {{ super() }} {% endblock %}
+
 <div class="container-fluid">
 
     <h3>Creating a new asset {% if parent_asset_name %} under asset <a href="/assets/{{parent_asset_id}}">{{ parent_asset_name }}</a> {% endif %}</h3>

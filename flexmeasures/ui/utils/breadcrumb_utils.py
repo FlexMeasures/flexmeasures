@@ -33,8 +33,8 @@ def get_breadcrumb_info(
         "views": [],
     }
 
-    if entity is not None and isinstance(entity, Asset):
-        # Add additional Views CTAs for Assets
+    if isinstance(entity, Asset) and current_page is not None:
+        # Let the user switch between the views of the asset, unless the page is not one of them (such as the form for a new sensor)
         try:
             breadcrumb["current_asset_view"] = current_page
             breadcrumb["views"] = [

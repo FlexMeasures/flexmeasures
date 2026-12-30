@@ -23,6 +23,7 @@
 
 import { convertToCSV } from "./data-utils.js";
 import { drawingColor, themedOption } from "./chart-theme.js";
+import { eventStartAfter } from "./daterange-utils.js";
 
 // Global text style matching Vega-Lite: Poppins font, 16 px labels (Vega's FONT_SIZE = 16)
 const CHART_FONT = "Poppins, sans-serif";
@@ -318,6 +319,8 @@ export function groupData(data, groupSpec) {
           // fall back to inferring it from the event spacing.
           eventResolutionSec:
             typeof sensor.event_resolution === "number" ? sensor.event_resolution : null,
+          // Only for a sensor that records per calendar day, month or year, for which the above is an average.
+          calendar: sensor.calendar || null,
           points: [],
           eventStarts: [], // kept for resolution inference (not sent to ECharts)
         });
@@ -444,6 +447,12 @@ export function barIntervalMs(series) {
   return inferResolutionMs(series.eventStarts || []);
 }
 
+// When the event that starts at `start` ends: on the calendar for a sensor that records per calendar day, month or year,
+// as these do not all last equally long, and one bar interval later otherwise.
+export function eventEnd(series, start) {
+  return eventStartAfter(start, 1, barIntervalMs(series), series.calendar);
+}
+
 // Match Vega-Lite (`create_line_layer` in belief_charts.py): use linear interpolation if any of a row's real sensors is instantaneous (event_resolution 0),
 // otherwise use step-after.
 // Only real sensors determine interpolation; fixed-value sensors (negative sensorId) always have event_resolution=0 by construction,
@@ -510,19 +519,21 @@ export function withSegmentEnds(data) {
   ]);
 }
 
-// A bar series drawn as a custom series, each bar spanning exactly the event it stands for, [start, start + interval).
-// Used when an event reaches past the window (see barsReachPastWindow).
+// A bar series drawn as a custom series, each bar spanning exactly the event it stands for, [start, end).
+// Used when an event reaches past the window (see barsReachPastWindow), and when not all events last equally long (see eventEnd).
 // Each item keeps its x value in the middle of its event, where an ECharts bar would be centred,
 // so the ruler snaps to it and the tooltip reads its event back the same way (see nearestRealPoint),
 // and it carries its event's start and end as further x-dimensions, which keep it through the zoom (see SEGMENT_END_DIM).
-function intervalBarSeries(entry, points, intervalMs) {
-  const half = intervalMs / 2;
+function intervalBarSeries(entry, points, endOf) {
   return Object.assign(entry, {
     type: "custom",
     itemStyle: { opacity: 0.7 },
     clip: true,
     encode: { x: [0, SEGMENT_END_DIM, SEGMENT_END_DIM + 1], y: 1 },
-    data: points.map((p) => [p[0] + half, p[1], p[2], p[0], p[0] + intervalMs]),
+    data: points.map((p) => {
+      const end = endOf(p[0]);
+      return [(p[0] + end) / 2, p[1], p[2], p[0], end];
+    }),
     renderItem: (params, api) => {
       const value = api.value(1);
       if (typeof value !== "number" || !isFinite(value)) return null;
@@ -1981,7 +1992,8 @@ function buildLineBarOption(elementId, groups, opts) {
     }
     const isBar = opts.chartType === "bar-chart";
     // One event reaching past the window draws the whole subplot's bars over their events, so they all sit on the same, unwidened axis.
-    const barsOverEvents = isBar && group.series.some((s) => barsReachPastWindow(s.points, barIntervalMs(s), opts.timeWindow));
+    // So does a sensor whose events do not all last equally long, such as months, as ECharts gives all bars of a series the same width.
+    const barsOverEvents = isBar && group.series.some((s) => s.calendar || barsReachPastWindow(s.points, barIntervalMs(s), opts.timeWindow));
     group.series.forEach((s) => {
       const entry = {
         name: s.name,
@@ -2008,9 +2020,8 @@ function buildLineBarOption(elementId, groups, opts) {
       let rounded = false;
       let barInterval = 0;
       if (isBar && barsOverEvents) {
-        barInterval = barIntervalMs(s);
-        s.xOffsetMs = barInterval / 2;
-        intervalBarSeries(entry, s.points, barInterval);
+        s.xOffsetMs = barIntervalMs(s) / 2;
+        intervalBarSeries(entry, s.points, (start) => eventEnd(s, start));
       } else if (isBar) {
         Object.assign(entry, {
           barGap: "-100%", // overlay sources, as in the Vega-Lite bar chart

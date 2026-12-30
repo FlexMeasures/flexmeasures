@@ -287,6 +287,11 @@ def test_automations_page_offers_installed_plugin_types_for_creation(
         b'"display_name": "Mock ingestion", "parameters_example": "{\\"value\\": 42.0}", "source_model": "MockIngestionGenerator", "source_type": "ingestor", "type_id": "mock-ingestion"}'
         in response.data
     )
+    # It declares its jobs safe to retry, so the form offers it those settings.
+    assert (
+        b'TYPES_RETRYING_JOBS = ["forecasting", "scheduling", "reporting", "mock-ingestion"]'
+        in response.data
+    )
 
 
 @pytest.mark.parametrize(
@@ -719,7 +724,8 @@ def test_asset_pages_do_not_point_users_who_cannot_edit_at_the_editor(
 def _extract_deleted_sensor_references_toast(page_data: bytes) -> str | None:
     """Parse the message of the toast about fields whose sensor was deleted, if the page shows one."""
     match = re.search(
-        rb'showToast\(("(?:[^"\\]|\\.)*"), "info", \{ delay: 15000 \}\);', page_data
+        rb'showToast\(("(?:[^"\\]|\\.)*"), "info", \{ delay: 15000, html: true \}\);',
+        page_data,
     )
     return json.loads(match.group(1)) if match else None
 
@@ -1103,6 +1109,23 @@ def test_group_field_hints_on_properties_page(
     )
     db.session.add(grouped_child)
 
+    # A third child, which lists its parent among several groups.
+    child_in_two_groups = GenericAsset(
+        name="child-in-two-groups",
+        generic_asset_type=setup_generic_asset_types["battery"],
+        owner=setup_accounts["Prosumer"],
+        latitude=10,
+        longitude=100,
+        parent_asset_id=parent_with_capacity.id,
+        flex_model={
+            "group": [
+                {"asset": child.id, "share": "1/3"},
+                {"asset": parent_with_capacity.id, "share": "1/3"},
+            ]
+        },
+    )
+    db.session.add(child_in_two_groups)
+
     # Parent without children with power-capacity and without children (no hints).
     lone_asset = GenericAsset(
         name="lone-asset-no-hints",
@@ -1154,6 +1177,14 @@ def test_group_field_hints_on_properties_page(
     assert b"Consider setting" not in grouped_page.data
     # The page still knows the parent limits the group, for the `group` field's own info panel.
     assert b"const parentHasPowerCapacity = true;" in grouped_page.data
+
+    # (e) nor for a child that lists its parent among several groups.
+    two_groups_page = client.get(
+        url_for("AssetCrudUI:properties", id=child_in_two_groups.id),
+        follow_redirects=True,
+    )
+    assert two_groups_page.status_code == 200
+    assert b"Consider setting" not in two_groups_page.data
 
 
 def test_status_page_lists_only_real_sensors(

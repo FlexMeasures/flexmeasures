@@ -10,7 +10,6 @@ from typing import Iterator, Literal
 
 from flask import current_app
 import pandas as pd
-from pandas.tseries.frequencies import to_offset
 import numpy as np
 import timely_beliefs as tb
 
@@ -209,7 +208,7 @@ def get_power_values(
     search_kwargs = dict(
         event_starts_after=query_window[0],
         event_ends_before=query_window[1],
-        resolution=to_offset(resolution).freqstr,
+        resolution=resolution,
         beliefs_before=beliefs_before,
         most_recent_beliefs_only=True,
         one_deterministic_belief_per_event=True,

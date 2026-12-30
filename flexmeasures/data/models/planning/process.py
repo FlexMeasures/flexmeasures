@@ -19,7 +19,10 @@ from flexmeasures.data.models.planning.utils import (
     get_continuous_series_sensor_or_quantity,
 )
 from flexmeasures.data.schemas.scheduling import FlexContextSchema
-from flexmeasures.utils.time_utils import to_calendar_offset
+from flexmeasures.utils.time_utils import (
+    to_calendar_offset,
+    to_scheduling_resolution,
+)
 
 
 class ProcessScheduler(Scheduler):
@@ -99,7 +102,9 @@ class ProcessScheduler(Scheduler):
             index=pd.date_range(
                 start,
                 end,
-                freq=to_calendar_offset(sensor.event_resolution),
+                freq=to_calendar_offset(
+                    to_scheduling_resolution(sensor.event_resolution)
+                ),
                 inclusive="left",
                 name="event_start",
             ),

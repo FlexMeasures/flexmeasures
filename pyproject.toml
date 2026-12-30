@@ -78,7 +78,8 @@ dependencies = [
     # 5.0.0: supports pandas 3, and resamples whole days by calendar days (resolution_to_offset), as to_calendar_offset does here.
     # 5.0.1: converts search bounds to UTC, so shifting them across a DST transition no longer drops beliefs (timely-beliefs PR #279).
     # 5.0.2: reads files on pandas 3 whose times have different UTC offsets, such as before and after a DST transition (timely-beliefs PR #282).
-    "timely-beliefs>=5.0.2",
+    # 6.0.0: tells calendar units (P1D, a NominalDuration) from time (PT24H, a timedelta) in event resolutions (timely-beliefs PR #291).
+    "timely-beliefs>=6.0.0",
     "python-dotenv>=1.2.1",
     # see GH#607 for issue on this pin
     "sqlalchemy>=2.0",
@@ -278,6 +279,8 @@ test = [
     "pytest-flask>=1.3.0",
     "pytest-sugar>=1.1.1",
     "pytest-cov>=7.0.0",
+    # to run the tests in parallel, as CI does
+    "pytest-xdist>=3.8",
     # to test calls to the API
     "requests>=2.32.5",
     # to test responses from our API, as given to our UI code
