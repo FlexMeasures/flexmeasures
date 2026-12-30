@@ -17,7 +17,7 @@ import vl_convert as vlc
 from string import Template
 import json
 from sqlalchemy import select, func
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, selectinload
 
 from flexmeasures.data import db
 from flexmeasures.data.models.user import Account, AccountRole, Plan, User, Role
@@ -260,6 +260,75 @@ def show_account(account):
     else:
         click.echo("All assets:\n ")
         tabulate_account_assets(assets)
+
+
+@fm_show_data.command("users")
+@with_appcontext
+@click.option(
+    "--role",
+    "role_name",
+    required=False,
+    help="Only list users with this user role, e.g. account-admin. See `flexmeasures show roles` for the roles to choose from.",
+)
+@click.option(
+    "--include-inactive",
+    is_flag=True,
+    help="Also list users who were deactivated.",
+)
+@click.option(
+    "--to-file",
+    "filepath",
+    required=False,
+    type=str,
+    help="Set a filepath to store the list as a CSV file.",
+)
+def list_users(
+    role_name: str | None = None,
+    include_inactive: bool = False,
+    filepath: str | None = None,
+):
+    """
+    List users with their contact details, and optionally, save the list to a CSV file.
+
+    Saving the account admins regularly gives you a list of contacts for when the platform is down:
+
+        flexmeasures show users --role account-admin --to-file contacts.csv
+
+    If there are no users to list, the command fails and leaves an existing file as it was.
+    """
+    query = (
+        select(User)
+        .options(joinedload(User.account), selectinload(User.flexmeasures_roles))
+        .order_by(User.username)
+    )
+    if role_name is not None:
+        role = db.session.scalar(select(Role).filter_by(name=role_name))
+        if role is None:
+            click.secho(f"No user role '{role_name}' exists.", **MsgStyle.ERROR)
+            raise click.Abort()
+        query = query.where(User.flexmeasures_roles.any(Role.id == role.id))
+    if not include_inactive:
+        query = query.where(User.active.is_(True))
+    users = db.session.scalars(query).all()
+    if not users:
+        click.secho("No users found.", **MsgStyle.WARN)
+        raise click.Abort()
+
+    headers = ["ID", "Name", "Email", "Account", "Roles"]
+    user_data = [
+        (
+            user.id,
+            user.username,
+            user.email,
+            user.account.name,
+            ",".join(role.name for role in user.flexmeasures_roles),
+        )
+        for user in users
+    ]
+    click.echo(tabulate(user_data, headers=headers))
+    if filepath is not None:
+        pd.DataFrame(user_data, columns=headers).to_csv(filepath, index=False)
+        click.secho("Data saved to file.", **MsgStyle.SUCCESS)
 
 
 @fm_show_data.command("assets")
