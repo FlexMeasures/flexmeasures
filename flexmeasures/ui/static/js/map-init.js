@@ -1,6 +1,12 @@
 
 // Useful functions for our asset-specific Leaflet code
 
+// The Mapbox style that suits the theme (see theme.js).
+function mapboxStyle() {
+    return document.documentElement.getAttribute('data-bs-theme') === 'dark' ? 'mapbox/dark-v11' : 'mapbox/streets-v11';
+}
+
+
 function addTileLayer(leafletMap, mapboxAccessToken) {
     /*
     Add the tile layer for FlexMeasures.
@@ -11,10 +17,14 @@ function addTileLayer(leafletMap, mapboxAccessToken) {
         tileSize: 512,
         maxZoom: 18,
         zoomOffset: -1,
-        id: 'mapbox/streets-v11',
+        id: mapboxStyle(),
         accessToken: mapboxAccessToken
     });
     tileLayer.addTo(leafletMap);
+    document.addEventListener('flexmeasures:theme-changed', () => {
+        tileLayer.options.id = mapboxStyle();
+        tileLayer.redraw();
+    });
     // add link for Mapbox logo (logo added via CSS)
     $("#" + leafletMap._container.id).append(
         '<a href="https://mapbox.com/about/maps" class="mapbox-logo" target="_blank">Mapbox</a>'

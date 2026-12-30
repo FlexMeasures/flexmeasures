@@ -30,7 +30,7 @@ from flexmeasures.data.models.generic_assets import (
 from flexmeasures.data.schemas.generic_assets import GenericAssetSchema as AssetSchema
 from flexmeasures.ui.utils.view_utils import asset_type_icons
 from flexmeasures.data.models.user import Account
-from flexmeasures.utils.time_utils import duration_isoformat
+from flexmeasures.utils.time_utils import duration_isoformat, get_timezone
 from flexmeasures.utils.secrets_utils import get_secret_overview
 from flexmeasures.ui.utils.view_utils import render_flexmeasures_template
 from flexmeasures.ui.views.assets.forms import NewAssetForm, AssetForm
@@ -45,6 +45,7 @@ from flexmeasures.ui.utils.auth_utils import (
     user_can_delete,
     user_can_update,
 )
+from flexmeasures.ui.views.connectors import render_asset_connectors
 from flexmeasures.ui.views.assets.utils import (
     get_asset_by_id_or_raise_notfound,
     get_inherited_flex_context,
@@ -277,6 +278,13 @@ class AssetCrudUI(FlaskView):
             "sensors/sensor_new.html",
             asset=asset,
             available_units=available_units(),
+            available_timezones=all_timezones,
+            # Go by what the asset uses already, or else by the timezone of the user
+            default_timezone=(
+                asset.timezone
+                if asset.has_attribute("timezone") or asset.sensors
+                else str(get_timezone(of_user=True))
+            ),
         )
 
     @login_required
@@ -294,6 +302,14 @@ class AssetCrudUI(FlaskView):
             sensors=status_data,
             current_page="Status",
         )
+
+    @login_required
+    @route("/<id>/connectors")
+    def connectors(self, id: str):
+        """GET from /assets/<id>/connectors to show the connectors which pair the devices of the asset."""
+        asset = get_asset_by_id_or_raise_notfound(id)
+        check_access(asset, "read")
+        return render_asset_connectors(asset)
 
     @login_required
     @route("/<id>/automations")
@@ -607,11 +623,14 @@ class AssetCrudUI(FlaskView):
             and "power-capacity" in (asset.parent_asset.flex_model or {})
         )
         # No need to suggest joining the parent's group to an asset that has joined it already.
-        own_group = (asset.flex_model or {}).get("group")
-        joined_parent_group = bool(
-            parent_asset_id is not None
-            and isinstance(own_group, dict)
+        # (An asset may belong to several groups, in which case the field holds a list.)
+        own_groups = (asset.flex_model or {}).get("group")
+        if not isinstance(own_groups, list):
+            own_groups = [own_groups]
+        joined_parent_group = parent_asset_id is not None and any(
+            isinstance(own_group, dict)
             and str(own_group.get("asset")) == str(parent_asset_id)
+            for own_group in own_groups
         )
         own_has_power_capacity = "power-capacity" in (asset.flex_model or {})
         has_child_assets = bool(asset.child_assets)

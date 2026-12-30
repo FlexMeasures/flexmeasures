@@ -6,6 +6,8 @@ from typing import Any
 import pandas as pd
 import pint
 import timely_beliefs as tb
+from timely_beliefs import NominalDuration
+from timely_beliefs.utils import resolution_to_bins, split_events
 from flask import current_app
 from marshmallow import ValidationError
 
@@ -22,7 +24,12 @@ from flexmeasures.data.schemas.reporting.aggregation import (
     AggregatorParametersSchema,
 )
 
-from flexmeasures.utils.time_utils import server_now, to_calendar_offset
+from flexmeasures.utils.time_utils import (
+    duration_isoformat,
+    server_now,
+    to_calendar_offset,
+    typical_length,
+)
 from flexmeasures.utils.unit_utils import convert_units, is_energy_unit
 
 
@@ -32,6 +39,7 @@ class GroupMember:
     A device that records its consumption and its production on two sensors contributes two of these.
     `source_filters` carries the provenance the flex-config states for the device, so that a report reads
     the same beliefs the scheduler would.
+    `share` is the share of the device's power that counts towards the group.
     """
 
     def __init__(
@@ -40,11 +48,13 @@ class GroupMember:
         asset: GenericAsset | None,
         consumption_is_positive: bool,
         source_filters: dict[str, Any] | None = None,
+        share: float = 1.0,
     ) -> None:
         self.sensor = sensor
         self.asset = asset
         self.consumption_is_positive = consumption_is_positive
         self.source_filters = source_filters or {}
+        self.share = share
 
 
 def _sensor_is_consumption_positive(sensor: Sensor) -> bool:
@@ -241,9 +251,9 @@ class AggregatorReporter(Reporter):
         """
         group_key = resolve_group_reference(self._config["group"])
         inventory = self._inventory()
-        group_to_devices = inventory.group_to_devices
+        group_device_shares = inventory.group_device_shares
 
-        if group_key not in group_to_devices:
+        if group_key not in group_device_shares:
             raise ValueError(
                 f"Nothing in the flex-config of this site joins the group {group_key_label(group_key) if group_key else 'that was configured'}."
                 " A device joins a group through the `group` field of its flex-model entry, which is also what makes the group count for scheduling."
@@ -256,16 +266,16 @@ class AggregatorReporter(Reporter):
         }
 
         members: list[GroupMember] = []
-        for index in group_to_devices[group_key]:
+        for index, share in group_device_shares[group_key].items():
             device = by_index.get(index)
             if device is not None:
-                members.extend(self._member_readings(device))
+                members.extend(self._member_readings(device, share))
 
         members = self._filter_members(members)
         return sorted(members, key=lambda member: member.sensor.id)
 
     @staticmethod
-    def _member_readings(device) -> list[GroupMember]:
+    def _member_readings(device, share: float = 1.0) -> list[GroupMember]:
         """Return the readings of one member device: one per sensor its measurements are on.
 
         A device that names its own power sensor is read from that sensor, because that is where its measurements are.
@@ -280,7 +290,7 @@ class AggregatorReporter(Reporter):
             if consumption_is_positive is None:
                 consumption_is_positive = _sensor_is_consumption_positive(sensor)
             return GroupMember(
-                sensor, device.asset, consumption_is_positive, source_filters
+                sensor, device.asset, consumption_is_positive, source_filters, share
             )
 
         own_sensor = AggregatorReporter._referenced_sensor(
@@ -443,9 +453,12 @@ class AggregatorReporter(Reporter):
                 description: dict[str, Any] = {"sensor": member.sensor}
                 # the provenance the flex-config states for this member is inherited, not restated in the report
                 description.update(member.source_filters)
-                # a member whose sign convention differs from the aggregate's is negated
-                if member.consumption_is_positive != group_is_consumption_positive:
-                    description["_sign"] = -1.0
+                # a member counts for its share, negated if its sign convention differs from the aggregate's
+                description["_factor"] = (
+                    member.share
+                    if member.consumption_is_positive == group_is_consumption_positive
+                    else -member.share
+                )
                 input_descriptions.append(description)
 
         return input_descriptions
@@ -459,11 +472,23 @@ class AggregatorReporter(Reporter):
         Recording the resolved membership on the data source traces each stored report to the devices it aggregated:
         adding a device to a group records the next report under a different source.
         Changes to the membership itself are noted in the group asset's audit log when they are made.
+        Where a member counts for a share of its power only, the shares are recorded, too, as a changed share changes the aggregate just as well.
         """
-        resolved = sorted(member.sensor.id for member in members)
-        if self._config.get("resolved_members") == resolved:
+        resolved = {"resolved_members": sorted(member.sensor.id for member in members)}
+        if any(member.share != 1 for member in members):
+            resolved["resolved_shares"] = [
+                member.share
+                for member in sorted(members, key=lambda member: member.sensor.id)
+            ]
+        recorded = {
+            key: self._config[key]
+            for key in ("resolved_members", "resolved_shares")
+            if key in self._config
+        }
+        if recorded == resolved:
             return
-        self._config["resolved_members"] = resolved
+        self._config.pop("resolved_shares", None)
+        self._config.update(resolved)
         # the membership is part of the source's identity, so the cached source no longer describes this run
         self._data_source = None
 
@@ -485,13 +510,23 @@ class AggregatorReporter(Reporter):
 
     @classmethod
     def _resample_source_type_ranks(
-        cls, ranks: pd.Series, resolution: timedelta, sensor_resolution: timedelta
+        cls,
+        ranks: pd.Series,
+        resolution: timedelta | NominalDuration,
+        sensor_resolution: timedelta | NominalDuration,
+        timezone: str | None = None,
     ) -> pd.Series:
         """Resample the ranks of one sensor's sources as its values are, so that an event takes the highest rank of the beliefs that went into it."""
-        if not ranks.empty and resolution > sensor_resolution:
-            return ranks.resample(resolution).max()
+        if not ranks.empty and typical_length(resolution) > typical_length(
+            sensor_resolution
+        ):
+            if timezone is not None and isinstance(resolution, NominalDuration):
+                ranks = ranks.tz_convert(timezone)
+            return ranks.resample(resolution_to_bins(resolution)).max()
         # a finer resolution carries each event's rank across it, as it carries a power
-        return cls._resample(ranks, resolution, sensor_resolution, unit="")
+        return cls._resample(
+            ranks, resolution, sensor_resolution, unit="", timezone=timezone
+        )
 
     def _event_source_types(self, ranks: pd.DataFrame) -> pd.Series:
         """Tell the type of source each event is saved under, from the source types of the beliefs that went into it, one column per input.
@@ -576,6 +611,8 @@ class AggregatorReporter(Reporter):
         recorded = {}
         if "resolved_members" in self._config:
             recorded["resolved-members"] = list(self._config["resolved_members"])
+        if "resolved_shares" in self._config:
+            recorded["resolved-shares"] = list(self._config["resolved_shares"])
         if self._config.get("missing_members"):
             recorded["missing-members"] = list(self._config["missing_members"])
         if recorded:
@@ -621,25 +658,47 @@ class AggregatorReporter(Reporter):
     @staticmethod
     def _resample(
         values: pd.Series,
-        resolution: timedelta,
-        sensor_resolution: timedelta,
+        resolution: timedelta | NominalDuration,
+        sensor_resolution: timedelta | NominalDuration,
         unit: str,
+        timezone: str | None = None,
     ) -> pd.Series:
         """Resample one sensor's converted values to the resolution the report is recorded at.
 
         Whether a quantity adds up or averages over a longer event depends on what it is:
         energy adds up, power averages, so the unit of the output sensor decides which.
         Going the other way, to a finer resolution, a power holds through the event it was recorded over, while an energy is divided over it.
+
+        :param timezone: the timezone of the output sensor, whose calendar decides when a day starts, in case of a report per day.
+                         If not given, this is the timezone of the values.
         """
         if values.empty or resolution == sensor_resolution:
             return values
 
         is_stock = is_energy_unit(unit)
 
-        if resolution > sensor_resolution:
-            resampler = values.resample(to_calendar_offset(resolution))
+        if typical_length(resolution) > typical_length(sensor_resolution):
+            if timezone is not None and isinstance(resolution, NominalDuration):
+                values = values.tz_convert(timezone)
+            resampler = values.resample(resolution_to_bins(resolution))
             # min_count keeps an event with no data missing, rather than reporting it as zero energy
             return resampler.sum(min_count=1) if is_stock else resampler.mean()
+
+        if isinstance(sensor_resolution, NominalDuration):
+            # Calendar days, months and years do not all hold equally many of the shorter events
+            positions, event_starts, shares = split_events(
+                values.index, sensor_resolution, resolution
+            )
+            upsampled = pd.Series(
+                values.to_numpy()[positions] * (shares if is_stock else 1),
+                index=event_starts,
+            )
+            upsampled.index.name = values.index.name
+            return upsampled
+        if isinstance(resolution, NominalDuration):
+            raise ValueError(
+                f"Cannot resample events of {duration_isoformat(sensor_resolution)} to calendar units ({resolution})."
+            )
 
         # A finer resolution than the sensor records at: carry each value across its own event.
         # The series is extended by one sensor event first, because resampling stops at the last index value,
@@ -715,7 +774,7 @@ class AggregatorReporter(Reporter):
         for index, input_description in enumerate(input_descriptions):
             sensor: Sensor = input_description.pop("sensor")
             column_name = input_description.pop("name", f"sensor_{sensor.id}")
-            sign = input_description.pop("_sign", 1.0)
+            factor = input_description.pop("_factor", 1.0)
 
             source = input_description.pop(
                 "source", input_description.pop("sources", None)
@@ -739,15 +798,22 @@ class AggregatorReporter(Reporter):
             values = df.droplevel([1, 2, 3])["event_value"]
             values = self._to_output_unit(values, sensor, output_sensor)
             values = self._resample(
-                values, resolution, sensor.event_resolution, output_sensor.unit
+                values,
+                resolution,
+                sensor.event_resolution,
+                output_sensor.unit,
+                timezone=output_sensor.timezone,
             )
             ranks = self._resample_source_type_ranks(
-                self._source_type_ranks(df), resolution, sensor.event_resolution
+                self._source_type_ranks(df),
+                resolution,
+                sensor.event_resolution,
+                timezone=output_sensor.timezone,
             )
             # an event this sensor did not report has no say in the type of the aggregate
             ranks = ranks.reindex(values.index).where(values.notna())
 
-            values = values * sign
+            values = values * factor
             if column_name in weights:
                 values = values * weights[column_name]
 

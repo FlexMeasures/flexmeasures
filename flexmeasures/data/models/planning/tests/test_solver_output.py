@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 import textwrap
+from importlib.metadata import version as pkg_version
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,10 @@ import pytest
 import flexmeasures
 
 highspy = pytest.importorskip("highspy")
+
+#: HiGHS 1.16 prints its "Running HiGHS" banner only once per process (upstream PR #3517),
+#: while older versions print it once per solve.
+HIGHSPY_VERSION = tuple(int(part) for part in pkg_version("highspy").split(".")[:2])
 
 #: A console handler on stdout, as FlexMeasures installs one, then a handful of small appsi_highs schedules.
 #: The handler's format makes a re-captured line recognisable: it carries the prefix twice.
@@ -65,5 +70,9 @@ def test_the_solver_output_is_not_relogged_through_the_console_handler():
     assert solves.returncode == 0, output[-2000:]
     assert "solved" in solves.stdout
     assert "APP: APP:" not in output, output[:2000]
-    # Shown rather than dropped: the banner HiGHS prints once per solve reaches the console exactly that often.
-    assert output.count("Running HiGHS") == 5, output[:2000]
+    # Shown rather than dropped: the per-solve log reaches the console once per solve.
+    # The banner is printed once per process since HiGHS 1.16, and once per solve before that,
+    # so older highspy versions (which pyproject.toml still allows) see it once per solve.
+    expected_banner_count = 1 if HIGHSPY_VERSION >= (1, 16) else 5
+    assert output.count("Running HiGHS") == expected_banner_count, output[:2000]
+    assert output.count("MIP has") == 5, output[:2000]

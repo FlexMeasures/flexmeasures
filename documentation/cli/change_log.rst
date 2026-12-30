@@ -4,9 +4,19 @@
 FlexMeasures CLI Changelog
 **************************
 
+since v1.3.0 | January xx, 2027
+=================================
+
+* Add ``flexmeasures db-ops enable-timescaledb`` to convert the ``timed_belief`` table into a compressed TimescaleDB hypertable (with ``--chunk-time-interval`` and ``--compress-after``), and ``flexmeasures db-ops disable-timescaledb`` to go back to a plain table. See :ref:`host-data-timescaledb`.
+* ``flexmeasures delete beliefs`` names the given ``--source``, ``--start`` and ``--end`` in its prompt and its final message, and no longer deletes events that end after ``--end`` when another sensor has a finer resolution [see `PR #3124 <https://www.github.com/FlexMeasures/flexmeasures/pull/3124>`_].
+* ``flexmeasures delete beliefs --asset`` no longer deletes the beliefs of child assets, unless ``--offspring`` is given. That option had no effect before, as child assets were always included [see `PR #3124 <https://www.github.com/FlexMeasures/flexmeasures/pull/3124>`_].
+* ``flexmeasures edit transfer-parenthood`` refuses to give an asset itself or one of its descendants as its parent, instead of running forever.
+
 since v1.2.1 | December 21, 2026
 =================================
 
+* Add ``flexmeasures add connector`` to register a connector for an asset and print its one-time installation code, ``flexmeasures add connector-installation-code`` to hand out a new one, and ``flexmeasures delete connector`` to revoke a connector [see `PR #3104 <https://www.github.com/FlexMeasures/flexmeasures/pull/3104>`_].
+* ``flexmeasures add sensor --event-resolution``, ``flexmeasures add report --resolution``, ``flexmeasures show beliefs --resolution`` and ``flexmeasures show chart --resolution`` tell calendar units (``P1D``, a day in the timezone of the sensor) from time (``PT24H``), and accept months and years, too. ``flexmeasures edit resample-data --event-resolution`` accepts such ISO 8601 durations next to an integer number of minutes [see `PR #3125 <https://www.github.com/FlexMeasures/flexmeasures/pull/3125>`_].
 * ``flexmeasures jobs stats`` computes the utilisation ρ from the average number of busy workers (``ρ = Σ λ·Ws / m``), measures the average waiting time ``Wq`` on recently finished jobs rather than deriving it from the current queue length, and shows the jobs queued right now in a separate snapshot table, with the workers listening to each queue and an estimate of the time they need to clear these jobs; it also reads the jobs' timestamps from Redis in batches, which makes it several times faster on a busy queue [see `PR #3066 <https://www.github.com/FlexMeasures/flexmeasures/pull/3066>`_].
 
 since v1.2.0 | December 18, 2026

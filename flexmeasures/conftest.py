@@ -2452,3 +2452,35 @@ def fake_connector_admin(requests_mock):
     from flexmeasures.tests.fake_connector_admin import FakeConnectorAdmin
 
     return FakeConnectorAdmin(requests_mock)
+
+
+@pytest.fixture
+def connector_link_server(app, monkeypatch):
+    """The test app served on a free local port in a thread, with FLEXMEASURES_CONNECTOR_LINK_ORIGIN pointing at it, so a connector can check in, which it does often.
+
+    A thread rather than pytest-flask's live server (a process), so that both share the fake Redis and the database.
+    Data the server should see must be committed.
+    The API rate limiter is switched off: it is one object per process, and a test which creates an app of its own (test_job_utils) rebinds it to a real Redis,
+    on which the server's requests would then hang.
+    """
+    import threading
+
+    from werkzeug.serving import make_server
+
+    from flexmeasures.api.common.rate_limiting import limiter
+
+    monkeypatch.setattr(limiter, "enabled", False)
+
+    server = make_server("127.0.0.1", 0, app, threaded=True)
+    origin = f"http://127.0.0.1:{server.server_port}"
+    previous = app.config.get("FLEXMEASURES_CONNECTOR_LINK_ORIGIN")
+    app.config["FLEXMEASURES_CONNECTOR_LINK_ORIGIN"] = origin
+    monkeypatch.setitem(
+        app.config, "FLEXMEASURES_CONNECTOR_CHECK_IN_INTERVAL", timedelta(seconds=0.1)
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield origin
+    server.shutdown()
+    thread.join(5)
+    app.config["FLEXMEASURES_CONNECTOR_LINK_ORIGIN"] = previous

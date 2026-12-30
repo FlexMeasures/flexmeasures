@@ -116,6 +116,17 @@ class DataGenerator:
         """
         self._source_account = account
 
+    def get_provider_account(self) -> Account | None:
+        """Name the organisation that provides the data, for a data source that would otherwise belong to no organisation.
+
+        Overwrite in your data generator if it imports data of an outside party, such as a market or weather service,
+        so that a source filter on that party's organisation finds what was imported on public assets.
+        The organisation that the data generator computes for goes first (see `source_account`),
+        so this is only called where there is none.
+        It is called while a data source is looked up or created, so it may create the account, too, but should leave committing to the caller.
+        """
+        return None
+
     def set_job_trigger(
         self,
         origin: str,
@@ -321,15 +332,20 @@ class DataGenerator:
         """The organisation this data generator's source belongs to.
 
         It is whatever `set_source_account` was told, and otherwise the organisation of the sensors this generator writes to.
-        Sensors of several organisations, or none to go by, leave the source belonging to no organisation in particular.
+        Without either, such as on public assets, it is the organisation providing the data, if the generator names one (see `get_provider_account`).
+        Sensors of several organisations leave the source belonging to no organisation in particular.
         """
         if self._source_account is not None:
             return self._source_account
+        return self.derive_source_account(self.output_sensors)
+
+    def derive_source_account(self, output_sensors: list[Sensor]) -> Account | None:
+        """Work out which organisation this generator's source belongs to from the sensors it writes to. See `source_account`."""
         # A public asset has no organisation, and writing to one does not make a generator the host's,
         # so public outputs are passed over rather than counted as a second answer.
         accounts = {
             sensor.generic_asset.owner
-            for sensor in self.output_sensors
+            for sensor in output_sensors
             if sensor.generic_asset is not None
             and sensor.generic_asset.owner is not None
         }
@@ -346,7 +362,8 @@ class DataGenerator:
                 len(accounts),
                 sorted(account.id for account in accounts),
             )
-        return None
+            return None
+        return self.get_provider_account()
 
     def get_data_source_attributes(self) -> dict:
         """Describe this generator's source without creating a database record."""
@@ -489,7 +506,9 @@ class DataSource(db.Model, tb.BeliefSourceDBMixin):
 
     # The id of the user source (can link e.g. to fm_user table).
     # No DB-level FK so that deleting a user preserves the lineage reference in this column.
-    user_id = db.Column(db.Integer, nullable=True, unique=True)
+    # Not unique, as a user may record data under sources of several types, such as a user source and a forecaster source.
+    user_id = db.Column(db.Integer, nullable=True, index=True)
+    # So `User.data_source` lists all of a user's sources, oldest first; look up the one of a given type, rather than taking the first.
     user = db.relationship(
         "User",
         primaryjoin="DataSource.user_id == User.id",
@@ -559,7 +578,8 @@ class DataSource(db.Model, tb.BeliefSourceDBMixin):
     ):
         if user is not None:
             name = user.username
-            type = "user"
+            # A user's source is of type user, unless it says what kind of data the user records under it, such as forecasts.
+            type = type or "user"
             self.user = user
             # Prefer the FK column directly (avoids triggering a lazy load/autoflush).
             # Fall back to the account relationship for users not yet flushed to the DB

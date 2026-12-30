@@ -47,6 +47,92 @@ function getTimeZoneOffset(date, timeZone) {
  * @param {number} increment - The number of days to increment between iterations.
  * @returns {number} The count of DST transitions within the specified range.
  */
+// Making a formatter takes much longer than using it, so keep one per timezone
+const wallClockFormats = new Map();
+
+/** Read the clock of a timezone at a given moment, as if it were UTC. Both are in milliseconds since the epoch. */
+function toWallClock(ms, timeZone) {
+    const parts = {};
+    if (!wallClockFormats.has(timeZone)) {
+        // hourCycle h23 writes midnight as 00:00, rather than as 24:00
+        wallClockFormats.set(timeZone, new Intl.DateTimeFormat('en-US', {
+            timeZone, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric',
+        }));
+    }
+    for (const { type, value } of wallClockFormats.get(timeZone).formatToParts(ms)) parts[type] = Number(value);
+    return Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second) + (((ms % 1000) + 1000) % 1000);
+}
+
+/**
+ * Add calendar months and days to a moment, on the calendar of a timezone.
+ *
+ * For example, adding a day to midnight gives the next midnight, also if the clock changes in between.
+ *
+ * @param {number} ms - The moment, in milliseconds since the epoch.
+ * @param {{months: number, days: number, timezone: string}} calendar - What to add, and whose calendar to use.
+ * @returns {number} The resulting moment, in milliseconds since the epoch.
+ */
+export function addCalendarUnits(ms, calendar) {
+    return fromWallClock(toWallClock(ms, calendar.timezone), calendar, ms);
+}
+
+/** The moment at which the clock of a timezone shows the given time (as if it were UTC), after adding calendar months and days to that time. */
+function fromWallClock(wallMs, { months = 0, days = 0, timezone }, near = wallMs) {
+    const wall = new Date(wallMs);
+    const dayOfMonth = wall.getUTCDate();
+    wall.setUTCDate(1);
+    wall.setUTCMonth(wall.getUTCMonth() + months);
+    const lastDay = new Date(Date.UTC(wall.getUTCFullYear(), wall.getUTCMonth() + 1, 0)).getUTCDate();
+    wall.setUTCDate(Math.min(dayOfMonth, lastDay) + days);
+    // Go back from the clock to the moment, using the UTC offset that applies at that moment
+    let result = near + (wall.getTime() - wallMs);
+    for (let i = 0; i < 3; i++) result += wall.getTime() - toWallClock(result, timezone);
+    return result;
+}
+
+/**
+ * When the n-th event after the one that starts at `start` starts, so with n = 1, when that event ends.
+ *
+ * @param {number} start - The start of an event, in milliseconds since the epoch.
+ * @param {number} n - How many events to move on.
+ * @param {number} resolutionMs - How long each event lasts, in milliseconds.
+ * @param {{months: number, days: number, timezone: string}|null} [calendar] - The calendar units each event lasts, if any.
+ * @returns {number} The start of that event, in milliseconds since the epoch.
+ */
+export function eventStartAfter(start, n, resolutionMs, calendar = null) {
+    if (!calendar) return start + n * resolutionMs;
+    return addCalendarUnits(start, { months: n * calendar.months, days: n * calendar.days, timezone: calendar.timezone });
+}
+
+/**
+ * Find the events that a time range touches, for a sensor whose events are calendar days, months or years.
+ *
+ * Days start at midnight, months on their first day, and quarters and years in January, or a whole number of periods later.
+ * Where that leaves a choice, such as on which day a period of 7 days starts, the events are counted from the anchor.
+ *
+ * @param {number} from - The start of the range, in milliseconds since the epoch.
+ * @param {number} until - The end of the range, in milliseconds since the epoch; an empty range touches the event it lies in.
+ * @param {{months: number, days: number, timezone: string}} calendar - How long each event lasts, and whose calendar to use.
+ * @param {number} anchor - A moment to count events from, such as the start of any event, in milliseconds since the epoch.
+ * @returns {number[]} The start of each event, followed by the end of the last one.
+ */
+export function calendarEventEdges(from, until, calendar, anchor) {
+    const { months = 0, days = 0, timezone } = calendar;
+    const wall = new Date(toWallClock(anchor, timezone));
+    const daysBack = months ? wall.getUTCDate() - 1 : 0;
+    const monthsBack = months % 12 === 0 ? (months ? wall.getUTCMonth() : 0) : (12 % months === 0 ? wall.getUTCMonth() % months : 0);
+    const first = Date.UTC(wall.getUTCFullYear(), wall.getUTCMonth() - monthsBack, wall.getUTCDate() - daysBack);
+    // Step through the calendar from the first event, rather than from one event to the next, so that nothing adds up
+    const edge = (n) => fromWallClock(first, { months: n * months, days: n * days, timezone });
+    const averageMs = (months * 365.2425 / 12 + days) * 24 * 60 * 60 * 1000;
+    let n = Math.floor((from - edge(0)) / averageMs);
+    while (edge(n) > from) n--;
+    while (edge(n + 1) <= from) n++;
+    const edges = [edge(n), edge(n + 1)];
+    while (edges[edges.length - 1] < until) edges.push(edge(++n + 1));
+    return edges;
+}
+
 export function countDSTTransitions(startDate, endDate, increment) {
     let transitions = 0;
     let currentDate = new Date(startDate);
