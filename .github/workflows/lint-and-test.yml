@@ -38,8 +38,9 @@ jobs:
       matrix:
         py_version: [ "3.11", "3.12", "3.13", "3.14" ]
         include:
-        # Include coverage for Python 3.12
-          - py_version: 3.12
+        # Record coverage on Python 3.14 only.
+        # There, coverage.py can use sys.monitoring for branch coverage, which slows the tests down far less than its tracer does on older versions.
+          - py_version: "3.14"
             coverage: yes
     name: "Test (on Python ${{ matrix.py_version }})"
     steps:
@@ -65,7 +66,7 @@ jobs:
         # so a cache hit costs no downloads, and the step fails if a download does not match its hash.
         run: uv run python -m flexmeasures.ui.utils.fetch_vendor_assets
 
-      - name: Run all tests AND record coverage
+      - name: Run all tests (and record coverage, on one Python version)
         # NB the --ignore and -k "not ..." statements are not used to ignore test modules,
         # but only to ignore some modules with doctests that do not (yet) pass (e.g. requiring app contexts)
         run: |
@@ -84,9 +85,7 @@ jobs:
           --ignore flexmeasures/data/migrations \
           --ignore flexmeasures/data/scripts \
           -k "not get_object_or_literal and not get_or_create_model" \
-          --cov=flexmeasures \
-          --cov-branch \
-          --cov-report=lcov
+          ${{ matrix.coverage == 'yes' && '--cov=flexmeasures --cov-branch --cov-report=lcov' || '' }}
       - name: Coveralls
         uses: coverallsapp/github-action@v2
         with:
