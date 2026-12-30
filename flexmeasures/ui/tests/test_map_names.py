@@ -5,6 +5,10 @@ and used to fail for names from which it could not make a group name or a JavaSc
 The tests place a located asset under such names, and check which group on the map each asset is in,
 and which organisation's page the tile of a group links to.
 What a browser makes of the map scripts for such names is tested in js/test_map_icons.py.
+
+The dashboard also used to let one group take the place of another, or show two groups under one name,
+for asset types and custom groups of asset types whose groups would show under the same name.
+The tests place a located asset under such names, too, and check the groups on the map and their tiles.
 """
 
 from __future__ import annotations
@@ -16,11 +20,12 @@ import pytest
 from flask import url_for
 from flask_security import login_user, logout_user
 from markupsafe import escape
-from sqlalchemy import null
+from sqlalchemy import null, select
 
 from flexmeasures.data import db
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
 from flexmeasures.data.models.user import Account
+from flexmeasures.data.queries import generic_assets as asset_queries
 from flexmeasures.data.queries.generic_assets import get_asset_group_queries
 from flexmeasures.data.services.users import find_user_by_email
 from flexmeasures.utils.flexmeasures_inflection import capitalize, pluralize
@@ -35,6 +40,12 @@ TILE = re.compile(
     r'<a class="fm-label stretched-link" href="(?P<href>[^"]*)">(?P<linked>[^<]*)</a>'
     r'|<span class="fm-label">(?P<plain>[^<]*)</span>'
 )
+
+TYPE_TILE = re.compile(
+    r'<span class="fm-count">(\d+)</span>\s*<span class="fm-label">([^<]*)</span>'
+)
+# What a browser collapses into one space.
+COLLAPSIBLE_WHITESPACE = re.compile(r"[ \t\n\r]+")
 
 NAMES_WITH_SYNTAX = {
     "line-break": "electrolyser\nline break",
@@ -399,3 +410,428 @@ def test_dashboard_tile_of_public_assets_links_to_no_organisation(
     )
     assert [label for label, _ in group_of_public_asset] == ["Public assets"]
     assert links_of_organisation_tiles(page)["Public assets"] is None
+
+
+def get_or_add_asset_type(name: str) -> GenericAssetType:
+    """The asset type with this name, added if there is none yet."""
+    asset_type = db.session.scalars(
+        select(GenericAssetType).filter_by(name=name)
+    ).one_or_none()
+    if asset_type is None:
+        asset_type = GenericAssetType(name=name)
+        db.session.add(asset_type)
+    return asset_type
+
+
+def groups_by_asset_type(page: str) -> list[tuple[str, list[int]]]:
+    """The groups by asset type on the dashboard map, as (label, asset IDs) pairs, after checking that the tiles show the same groups, and that no two groups show alike.
+
+    A browser collapses spaces, tabs and line breaks in a label, and shows none at its start or end.
+    """
+    groups = [
+        (label, sorted(asset_ids)) for label, asset_ids in map_groups(page, "type")
+    ]
+    start = page.index('data-grouping="type"')
+    tiles = TYPE_TILE.findall(page[start : page.index("</ul>", start)])
+    assert [(label, int(count)) for count, label in tiles] == [
+        (label, len(asset_ids)) for label, asset_ids in groups
+    ]
+    labels_as_shown = [
+        COLLAPSIBLE_WHITESPACE.sub(" ", label).strip(" ") for label, _ in groups
+    ]
+    assert len(set(labels_as_shown)) == len(labels_as_shown), labels_as_shown
+    return groups
+
+
+def groups_by_asset_type_of_each_asset(
+    page: str, assets: list[GenericAsset]
+) -> list[list[tuple[str, list[int]]]]:
+    """For each of these assets, the groups by asset type that it is in."""
+    groups = groups_by_asset_type(page)
+    return [[group for group in groups if asset.id in group[1]] for asset in assets]
+
+
+@pytest.mark.parametrize(
+    "type_names, expected_label",
+    [
+        pytest.param(
+            ["storage unit", "storage units"],
+            "Storage units",
+            id="plural-of-the-other",
+        ),
+        pytest.param(
+            ["storage units", "storage unit"],
+            "Storage units",
+            id="singular-of-the-other",
+        ),
+        pytest.param(
+            ["Storage unit", "storage units"],
+            "Storage units",
+            id="differ-in-case-of-first-letter",
+        ),
+        # The dotless i has the same capital as the i.
+        pytest.param(
+            ["ınverter", "inverter"],
+            "Inverters",
+            id="same-capital-of-first-letter",
+        ),
+        pytest.param(
+            [
+                "heat pump",
+                "heat  pump",
+                "heat\tpump",
+                "heat\npump",
+                "heat\rpump",
+                " Heat pump",
+            ],
+            "Heat pumps",
+            id="differ-in-whitespace",
+        ),
+    ],
+)
+def test_dashboard_lets_asset_types_share_a_group_that_would_show_alike(
+    app,
+    monkeypatch,
+    client,
+    setup_accounts,
+    as_prosumer_user1,
+    type_names,
+    expected_label,
+):
+    """Asset types whose groups would show under the same name share one group.
+
+    One group used to take the place of the other, or to show next to it under the same name.
+    """
+    monkeypatch.setitem(app.config, "FLEXMEASURES_ASSET_TYPE_GROUPS", {})
+    assets = add_asset_types_with_located_assets(type_names, setup_accounts["Prosumer"])
+
+    shared_group = (expected_label, [asset.id for asset in assets])
+    assert groups_by_asset_type_of_each_asset(dashboard(client), assets) == [
+        [shared_group] for _ in assets
+    ]
+
+
+@pytest.mark.parametrize(
+    "type_names, expected_labels",
+    [
+        pytest.param(
+            ["PV panel", "pv panel"],
+            ["PV panels", "Pv panels"],
+            id="differ-in-case-further-on",
+        ),
+        # A browser does not collapse non-breaking spaces.
+        pytest.param(
+            ["heat pump", "heat\u00a0\u00a0pump"],
+            ["Heat pumps", "Heat\u00a0\u00a0pumps"],
+            id="differ-in-non-breaking-spaces",
+        ),
+        # Nor a form feed.
+        pytest.param(
+            ["heat pump", "heat\x0cpump"],
+            ["Heat pumps", "Heat\x0cpumps"],
+            id="differ-in-a-form-feed",
+        ),
+        # The space gets the capital, and a browser leaves the space out.
+        pytest.param(
+            ["heat pump", " heat pump"],
+            ["Heat pumps", " heat pumps"],
+            id="differ-in-case-behind-a-space",
+        ),
+    ],
+)
+def test_dashboard_keeps_asset_types_apart_that_show_under_different_names(
+    app,
+    monkeypatch,
+    client,
+    setup_accounts,
+    as_prosumer_user1,
+    type_names,
+    expected_labels,
+):
+    """Asset types whose groups show under different names keep a group each, as before."""
+    monkeypatch.setitem(app.config, "FLEXMEASURES_ASSET_TYPE_GROUPS", {})
+    assets = add_asset_types_with_located_assets(type_names, setup_accounts["Prosumer"])
+
+    assert groups_by_asset_type_of_each_asset(dashboard(client), assets) == [
+        [(label, [asset.id])]
+        for label, asset in zip(expected_labels, assets, strict=True)
+    ]
+
+
+@pytest.mark.parametrize(
+    "custom_groups, type_names, expected_groups",
+    [
+        # pluralize("renewable") is "renewables", the name of the custom group.
+        pytest.param(
+            {"renewables": ["solar", "wind"]},
+            ["renewable"],
+            [("Renewables (asset type {0})", [0])],
+            id="plural-is-custom-group",
+        ),
+        pytest.param(
+            {"Renewables": ["solar", "wind"]},
+            ["renewable"],
+            [("Renewables (asset type {0})", [0])],
+            id="plural-shows-as-custom-group",
+        ),
+        pytest.param(
+            {"heat  pumps": ["solar"]},
+            ["heat pump"],
+            [("Heat pumps (asset type {0})", [0])],
+            id="plural-shows-as-custom-group-but-for-whitespace",
+        ),
+        # "evse" is its own plural, and shows as "Evse", which is not how the custom group shows.
+        pytest.param(
+            {"EVSE": ["solar"]},
+            ["EVSE", "evse"],
+            [("EVSE (asset type {0})", [0]), ("Evse", [1])],
+            id="name-is-custom-group",
+        ),
+        # These share a group, also where a custom group shows under its name.
+        pytest.param(
+            {"renewables": ["solar"]},
+            ["renewable", "renewables"],
+            [("Renewables (asset types {0}, {1})", [0, 1])],
+            id="asset-types-that-share-a-group",
+        ),
+        pytest.param(
+            {"renewables": ["solar"], "Renewables (asset type {0})": ["wind"]},
+            ["renewables"],
+            [("Renewables (asset type {0}) (2)", [0])],
+            id="name-with-ID-shows-as-custom-group",
+        ),
+        pytest.param(
+            {"heat pumps": ["solar"], "Heat pumps (asset type {0})": ["wind"]},
+            ["heat  pump"],
+            [("Heat  pumps (asset type {0}) (2)", [0])],
+            id="name-with-ID-shows-as-custom-group-but-for-whitespace",
+        ),
+        pytest.param(
+            {"Asset type {0}": ["solar"]},
+            [""],
+            [("Asset type {0} (2)", [0])],
+            id="no-name-and-name-with-ID-shows-as-custom-group",
+        ),
+        pytest.param(
+            {"asset type {0}": ["solar"], "Asset type {0} (2)": ["wind"]},
+            [""],
+            [("Asset type {0} (3)", [0])],
+            id="no-name-and-numbered-name-shows-as-custom-group",
+        ),
+    ],
+)
+def test_dashboard_tells_asset_types_from_a_custom_group_that_would_show_alike(
+    app,
+    monkeypatch,
+    client,
+    setup_accounts,
+    as_prosumer_user1,
+    custom_groups,
+    type_names,
+    expected_groups,
+):
+    """Asset types whose group would show under the name of a custom group get their IDs in the name of their group, and the custom group keeps its assets.
+
+    One group used to take the place of the other, or to show next to it under the same name.
+    The expected groups are given as a label and the asset types of the group, by their place among the names.
+    """
+    owner = setup_accounts["Prosumer"]
+    assets = add_asset_types_with_located_assets(type_names, owner)
+    type_ids = [asset.generic_asset_type_id for asset in assets]
+    custom_groups = {
+        group_name.format(*type_ids): names_of_asset_types
+        for group_name, names_of_asset_types in custom_groups.items()
+    }
+    monkeypatch.setitem(app.config, "FLEXMEASURES_ASSET_TYPE_GROUPS", custom_groups)
+    assets_of_custom_groups = {
+        group_name: [
+            add_located_asset(f"asset of {name}", get_or_add_asset_type(name), owner)
+            for name in names_of_asset_types
+        ]
+        for group_name, names_of_asset_types in custom_groups.items()
+    }
+    db.session.commit()
+
+    page = dashboard(client)
+    expected_groups = [
+        (label.format(*type_ids), [assets[place].id for place in places])
+        for label, places in expected_groups
+    ]
+    assert groups_by_asset_type_of_each_asset(page, assets) == [
+        [group for group in expected_groups if asset.id in group[1]] for asset in assets
+    ]
+    for group_name, assets_of_group in assets_of_custom_groups.items():
+        custom_group = (capitalize(group_name), [asset.id for asset in assets_of_group])
+        assert groups_by_asset_type_of_each_asset(page, assets_of_group) == [
+            [custom_group] for _ in assets_of_group
+        ]
+
+
+@pytest.mark.parametrize(
+    "custom_groups",
+    [
+        pytest.param(
+            {"Renewables": ["tidal turbine"], "renewables": ["solar"]},
+            id="the-second-shows",
+        ),
+        pytest.param(
+            {"renewables": ["solar"], "Renewables": ["tidal turbine"]},
+            id="the-first-shows",
+        ),
+    ],
+)
+def test_dashboard_tells_an_asset_type_from_any_custom_group_that_would_show_alike(
+    app, monkeypatch, client, setup_accounts, as_prosumer_user1, custom_groups
+):
+    """Custom groups may show alike themselves: an asset type gets its ID in the name of its group if any of them shows, here the one with a solar asset."""
+    owner = setup_accounts["Prosumer"]
+    monkeypatch.setitem(app.config, "FLEXMEASURES_ASSET_TYPE_GROUPS", custom_groups)
+    solar_asset = add_located_asset(
+        "solar asset", get_or_add_asset_type("solar"), owner
+    )
+    (asset,) = add_asset_types_with_located_assets(["renewable"], owner)
+
+    assert groups_by_asset_type_of_each_asset(
+        dashboard(client), [asset, solar_asset]
+    ) == [
+        [(f"Renewables (asset type {asset.generic_asset_type_id})", [asset.id])],
+        [("Renewables", [solar_asset.id])],
+    ]
+
+
+@pytest.mark.parametrize(
+    "asset_type_of_custom_group_exists",
+    [
+        pytest.param(False, id="its-asset-type-does-not-exist"),
+        # As on a server that keeps a default custom group, and has no assets of its asset types.
+        pytest.param(True, id="its-asset-type-has-no-assets"),
+    ],
+)
+def test_dashboard_leaves_the_name_of_a_custom_group_that_does_not_show(
+    app,
+    monkeypatch,
+    client,
+    setup_accounts,
+    as_prosumer_user1,
+    asset_type_of_custom_group_exists,
+):
+    """A custom group without assets does not show, so an asset type keeps the name of its group, as before."""
+    monkeypatch.setitem(
+        app.config, "FLEXMEASURES_ASSET_TYPE_GROUPS", {"renewables": ["tidal turbine"]}
+    )
+    if asset_type_of_custom_group_exists:
+        get_or_add_asset_type("tidal turbine")
+    (asset,) = add_asset_types_with_located_assets(
+        ["renewable"], setup_accounts["Prosumer"]
+    )
+
+    assert groups_by_asset_type_of_each_asset(dashboard(client), [asset]) == [
+        [("Renewables", [asset.id])]
+    ]
+
+
+def test_dashboard_leaves_a_name_with_an_id_next_to_a_custom_group_that_does_not_show(
+    app, monkeypatch, client, setup_accounts, as_prosumer_user1
+):
+    """A custom group without assets has the name that the group of an asset type without a name gets, which then needs no number."""
+    (asset,) = add_asset_types_with_located_assets([""], setup_accounts["Prosumer"])
+    name = f"asset type {asset.generic_asset_type_id}"
+    monkeypatch.setitem(
+        app.config, "FLEXMEASURES_ASSET_TYPE_GROUPS", {name: ["tidal turbine"]}
+    )
+
+    assert groups_by_asset_type_of_each_asset(dashboard(client), [asset]) == [
+        [(f"Asset type {asset.generic_asset_type_id}", [asset.id])]
+    ]
+
+
+@pytest.mark.parametrize("user", ["as_prosumer_user1", "as_admin"])
+def test_dashboard_lets_asset_types_share_a_group_whatever_the_user_can_see(
+    request, app, monkeypatch, client, setup_accounts, user
+):
+    """Asset types share a group, with the IDs of them all in its name, also for a user who can see the assets of only one of them.
+
+    So which asset types a group stands for does not depend on the user, who finds in it the assets that they can see.
+    """
+    request.getfixturevalue(user)
+    monkeypatch.setitem(
+        app.config, "FLEXMEASURES_ASSET_TYPE_GROUPS", {"renewables": ["tidal turbine"]}
+    )
+    asset_of_custom_group = add_located_asset(
+        "asset of the custom group",
+        get_or_add_asset_type("tidal turbine"),
+        setup_accounts["Prosumer"],
+    )
+    (asset,) = add_asset_types_with_located_assets(
+        ["renewable"], setup_accounts["Prosumer"]
+    )
+    (asset_of_another_organisation,) = add_asset_types_with_located_assets(
+        ["renewables"], setup_accounts["Supplier"]
+    )
+    ids_in_sight = [asset.id]
+    if user == "as_admin":
+        ids_in_sight.append(asset_of_another_organisation.id)
+    shared_group = (
+        f"Renewables (asset types {asset.generic_asset_type_id}, {asset_of_another_organisation.generic_asset_type_id})",
+        ids_in_sight,
+    )
+
+    page = dashboard(client)
+    assert groups_by_asset_type_of_each_asset(
+        page, [asset, asset_of_another_organisation, asset_of_custom_group]
+    ) == [
+        [shared_group],
+        [shared_group] if user == "as_admin" else [],
+        [("Renewables", [asset_of_custom_group.id])],
+    ]
+    markers = ids_of_assets_with_a_marker(page)
+    assert markers.issuperset([*ids_in_sight, asset_of_custom_group.id])
+    assert (asset_of_another_organisation.id in markers) == (user == "as_admin")
+
+
+def test_name_with_ids_stays_apart_from_the_other_groups_by_asset_type(monkeypatch):
+    """A name that is made with IDs gets a number if another group by asset type shows under it.
+
+    No names of asset types lead there today: pluralising leaves no name that ends as a name made with IDs does.
+    So that telling the groups apart does not rest on that, the test pluralises by leaving each name as it is.
+    """
+    monkeypatch.setattr(asset_queries, "pluralize", lambda name: name)
+
+    assert asset_queries._group_asset_types(
+        {1: "renewables", 2: "renewables (asset type 1)"}, {"Renewables"}.__contains__
+    ) == {"renewables (asset type 1) (2)": [1], "renewables (asset type 1)": [2]}
+
+
+@pytest.mark.parametrize(
+    "user, expected_label",
+    [
+        ("as_prosumer_user1", "Renewables"),
+        ("as_admin", "Renewables (asset type {0})"),
+    ],
+)
+def test_dashboard_names_groups_by_asset_type_by_what_the_user_can_see(
+    request, app, monkeypatch, client, setup_accounts, user, expected_label
+):
+    """A custom group shows to a user who can see assets of it, and only for such a user does an asset type get another name for its group.
+
+    So the name of a group tells a user nothing of assets that they cannot see.
+    """
+    request.getfixturevalue(user)
+    monkeypatch.setitem(
+        app.config, "FLEXMEASURES_ASSET_TYPE_GROUPS", {"renewables": ["tidal turbine"]}
+    )
+    asset_of_custom_group = add_located_asset(
+        "asset of another organisation",
+        get_or_add_asset_type("tidal turbine"),
+        setup_accounts["Supplier"],
+    )
+    (asset,) = add_asset_types_with_located_assets(
+        ["renewable"], setup_accounts["Prosumer"]
+    )
+
+    assert groups_by_asset_type_of_each_asset(
+        dashboard(client), [asset, asset_of_custom_group]
+    ) == [
+        [(expected_label.format(asset.generic_asset_type_id), [asset.id])],
+        [("Renewables", [asset_of_custom_group.id])] if user == "as_admin" else [],
+    ]
