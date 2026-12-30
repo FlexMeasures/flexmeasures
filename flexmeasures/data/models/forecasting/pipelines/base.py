@@ -11,6 +11,7 @@ from timely_beliefs import utils as tb_utils
 
 from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.models.forecasting.exceptions import NotEnoughDataException
+from flexmeasures.data.models.forecasting.utils import should_smooth, smooth_averages
 from flexmeasures.data.schemas.sensors import SensorReference
 from flexmeasures.utils.time_utils import typical_length
 
@@ -521,7 +522,7 @@ class BasePipeline:
             df["is_realized"] = np.asarray(df.belief_horizons <= timedelta(0))
             try:
                 # We floor event starts to the target sensor's resolution so they align in time.
-                # Readings with a coarser resolution are repeated over the rows they cover later on, when filling missing values.
+                # Readings with a coarser resolution are spread over the rows they cover later on, when filling missing values.
                 event_starts = df.event_starts
                 try:
                     floored = event_starts.floor(self.target_sensor.event_resolution)
@@ -1244,7 +1245,8 @@ class BasePipeline:
         """
         Detects and fills missing values in a time series.
 
-        A reading of a sensor with a coarser resolution than the target's is repeated over the rows it covers.
+        A reading of a sensor with a coarser resolution than the target's is spread over the rows it covers:
+        repeated, or smoothed if the sensor's attributes ask for that (see `should_smooth`).
         This method then interpolates missing values in the time series using the `pd.DataFrame.interpolate()` method.
 
         Parameters:
@@ -1339,7 +1341,7 @@ class BasePipeline:
 
         Works in pandas and numpy, and converts to a Darts ``TimeSeries`` only at the end,
         because converting to Darts and back is most of the cost of preparing the inputs of a forecast step.
-        Repeats each reading over the rows its sensor's resolution spans, and fills the remaining gaps the way Darts' ``MissingValuesFiller`` does.
+        Spreads each reading over the rows its sensor's resolution spans, and fills the remaining gaps the way Darts' ``MissingValuesFiller`` does.
 
         :param data:                Frame with the columns "event_start" (naive UTC) and ``sensor_name``.
         :param start:               Naive UTC start of the expected window.
@@ -1371,11 +1373,14 @@ class BasePipeline:
         last = max(end, column.index[-1]) if len(column) else end
         index = pd.date_range(first, last, freq=resolution)
         values = column.reindex(index).to_numpy()
-        # A reading covers the rows its sensor's resolution spans, so an hourly regressor's reading holds for four 15-minute rows,
+        # A reading covers the rows its sensor's resolution spans, so an hourly regressor's reading covers four 15-minute rows,
         # and an instantaneous one covers just its own row.
         rows_per_reading = max(1, typical_length(sensor.event_resolution) // resolution)
         if rows_per_reading > 1:
-            values = pd.Series(values).ffill(limit=rows_per_reading - 1).to_numpy()
+            if should_smooth(sensor):
+                values = smooth_averages(values, rows_per_reading)
+            else:
+                values = pd.Series(values).ffill(limit=rows_per_reading - 1).to_numpy()
         is_missing = np.isnan(values)
 
         # Runs of consecutive missing rows are gaps
