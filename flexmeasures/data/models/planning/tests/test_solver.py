@@ -908,6 +908,47 @@ def test_add_storage_constraints(
     ].all()
 
 
+def test_battery_solver_defaults_soc_min_to_zero(
+    setup_planning_test_data,
+    add_battery_assets,
+    db,
+    monkeypatch,
+):
+    """A battery whose flex-model sets no soc-min should not be scheduled below an empty state of charge.
+
+    Day 2 starts with 8 expensive hours, so without a lower bound, the scheduler would sell more than the battery holds.
+    """
+    _epex_da, battery = get_sensors_from_db(db, add_battery_assets)
+    # Leave soc-min out of the asset's flex-model, too
+    asset_flex_model = {
+        k: v for k, v in battery.generic_asset.flex_model.items() if k != "soc-min"
+    }
+    monkeypatch.setattr(battery.generic_asset, "flex_model", asset_flex_model)
+    tz = pytz.timezone("Europe/Amsterdam")
+    start = tz.localize(datetime(2015, 1, 2))
+    end = tz.localize(datetime(2015, 1, 3))
+    resolution = timedelta(minutes=15)
+    soc_at_start = 2.5  # MWh
+    scheduler = StorageScheduler(
+        battery,
+        start,
+        end,
+        resolution,
+        flex_model={
+            "soc-at-start": f"{soc_at_start} MWh",
+            "soc-max": "4.5 MWh",
+        },
+    )
+    schedule = scheduler.compute()
+
+    soc_schedule = check_constraints(
+        battery, schedule, soc_at_start, soc_min=0, soc_max=4.5
+    )
+
+    # The battery sells what it holds during the expensive hours, and no more
+    assert soc_schedule.min() == pytest.approx(0, abs=1e-6)
+
+
 def test_add_storage_constraints_skips_global_minimum_when_soc_min_is_missing():
     """Missing soc-min should not imply a zero lower bound."""
     start = datetime(2023, 5, 18, tzinfo=pytz.utc)
@@ -1206,11 +1247,11 @@ def test_validate_constraints(
 
     test_time = start + resolution * 2
 
-    storage_device_constraints["min"] = 0
-    storage_device_constraints["max"] = 10
+    storage_device_constraints["min"] = 0.0
+    storage_device_constraints["max"] = 10.0
 
-    storage_device_constraints["derivative max"] = 1
-    storage_device_constraints["derivative min"] = -1
+    storage_device_constraints["derivative max"] = 1.0
+    storage_device_constraints["derivative min"] = -1.0
 
     storage_device_constraints.loc[
         storage_device_constraints.index == test_time, "min"
@@ -3503,7 +3544,10 @@ def test_multiple_devices_simultaneous_scheduler():
     ]
 
     individual_costs = [
-        (d, sum(schedule[j] * market_prices[j] for j in range(len(market_prices))))
+        (
+            d,
+            sum(schedule.iloc[j] * market_prices[j] for j in range(len(market_prices))),
+        )
         for d, schedule in enumerate(schedules)
     ]
 
@@ -3557,7 +3601,10 @@ def test_multiple_devices_simultaneous_scheduler():
     ]
 
     individual_costs = [
-        (d, sum(schedule[j] * market_prices[j] for j in range(len(market_prices))))
+        (
+            d,
+            sum(schedule.iloc[j] * market_prices[j] for j in range(len(market_prices))),
+        )
         for d, schedule in enumerate(schedules)
     ]
 
@@ -4249,14 +4296,14 @@ def test_multiple_devices_sequential_scheduler():
             all_schedules.append(schedule)
 
             for j in range(len(schedule)):
-                combined_schedule[j] += schedule[j]
+                combined_schedule[j] += schedule.iloc[j]
 
             # Determine new headroom
             ems_constraints["derivative max"] -= schedule
             ems_constraints["derivative min"] -= schedule
 
             total_cost = sum(
-                schedule[j] * market_prices[j] for j in range(len(market_prices))
+                schedule.iloc[j] * market_prices[j] for j in range(len(market_prices))
             )
             total_costs.append(total_cost)
 
@@ -4637,6 +4684,136 @@ def test_multi_device_battery_fails_on_unresolvable_soc_sensor(
     )
     with pytest.raises(ValueError, match="No recent state-of-charge value"):
         scheduler.compute()
+
+
+@pytest.mark.parametrize(
+    "consumption_capacity, production_capacity, power_capacity, idle",
+    [
+        # Pinned at zero throughout: nothing can flow, so the starting stock does not matter.
+        ("0 kW", "0 kW", None, True),
+        # Pinned at zero by its power capacity alone.
+        (None, None, "0 kW", True),
+        # Able to move power by its power capacity alone: still fails.
+        (None, None, "2.5 kW", False),
+        (
+            [
+                {
+                    "start": "2020-01-01T00:00+01:00",
+                    "end": "2020-01-01T04:00+01:00",
+                    "value": "0 kW",
+                }
+            ],
+            "0 kW",
+            None,
+            True,
+        ),
+        # Able to charge: the starting stock matters, so a missing reading still fails.
+        ("2.5 kW", "0 kW", None, False),
+        # Idle at first, able to charge later (an expected arrival): still fails.
+        (
+            [
+                {
+                    "start": "2020-01-01T00:00+01:00",
+                    "end": "2020-01-01T02:00+01:00",
+                    "value": "0 kW",
+                },
+                {
+                    "start": "2020-01-01T02:00+01:00",
+                    "end": "2020-01-01T04:00+01:00",
+                    "value": "2.5 kW",
+                },
+            ],
+            "0 kW",
+            None,
+            False,
+        ),
+    ],
+)
+def test_multi_device_idle_device_needs_no_recent_soc(
+    request,
+    db,
+    building,
+    setup_generic_asset_types,
+    consumption_capacity,
+    production_capacity,
+    power_capacity,
+    idle,
+):
+    """A device whose power is pinned at zero throughout the schedule, such as a charger without a car,
+    is scheduled without a recent state-of-charge reading:
+    its stock cannot change, so no stock constraints are needed.
+    A device that can move power at any time in the schedule still needs one."""
+    battery_type = setup_generic_asset_types["battery"]
+    # The db fixture keeps its data across the parametrized cases, so each case names its assets apart.
+    case = request.node.callspec.id
+    site = _add_parent_site(db, building, f"idle device soc test site {case}")
+    power_sensor, soc_sensor = _add_battery_device(
+        db, site, battery_type, f"idle device without soc reading {case}"
+    )
+    power_sensor_2, _ = _add_battery_device(
+        db,
+        site,
+        battery_type,
+        f"idle device test battery 2 {case}",
+        with_soc_sensor=False,
+    )
+    db.session.commit()
+
+    resolution = timedelta(hours=1)
+    start = pd.Timestamp("2020-01-01T00:00:00", tz="Europe/Amsterdam")
+    end = start + 4 * resolution
+
+    flex_model = [
+        {
+            # The state-of-charge sensor holds no recent value.
+            "sensor": power_sensor.id,
+            "state-of-charge": {"sensor": soc_sensor.id},
+            "soc-min": "0 kWh",
+            "soc-max": "60 kWh",
+            **{
+                field: capacity
+                for field, capacity in (
+                    ("consumption-capacity", consumption_capacity),
+                    ("production-capacity", production_capacity),
+                    ("power-capacity", power_capacity),
+                )
+                if capacity is not None
+            },
+        },
+        {
+            # A second device keeps the flex-model in multi-device mode.
+            "sensor": power_sensor_2.id,
+            "soc-at-start": "0 kWh",
+            "soc-min": "0 kWh",
+            "soc-max": "10 kWh",
+            "power-capacity": "2.5 kW",
+        },
+    ]
+
+    scheduler: Scheduler = StorageScheduler(
+        asset_or_sensor=site,
+        start=start,
+        end=end,
+        resolution=resolution,
+        flex_model=flex_model,
+        flex_context={
+            "consumption-price": "1000 EUR/MWh",
+            "production-price": "1000 EUR/MWh",
+            "site-power-capacity": "100 kW",
+        },
+        return_multiple=True,
+    )
+    if not idle:
+        with pytest.raises(ValueError, match="No recent state-of-charge value"):
+            scheduler.compute()
+        return
+    schedules = scheduler.compute()
+    idle_schedule = next(
+        s["data"]
+        for s in schedules
+        if s.get("name") == "storage_schedule" and s["sensor"] == power_sensor
+    )
+    assert (idle_schedule.abs() < 1e-9).all()
 
 
 def test_asset_scheduler_charges_from_default_zero_soc(

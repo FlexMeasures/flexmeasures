@@ -39,22 +39,30 @@ class _Change:
     member: GenericAsset
     group_asset: GenericAsset | None
     group_label: str
-    what: str  # "joined", "left", "moved", "group moved", "group deleted" or "report"
+    what: str  # "joined", "left", "share", "moved", "group moved", "group deleted" or "report"
     detail: str = ""
 
 
-def _group_key(flex_model: dict | None) -> tuple[str, int] | None:
-    from flexmeasures.data.models.planning.devices import resolve_group_key
+def _group_shares(flex_model: dict | None) -> dict[tuple[str, int], float]:
+    """Return the groups a flex-model names, each with the share of the device's power that counts there."""
+    from flexmeasures.data.models.planning.devices import resolve_group_shares
 
     try:
-        key = resolve_group_key(flex_model or {})
+        shares = resolve_group_shares(flex_model or {})
     except (TypeError, ValueError, AttributeError):
         # a malformed reference names no group we could note anything on
-        return None
+        return {}
     # an ID that is no integer the database can hold names no group either, and looking it up would fail the flush
-    if key is None or type(key[1]) is not int or not 0 < key[1] < 2**31:
-        return None
-    return key
+    return {
+        key: share
+        for key, share in shares.items()
+        if type(key[1]) is int and 0 < key[1] < 2**31
+    }
+
+
+def _describe_share(share: float) -> str:
+    """Describe the share of a member that does not count in full."""
+    return "" if share == 1 else f" for {share:.4g} of its power"
 
 
 def _site_of(asset: GenericAsset | None) -> GenericAsset | None:
@@ -93,11 +101,15 @@ def _members_naming(session: Session, kind: str, ids: list[int]) -> list[Generic
     """Return the assets whose flex-model names one of the given assets or sensors as its group."""
     if not ids:
         return []
-    reference = GenericAsset.flex_model["group"][kind].astext
+    # the field holds one reference, or a list of them for a device that belongs to several groups
+    group = GenericAsset.flex_model["group"]
+    in_list = sa.or_(*(group.contains([{kind: i}]) for i in ids))
     with session.no_autoflush:
         return list(
             session.scalars(
-                sa.select(GenericAsset).where(reference.in_([str(i) for i in ids]))
+                sa.select(GenericAsset).where(
+                    sa.or_(group[kind].astext.in_([str(i) for i in ids]), in_list)
+                )
             )
         )
 
@@ -121,9 +133,10 @@ def _find_changes(session: Session, flush_context, instances) -> None:
     deleted_ids = {obj.id for obj in deleted_assets}
 
     for asset in new:
-        key = _group_key(asset.flex_model)
-        if key is not None:
-            changes.append(_change(session, asset, key, "joined"))
+        for key, share in _group_shares(asset.flex_model).items():
+            changes.append(
+                _change(session, asset, key, "joined", _describe_share(share))
+            )
 
     stored = _stored_state(session, [obj.id for obj in dirty + deleted_assets])
     for asset in dirty:
@@ -192,21 +205,31 @@ def _edits(
     old_parent_id: int | None,
     old_type_id: int | None,
 ) -> list[_Change]:
-    """Note an edited asset leaving or joining a group, a member moving to another site, and a member changing type."""
+    """Note an edited asset leaving or joining a group (or counting there for another share), a member moving to another site, and a member changing type."""
     changes = []
-    old_key, new_key = _group_key(old_flex_model), _group_key(asset.flex_model)
-    if old_key != new_key:
-        if old_key is not None:
-            changes.append(_change(session, asset, old_key, "left"))
-        if new_key is not None:
-            changes.append(_change(session, asset, new_key, "joined"))
+    old_groups = _group_shares(old_flex_model)
+    new_groups = _group_shares(asset.flex_model)
+    for key in old_groups:
+        if key not in new_groups:
+            changes.append(_change(session, asset, key, "left"))
+    for key, share in new_groups.items():
+        if key not in old_groups:
+            changes.append(
+                _change(session, asset, key, "joined", _describe_share(share))
+            )
+        elif share != old_groups[key]:
+            detail = f" from {old_groups[key]:.4g} to {share:.4g}"
+            changes.append(_change(session, asset, key, "share", detail))
     new_parent_id = _new_parent_id(asset)
     if old_parent_id != new_parent_id:
         changes.extend(_moves(session, asset, old_parent_id, new_parent_id))
     new_type_id = _new_type_id(asset)
     # a device that changes group as well is noted leaving one group and joining the other, and was in no report of its new group before
-    if old_type_id is not None and old_type_id != new_type_id and old_key == new_key:
-        changes.extend(_type_changes(session, asset, old_type_id, new_type_id))
+    if old_type_id is not None and old_type_id != new_type_id:
+        kept_groups = [key for key in new_groups if key in old_groups]
+        changes.extend(
+            _type_changes(session, asset, old_type_id, new_type_id, kept_groups)
+        )
     return changes
 
 
@@ -221,8 +244,7 @@ def _deletions(
     deleted_ids = {obj.id for obj in deleted_assets}
     for asset in deleted_assets:
         old_flex_model = stored.get(asset.id, (asset.flex_model,))[0]
-        key = _group_key(old_flex_model)
-        if key is not None:
+        for key in _group_shares(old_flex_model):
             changes.append(
                 _change(session, asset, key, "left", " (the asset was deleted)")
             )
@@ -233,9 +255,11 @@ def _deletions(
         ("sensor", [obj.id for obj in deleted_sensors]),
     ):
         for member in _members_naming(session, kind, ids):
-            key = _group_key(member.flex_model)
-            if member.id not in deleted_ids and key is not None:
-                changes.append(_change(session, member, key, "group deleted"))
+            if member.id in deleted_ids:
+                continue
+            for key in _group_shares(member.flex_model):
+                if key[0] == kind and key[1] in ids:
+                    changes.append(_change(session, member, key, "group deleted"))
     return changes
 
 
@@ -274,8 +298,9 @@ def _type_changes(
     asset: GenericAsset,
     old_type_id: int,
     new_type_id: int | None,
+    groups: list[tuple[str, int]],
 ) -> list[_Change]:
-    """Note a member whose new type takes it into, or out of, a report automation that aggregates only one type of its group's members."""
+    """Note a member (of the given groups) whose new type takes it into, or out of, a report automation that aggregates only one type of its group's members."""
     from flexmeasures.data.models.generic_assets import GenericAssetType
 
     if _is_group_entry(session, asset):
@@ -290,7 +315,7 @@ def _type_changes(
 
     changes = []
     for automation, key, asset_type in _filtered_group_reports(
-        session, _group_chain(session, asset)
+        session, _group_chain(session, groups)
     ):
         was_selected, is_selected = old_name == asset_type, new_name == asset_type
         if was_selected == is_selected:
@@ -317,14 +342,20 @@ def _is_group_entry(session: Session, asset: GenericAsset) -> bool:
     )
 
 
-def _group_chain(session: Session, asset: GenericAsset) -> list[tuple[str, int]]:
-    """Return the groups the asset belongs to: its own group, the group that group belongs to, and so on."""
+def _group_chain(
+    session: Session, groups: list[tuple[str, int]]
+) -> list[tuple[str, int]]:
+    """Return the given groups of an asset, the groups those groups belong to, and so on."""
     chain: list[tuple[str, int]] = []
-    key = _group_key(asset.flex_model)
-    while key is not None and key not in chain:
+    queue = list(groups)
+    while queue:
+        key = queue.pop(0)
+        if key in chain:
+            continue
         chain.append(key)
         entry = _group_entry_asset(session, key)
-        key = _group_key(entry.flex_model) if entry is not None else None
+        if entry is not None:
+            queue.extend(_group_shares(entry.flex_model))
     return chain
 
 
@@ -431,13 +462,11 @@ def _moves(
     detail = f" from site {_label_asset(old_site)} to site {_label_asset(new_site)}"
     changes = []
     for member in subtree:
-        key = _group_key(member.flex_model)
-        if key is None:
-            continue
-        group_asset = _group_asset(session, key)
-        if group_asset is not None and group_asset.id in moved_ids:
-            continue
-        changes.append(_change(session, member, key, "moved", detail))
+        for key in _group_shares(member.flex_model):
+            group_asset = _group_asset(session, key)
+            if group_asset is not None and group_asset.id in moved_ids:
+                continue
+            changes.append(_change(session, member, key, "moved", detail))
     changes.extend(_members_left_behind(session, subtree, moved_ids, detail))
     return changes
 
@@ -458,13 +487,14 @@ def _members_left_behind(
     changes = []
     for kind, ids in (("asset", sorted(moved_ids)), ("sensor", sensor_ids)):
         for member in _members_naming(session, kind, ids):
-            key = _group_key(member.flex_model)
-            if member.id in moved_ids or key is None or key[0] != kind:
+            if member.id in moved_ids:
                 continue
             stayed = f", while its member Asset {_label_asset(member)} stayed on site {_label_asset(_site_of(member))}"
-            changes.append(
-                _change(session, member, key, "group moved", detail + stayed)
-            )
+            for key in _group_shares(member.flex_model):
+                if key[0] == kind and key[1] in ids:
+                    changes.append(
+                        _change(session, member, key, "group moved", detail + stayed)
+                    )
     return changes
 
 
@@ -508,6 +538,11 @@ def _write(change: _Change) -> None:
     elif change.what == "group moved":
         AssetAuditLog.add_record(
             change.group_asset, f"Group {group} moved{change.detail}."
+        )
+    elif change.what == "share":
+        AssetAuditLog.add_record(
+            change.group_asset,
+            f"The share of {member} that counts towards group {group} changed{change.detail}.",
         )
     elif change.what == "moved":
         AssetAuditLog.add_record(

@@ -6,8 +6,10 @@ from copy import deepcopy, copy
 
 from flask import current_app
 from flexmeasures.utils.unit_utils import convert_units
+import numpy as np
 import timely_beliefs as tb
 import pandas as pd
+from timely_beliefs import NominalDuration
 from flexmeasures.data.models.reporting import Reporter, read_input_beliefs
 from flexmeasures.data.schemas.reporting.pandas_reporter import (
     PandasReporterConfigSchema,
@@ -19,7 +21,7 @@ from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.models.data_sources import DataSource
 from pandas.core.groupby.groupby import BaseGroupBy
 from pandas.core.window.rolling import BaseWindow
-from flexmeasures.utils.time_utils import server_now
+from flexmeasures.utils.time_utils import server_now, typical_length
 
 # The objects whose methods (from the allow-list) and properties a transformation may use.
 PANDAS_TYPES = (pd.Series, pd.DataFrame, pd.Index, BaseGroupBy, BaseWindow)
@@ -66,6 +68,28 @@ def check_transformation_argument(value: Any) -> None:
     raise ValueError(
         f"A transformation cannot take a {type(value).__name__} as an argument."
     )
+
+
+def _conversion_factors(
+    bdf: tb.BeliefsDataFrame,
+    from_unit: str,
+    to_unit: str,
+    event_resolution: timedelta | NominalDuration,
+) -> float | np.ndarray:
+    """What to multiply the values with, to convert their unit.
+
+    This is one factor for all events, or a column with a factor per event if these do not all last equally long,
+    such as days: 1 kW on average is 24 kWh over a day, but 23 kWh or 25 kWh over a day with a clock change.
+    """
+    if not isinstance(event_resolution, NominalDuration) or bdf.empty:
+        return convert_units(1, from_unit, to_unit, typical_length(event_resolution))
+    factors = convert_units(
+        pd.Series(1.0, index=bdf.index.get_level_values("event_start")),
+        from_unit,
+        to_unit,
+        event_resolution,
+    )
+    return factors.to_numpy().reshape(-1, 1)
 
 
 class PandasReporter(Reporter):
@@ -161,11 +185,15 @@ class PandasReporter(Reporter):
 
             unit = self._get_input_target_unit(name)
             if unit is not None:
-                bdf *= convert_units(
-                    1,
+                bdf *= _conversion_factors(
+                    bdf,
                     from_unit=sensor.unit,
                     to_unit=unit,
-                    event_resolution=sensor.event_resolution,
+                    event_resolution=(
+                        bdf.event_resolution
+                        if not bdf.empty
+                        else sensor.event_resolution
+                    ),
                 )
             if droplevels:
                 # dropping belief_time, source and cumulative_probability columns
@@ -198,7 +226,9 @@ class PandasReporter(Reporter):
 
         # by default, use the minimum resolution among the input sensors
         if resolution is None:
-            resolution = min([i["sensor"].event_resolution for i in input])
+            resolution = min(
+                [i["sensor"].event_resolution for i in input], key=typical_length
+            )
 
         # fetch sensor data
         self.fetch_data(
@@ -235,8 +265,8 @@ class PandasReporter(Reporter):
                 )
             output_unit = self._get_output_target_unit(name)
             if output_unit is not None:
-                output_data *= convert_units(
-                    1,
+                output_data *= _conversion_factors(
+                    output_data,
                     from_unit=output_unit,
                     to_unit=output_description["sensor"].unit,
                     event_resolution=output_description["sensor"].event_resolution,
@@ -366,7 +396,7 @@ class PandasReporter(Reporter):
 
         All data exchange is made through the dictionary `self.data`. The superclass Reporter already fetches BeliefsDataFrames of
         the sensors and saves them in the self.data dictionary fields  `sensor_<sensor_id>`. In case you need to perform complex operations on dataframes, you can
-        split the operations in several steps and saving the intermediate results using the parameters `df_input` and `df_output` for the
+        split the operations in several steps and saving the intermediate results using the fields `df-input` and `df-output` for the
         input and output dataframes, respectively.
 
         Example:

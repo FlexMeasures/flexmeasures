@@ -13,6 +13,7 @@ import {
   lookUpSensor,
   apiBasePath,
   missingSensorLabel,
+  unitHtml,
 } from "./ui-utils.js";
 
 /**
@@ -282,7 +283,8 @@ export async function renderSensorCard(
     true,
   );
   infoDiv.appendChild(document.createTextNode(", "));
-  addInfo("Unit", Sensor.unit, infoDiv, Sensor);
+  addInfo("Unit", "", infoDiv, Sensor);
+  infoDiv.insertAdjacentHTML("beforeend", unitHtml(Sensor.unit));
   infoDiv.appendChild(document.createTextNode(", "));
   addInfo("Name", Sensor.name, infoDiv, Sensor);
 
@@ -298,8 +300,8 @@ export async function renderSensorCard(
   );
   infoDiv.appendChild(document.createTextNode(", "));
   addInfo(
-    "Account",
-    Account?.name ? Account.name : "PUBLIC",
+    "Organisation",
+    Account?.name ? Account.name : "Public",
     infoDiv,
     Account || {},
   );

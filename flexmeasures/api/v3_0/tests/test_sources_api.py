@@ -246,9 +246,9 @@ def test_get_sources_user_id_rule(client, setup_api_test_data, requesting_user, 
     therefore be hidden from callers who do not belong to that user's account.
     """
     # Create a source with user_id set but no account affiliation.
-    # Since every real user already has a DataSource (unique constraint on user_id),
-    # we use a sentinel id far outside the range of real test users.  There is no
-    # DB-level FK on user_id, so this is safe.
+    # We use a sentinel id far outside the range of real test users,
+    # so that the source belongs to no user of the test organisations.
+    # There is no DB-level FK on user_id, so this is safe.
     _FAKE_USER_ID = 99_999
     user_owned_source = DataSource(
         name="UserOwnedSource",
@@ -634,3 +634,78 @@ def test_an_automation_of_ones_own_makes_its_source_readable(
     assert detail.json["attributes"] == {
         "data_generator": {"config": {"model": "CustomLGBM"}}
     }
+
+
+@pytest.mark.parametrize(
+    "requesting_user",
+    ["test_admin_user@seita.nl"],
+    indirect=True,
+)
+def test_get_sources_filtered_by_data_generator(
+    client, setup_api_test_data, requesting_user, db
+):
+    """The data generator tells which sources can set up a report, even when the report is saved under a source of another type.
+
+    It is matched case-insensitively, and names its subclasses, too, so `Reporter` lists every report.
+    """
+    forecaster = DataSource(
+        name="DataGeneratorSeita",
+        type="forecaster",
+        model="TrainPredictPipeline",
+    )
+    summed_forecasts = DataSource(
+        name="DataGeneratorSeita",
+        type="forecaster",
+        model="AggregatorReporter",
+        attributes={"data_generator": {"config": {"method": "sum"}}},
+    )
+    reporter = DataSource(
+        name="DataGeneratorSeita",
+        type="reporter",
+        model="PandasReporter",
+    )
+    # a script's source named after a reporter stores no data generator to set up
+    script = DataSource(
+        name="DataGeneratorSeita",
+        type="demo script",
+        model="PandasReporter",
+    )
+    # the plugin of this reporter is not installed, so only its own name finds it
+    uninstalled = DataSource(
+        name="DataGeneratorSeita",
+        type="reporter",
+        model="UninstalledReporter",
+    )
+    db.session.add_all([forecaster, summed_forecasts, reporter, script, uninstalled])
+    db.session.flush()
+
+    def ids(data_generator: str | None = None, **query):
+        if data_generator is not None:
+            query["data-generator"] = data_generator
+        response = client.get(
+            url_for("SourceAPI:index"),
+            query_string=dict(filter="DataGeneratorSeita", **query),
+        )
+        assert response.status_code == 200, response.json
+        return {source["id"] for source in response.json["sources"]}
+
+    assert ids("Reporter") == {summed_forecasts.id, reporter.id}
+    assert ids("reporter") == ids("Reporter")
+    assert ids("aggregatorreporter") == {summed_forecasts.id}
+    assert ids("Forecaster") == {forecaster.id}
+    assert ids("UninstalledReporter") == {uninstalled.id}
+    # an installed data generator that computed none of these sources lists none, rather than being refused
+    assert ids("ProfitOrLossReporter") == set()
+
+    # a name that neither an installed data generator nor any source has, such as a typo, is refused
+    response = client.get(
+        url_for("SourceAPI:index"), query_string={"data-generator": "nonsense"}
+    )
+    assert response.status_code == 422, response.json
+    assert (
+        "Unknown data generator 'nonsense': no installed data generator or existing source has that name."
+        in str(response.json["message"])
+    )
+
+    # the source type alone cannot tell them apart
+    assert {forecaster.id, summed_forecasts.id} <= ids(type="forecaster")

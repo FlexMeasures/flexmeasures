@@ -6,13 +6,14 @@ import json
 from flask import current_app, url_for
 import pandas as pd
 import pytest
-from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import ConnectionError as RedisConnectionError, RedisError
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
 
 from flexmeasures import Sensor, Source, User
 from flexmeasures.api.v3_0.tests.conftest import GAS_MEASUREMENTS_10MIN
 from flexmeasures.api.v3_0.tests.utils import make_sensor_data_request_for_gas_sensor
+from flexmeasures.data.services.data_sources import get_or_create_source
 
 
 def _fake_ingestion_worker(queue):
@@ -95,9 +96,9 @@ def test_get_sensor_data(
 ):
     """Check the /sensors/data endpoint for fetching 1 hour of data of a 10-minute resolution sensor."""
     sensor = setup_api_test_data["some gas sensor"]
-    source: Source = db.session.get(
-        User, setup_roles_users["Test Supplier User"]
-    ).data_source[0]
+    source: Source = get_or_create_source(
+        db.session.get(User, setup_roles_users["Test Supplier User"])
+    )
     assert sensor.event_resolution == timedelta(minutes=10)
     message = {
         "start": "2021-05-02T00:00:00+02:00",
@@ -141,9 +142,9 @@ def test_get_instantaneous_sensor_data(
 ):
     """Check the /sensors/data endpoint for fetching 1 hour of data of an instantaneous sensor."""
     sensor = setup_api_test_data["some temperature sensor"]
-    source: Source = db.session.get(
-        User, setup_roles_users["Test Supplier User"]
-    ).data_source[0]
+    source: Source = get_or_create_source(
+        db.session.get(User, setup_roles_users["Test Supplier User"])
+    )
     assert sensor.event_resolution == timedelta(minutes=0)
     message = {
         "start": "2021-05-02T00:00:00+02:00",
@@ -370,6 +371,42 @@ def test_post_sensor_data_returns_accepted_job(
     assert job.kwargs["sensor_id"] == sensor.id
     assert job.kwargs["sensor_data"] == post_data
     assert "data" not in job.kwargs
+    assert [
+        indexed.id
+        for indexed in current_app.job_map.get(sensor.id, "ingestion", "sensor")
+    ] == [job.id], "the job is indexed under its sensor, so the status page lists it"
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_supplier_user_4@seita.nl"], indirect=True
+)
+def test_post_sensor_data_is_accepted_when_indexing_its_job_fails(
+    client,
+    setup_api_test_data,
+    requesting_user,
+    monkeypatch,
+):
+    """A Redis error while indexing the queued job, after the connection check passed, only hides it from the status page."""
+    monkeypatch.setattr(
+        "flexmeasures.api.common.utils.api_utils.Worker.all",
+        _fake_ingestion_worker,
+    )
+
+    def fail_to_index(*args, **kwargs):
+        raise RedisError("The index could not be written.")
+
+    monkeypatch.setattr(current_app.job_map.connection, "sadd", fail_to_index)
+    current_app.queues["ingestion"].empty()
+    sensor = setup_api_test_data["some gas sensor"]
+
+    response = client.post(
+        url_for("SensorAPI:post_data", id=sensor.id),
+        json=make_sensor_data_request_for_gas_sensor(),
+    )
+
+    assert response.status_code == 202, response.json
+    assert response.json["status"] == "ACCEPTED"
+    assert current_app.queues["ingestion"].fetch_job(response.json["job"]) is not None
 
 
 @pytest.mark.parametrize(
@@ -649,10 +686,87 @@ def test_post_invalid_sensor_data(
 
 
 @pytest.mark.parametrize(
+    "values, error_text",
+    [
+        ([], "Send at least one value."),
+        (None, "Missing data for required field."),  # values left out
+    ],
+)
+@pytest.mark.parametrize(
+    "requesting_user", ["test_supplier_user_4@seita.nl"], indirect=True
+)
+def test_post_sensor_data_refuses_empty_values(
+    client,
+    setup_api_test_data,
+    requesting_user,
+    monkeypatch,
+    values,
+    error_text,
+):
+    """An empty or missing list of values, as a client may send for a period without new data, is refused with a 422 (not a 500)."""
+    monkeypatch.setattr(
+        "flexmeasures.api.common.utils.api_utils.Worker.all",
+        _fake_ingestion_worker,
+    )
+    current_app.queues["ingestion"].empty()
+    post_data = make_sensor_data_request_for_gas_sensor()
+    if values is None:
+        del post_data["values"]
+    else:
+        post_data["values"] = values
+    sensor = setup_api_test_data["some gas sensor"]
+
+    response = client.post(
+        url_for("SensorAPI:post_data", id=sensor.id),
+        json=post_data,
+    )
+
+    assert response.status_code == 422
+    assert response.json["message"]["combined_sensor_data_description"]["values"] == [
+        error_text
+    ]
+    assert current_app.queues["ingestion"].count == 0
+
+
+@pytest.mark.parametrize(
+    "body, sent",
+    [
+        ([1, 2], "an array"),
+        ([], "an array"),
+        ("values", "a single value"),
+        (3.7, "a single value"),
+    ],
+)
+@pytest.mark.parametrize(
+    "requesting_user", ["test_supplier_user_4@seita.nl"], indirect=True
+)
+def test_post_sensor_data_refuses_a_body_that_is_not_an_object(
+    client,
+    setup_api_test_data,
+    requesting_user,
+    body,
+    sent,
+):
+    """A JSON body other than an object is refused with a 422 that names the fields to send (not a 500)."""
+    sensor = setup_api_test_data["some gas sensor"]
+
+    response = client.post(
+        url_for("SensorAPI:post_data", id=sensor.id),
+        json=body,
+    )
+
+    assert response.status_code == 422
+    assert response.json["message"]["combined_sensor_data_description"] == [
+        f"Send the request body as a JSON object, rather than {sent}, with the fields start, duration, unit, values."
+    ]
+
+
+@pytest.mark.parametrize(
     "requesting_user", ["test_supplier_user_4@seita.nl"], indirect=True
 )
 def test_post_sensor_data_rejects_unknown_sensor_before_queueing(
     client,
+    setup_roles_users,
     requesting_user,
     monkeypatch,
 ):

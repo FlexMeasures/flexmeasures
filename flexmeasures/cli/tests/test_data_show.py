@@ -158,6 +158,7 @@ def test_show_asset(app, setup_generic_assets):
     )
 
     assert "Asset Test wind turbine" in result.output
+    assert "Not set (graphs are suggested)" in result.output
     assert "No sensors in asset" in result.output
     assert result.exit_code == 1  # command raises a click.Abort Exception
 

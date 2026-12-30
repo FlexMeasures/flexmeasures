@@ -6,6 +6,8 @@ import pytest
 from flask import current_app
 from rq.job import Job
 
+from flexmeasures.tests.utils import math_sqrt_error_message
+
 
 def _rq_test_function(**kwargs):
     return kwargs
@@ -84,7 +86,7 @@ def test_jobs_list_page_loads_with_non_json_kwargs(client, app, clean_redis, as_
             queue_name,
             "math.sqrt",
             (-1,),
-            {"type": "ValueError", "message": "math domain error"},
+            {"type": "ValueError", "message": math_sqrt_error_message()},
         )
         for queue_name in ("scheduling", "forecasting", "reporting", "ingestion")
     ]

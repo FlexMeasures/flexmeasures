@@ -79,6 +79,10 @@ def test_source_masking_is_pointed_out_on_heatmaps_only(assert_js):
         eq("a single source hides nothing", toasts.length, 0);
         checkSourceMasking(twoSources, "daily_heatmap");
         eq("several sources on a heatmap are pointed out", toasts.length, 1);
+        checkSourceMasking(twoSources, "bar-chart");
+        eq("also by its public name, the bar chart shows every source", toasts.length, 1);
+        checkSourceMasking(twoSources, "daily-heatmap");
+        eq("also by its public name, the daily heatmap points them out", toasts.length, 2);
         """)
 
 
@@ -200,3 +204,32 @@ def test_selection_step_follows_the_zoom(assert_js):
         eq("10 minutes in view rounds to seconds", selectionStepMs(10 * minute), 1000);
         eq("an unknown span rounds to minutes", selectionStepMs(NaN), minute);
         """)
+
+
+def test_snap_range_to_calendar_months_and_days(assert_js):
+    """Months are snapped on the calendar of the sensor, whichever timezone the browser is in and wherever the chart starts."""
+    assert_js(
+        """
+        import { snapSelection } from "/js/chart-data-utils.js";
+        const snap = (from, until, anchor, units) => {
+            const calendar = {months: 0, days: 0, timezone: "Europe/Amsterdam", ...units};
+            const averageMs = (calendar.months * 30.436875 + calendar.days) * 24 * 3600000;
+            const range = snapSelection({start: new Date(from), end: new Date(until)}, averageMs, Date.parse(anchor), 60000, calendar);
+            return [range.start.toISOString().slice(0, 16), range.end.toISOString().slice(0, 16)];
+        };
+        const [month, quarter, year, day, week] = [{months: 1}, {months: 3}, {months: 12}, {days: 1}, {days: 7}];
+        const newYear = "2026-01-01T00:00+01:00";
+        eq("one month", snap("2026-02-10T12:00+01:00", "2026-02-20T12:00+01:00", newYear, month), ["2026-01-31T23:00", "2026-02-28T23:00"]);
+        eq("late on the 31st, which is later than an average month lasts", snap("2026-01-31T14:00+01:00", "2026-01-31T15:00+01:00", newYear, month), ["2025-12-31T23:00", "2026-01-31T23:00"]);
+        eq("two months, with a clock change", snap("2026-02-28T12:00+01:00", "2026-03-01T12:00+01:00", newYear, month), ["2026-01-31T23:00", "2026-03-31T22:00"]);
+        eq("whole months are kept", snap("2026-02-01T00:00+01:00", "2026-04-01T00:00+02:00", newYear, month), ["2026-01-31T23:00", "2026-03-31T22:00"]);
+        eq("years away from the first event shown", snap("2036-02-10T12:00+01:00", "2036-02-20T12:00+01:00", newYear, month), ["2036-01-31T23:00", "2036-02-29T23:00"]);
+        eq("before the first event shown", snap("2025-11-30T12:00+01:00", "2025-11-30T13:00+01:00", newYear, month), ["2025-10-31T23:00", "2025-11-30T23:00"]);
+        eq("without data, the chart may start halfway a month", snap("2026-02-10T12:00+01:00", "2026-02-20T12:00+01:00", "2026-01-15T06:00+01:00", month), ["2026-01-31T23:00", "2026-02-28T23:00"]);
+        eq("a quarter", snap("2026-05-10T12:00+02:00", "2026-05-11T12:00+02:00", "2026-02-15T00:00+01:00", quarter), ["2026-03-31T22:00", "2026-06-30T22:00"]);
+        eq("a year", snap("2027-05-10T12:00+02:00", "2027-05-11T12:00+02:00", "2026-02-15T00:00+01:00", year), ["2026-12-31T23:00", "2027-12-31T23:00"]);
+        eq("the day the clocks go forward", snap("2026-03-29T12:00+02:00", "2026-03-29T13:00+02:00", newYear, day), ["2026-03-28T23:00", "2026-03-29T22:00"]);
+        eq("weeks count from the first event shown", snap("2026-04-01T12:00+02:00", "2026-04-01T13:00+02:00", "2026-03-23T00:00+01:00", week), ["2026-03-29T22:00", "2026-04-05T22:00"]);
+        """,
+        timezone="America/New_York",
+    )

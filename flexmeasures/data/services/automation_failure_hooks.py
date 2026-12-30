@@ -162,6 +162,7 @@ def notify_critical_automation_failure(run: AutomationRun, stage: str) -> bool:
     """Hand a failed run to the critical-failure hooks, once.
 
     Does nothing unless the automation is flagged critical.
+    Nor for a direct run of a job (see `direct_run_of_automation_job`), whose outcome is shown to whoever performs it.
     A run notifies once, however many of its jobs fail and however often its dispatch is retried,
     which is recorded on the run itself, so that a second dispatcher or worker does not page again.
 
@@ -173,6 +174,10 @@ def notify_critical_automation_failure(run: AutomationRun, stage: str) -> bool:
     try:
         automation = run.automation
         if automation is None or not automation.critical:
+            return False
+        from flexmeasures.data.services.automations import is_direct_run
+
+        if is_direct_run(run):
             return False
         if run.critical_failure_notified_at is not None:
             return False

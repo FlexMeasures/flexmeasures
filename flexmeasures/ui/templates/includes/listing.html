@@ -1,0 +1,36 @@
+{#- The parts the listings of organisations, assets and users share, so they look and behave alike.
+    The table itself is filled by initListingTable in static/js/listing-table.js. -#}
+
+{#- The page title, the number of records below it, and the page's main action on the right. -#}
+{#- With action_modal, the action opens that modal rather than following action_url. -#}
+{#- A listing that is a section of a larger page, such as an organisation's users, takes heading_level=3. -#}
+{% macro listing_header(title, count_id, action_url=None, action_label=None, action_modal=None, heading_level=2) %}
+<div class="fm-listing-header">
+  <div>
+    <h{{ heading_level }} class="fm-listing-title">{{ title }}</h{{ heading_level }}>
+    <div class="fm-listing-count" id="{{ count_id }}" aria-live="polite">&nbsp;</div>
+  </div>
+  {% if action_url %}
+  <a class="fm-listing-action" href="{{ action_url }}"{% if action_modal %} role="button" data-bs-toggle="modal" data-bs-target="{{ action_modal }}"{% endif %}>
+    <i class="fa fa-plus" aria-hidden="true"></i>
+    <span>{{ action_label }}</span>
+  </a>
+  {% endif %}
+</div>
+{% endmacro %}
+
+{#- A search box, which initListingTable connects to the table. -#}
+{% macro listing_search(search_id, placeholder) %}
+<div class="fm-listing-search">
+  <i class="fa fa-search" aria-hidden="true"></i>
+  <input type="search" id="{{ search_id }}" class="form-control" placeholder="{{ placeholder }}" aria-label="{{ placeholder }}" autocomplete="off" />
+</div>
+{% endmacro %}
+
+{#- A switch for a filter that is on or off. -#}
+{% macro listing_switch(switch_id, name, label, checked=False) %}
+<div class="form-check form-switch fm-listing-switch">
+  <input class="form-check-input" type="checkbox" role="switch" id="{{ switch_id }}" name="{{ name }}"{% if checked %} checked{% endif %} />
+  <label class="form-check-label" for="{{ switch_id }}">{{ label }}</label>
+</div>
+{% endmacro %}

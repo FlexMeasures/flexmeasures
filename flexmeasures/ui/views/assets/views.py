@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 import json
 from sqlalchemy import select
 from flask import redirect, url_for, current_app, request, session
@@ -11,7 +12,7 @@ from pytz import all_timezones
 
 from flexmeasures.data import db
 from flexmeasures.data.automations import get_automation_types
-from flexmeasures.data.services.automations import user_may_change_monitoring
+from flexmeasures.data.services.automations import user_administers_automations
 from flexmeasures.auth.policy import check_access
 from flexmeasures.auth.error_handling import unauthorized_handler
 from flexmeasures.data.schemas import StartEndTimeSchema
@@ -27,9 +28,9 @@ from flexmeasures.data.models.generic_assets import (
     get_bounding_box_of_assets,
 )
 from flexmeasures.data.schemas.generic_assets import GenericAssetSchema as AssetSchema
-from flexmeasures.ui.utils.view_utils import ICON_MAPPING
+from flexmeasures.ui.utils.view_utils import asset_type_icons
 from flexmeasures.data.models.user import Account
-from flexmeasures.utils.time_utils import duration_isoformat
+from flexmeasures.utils.time_utils import duration_isoformat, get_timezone
 from flexmeasures.utils.secrets_utils import get_secret_overview
 from flexmeasures.ui.utils.view_utils import render_flexmeasures_template
 from flexmeasures.ui.views.assets.forms import NewAssetForm, AssetForm
@@ -38,11 +39,13 @@ from flexmeasures.ui.views import (
     ATTRIBUTES_FIELD_DESCRIPTION,
 )
 from flexmeasures.ui.utils.auth_utils import (
+    user_can_access,
     user_can_create_assets,
     user_can_create_children,
     user_can_delete,
     user_can_update,
 )
+from flexmeasures.ui.views.connectors import render_asset_connectors
 from flexmeasures.ui.views.assets.utils import (
     get_asset_by_id_or_raise_notfound,
     get_inherited_flex_context,
@@ -53,12 +56,14 @@ from flexmeasures.ui.views.assets.utils import (
 )
 from flexmeasures.ui.utils.breadcrumb_utils import (
     ANOTHER_ORGANISATION,
+    get_breadcrumb_info,
     viewer_may_read,
 )
 from flexmeasures.data.services.sensors import (
     get_asset_sensors_metadata,
 )
 from flexmeasures.ui.utils.view_utils import available_units
+from flexmeasures.data.models.charts.chart_types import ASSET_CHART_TYPES
 
 """
 Asset crud view.
@@ -81,7 +86,7 @@ def _account_and_parent_for_new_asset(
             return None, None, ("The account_id needs to be a number.", 422)
         account = db.session.get(Account, int(account_id))
         if account is None:
-            return None, None, ("Account not found.", 404)
+            return None, None, ("Organisation not found.", 404)
     if parent_asset_id:
         if not str(parent_asset_id).isdigit():
             return None, None, ("The parent_asset_id needs to be a number.", 422)
@@ -96,6 +101,31 @@ def _account_and_parent_for_new_asset(
             # A parent in another account than the given one is fine, if the user may place assets there
             check_parent_asset_access(parent_asset, account.id)
     return account, parent_asset, None
+
+
+def _breadcrumb_for_new_asset(
+    account: Account | None, parent_asset: GenericAsset | None
+) -> dict | None:
+    """Say where a new asset will belong: under its parent asset, or else its account, if either is known already."""
+    entity = parent_asset or account
+    return get_breadcrumb_info(entity) if entity is not None else None
+
+
+def child_asset_row(asset: GenericAsset) -> dict:
+    """An asset as the asset listings get it from the API, with the fields they show."""
+    return {
+        "id": asset.id,
+        "name": asset.name,
+        "generic_asset_type": {"name": asset.generic_asset_type.name},
+        "owner": (
+            {"id": asset.owner.id, "name": asset.owner.name}
+            if asset.owner is not None
+            else None
+        ),
+        "latitude": asset.latitude,
+        "longitude": asset.longitude,
+        "sensors": [sensor.id for sensor in asset.sensors],
+    }
 
 
 class AssetCrudUI(FlaskView):
@@ -117,7 +147,7 @@ class AssetCrudUI(FlaskView):
 
         return render_flexmeasures_template(
             "assets/assets.html",
-            asset_icon_map=ICON_MAPPING,
+            asset_type_icons=asset_type_icons(),
             message=msg,
             account=None,
             user_can_create_assets=user_can_create_assets(),
@@ -132,17 +162,18 @@ class AssetCrudUI(FlaskView):
         )
         if account is None:
             assets = []
-            msg = f"Account {account_id} unknown."
+            msg = f"Organisation {account_id} unknown."
         else:
             check_access(account, "read")
             assets = account.generic_assets
         return render_flexmeasures_template(
             "assets/assets.html",
-            asset_icon_map=ICON_MAPPING,
+            asset_type_icons=asset_type_icons(),
             account=account,
             assets=assets,
             msg=msg,
             user_can_create_assets=user_can_create_assets(),
+            breadcrumb_info=get_breadcrumb_info(account) if account else None,
         )
 
     @login_required
@@ -197,6 +228,7 @@ class AssetCrudUI(FlaskView):
                 parent_asset_id=parent_asset_id,
                 account=account,
                 asset_types=asset_types,
+                breadcrumb_info=_breadcrumb_for_new_asset(account, parent_asset),
             )
 
         # otherwise, redirect to the default asset view
@@ -240,6 +272,7 @@ class AssetCrudUI(FlaskView):
             current_asset_sensors=current_asset_sensors,
             site_asset=site_asset,
             user_can_create_children=user_can_create_children(asset),
+            user_can_trigger_schedules=user_can_access(asset, "trigger-schedules"),
             mapboxAccessToken=current_app.config.get("MAPBOX_ACCESS_TOKEN", ""),
             current_page="Context",
             available_units=available_units(),
@@ -256,6 +289,13 @@ class AssetCrudUI(FlaskView):
             "sensors/sensor_new.html",
             asset=asset,
             available_units=available_units(),
+            available_timezones=all_timezones,
+            # Go by what the asset uses already, or else by the timezone of the user
+            default_timezone=(
+                asset.timezone
+                if asset.has_attribute("timezone") or asset.sensors
+                else str(get_timezone(of_user=True))
+            ),
         )
 
     @login_required
@@ -273,6 +313,14 @@ class AssetCrudUI(FlaskView):
             sensors=status_data,
             current_page="Status",
         )
+
+    @login_required
+    @route("/<id>/connectors")
+    def connectors(self, id: str):
+        """GET from /assets/<id>/connectors to show the connectors which pair the devices of the asset."""
+        asset = get_asset_by_id_or_raise_notfound(id)
+        check_access(asset, "read")
+        return render_asset_connectors(asset)
 
     @login_required
     @route("/<id>/automations")
@@ -299,28 +347,48 @@ class AssetCrudUI(FlaskView):
             if session.get("automations_page_include_child_assets", True)
             else [asset]
         )
-        automation_types_shown_at_first = set(always_shown_automation_types) | {
+        # Each tab also says how many automations it lists, counted here for the first listing, as the monitoring filter starts at showing all of them.
+        automation_counts_at_first = Counter(
             automation.type
             for asset_in_scope in assets_in_scope
             for automation in asset_in_scope.automations
+        )
+        automation_types_shown_at_first = set(always_shown_automation_types) | set(
+            automation_counts_at_first
+        )
+
+        automation_types = {
+            type_id: handler.display_name
+            for type_id, handler in registered_types.items()
+        } | {
+            automation.type: f"{automation.type} (plugin unavailable)"
+            for asset_it_can_list in assets_it_can_list
+            for automation in asset_it_can_list.automations
+            if automation.type not in registered_types
         }
+        # The page opens on the first tab with automations in it, rather than on an empty one next to it.
+        # An asset without any opens on the first built-in tab, as a plugin type's tab is hidden while it lists nothing,
+        # and after that the tab stays where the user puts it.
+        automation_type_open_at_first = next(
+            (
+                type_id
+                for type_id in automation_types
+                if automation_counts_at_first[type_id] > 0
+            ),
+            next(
+                iter(always_shown_automation_types), next(iter(automation_types), None)
+            ),
+        )
 
         return render_flexmeasures_template(
             "assets/asset_automations.html",
             asset=asset,
             available_timezones=all_timezones,
-            automation_types={
-                type_id: handler.display_name
-                for type_id, handler in registered_types.items()
-            }
-            | {
-                automation.type: f"{automation.type} (plugin unavailable)"
-                for asset_it_can_list in assets_it_can_list
-                for automation in asset_it_can_list.automations
-                if automation.type not in registered_types
-            },
+            automation_types=automation_types,
             always_shown_automation_types=always_shown_automation_types,
             automation_types_shown_at_first=automation_types_shown_at_first,
+            automation_counts_at_first=automation_counts_at_first,
+            automation_type_open_at_first=automation_type_open_at_first,
             # Only an installed plugin type can be created, so a type whose plugin is gone gets a tab but no place in the creation form.
             # Its data sources are recorded under the generator's base, which is what narrows the form's source picker to sources of this type.
             plugin_automation_types=[
@@ -344,7 +412,10 @@ class AssetCrudUI(FlaskView):
             # Managing an automation is gated like running one, so both follow create-children.
             user_can_manage_automations=user_can_create_children(asset),
             user_can_create_children=user_can_create_children(asset),
-            user_can_change_monitoring=user_may_change_monitoring(current_user, asset),
+            user_can_change_monitoring=user_administers_automations(
+                current_user, asset
+            ),
+            user_can_assign_run_user=user_administers_automations(current_user, asset),
             current_page="Automations",
         )
 
@@ -396,6 +467,14 @@ class AssetCrudUI(FlaskView):
             if asset is None:
                 # Display the errors
                 bounding_box = get_bounding_box_of_assets(user=current_user)
+                parent_asset_id = str(asset_form.parent_asset_id.data or "")
+                parent_asset = (
+                    db.session.get(GenericAsset, int(parent_asset_id))
+                    if parent_asset_id.isdigit()
+                    else None
+                )
+                if parent_asset is not None and not viewer_may_read(parent_asset):
+                    parent_asset = None
                 return render_flexmeasures_template(
                     "assets/asset_new.html",
                     asset_form=asset_form,
@@ -403,6 +482,7 @@ class AssetCrudUI(FlaskView):
                     parent_asset_id=asset_form.parent_asset_id.data or "",
                     bounding_box=bounding_box,
                     mapboxAccessToken=current_app.config.get("MAPBOX_ACCESS_TOKEN", ""),
+                    breadcrumb_info=_breadcrumb_for_new_asset(account, parent_asset),
                 )
 
         else:
@@ -472,6 +552,11 @@ class AssetCrudUI(FlaskView):
             has_kpis=has_kpis,
             asset_kpis=asset_kpis,
             available_units=available_units(),
+            chart_types=[
+                chart_type
+                for chart_type in ASSET_CHART_TYPES.values()
+                if chart_type.applies_to(asset)
+            ],
             current_page="Graphs",
         )
 
@@ -557,6 +642,16 @@ class AssetCrudUI(FlaskView):
             parent_is_readable
             and "power-capacity" in (asset.parent_asset.flex_model or {})
         )
+        # No need to suggest joining the parent's group to an asset that has joined it already.
+        # (An asset may belong to several groups, in which case the field holds a list.)
+        own_groups = (asset.flex_model or {}).get("group")
+        if not isinstance(own_groups, list):
+            own_groups = [own_groups]
+        joined_parent_group = parent_asset_id is not None and any(
+            isinstance(own_group, dict)
+            and str(own_group.get("asset")) == str(parent_asset_id)
+            for own_group in own_groups
+        )
         own_has_power_capacity = "power-capacity" in (asset.flex_model or {})
         has_child_assets = bool(asset.child_assets)
 
@@ -587,6 +682,8 @@ class AssetCrudUI(FlaskView):
         return render_flexmeasures_template(
             "assets/asset_properties.html",
             asset=asset,
+            child_asset_rows=[child_asset_row(child) for child in asset.child_assets],
+            asset_type_icons=asset_type_icons(),
             account_assets=account_assets,
             other_organisation_parent=other_organisation_parent,
             site_asset=site_asset,
@@ -618,6 +715,7 @@ class AssetCrudUI(FlaskView):
             parent_asset_id=parent_asset_id,
             parent_asset_name=parent_asset_name,
             parent_has_power_capacity=parent_has_power_capacity,
+            joined_parent_group=joined_parent_group,
             own_has_power_capacity=own_has_power_capacity,
             has_child_assets=has_child_assets,
         )

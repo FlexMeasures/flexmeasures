@@ -17,6 +17,7 @@ from flexmeasures.data.models.annotations import (
 from flexmeasures.data.schemas.scheduling import DBFlexContextSchema
 from flexmeasures.data.schemas.scheduling.storage import DBStorageFlexModelSchema
 from flexmeasures.data.schemas.generic_assets import SensorsToShowSchema
+from flexmeasures.data.services.attribute_namespaces import attribute_namespace_changes
 from flexmeasures.data.services.group_membership_audit import (
     note_deletion as note_group_membership_deletion,
 )
@@ -694,6 +695,10 @@ def format_json_field_change(field_name: str, old_value, new_value) -> str:
     'Updated sensors_to_show:\\n1. Changed graph 1 (Power): added plot 2: {"sensor": 2}\\n2. Added graph 2: "Price" (sensors [3])'
     """
     try:
+        if field_name == "sensors_to_show" and new_value is None:
+            return f"Updated {field_name}: not set, so graphs are suggested"
+        if field_name == "sensors_to_show" and new_value == []:
+            return f"Updated {field_name}: no graphs"
         if field_name == "sensors_to_show":
             detail = _describe_sensors_to_show_changes(old_value, new_value)
         elif isinstance(old_value, dict) and isinstance(new_value, dict):
@@ -818,6 +823,13 @@ def _validate_updated_parent_account(db_asset: GenericAsset, asset_data: dict):
     )
 
 
+def _validate_sensors_to_show(sensors_to_show: list | None) -> None:
+    """Validate a new sensors_to_show, where None (not set, so graphs are suggested) needs no validation."""
+    if sensors_to_show is not None:
+        # we use `deserialize here because the `SensorsToShowSchema` is a "fields.Field" object rather than a "Schema" object
+        SensorsToShowSchema().deserialize(sensors_to_show)
+
+
 def patch_asset(db_asset: GenericAsset, asset_data: dict) -> GenericAsset:
     """
     Patch an asset.
@@ -827,6 +839,7 @@ def patch_asset(db_asset: GenericAsset, asset_data: dict) -> GenericAsset:
     Creates an audit log.
     """
     audit_log_data = list()
+    attribute_changes = list()
     _validate_updated_kpi_sensors(db_asset, asset_data)
     _validate_updated_parent_account(db_asset, asset_data)
 
@@ -841,12 +854,8 @@ def patch_asset(db_asset: GenericAsset, asset_data: dict) -> GenericAsset:
         if getattr(db_asset, k) == v:
             continue
         if k == "attributes":
-            current_attributes = getattr(db_asset, k)
-            for attr_key, attr_value in v.items():
-                if current_attributes.get(attr_key) != attr_value:
-                    audit_log_data.append(
-                        f"Updated Attr: {attr_key}, From: {current_attributes.get(attr_key)}, To: {attr_value}"
-                    )
+            # One entry per namespace (top-level key) added, changed or removed
+            attribute_changes = attribute_namespace_changes(getattr(db_asset, k), v)
             continue
         if k in schema_map:
             # Validate the JSON field against the given schema
@@ -854,8 +863,7 @@ def patch_asset(db_asset: GenericAsset, asset_data: dict) -> GenericAsset:
                 schema_map[k]().load(v)
                 _validate_updated_flex_config_sensors(getattr(db_asset, k), v)
             else:
-                # we use `deserialize here because the `SensorsToShowSchema` is a "fields.Field" object rather than a "Schema" object
-                schema_map[k]().deserialize(v)
+                _validate_sensors_to_show(v)
 
         if k.lower() in {"sensors_to_show", "flex_context", "flex_model"}:
             audit_log_data.append(format_json_field_change(k, getattr(db_asset, k), v))
@@ -868,6 +876,8 @@ def patch_asset(db_asset: GenericAsset, asset_data: dict) -> GenericAsset:
 
     # Iterate over each field or attribute updates and create a separate audit log entry for each.
     for event in audit_log_data:
+        AssetAuditLog.add_record(db_asset, event)
+    for event in attribute_changes:
         AssetAuditLog.add_record(db_asset, event)
 
     for k, v in asset_data.items():

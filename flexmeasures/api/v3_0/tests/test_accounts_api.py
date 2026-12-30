@@ -86,6 +86,32 @@ def test_get_accounts(
         assert accounts[0]["name"] == expected_name_of_first_account
 
 
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+@pytest.mark.parametrize(
+    "sort_by, count_field", [("assets", "asset_count"), ("users", "user_count")]
+)
+@pytest.mark.parametrize("sort_dir", ["asc", "desc"])
+def test_get_accounts_sorted_by_counts(
+    client, setup_api_test_data, requesting_user, sort_by, count_field, sort_dir
+):
+    """Sorting accounts by their number of assets or users follows that number alone, with the account ID breaking ties."""
+    response = client.get(
+        url_for("AccountAPI:index"),
+        query_string={
+            "page": 1,
+            "per-page": 100,
+            "sort-by": sort_by,
+            "sort-dir": sort_dir,
+        },
+    )
+    assert response.status_code == 200, response.json
+    accounts = response.json["data"]
+    assert len({a[count_field] for a in accounts}) > 1, "the test needs varying counts"
+    keys = [(a[count_field], a["id"]) for a in accounts]
+    expected = sorted(keys, key=lambda k: (-k[0] if sort_dir == "desc" else k[0], k[1]))
+    assert keys == expected
+
+
 @pytest.mark.parametrize(
     "requesting_user, role, expected_names",
     [
@@ -295,15 +321,16 @@ def test_consultant_cannot_update_account_consultant(
     ["test_consultant@seita.nl"],
     indirect=["requesting_user"],
 )
+@pytest.mark.parametrize("key", ["consultancy-account-id", "consultancy_account_id"])
 def test_consultant_can_set_own_account_as_consultancy_account(
-    client, setup_api_test_data, requesting_user
+    client, setup_api_test_data, requesting_user, key
 ):
-    """consultancy_account_id PATCH validation is handled by AccountPatchSchema."""
+    """consultancy-account-id PATCH validation is handled by AccountPatchSchema (the snake_case key remains accepted)."""
     client_account = requesting_user.account.consultancy_client_accounts[0]
 
     response = client.patch(
         url_for("AccountAPI:patch", id=client_account.id),
-        json={"consultancy_account_id": requesting_user.account.id},
+        json={key: requesting_user.account.id},
     )
 
     assert response.status_code == 200
@@ -636,7 +663,7 @@ def test_patch_account_roles_invalid_role_id(
             "test_consultant@seita.nl",
             "other",
             403,
-            "You can only set consultancy_account_id to your own account",
+            "You can only set consultancy-account-id to your own account",
         ),
         # Consultant setting non-existent account ID - validation error
         ("test_consultant@seita.nl", 999999, 422, "No account found with id 999999"),
@@ -732,3 +759,18 @@ def test_patch_account_needs_account_admin(
     else:
         assert account.name == original_name
         assert account.attributes == original_attributes
+
+
+@pytest.mark.parametrize("attributes", [[1, 2], 5, "[1, 2]", '"text"'])
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_account_attributes_must_be_a_json_object(
+    client, setup_api_test_data, requesting_user, attributes
+):
+    """Attributes that are not a JSON object are refused with a 422 that says so, rather than a 500."""
+    response = client.patch(
+        url_for("AccountAPI:patch", id=requesting_user.account_id),
+        json={"attributes": attributes},
+    )
+    print(f"Response: {response.json}")
+    assert response.status_code == 422
+    assert "Must be a JSON object" in response.json["message"]["json"]["attributes"][0]

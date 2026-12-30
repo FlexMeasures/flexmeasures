@@ -19,71 +19,40 @@
 
             <div id="mapid"></div>
             {% if num_assets_without_location > 0 %}
-            <div>
-                Assets with no location: {{ num_assets_without_location }}
+            <div class="text-muted">
+                Assets with no location: <span id="numAssetsWithoutLocation">{{ num_assets_without_location }}</span>
             </div>
             {% endif %}
 
-            <table class="table" style="font-size: 100%;">
-                <thead>
-                    <tr>
-                        <th></th>
-                        {% for asset_group_name in asset_groups if (asset_groups[asset_group_name].count > 0 or group_by_accounts) %}
-                        {# On demo, show all non-empty groups, otherwise show all groups that are non-empty for the current user #}
-                        <th {% if asset_groups[asset_group_name].hover_label %}
-                            title="{{ asset_groups[asset_group_name].hover_label | capitalize }}" {% endif %}
-                            class="text-center{% if asset_group_name in aggregate_type_groups %} agg-group{% endif %}">
-                                {{ asset_group_name | capitalize }}
-                        </th>
-                        {% endfor %}
-                    </tr>
-                </thead>
-                <tbody>
-                    {% if not group_by_accounts %}
-                    <!-- Asset type icons -->
-                    <tr>
-                        <td></td>
-                        {% for asset_group_name in asset_groups if asset_groups[asset_group_name].count > 0 %}
-                        <td class="text-center{% if asset_group_name in aggregate_type_groups %} agg-group{% endif %}">
-                            <div style="min-height: 20px; padding:15px;">
-                                <i class="{{ asset_group_name | asset_icon }} center-icon"></i>
-                            </div>
-                        </td>
-                        {% endfor %}
-                    </tr>
+            <div class="fm-asset-counts-header">
+                <span>{% if user_has_admin_reader_rights %}{{ FLEXMEASURES_PLATFORM_NAME }} total{% else %}My accessible assets{% endif %}</span>
+                {% if groupings | length > 1 %}
+                <div class="btn-group btn-group-sm" role="group" aria-label="Group assets by">
+                    {% for grouping in groupings %}
+                    {# The links also work by themselves, but below we switch without loading the page again. #}
+                    <a class="btn{% if grouping == selected_grouping %} active{% endif %}" data-grouping-choice="{{ grouping }}"
+                        aria-current="{{ (grouping == selected_grouping) | tojson }}"
+                        href="{{ url_for('flexmeasures_ui.dashboard_view', group_by_accounts=1 if grouping == 'organisation' else none) }}">By {{ grouping }}</a>
+                    {% endfor %}
+                </div>
+                {% endif %}
+            </div>
+            {% for grouping, asset_groups in groupings.items() %}
+            <ul class="fm-asset-counts{% if grouping != selected_grouping %} d-none{% endif %}" data-grouping="{{ grouping }}">
+                {% for asset_group in asset_groups %}
+                <li data-group-index="{{ loop.index0 }}" {% if asset_group.hover_label %}title="{{ asset_group.hover_label | capitalize }}"{% endif %}
+                    {% if grouping == "type" and asset_group.name in aggregate_type_groups %}class="agg-group"{% endif %}>
+                    {% if grouping == "type" %}<i class="{{ asset_group.name | asset_icon }}" aria-hidden="true"></i>{% endif %}
+                    <span class="fm-count">{{ asset_group.count }}</span>
+                    {% if asset_group.name in account_ids and grouping == "organisation" %}
+                    <a class="fm-label stretched-link" href="{{ url_for('AccountCrudUI:get', account_id=account_ids[asset_group.name]) }}">{{ asset_group.name }}</a>
+                    {% else %}
+                    <span class="fm-label">{% if grouping == "type" %}{{ asset_group.name | capitalize }}{% else %}{{ asset_group.name }}{% endif %}</span>
                     {% endif %}
-                    <tr>
-                        <td>
-                            {% if user_has_admin_reader_rights %}
-                                {{ FLEXMEASURES_PLATFORM_NAME }} total:
-                            {% else %}
-                                My accessible assets:
-                            {% endif %}
-                        </td>
-
-                        {% for asset_group_name in asset_groups if asset_groups[asset_group_name].count > 0 or group_by_accounts %}
-                        <td class="text-center{% if asset_group_name in aggregate_type_groups %} agg-group{% endif %}">
-                            {{ asset_groups[asset_group_name].count }}</td>
-                        {% endfor %}
-                    </tr>
-                </tbody>
-            </table>
-            {% if user_has_admin_reader_rights or user_is_consultant %}
-            <div class="row">
-                <form class="col-sm-12 text-right form-inline" role="form" target="" method="get" id="dashboard-grouping-options">
-                    Group by account:
-                    <label class="switch">
-                        <input name="group_by_accounts" {% if group_by_accounts %} checked{% endif %} type="checkbox" data-toggle="toggle">
-                        <span class="slider"></span>
-                    </label>
-                </form>
-            </div>
-            <script type="text/javascript">
-                $(document).on('change', '#dashboard-grouping-options input[name="group_by_accounts"]', function () {
-                    $(this).closest('form').submit();
-                })
-            </script>
-            {% endif %}
+                </li>
+                {% endfor %}
+            </ul>
+            {% endfor %}
         </div>
     </div>
 </div>
@@ -119,27 +88,22 @@
     */
     {% endfor %}
 
-    // create markers, keep them in separate lists (by asset type) to be put into layers
+    // create one marker per asset, which the groups below refer to by asset ID
+    const markersByAssetId = new Map();
 
-    {% for asset_group_name in asset_groups %}
-        var {{ asset_groups[asset_group_name].parameterized_name }}_markers = [];
-    
-    {% for asset in asset_groups[asset_group_name].assets if asset.location %}
-
-                if (typeof marker_for_{{ (asset.id) }} == 'undefined') {
-        var marker_for_{{ (asset.id)
-    }} = L
+    {% for asset in assets if asset.location %}
+    markersByAssetId.set({{ asset.id }}, L
         .marker(
             [{{ asset.location[0] }}, {{ asset.location[1] }}],
             { icon: {{ asset.generic_asset_type.name | parameterize | pluralize }}_icon, id: {{ asset.id }}, parentId: {% if asset.parent_asset_id is none %}null{% else %}{{ asset.parent_asset_id }}{% endif %} }
-    )
+        )
         .bindPopup(`
             <div class="leaflet-marker-popup">
                 <div class="row">
                     <div class="col-sm-9">
                         {# Names go into this JS template literal as JSON strings of their HTML-escaped text, so neither ${...} nor backticks nor markup in a name can run. #}
                         <h4>${ {{ asset.name | e | tojson }} } </h4>
-                        {% if user_has_admin_reader_rights %} <small>Account: ${ {{ asset.owner.name | e | tojson }} } </small> {% endif %}
+                        {% if user_has_admin_reader_rights and asset.owner %} <small>Organisation: ${ {{ asset.owner.name | e | tojson }} } </small> {% endif %}
                     </div>
                 </div>
                 <div class="row top-buffer">
@@ -173,16 +137,13 @@
                 next();
             });
         })
-        .bindTooltip({% if user_has_admin_reader_rights %}{{ (asset.name ~ " (" ~ asset.owner.name ~ ")") | e | tojson }}{% else %}{{ asset.name | e | tojson }}{% endif %},
+        .bindTooltip({% if user_has_admin_reader_rights and asset.owner %}{{ (asset.name ~ " (" ~ asset.owner.name ~ ")") | e | tojson }}{% else %}{{ asset.name | e | tojson }}{% endif %},
         {
             permanent: false,
             direction: 'right'
         })
         .on('click', clickPan)
-    // .openPopup();
-    {{ asset_groups[asset_group_name].parameterized_name }}_markers.push(marker_for_{{ (asset.id) }});
-                }
-    {% endfor %}
+    );
     {% endfor %}
 
     // Monkeypatch spiderfy
@@ -222,22 +183,46 @@
         });
     addTileLayer(assetMap, '{{ mapboxAccessToken }}');
     var mcgLayerSupportGroup = L.markerClusterGroup.layerSupport({
-        spiderfyShapePositionsWithMarkers: computeCenteredTreeLayout
+        spiderfyShapePositionsWithMarkers: computeCenteredTreeLayout,
+        // The defaults of the plugin, plus a class to style the lines by theme
+        spiderLegPolylineOptions: { weight: 1.5, color: '#222', opacity: 0.5, className: 'fm-tree-line' }
     });
 
-    var control = L.control.layers(null, null, { collapsed: true });
-
-    // add a layer for each asset type
-    {% for asset_group_name in asset_groups %}
-    {% if asset_groups[asset_group_name].count > 0 %}
-    var {{ asset_groups[asset_group_name].parameterized_name }}_layer = new L.LayerGroup({{ asset_groups[asset_group_name].parameterized_name }}_markers);
-    mcgLayerSupportGroup.checkIn({{ asset_groups[asset_group_name].parameterized_name }}_layer);
-    control.addOverlay({{ asset_groups[asset_group_name].parameterized_name }}_layer, {{ asset_group_name | capitalize | e | tojson }})  {# Leaflet sets the label as HTML: escape it, then encode it for JS #}
-    {{ asset_groups[asset_group_name].parameterized_name }}_layer.addTo(assetMap);
-    {% endif %}
-    {% endfor %}
     mcgLayerSupportGroup.addTo(assetMap);
-    control.addTo(assetMap);
+
+    // the groups the user can pick on the map, for each grouping
+    const assetGroupings = {
+        {% for grouping, asset_groups in groupings.items() %}
+        {{ grouping | tojson }}: [
+            {% for asset_group in asset_groups %}
+            {# Leaflet sets the label as HTML: escape it, then encode it for JS #}
+            { label: {{ (asset_group.name | capitalize if grouping == "type" else asset_group.name) | e | tojson }}, assetIds: {{ asset_group.assets | map(attribute="id") | list | tojson }} },
+            {% endfor %}
+        ],
+        {% endfor %}
+    };
+    const showGrouping = grouping => showAssetGroups(assetMap, mcgLayerSupportGroup, markersByAssetId, assetGroupings[grouping], assetIds => {
+        // Count only the assets in the groups shown (the page has no such line if every asset has a location)
+        const count = document.getElementById('numAssetsWithoutLocation');
+        if (count) count.textContent = [...assetIds].filter(id => !markersByAssetId.has(id)).length;
+    });
+    let assetGroupsControl = showGrouping({{ selected_grouping | tojson }});
+
+    previewAssetGroupsOnHover(document.querySelectorAll('[data-group-index]'), i => assetGroupsControl.preview(i));
+
+    document.querySelectorAll('[data-grouping-choice]').forEach(link => link.addEventListener('click', event => {
+        if (event.ctrlKey || event.metaKey || event.shiftKey) return;  // leave opening a new tab or window to the browser
+        event.preventDefault();
+        const grouping = link.dataset.groupingChoice;
+        document.querySelectorAll('[data-grouping-choice]').forEach(other => {
+            other.classList.toggle('active', other === link);
+            other.setAttribute('aria-current', other === link);
+        });
+        document.querySelectorAll('[data-grouping]').forEach(list => list.classList.toggle('d-none', list.dataset.grouping !== grouping));
+        assetGroupsControl.remove();
+        assetGroupsControl = showGrouping(grouping);
+        history.replaceState(history.state, '', link.href);  // so that a reload or a shared link keeps the grouping
+    }));
 
     // compute bounds, center and zoom for covering pre-existing asset portfolio
     bounds = L.latLngBounds({{ bounding_box | tojson }});

@@ -55,6 +55,18 @@ However, in practice (for now), we default to storage scheduling for everything 
 You can add default types (and other useful things like data sources and user roles) by running ``flexmeasures add initial-structure``.
 You can add your own types, which is useful for plugin logic (an example is the ``"weather station"`` type for a plugin that reads in weather forecasts). The CLI command for this is ``flexmeasures add asset-type``.
 
+About attributes and their namespaces
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Assets and sensors have attributes: a JSON object for details and settings that have no field of their own.
+A top-level key of the attributes can act as a namespace, grouping the details of one connector or plugin (for example, ``s2`` for an S2 connector).
+Through the API, a client can read and update one namespace alone, with the ``namespace`` parameter of ``GET`` and ``PATCH`` on ``/api/v3_0/assets/<id>`` and ``/api/v3_0/sensors/<id>`` (e.g. ``?namespace=s2``).
+Its ETag then covers only that namespace, so clients that each keep to their own namespace do not get in each other's way.
+
+Every change to the attributes is recorded in the asset's audit log, per namespace (e.g. ``attributes.s2``), with its old and new value (an entry of over 500 characters is shortened in the middle).
+So attributes are meant for fairly steady details and settings.
+Values that change often (such as a state of charge or a status that changes many times a day) belong in sensors, as time series data.
+
 Sensors
 ---------
 
@@ -65,6 +77,18 @@ You'd link two sensors to that asset and each sensor would have a unique **unit*
 
 You can also tell FlexMeasures in what **timezone** your data is expected to be set, and what the **resolution** should be.
 Then, FlexMeasures can try to convert incoming data to these specifications (e.g. if Fahrenheit readings come in, it converts them to Celsius).
+
+A resolution is an ISO 8601 duration, either in time or in calendar units:
+
+- ``PT15M``, ``PT1H`` or ``PT24H`` is a fixed amount of time.
+- ``P1D``, ``P7D``, ``P1M`` or ``P1Y`` follows the calendar in the timezone of the sensor. A day starts at local midnight and lasts 23 or 25 hours when the clock changes, and months differ in length, too.
+
+So use ``P1D`` for daily totals. Events of a sensor with a resolution of ``PT24H`` start an hour earlier or later on the local clock after a clock change.
+
+The timezone of the sensor also matters if it records per hour or per minute, for example:
+when its data is resampled to days, months or years, these start at midnight in the timezone of the sensor.
+So choose the timezone of the place or market that the data is about.
+Once a sensor that records per day, month or year has data, its timezone can no longer be changed, as that data belongs to days in the current timezone.
 
 A bit more intricate control is to describe when beliefs (see below) are known. You might get prices from a supplier, but the time you imported them is not the time they were known.
 A market might have a publication date you want to adhere to. More information `in the timely-beliefs documentation <https://github.com/SeitaBV/timely-beliefs/blob/main/timely_beliefs/docs/timing.md/#beliefs-in-economics>`_.

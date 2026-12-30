@@ -522,6 +522,8 @@ def test_pandas_reporter_calls_listed_methods_by_name(
     assert (values >= 0).all()
 
 
+# This test passes a method keyword on purpose, which pandas 3.1 deprecates for reindex_like
+@pytest.mark.filterwarnings("ignore:the 'method' keyword is deprecated")
 def test_pandas_reporter_costs_energy_at_a_coarser_price(app, db, setup_dummy_data):
     """A 2-hourly price, forward-filled with reindex_like onto hourly energy values, gives an hourly cost.
 

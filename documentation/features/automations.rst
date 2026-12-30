@@ -17,6 +17,10 @@ Creating an automation
 
 In the UI, the *New automation* button on the asset's *Automations* page opens a form for a new automation on that asset.
 It asks for the same things as the CLI below: a name, the type, the recurrence and its timezone, the task's parameters, and either an existing data source to reuse or the data generator and its configuration.
+The type starts as that of the tab in front, so the button on the *Reporting* tab starts a report.
+Closing the form keeps what was typed into it, and the button opens that draft again, until *Clear form* empties it or the automation is created.
+The draft also outlasts a reload or a visit to another page, for as long as the browser tab stays open, except for a picked data source.
+A report can also start from one of the :ref:`report_templates`, which leaves only its sensors and a few values to fill in.
 
 .. image:: https://github.com/FlexMeasures/screenshots/raw/main/screenshot_automation_new.png
     :align: center
@@ -63,6 +67,8 @@ Automations are active by default (use ``--inactive`` to create them in deactiva
 Use ``flexmeasures edit automation`` to rename, re-schedule (``--cron``), change the timezone, activate or deactivate an automation, and ``flexmeasures delete automation`` to remove one.
 These changes are recorded in the asset's audit log.
 
+.. _automation_edit:
+
 Editing what an automation computes
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -92,11 +98,16 @@ To have the automation run as you from then on, tick *Run as me* in the *Edit* f
 the sensors are then checked against your access only, and the switch is written to the asset's audit log.
 Use this to take over an automation whose runs are refused, for instance because that user's account was deactivated, or they no longer have access to one of its sensors.
 
+Admins, the account admins of the asset's organisation and its consultants can also hand the automation to someone else, for instance before a colleague leaves:
+pick that user under *Run as someone else* in the *Edit* form, which lists the users of the asset's organisation, or send their ID as ``run-as`` with the PATCH request.
+The change is refused when that user could not run the automation, as every run would then be refused, and it is written to the asset's audit log, naming both users.
+Other users who manage the automation can only take it over themselves.
+
 An automation set up through the CLI runs as nobody, as the CLI is trusted, so its runs check nobody's access.
 An edit of it through the API or the UI is checked against the editor's access only, and its runs stay unchecked, unless the editor takes it over.
 An edit through the CLI is not checked against anyone's access either,
-but it warns when the user the automation runs as could not run what it now computes, as every run would then be refused;
-``flexmeasures edit automation --run-as <user ID>`` then picks another user to run it as.
+but an edit of what the automation computes is refused when the user it runs as could not run it, as every run would then be refused, and other edits warn about this;
+``flexmeasures edit automation --run-as <user ID>`` picks another user to run it as, and is refused, too, when that user could not run it.
 
 Runs before and after such a change are kept apart by a new revision, while the cursor (see :ref:`automation_cursor`) stays where it was, as which runs are due has not changed.
 A run planned before the change, including one being retried and the jobs it already queued, still computes with the parameters and the data source it was planned with.
@@ -192,7 +203,7 @@ Refer to a sensor instead, which says where to look rather than what was true on
 
 Without offsets (see :ref:`automation_timing`), the start is calculated afresh from the server time on each run.
 It is floored to the fixed, positive ``resolution`` when given, or otherwise to the minute.
-The ``duration`` must be positive; ``resolution`` does not accept nominal durations such as a month.
+The ``duration`` must be positive; ``resolution`` does not accept durations in calendar units, such as ``P1D`` or a month, as not every one of these takes equally long (use ``PT24H`` for steps of 24 hours).
 As usual, the flex-context and flex-model can also (partly) live on the asset itself, in which case a minimal trigger message suffices.
 
 For example, this automation queues a scheduling job every hour, each time scheduling the next 12 hours:
@@ -346,6 +357,7 @@ Each run of the waiting automation then waits for the latest run of automation 7
 It queues its jobs as soon as that run has ended successfully, and is *skipped* if it failed, so that it never computes on input that was never produced.
 A skipped run says which upstream run it was skipped for, and anything waiting for a skipped run is skipped, too,
 unless a runner's catch-up bound skipped it (see below).
+A user who may not read that upstream automation, as it belongs to another organisation, is not told its name: to them, the run was skipped for an automation of another organisation.
 A job that gets killed cannot report how it ended, so the runner looks that up in Redis on each tick: its run counts as failed, rather than leaving what waits for it waiting forever.
 To have a run go ahead even when the run it waits for failed, also pass ``--allow-failure-of 7``.
 
@@ -450,6 +462,9 @@ Runs and retries
 ----------------
 
 Every scheduled run a runner picks up gets a record in the database, which outlives the jobs it creates (jobs in Redis expire).
+These records expire, too, though much later: once an hour, the runner deletes the runs that are older than their automation type's time-to-live (by default 14 days for types whose jobs go to the ingestion queue, such as those of plugins that import data, 90 days for the scheduling queue and 60 days for other types).
+It always keeps the latest run of each automation, and a failure that monitoring has not reported yet.
+See :ref:`automation_dblogs_ttl`.
 The runner claims the run before doing any work, and the database allows only one record per automation, scheduled time and revision, so two runners started in the same minute cannot both execute it.
 A claim comes with a lease: while one runner holds a live lease on a run, no other runner touches it, and once that lease expires the run is up for grabs again, which is how a runner that died mid-queueing hands its work over.
 
@@ -464,6 +479,7 @@ The same goes for the time up to which a forecast uses recorded data, so a resum
 A dispatch which fails is attempted again, each time after a longer wait, and stops being attempted after five attempts.
 A dispatch that keeps failing usually fails for a reason no retry fixes, such as a sensor that was deleted,
 and the run's record says what went wrong on each attempt.
+An automation can set both itself (see :ref:`automation_retry_settings`).
 
 A forecast run and a schedule run are both retried this way.
 Each names its jobs after the run it belongs to, rather than letting them take a fresh identity on every dispatch,
@@ -486,6 +502,59 @@ This is what an operator needs to tell a run which failed before queueing anythi
 Editing an automation's cron string, timezone, parameters or data generator config, or reactivating it, counts up its revision.
 Runs from before and after the change therefore stay distinct, even when they fall on the same scheduled UTC time.
 
+.. _automation_retry_settings:
+
+Retrying failed jobs
+^^^^^^^^^^^^^^^^^^^^
+
+A job can fail for a passing reason after it was queued, such as an API call that timed out, or a worker that restarted during a deploy.
+A forecast or schedule automation can retry such jobs, so that the work is not missing until its next run.
+For example, an automation that computes a schedule every hour, with ``max-job-retries`` set to 2 and ``job-retry-delay`` set to ``PT10M``,
+queues a failed scheduling job again at least 10 minutes after it failed, and once more at least 10 minutes after that, should it fail again.
+
+- Only the jobs that failed are queued again, under the job ID they had, and with the arguments they had.
+  So are the jobs that failed because they waited for one of them, such as the later devices and the wrap-up job of a sequential schedule,
+  but these are queued only once the job they wait for has succeeded.
+  Jobs that succeeded are not run again.
+- Retries stop once the automation's next run is due, as that run computes the same results anew,
+  and an older schedule must not overwrite a newer one.
+  They also stop when the automation is deactivated, or when a job fails more often than it may be retried.
+- While a failed job is still to be retried, its run counts as running, rather than failed.
+  So the run is neither reported by ``flexmeasures monitor automations`` nor handed to the critical-failure hooks,
+  and the runs that wait for it keep waiting, until its retries succeed, or run out.
+  Only a runner queues a retry, though, so a run whose retry has been due for longer than the monitor's ``--stuck-after-minutes`` is reported as stuck, as no runner came to queue it.
+  A run whose retries made up for every failure has succeeded, and each of its jobs records how often it was retried.
+- Runs on demand, and report and plugin runs, are not retried: their jobs take a fresh ID on each dispatch,
+  and running them twice may not be safe.
+
+The runner (``flexmeasures jobs run-automations``) queues the retries on its tick, and a job that succeeds queues the jobs that waited for it right away.
+Several runners may tick at once: each retry is claimed in the database first, so only one of them queues it.
+So a retry is queued on the first tick once its delay has passed: with the runner ticking every minute, a ``PT10M`` retry comes 10 to 11 minutes after the failure, never sooner.
+
+Each automation has four settings for this, in the API, in ``flexmeasures add automation`` and ``flexmeasures edit automation``, and on the Automations page, under *Retries*:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Setting
+     - Default
+     - Meaning
+   * - ``max-job-retries``
+     - 0
+     - How often a failed job is queued again (up to 10). The default does not retry failed jobs.
+   * - ``job-retry-delay``
+     - ``PT1M``
+     - How long a failed job waits before it is queued again, as an ISO 8601 duration of at most a day.
+   * - ``max-dispatch-attempts``
+     - 5
+     - How often a runner tries to queue the jobs of a run, the first try included (up to 20).
+   * - ``dispatch-retry-delay``
+     - growing
+     - How long to wait between two tries to queue a run's jobs. By default, the wait grows after each try: none after the first, then 1, 2, 4 minutes, and so on, up to an hour.
+
+A delay that is set is waited before every retry, so that ``PT10M`` retries at least 10 minutes apart.
+In ``flexmeasures edit automation``, pass ``default`` to put a setting back to its default.
+
 .. _monitoring_automations:
 
 Monitoring automation runs
@@ -497,31 +566,47 @@ As a host, you can have FlexMeasures email you a digest of the automation runs t
 
     0 * * * * flexmeasures monitor automations
 
-A run is reported when its execution failed, when it has been executing for longer than six hours, or when its dispatch failed and will not be attempted again.
+A run is reported when its execution failed, when it has been executing for longer than six hours, when its jobs were queued more than 30 minutes ago and no worker started any of them,
+or when its dispatch failed and will not be attempted again.
 A forecast run therefore counts once its five dispatch attempts are used up, and a run of any other type after its first failed attempt.
 The six hours are set by :ref:`monitor_automations_stuck_after`, and ``--stuck-after-minutes`` overrides that setting.
+The 30 minutes are set by :ref:`monitor_automations_not_started_after`, and ``--not-started-after-minutes`` overrides that setting.
+For such a run, the digest names the queues its jobs wait in, such as ``forecasting``, so that you know which workers to look at:
+most likely none is running, or none listens to that queue.
+
+The digest also lists, under "Runs not dispatched", each active automation with a run that has been due for more than 15 minutes, which no runner dispatched.
+That most likely means that ``flexmeasures jobs run-automations`` is not running, while it should run every minute, for instance from cron.
+The 15 minutes are set by :ref:`monitor_automations_not_dispatched_after`, and ``--not-dispatched-after-minutes`` overrides that setting.
+An automation is reported once per outage, rather than once per missed run: it is reported again only after a runner dispatched one of its runs (or skipped it, see ``--max-catchup``), and then missed another.
+Once the runner is back, it catches up as usual (see :ref:`automation_cursor`).
+These checks run where the monitor runs, so a host that is down altogether goes unnoticed by them.
 
 Each run is reported once, so if one monitoring run is missed, the next one still reports what failed in the meantime.
 Repeated failures of an automation are collapsed into one entry, saying how often it failed, when it first and last did, and with which error.
-No email is sent when nothing failed.
+No email is sent when nothing failed and every run was dispatched.
 
 Every automation is monitored, unless it opts out, for instance an experiment whose failures nobody needs to hear about.
 Untick *Monitored* on the Automations page, create it with ``flexmeasures add automation --unmonitored``, switch it with ``flexmeasures edit automation --monitored/--unmonitored``, or send ``"monitored": false`` to the API.
 Its runs are then left out of every digest.
 They are not marked as reported, though, so once the automation is monitored again, the next digest reports the runs that failed in the meantime,
 saying how many of them failed while it was not monitored, and when monitoring was switched back on.
-Only the host's admins and the account-admins of the asset's organisation may switch monitoring off or on, as it decides what the recipients of the digest hear about.
+Only the host's admins, the account-admins of the asset's organisation and its consultants may switch monitoring off or on, as it decides what the recipients of the digest hear about.
 Switching it off only keeps the automation out of these digests; the automation runs as before.
 
 The digest goes to :ref:`default_monitoring_mail_recipients`, or to whoever you name with ``--recipient`` (a user ID or an email address, as often as needed).
 The command stays out of ``flexmeasures jobs run-automations``, so that a problem with monitoring, such as an unreachable mail server, never holds up the automations themselves.
 
-The people responsible for the assets can receive a digest of their own, once you add ``--notify-users`` to the command.
-Each user with the ``account-admin`` role in an asset's organisation, and each user with the ``consultant`` role in its consultancy organisation, then receives one email per monitoring run,
-listing only the automations they can see.
+Users choose the organisations whose automations they hear about, in the *Notifications* dialogue on their own user page (``/logged-in-user``), or, for account admins, on the page of a user in their account (``/users/<id>``).
+Each user then receives one email per monitoring run, listing only the automations of the organisations they are subscribed to that they can see:
+a user hears about the organisations they ticked, not about every failure they may read, which is stricter than the former ``--notify-users`` flag that went by the ACL alone.
+The dialogue offers a checkbox per organisation: the user's own organisation, and — for users with the ``consultant`` role — each client organisation.
+Without a tick or an untick, the role decides: account admins are subscribed to their own organisation, and consultants to each client organisation of theirs, so new admins, consultants and client organisations are covered from day one.
 Inactive users and users without an email address are skipped.
+Only a tick or untick that differs from the role is stored, so a box left as the role sets it keeps following the role: an account admin who loses that role stops hearing about their own organisation, and a user who gets it starts hearing about it, even if they saved the dialogue before.
+A subscription counts only while the user may still monitor that organisation: a consultant who loses the ``consultant`` role is not mailed about client organisations until the role is back, and a user who moves to another organisation is not mailed about the one they left; a tick they made there is kept, shown ticked and disabled in the dialogue, with a warning that it has no effect for now.
 Automations on public assets belong to no organisation, so they only appear in your digest, which keeps listing every failed run.
 A run counts as reported once your digest is sent, so a user digest that cannot be delivered is logged, and not sent again.
+To keep the per-user digests out of one run, add ``--no-notify-users``: nobody's subscription changes, and the runs still count as reported, as your own digest was sent.
 
 Running one automation on demand
 --------------------------------
@@ -578,6 +663,38 @@ Conversely, a sensor's page lists the automations that write data to it.
 ..    :scale: 40%
 
 |
+
+.. _automation_status:
+
+Whether an automation can run
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+An automation can look like any other while every run of it is refused,
+for instance because the user it runs as was deactivated, or a sensor it reads from was deleted,
+or while its runs start, but their jobs fail, for instance because the asset it schedules no longer has a price.
+Its status says so: the page marks such an automation *runs refused* or *runs failing* (hover the badge to read why),
+the API gives a ``status`` with each automation, and ``flexmeasures show automations`` has a *Status* column.
+
+The status is ``ok`` when runs can start, and ``runs-refused`` when they cannot, with one of these reasons:
+
+- ``run-user-inactive``: the user the automation runs as was deactivated or deleted.
+- ``run-user-lacks-access``: that user may not read one of its sensors, or may not record data on one it writes to.
+- ``plugin-unavailable``: the plugin that defines its type, or its data generator, is not installed or not enabled on this server.
+- ``definition-invalid``: its parameters or configuration no longer hold, say because a sensor they name was deleted.
+
+For example, ``{"state": "runs-refused", "reason": "run-user-inactive", "message": "Automation 6 runs as former-colleague (user 12), who is missing or inactive.", "since": "2026-12-01T09:00:00+00:00"}``.
+
+Runs that can start are ``runs-failing`` when the jobs of the latest run that ended failed, with the reason ``jobs-failed`` and the error they failed on,
+for example ``"Its latest run failed on ValueError: Missing consumption price for commodity 'electricity'."``.
+The next run that works sets the status back to ``ok``, and so does an edit of the automation's definition or recurrence, until one of its runs fails again.
+More reasons may be added later.
+
+The status is stored on the automation rather than worked out each time, so that listing many automations stays fast.
+It is updated after each run, and when the automation is created or edited, when the user it runs as is changed or deleted, and when a sensor it involves is deleted.
+Other changes, such as a plugin being uninstalled or an organisation losing access to a sensor, show after the automation's next run.
+An automation that existed before statuses were introduced reads ``unknown`` until then.
+The runs themselves record how each of their jobs went (see :ref:`automation_runs`).
+To fix refused runs, edit the automation, for instance to take over its runs (see :ref:`automation_edit`).
 
 Each row's *Actions* menu also offers *Copy*, which opens the creation form with that automation's type, recurrence, timezone and parameters filled in, and its data source already selected.
 It is a starting point for a variation on an existing automation, such as the same forecast on a different recurrence, rather than a command of its own: nothing is created until you submit the form, and you can change anything in it first.

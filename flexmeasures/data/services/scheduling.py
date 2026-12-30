@@ -5,6 +5,7 @@ Logic around scheduling (jobs)
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import math
 import os
 import sys
 import importlib.util
@@ -18,7 +19,6 @@ from types import TracebackType
 
 import click
 from flask import current_app
-from isodate import duration_isoformat
 from marshmallow import ValidationError
 from rq import get_current_job, Callback
 from rq.exceptions import InvalidJobOperation, NoSuchJobError
@@ -41,11 +41,16 @@ from flexmeasures.data.models.planning.exceptions import (
 )
 from flexmeasures.data.models.planning.process import ProcessScheduler
 from flexmeasures.data.services.scheduling_result import SchedulingJobResult
+from flexmeasures.data.services.forecast_refresh import (
+    FORECAST_REFRESH_KEY,
+    let_scheduler_read_nowcasts,
+    settle_nowcasts,
+)
 from flexmeasures.data.services.automations import (
     record_automation_job_failed_without_running,
     record_outcome_on_automation_run,
 )
-from flexmeasures.data.models.time_series import Sensor, TimedBelief
+from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.models.generic_assets import GenericAsset as Asset
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.schemas.scheduling import MultiSensorFlexModelSchema
@@ -55,7 +60,11 @@ from flexmeasures.data.services.generator_results import (
     outputs_of_job_result,
     save_generator_results,
 )
-from flexmeasures.utils.time_utils import server_now
+from flexmeasures.utils.time_utils import (
+    duration_isoformat,
+    server_now,
+    to_scheduling_resolution,
+)
 from flexmeasures.data.services.utils import (
     failed_job_reason,
     job_cache,
@@ -64,6 +73,25 @@ from flexmeasures.data.services.utils import (
     get_scheduler_instance,
     store_job_exception,
 )
+
+
+def _member_references(members: list, shares: list[float]) -> list[dict]:
+    """Reference the members of a group by their power sensors, each with the share of its power that counts towards the group.
+
+    A member that counts in full comes without a share, so a client that knows no shares reads it as before.
+    A member without a power sensor is left out.
+    """
+    return [
+        {"sensor": sensor.id, **({"share": float(share)} if share != 1 else {})}
+        for sensor, share in zip(members, shares)
+        if sensor is not None
+    ]
+
+
+def _group_reference(label: str) -> dict:
+    """A group's label, such as ``"asset:8"``, as the flex-model's ``group`` field references it: ``{"asset": 8}``."""
+    kind, _, group_id = label.partition(":")
+    return {kind: int(group_id)} if group_id.isdigit() else {kind: group_id}
 
 
 def load_custom_scheduler(scheduler_specs: dict | str) -> type:
@@ -350,6 +378,25 @@ def _fail_deferred_job(job: Job, reason: str) -> None:
     )
 
 
+def _refuse_to_schedule_per_month(
+    asset_or_sensor: Asset | Sensor, flex_model: dict | list[dict] | None
+):
+    """Refuse to save a schedule on a sensor that records per calendar month or year.
+
+    A schedule usually covers a few days, whose average would be recorded as that of the whole month.
+    """
+    device_models = flex_model if isinstance(flex_model, list) else [flex_model or {}]
+    for sensor in [asset_or_sensor, *(model.get("sensor") for model in device_models)]:
+        if (
+            isinstance(sensor, Sensor)
+            and isinstance(sensor.event_resolution, tb.NominalDuration)
+            and sensor.event_resolution.months
+        ):
+            raise ValueError(
+                f"Scheduling is not supported for sensors that record values per calendar month or year, such as sensor {sensor.id} with a resolution of {sensor.event_resolution}."
+            )
+
+
 @job_cache("scheduling")
 def create_scheduling_job(
     asset_or_sensor: Asset | Sensor | None = None,
@@ -416,6 +463,7 @@ def create_scheduling_job(
     scheduler_kwargs["flex_context"] = scheduler.flex_context
     scheduler_kwargs["flex_model"] = scheduler.flex_model
     scheduler.deserialize_config()
+    _refuse_to_schedule_per_month(asset_or_sensor, scheduler.flex_model)
 
     # Set consumption_is_positive on output sensors now (at trigger time) so that any
     # attribute conflict raises an error immediately, before the job is enqueued.
@@ -468,7 +516,7 @@ def create_scheduling_job(
 
     if job.meta["scheduler_kwargs"].get("resolution") is not None:
         job.meta["scheduler_kwargs"]["resolution"] = duration_isoformat(
-            job.meta["scheduler_kwargs"]["resolution"]
+            to_scheduling_resolution(job.meta["scheduler_kwargs"]["resolution"])
         )
 
     job.save_meta()
@@ -530,7 +578,15 @@ def cb_done_sequential_scheduling_job(jobs_ids: list[str]):
         current_app.logger.info(
             "Sequential scheduling job finished its chain of subjobs."
         )
-        return
+        # The first subjob is the one that refreshed any forecasts, so pass on what it said about them.
+        forecast_refresh = [
+            entry
+            for job_id in succeeded_job_ids
+            for entry in Job.fetch(job_id, connection=connection).meta.get(
+                FORECAST_REFRESH_KEY, []
+            )
+        ]
+        return {FORECAST_REFRESH_KEY: forecast_refresh} if forecast_refresh else None
 
     complaints = []
     if failed_devices:
@@ -565,6 +621,42 @@ def _failed_upstream(job: Job) -> bool:
         isinstance(exception, dict)
         and exception.get("type") == UpstreamSchedulingFailure.__name__
     )
+
+
+def is_sequential_wrap_up_job(job: Job) -> bool:
+    """Tell whether a job wraps up a sequential schedule's chain of device jobs (see create_sequential_scheduling_job)."""
+    return job.func_name.endswith(cb_done_sequential_scheduling_job.__name__)
+
+
+def find_sequential_subjob(wrap_up_job: Job, sensor: Sensor) -> Job | None:
+    """Find the job in a sequential schedule's chain that computed the schedule for the given sensor.
+
+    That is the job of the device with this sensor, or else of the device whose flex-model refers to it (for instance, as its state-of-charge sensor).
+    Otherwise, it is the chain's first job that is still available:
+    all device jobs of one request record their schedules under one data source and share the schedule's start (see create_sequential_scheduling_job).
+    A fallback job records its schedule under a data source of its own, though, so the device's own job is to be preferred.
+
+    :param wrap_up_job: The job wrapping up the chain, whose only argument is the list of its device jobs' ids.
+    :param sensor:      The sensor whose schedule is asked for.
+    :returns:           The device job, or None if none of the chain's jobs is still available.
+    """
+    subjob_ids = wrap_up_job.args[0] if wrap_up_job.args else []
+    subjobs = [
+        subjob
+        for subjob in Job.fetch_many(subjob_ids, connection=wrap_up_job.connection)
+        if subjob is not None
+    ]
+    sensor_ref = get_asset_or_sensor_ref(sensor)
+    for subjob in subjobs:
+        if subjob.meta.get("asset_or_sensor") == sensor_ref:
+            return subjob
+    for subjob in subjobs:
+        if any(
+            isinstance(value, dict) and value.get("sensor") == sensor.id
+            for value in (subjob.kwargs.get("flex_model") or {}).values()
+        ):
+            return subjob
+    return subjobs[0] if subjobs else None
 
 
 def _scheduling_job_succeeded(job_id: str, connection) -> bool:
@@ -755,7 +847,9 @@ def create_sequential_scheduling_job(
             current_scheduler_kwargs["flex_context"], previous_sensors
         )
         if "resolution" not in current_scheduler_kwargs:
-            current_scheduler_kwargs["resolution"] = sensor.event_resolution
+            current_scheduler_kwargs["resolution"] = to_scheduling_resolution(
+                sensor.event_resolution
+            )
         current_scheduler_kwargs["asset_or_sensor"] = sensor
 
         job = create_scheduling_job(
@@ -1201,13 +1295,19 @@ def make_schedule(  # noqa: C901
     In that case, it will probably run on a different FlexMeasures node than where the job is created.
     In any case, this function expects flex_model and flex_context to not have been deserialized yet.
 
+    If the job depends on a nowcast job (see `queue_nowcast_job`), the schedule reads the nowcasts it recorded,
+    and the dict reports on each of its sensors under ``forecast-refresh``.
+
     This is what this function does:
+    - Settle the nowcasts the job waited for, if any
     - Find out which scheduler should be used & compute the schedule
     - Turn scheduled values into beliefs
     - Save the beliefs to the database, unless dry_run is False
     """
     # https://docs.sqlalchemy.org/en/13/faq/connections.html#how-do-i-use-engines-connections-sessions-with-python-multiprocessing-or-os-fork
     db.engine.dispose()
+
+    resolution = to_scheduling_resolution(resolution)
 
     if sensor_id is not None:
         current_app.logger.warning(
@@ -1253,6 +1353,14 @@ def make_schedule(  # noqa: C901
 
     if flex_config_has_been_deserialized:
         scheduler.config_deserialized = True
+
+    # A job that waited for nowcasts says how they went, and has the scheduler read them.
+    forecast_refresh, nowcast_sources = settle_nowcasts(rq_job)
+    if nowcast_sources and not let_scheduler_read_nowcasts(scheduler, nowcast_sources):
+        current_app.logger.warning(
+            f"{scheduler_class.__name__} lists no inflexible devices to point at the nowcasts,"
+            " so it reads them only where no source filter hides them."
+        )
 
     # we get the default scheduler info in case it fails in the compute step
     if rq_job:
@@ -1339,6 +1447,11 @@ def make_schedule(  # noqa: C901
             rq_job.meta["scheduler_info"]["commodity_costs"] = result["data"]
             rq_job.save_meta()
             continue
+        if result.get("name") == "stock_values":
+            if rq_job:
+                rq_job.meta["scheduler_info"]["stock-values"] = result["data"]
+                rq_job.save_meta()
+            continue
         if result.get("name") == "reaction_rule":
             # Reaction rules are not stored as sensor data;
             # they are kept in the job meta, so the schedule-serving API can include them in its response.
@@ -1348,15 +1461,57 @@ def make_schedule(  # noqa: C901
                 "resolution": duration_isoformat(pd.to_timedelta(df.index.freq)),
                 "unit": result.get("unit", "MW"),
                 "retrigger-on-band-exit": result.get("retrigger_on_band_exit", True),
-                "react": df["react"].tolist(),
                 "reference": df["reference"].tolist(),
-                "band": [
+                # The response curve per slot, as [deviation, setpoint] pairs, or None where the device does not react.
+                "curve": (
                     [
-                        [float(side) for side in power_range]
-                        for power_range in power_ranges
+                        (
+                            None
+                            if curve is None
+                            else [
+                                [float(deviation), float(setpoint)]
+                                for deviation, setpoint in zip(*curve)
+                            ]
+                        )
+                        for curve in df["curve"]
                     ]
-                    for power_ranges in df["band"]
-                ],
+                    if "curve" in df
+                    else None
+                ),
+                # The groups of devices the device belongs to, per slot: each referenced as in the flex-model's `group` field, with its members as sensor references,
+                # its reference (its planned flow), and the range its flow may deviate within, a side without a limit being None (JSON null).
+                # A group with a breach-priced limit also gets a curve of how far its flow pays to deviate past that range, never past its hard power capacity.
+                "groups": (
+                    [
+                        [
+                            {
+                                "group": _group_reference(group["group"]),
+                                "members": _member_references(
+                                    group["members"], group["shares"]
+                                ),
+                                "reference": float(group["reference"]),
+                                "range": [
+                                    float(side) if math.isfinite(side) else None
+                                    for side in group["range"]
+                                ],
+                                **(
+                                    {
+                                        "curve": [
+                                            [float(x), float(y)]
+                                            for x, y in group["curve"]
+                                        ],
+                                    }
+                                    if group.get("curve")
+                                    else {}
+                                ),
+                            }
+                            for group in (groups or [])
+                        ]
+                        for groups in df["groups"]
+                    ]
+                    if "groups" in df
+                    else None
+                ),
             }
             continue
         if "sensor" not in result:
@@ -1370,17 +1525,20 @@ def make_schedule(  # noqa: C901
 
         sign = _resolve_schedule_output_sign(result, asset_or_sensor)
 
-        ts_value_schedule = [
-            TimedBelief(
-                event_start=dt,
-                belief_time=belief_time,
-                event_value=sign * value,
-                sensor=result["sensor"],
-                source=data_source,
-            )
-            for dt, value in result["data"].items()
-        ]  # For consumption schedules, positive values denote consumption. For the db, consumption is negative
-        bdf = tb.BeliefsDataFrame(ts_value_schedule)
+        # For consumption schedules, positive values denote consumption. For the db, consumption is negative.
+        # The beliefs are built from the schedule as a whole, so that pandas works out the belief horizons, in absolute time.
+        # One TimedBelief per value works them out on the wall clock where the schedule is indexed in a region's timezone,
+        # which recorded belief times an hour off for the events on the other side of a DST transition.
+        # They are indexed in the timezone of the sensor, whose calendar decides when a day starts, for a sensor recording per day.
+        bdf = tb.BeliefsDataFrame(
+            (sign * result["data"])
+            .tz_convert(result["sensor"].timezone)
+            .rename("event_value")
+            .rename_axis("event_start"),
+            belief_time=belief_time,
+            sensor=result["sensor"],
+            source=data_source,
+        )
 
         # Set the correct event resolution
         if resolution is not None and bdf.event_resolution != timedelta(0):
@@ -1418,6 +1576,9 @@ def make_schedule(  # noqa: C901
     scheduling_result_dict["num-beliefs"] = sum(
         output["num-computed-beliefs"] for output in outputs
     )
+
+    if forecast_refresh is not None:
+        scheduling_result_dict[FORECAST_REFRESH_KEY] = forecast_refresh
 
     if rq_job and reaction_rules:
         rq_job.meta["reaction_rules"] = reaction_rules

@@ -315,3 +315,37 @@ def test_stock_is_drawn_on_before_usage_is_left_out(app):
     # and the stock stays at its minimum from then on.
     assert (stock[:first_slack] > 1e-6).all()
     assert stock[first_slack:] == pytest.approx(0, abs=1e-6)
+
+
+@pytest.mark.parametrize(
+    "price, stated_price",
+    [("777 EUR/kWh", "777000"), (None, "5e+07")],
+    ids=["own price", "default price"],
+)
+@pytest.mark.parametrize("form", ["commodities", "list"])
+def test_soc_delta_breach_price_in_a_commodity_context(
+    db, add_battery_assets, add_market_prices, caplog, form, price, stated_price
+):
+    """In a flex-context with commodity contexts, usage is left out at the soc-delta-breach-price of the device's own commodity context.
+
+    The commodity context sets its own price, or else gets the default one, also in the list form, which has no top level to hold a price.
+    The price that applied shows in the warning (in EUR/MWh).
+    """
+    _, battery = get_sensors_from_db(db, add_battery_assets)
+    electricity_context = {
+        "commodity": "electricity",
+        "consumption-price": "30 EUR/MWh",
+        "production-price": "30 EUR/MWh",
+        **({"soc-delta-breach-price": price} if price else {}),
+    }
+    flex_context = (
+        {"commodities": [electricity_context]}
+        if form == "commodities"
+        else [electricity_context]
+    )
+    with caplog.at_level(logging.WARNING):
+        schedule(battery, {"soc-usage": ["1.5 MW"]}, flex_context)
+
+    (warning,) = slack_warnings(caplog)
+    assert left_out(warning) == (pytest.approx(11), 0)
+    assert f"at a soc-delta-breach-price of {stated_price} EUR/MWh" in warning

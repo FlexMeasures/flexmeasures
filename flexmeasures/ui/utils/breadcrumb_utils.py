@@ -33,8 +33,8 @@ def get_breadcrumb_info(
         "views": [],
     }
 
-    if entity is not None and isinstance(entity, Asset):
-        # Add additional Views CTAs for Assets
+    if isinstance(entity, Asset) and current_page is not None:
+        # Let the user switch between the views of the asset, unless the page is not one of them (such as the form for a new sensor)
         try:
             breadcrumb["current_asset_view"] = current_page
             breadcrumb["views"] = [
@@ -66,6 +66,11 @@ def get_breadcrumb_info(
                 {
                     "url": url_for("AssetCrudUI:automations", id=entity.id),
                     "name": "Automations",
+                    "type": "Asset",
+                },
+                {
+                    "url": url_for("AssetCrudUI:connectors", id=entity.id),
+                    "name": "Connectors",
                     "type": "Asset",
                 },
             ]
@@ -176,7 +181,7 @@ def get_siblings(entity: Sensor | Asset | Account | User | None) -> list[dict]:
             sibling_accounts = session.scalars(select(Account)).all()
         else:
             sibling_accounts = [current_user.account] + (
-                current_user.account.consultancy_client_accounts
+                current_user.account.get_all_client_accounts()
                 if "consultant" in current_user.roles
                 else []
             )

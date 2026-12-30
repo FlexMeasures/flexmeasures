@@ -1,6 +1,6 @@
 """Naming the automations an automation waits for, through the API."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from flask import url_for
@@ -13,6 +13,12 @@ from flexmeasures.data.models.automations import (
 )
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.time_series import Sensor
+from flexmeasures.data.services.automations import (
+    UPSTREAM_RUN_FAILED,
+    _describe_skip,
+    check_upstream_runs,
+    delete_automation,
+)
 
 
 @pytest.fixture
@@ -363,6 +369,173 @@ def test_automation_details_say_what_waits_for_it(
         "asset-name": battery.name,
     }
     assert waiting[upstream["foreign"].id] == {"automation": upstream["foreign"].id}
+
+
+def _run(automation: Automation, scheduled_at: datetime, **states) -> AutomationRun:
+    """A run of an automation at this time, in these states."""
+    return AutomationRun(
+        automation=automation,
+        scheduled_at=scheduled_at,
+        revision=automation.revision,
+        automation_type=automation.type,
+        generator_id=automation.generator_id,
+        parameters=dict(automation.parameters),
+        plan={"cronstr": automation.cronstr, "timezone": automation.timezone},
+        **states,
+    )
+
+
+@pytest.mark.parametrize(
+    "requesting_user, sees_names",
+    [
+        ("test_prosumer_user@seita.nl", False),
+        # The host may read every automation, so it is told everything.
+        ("test_admin_user@seita.nl", True),
+    ],
+    indirect=["requesting_user"],
+)
+def test_a_skipped_run_only_names_the_upstream_automations_its_reader_may_read(
+    app, fresh_db, upstream_automations, requesting_user, sees_names
+):
+    """A run skipped as another organisation's automation failed says so without naming it, or its run, to who may not read that automation."""
+    battery, sensor, upstream = upstream_automations
+    downstream, skipped_run, own_summary, foreign_summary = _skip_for_failed_upstreams(
+        fresh_db, upstream, sensor
+    )
+    response = _get_automation(app, battery, downstream)
+    latest_run = response.json["run-stats"]["latest-run"]
+    upstream_runs = {
+        entry["automation"]: entry for entry in latest_run["upstream-runs"]
+    }
+    assert upstream_runs[upstream["own"].id]["summary"] == own_summary
+    if sees_names:
+        assert latest_run["last-error"]["message"] == skipped_run.last_error_message
+        assert upstream_runs[upstream["foreign"].id]["summary"] == foreign_summary
+        return
+    hidden_summary = (
+        "An automation of another organisation had a run that did not succeed."
+    )
+    assert latest_run["last-error"] == {
+        "type": UPSTREAM_RUN_FAILED,
+        "message": f"Skipped: {own_summary} {hidden_summary}",
+    }
+    # Its ID is no secret, as the automation's dependencies show it, but its run and schedule are.
+    assert upstream_runs[upstream["foreign"].id] == {
+        "automation": upstream["foreign"].id,
+        "allow-failure": False,
+        "due-at": None,
+        "run": None,
+        "state": "failed",
+        "summary": hidden_summary,
+    }
+    assert "test_wind_turbine" not in response.get_data(as_text=True)
+
+
+def _skip_for_failed_upstreams(
+    fresh_db, upstream, sensor
+) -> tuple[Automation, AutomationRun, str, str]:
+    """Skip a run of an automation on the prosumer's battery, as its own and the foreign upstream automation both failed.
+
+    :returns:   the downstream automation, its skipped run, and the stored summaries of the own and the foreign upstream runs.
+    """
+    downstream = _downstream_of(
+        fresh_db, upstream, sensor, upstream["own"], upstream["foreign"]
+    )
+    scheduled_at = datetime(2026, 7, 11, 6, 0, tzinfo=timezone.utc)
+    failed = dict(
+        dispatch_state="queued",
+        execution_state="failed",
+        execution_completed_at=scheduled_at + timedelta(minutes=5),
+    )
+    own_run = _run(upstream["own"], scheduled_at, **failed)
+    foreign_run = _run(upstream["foreign"], scheduled_at, **failed)
+    fresh_db.session.add_all([own_run, foreign_run])
+    fresh_db.session.flush()
+    # Skip the downstream run the way the runner does (see `_skip_automation_run`).
+    skipped_run = _run(
+        downstream,
+        scheduled_at,
+        dispatch_state="queued",
+        execution_state="skipped",
+        execution_completed_at=scheduled_at + timedelta(minutes=5),
+    )
+    verdict, found = check_upstream_runs(skipped_run)
+    assert verdict == "skip"
+    skipped_run.plan = {**skipped_run.plan, "upstream-runs": found}
+    skipped_run.last_error_type = UPSTREAM_RUN_FAILED
+    skipped_run.last_error_message = _describe_skip(found)
+    fresh_db.session.add(skipped_run)
+    fresh_db.session.commit()
+    own_summary = f"Upstream on test_battery (automation {upstream['own'].id}, run {own_run.id}) failed."
+    foreign_summary = f"Upstream on test_wind_turbine (automation {upstream['foreign'].id}, run {foreign_run.id}) failed."
+    assert skipped_run.last_error_message == f"Skipped: {own_summary} {foreign_summary}"
+    return downstream, skipped_run, own_summary, foreign_summary
+
+
+def _get_automation(app, battery, automation):
+    """Get an automation through the API, as the logged-in user."""
+    with app.test_client() as client:
+        response = client.get(
+            url_for(
+                "AssetAPI:get_automation",
+                id=battery.id,
+                automation_id=automation.id,
+            )
+        )
+    assert response.status_code == 200, response.json
+    return response
+
+
+@pytest.mark.parametrize(
+    "requesting_user, sees_names",
+    [
+        ("test_prosumer_user@seita.nl", False),
+        # Who may read every automation gets the sentence the run stored, as it was stored.
+        ("test_admin_user@seita.nl", True),
+        ("test_admin_reader_user@seita.nl", True),
+    ],
+    indirect=["requesting_user"],
+)
+def test_a_skipped_run_still_names_a_deleted_upstream_automation_to_who_may_read_every_automation(
+    app, fresh_db, upstream_automations, requesting_user, sees_names
+):
+    """After the upstream automation a run was skipped for is deleted, an admin still reads the stored sentence, while others learn only that it no longer exists."""
+    battery, sensor, upstream = upstream_automations
+    downstream, skipped_run, own_summary, foreign_summary = _skip_for_failed_upstreams(
+        fresh_db, upstream, sensor
+    )
+    stored_message = skipped_run.last_error_message
+    foreign_id = upstream["foreign"].id
+    delete_automation(upstream["foreign"])
+    fresh_db.session.commit()
+    assert fresh_db.session.get(Automation, foreign_id) is None
+
+    response = _get_automation(app, battery, downstream)
+    latest_run = response.json["run-stats"]["latest-run"]
+    upstream_runs = {
+        entry["automation"]: entry for entry in latest_run["upstream-runs"]
+    }
+    assert upstream_runs[upstream["own"].id]["summary"] == own_summary
+    if sees_names:
+        assert latest_run["last-error"]["message"] == stored_message
+        assert upstream_runs[foreign_id]["summary"] == foreign_summary
+        assert upstream_runs[foreign_id]["run"] is not None
+        assert upstream_runs[foreign_id]["due-at"] is not None
+        return
+    gone_summary = "An automation that no longer exists had a run that did not succeed."
+    assert latest_run["last-error"] == {
+        "type": UPSTREAM_RUN_FAILED,
+        "message": f"Skipped: {own_summary} {gone_summary}",
+    }
+    assert upstream_runs[foreign_id] == {
+        "automation": foreign_id,
+        "allow-failure": False,
+        "due-at": None,
+        "run": None,
+        "state": "failed",
+        "summary": gone_summary,
+    }
+    assert "test_wind_turbine" not in response.get_data(as_text=True)
 
 
 def _downstream_of(fresh_db, upstream, sensor, *upstreams) -> Automation:

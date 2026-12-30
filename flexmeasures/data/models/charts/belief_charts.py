@@ -3,6 +3,8 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import datetime, timedelta
 
+from timely_beliefs import NominalDuration
+
 from flexmeasures.data.models.charts.defaults import (
     FIELD_DEFINITIONS,
     REPLAY_RULER,
@@ -16,6 +18,10 @@ from flexmeasures.utils.flexmeasures_inflection import (
 )
 from flexmeasures.utils.unit_utils import find_smallest_common_unit, get_unit_dimension
 from flexmeasures.utils.coding_utils import flatten_unique
+from flexmeasures.utils.time_utils import (
+    determine_minimum_resampling_resolution,
+    typical_length,
+)
 
 # The graph of charging-session timestamps, which only the Charge Points chart draws,
 # together with the two graphs it shows alongside them (see chart_for_chargepoint_sessions).
@@ -33,16 +39,9 @@ POWER_FLOW_BY_TYPE_TITLE = "Power flow by type"
 CHARGE_POINT_COMPANION_TITLES = (PRICES_TITLE, POWER_FLOW_BY_TYPE_TITLE)
 # Of the power flows, the Charge Points chart shows only this one.
 CHARGE_POINT_POWER_SENSOR_NAME = "charge points power"
-# The same names, for the fast chart in the browser (handed to it by includes/graphs.html), so it matches what is drawn here.
-CHARGE_POINT_CHART_NAMES = {
-    "sessionsTitle": CHARGE_POINT_SESSIONS_TITLE,
-    "companionTitles": list(CHARGE_POINT_COMPANION_TITLES),
-    "powerFlowTitle": POWER_FLOW_BY_TYPE_TITLE,
-    "powerSensorName": CHARGE_POINT_POWER_SENSOR_NAME,
-}
 
 
-def _charge_point_session_sensors(
+def charge_point_session_sensors(
     sensors_to_show: list[dict],
 ) -> list["Sensor"]:  # noqa F821
     """The sensors in any graph that record charging-session timestamps, which the Charge Points chart draws as sessions."""
@@ -64,6 +63,8 @@ def charge_point_companion_graph(entry: dict) -> dict | None:
     so a graph titled "prices" counts as a Prices graph.
     Of a Power flow by type graph, only the charge points power is kept.
 
+    A graph left without sensors is not drawn.
+
     :param entry: a graph of a validated sensors_to_show.
     :returns: the graph (for Power flow by type, a copy holding only the charge points power), or None if the chart does not draw it.
     """
@@ -71,7 +72,7 @@ def charge_point_companion_graph(entry: dict) -> dict | None:
     if not title or capitalize(title) not in CHARGE_POINT_COMPANION_TITLES:
         return None
     if capitalize(title) != POWER_FLOW_BY_TYPE_TITLE:
-        return entry
+        return entry if _extract_sensors_from_entry(entry) else None
     plots = []
     for plot in entry.get("plots", []):
         if "sensors" in plot:
@@ -86,28 +87,8 @@ def charge_point_companion_graph(entry: dict) -> dict | None:
         elif "sensor" in plot and plot["sensor"].name != CHARGE_POINT_POWER_SENSOR_NAME:
             continue
         plots.append(plot)
-    return {**entry, "plots": plots}
-
-
-def charge_point_chart_sensors(
-    sensors_to_show: list[dict],
-) -> list["Sensor"]:  # noqa F821
-    """The sensors whose data the Charge Points chart draws.
-
-    These are the session timestamps in any graph,
-    followed by the sensors of the companion graphs it draws below them (see charge_point_companion_graph).
-
-    :param sensors_to_show: a validated sensors_to_show.
-    :returns: a unique list of sensors.
-    """
-    session_sensors = _charge_point_session_sensors(sensors_to_show)
-    companion_sensors = [
-        sensor
-        for entry in sensors_to_show
-        if (graph := charge_point_companion_graph(entry)) is not None
-        for sensor in _extract_sensors_from_entry(graph)
-    ]
-    return list(dict.fromkeys(session_sensors + companion_sensors))
+    graph = {**entry, "plots": plots}
+    return graph if _extract_sensors_from_entry(graph) else None
 
 
 def create_bar_chart_or_histogram_specs(
@@ -144,7 +125,7 @@ def create_bar_chart_or_histogram_specs(
     event_start_field_definition = FIELD_DEFINITIONS["event_start"].copy()
     event_start_field_definition["timeUnit"] = {
         "unit": "yearmonthdatehoursminutesseconds",
-        "step": sensor.event_resolution.total_seconds(),
+        "step": typical_length(sensor.event_resolution).total_seconds(),
     }
     if event_starts_after and event_ends_before:
         event_start_field_definition["scale"] = {
@@ -181,6 +162,23 @@ def create_bar_chart_or_histogram_specs(
         x = event_start_field_definition
         y = event_value_field_definition
 
+    # Not all calendar days, months or years last equally long, so for these, let each bar run from the start of its event until the end
+    event_end_transformation = []
+    x2 = {}
+    if (
+        chart_type != "histogram"
+        and mark_type == "bar"
+        and isinstance(sensor.event_resolution, NominalDuration)
+    ):
+        x = {k: v for k, v in x.items() if k != "timeUnit"}
+        x2 = {"x2": {"field": "event_end"}}
+        event_end_transformation = [
+            {
+                "calculate": f"timeOffset('day', timeOffset('month', datum.event_start, {sensor.event_resolution.months}), {sensor.event_resolution.days})",
+                "as": "event_end",
+            }
+        ]
+
     chart_specs = {
         "description": description,
         "title": capitalize(sensor.name) if sensor.name != sensor.sensor_type else None,
@@ -194,6 +192,7 @@ def create_bar_chart_or_histogram_specs(
                 },
                 "encoding": {
                     "x": x,
+                    **x2,
                     "y": y,
                     "stroke": {
                         "condition": {
@@ -233,6 +232,7 @@ def create_bar_chart_or_histogram_specs(
                         "as": "source_name_and_id",
                     },
                     *source_legend_label_transformation,
+                    *event_end_transformation,
                 ],
                 "selection": {
                     "scroll": {"type": "interval", "bind": "scales", "encodings": ["x"]}
@@ -375,7 +375,7 @@ def heatmap(
         title=None,
         timeUnit={
             "unit": x_time_unit,
-            "step": sensor.event_resolution.total_seconds(),
+            "step": typical_length(sensor.event_resolution).total_seconds(),
         },
         axis={
             "tickCount": x_axis_tick_count,
@@ -617,7 +617,7 @@ def _setup_event_start_field(
     event_start_field_definition = FIELD_DEFINITIONS["event_start"].copy()
     event_start_field_definition["timeUnit"] = {
         "unit": "yearmonthdatehoursminutesseconds",
-        "step": minimum_non_zero_resolution.total_seconds(),
+        "step": typical_length(minimum_non_zero_resolution).total_seconds(),
     }
     if event_starts_after and event_ends_before:
         event_start_field_definition["scale"] = {
@@ -806,7 +806,7 @@ def chart_for_multiple_sensors(
         for sensor in real_sensors
         if sensor.event_resolution > timedelta(0)
     )
-    minimum_non_zero_resolution = min(condition) if any(condition) else timedelta(0)
+    minimum_non_zero_resolution = determine_minimum_resampling_resolution(condition)
 
     has_fixed_values = any(
         getattr(s, "id", None) is not None and s.id < 0 for s in all_shown_sensors
@@ -1247,7 +1247,7 @@ def chart_for_chargepoint_sessions(
     **override_chart_specs,
 ) -> dict:
 
-    all_sensors = _charge_point_session_sensors(sensors_to_show)
+    all_sensors = charge_point_session_sensors(sensors_to_show)
 
     sensor_ids = [s.id for s in all_sensors]
 
@@ -1524,11 +1524,19 @@ def chart_for_chargepoint_sessions(
             },
         ],
     }
-    # The companion graphs hold only what is drawn (see charge_point_companion_graph);
+    # The companion graphs hold only what is drawn (see charge_point_companion_graph),
+    # so a companion graph left without sensors is not built at all;
     # the other graphs are built too, but dropped from the vconcat below.
-    sensors_to_show_copy = [
-        charge_point_companion_graph(entry) or entry for entry in sensors_to_show
-    ]
+    sensors_to_show_copy = []
+    for entry in sensors_to_show:
+        graph = charge_point_companion_graph(entry)
+        if graph is not None:
+            sensors_to_show_copy.append(graph)
+        elif (
+            not entry.get("title")
+            or capitalize(entry["title"]) not in CHARGE_POINT_COMPANION_TITLES
+        ):
+            sensors_to_show_copy.append(entry)
     chart_specs = chart_for_multiple_sensors(
         sensors_to_show_copy,
         event_starts_after,

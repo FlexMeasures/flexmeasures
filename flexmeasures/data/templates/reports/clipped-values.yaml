@@ -6,14 +6,25 @@
 name: clipped-values
 description: Sensor values clipped to a valid range, with out-of-range values pulled to the nearest bound.
 reporter: PandasReporter
+# How the New automation form in the UI presents this template; the CLI does not use it.
+form:
+  # A short summary, shown when hovering over the template in the form's list.
+  summary: "Caps a sensor's values to a range, pulling outliers to the nearest limit."
+  labels:
+    config.transformations[0].kwargs.lower: Lowest valid value
+    config.transformations[0].kwargs.upper: Highest valid value
+  # The output takes the input's values as they are, so once one sensor is picked, the other search only offers sensors in the same unit.
+  same-unit:
+    - parameters.input[0].sensor
+    - parameters.output[0].sensor
 config:
-  required_input:
+  required-input:
     - name: measurements
-  required_output:
+  required-output:
     - name: clipped
   transformations:
-    - df_input: measurements
-      df_output: clipped
+    - df-input: measurements
+      df-output: clipped
       method: clip
       kwargs:
         # The bounds of the valid range, in the unit of the input sensor.

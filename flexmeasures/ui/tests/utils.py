@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import copy
-from datetime import timedelta
 import json
 import re
 from sqlalchemy import select
 
 from flask import url_for
+from timely_beliefs import NominalDuration
 
 from flexmeasures.data.models.time_series import Sensor
 
@@ -30,10 +30,18 @@ def assert_asset_listing_filter_row(page_data: bytes):
 
     The checkboxes share one flex row because a Bootstrap card is itself a flex column: a direct child of it is blockified, so two `form-check-inline` divs would stack and eat vertical space.
     """
-    row = re.search(
-        rb'<div class="d-flex flex-wrap">(.*?)<div class="table-responsive">',
-        page_data,
-        re.S,
+    # A page may hold several listings, such as an organisation's users and assets, so look for the row of the asset filters.
+    row = next(
+        (
+            match
+            for match in re.finditer(
+                rb'<div class="d-flex flex-wrap">(.*?)<div class="table-responsive">',
+                page_data,
+                re.S,
+            )
+            if b"topLevelAssetsOnlyCheckbox" in match.group(1)
+        ),
+        None,
     )
     assert row is not None, "no filter row precedes the asset table"
     top_level = re.search(
@@ -95,15 +103,15 @@ def mock_asset_data_with_kpis(
         asset_id=asset_id, account_id=account_id, as_list=as_list, multiple=multiple
     )
     sensor: Sensor = db.session.execute(
-        select(Sensor).filter_by(event_resolution=timedelta(hours=24))
+        select(Sensor).filter_by(event_resolution=NominalDuration(days=1))
     ).scalar_one_or_none()
 
     if not sensor:
-        # Create a sensor first with PT24H
+        # Create a sensor first with P1D
         sensor = Sensor(
             name="KPI sensor",
             generic_asset_id=asset["id"],
-            event_resolution="PT24H",
+            event_resolution="P1D",
             unit="kWh",
             attributes={},
         )

@@ -79,3 +79,15 @@ def test_password_recovery_answers_alike_for_every_email(
     finally:
         user.flexmeasures_roles = original_roles
         db.session.flush()
+
+
+def test_password_recovery_shows_its_message_once(app, client, setup_roles_users):
+    """The page that answers a recovery request shows the flashed message only once."""
+    response = client.post(url_for("security.forgot_password"), data=dict(email=KNOWN))
+    assert response.status_code == 200
+    assert (
+        visible_text(response).count(
+            "Instructions to reset your password have been sent"
+        )
+        == 1
+    )

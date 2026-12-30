@@ -118,6 +118,10 @@ Finally, it is possible to set custom titles for any graph by clicking on the "e
 
 Internally, the asset has a `sensors_to_show` field, which controls which sensor data appears in the plot. This can also be set by a script or through the API. 
 The accepted format is a dictionary with a graph title followed by a plot containing sensors or asset flex-config reference (e.g. `[{"title":"Power","plots":[{"sensor":2}]},{"title":"Costs","plots":[{"sensor":5},{"asset":10,"flex-model":"soc-min"},]}]`).
+As long as no graphs have been chosen for an asset, its `sensors_to_show` is not set (`null`), and two of its sensors are shown as suggested graphs: in one graph if they share a unit, or in a graph each if not.
+The "Edit Graphs" dialogue then starts from these suggested graphs, and only saves them once you edit them.
+An empty list (`[]`), which you get by removing every graph and saving, shows no graphs.
+To go back to suggested graphs, click "Use suggested graphs" under the graphs in the "Edit Graphs" dialogue, or set `sensors_to_show` to `null` through the API.
 
 
 Showing daily KPIs
@@ -292,5 +296,30 @@ See :ref:`automations` for how they work.
 .. image:: https://github.com/FlexMeasures/screenshots/raw/main/screenshot_asset_automations.png
     :align: center
 ..    :scale: 40%
+
+|
+
+.. _view_asset_connectors:
+
+Connectors page
+---------------
+
+The connectors page shows the connector which pairs the devices of the asset, such as an S2 Connect CEM.
+The host of the server couples a connector to an asset with ``asset`` in :ref:`FLEXMEASURES_CONNECTORS <connectors-config>`.
+If the host allows it (see :ref:`FLEXMEASURES_CONNECTOR_LINK_ORIGIN <connectors-config>`), you can also add a connector on this page yourself.
+On an asset without a connector, the page leads to the connector of an asset higher up, or else says how to get one.
+
+To add a connector, name it and press **Get installation code**.
+Start the connector with that code and the address of the server, within 15 minutes; the page shows the code only once, and **New installation code** gives another one.
+The connector then connects to FlexMeasures by itself, so your network needs no open port, and it works on behalf of your organisation as a user of its own (which counts as a user in your organisation's plan).
+It checks in every few seconds, so it can take some seconds before it answers, such as when you ask for a pairing code.
+The page shows what the connector reported at its last check-in, and says when that was.
+**Remove connector** disconnects it for good, while the assets of its devices are kept.
+When the host transfers the asset to another organisation, the connector moves along and keeps running.
+If somebody else should run it from then on, press **New installation code** and install the connector with that code, which locks out the earlier installation.
+
+With a connector, it shows the connector's health, its paired devices (and whether each is connected now) and the devices waiting to pair, as described under :ref:`admin_connectors`.
+Everyone who may read the asset can look. Adding and removing connectors, and pairing and unpairing devices, take the role ``account-admin`` in the asset's organisation, or ``consultant`` for it.
+The asset's audit log shows who added or removed a connector, asked for a pairing code, sent a code to a device, or unpaired a device.
 
 |

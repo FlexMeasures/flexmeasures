@@ -46,7 +46,7 @@ def test_multi_feed_device_scheduler_shared_buffer():
         }
     )
     equals = pd.Series(np.nan, index=index)
-    equals[-1] = 100
+    equals.iloc[-1] = 100
     device_constraints = []
     for d, device_name in enumerate(devices):
         # 0 and 1 : derivative min 0
@@ -79,7 +79,7 @@ def test_multi_feed_device_scheduler_shared_buffer():
     max_soc = 100.0
     breach_price = 1_000.0
     min_soc = pd.Series(0, index=index)
-    min_soc[-1] = 100
+    min_soc.iloc[-1] = 100
 
     # default commodity: electricity
     # choice: electricity or gas
@@ -632,8 +632,8 @@ def test_two_flexible_assets_with_commodity(app, db):
 
     assert isinstance(schedules, list)
     assert (
-        len(schedules) == 4
-    )  # 2 storage schedules + 1 commitment costs + 1 scheduling_result
+        len(schedules) == 5
+    )  # 2 storage schedules + 1 commitment costs + 1 stock values + 1 scheduling_result
 
     # Extract schedules by type
     storage_schedules = [
@@ -675,13 +675,13 @@ def test_two_flexible_assets_with_commodity(app, db):
 
     # Battery prefers to charge as early as possible (3h @20kW, 1h@>0kW, then 0kW until the last slot with full discharge)
     assert all(battery_data[:3] == 20)
-    assert battery_data[3] > 0
+    assert battery_data.iloc[3] > 0
     assert all(battery_data[4:-1] == 0)
-    assert battery_data[-1] == -20
+    assert battery_data.iloc[-1] == -20
 
     # HP prefers to charge as early as possible (3h @10kW, 1h@>0kW, then 0kW)
     assert all(hp_data[:3] == 10)
-    assert hp_data[3] > 0
+    assert hp_data.iloc[3] > 0
     assert all(hp_data[4:] == 0)
 
     # ---- RELATIVE COSTS: Battery vs Heat Pump
@@ -794,8 +794,8 @@ def test_mixed_gas_and_electricity_assets(app, db):
 
     assert isinstance(schedules, list)
     assert (
-        len(schedules) == 5
-    )  # 2 storage schedules + 1 commitment costs + 1 commodity costs + 1 scheduling_result
+        len(schedules) == 6
+    )  # 2 storage schedules + 1 commitment costs + 1 commodity costs + 1 stock values + 1 scheduling_result
 
     # Extract schedules by type
     storage_schedules = [
@@ -870,9 +870,9 @@ def test_mixed_gas_and_electricity_assets(app, db):
 
     # Battery prefers to charge as early as possible (3h @20kW, 1h@>0kW, then 0kW until the last slot with full discharge)
     assert all(battery_data[:3] == 20)
-    assert battery_data[3] > 0
+    assert battery_data.iloc[3] > 0
     assert all(battery_data[4:-1] == 0)
-    assert battery_data[-1] == -20
+    assert battery_data.iloc[-1] == -20
 
     # ---- RELATIVE COSTS: Battery vs Boiler (different commodities)
     # Battery has storage flexibility; Boiler is pass-through with constant load
@@ -1003,9 +1003,9 @@ def test_two_devices_shared_stock(app, db):
         "(device schedules, commitment costs, SOC)."
     )
 
-    assert len(schedules) == 5, (
-        "Expected 5 outputs: two inverter schedules, one commitment_costs "
-        "object, one state_of_charge schedule, and one scheduling_result."
+    assert len(schedules) == 6, (
+        "Expected 6 outputs: two inverter schedules, one commitment_costs "
+        "object, one stock_values object, one state_of_charge schedule, and one scheduling_result."
     )
 
     # ---- extract schedules

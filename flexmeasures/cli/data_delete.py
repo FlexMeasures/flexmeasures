@@ -26,12 +26,18 @@ from flexmeasures.data.services.automations import (
     get_automations_involving_sensor,
 )
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
+from flexmeasures.data.queries.utils import event_end
 from flexmeasures.data.schemas import (
     AccountIdField,
     AssetIdField,
     AwareDateTimeField,
     SensorIdField,
     SourceIdField,
+)
+from flexmeasures.data.services.automation_status import (
+    automations_involving_assets,
+    automations_run_by,
+    commit_refreshed_automation_statuses,
 )
 from flexmeasures.data.services.generic_assets import delete_asset
 from flexmeasures.data.services.users import find_user_by_email, delete_user
@@ -220,6 +226,9 @@ def delete_account(account: Account, force: bool):
                 + "\n"
             )
         click.confirm(prompt, abort=True)
+    deleted_user_ids = [user.id for user in account.users]
+    # Automations of other organisations may also read from a sensor of one of these assets.
+    involved_automations = automations_involving_assets(list(account.generic_assets))
     for user in account.users:
         click.secho(f"Deleting user {user} ...")
         delete_user(user)
@@ -241,6 +250,17 @@ def delete_account(account: Account, force: bool):
     account_name = account.name
     db.session.execute(delete(Account).filter_by(id=account.id))
     db.session.commit()
+    # Automations of other organisations may run as one of these users, say a consultant's.
+    commit_refreshed_automation_statuses(
+        list(
+            {
+                automation.id: automation
+                for automation in automations_run_by(deleted_user_ids)
+                + involved_automations
+            }.values()
+        ),
+        after=f"account {account_name} was deleted",
+    )
     done(f"Account {account_name} has been deleted.")
 
 
@@ -260,8 +280,12 @@ def delete_a_user(email: str, force: bool):
     the_user = find_user_by_email(email)
     if the_user is None:
         abort(f"Could not find user with email address '{email}' ...")
+    user_id = the_user.id
     delete_user(the_user)
     db.session.commit()
+    commit_refreshed_automation_statuses(
+        automations_run_by([user_id]), after=f"user {user_id} was deleted"
+    )
 
 
 @fm_delete_data.command("asset")
@@ -279,8 +303,14 @@ def delete_asset_and_data(asset: GenericAsset, force: bool):
             f"Delete {asset.__repr__()}, including all its sensors, data and children?"
         )
         click.confirm(prompt, abort=True)
+    # An automation elsewhere may read from a sensor of this asset or its offspring, whose runs are refused once it is gone.
+    involved_automations = automations_involving_assets([asset])
     delete_asset(asset)
     db.session.commit()
+    # This comes after the commit, as working out a status may roll back the session.
+    commit_refreshed_automation_statuses(
+        involved_automations, after=f"asset {asset.id} was deleted"
+    )
 
 
 @fm_delete_data.command("automation")
@@ -394,7 +424,7 @@ def delete_prognoses(
     required=False,
     multiple=True,
     type=AssetIdField(),
-    help="Delete all beliefs associated with (sensors of) this asset.",
+    help="Delete all beliefs associated with (sensors of) this asset. Add --offspring to include its child assets.",
 )
 @click.option(
     "--sensor",
@@ -418,19 +448,26 @@ def delete_prognoses(
     "start",
     type=AwareDateTimeField(),
     required=False,
-    help="Delete beliefs about events starting at this datetime. Follow up with a timezone-aware datetime in ISO 6801 format.",
+    help="Delete only beliefs about events starting at or after this datetime. Follow up with a timezone-aware datetime in ISO 6801 format.",
 )
 @click.option(
     "--end",
     "end",
     type=AwareDateTimeField(),
     required=False,
-    help="Delete beliefs about events ending at this datetime. Follow up with a timezone-aware datetime in ISO 6801 format.",
+    help="Delete only beliefs about events ending at or before this datetime. Follow up with a timezone-aware datetime in ISO 6801 format.",
 )
 @click.option(
     "--force/--no-force", default=False, help="Skip warning about consequences."
 )
-@click.option("--offspring", type=bool, required=False, default=False, is_flag=True)
+@click.option(
+    "--offspring",
+    type=bool,
+    required=False,
+    default=False,
+    is_flag=True,
+    help="Together with --asset, also delete the beliefs associated with its child assets, their child assets, and so on.",
+)
 def delete_beliefs(  # noqa: C901
     generic_assets: list[GenericAsset],
     sensors: list[Sensor],
@@ -457,20 +494,21 @@ def delete_beliefs(  # noqa: C901
     if start is not None:
         event_filters += [TimedBelief.event_start >= start]
     if end is not None:
-        event_filters += [TimedBelief.event_start + Sensor.event_resolution <= end]
+        # Without tying the sensor to the belief, the delete statement would take the resolution of any sensor.
+        event_filters += [
+            TimedBelief.sensor_id == Sensor.id,
+            event_end(TimedBelief.event_start, Sensor) <= end,
+        ]
 
     # Entity filter
     entity_filters = []
     if sensors:
         entity_filters += [TimedBelief.sensor_id.in_([sensor.id for sensor in sensors])]
     if generic_assets:
-
-        # get the offspring of all generic assets
-        generic_assets_offspring = []
-
-        for asset in generic_assets:
-            generic_assets_offspring.extend(asset.offspring)
-        generic_assets = list(generic_assets) + generic_assets_offspring
+        if offspring:
+            generic_assets = list(generic_assets) + [
+                child for asset in generic_assets for child in asset.offspring
+            ]
 
         entity_filters += [
             TimedBelief.sensor_id == Sensor.id,
@@ -493,16 +531,33 @@ def delete_beliefs(  # noqa: C901
     num_beliefs_up_for_deletion = db.session.scalar(
         select(func.count()).select_from(q.subquery())
     )
-    # repr(entity) includes the IDs, which matters for the confirmation prompt
     if num_beliefs_up_for_deletion == 0:
         done("0 beliefs found.")
         return
+
+    # Describe which beliefs were selected, so that a message about some of the beliefs does not seem to be about all of them.
+    # repr(entity) includes the IDs, which matters for the confirmation prompt
+    selection = "beliefs"
+    if sources:
+        selection += (
+            f" from {join_words_into_a_list([repr(source) for source in sources])}"
+        )
+    if start is not None:
+        selection += f" about events starting at or after {start.isoformat()}"
+    if end is not None:
+        selection += " and" if start is not None else " about events"
+        selection += f" ending at or before {end.isoformat()}"
+    if sensors:
+        location = join_words_into_a_list([repr(sensor) for sensor in sensors])
+    else:
+        location = f"sensors of {join_words_into_a_list([repr(asset) for asset in generic_assets])}"
+
     if not force:
-        if sensors:
-            prompt = f"Delete all {num_beliefs_up_for_deletion} beliefs on {join_words_into_a_list([repr(sensor) for sensor in sensors])}?"
-        elif generic_assets:
-            prompt = f"Delete all {num_beliefs_up_for_deletion} beliefs on sensors of {join_words_into_a_list([repr(asset) for asset in generic_assets])}?"
-        click.confirm(prompt, abort=True)
+        quantifier = "" if source_filters or event_filters else "all "
+        click.confirm(
+            f"Delete {quantifier}{num_beliefs_up_for_deletion} {selection} on {location}?",
+            abort=True,
+        )
     db.session.execute(
         delete(TimedBelief).where(*entity_filters, *event_filters, *source_filters)
     )
@@ -511,18 +566,7 @@ def delete_beliefs(  # noqa: C901
     num_beliefs_after = db.session.scalar(
         select(func.count()).select_from(q.subquery())
     )
-    # only show the entity names for the final confirmation
-    message = f"{num_beliefs_after} beliefs left on sensors "
-    if sensors:
-        message += f"{join_words_into_a_list([sensor.name for sensor in sensors])}"
-    elif generic_assets:
-        message += (
-            f"of {join_words_into_a_list([asset.name for asset in generic_assets])}"
-        )
-    if start is not None or end is not None:
-        message += " within the specified time window"
-    message += "."
-    done(message)
+    done(f"{num_beliefs_after} {selection} left on {location}.")
 
 
 @fm_delete_data.command("unchanged-beliefs", cls=DeprecatedOptionsCommand)
@@ -571,7 +615,7 @@ def delete_beliefs(  # noqa: C901
     type=AwareDateTimeField(),
     required=False,
     help="Delete records of events ending on or before this datetime."
-    " Instantaneous events exactly at this datetime are kept."
+    " Instantaneous events exactly at this datetime are included."
     " Follow up with a timezone-aware datetime in ISO 6801 format.",
 )
 def delete_unchanged_beliefs(
@@ -592,7 +636,7 @@ def delete_unchanged_beliefs(
         q = q.filter(TimedBelief.event_start >= start)
     if end:
         q = q.join(Sensor, TimedBelief.sensor_id == Sensor.id)
-        q = q.filter(TimedBelief.event_start <= end - Sensor.event_resolution)
+        q = q.filter(event_end(TimedBelief.event_start, Sensor) <= end)
     num_beliefs_before = db.session.scalar(
         select(func.count()).select_from(q.subquery())
     )
@@ -712,8 +756,10 @@ def delete_sensor(
     ).scalar_one()
     # An automation refers to its sensors by ID in its parameters, which no foreign key protects,
     # so deleting one here would leave the automation to fail on its next run. Say so up front.
+    all_involved_automations = []
     for sensor in sensors:
         involved_automations = get_automations_involving_sensor(sensor)
+        all_involved_automations.extend(involved_automations)
         if involved_automations:
             click.secho(
                 f"Sensor {sensor.id} is used by "
@@ -733,6 +779,36 @@ def delete_sensor(
     for sensor in sensors:
         delete_sensor_and_data(sensor)
     db.session.commit()
+    # Their status says that their runs are now refused. This comes after the commit, as working it out may roll back the session.
+    commit_refreshed_automation_statuses(
+        all_involved_automations, after="sensors were deleted"
+    )
+
+
+@fm_delete_data.command("connector")
+@with_appcontext
+@click.option(
+    "--connector",
+    "slug",
+    type=str,
+    required=True,
+    help="Slug of the registered connector, as in its page's address (/connectors/<slug>).",
+)
+def delete_connector(slug: str):
+    """Revoke a registered connector: invalidate its tokens and deactivate its user.
+
+    The registration is kept, as a record; installing the connector again takes a new registration.
+    """
+    from flexmeasures.data.services.connector_pairing import (
+        registration_by_slug,
+        revoke,
+    )
+
+    registration = registration_by_slug(slug)
+    if registration is None:
+        raise click.ClickException(f"No connector '{slug}' is registered.")
+    revoke(registration)
+    done(f"Revoked connector '{registration.name}'.")
 
 
 app.cli.add_command(fm_delete_data)

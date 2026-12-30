@@ -30,7 +30,9 @@ from flexmeasures.data.models.time_series import Sensor
         (ACCOUNT_READER_ROLE, "read", "post-data"),
         (ACCOUNT_DATA_INTEGRATOR_ROLE, "post-data", "edit-assets"),
         (ACCOUNT_MEMBER_ROLE, "edit-assets", "delete-data"),
+        (ACCOUNT_MEMBER_ROLE, "manage-automations", "manage-connectors"),
         (ACCOUNT_ADMIN_ROLE, "delete-data", None),
+        (ACCOUNT_ADMIN_ROLE, "manage-connectors", None),
         (CONSULTANT_ROLE, "delete-data", None),
         ("unrecognized-role", None, "read"),
     ],
@@ -164,7 +166,7 @@ def test_new_permission_is_not_granted_to_existing_roles(monkeypatch):
 
 def test_named_asset_and_sensor_acls_keep_existing_scopes():
     owner = SimpleNamespace(
-        consultancy_account_id=20,
+        id=10,
         __acl__=lambda: {"read": ["account:10"]},
     )
     asset = SimpleNamespace(account_id=10, owner=owner)
@@ -173,9 +175,10 @@ def test_named_asset_and_sensor_acls_keep_existing_scopes():
     assert asset_acl["edit-assets"] == asset_acl["update"]
     assert asset_acl["edit-sensors"] == asset_acl["create-children"]
     assert asset_acl["delete-data"] == asset_acl["delete"]
+    assert asset_acl["manage-connectors"] == asset_acl["delete-data"]
     assert asset_acl["delete-data"] == [
         ("account:10", f"role:{ACCOUNT_ADMIN_ROLE}"),
-        ("account:20", f"role:{CONSULTANT_ROLE}"),
+        ("consultancy-of:10", f"role:{CONSULTANT_ROLE}"),
     ]
 
     asset.__acl__ = lambda: asset_acl

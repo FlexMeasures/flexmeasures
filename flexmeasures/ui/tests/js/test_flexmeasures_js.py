@@ -153,3 +153,28 @@ def test_escape_html_for_table_cells(assert_js):
         eq("the name shows as typed", cell.textContent, name);
         eq("the attribute holds the name as typed", cell.firstChild.className, name);
         """)
+
+
+def test_row_clicks_leave_links_and_buttons_in_the_row_alone(assert_js):
+    """A click on a link or button in a clickable table row follows that link or button, not the row.
+
+    Regression test: a click on an icon inside a link, such as the one in an asset's Status button, opened the row's page too.
+    """
+    assert_js(LOAD_FLEXMEASURES_JS + """
+        const opened = [];
+        window.open = (url, target) => opened.push([url, target]);
+        const row = document.createElement("tr");
+        row.innerHTML = '<td class="plain">Quay PV</td><td><a href="/assets/8/status"><i class="fa fa-heartbeat"></i>Status</a></td>'
+            + '<td><button><span class="label">Act</span></button></td><td><label><input type="checkbox"></label></td>';
+        document.body.append(row);
+        const click = (selector, extra = {}) => handleClick({target: row.querySelector(selector), ctrlKey: false, ...extra}, "/assets/8");
+        click("i.fa");
+        click("a");
+        click("span.label");
+        click("input");
+        eq("clicks on or inside links, buttons and form controls open nothing", opened, []);
+        click("td.plain");
+        eq("a click elsewhere in the row opens the row's page", opened, [["/assets/8", "_self"]]);
+        click("td.plain", {ctrlKey: true});
+        eq("ctrl-click opens it in a new tab", opened[1], ["/assets/8", "_blank"]);
+        """)

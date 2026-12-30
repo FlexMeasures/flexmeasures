@@ -150,7 +150,7 @@ class PredictPipeline(BasePipeline):
                 y_pred_df = y_pred.to_dataframe().T
 
         y_pred_df.columns = [f"{h}h" for h in range(1, self.max_forecast_horizon + 1)]
-        y_pred_df.reset_index(inplace=True)
+        y_pred_df = y_pred_df.reset_index()
         # Insert forecasts event_start timestamps
         y_pred_df.insert(0, "event_start", belief_horizon)
 
@@ -160,14 +160,11 @@ class PredictPipeline(BasePipeline):
         # Insert the target sensor name and value at belief time forecasts are made
         y_pred_df.insert(2, self.target, value_at_belief_horizon)
         if self.quantiles:
-            y_pred_df.set_index(
-                ["event_start", "belief_time", self.target, "component"],
-                inplace=True,
+            y_pred_df = y_pred_df.set_index(
+                ["event_start", "belief_time", self.target, "component"]
             )
         else:
-            y_pred_df.set_index(
-                ["event_start", "belief_time", self.target], inplace=True
-            )
+            y_pred_df = y_pred_df.set_index(["event_start", "belief_time", self.target])
 
         logging.debug(f"DataFrame prepared for viewpoint {viewpoint}.")
         return y_pred_df

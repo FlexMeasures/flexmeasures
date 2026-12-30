@@ -6,10 +6,14 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from flexmeasures.cli.tests.utils import to_flags
 from flexmeasures.data.models.automations import Automation, AutomationRun
+from flexmeasures.data.services.automations import (
+    AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS,
+    record_automation_job_started,
+)
 
 RECIPIENT = "ops@example.test"
 DUE_AT = datetime(2026, 8, 5, 1, 0, tzinfo=timezone.utc)
@@ -232,7 +236,7 @@ def test_a_forecast_dispatch_is_reported_once_its_attempts_are_used_up(
 
 
 def test_which_runs_count_as_failed(fresh_db, forecast_automation):
-    """Failures are judged the same way for every automation type, except that only a forecast run is dispatched again."""
+    """Failures are judged the same way for every automation type, except that only a forecast or schedule run is dispatched again."""
     from flexmeasures.data.services.automation_monitoring import (
         get_unalerted_failed_automation_runs,
     )
@@ -249,12 +253,13 @@ def test_which_runs_count_as_failed(fresh_db, forecast_automation):
             execution_state="running",
             execution_started_at=DUE_AT - timedelta(hours=7),
         ).id: "stuck",
-        # A schedule run is never dispatched again, so its first failed attempt is its last.
+        # A schedule run is dispatched again until its attempts are used up.
         add(
             3,
             automation_type="scheduling",
             dispatch_state="failed",
             dispatch_completed_at=None,
+            attempt_count=AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS,
             claim_expires_at=DUE_AT + timedelta(minutes=1),
         ).id: "dispatch failed",
         # A runner which died mid-dispatch leaves its claim behind, until its lease runs out.
@@ -266,6 +271,10 @@ def test_which_runs_count_as_failed(fresh_db, forecast_automation):
             claim_owner="runner:dead",
             claim_expires_at=DUE_AT - timedelta(minutes=1),
         ).id: "dispatch failed",
+        # Its jobs were queued over half an hour ago, and no worker started any of them.
+        add(
+            12, first_enqueued_at=DUE_AT - timedelta(minutes=31)
+        ).id: "jobs not started",
     }
     not_failed = [
         add(5, execution_state="succeeded"),
@@ -276,6 +285,14 @@ def test_which_runs_count_as_failed(fresh_db, forecast_automation):
         ),
         # A forecast run with attempts to spare will be dispatched again.
         add(7, dispatch_state="failed", dispatch_completed_at=None),
+        # So will a schedule run.
+        add(
+            11,
+            automation_type="scheduling",
+            dispatch_state="failed",
+            dispatch_completed_at=None,
+            attempt_count=1,
+        ),
         # A runner is still dispatching this one.
         add(
             8,
@@ -286,6 +303,21 @@ def test_which_runs_count_as_failed(fresh_db, forecast_automation):
             claim_expires_at=DUE_AT + timedelta(minutes=5),
         ),
         add(9, execution_state="failed", alerted_at=DUE_AT - timedelta(hours=1)),
+        # Its jobs have not waited for a worker for long enough to count.
+        add(13, first_enqueued_at=DUE_AT - timedelta(minutes=29)),
+        # A worker started its jobs.
+        add(
+            14,
+            first_enqueued_at=DUE_AT - timedelta(hours=2),
+            execution_state="running",
+            execution_started_at=DUE_AT - timedelta(hours=1),
+        ),
+        add(
+            15,
+            first_enqueued_at=DUE_AT - timedelta(hours=2),
+            execution_state="succeeded",
+            execution_started_at=DUE_AT - timedelta(hours=1),
+        ),
         # A run waiting for the runs of other automations is not dispatched yet, and nobody holds a claim on it.
         add(
             10,
@@ -322,6 +354,8 @@ def test_repeated_failures_are_collapsed_per_automation(
         automation_type="scheduling",
         dispatch_state="failed",
         dispatch_completed_at=None,
+        # Its attempts are used up, so it will not be dispatched again.
+        attempt_count=AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS,
     )
 
     result, outbox = monitor(app)
@@ -366,8 +400,10 @@ def test_without_recipients_nothing_is_marked_as_reported(
 def automations_per_organisation(fresh_db, setup_roles_users_fresh_db):
     """Create one automation on an asset of the prosumer organisation, one on an asset of the consultancy client, and one on a public asset.
 
-    Also add the users who should not hear about any of them: an inactive account admin and one without an email address.
+    Also subscribe the prosumer account admin to the prosumer account and both consultants to the client account,
+    and add the users who should not hear about any of them: an inactive account admin and one without an email address.
     """
+    from flexmeasures.data.models.automations import AutomationMonitoring
     from flexmeasures.data.models.data_sources import DataSource
     from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
     from flexmeasures.data.models.user import Account, Role, User
@@ -381,6 +417,16 @@ def automations_per_organisation(fresh_db, setup_roles_users_fresh_db):
     users = {user.email: user for user in fresh_db.session.scalars(select(User))}
     # The consultancy client gets an account admin of its own.
     users["test_consultant_client@seita.nl"].roles.append(account_admin)
+    for email, account_name in (
+        ("test_prosumer_user_2@seita.nl", "Test Prosumer Account"),
+        ("test_consultant@seita.nl", "Test ConsultancyClient Account"),
+        ("test_consultant_client@seita.nl", "Test ConsultancyClient Account"),
+    ):
+        fresh_db.session.add(
+            AutomationMonitoring(
+                user_id=users[email].id, account_id=accounts[account_name].id
+            )
+        )
     for email, active in (
         ("inactive_prosumer_admin@seita.nl", False),
         (None, True),
@@ -420,6 +466,42 @@ def automations_per_organisation(fresh_db, setup_roles_users_fresh_db):
     return automations
 
 
+@pytest.fixture()
+def automations_of_a_consultancy_and_its_client(fresh_db, automations_per_organisation):
+    """Add a failing automation on an asset of the consultancy's own organisation, next to those of the fixture.
+
+    The consultant may read it, as it is their own organisation, so the subscription is what decides whether it reaches their digest.
+    """
+    from flexmeasures.data.models.automations import Automation
+    from flexmeasures.data.models.data_sources import DataSource
+    from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
+    from flexmeasures.data.models.user import Account
+
+    accounts = {
+        account.name: account for account in fresh_db.session.scalars(select(Account))
+    }
+    asset_type = fresh_db.session.scalars(
+        select(GenericAssetType).filter_by(name="site")
+    ).one()
+    generator = fresh_db.session.scalars(
+        select(DataSource).filter_by(name="Monitored forecaster")
+    ).one()
+    automation = Automation(
+        asset=GenericAsset(
+            name="consultancy site",
+            generic_asset_type=asset_type,
+            owner=accounts["Test Consultancy Account"],
+        ),
+        name="consultancy forecasts",
+        cronstr="0 1 * * *",
+        generator=generator,
+    )
+    fresh_db.session.add(automation)
+    fresh_db.session.commit()
+    add_run(fresh_db, automation, DUE_AT, execution_state="failed")
+    return automation
+
+
 def emails_by_user(outbox) -> dict[str, str]:
     """Map each user who got their own digest to its body, leaving out the host's digest."""
     return {
@@ -433,12 +515,12 @@ def emails_by_user(outbox) -> dict[str, str]:
 def test_users_hear_only_about_the_automations_they_may_read(
     app, fresh_db, automations_per_organisation
 ):
-    """Account admins and consultants each get one digest, about their organisations' automations, while the host hears about all of them."""
+    """Subscribed users each get one digest, about their subscribed organisations' automations, while the host hears about all of them."""
     prosumer, client, public = (
         automations_per_organisation[key] for key in ("prosumer", "client", "public")
     )
 
-    result, outbox = monitor(app, "--notify-users")
+    result, outbox = monitor(app)
 
     assert result.exit_code == 0, result.output
     host_digests = [message for message in outbox if message.bcc]
@@ -448,7 +530,7 @@ def test_users_hear_only_about_the_automations_they_may_read(
         assert f"Automation {automation.id} " in host_digests[0].body
     digests = emails_by_user(outbox)
     # Plain users, inactive users, users without an email address,
-    # account admins of other organisations and consultancy users without the consultant role hear nothing.
+    # users of other organisations and users without a subscription hear nothing.
     assert set(digests) == {
         "test_prosumer_user_2@seita.nl",
         "test_consultant_client@seita.nl",
@@ -466,18 +548,167 @@ def test_users_hear_only_about_the_automations_they_may_read(
     assert "Sent a digest of failed automation runs to 3 user(s)." in result.output
 
 
-def test_user_digests_are_off_by_default(app, fresh_db, automations_per_organisation):
-    """Without --notify-users, only the host is told, and the runs still count as reported."""
+def test_the_digest_line_names_the_organisations_id(
+    app, fresh_db, automations_per_organisation
+):
+    """The line naming where an automation runs carries the organisation's id, so two organisations of the same name stay apart, in the host's digest as well as the user digests."""
+    client = automations_per_organisation["client"]
+    account = client.asset.owner
+    where = f"of organisation '{account.name}' (id {account.id})"
+
     result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    host_digest = next(message for message in outbox if message.bcc)
+    assert where in host_digest.body
+    assert where in emails_by_user(outbox)["test_consultant_client@seita.nl"]
+
+
+def test_a_consultant_hears_nothing_about_their_own_organisation_unless_subscribed(
+    app,
+    fresh_db,
+    automations_per_organisation,
+    automations_of_a_consultancy_and_its_client,
+):
+    """The consultant is subscribed to the client organisation only, so their own organisation's failure stays out of their digest, though they may read it."""
+    client = automations_per_organisation["client"]
+    own = automations_of_a_consultancy_and_its_client
+    assert own.asset.owner.name == "Test Consultancy Account"
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    digests = emails_by_user(outbox)
+    assert f"Automation {client.id} " in digests["test_consultant@seita.nl"]
+    assert f"Automation {own.id} " not in digests["test_consultant@seita.nl"]
+    # The host still hears about the new failure.
+    assert f"Automation {own.id} " in next(
+        message.body for message in outbox if message.bcc
+    )
+
+
+def test_a_consultant_subscribed_to_their_own_organisation_hears_about_it(
+    app,
+    fresh_db,
+    automations_per_organisation,
+    automations_of_a_consultancy_and_its_client,
+):
+    """Subscribing to their own organisation is how a consultant keeps hearing about it, and then the client's failures stay out instead."""
+    from flexmeasures.data.models.user import Account, User
+    from flexmeasures.data.services.automation_monitoring import (
+        set_monitored_accounts,
+    )
+
+    client = automations_per_organisation["client"]
+    own = automations_of_a_consultancy_and_its_client
+    consultant = fresh_db.session.scalars(
+        select(User).filter_by(email="test_consultant@seita.nl")
+    ).one()
+    own_account_id = fresh_db.session.scalars(
+        select(Account.id).filter_by(name="Test Consultancy Account")
+    ).one()
+    set_monitored_accounts(consultant, [own_account_id])
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    digest = emails_by_user(outbox)["test_consultant@seita.nl"]
+    assert f"Automation {own.id} " in digest
+    assert f"Automation {client.id} " not in digest
+
+
+def test_users_without_a_subscription_hear_nothing(
+    app, fresh_db, automations_per_organisation
+):
+    """A user who unsubscribes from an account no longer gets a digest about its automations, and the runs still count as reported."""
+    from flexmeasures.data.models.user import User
+    from flexmeasures.data.services.automation_monitoring import set_monitored_accounts
+
+    prosumer_admin = fresh_db.session.scalars(
+        select(User).filter_by(email="test_prosumer_user_2@seita.nl")
+    ).one()
+    set_monitored_accounts(prosumer_admin, [])
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    assert outbox[0].bcc == [RECIPIENT]
+    assert set(emails_by_user(outbox)) == {
+        "test_consultant_client@seita.nl",
+        "test_consultant@seita.nl",
+    }
+    assert all(
+        run.alerted_at is not None
+        for run in fresh_db.session.scalars(select(AutomationRun))
+    )
+
+
+def test_no_notify_users_sends_only_the_host_digest(
+    app, fresh_db, automations_per_organisation
+):
+    """With --no-notify-users, only the host is told on that run, and the runs still count as reported."""
+    result, outbox = monitor(app, "--no-notify-users")
 
     assert result.exit_code == 0, result.output
     assert len(outbox) == 1
     assert outbox[0].bcc == [RECIPIENT]
     assert emails_by_user(outbox) == {}
+    assert "Sent a digest of failed automation runs to" not in result.output
     assert all(
         run.alerted_at is not None
         for run in fresh_db.session.scalars(select(AutomationRun))
     )
+
+
+def test_a_consultant_who_lost_the_role_hears_nothing(
+    app, fresh_db, automations_per_organisation
+):
+    """A subscription that rests on a role takes no effect once the role is gone, and stays, so it comes back with the role."""
+    from flexmeasures.auth.policy import CONSULTANT_ROLE
+    from flexmeasures.data.models.user import User
+    from flexmeasures.data.services.automation_monitoring import (
+        get_monitored_account_ids,
+    )
+
+    consultant = fresh_db.session.scalars(
+        select(User).filter_by(email="test_consultant@seita.nl")
+    ).one()
+    client_account_id = automations_per_organisation["client"].asset.account_id
+    consultant.flexmeasures_roles = [
+        role for role in consultant.flexmeasures_roles if role.name != CONSULTANT_ROLE
+    ]
+    fresh_db.session.commit()
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    assert "test_consultant@seita.nl" not in emails_by_user(outbox)
+    assert "Sent a digest of failed automation runs to 2 user(s)." in result.output
+    assert get_monitored_account_ids(consultant) == {client_account_id}
+
+
+def test_a_deactivated_subscriber_hears_nothing(
+    app, fresh_db, automations_per_organisation
+):
+    """Deactivating a user takes them off the digest, though their subscription stays in the table."""
+    from flexmeasures.data.models.user import User
+    from flexmeasures.data.services.automation_monitoring import (
+        get_monitored_account_ids,
+    )
+
+    prosumer_admin = fresh_db.session.scalars(
+        select(User).filter_by(email="test_prosumer_user_2@seita.nl")
+    ).one()
+    prosumer_admin.active = False
+    fresh_db.session.commit()
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    assert "test_prosumer_user_2@seita.nl" not in emails_by_user(outbox)
+    assert get_monitored_account_ids(prosumer_admin) == {
+        automations_per_organisation["prosumer"].asset.account_id
+    }
 
 
 def test_a_user_digest_that_cannot_be_sent_is_not_sent_again(
@@ -495,7 +726,7 @@ def test_a_user_digest_that_cannot_be_sent_is_not_sent_again(
 
     monkeypatch.setattr(app.mail, "send", refuse_the_consultant)
 
-    result, outbox = monitor(app, "--notify-users")
+    result, outbox = monitor(app)
 
     assert result.exit_code == 0, result.output
     assert set(emails_by_user(outbox)) == {
@@ -545,12 +776,12 @@ def test_an_unmonitored_automation_is_reported_once_it_is_monitored_again(
 def test_users_hear_nothing_about_an_unmonitored_automation(
     app, fresh_db, automations_per_organisation
 ):
-    """Opting out of monitoring also keeps the automation out of the digests to account admins and consultants."""
+    """Opting out of monitoring also keeps the automation out of the digests to subscribed users."""
     client = automations_per_organisation["client"]
     client.monitored = False
     fresh_db.session.commit()
 
-    result, outbox = monitor(app, "--notify-users")
+    result, outbox = monitor(app)
 
     assert result.exit_code == 0, result.output
     assert f"Automation {client.id} " not in outbox[0].body
@@ -623,3 +854,393 @@ def test_the_digest_links_to_the_automation_once_the_base_url_is_set(
 
     assert result.exit_code == 0, result.output
     assert f"  runs and jobs: https://ems.example.test{link}" in outbox[0].body
+
+
+def test_digests_do_not_depend_on_the_order_users_are_processed_in(
+    app, fresh_db, setup_accounts_fresh_db, setup_roles_users_fresh_db
+):
+    """A plain user and a consultant of one organisation each get the digest their subscription says, whichever of them has the lower user id.
+
+    Regression test: the subscribable accounts were cached per account only, so the first candidate of an
+    organisation decided the set for all users of it, and a consultant processed after a plain user of the
+    same organisation heard about no client at all.
+    """
+    from flexmeasures.data.models.automations import AutomationMonitoring
+    from flexmeasures.data.models.data_sources import DataSource
+    from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
+    from flexmeasures.data.models.user import Account, AccountRole, Role, User
+
+    consultant_role = fresh_db.session.scalars(
+        select(Role).filter_by(name="consultant")
+    ).one()
+    member_role = fresh_db.session.scalars(
+        select(Role).filter_by(name="account-member")
+    ).one()
+    consultancy = Account(
+        name="Order Test Consultancy",
+        account_roles=[
+            fresh_db.session.scalars(
+                select(AccountRole).filter_by(name="Consultancy")
+            ).one()
+        ],
+    )
+    fresh_db.session.add(consultancy)
+    fresh_db.session.flush()
+    client = Account(
+        name="Order Test Client",
+        account_roles=[
+            fresh_db.session.scalars(
+                select(AccountRole).filter_by(name="ConsultancyClient")
+            ).one()
+        ],
+        consultancy_account_id=consultancy.id,
+    )
+    fresh_db.session.add(client)
+    fresh_db.session.flush()
+    # The plain user is created first, so it gets the lower id and is processed first.
+    plain = User(
+        username="Order test plain user",
+        email="order_test_plain@seita.nl",
+        account=consultancy,
+        flexmeasures_roles=[member_role],
+        active=True,
+        fs_uniquifier=uuid.uuid4().hex,
+    )
+    consultant = User(
+        username="Order test consultant",
+        email="order_test_consultant@seita.nl",
+        account=consultancy,
+        flexmeasures_roles=[member_role, consultant_role],
+        active=True,
+        fs_uniquifier=uuid.uuid4().hex,
+    )
+    fresh_db.session.add_all([plain, consultant])
+    fresh_db.session.flush()
+    fresh_db.session.add_all(
+        [
+            AutomationMonitoring(user_id=plain.id, account_id=consultancy.id),
+            AutomationMonitoring(user_id=consultant.id, account_id=client.id),
+        ]
+    )
+    asset_type = GenericAssetType(name="order test site")
+    generator = DataSource(name="Order test forecaster", type="forecaster")
+    automations = {}
+    for key, owner in (("consultancy", consultancy), ("client", client)):
+        automation = Automation(
+            asset=GenericAsset(
+                name=f"order test {key} site",
+                generic_asset_type=asset_type,
+                owner=owner,
+            ),
+            name=f"order test {key} forecasts",
+            cronstr="0 1 * * *",
+            generator=generator,
+        )
+        automations[key] = automation
+        fresh_db.session.add(automation)
+    fresh_db.session.commit()
+    for automation in automations.values():
+        add_run(fresh_db, automation, DUE_AT, execution_state="failed")
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    digests = emails_by_user(outbox)
+    consultant_digest = digests["order_test_consultant@seita.nl"]
+    assert f"Automation {automations['client'].id} " in consultant_digest
+    assert f"Automation {automations['consultancy'].id} " not in consultant_digest
+    plain_digest = digests["order_test_plain@seita.nl"]
+    assert f"Automation {automations['consultancy'].id} " in plain_digest
+    assert f"Automation {automations['client'].id} " not in plain_digest
+
+
+def test_admins_and_consultants_are_emailed_by_default_without_any_saved_choice(
+    app, fresh_db, automations_per_organisation
+):
+    """No subscription rows at all: the role alone subscribes account admins to their own organisation and consultants to each client organisation, so new ones are covered from day one."""
+    from flexmeasures.data.models.automations import AutomationMonitoring
+
+    fresh_db.session.execute(delete(AutomationMonitoring))
+    fresh_db.session.commit()
+    prosumer, client, _public = (
+        automations_per_organisation[key] for key in ("prosumer", "client", "public")
+    )
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    digests = emails_by_user(outbox)
+    assert f"Automation {prosumer.id} " in digests["test_prosumer_user_2@seita.nl"]
+    assert f"Automation {client.id} " in digests["test_consultant@seita.nl"]
+    assert f"Automation {client.id} " in digests["test_consultant_client@seita.nl"]
+    # Plain users are subscribed to nothing by default.
+    assert "test_prosumer_user@seita.nl" not in digests
+    assert "test_prosumer_user_3@seita.nl" not in digests
+
+
+def test_jobs_that_no_worker_started_are_reported_once_with_their_queue(
+    app, fresh_db, forecast_automation, freeze_server_now
+):
+    """A run whose jobs were queued, but which no worker started for half an hour, is reported once, naming the queue its jobs wait in."""
+    run_automations(app)
+    run = fresh_db.session.scalars(select(AutomationRun)).one()
+    assert run.first_enqueued_at == DUE_AT
+    assert {intent.queue for intent in run.job_intents} == {"forecasting"}
+
+    freeze_server_now(DUE_AT + timedelta(minutes=29))
+    result, outbox = monitor(app)
+    assert result.exit_code == 0, result.output
+    assert outbox == []
+
+    freeze_server_now(DUE_AT + timedelta(minutes=30))
+    result, outbox = monitor(app, "--not-started-after-minutes", "60")
+    assert result.exit_code == 0, result.output
+    assert outbox == []
+
+    result, outbox = monitor(app)
+    assert result.exit_code == 0, result.output
+    assert len(outbox) == 1
+    body = outbox[0].body
+    assert "failed once (jobs not started: 1)" in body
+    assert "no worker took the jobs on the 'forecasting' queue" in body
+    assert "no worker started within 30 minutes" in body
+    assert "Runs not dispatched" not in body
+    fresh_db.session.refresh(run)
+    assert run.alerted_at == DUE_AT + timedelta(minutes=30)
+
+    result, outbox = monitor(app)
+    assert result.exit_code == 0, result.output
+    assert outbox == []
+
+
+def test_a_run_reported_as_not_started_is_reported_again_if_it_fails_once_a_worker_took_it(
+    app, fresh_db, forecast_automation, freeze_server_now
+):
+    """A run reported because no worker started its jobs, whose jobs a worker takes later, and which then fails, is reported again, for that failure."""
+    run_automations(app)
+    run = fresh_db.session.scalars(select(AutomationRun)).one()
+    freeze_server_now(DUE_AT + timedelta(minutes=30))
+    result, outbox = monitor(app)
+    assert result.exit_code == 0, result.output
+    assert "jobs not started: 1" in outbox[0].body
+
+    # A worker is back, and the wrap-up job fails, as one of the cycle jobs it reports on is gone.
+    freeze_server_now(DUE_AT + timedelta(minutes=40))
+    queue = app.queues["forecasting"]
+    wrap_up = next(i for i in run.job_intents if i.kind == "forecast-wrap-up")
+    cycle = next(i for i in run.job_intents if i.kind == "forecast-cycle")
+    queue.fetch_job(cycle.rq_job_id).delete()
+    perform_job(app, wrap_up)
+    fresh_db.session.refresh(run)
+    assert run.execution_state == "failed"
+
+    freeze_server_now(DUE_AT + timedelta(minutes=41))
+    result, outbox = monitor(app)
+    assert result.exit_code == 0, result.output
+    assert len(outbox) == 1
+    assert "failed once (execution failed: 1)" in outbox[0].body
+    assert "no worker took the jobs" not in outbox[0].body
+
+    result, outbox = monitor(app)
+    assert result.exit_code == 0, result.output
+    assert outbox == []
+
+
+def test_a_run_reported_for_its_dispatch_is_not_reported_again_once_a_job_of_it_starts(
+    app, fresh_db, forecast_automation, freeze_server_now, mocker
+):
+    """A run whose dispatch was given up after queueing some of its jobs is reported once, also if a worker starts one of those jobs only later."""
+    queue = app.queues["forecasting"]
+    enqueue_job = queue.enqueue_job
+    n_enqueued = 0
+
+    def enqueue_only_the_first(job, *args, **kwargs):
+        nonlocal n_enqueued
+        n_enqueued += 1
+        if n_enqueued > 1:
+            raise RuntimeError("redis unavailable")
+        return enqueue_job(job, *args, **kwargs)
+
+    mocker.patch.object(queue, "enqueue_job", side_effect=enqueue_only_the_first)
+    run_automations(app, exit_code=1)
+    for attempt_no in range(2, AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS + 1):
+        freeze_server_now(DUE_AT + timedelta(hours=attempt_no))
+        run_automations(app, exit_code=1)
+    run = fresh_db.session.scalars(select(AutomationRun)).one()
+    fresh_db.session.refresh(run)
+    assert run.attempt_count == AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS
+    assert run.dispatch_state == "partially_queued"
+    result, outbox = monitor(app)
+    assert result.exit_code == 0, result.output
+    assert len(outbox) == 1
+
+    queued = next(i for i in run.job_intents if i.status == "queued")
+    record_automation_job_started(run.id, queued.logical_job_key)
+    fresh_db.session.refresh(run)
+    assert run.execution_state == "running"
+
+    result, outbox = monitor(app)
+    assert result.exit_code == 0, result.output
+    assert outbox == []
+
+
+def test_a_job_that_started_before_its_run_recorded_it_counts_as_started(
+    app, fresh_db, forecast_automation, freeze_server_now
+):
+    """A job whose start did not reach its run's record is recorded as started from Redis, so that its run is not reported as never started."""
+    from rq.job import JobStatus
+
+    from flexmeasures.data.services.automations import (
+        reconcile_unfinished_automation_jobs,
+    )
+
+    run_automations(app)
+    run = fresh_db.session.scalars(select(AutomationRun)).one()
+    intent = next(i for i in run.job_intents if i.kind == "forecast-cycle")
+    queue = app.queues["forecasting"]
+    queue.fetch_job(intent.rq_job_id).set_status(JobStatus.STARTED)
+
+    freeze_server_now(DUE_AT + timedelta(minutes=1))
+    reconcile_unfinished_automation_jobs()
+
+    fresh_db.session.refresh(run)
+    fresh_db.session.refresh(intent)
+    assert intent.started_at == DUE_AT + timedelta(minutes=1)
+    assert run.execution_state == "running"
+    freeze_server_now(DUE_AT + timedelta(minutes=30))
+    result, outbox = monitor(app)
+    assert result.exit_code == 0, result.output
+    assert outbox == []
+
+
+def test_a_runner_outage_is_reported_once_per_automation(
+    app, fresh_db, forecast_automation, freeze_server_now
+):
+    """An automation whose run has been due for 15 minutes without being dispatched is reported, once, until a runner dispatches it again."""
+    freeze_server_now(DUE_AT + timedelta(minutes=14))
+    result, outbox = monitor(app)
+    assert result.exit_code == 0, result.output
+    assert outbox == []
+
+    freeze_server_now(DUE_AT + timedelta(minutes=15))
+    result, outbox = monitor(app, "--not-dispatched-after-minutes", "16")
+    assert result.exit_code == 0, result.output
+    assert outbox == []
+
+    result, outbox = monitor(app)
+    assert result.exit_code == 0, result.output
+    assert len(outbox) == 1
+    assert outbox[0].subject == "Runs of 1 automation(s) not dispatched"
+    body = outbox[0].body
+    assert "Runs not dispatched" in body
+    assert (
+        f"Automation {forecast_automation.id} 'Monitored forecasts' (forecasting)"
+        in body
+    )
+    assert "not dispatched: its runs due from 2026-08-05 01:00 UTC on" in body
+    assert "check that `flexmeasures jobs run-automations` runs every minute" in body
+    assert "check the logs" not in body
+    assert "1 automation(s) not dispatched" in result.output
+    # Nothing about the run itself was recorded, so the runner can still catch it up.
+    assert fresh_db.session.scalars(select(AutomationRun)).all() == []
+
+    # The outage goes on, and the next day's run is missed, too, but that is the same outage.
+    for moment in (
+        DUE_AT + timedelta(minutes=25),
+        DUE_AT + timedelta(days=1, minutes=15),
+    ):
+        freeze_server_now(moment)
+        result, outbox = monitor(app)
+        assert result.exit_code == 0, result.output
+        assert outbox == [], moment
+        assert "All good" in result.output
+
+    # A runner is back, and catches up the latest missed run.
+    run_automations(app)
+    run = fresh_db.session.scalars(select(AutomationRun)).one()
+    assert run.scheduled_at == DUE_AT + timedelta(days=1)
+    result, outbox = monitor(app)
+    assert result.exit_code == 0, result.output
+    assert outbox == []
+
+    # Once it is gone again, the next missed run is a new outage.
+    freeze_server_now(DUE_AT + timedelta(days=2, minutes=15))
+    result, outbox = monitor(app, "--not-started-after-minutes", "6000")
+    assert result.exit_code == 0, result.output
+    assert len(outbox) == 1
+    assert "not dispatched: its runs due from 2026-08-07 01:00 UTC on" in outbox[0].body
+
+
+def test_a_frequent_automation_is_reported_from_its_first_missed_run(
+    app, fresh_db, forecast_automation, freeze_server_now
+):
+    """However often an automation is due, its latest run is always recent, so it is the first run it missed that counts."""
+    forecast_automation.cronstr = "*/15 * * * *"
+    fresh_db.session.commit()
+
+    freeze_server_now(DUE_AT + timedelta(minutes=15))
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    assert len(outbox) == 1
+    assert "not dispatched: its runs due from 2026-08-05 01:00 UTC on" in outbox[0].body
+
+
+def test_a_run_skipped_as_too_old_to_catch_up_counts_as_dispatched(
+    app, fresh_db, forecast_automation, freeze_server_now
+):
+    """A runner that skips a missed run on purpose (see --max-catchup) records it, so the monitor does not report it as not dispatched."""
+    from flexmeasures.cli.jobs import run_automations as run_automations_command
+
+    freeze_server_now(DUE_AT + timedelta(minutes=20))
+    result = app.test_cli_runner().invoke(
+        run_automations_command, ["--max-catchup", "5"]
+    )
+    assert result.exit_code == 0, result.output
+    run = fresh_db.session.scalars(select(AutomationRun)).one()
+    assert run.execution_state == "skipped"
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    assert outbox == []
+
+
+@pytest.mark.parametrize("column", ["active", "monitored"])
+def test_inactive_and_unmonitored_automations_are_not_reported_as_not_dispatched(
+    app, fresh_db, forecast_automation, freeze_server_now, column
+):
+    """An inactive automation is not due at all, and an automation that opted out of monitoring is left out, like its failures."""
+    setattr(forecast_automation, column, False)
+    fresh_db.session.commit()
+    freeze_server_now(DUE_AT + timedelta(hours=1))
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    assert outbox == []
+
+
+def test_users_hear_about_their_automations_that_were_not_dispatched(
+    app, fresh_db, automations_per_organisation, freeze_server_now
+):
+    """Subscribed users hear which of their automations were not dispatched, without the hint for the host, next to their failures."""
+    prosumer = automations_per_organisation["prosumer"]
+    # Two days later, the daily run of each automation was due a day ago.
+    freeze_server_now(prosumer.created_at + timedelta(days=2))
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    host_digest = next(message for message in outbox if message.bcc)
+    assert (
+        host_digest.subject
+        == "Failed runs of 3 automation(s); Runs of 3 automation(s) not dispatched"
+    )
+    assert "check the logs" in host_digest.body
+    assert "flexmeasures jobs run-automations" in host_digest.body
+    body = emails_by_user(outbox)["test_prosumer_user_2@seita.nl"]
+    assert "Runs not dispatched: these automations on assets you look after" in body
+    assert body.count(f"Automation {prosumer.id} ") == 2
+    assert "flexmeasures jobs run-automations" not in body
+    assert "The host of this server was told, too." in body
