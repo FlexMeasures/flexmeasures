@@ -40,6 +40,7 @@ from flexmeasures.data.models.generic_assets import GenericAssetType, GenericAss
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.planning.utils import initialize_index
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
+from flexmeasures.data.models.system_notifications import SystemNotificationType
 from flexmeasures.data.models.user import User, Role, Account, AccountRole
 
 from flexmeasures.utils.time_utils import as_server_time, server_now
@@ -301,6 +302,18 @@ def setup_roles_users(db, setup_accounts) -> dict[str, User]:
 @pytest.fixture(scope="function")
 def setup_roles_users_fresh_db(fresh_db, setup_accounts_fresh_db) -> dict[str, User]:
     return create_roles_users(fresh_db, setup_accounts_fresh_db)
+
+
+@pytest.fixture(scope="function")
+def system_notification_types_fresh_db(fresh_db) -> list[SystemNotificationType]:
+    """The types of system notifications which the database migrations add."""
+    notification_types = [
+        SystemNotificationType(name="Downtime", description="Planned maintenance."),
+        SystemNotificationType(name="New releases", description="Upgrades."),
+    ]
+    fresh_db.session.add_all(notification_types)
+    fresh_db.session.commit()
+    return notification_types
 
 
 def create_roles_users(db, test_accounts) -> dict[str, User]:
