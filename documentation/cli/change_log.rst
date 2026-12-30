@@ -11,6 +11,8 @@ since v1.3.0 | January xx, 2027
 * ``flexmeasures delete beliefs`` names the given ``--source``, ``--start`` and ``--end`` in its prompt and its final message, and no longer deletes events that end after ``--end`` when another sensor has a finer resolution [see `PR #3124 <https://www.github.com/FlexMeasures/flexmeasures/pull/3124>`_].
 * ``flexmeasures delete beliefs --asset`` no longer deletes the beliefs of child assets, unless ``--offspring`` is given. That option had no effect before, as child assets were always included [see `PR #3124 <https://www.github.com/FlexMeasures/flexmeasures/pull/3124>`_].
 * ``flexmeasures edit transfer-parenthood`` refuses to give an asset itself or one of its descendants as its parent, instead of running forever.
+* ``flexmeasures edit resample-data`` resamples by the sensor attribute ``cell-method``, like posted data: ``sum`` is split or summed, and ``maximum``, ``minimum`` and ``point`` take the maximum, minimum or last value when going to a coarser resolution. It refuses what the installed version of timely-beliefs does not support, without changing anything, and its integrity check also shows the total for ``sum`` [see `PR #3136 <https://www.github.com/FlexMeasures/flexmeasures/pull/3136>`_].
+* ``flexmeasures monitor automations`` also lists, under "Runs not dispatched", the active automations with a run that no runner dispatched for too long (``--not-dispatched-after-minutes``), once per outage, and reports a run whose jobs no worker started for too long (``--not-started-after-minutes``), naming the queues its jobs wait in [see `PR #3088 <https://www.github.com/FlexMeasures/flexmeasures/pull/3088>`_].
 
 since v1.2.1 | December 21, 2026
 =================================

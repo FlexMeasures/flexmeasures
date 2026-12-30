@@ -3,9 +3,9 @@ from flexmeasures.data.models.user import Account
 
 # The colour of cards in the dark theme (--fm-surface in flexmeasures.css).
 DARK_SURFACE_COLOR = "#1d2329"
-# The contrast that WCAG 2 asks for text of a normal size at its strictest level (AAA).
-# At level AA (4.5), dark primary colours turn into a dull grey.
-MIN_TEXT_CONTRAST = 7
+# The contrast of text in the primary colour, such as titles, which is about that of normal text in the dark theme (--fm-text).
+# With less, dark primary colours turn into the grey we use for secondary text, so that titles look less important than the text below them.
+MIN_TEXT_CONTRAST = 12
 
 
 def get_color_settings(account: Account | None) -> dict:
@@ -159,7 +159,7 @@ def lighten_until_legible(hex_color: str, background_color: str) -> str:
         >>> lighten_until_legible("#ffcc00", "#000000")
         '#ffcc00'
         >>> lighten_until_legible("#000000", "#000000")
-        '#999999'
+        '#c6c6c6'
     """
     for percentage in range(0, 101, 2):
         lightened = lighten_color(hex_color, percentage)
