@@ -625,6 +625,10 @@ The sensor-referenced form is convenient when you pass the whole flex-model in o
 
 Here, the battery and PV installation may each individually schedule up to 2 kW, but their combined power flowing through the shared inverter is hard-limited to 2.5 kW.
 
+A group only takes part in the schedule if at least one device in the flex-model belongs to it.
+A group without members (such as a phase of the connection with nothing on it) is left out, with a warning in the logs, as is any other entry with only settings, such as a ``power-capacity``, and no sensor to record a schedule on.
+An exception is a group without members that does have a ``consumption`` or ``production`` output sensor: it looks just like a device, and is scheduled as one, so leave its entry out of the flex-model.
+
 .. _several_groups:
 
 Several groups: the phases of a connection
@@ -686,6 +690,23 @@ For a single-phase device it decides which limit it counts towards, so with the 
 A device in several groups that sets ``react`` cannot have a group with a ``consumption-capacity`` or ``production-capacity`` among them:
 how far such breach-priced limits should give way to a deviation is not worked out yet for devices in several groups.
 A ``power-capacity``, such as that of the phases above, does go together with ``react`` (see :ref:`reaction_groups`).
+
+.. _absent_devices:
+
+Devices that are away
+~~~~~~~~~~~~~~~~~~~~~
+
+A device may be away for a while, such as a car that is not plugged in. How to leave it out of the schedule depends on where its flex-model is kept:
+
+- If you pass its whole flex-model with each request, just leave the device out.
+- If (part of) its flex-model is stored on its asset, the device takes part in every schedule of the site, also in those whose request does not mention it. Then pass an entry for it with a ``power-capacity`` of 0 kW, which overrides the stored one:
+
+.. code-block:: json
+
+    {"sensor": 3, "power-capacity": "0 kW"}
+
+The device then stays at zero power for the whole schedule, and needs no recent state of charge.
+For a device that is away for only a part of the schedule, pass its ``consumption-capacity`` and ``production-capacity`` as time series that are zero while it is away.
 
 .. _inflexible_devices_in_flex_model:
 
