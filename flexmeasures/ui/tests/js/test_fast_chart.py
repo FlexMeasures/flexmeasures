@@ -420,7 +420,7 @@ def test_many_sessions_share_a_few_series_and_stay_apart(assert_js, echarts_avai
 
 
 def test_hovering_a_session_highlights_no_other_charger(assert_js, echarts_available):
-    """Hovering a session leaves the sessions of other chargers alone, while the ruler still highlights the power point below it.
+    """Hovering a session, or between two sessions, highlights no other charger, while the ruler still highlights the power point below it.
 
     The ruler highlights the point nearest in time on every linked subplot,
     and in the sessions subplot that is often a point of another charger's session.
@@ -472,6 +472,15 @@ def test_hovering_a_session_highlights_no_other_charger(assert_js, echarts_avail
         const highlightedNames = [...highlighted].join(", ");
         check("hovering Charger 4's session leaves Charger 5's alone", !highlighted.has("Charger 5"), highlightedNames);
         check("the ruler still highlights the power point below", highlighted.has("charge points power"), highlightedNames);
+
+        // Halfway between the rows of the two chargers, where there is no session.
+        highlighted.clear();
+        const nextY = chart.convertToPixel({xAxisIndex: 0, yAxisIndex: 0}, [start + 2.5 * hour, 1])[1];
+        for (const dx of [2, 3]) {
+            canvas.dispatchEvent(new MouseEvent("mousemove", {clientX: rect.left + x + dx, clientY: rect.top + (y + nextY) / 2, bubbles: true}));
+        }
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        check("between two sessions, neither is highlighted", ![...highlighted].some((name) => name.startsWith("Charger")), [...highlighted].join(", "));
     """)
 
 
