@@ -378,7 +378,9 @@ def test_a_job_that_failed_for_an_earlier_one_runs_once_that_one_succeeded(
     queue = app.queues["scheduling"]
     fresh_db.session.refresh(jobs["device-1"])
     fresh_db.session.refresh(jobs["device-2"])
-    assert jobs["device-1"].retry_count == jobs["device-2"].retry_count == 1
+    assert jobs["device-1"].retry_count == 1
+    # device-2 never ran, so it keeps all of its own retries.
+    assert jobs["device-2"].retry_count == 0
     assert _rq_status(app, jobs["device-1"]) == "queued"
     assert (
         _rq_status(app, jobs["device-2"]) == "deferred"

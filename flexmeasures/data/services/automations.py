@@ -1430,10 +1430,15 @@ def _fetch_rq_job(job: AutomationRunJob) -> Job:
     )
 
 
-def _mark_job_retried(job: AutomationRunJob) -> None:
-    """Record on a job of a run that it was put back in its queue (not committed yet)."""
+def _mark_job_retried(job: AutomationRunJob, waits: bool = False) -> None:
+    """Record on a job of a run that it was put back in its queue (not committed yet).
+
+    :param waits:   whether the job waits for another job that is retried.
+                    If it only failed because that one did, this counts as none of its own retries.
+    """
+    if not (waits and job.last_error_type == UpstreamSchedulingFailure.__name__):
+        job.retry_count += 1
     job.status = "queued"
-    job.retry_count += 1
     job.retry_due_at = None
     job.started_at = None
     job.finished_at = None
@@ -1496,8 +1501,9 @@ def _requeue_failed_job(
     rq_job.meta.pop("exception", None)
     rq_job.save_meta()
     queue.failed_job_registry.requeue(rq_job)
-    for retried in (job, *dependents):
-        _mark_job_retried(retried)
+    _mark_job_retried(job)
+    for dependent in dependents:
+        _mark_job_retried(dependent, waits=True)
     return True
 
 

@@ -521,6 +521,7 @@ If the platform failed the job, it is always retried, also with ``max-job-retrie
 
 For any other failure, such as missing data, a time-out, an infeasible schedule or a job that was killed for using too much memory, ``max-job-retries`` says how often to retry it.
 All retries of a job share one count, and a higher ``max-job-retries`` also applies to the failures above.
+A job that is queued again only because it waited for a job that failed, such as a later device of a sequential schedule, keeps all of its own retries.
 
 For example, an automation that computes a schedule every hour, with ``max-job-retries`` set to 2 and ``job-retry-delay`` set to ``PT10M``,
 queues a failed scheduling job again at least 10 minutes after it failed, and once more at least 10 minutes after that, should it fail again.
