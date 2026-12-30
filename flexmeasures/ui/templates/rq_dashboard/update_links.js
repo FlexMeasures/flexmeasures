@@ -9,11 +9,21 @@ function updateLinks() {
     });
 }
 
+// Let a row with only a message (such as "No queues.") span the whole table, as RQ dashboard counts too few columns
+function spanMessageRows() {
+    document.querySelectorAll('tbody td[colspan]:only-child').forEach(cell => {
+        const numColumns = cell.closest('table').querySelectorAll('thead th').length;
+        // Only when needed, as changing the table while we observe it would call us again
+        if (cell.colSpan !== numColumns) cell.colSpan = numColumns;
+    });
+}
+
 // Function to check if the table is done loading
 function checkTableAndUpdate(mutationsList, observer) {
     const loadingRow = document.querySelector('tbody tr');
     if (loadingRow && loadingRow.textContent.trim() !== 'Loading...') {
         updateLinks();
+        spanMessageRows();
         observer.disconnect();  // Stop observing once the table is updated
     }
 }
@@ -23,4 +33,7 @@ const observer = new MutationObserver(checkTableAndUpdate);
 
 // Start observing the tbody element for child list changes
 const tbody = document.querySelector('tbody');
-observer.observe(tbody, { childList: true, subtree: true });
+if (tbody) {  // the page of a single job has no table
+    spanMessageRows();
+    observer.observe(tbody, { childList: true, subtree: true });
+}
