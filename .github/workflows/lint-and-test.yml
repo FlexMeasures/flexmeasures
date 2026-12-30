@@ -96,11 +96,21 @@ jobs:
         # so a cache hit costs no downloads, and the step fails if a download does not match its hash.
         run: uv run python -m flexmeasures.ui.utils.fetch_vendor_assets
 
+      - name: Create a test database for each parallel test worker
+        # As copies of the test database, so that they have its extensions.
+        run: |
+          for i in $(seq 0 $((TEST_WORKERS - 1))); do
+            createdb --template=flexmeasures_test "flexmeasures_test_gw$i"
+          done
+
       - name: Run all tests (and record coverage, on one Python version)
         # NB the --ignore and -k "not ..." statements are not used to ignore test modules,
         # but only to ignore some modules with doctests that do not (yet) pass (e.g. requiring app contexts)
+        # Each file stays on one worker (loadfile), as the tests in a file may share a database.
         run: |
           uv run pytest -v \
+          -n "$TEST_WORKERS" --dist loadfile \
+          --durations=25 \
           --doctest-modules \
           --ignore documentation \
           --ignore wsgi.py \
@@ -122,6 +132,7 @@ jobs:
           fail-on-error: false
         if: ${{ matrix.coverage == 'yes' }}
     env:
+      TEST_WORKERS: 4  # one per core of the runner
       PGHOST: 127.0.0.1
       PGPORT: 5432
       PGUSER: flexmeasures_test
