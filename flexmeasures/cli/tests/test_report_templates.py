@@ -16,6 +16,7 @@ from flexmeasures.data.models.reporting.aggregator import AggregatorReporter
 from flexmeasures.data.models.reporting.pandas_reporter import PandasReporter
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
 from flexmeasures.data.services.automations import prepare_report_parameters
+from flexmeasures.data.services.generator_results import save_generator_results
 from flexmeasures.data.services.report_templates import (
     PLACEHOLDER,
     find_placeholders,
@@ -658,6 +659,80 @@ def test_regularise_template_interpolates_onto_a_grid(
     assert dict(zip(starts, report.values.T[0])) == pytest.approx(
         {"00:00": 10, "00:15": 30, "00:30": 50, "00:45": 65}
     )
+
+
+@pytest.mark.parametrize(
+    "timing",
+    [{"prior": "2023-04-11T02:00:00+00:00"}, {"belief-horizon": "PT0H"}],
+    ids=["prior", "belief-horizon"],
+)
+@pytest.mark.parametrize(
+    "template_name, output_resolution",
+    [
+        ("regularise", timedelta(0)),
+        ("regularise", timedelta(minutes=15)),
+        ("meter-readings-to-flow", timedelta(0)),
+        ("meter-readings-to-flow", timedelta(minutes=15)),
+    ],
+)
+def test_templates_without_resolution_check_record_the_report_belief_time(
+    app,
+    fresh_db,
+    setup_dummy_asset_fresh_db,
+    template_name,
+    output_resolution,
+    timing,
+):
+    """A template that does not check the output resolution records its results as believed at the time of the report, or at the belief horizon it asks for, on an instantaneous or an interval sensor.
+
+    The belief horizon is saved from the frame's resolution and read back with the sensor's,
+    so a frame keeping the resolution of its instantaneous input would be recorded as believed one interval later,
+    and a flow keeping the belief time of its opening reading as believed before its closing reading.
+    """
+    template = get_report_template(template_name)
+    config = deepcopy(template["config"])
+    if template_name == "meter-readings-to-flow":
+        config["transformations"][2]["args"] = [0]
+        config["transformations"][3]["args"] = [5]
+
+    asset = fresh_db.session.get(GenericAsset, setup_dummy_asset_fresh_db)
+    quarter = timedelta(minutes=15)
+    readings = Sensor(
+        "readings", generic_asset=asset, event_resolution=timedelta(0), unit="kWh"
+    )
+    output = Sensor(
+        "output", generic_asset=asset, event_resolution=output_resolution, unit="kWh"
+    )
+    fresh_db.session.add_all([readings, output])
+    fresh_db.session.flush()
+    start = datetime(2023, 4, 10, tzinfo=timezone.utc)
+    _save_values(fresh_db, readings, start, [10, 11, 13, 14, 16], quarter)
+    fresh_db.session.commit()
+
+    belief_time = datetime(2023, 4, 11, 2, tzinfo=timezone.utc)
+    parameters = _fill_sensors(template["parameters"], [readings.id], [output.id])
+    results = PandasReporter(config=config).compute(
+        parameters={
+            **{
+                field: value
+                for field, value in parameters.items()
+                if field not in ("start-offset", "end-offset")
+            },
+            "start": "2023-04-10T00:00:00+00:00",
+            "end": "2023-04-10T01:00:00+00:00",
+            **timing,
+        }
+    )
+    save_generator_results(results)
+    fresh_db.session.commit()
+
+    stored = output.search_beliefs(most_recent_beliefs_only=False)
+    assert not stored.empty
+    if "prior" in timing:
+        assert set(stored.belief_times) == {pd.Timestamp(belief_time)}
+    else:
+        # a horizon of 0 means known at the end of each event, as the output sensor defines it
+        assert set(stored.belief_horizons) == {timedelta(0)}
 
 
 def test_show_report_templates(app):
