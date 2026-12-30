@@ -11,7 +11,6 @@ from flexmeasures.data.schemas.forecasting.pipeline import (
     TrainPredictPipelineConfigSchema,
     ForecasterParametersSchema,
 )
-import isodate
 import json
 import yaml
 from pathlib import Path
@@ -112,8 +111,10 @@ from flexmeasures.data.schemas import (
     AccountIdField,
     AwareDateTimeField,
     DurationField,
+    EventResolutionField,
     LatitudeField,
     LongitudeField,
+    ResolutionField,
     SensorIdField,
     AssetIdField,
 )
@@ -138,7 +139,11 @@ from flexmeasures.data.services.data_sources import (
 from flexmeasures.data.services.utils import get_or_create_model
 from flexmeasures.utils import flexmeasures_inflection
 from flexmeasures.utils.flexmeasures_inflection import pluralize
-from flexmeasures.utils.time_utils import server_now, apply_offset_chain
+from flexmeasures.utils.time_utils import (
+    apply_offset_chain,
+    duration_isoformat,
+    server_now,
+)
 from flexmeasures.utils.unit_utils import convert_units, ur
 from flexmeasures.cli.utils import (
     validate_color_cli,
@@ -498,12 +503,12 @@ def new_user(
     "--event-resolution",
     required=True,
     type=str,
-    help="Expected resolution of the data in ISO8601 duration string",
+    help="Expected resolution of the data in ISO8601 duration string, such as PT15M, PT1H, P1D (a calendar day in the timezone of the sensor) or P1M (a calendar month)",
 )
 @click.option(
     "--timezone",
     required=True,
-    help="Timezone as string, e.g. 'UTC' or 'Europe/Amsterdam'",
+    help="Timezone as string, e.g. 'UTC' or 'Europe/Amsterdam'. Days, months and years start at midnight in this timezone, also when data is resampled to them.",
 )
 @click.option(
     "--asset",
@@ -537,13 +542,14 @@ def add_sensor(asset: GenericAsset, **args):
             **MsgStyle.WARN,
         )
         timedelta_event_resolution = timedelta(minutes=int(args["event_resolution"]))
-        isodate_event_resolution = isodate.duration_isoformat(
-            timedelta_event_resolution
-        )
+        isodate_event_resolution = duration_isoformat(timedelta_event_resolution)
         args["event_resolution"] = isodate_event_resolution
     args["generic_asset_id"] = asset.id
 
     check_errors(SensorSchema().validate(args))
+    args["event_resolution"] = EventResolutionField().deserialize(
+        args["event_resolution"]
+    )
 
     sensor = Sensor(**args)
     if not isinstance(attributes, dict):
@@ -2270,7 +2276,7 @@ def add_automation(  # noqa: C901
 @click.option(
     "--resolution",
     "resolution",
-    type=DurationField(),
+    type=ResolutionField(),
     required=False,
     help=AssetTriggerSchema._declared_fields["resolution"].metadata["description"],
 )
@@ -2521,7 +2527,7 @@ def add_schedule(  # noqa C901
 @click.option(
     "--resolution",
     "resolution",
-    type=DurationField(),
+    type=ResolutionField(),
     required=False,
     help="Time resolution of the input time series to employ for the calculations. Follow up with a ISO 8601 duration string",
 )
@@ -2759,7 +2765,7 @@ def add_report(  # noqa: C901
     if ("end" not in parameters) and (end is not None):
         parameters["end"] = end.isoformat()
     if ("resolution" not in parameters) and (resolution is not None):
-        parameters["resolution"] = pd.Timedelta(resolution).isoformat()
+        parameters["resolution"] = duration_isoformat(resolution)
 
     reporter.set_job_trigger("CLI")
 
@@ -3289,9 +3295,6 @@ def add_toy_account(kind: str, name: str, client_version: str | None, shell_vars
             click.echo(f"{variable_name}={variable_value}")
 
 
-app.cli.add_command(fm_add_data)
-
-
 def check_timezone(timezone):
     try:
         pytz.timezone(timezone)
@@ -3363,3 +3366,95 @@ def _assemble_plugin_automation_payload(
             "The source already determines the generator and its configuration."
         )
     return config, parameters
+
+
+@fm_add_data.command("connector")
+@with_appcontext
+@click.option(
+    "--name",
+    type=str,
+    required=True,
+    help="Name of the connector, as the connector pages show it.",
+)
+@click.option(
+    "--asset",
+    "asset",
+    type=GenericAssetIdField(),
+    required=True,
+    help="ID of the asset whose devices the connector pairs. On pairing, the connector gets a user in the asset's organisation, as a member.",
+)
+@click.option(
+    "--code-ttl",
+    "code_ttl",
+    type=click.IntRange(min=1, max=24 * 60),
+    default=15,
+    show_default=True,
+    help="Minutes the installation code is valid.",
+)
+def add_connector(name: str, asset: GenericAsset, code_ttl: int):
+    """Register a connector daemon, which pairs with this server by the installation code printed here, and then checks in.
+
+    The code is shown once; start the connector with this server's address (FLEXMEASURES_CONNECTOR_LINK_ORIGIN) and the code.
+    """
+    from flexmeasures.data.services.connector_pairing import create_registration
+
+    try:
+        registration, code = create_registration(
+            name, asset, ttl=timedelta(minutes=code_ttl)
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc))
+    db.session.commit()
+    _print_installation_code(registration, code)
+
+
+@fm_add_data.command("connector-installation-code")
+@with_appcontext
+@click.option(
+    "--connector",
+    "slug",
+    type=str,
+    required=True,
+    help="Slug of the registered connector, as in its page's address (/connectors/<slug>).",
+)
+@click.option(
+    "--code-ttl",
+    "code_ttl",
+    type=click.IntRange(min=1, max=24 * 60),
+    default=15,
+    show_default=True,
+    help="Minutes the installation code is valid.",
+)
+def add_connector_installation_code(slug: str, code_ttl: int):
+    """Hand out a new installation code for a registered connector, such as one which lost its token; pairing with it replaces the connector's token."""
+    from flexmeasures.data.services.connector_pairing import (
+        new_installation_code,
+        registration_by_slug,
+    )
+
+    registration = registration_by_slug(slug)
+    if registration is None:
+        raise click.ClickException(f"No connector '{slug}' is registered.")
+    code = new_installation_code(registration, ttl=timedelta(minutes=code_ttl))
+    db.session.commit()
+    _print_installation_code(registration, code)
+
+
+def _print_installation_code(registration, code) -> None:
+    origin = app.config.get("FLEXMEASURES_CONNECTOR_LINK_ORIGIN")
+    click.secho(
+        f"Connector '{registration.name}' (slug {registration.slug}, ID {registration.id}) for organisation '{registration.account.name}'.",
+        **MsgStyle.SUCCESS,
+    )
+    click.echo(f"Installation code: {code.code}")
+    click.echo(f"Valid until: {code.expires_at.isoformat()}")
+    if origin:
+        click.echo(f"FlexMeasures address: {origin}")
+    else:
+        click.secho(
+            "FLEXMEASURES_CONNECTOR_LINK_ORIGIN is not set, so connectors cannot pair with this server yet.",
+            **MsgStyle.WARN,
+        )
+
+
+app.cli.add_command(fm_add_data)

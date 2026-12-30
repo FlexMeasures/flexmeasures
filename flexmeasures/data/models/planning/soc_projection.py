@@ -8,10 +8,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Literal
 
+import numpy as np
 import pandas as pd
 
+from flexmeasures.data.models.planning.scheduling_problem import PowerBand
 from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.schemas.scheduling.utils import is_on_schedule_tick
+from flexmeasures.utils.time_utils import ceil_to_resolution, floor_to_resolution
 from flexmeasures.utils.unit_utils import ur
 
 logger = logging.getLogger(__name__)
@@ -162,7 +165,7 @@ def _reachable_energy(
     """
     if end <= start:
         return 0
-    tick = start.floor(resolution)
+    tick = floor_to_resolution(start, resolution)
     if capacity.index.tz is not None:
         tick = tick.tz_convert(capacity.index.tz)
     capacity_in_mw = capacity.get(tick)
@@ -181,6 +184,54 @@ def _reachable_energy(
     return stock_rate_in_mw * ((end - start) / pd.Timedelta(hours=1))
 
 
+def efficiencies_at_fastest_stock_change(
+    bands: list[PowerBand],
+    consumption_capacity: pd.Series,
+    production_capacity: pd.Series,
+) -> tuple[pd.Series, pd.Series]:
+    """The charging and discharging efficiency at which a device at full capacity would move its stock as fast as its operation modes allow.
+
+    For a device whose operation modes convert at efficiencies of their own:
+    the mode that moves the stock the fastest need not run at the device's capacity, nor be the most efficient one.
+    The projection multiplies (or divides) the capacity by one efficiency (see :func:`_reachable_energy`),
+    so this gives the efficiency that makes the outcome right.
+    A mode that needs more power than the capacity of a time step cannot run then, so it does not count there.
+    """
+
+    def usable(capacity: pd.Series, least: float, most: float) -> pd.Series:
+        """The power a mode can run at, up to the capacity, or 0 where the mode does not fit within the capacity."""
+        fits = capacity >= least - 1e-9  # a tolerance for rounding in unit conversions
+        return capacity.clip(upper=most).where(fits, 0)
+
+    def fastest(rates: list[pd.Series], index: pd.Index) -> pd.Series:
+        return pd.concat([pd.Series(0.0, index=index), *rates], axis=1).max(axis=1)
+
+    charging_rate = fastest(
+        [
+            usable(consumption_capacity, band.min, band.max)
+            * np.array(band.up_efficiency)
+            for band in bands
+            if band.max > 0
+        ],
+        consumption_capacity.index,
+    )
+    discharging_rate = fastest(
+        [
+            usable(production_capacity, -band.max, -band.min)
+            / np.array(band.down_efficiency)
+            for band in bands
+            if band.min < 0
+        ],
+        production_capacity.index,
+    )
+    # Without capacity, the stock does not move, whatever the efficiency (0 / 0 gives NaN, which counts as an efficiency of 1).
+    # A device that cannot discharge at all gets an infinite discharging efficiency, so a stock that does not drop.
+    return (
+        charging_rate / consumption_capacity,
+        production_capacity / discharging_rate,
+    )
+
+
 def _add_soc_bound(
     soc_events: list[dict[str, datetime | float]],
     soc_event: dict[str, datetime | float],
@@ -191,10 +242,13 @@ def _add_soc_bound(
     If an event with the same start and end already exists, the stricter bound wins:
     the maximum of two lower bounds, or the minimum of two upper bounds.
     """
+    # Compare as pandas timestamps: Python's datetimes in the hour that occurs twice never equal those in another timezone.
+    start, end = pd.Timestamp(soc_event["start"]), pd.Timestamp(soc_event["end"])
     for existing_event in soc_events:
-        if existing_event.get("start") == soc_event.get("start") and existing_event.get(
-            "end"
-        ) == soc_event.get("end"):
+        if (
+            pd.Timestamp(existing_event["start"]) == start
+            and pd.Timestamp(existing_event["end"]) == end
+        ):
             existing_value = _soc_value_in_mwh(existing_event["value"])
             soc_value = _soc_value_in_mwh(soc_event["value"])
             existing_event["value"] = (
@@ -282,8 +336,8 @@ class _SocProjection:
         SoC limits, and merges it into the projected minima or maxima (keeping
         the stricter bound if one already exists on the same tick).
         """
-        previous_tick = event_time.floor(self.resolution)
-        next_tick = event_time.ceil(self.resolution)
+        previous_tick = floor_to_resolution(event_time, self.resolution)
+        next_tick = ceil_to_resolution(event_time, self.resolution)
         if rule.tick == "previous":
             tick, period = previous_tick, (previous_tick, event_time)
         else:
@@ -399,7 +453,7 @@ def project_off_tick_soc_constraints(
             projected_targets.append(
                 _soc_event_at(
                     soc_target,
-                    target_time.ceil(resolution),
+                    ceil_to_resolution(target_time, resolution),
                     _soc_value_in_mwh(soc_target["value"]),
                 )
             )

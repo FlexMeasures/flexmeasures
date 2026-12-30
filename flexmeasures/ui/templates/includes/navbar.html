@@ -70,6 +70,17 @@
             </li>
             {% endif %}
             {% endfor %}
+            <li class="nav-item dropdown">
+                <a class="nav-link dropdown-toggle" href="#" id="themeDropdown" role="button" data-bs-toggle="dropdown" aria-expanded="false" title="Light or dark theme">
+                    <span class="fa fa-adjust" aria-hidden="true"></span>
+                    <span class="d-inline d-lg-none">Theme</span>
+                </a>
+                <ul class="dropdown-menu dropdown-menu-end" aria-labelledby="themeDropdown">
+                    <li><a class="dropdown-item" href="#" role="button" data-fm-theme-choice="light">Light</a></li>
+                    <li><a class="dropdown-item" href="#" role="button" data-fm-theme-choice="dark">Dark</a></li>
+                    <li><a class="dropdown-item" href="#" role="button" data-fm-theme-choice="auto" title="Follow your device's setting">Auto</a></li>
+                </ul>
+            </li>
         </ul>
         </div>
     </div>

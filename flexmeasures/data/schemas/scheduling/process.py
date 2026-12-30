@@ -16,7 +16,10 @@ from flexmeasures.data.schemas.times import (
     DurationField,
     TimeIntervalSchema,
 )
-from flexmeasures.utils.time_utils import to_calendar_offset
+from flexmeasures.utils.time_utils import (
+    to_calendar_offset,
+    to_scheduling_resolution,
+)
 from flexmeasures.data.schemas.generic_assets import GenericAssetIdField
 
 
@@ -82,7 +85,9 @@ class ProcessSchedulerFlexModelSchema(Schema):
             index=pd.date_range(
                 self.start,
                 self.end,
-                freq=to_calendar_offset(self.sensor.event_resolution),
+                freq=to_calendar_offset(
+                    to_scheduling_resolution(self.sensor.event_resolution)
+                ),
                 inclusive="left",
                 name="event_start",
                 tz=self.start.tzinfo,

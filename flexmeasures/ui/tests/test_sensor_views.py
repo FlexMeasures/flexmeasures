@@ -19,6 +19,7 @@ import pytest
 from flask import url_for
 from flask_security import SQLAlchemySessionUserDatastore, hash_password
 from sqlalchemy import select
+from timely_beliefs import NominalDuration
 
 from flexmeasures.auth.policy import ACCOUNT_DATA_INTEGRATOR_ROLE, ACCOUNT_READER_ROLE
 from flexmeasures.data.models.data_sources import DataSource
@@ -630,3 +631,72 @@ def test_sensor_deletion_notes_are_for_whoever_may_delete_the_sensor(
 def test_sensor_deletion_notes_need_a_sensor_id(client, as_admin):
     """An id that is not a number names no sensor."""
     assert client.get("/sensors/not-a-number/deletion-notes").status_code == 404
+
+
+@pytest.mark.parametrize("asset_timezone", [None, "Asia/Tokyo"])
+def test_new_sensor_form_suggests_a_timezone(
+    db, client, setup_assets, as_admin, asset_timezone
+):
+    """The form suggests the timezone of the asset, or else that of the user, and sends along whichever is filled in."""
+    user = find_user_by_email("flexmeasures-admin@seita.nl")
+    user.timezone = "America/New_York"
+    asset = GenericAsset(
+        name=f"asset without sensors in {asset_timezone}",
+        generic_asset_type=setup_assets["wind-asset-1"].generic_asset_type,
+        owner=setup_assets["wind-asset-1"].owner,
+        attributes={"timezone": asset_timezone} if asset_timezone else {},
+    )
+    db.session.add(asset)
+    db.session.flush()
+
+    page = client.get(url_for("AssetCrudUI:create_sensor", id=asset.id)).text
+
+    field = re.search(r'<input[^>]*id="timezone"[^>]*>', page).group()
+    assert f'value="{asset_timezone or "America/New_York"}"' in field
+    assert '<option value="Europe/Amsterdam">' in page
+    assert "timezone: timezone," in page
+    assert "start at midnight in this timezone" in page
+    assert "can no longer be changed" not in page, "a new sensor has no data yet"
+
+
+@pytest.mark.parametrize(
+    "resolution, has_data, is_fixed",
+    [
+        (timedelta(minutes=15), True, False),
+        (timedelta(hours=24), True, False),
+        (NominalDuration(days=1), False, False),
+        (NominalDuration(days=1), True, True),
+        (NominalDuration(months=1), True, True),
+    ],
+)
+def test_sensor_page_explains_the_timezone(
+    db, client, setup_assets, setup_sources, as_admin, resolution, has_data, is_fixed
+):
+    """The timezone field says where days start, and is read-only once the sensor has data per day, month or year."""
+    sensor = Sensor(
+        name=f"sensor recording per {resolution}, {has_data=}",
+        generic_asset=setup_assets["wind-asset-1"],
+        event_resolution=resolution,
+        unit="MW",
+        timezone="Europe/Amsterdam",
+    )
+    db.session.add(sensor)
+    db.session.flush()
+    if has_data:
+        db.session.add(
+            TimedBelief(
+                sensor=sensor,
+                source=setup_sources["Seita"],
+                event_start=datetime(2025, 12, 31, 23, tzinfo=timezone.utc),
+                belief_horizon=timedelta(0),
+                event_value=1,
+            )
+        )
+        db.session.flush()
+
+    page = client.get(url_for("SensorUI:get", id=sensor.id)).text
+
+    assert "start at midnight in this timezone" in page
+    field = re.search(r'<input[^>]*id="timezone"[^>]*>', page).group()
+    assert ("readonly" in field) == is_fixed
+    assert ("can no longer be changed" in page) == is_fixed
