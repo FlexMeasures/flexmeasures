@@ -7,7 +7,7 @@ from werkzeug.exceptions import Forbidden
 
 from flexmeasures.data import db
 from flexmeasures.data.models.user import Account, AccountRole, Plan
-from flexmeasures.data.schemas.attributes import JSON
+from flexmeasures.data.schemas.attributes import JSONObject
 from flexmeasures.data.schemas.utils import (
     get_by_id,
     FMValidationError,
@@ -64,7 +64,7 @@ class AccountSchema(ma.SQLAlchemySchema):
     primary_color = ma.auto_field(required=False)
     secondary_color = ma.auto_field(required=False)
     logo_url = ma.auto_field(required=False)
-    attributes = JSON(required=False, load_default={})
+    attributes = JSONObject(required=False, load_default={})
     account_roles = fields.Nested("AccountRoleSchema", exclude=("accounts",), many=True)
     consultancy_account_id = ma.auto_field()
     plan_id = ma.auto_field(allow_none=True)
@@ -251,7 +251,7 @@ class AccountPatchSchema(ConsultancyAccountIdKeyMixin, Schema):
         required=False, allow_none=True, data_key="consultancy-account-id"
     )
     plan_id = fields.Integer(required=False, allow_none=True)
-    attributes = JSON(required=False)
+    attributes = JSONObject(required=False)
     account_roles = fields.List(fields.Integer(), required=False)
 
     @validates("primary_color")

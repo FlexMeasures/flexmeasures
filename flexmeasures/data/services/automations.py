@@ -24,6 +24,7 @@ from croniter.croniter import CroniterError
 import humanize
 import isodate
 import pandas as pd
+from timely_beliefs import NominalDuration
 from isodate.isoerror import ISO8601Error
 from flask import current_app, has_app_context
 from marshmallow import ValidationError
@@ -54,6 +55,7 @@ from flexmeasures.auth.loaders import (
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.schemas.sensors import SensorReference
+from flexmeasures.data.schemas.times import ResolutionField
 from flexmeasures.data.queries.generic_assets import (
     asset_and_ancestor_ids,
     asset_is_in_subtree,
@@ -268,6 +270,8 @@ def _json_safe(value: Any) -> Any:
     """Convert values from an RQ job payload to JSON-compatible diagnostics."""
     if isinstance(value, datetime):
         return value.astimezone(timezone.utc).isoformat()
+    if isinstance(value, NominalDuration):
+        return value.isoformat()
     if isinstance(value, timedelta):
         return isodate.duration_isoformat(value)
     if isinstance(value, dict):
@@ -1292,6 +1296,17 @@ def record_automation_job_started(
         return
     intent.status = "running"
     intent.started_at = intent.started_at or now
+    run = intent.run
+    if (
+        run.execution_started_at is None
+        and run.execution_state == "pending"
+        and run.alerted_at is not None
+        and not _dispatch_was_given_up(run)
+    ):
+        # The monitor reported that no worker started this run's jobs (see `flexmeasures monitor automations`).
+        # Now one did, so how the run goes from here is reported like for any other run: a failure, or a run that gets stuck.
+        # A run whose dispatch was given up has failed whatever its jobs do, so that report stands, rather than being sent twice.
+        run.alerted_at = None
     if intent.run.execution_state != "failed":
         intent.run.execution_state = "running"
     intent.run.execution_started_at = intent.run.execution_started_at or now
@@ -1827,7 +1842,7 @@ def reconcile_unfinished_automation_jobs() -> None:
 def _record_outcome_known_to_redis(
     run_id: int, logical_job_key: str, job: Job | None
 ) -> None:
-    """Record how a job ended, going by what Redis says about it, if it ended."""
+    """Record how a job ended, going by what Redis says about it, if it ended, or that it started, if it is running."""
     if job is None:
         _record_automation_job_failure(
             run_id,
@@ -1837,7 +1852,11 @@ def _record_outcome_known_to_redis(
         )
         return
     status = job.get_status(refresh=False)
-    if status == JobStatus.FINISHED:
+    if status == JobStatus.STARTED:
+        # A report or plugin job that started before its run recorded it could not record its start (see `record_outcome_on_automation_run`),
+        # so its run would look as if no worker took its jobs (see `flexmeasures monitor automations`).
+        record_automation_job_started(run_id, logical_job_key)
+    elif status == JobStatus.FINISHED:
         record_automation_job_succeeded(run_id, logical_job_key)
     elif status in (JobStatus.FAILED, JobStatus.STOPPED, JobStatus.CANCELED):
         _record_automation_job_failure(
@@ -2890,16 +2909,14 @@ def prepare_schedule_trigger_message(
         start = server_now()
         if message.get("resolution") is not None:
             try:
-                resolution = isodate.parse_duration(message["resolution"])
-            except (ISO8601Error, TypeError) as exc:
-                raise ValidationError(
-                    {"resolution": ["Not a valid ISO 8601 duration."]}
-                ) from exc
+                resolution = ResolutionField().deserialize(message["resolution"])
+            except ValidationError as exc:
+                raise ValidationError({"resolution": exc.messages}) from exc
             if not isinstance(resolution, timedelta) or resolution <= timedelta(0):
                 raise ValidationError(
                     {
                         "resolution": [
-                            "Schedule resolution must be a positive, fixed duration."
+                            "Schedule resolution must be a positive, fixed duration, such as PT1H or PT24H (rather than P1D, as not every day takes equally long)."
                         ]
                     }
                 )
@@ -3479,6 +3496,11 @@ def _prepare_report_automation(
     return reporter, deserialized_parameters, warnings
 
 
+def _via(origin: str) -> str:
+    """Name an origin in an audit message: the UI makes its changes through the API, so "API" cannot tell them apart."""
+    return "the API or UI" if origin == "API" else origin
+
+
 def create_automation(
     asset,
     name: str,
@@ -3888,7 +3910,7 @@ def _create_builtin_automation(
     db.session.add(automation)
     db.session.flush()
     AssetAuditLog.add_record(
-        asset, f"Created automation '{name}' ({automation.id}) via {origin}."
+        asset, f"Created automation '{name}' ({automation.id}) via {_via(origin)}."
     )
     if automation_type == "reporting":
         from flexmeasures.data.services.group_membership_audit import (
@@ -4438,7 +4460,7 @@ def update_automation(
     if changes:
         AssetAuditLog.add_record(
             automation.asset,
-            f"Updated automation '{automation.name}' ({automation.id}): {'; '.join(changes)}. Via {origin}.",
+            f"Updated automation '{automation.name}' ({automation.id}): {'; '.join(changes)}. Via {_via(origin)}.",
         )
     # An edit is also how a refused automation gets fixed (say, by taking over its runs), so its status is worked out anew.
     refresh_automation_status(automation)
@@ -4589,7 +4611,7 @@ def set_automation_dependencies(
     if automation.id is not None:
         AssetAuditLog.add_record(
             automation.asset,
-            f"Updated automation '{automation.name}' ({automation.id}): {change}. Via {origin}.",
+            f"Updated automation '{automation.name}' ({automation.id}): {change}. Via {_via(origin)}.",
         )
     return [change]
 
@@ -4718,7 +4740,7 @@ def delete_automation(automation: Automation, origin: str = "API"):
 
     AssetAuditLog.add_record(
         automation.asset,
-        f"Deleted automation '{automation.name}' ({automation.id}) via {origin}.",
+        f"Deleted automation '{automation.name}' ({automation.id}) via {_via(origin)}.",
     )
     db.session.delete(automation)
 

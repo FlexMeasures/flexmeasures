@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from timely_beliefs import NominalDuration
 from datetime import datetime, timedelta
 from http import HTTPStatus
 
@@ -1302,8 +1303,13 @@ class AssetAPI(FlaskView):
 
         # For us to be able to add our own context, we need to validate the data ourselves
         asset_data = request.get_json()
-        if not asset_data:
-            return unprocessable_entity("No JSON data provided.")
+        if not asset_data or not isinstance(asset_data, dict):
+            # One branch for both, which keeps this method within flake8's complexity limit.
+            return unprocessable_entity(
+                'The request body must be a JSON object, such as {"name": "my asset"}.'
+                if asset_data
+                else "No JSON data provided."
+            )
         if (
             stale := check_if_match(
                 db_asset, "asset", lambda: AssetSchema().dump(db_asset)
@@ -3693,7 +3699,7 @@ class AssetAPI(FlaskView):
             beliefs = beliefs[(event_starts >= start) & (event_starts < end)]
             values = beliefs["event_value"]
             if (
-                sensor.event_resolution == timedelta(days=1)
+                sensor.event_resolution == NominalDuration(days=1)
                 and len(values) < expected_kpi_days
             ):
                 has_missing_kpi_days = True

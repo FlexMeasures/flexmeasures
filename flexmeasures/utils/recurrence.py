@@ -15,7 +15,7 @@ and the repeated part of the clock is filled from the slot that precedes it, as 
 Such events may overlap their neighbours, which is fine for limits.
 The report returned alongside the values says which slots that concerned, so they can be previewed.
 
-This module is pure: it depends on neither Flask, the database nor the UI.
+This module is pure: it needs neither a Flask app, the database nor the UI.
 See https://github.com/FlexMeasures/flexmeasures/issues/2255 for the design discussion.
 """
 
@@ -30,7 +30,10 @@ from zoneinfo import ZoneInfoNotFoundError
 import isodate
 import numpy as np
 import pandas as pd
+from timely_beliefs import NominalDuration
 from pytz.exceptions import UnknownTimeZoneError
+
+from flexmeasures.utils.time_utils import duration_isoformat
 
 
 class RecurrenceError(ValueError):
@@ -170,7 +173,7 @@ def expand_wall_clock_recurrence(
     pattern: pd.Series,
     until: date,
     tz: str,
-    resolution: timedelta,
+    resolution: timedelta | NominalDuration,
     same_weekday_only: bool = False,
     policy: DstPolicy = DstPolicy(),
     on_days: Callable[[date], bool] | None = None,
@@ -196,6 +199,7 @@ def expand_wall_clock_recurrence(
     :param until:               The last local date (in `tz`) to write values on, inclusive.
     :param tz:                  The sensor's timezone, as an IANA name, such as "Europe/Amsterdam".
     :param resolution:          The sensor's event resolution, or zero for an instantaneous sensor.
+                                Slots of a day (or more) can only be repeated if they are calendar days.
     :param same_weekday_only:   Repeat every 7 days instead of every day.
     :param policy:              How to resolve DST transitions.
     :param on_days:             Only repeat on the local dates for which this returns True, such as workdays,
@@ -207,7 +211,7 @@ def expand_wall_clock_recurrence(
     """
     period = timedelta(days=7 if same_weekday_only else 1)
     period_name: Literal["daily", "weekly"] = "weekly" if same_weekday_only else "daily"
-    resolution = pd.Timedelta(resolution).to_pytimedelta()
+    resolution = _wall_clock_resolution(resolution)
     _validate_inputs(pattern, until, tz, resolution, period)
 
     local_index = pattern.index.tz_convert(tz)
@@ -268,6 +272,23 @@ def expand_wall_clock_recurrence(
         transitions=tuple(t for t in described if t.has_effect),
     )
     return expanded, report
+
+
+def _wall_clock_resolution(resolution: timedelta | NominalDuration) -> timedelta:
+    """The time between the starts of two slots, as read from the clock: 24 hours for a calendar day, however long that day takes."""
+    if isinstance(resolution, NominalDuration):
+        if resolution.months or resolution.time:
+            raise RecurrenceError(
+                f"Values with a resolution of {resolution} cannot be repeated daily or weekly."
+            )
+        return timedelta(days=resolution.days)
+    resolution = pd.Timedelta(resolution).to_pytimedelta()
+    if resolution >= timedelta(days=1):
+        raise RecurrenceError(
+            f"Values with a resolution of {duration_isoformat(resolution)} cannot be repeated at the same local time, "
+            "because they start at another time of day after a clock change; only a sensor with a resolution in calendar days (such as P1D) can."
+        )
+    return resolution
 
 
 def _validate_inputs(

@@ -295,8 +295,8 @@
                   <tr>
                     <td>Client organisations</td>
                     <td>
-                      {% if account.get_all_client_accounts() %}
-                      {% for client_account in account.get_all_client_accounts() %}
+                      {% if account.consultancy_client_accounts %}
+                      {% for client_account in account.consultancy_client_accounts %}
                       <a href="{{ url_for('AccountCrudUI:get', account_id=client_account.id) }}">
                         {{ client_account.name }}
                       </a>{% if not loop.last %}, {% endif %}

@@ -172,7 +172,9 @@ def test_highspy_writes_its_log_to_the_console_when_debugging(
     with app.app_context():
         solve_a_tiny_schedule()
     out, _ = capfd.readouterr()
-    assert "Running HiGHS" in out
+    # Assert on the per-solve log body, not the banner: since HiGHS 1.16 the banner is
+    # printed only once per process, so an earlier test may already have consumed it.
+    assert "MIP has" in out
 
 
 def fake_job(monkeypatch, timeout: int | None, elapsed: float):
