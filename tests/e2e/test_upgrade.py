@@ -40,11 +40,11 @@ PRICES += [
 ]
 
 
-def in_utc(time: str) -> datetime:
+def in_utc(timestamp: str) -> datetime:
     """Read the time of a log to the second, however the version at hand writes it: as an HTTP date, in UTC without saying so, or with an offset."""
-    if time.endswith("GMT"):
-        return parsedate_to_datetime(time)
-    moment = datetime.fromisoformat(time).replace(microsecond=0)
+    if timestamp.endswith("GMT"):
+        return parsedate_to_datetime(timestamp)
+    moment = datetime.fromisoformat(timestamp).replace(microsecond=0)
     if moment.tzinfo is None:
         return moment.replace(tzinfo=timezone.utc)
     return moment.astimezone(timezone.utc)
