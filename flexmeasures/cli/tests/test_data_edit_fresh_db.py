@@ -6,6 +6,7 @@ from sqlalchemy import select
 
 from flexmeasures import Sensor
 from flexmeasures.cli.tests.utils import check_command_ran_without_error, to_flags
+from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.time_series import TimedBelief
 from flexmeasures.tests.utils import get_test_sensor
 
@@ -352,3 +353,83 @@ def test_resample_to_readings_until(
         ((event_start - start) / timedelta(hours=1), value)
         for _, event_start, _, value in get_beliefs(fresh_db, sensor)
     ] == [(0, 1), (1, 2), (2, 3), (3, 4)]
+
+
+@pytest.mark.parametrize("window", [True, False])
+@pytest.mark.parametrize("case", ["meter", "correction", "two versions"])
+def test_resample_sum_of_several_beliefs(
+    app, fresh_db, setup_generic_assets_fresh_db, case: str, window: bool
+):
+    """Resampling quarters to hours keeps the total of each version of a source, and what was known at each time.
+
+    - meter: each quarter was recorded when it ended
+    - correction: one quarter was corrected later
+    - two versions: two versions of a source recorded the same quarters
+    """
+    from flexmeasures.cli.data_edit import resample_sensor_data
+
+    sensor = add_sensor(
+        fresh_db,
+        setup_generic_assets_fresh_db["test_battery"],
+        "PT15M",
+        **{"cell-method": "sum"},
+    )
+    old, new = (
+        DataSource(name="Seita", type="forecaster", model="model", version=version)
+        for version in ("1.0", "2.0")
+    )
+    start = pd.Timestamp("2026-01-01T00:00+01:00")
+    quarter, hour = timedelta(minutes=15), timedelta(hours=1)
+    late = start + timedelta(days=1)
+
+    def record(source: DataSource, i: int, value: float, belief_time: pd.Timestamp):
+        fresh_db.session.add(
+            TimedBelief(
+                sensor=sensor,
+                source=source,
+                event_start=start + i * quarter,
+                event_value=value,
+                belief_time=belief_time,
+            )
+        )
+
+    # Quarters with the values 1, 2, ..., 8, so the hours add up to 10 and 26
+    for i in range(8):
+        record(new, i, i + 1, start + (i + 1) * quarter if case == "meter" else late)
+    totals = {("2.0", 0): 10, ("2.0", 1): 26}
+    if case == "correction":
+        record(new, 1, 102, late + hour)
+        totals["2.0", 0] = 110
+    elif case == "two versions":
+        for i in range(8):
+            record(old, i, 100, late)
+        totals.update({("1.0", 0): 400, ("1.0", 1): 400})
+    fresh_db.session.commit()
+
+    result = app.test_cli_runner().invoke(
+        resample_sensor_data,
+        [
+            *("--sensor", sensor.id, "--event-resolution", "PT1H"),
+            *(
+                ("--from", start.isoformat(), "--until", (start + 2 * hour).isoformat())
+                if window
+                else ()
+            ),
+            "--skip-integrity-check",
+        ],
+    )
+    check_command_ran_without_error(result)
+
+    beliefs = get_beliefs(fresh_db, sensor)
+    # The beliefs are sorted by recording time, so the most recent one is kept
+    latest = {
+        (version, (event_start - start) / hour): value
+        for version, event_start, _, value in beliefs
+    }
+    assert latest == totals
+    if case == "correction":
+        assert [
+            (belief_time, value)
+            for _, event_start, belief_time, value in beliefs
+            if event_start == start
+        ] == [(late, 10), (late + hour, 110)], "The original total should be kept, too."

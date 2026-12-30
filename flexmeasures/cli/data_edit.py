@@ -972,6 +972,8 @@ def resample_sensor_data(
             continue
         df_original = sensor.search_beliefs(
             most_recent_beliefs_only=False,
+            # All versions of a source are deleted below, so resample them all
+            use_latest_version_per_event=False,
             event_starts_after=event_starts_after,
             event_ends_before=event_ends_before,
         ).sort_values("event_start")
