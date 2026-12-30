@@ -978,6 +978,11 @@ def resample_sensor_data(
         df_resampled = _resample_by_cell_method(
             df_original, sensor, event_resolution
         ).sort_values("event_start")
+        if event_resolution == timedelta(0) and not pd.isnull(event_ends_before):
+            # The last event also gives a reading for when it ends, which is up to the event that starts there
+            df_resampled = df_resampled[
+                df_resampled.index.get_level_values("event_start") < event_ends_before
+            ]
         if not skip_integrity_check:
             message = ""
             if typical_length(sensor.event_resolution) < typical_length(

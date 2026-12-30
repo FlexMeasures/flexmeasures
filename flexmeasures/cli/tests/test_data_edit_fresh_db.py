@@ -315,3 +315,40 @@ def test_resample_refuses_window_that_cuts_through_new_event(
     fresh_db.session.commit()
     assert [get_beliefs(fresh_db, sensor) for sensor in sensors] == beliefs
     assert [sensor.event_resolution for sensor in sensors] == resolutions
+
+
+def test_resample_to_readings_until(
+    app, fresh_db, setup_generic_assets_fresh_db, setup_sources_fresh_db
+):
+    """Resampling hourly averages to a resolution of zero gives no second value for the time at which the window ends."""
+    from flexmeasures.cli.data_edit import resample_sensor_data
+
+    sensor = add_sensor(fresh_db, setup_generic_assets_fresh_db["test_battery"], "PT1H")
+    start = pd.Timestamp("2026-01-01T00:00+01:00")
+    recorded_at = start + timedelta(days=1)
+    fresh_db.session.add_all(
+        TimedBelief(
+            sensor=sensor,
+            source=setup_sources_fresh_db["Seita"],
+            event_start=start + timedelta(hours=hour),
+            event_value=hour + 1,
+            # The hour at the end of the window was recorded at another time, so another value for it could be saved, too
+            belief_time=recorded_at + timedelta(days=hour // 2),
+        )
+        for hour in range(4)
+    )
+    fresh_db.session.commit()
+
+    result = app.test_cli_runner().invoke(
+        resample_sensor_data,
+        [
+            *("--sensor", sensor.id, "--event-resolution", "PT0M"),
+            *("--until", "2026-01-01T02:00+01:00", "--skip-integrity-check"),
+        ],
+    )
+    check_command_ran_without_error(result)
+
+    assert [
+        ((event_start - start) / timedelta(hours=1), value)
+        for _, event_start, _, value in get_beliefs(fresh_db, sensor)
+    ] == [(0, 1), (1, 2), (2, 3), (3, 4)]
