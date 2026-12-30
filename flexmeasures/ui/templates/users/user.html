@@ -89,7 +89,7 @@
                 <td>
                   Last login was
                 </td>
-                <td title="{{  user.last_login_at | localized_datetime }}">
+                <td title="{{ user.last_login_at | localized_datetime if user.last_login_at else '' }}">
                   {{  user.last_login_at | naturalized_datetime }}
                 </td>
               </tr>
@@ -97,7 +97,7 @@
                 <td>
                   Last seen
                 </td>
-                <td title="{{  user.last_seen_at | localized_datetime }}">
+                <td title="{{ user.last_seen_at | localized_datetime if user.last_seen_at else '' }}">
                   {{  user.last_seen_at | naturalized_datetime }}
                 </td>
               </tr>

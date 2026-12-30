@@ -5,6 +5,7 @@ import pandas as pd
 import timely_beliefs as tb
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.time_series import Sensor
+from flexmeasures.data.schemas.attributes import get_cell_method
 from flexmeasures.data.schemas.sensors import SensorReference
 
 from datetime import datetime, timedelta
@@ -200,3 +201,96 @@ def refresh_data_source(data_source: DataSource) -> DataSource:
         # Looking up without it asks for a source belonging to none, which would make a second source beside the organisation's.
         account=data_source.account,
     )
+
+
+def should_smooth(sensor_or_reference: Sensor | SensorReference) -> bool:
+    """Tell whether to smooth a regressor's readings over the rows of a target with a finer resolution, rather than hold them.
+
+    Readings hold for the time they cover, unless the sensor's attribute ``interpolate: monotone`` asks for a smooth signal.
+    That only applies to averages (``cell-method: mean``, the default), as the curve preserves them.
+
+    :param sensor_or_reference: The regressor, whose attributes are those of its sensor.
+    :raises ValidationError:    If the sensor asks for a smooth signal, and its ``cell-method`` is unknown.
+    """
+    sensor = (
+        sensor_or_reference.sensor
+        if isinstance(sensor_or_reference, SensorReference)
+        else sensor_or_reference
+    )
+    get_attribute = getattr(sensor, "get_attribute", None)
+    if get_attribute is None or get_attribute("interpolate") != "monotone":
+        return False
+    return get_cell_method(sensor) in (None, "mean")
+
+
+def smooth_averages(values: np.ndarray, rows_per_reading: int) -> np.ndarray:
+    """Spread averages over the rows they cover, along a curve that preserves each average.
+
+    Each reading becomes a parabola, which meets those of adjacent readings halfway between their averages.
+    Next to a missing reading, or at either end, it ends at its own average.
+    A parabola is flattened where it would leave the range of the readings,
+    so irradiance does not become negative and cloud cover does not exceed 100%.
+    Only adjacent readings (and the range of all readings) affect the result, and rows that no reading covers stay empty.
+
+    :param values:              Each reading at the first row it covers, and NaN in all other rows.
+    :param rows_per_reading:    Number of rows a reading covers, although the next reading may come sooner,
+                                as for a daily reading on a day of 23 hours.
+    :returns:                   The value of each row, which is the average of the curve over that row.
+
+    Example::
+
+        >>> nan = np.nan
+        >>> smooth_averages(np.array([0, nan, 3, nan, 6, nan]), 2)
+        array([0.  , 0.  , 2.25, 3.75, 6.  , 6.  ])
+    """
+    starts = np.flatnonzero(~np.isnan(values))
+    smoothed = np.full(len(values), np.nan)
+    if len(starts) == 0:
+        return smoothed
+    averages = values[starts]
+    ends = starts + rows_per_reading
+    ends[:-1] = np.minimum(ends[:-1], starts[1:])
+    rows_per_window = np.minimum(ends, len(values)) - starts
+    # The first reading may have started before the first row, in which case only its last part is in view.
+    curve_starts = starts.copy()
+    if len(starts) > 1 and ends[0] == starts[1]:
+        curve_starts[0] = ends[0] - rows_per_reading
+
+    # Where each parabola starts and ends
+    is_adjacent = ends[:-1] == starts[1:]
+    halfway = (averages[:-1] + averages[1:]) / 2
+    left, right = averages.copy(), averages.copy()
+    left[1:] = np.where(is_adjacent, halfway, left[1:])
+    right[:-1] = np.where(is_adjacent, halfway, right[:-1])
+
+    # The parabola left + linear * x + quadratic * x**2, for x from 0 to 1, has the reading as its average.
+    quadratic = 3 * (left + right) - 6 * averages
+    linear = right - left - quadratic
+    reading = np.repeat(np.arange(len(starts)), rows_per_window)
+    rows = np.flatnonzero(
+        pd.Series(values).ffill(limit=rows_per_reading - 1).notna().to_numpy()
+    )
+    length = (ends - curve_starts)[reading]
+    x0 = (rows - curve_starts[reading]) / length
+    x1 = x0 + 1 / length
+    deviations = (
+        (left - averages)[reading]
+        + linear[reading] * (x0 + x1) / 2
+        + quadratic[reading] * (x0**2 + x0 * x1 + x1**2) / 3
+    )
+
+    # Scale down the deviations of a reading that would leave the range of the readings, which preserves its average.
+    first_rows = np.cumsum(rows_per_window) - rows_per_window
+    highest = np.maximum.reduceat(deviations, first_rows)
+    lowest = np.minimum.reduceat(deviations, first_rows)
+    scale = np.ones(len(starts))
+    too_high = averages + highest > averages.max()
+    scale[too_high] = ((averages.max() - averages) / np.where(too_high, highest, 1))[
+        too_high
+    ]
+    too_low = averages + lowest < averages.min()
+    scale[too_low] = np.minimum(
+        scale, (averages.min() - averages) / np.where(too_low, lowest, 1)
+    )[too_low]
+    smoothed[rows] = averages[reading] + scale[reading] * deviations
+    return smoothed

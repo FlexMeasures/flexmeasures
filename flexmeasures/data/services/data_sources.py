@@ -32,7 +32,7 @@ def get_or_create_source(
     flush: bool = True,
 ) -> DataSource:
     if is_user(source):
-        source_type = "user"
+        source_type = source_type or "user"
     query = select(DataSource).filter(DataSource.type == source_type)
     # The unique index counts an empty model or version as equal to none, so match them the same way here,
     # or a source it already holds would go unfound, and inserting another would be refused.
@@ -67,7 +67,9 @@ def get_or_create_source(
     _source = first_source(query)
     if not _source:
         if is_user(source):
-            _source = DataSource(user=source, model=model, version=version)
+            _source = DataSource(
+                user=source, type=source_type, model=model, version=version
+            )
         else:
             if source_type is None:
                 raise TypeError("Please specify a source type")

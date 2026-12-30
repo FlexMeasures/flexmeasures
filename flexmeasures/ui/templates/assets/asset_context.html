@@ -233,8 +233,11 @@
     </div>
 </div>
 
-<script>
-    function openSensorsModal() {
+<script type="module">
+    import { unitHtml } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
+
+    // The button on this page calls this function, so it has to be a global one.
+    window.openSensorsModal = function () {
         const sensors = {{ current_asset_sensors | tojson }};
         document.getElementById("modalTitle").innerText = "Sensors for " + {{ asset.name | tojson }};
         let tableHead = document.getElementById("modalTableHead");
@@ -245,8 +248,8 @@
         tableBody.innerHTML = "";
 
         if (sensors && sensors.length > 0) {
-            let keys = Object.keys(sensors[0]); // e.g., ['name', 'unit']
-            keys.pop("link"); // Remove the 'link' from the table
+            // The link goes on the name, rather than in a column of its own.
+            const keys = Object.keys(sensors[0]).filter(key => key !== "link");
 
             // Create table header row
             let headerRow = document.createElement("tr");
@@ -279,11 +282,8 @@
                         // Set the href; you can modify this as needed, for example using sensor.link if available
                         a.href = sensor.link;
                         td.appendChild(a);
-                    } else if (key === "unit" && sensor[key] === "") {
-                        const dimensionless = document.createElement("span");
-                        dimensionless.title = "A sensor recording numbers rather than physical or economical quantities.";
-                        dimensionless.textContent = "dimensionless";
-                        td.appendChild(dimensionless);
+                    } else if (key === "unit") {
+                        td.innerHTML = unitHtml(sensor[key]);
                     } else {
                         td.textContent = sensor[key] !== undefined ? sensor[key] : "N/A";
                     }
@@ -298,7 +298,7 @@
         // Show Bootstrap modal
         let modal = new bootstrap.Modal(document.getElementById('sensorsModal'));
         modal.show();
-    }
+    };
 </script>
 
 <style>
@@ -565,7 +565,7 @@
             }
 
             const errorMessage = extractApiErrorMessage(errorData, response.statusText);
-            showToast(`Failed to update the flex context <div>${escapeHtml(errorMessage)}</div>`, "error");
+            showToast(`Failed to update the flex context: ${errorMessage}`, "error");
         } else {
             showToast("Flex context updated successfully", "success");
         }
@@ -839,7 +839,7 @@
             valueContainer.className = 'pb-2';
             const valueSpan = document.createElement('span');
             valueSpan.className = 'fw-light fs-4';
-            valueSpan.innerHTML = newFieldValue ? newFieldValue : "<i>Not Set</i>";
+            valueSpan.innerHTML = newFieldValue ? escapeHtml(newFieldValue) : "<i>Not Set</i>";
             valueContainer.appendChild(valueSpan);
             highlightCard.appendChild(valueContainer);
         } else if (isBool) {

@@ -17,6 +17,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import timely_beliefs as tb
+from timely_beliefs import NominalDuration
 from marshmallow import Schema, ValidationError, fields, validates_schema
 
 from flexmeasures.data.models.data_sources import DataGenerator, DataSource
@@ -334,6 +335,11 @@ class PersistenceNowcaster(DataGenerator):
             return (
                 None,
                 "This sensor records instantaneous events, which cannot be nowcast at a resolution.",
+            )
+        if isinstance(resolution, NominalDuration):
+            return (
+                None,
+                "This sensor records values per calendar day, month or year, which cannot be nowcast.",
             )
         prior = prior.astimezone(timezone.utc)
         start = start.astimezone(timezone.utc)
