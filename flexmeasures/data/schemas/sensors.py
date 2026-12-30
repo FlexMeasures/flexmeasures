@@ -52,6 +52,7 @@ from flexmeasures.data.schemas.utils import (
     convert_to_quantity,
 )
 from flexmeasures.data.services.data_sources import get_or_create_source
+from flexmeasures.data.services.time_series import sum_events
 from flexmeasures.utils.time_utils import (
     floor_to_event_start,
     floor_to_resolution,
@@ -1183,11 +1184,7 @@ class SensorDataFileSchema(SensorDataFileDescriptionSchema):
                         is_stock_unit(from_unit)
                         for is_stock_unit in known_stock_unit_validators
                     ):
-                        bdf = bdf.resample_events(
-                            sensor.event_resolution,
-                            method="sum",
-                            keep_only_most_recent_belief=True,
-                        )
+                        bdf = sum_events(bdf, sensor.event_resolution)
                     else:
                         bdf = bdf.resample_events(
                             sensor.event_resolution,
