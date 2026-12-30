@@ -38,6 +38,7 @@ New features
 * Forecasts can smooth a regressor with a coarser resolution, such as the hourly average wind speed for a 15-minute wind power forecast, rather than hold each reading: set the sensor attribute ``interpolate`` to ``monotone`` for a curve that preserves the averages [see `PR #3119 <https://www.github.com/FlexMeasures/flexmeasures/pull/3119>`_]
 * Sensors whose values stand for an instant (``cell-method: point``) need a resolution of zero, so that the time of each value is clear: new sensors with another resolution are refused, and so are changes to that effect, while existing ones keep working [see `PR #3144 <https://www.github.com/FlexMeasures/flexmeasures/pull/3144>`_]
 * The dashboard counts assets per type or organisation in tiles, and hovering over a tile shows only its assets on the map [see `PR #3141 <https://www.github.com/FlexMeasures/flexmeasures/pull/3141>`_]
+* The forecaster config's ``model`` field now chooses the model to forecast with, and plugins can add their own models with ``register_model``, including models that read gaps in the data themselves, such as pretrained time-series models; a config that names a model that is not registered, which used to be ignored, is now refused [see `PR #3092 <https://www.github.com/FlexMeasures/flexmeasures/pull/3092>`_]
 
 Infrastructure / Support
 -------------------------

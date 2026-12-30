@@ -13,14 +13,18 @@ from datetime import datetime, timedelta
 
 from darts import TimeSeries
 from marshmallow import ValidationError
-from sqlalchemy import func, inspect as sa_inspect, select
+from sqlalchemy import delete as sa_delete, func, inspect as sa_inspect, select
 from timely_beliefs import NominalDuration
 from timely_beliefs.sensors.func_store.knowledge_horizons import x_days_ago_at_y_oclock
 
 from flexmeasures.data.models.forecasting.custom_models import (
     base_model as base_model_module,
 )
-from flexmeasures.data.models.forecasting.custom_models.base_model import default_n_jobs
+from flexmeasures.data.models.forecasting import custom_models
+from flexmeasures.data.models.forecasting.custom_models.base_model import (
+    BaseModel,
+    default_n_jobs,
+)
 from flexmeasures.data.models.forecasting.custom_models.lgbm_model import CustomLGBM
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.forecasting.exceptions import NotEnoughDataException
@@ -4182,3 +4186,176 @@ def test_training_mutes_warnings_only_while_fitting():
         warnings.warn("raised after fitting", UserWarning)
 
     assert [str(w.message) for w in caught] == ["raised after fitting"]
+
+
+class ConstantModel(BaseModel):
+    """A stand-in model that forecasts the same value for every horizon, to see which model a forecaster runs."""
+
+    file_tag = "constant"
+    value = 42.0
+
+    def _setup(self) -> None:
+        self.fitted_on = None
+
+    def fit(self, series, past_covariates, future_covariates) -> None:
+        self.fitted_on = len(series)
+
+    def predict(self, series, past_covariates, future_covariates, num_samples=500):
+        index = pd.date_range(
+            series.end_time() + series.freq,
+            periods=self.max_forecast_horizon,
+            freq=series.freq,
+        )
+        return TimeSeries.from_times_and_values(
+            index, np.full(self.max_forecast_horizon, self.value)
+        )
+
+
+def test_train_predict_pipeline_forecasts_with_the_model_its_config_names(
+    app,
+    setup_fresh_test_forecast_data,
+    monkeypatch,
+    tmp_path,
+):
+    """The config's model field decides which model is trained, and names the file it is kept in."""
+    monkeypatch.setitem(
+        custom_models.MODEL_REGISTRY,
+        "ConstantModel",
+        f"{__name__}:ConstantModel",
+    )
+    sensor = setup_fresh_test_forecast_data["solar-sensor"]
+    pipeline = TrainPredictPipeline(
+        config={"train-start": "2025-01-01T00:00+00:00", "model": "ConstantModel"}
+    )
+    returns = pipeline.compute(
+        parameters={
+            "sensor": sensor.id,
+            "model-save-dir": str(tmp_path / "models"),
+            "output-path": None,
+            "start": "2025-01-08T00:00+00:00",
+            "end": "2025-01-08T03:00+00:00",
+            "max-forecast-horizon": "PT3H",
+            "forecast-frequency": "PT3H",
+            "probabilistic": False,
+            "dry-run": True,
+        }
+    )
+
+    forecasts = returns[0]["data"]
+    assert len(forecasts) == 3
+    assert (forecasts["event_value"] == ConstantModel.value).all()
+    (kept_model,) = (tmp_path / "models").iterdir()
+    assert kept_model.name.endswith("-constant.pkl")
+
+
+class GapReadingModel(ConstantModel):
+    """A stand-in model that reads missing values itself."""
+
+    file_tag = "gap-reading"
+    reads_missing_values = True
+
+
+@pytest.mark.parametrize(
+    "model_class, expect_missing",
+    [(GapReadingModel, 6), (ConstantModel, 0)],
+)
+def test_a_model_a_plugin_registers_can_read_gaps_as_missing(
+    app, fresh_db, setup_fresh_test_forecast_data, model_class, expect_missing
+):
+    """A model registered with ``register_model``, as a plugin would, is trained when its config names it.
+
+    If it says it reads missing values, it gets the gaps in the target's history as NaN, rather than interpolated;
+    other models still get them filled.
+    """
+    sensor = setup_fresh_test_forecast_data["solar-sensor"]
+    # A 6-hour gap in the target's history
+    fresh_db.session.execute(
+        sa_delete(TimedBelief).where(
+            TimedBelief.sensor_id == sensor.id,
+            TimedBelief.event_start >= pd.Timestamp("2025-01-04T00:00+00:00"),
+            TimedBelief.event_start < pd.Timestamp("2025-01-04T06:00+00:00"),
+        )
+    )
+    fresh_db.session.flush()
+
+    name = f"Plugin{model_class.__name__}"
+    custom_models.register_model(name, f"{__name__}:{model_class.__name__}")
+    fitted = []
+    fit = model_class.fit
+
+    def record_fit(self, series, past_covariates, future_covariates):
+        fit(self, series, past_covariates, future_covariates)
+        fitted.append(int(np.isnan(series.values()).sum()))
+
+    try:
+        model_class.fit = record_fit
+        returns = TrainPredictPipeline(
+            config={"train-start": "2025-01-01T00:00+00:00", "model": name}
+        ).compute(
+            parameters={
+                "sensor": sensor.id,
+                "output-path": None,
+                "start": "2025-01-08T00:00+00:00",
+                "end": "2025-01-08T03:00+00:00",
+                "max-forecast-horizon": "PT3H",
+                "forecast-frequency": "PT3H",
+                "probabilistic": False,
+                "dry-run": True,
+            }
+        )
+    finally:
+        model_class.fit = fit
+        custom_models.MODEL_REGISTRY.pop(name)
+
+    assert (returns[0]["data"]["event_value"] == ConstantModel.value).all()
+    assert fitted == [expect_missing], (
+        "Expected the model that reads missing values to get the 6-hour gap as NaN, "
+        "and any other model to get it filled."
+    )
+
+
+@pytest.mark.parametrize(
+    "fill_target_gaps, expected_tail",
+    [(False, [104.0, np.nan, np.nan]), (True, [102.0, 103.0, 104.0])],
+)
+def test_a_past_regressor_is_not_extended_for_a_model_that_reads_gaps(
+    fill_target_gaps, expected_tail
+):
+    """A past regressor that ends 2 hours before the predictions has those hours missing for a model that reads missing values, and is delayed for any other model.
+
+    Either way, a gap within its history is interpolated.
+    """
+    target_sensor, load = (
+        type(
+            "SensorStub",
+            (),
+            {"name": name, "id": i, "event_resolution": timedelta(hours=1)},
+        )()
+        for i, name in enumerate(("target", "load"), start=1)
+    )
+    pipeline = BasePipeline(
+        target_sensor=target_sensor,
+        future_regressors=[],
+        past_regressors=[load],
+        n_steps_to_predict=1,
+        max_forecast_horizon=1,
+        forecast_frequency=1,
+        event_starts_after=datetime(2025, 1, 8, 0),
+        event_ends_before=datetime(2025, 1, 8, 7),
+        fill_target_gaps=fill_target_gaps,
+    )
+    (load_column,) = pipeline.past_regressors
+    df = pd.DataFrame(
+        {
+            "event_start": pd.date_range("2025-01-08T00:00:00", periods=7, freq="h"),
+            "belief_time": pd.Timestamp("2025-01-08T07:00:00"),
+            pipeline.target: np.arange(7.0),
+            load_column: [100.0, 101.0, np.nan, 103.0, 104.0, np.nan, np.nan],
+        }
+    )
+
+    past_covariates, _, _, _ = pipeline.split_data_all_beliefs(df)
+
+    values = past_covariates[0].values()[:, 0]
+    np.testing.assert_array_equal(values[-3:], expected_tail)
+    assert not np.isnan(values[:-2]).any()
