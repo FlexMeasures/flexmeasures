@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 from darts import TimeSeries
 from marshmallow import ValidationError
 from sqlalchemy import inspect as sa_inspect, select
+from timely_beliefs import NominalDuration
 from timely_beliefs.sensors.func_store.knowledge_horizons import x_days_ago_at_y_oclock
 
 from flexmeasures.data.models.forecasting.custom_models import (
@@ -412,9 +413,13 @@ def _load_regressor_values(target_sensor, regressor) -> pd.Series:
     ],
     ids=["mid-day", "after-short-day"],
 )
+@pytest.mark.parametrize(
+    "resolution", [NominalDuration(days=1), timedelta(days=1)], ids=["P1D", "PT24H"]
+)
 def test_daily_regressor_holds_for_the_whole_day(
     setup_fresh_test_forecast_data,
     fresh_db,
+    resolution,
     first_day,
     window_start,
     now,
@@ -437,7 +442,7 @@ def test_daily_regressor_holds_for_the_whole_day(
         name="day number",
         generic_asset=asset,
         unit="",
-        event_resolution=timedelta(days=1),
+        event_resolution=resolution,
         timezone=timezone,
     )
     source = fresh_db.session.execute(
@@ -496,6 +501,59 @@ def test_daily_regressor_holds_for_the_whole_day(
         seen.values().ravel(),
         [value_per_day[event_start.normalize()] for event_start in event_starts],
     )
+
+
+def test_calendar_day_regressor_of_a_24_hour_target(
+    setup_fresh_test_forecast_data, fresh_db, caplog
+):
+    """A regressor per calendar day can be compared with a target per 24 hours, and its readings are not repeated."""
+    asset = setup_fresh_test_forecast_data["solar-sensor"].generic_asset
+    target_sensor, daily_sensor = (
+        Sensor(
+            name=name,
+            generic_asset=asset,
+            unit="kW",
+            event_resolution=resolution,
+            timezone="UTC",
+        )
+        for name, resolution in (
+            ("load per 24 hours", timedelta(hours=24)),
+            ("regressor per day", NominalDuration(days=1)),
+        )
+    )
+    source = fresh_db.session.execute(
+        select(DataSource).filter_by(name="Seita", type="demo script")
+    ).scalar_one()
+    days = pd.date_range("2025-01-01", periods=6, freq="D", tz="UTC")
+    fresh_db.session.add_all([target_sensor, daily_sensor])
+    fresh_db.session.add_all(
+        TimedBelief(
+            sensor=sensor,
+            event_start=day,
+            belief_horizon=timedelta(0),
+            event_value=float(day.day),
+            source=source,
+        )
+        for sensor in (target_sensor, daily_sensor)
+        for day in days
+    )
+    fresh_db.session.commit()
+
+    pipeline = BasePipeline(
+        target_sensor=target_sensor,
+        future_regressors=[],
+        past_regressors=[daily_sensor],
+        n_steps_to_predict=1,
+        max_forecast_horizon=1,
+        forecast_frequency=1,
+        event_starts_after=days[1],
+        event_ends_before=days[-1],
+    )
+    with caplog.at_level(logging.WARNING):
+        loaded = pipeline.load_data_all_beliefs()
+    assert "Error during custom resample" not in caplog.text
+    seen = loaded.set_index("event_start")[pipeline.past_regressors[0]].dropna()
+    assert seen.tolist() == [float(start.day) for start in seen.index]
 
 
 def test_load_data_all_beliefs_resolves_source_collisions_by_list_order(
