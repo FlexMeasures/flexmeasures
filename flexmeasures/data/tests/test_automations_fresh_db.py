@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from flexmeasures.api.v3_0.tests.utils import message_for_trigger_schedule
+from flexmeasures.data.models.planning.exceptions import UnknownPricesException
 from flexmeasures.data.models.automations import Automation, AutomationRun
 from flexmeasures.data.services.automations import resolve_schedule_generator
 from flexmeasures.data.models.data_sources import DataSource
@@ -432,6 +433,16 @@ def test_a_sequential_schedule_run_records_the_devices_it_could_not_schedule(
     assert run.last_error_type == "InfeasibleProblemException"
 
 
+@pytest.mark.parametrize(
+    "error, explanation",
+    [
+        (ValueError("The database is read-only today."), None),
+        (
+            UnknownPricesException("Prices unknown for planning window. (sensor 1)"),
+            "There are no prices on sensor 1 for the period to plan.",
+        ),
+    ],
+)
 def test_a_failed_schedule_run_is_reported_by_monitoring(
     fresh_db,
     app,
@@ -439,10 +450,13 @@ def test_a_failed_schedule_run_is_reported_by_monitoring(
     add_market_prices_fresh_db,
     clean_scheduling_redis,
     monkeypatch,
+    error,
+    explanation,
 ):
     """A schedule run whose job failed on the worker shows up in the monitoring digests, with the job's error.
 
-    The host digest lists it, and so does the digest of the asset organisation's account admin, who is subscribed to their own organisation by default.
+    The host digest lists it with the error itself.
+    The account admin of the asset's organisation, who is subscribed to it by default, only hears about an error they can do something about, in plain words.
     """
     from flexmeasures.cli.monitor import monitor_automations
     from flexmeasures.data.services import scheduling
@@ -459,7 +473,7 @@ def test_a_failed_schedule_run_is_reported_by_monitoring(
     mark_automation_run_dispatch_queued(run.id)
 
     def refuse_to_save(*args, **kwargs):
-        raise ValueError("The database is read-only today.")
+        raise error
 
     monkeypatch.setattr(scheduling, "save_generator_results", refuse_to_save)
     work_on_rq(
@@ -472,17 +486,21 @@ def test_a_failed_schedule_run_is_reported_by_monitoring(
         )
 
     assert result.exit_code == 0, result.output
-    assert len(outbox) == 2
-    host_digest = next(message for message in outbox if message.bcc)
-    admin_digest = next(
-        message
-        for message in outbox
-        if message.recipients == ["test_prosumer_user_2@seita.nl"]
+    [host_digest] = [message for message in outbox if message.bcc]
+    assert (
+        f"Automation {automation.id} 'Nightly schedules' (scheduling)"
+        in host_digest.body
     )
-    for body in (host_digest.body, admin_digest.body):
-        assert f"Automation {automation.id} 'Nightly schedules' (scheduling)" in body
-        assert "failed once (execution failed: 1)" in body
-        assert "last error: ValueError: The database is read-only today." in body
+    assert "failed once (execution failed: 1)" in host_digest.body
+    assert f"last error: {type(error).__name__}: {error}" in host_digest.body
+    user_digests = [message for message in outbox if not message.bcc]
+    if explanation is None:
+        assert user_digests == []
+    else:
+        [admin_digest] = user_digests
+        assert admin_digest.recipients == ["test_prosumer_user_2@seita.nl"]
+        assert "did not finish its schedule" in admin_digest.body
+        assert explanation in admin_digest.body
 
 
 def test_a_schedule_job_queued_outside_a_run_is_not_recorded(

@@ -20,7 +20,11 @@ from sqlalchemy import exc as sqla_exc, select
 from tabulate import tabulate
 
 from flexmeasures.data import db
+from flexmeasures.data.automations import get_automation_types
 from flexmeasures.data.models.task_runs import LatestTaskRun
+from flexmeasures.data.services.automation_failure_explanations import (
+    explain_failure,
+)
 from flexmeasures.data.services.automation_monitoring import (
     AutomationFailures,
     UndispatchedAutomation,
@@ -29,10 +33,13 @@ from flexmeasures.data.services.automation_monitoring import (
     get_users_to_notify,
     group_failed_runs_by_automation,
     mark_undispatched_automations_reported,
+    select_failures_users_can_act_on,
 )
+from flexmeasures.data.services.automations import format_automation_time
 from flexmeasures.data.models.user import Account, User
 from flexmeasures.data.schemas.account import AccountIdField
 from flexmeasures.api.common.schemas.users import UserIdField
+from flexmeasures.utils.flexmeasures_inflection import pluralize
 from flexmeasures.utils.time_utils import exact_duration_str, server_now
 from flexmeasures.cli.utils import LoggedClickExceptionGroup, MsgStyle
 
@@ -609,14 +616,12 @@ def describe_undispatched_automation(undispatched: UndispatchedAutomation) -> st
 def compose_automation_digest(
     failures: list[AutomationFailures],
     stuck_after: timedelta,
-    for_host: bool = True,
     undispatched: list[UndispatchedAutomation] | None = None,
     not_started_after: timedelta | None = None,
     not_dispatched_after: timedelta | None = None,
 ) -> tuple[str, str]:
-    """Return the subject and body of a digest about these failed automations, and those whose runs were not dispatched.
+    """Return the subject and body of the host's digest about these failed automations, and those whose runs were not dispatched.
 
-    :param for_host:                Whether the digest goes to the host, who can check the logs and the runner, rather than to a user of the assets' organisations.
     :param undispatched:            The automations whose runs were not dispatched.
     :param not_started_after:       How long the jobs of a run may wait for a worker, which defaults to FLEXMEASURES_MONITOR_AUTOMATIONS_NOT_STARTED_AFTER.
     :param not_dispatched_after:    How long a run may be due without being dispatched, which defaults to FLEXMEASURES_MONITOR_AUTOMATIONS_NOT_DISPATCHED_AFTER.
@@ -636,36 +641,27 @@ def compose_automation_digest(
     if undispatched:
         subjects.append(f"Runs of {len(undispatched)} automation(s) not dispatched")
     subject = "; ".join(subjects)
-    automations = (
-        "These automations"
-        if for_host
-        else "These automations on assets you look after"
-    )
     sections = []
     if failures:
         sections.append(
-            f"{automations} have runs that failed, that have been executing for longer than {exact_duration_str(stuck_after)},"
+            f"These automations have runs that failed, that have been executing for longer than {exact_duration_str(stuck_after)},"
             f" or whose jobs no worker started within {exact_duration_str(not_started_after)}, which were not reported before:\n\n"
             + "\n\n".join(describe_automation_failures(f) for f in failures)
         )
     if undispatched:
-        section = (
-            f"Runs not dispatched: {automations[0].lower() + automations[1:]} have runs that have been due for more than {exact_duration_str(not_dispatched_after)},"
+        sections.append(
+            f"Runs not dispatched: these automations have runs that have been due for more than {exact_duration_str(not_dispatched_after)},"
             " but which were not dispatched:\n\n"
             + "\n\n".join(describe_undispatched_automation(u) for u in undispatched)
+            + "\n\nWe suggest to check that `flexmeasures jobs run-automations` runs every minute, for instance from cron."
         )
-        if for_host:
-            section += "\n\nWe suggest to check that `flexmeasures jobs run-automations` runs every minute, for instance from cron."
-        else:
-            section += "\n\nThe host of this server was told, too."
-        sections.append(section)
     closing_lines = []
     # With the server's address configured, each automation links to its page instead.
     if not app.config.get("FLEXMEASURES_BASE_URL"):
         closing_lines.append(
             "Each automation's runs are listed on the Automations page of its asset."
         )
-    if for_host and failures:
+    if failures:
         closing_lines.append("We suggest to check the logs.")
     body = "\n\n".join(sections)
     if closing_lines:
@@ -673,31 +669,65 @@ def compose_automation_digest(
     return subject, body
 
 
-def send_automation_digests_to_users(
-    failures: list[AutomationFailures],
-    stuck_after: timedelta,
-    undispatched: list[UndispatchedAutomation] | None = None,
-    not_started_after: timedelta | None = None,
-    not_dispatched_after: timedelta | None = None,
-):
-    """Email each user subscribed to a failed automation's organisation a digest of the failed automations they may read.
+def explain_automation_failures(failures: AutomationFailures) -> str:
+    """Tell a user in plain words what is wrong with one automation, and what they can do about it.
 
-    The same goes for the automations whose runs were not dispatched.
+    :param failures: Failed runs of one automation that can be explained to a user (see `select_failures_users_can_act_on`).
+    """
+    automation = failures.automation
+    last_run = failures.last_run
+    explanation = explain_failure(last_run)
+    result = getattr(
+        get_automation_types().get(automation.type), "result_noun", "result"
+    )
+    count = len(failures.failed_runs)
+    # Some jobs of a failed run may have done their work, so do not say that there is no result at all.
+    if count == 1:
+        what_failed = f"The run of {format_automation_time(automation, last_run.scheduled_at)} did not finish its {result}."
+    else:
+        what_failed = (
+            f"{count} runs did not finish their {result}, from {format_automation_time(automation, failures.first_run.scheduled_at)}"
+            f" to {format_automation_time(automation, last_run.scheduled_at)}."
+        )
+    owner = automation.asset.owner
+    lines = [
+        f"'{automation.name}' on asset '{automation.asset.name}' of organisation '{owner.name}' (id {owner.id})",
+        f"  {what_failed}",
+        f"  What is wrong: {explanation.problem}",
+        f"  What you can do: {explanation.advice}",
+    ]
+    url = automation_page_url(automation)
+    if url:
+        lines.append(f"  Open the automation: {url}")
+    return "\n".join(lines)
+
+
+def compose_user_digest(failures: list[AutomationFailures]) -> tuple[str, str]:
+    """Return the subject and body of a digest that asks a user to look after these automations.
+
+    :param failures: The failed runs that can be explained to a user (see `select_failures_users_can_act_on`), collapsed per automation.
+    """
+    n_automations = pluralize("automation", len(failures), include_count=True)
+    needs = "needs" if len(failures) == 1 else "need"
+    subject = f"{n_automations} {needs} your attention"
+    body = f"{n_automations} on assets you look after could not do {'its' if len(failures) == 1 else 'their'} work, and you can help:\n\n"
+    body += "\n\n".join(explain_automation_failures(f) for f in failures)
+    # With the server's address configured, each automation links to its page instead.
+    if not app.config.get("FLEXMEASURES_BASE_URL"):
+        body += "\n\nYou can find each automation on the Automations page of its asset."
+    return subject, body
+
+
+def send_automation_digests_to_users(failures: list[AutomationFailures]):
+    """Email each user subscribed to a failed automation's organisation a digest of the failed automations they may read, and can do something about.
+
+    Failures that only the host can solve are left out, and a user with no others gets no email.
     The runs are already marked as reported, so a digest that cannot be sent is logged rather than tried again.
     """
-    users_to_notify = get_users_to_notify([*failures, *(undispatched or [])])
+    users_to_notify = get_users_to_notify(select_failures_users_can_act_on(failures))
     undelivered = []
-    for user, user_entries in users_to_notify:
-        subject, body = compose_automation_digest(
-            [e for e in user_entries if isinstance(e, AutomationFailures)],
-            stuck_after,
-            for_host=False,
-            undispatched=[
-                e for e in user_entries if isinstance(e, UndispatchedAutomation)
-            ],
-            not_started_after=not_started_after,
-            not_dispatched_after=not_dispatched_after,
-        )
+    for user, user_failures in users_to_notify:
+        subject, body = compose_user_digest(user_failures)
         email = Message(subject=subject, recipients=[user.email])
         email.body = body
         try:
@@ -755,7 +785,7 @@ def _minutes_or_setting(minutes: int | None, setting: str) -> timedelta:
     "--notify-users/--no-notify-users",
     default=True,
     help="Email each subscribed user of a failed automation's organisation a digest of "
-    "the automations they may read. Use --no-notify-users to send only the host digest "
+    "the automations they may read, if they can do something about the failure, such as when data is missing. Use --no-notify-users to send only the host digest "
     "for this run; nobody's subscription changes.",
 )
 def monitor_automations(
@@ -779,7 +809,8 @@ def monitor_automations(
     That is reported once per outage: until a runner dispatches a run of the automation again.
 
     Besides the host's digest, each user subscribed to an asset's organisation (see `AutomationMonitoring`)
-    also receives a digest, listing only the automations they may read.
+    also receives a digest, listing only the automations they may read,
+    and only the failures they can do something about, such as missing data, in plain words.
     The per-user digests can be switched off for one run with --no-notify-users.
     A run counts as reported once the host's digest is sent.
 
@@ -845,13 +876,7 @@ def monitor_automations(
         **MsgStyle.WARN,
     )
     if notify_users:
-        send_automation_digests_to_users(
-            failures,
-            stuck_after,
-            undispatched=undispatched,
-            not_started_after=not_started_after,
-            not_dispatched_after=not_dispatched_after,
-        )
+        send_automation_digests_to_users(failures)
 
 
 app.cli.add_command(fm_monitor)

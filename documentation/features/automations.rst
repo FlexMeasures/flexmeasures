@@ -615,7 +615,7 @@ The digest goes to :ref:`default_monitoring_mail_recipients`, or to whoever you 
 The command stays out of ``flexmeasures jobs run-automations``, so that a problem with monitoring, such as an unreachable mail server, never holds up the automations themselves.
 
 Users choose the organisations whose automations they hear about, in the *Notifications* dialogue on their own user page (``/logged-in-user``), or, for account admins, on the page of a user in their account (``/users/<id>``).
-Each user then receives one email per monitoring run, listing only the automations of the organisations they are subscribed to that they can see:
+Each user then receives at most one email per monitoring run, listing only the automations of the organisations they are subscribed to that they can see:
 a user hears about the organisations they ticked, not about every failure they may read, which is stricter than the former ``--notify-users`` flag that went by the ACL alone.
 The dialogue offers a checkbox per organisation: the user's own organisation, and — for users with the ``consultant`` role — each client organisation.
 Without a tick or an untick, the role decides: account admins are subscribed to their own organisation, and consultants to each client organisation of theirs, so new admins, consultants and client organisations are covered from day one.
@@ -623,6 +623,18 @@ Inactive users and users without an email address are skipped.
 Only a tick or untick that differs from the role is stored, so a box left as the role sets it keeps following the role: an account admin who loses that role stops hearing about their own organisation, and a user who gets it starts hearing about it, even if they saved the dialogue before.
 A subscription counts only while the user may still monitor that organisation: a consultant who loses the ``consultant`` role is not mailed about client organisations until the role is back, and a user who moves to another organisation is not mailed about the one they left; a tick they made there is kept, shown ticked and disabled in the dialogue, with a warning that it has no effect for now.
 Automations on public assets belong to no organisation, so they only appear in your digest, which keeps listing every failed run.
+
+Users only hear about failures they can do something about, and read in plain words what is wrong and what they can do:
+
+- a sensor misses too much data to forecast with, or there is too little historical data,
+- there are no prices for the period to schedule,
+- no schedule can meet the limits that are set for the devices and the site,
+- the user whom the automation runs as is inactive, or has no access to the asset or a sensor.
+
+All other failures are left to you as the host, and only appear in your digest:
+those of the platform (such as a lost database connection or a worker that disappeared), runs that are stuck, whose jobs no worker started or that were not dispatched, and errors FlexMeasures has no explanation for.
+A user with no failures they can do something about gets no email.
+
 A run counts as reported once your digest is sent, so a user digest that cannot be delivered is logged, and not sent again.
 To keep the per-user digests out of one run, add ``--no-notify-users``: nobody's subscription changes, and the runs still count as reported, as your own digest was sent.
 

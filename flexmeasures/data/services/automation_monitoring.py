@@ -25,6 +25,9 @@ from flexmeasures.data.models.automations import (
 )
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.models.user import Account, Role, User
+from flexmeasures.data.services.automation_failure_explanations import (
+    explain_failure,
+)
 from flexmeasures.data.services.automations import (
     DIRECT_RUN_OF,
     floor_to_minute,
@@ -553,9 +556,34 @@ def set_monitored_accounts(user: User, account_ids: list[int]) -> None:
     db.session.flush()
 
 
+def select_failures_users_can_act_on(
+    failures: list[AutomationFailures],
+) -> list[AutomationFailures]:
+    """Leave out the failed runs that only the host can do something about, and the automations that have no others.
+
+    A user can act on a run that failed on an error we can explain to them (see `explain_failure`).
+    A run that is stuck, or whose jobs no worker started, is up to the host, whatever error it recorded before.
+    """
+    actionable = []
+    for failure in failures:
+        failed_runs = [
+            failed_run
+            for failed_run in failure.failed_runs
+            if failed_run.reason in (EXECUTION_FAILED, DISPATCH_FAILED)
+            and explain_failure(failed_run.run) is not None
+        ]
+        if failed_runs:
+            actionable.append(
+                AutomationFailures(
+                    automation=failure.automation, failed_runs=failed_runs
+                )
+            )
+    return actionable
+
+
 def get_users_to_notify(
-    failures: list[AutomationFailures | UndispatchedAutomation],
-) -> list[tuple[User, list[AutomationFailures | UndispatchedAutomation]]]:
+    failures: list[AutomationFailures],
+) -> list[tuple[User, list[AutomationFailures]]]:
     """Return who should hear about which failed automations, in a digest of their own.
 
     Those are the users emailed about each asset's organisation (see `get_effective_monitored_account_ids`),
@@ -566,7 +594,7 @@ def get_users_to_notify(
     they are subscribed to it. Automations on public assets have no organisation, so only the host
     hears about them.
 
-    :param failures:    The failed runs, collapsed per automation, and the automations whose runs were not dispatched.
+    :param failures:    The failed runs, collapsed per automation.
     :returns:           Each user to notify, ordered by ID, with the failures that user is emailed about and may read, in the given order.
     """
     owners = {
