@@ -960,19 +960,27 @@ def resample_sensor_data(
             f"Resampled sensor data for sensor '{sensor.name}': {sensor.id} to {duration_isoformat(event_resolution)} from {duration_isoformat(sensor.event_resolution)}",
         )
 
+        # Delete the original data that was resampled, which are the events that occur at least in part within the window.
+        # This needs the original resolution, so it comes before updating the sensor.
+        query = delete(TimedBelief).filter_by(sensor=sensor)
+        if sensor.event_resolution == timedelta(0):
+            if not pd.isnull(event_starts_after):
+                query = query.filter(TimedBelief.event_start >= event_starts_after)
+            if not pd.isnull(event_ends_before):
+                query = query.filter(TimedBelief.event_start <= event_ends_before)
+        else:
+            if not pd.isnull(event_starts_after):
+                query = query.filter(
+                    event_end(TimedBelief.event_start, sensor) > event_starts_after
+                )
+            if not pd.isnull(event_ends_before):
+                query = query.filter(TimedBelief.event_start < event_ends_before)
+        db.session.execute(query)
+
         # Update sensor
         sensor.event_resolution = event_resolution
         db.session.add(sensor)
 
-        # Update sensor data
-        query = delete(TimedBelief).filter_by(sensor=sensor)
-        if not pd.isnull(event_starts_after):
-            query = query.filter(TimedBelief.event_start >= event_starts_after)
-        if not pd.isnull(event_ends_before):
-            query = query.filter(
-                event_end(TimedBelief.event_start, sensor) <= event_ends_before
-            )
-        db.session.execute(query)
         save_to_db(df_resampled, bulk_save_objects=True)
     db.session.commit()
     click.secho("Successfully resampled sensor data.", **MsgStyle.SUCCESS)

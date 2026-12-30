@@ -77,6 +77,7 @@ Bugfixes
 * ``flexmeasures edit transfer-parenthood`` refuses to give an asset itself or one of its descendants as its parent, instead of running forever [see `PR #3127 <https://www.github.com/FlexMeasures/flexmeasures/pull/3127>`_]
 * Posting data with nulls, or uploading a file with empty cells, at a finer resolution than that of a sensor that records amounts (``cell-method: sum``), such as quarter-hourly readings of an hourly meter, no longer records 0 for an hour without any value, but nothing; uploading a file without any rows for such an hour no longer fails [see `PR #3146 <https://www.github.com/FlexMeasures/flexmeasures/pull/3146>`_]
 * ``flexmeasures edit resample-data`` follows the sensor attribute ``cell-method``, so that the energy recorded by a meter (``sum``) is split or summed and keeps its total, rather than being repeated or averaged [see `PR #3136 <https://www.github.com/FlexMeasures/flexmeasures/pull/3136>`_]
+* ``flexmeasures edit resample-data`` with ``--from`` or ``--until`` replaces all original data in that window, rather than keeping some of it next to the resampled data: the original event that ``--from`` falls in and, when downsampling, the original events in the last step of the window [see `PR #2927 <https://www.github.com/FlexMeasures/flexmeasures/pull/2927>`_]
 
 
 v1.2.2 | December 29, 2026
