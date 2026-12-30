@@ -8013,7 +8013,7 @@
             "default": null,
             "minimum": 1,
             "maximum": 20,
-            "description": "How often a runner may try to queue the jobs of one scheduled run, the first try included, before giving up on it (1 to 20). Null keeps the default of 5. Only forecast and schedule automations retry; for other types, leave it null.",
+            "description": "How often a runner may try to queue the jobs of one scheduled run, the first try included, before giving up on it (1 to 20). Null keeps the default of 5. An automation of a plugin's type can only set this if the plugin declares its runs safe to queue again.",
             "example": 5
           },
           "dispatch-retry-delay": {
@@ -8022,7 +8022,7 @@
               "null"
             ],
             "default": null,
-            "description": "How long to wait before trying again to queue the jobs of a run, after a try that failed, as an ISO 8601 duration of at most a day, such as PT10M. Null waits longer after each try: not at all after the first, then 1, 2, 4 minutes, and so on, up to an hour.",
+            "description": "How long to wait before trying again to queue the jobs of a run, after a try that failed, as an ISO 8601 duration of at most a day, such as PT10M. Null waits longer after each try: not at all after the first, then 1, 2, 4 minutes, and so on, up to an hour. An automation of a plugin's type can only set this if the plugin declares its runs safe to queue again.",
             "example": "PT5M",
             "format": "duration"
           },
@@ -8034,7 +8034,7 @@
             "default": 0,
             "minimum": 0,
             "maximum": 10,
-            "description": "How often a failed job of a scheduled run is queued again, before the run counts as failed (0 to 10). Defaults to 0, which does not retry failed jobs. Only failed jobs and the jobs waiting for them are queued again, and only until the automation's next run is due. Only forecast and schedule automations retry; for other types, leave it 0.",
+            "description": "How often a failed job of a scheduled run is queued again, before the run counts as failed (0 to 10). Defaults to 0, which does not retry failed jobs. Only failed jobs and the jobs waiting for them are queued again, and only until the automation's next run is due. An automation of a plugin's type can only set this if the plugin declares its jobs safe to retry.",
             "example": 2
           },
           "job-retry-delay": {
@@ -8141,7 +8141,7 @@
             ],
             "minimum": 1,
             "maximum": 20,
-            "description": "How often a runner may try to queue the jobs of one scheduled run, the first try included, before giving up on it (1 to 20). Null keeps the default of 5. Only forecast and schedule automations retry; for other types, leave it null.",
+            "description": "How often a runner may try to queue the jobs of one scheduled run, the first try included, before giving up on it (1 to 20). Null keeps the default of 5. An automation of a plugin's type can only set this if the plugin declares its runs safe to queue again.",
             "example": 5
           },
           "dispatch-retry-delay": {
@@ -8149,7 +8149,7 @@
               "string",
               "null"
             ],
-            "description": "How long to wait before trying again to queue the jobs of a run, after a try that failed, as an ISO 8601 duration of at most a day, such as PT10M. Null waits longer after each try: not at all after the first, then 1, 2, 4 minutes, and so on, up to an hour.",
+            "description": "How long to wait before trying again to queue the jobs of a run, after a try that failed, as an ISO 8601 duration of at most a day, such as PT10M. Null waits longer after each try: not at all after the first, then 1, 2, 4 minutes, and so on, up to an hour. An automation of a plugin's type can only set this if the plugin declares its runs safe to queue again.",
             "example": "PT5M",
             "format": "duration"
           },
@@ -8160,7 +8160,7 @@
             ],
             "minimum": 0,
             "maximum": 10,
-            "description": "How often a failed job of a scheduled run is queued again, before the run counts as failed (0 to 10). Defaults to 0, which does not retry failed jobs. Only failed jobs and the jobs waiting for them are queued again, and only until the automation's next run is due. Only forecast and schedule automations retry; for other types, leave it 0.",
+            "description": "How often a failed job of a scheduled run is queued again, before the run counts as failed (0 to 10). Defaults to 0, which does not retry failed jobs. Only failed jobs and the jobs waiting for them are queued again, and only until the automation's next run is due. An automation of a plugin's type can only set this if the plugin declares its jobs safe to retry.",
             "example": 2
           },
           "job-retry-delay": {

@@ -236,7 +236,8 @@ def fm_edit_data():
     type=OrDefault(click.IntRange(1, MAX_DISPATCH_ATTEMPTS)),
     default=None,
     help="How often a runner may try to queue the jobs of one scheduled run, the first try included."
-    " Pass 'default' to go back to the default of 5.",
+    " Pass 'default' to go back to the default of 5."
+    " An automation of a plugin's type can only set this if the plugin declares its runs safe to queue again.",
 )
 @click.option(
     "--dispatch-retry-delay",
@@ -244,7 +245,8 @@ def fm_edit_data():
     type=OrDefault(RetryDelayField()),
     default=None,
     help="How long to wait before trying again to queue a run's jobs, as an ISO 8601 duration, such as PT10M."
-    " Pass 'default' to wait longer after each try again, up to an hour.",
+    " Pass 'default' to wait longer after each try again, up to an hour."
+    " An automation of a plugin's type can only set this if the plugin declares its runs safe to queue again.",
 )
 @click.option(
     "--max-job-retries",
