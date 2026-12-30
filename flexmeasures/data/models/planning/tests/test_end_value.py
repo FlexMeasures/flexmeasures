@@ -398,6 +398,52 @@ def test_the_change_in_stock_value_is_reported(app, db, price_after, expected_ch
     )
 
 
+def _reported(scheduler: StorageScheduler) -> list[dict]:
+    """What the schedule reports about the value of each stock."""
+    return [
+        stock
+        for result in scheduler.compute()
+        if result["name"] == "stock_values"
+        for stock in result["data"]
+    ]
+
+
+def test_the_value_of_each_kwh_is_reported(app, db, morning_load):
+    """The first 4 kWh are worth more than the next 4 kWh, and the last 2 kWh are worth nothing."""
+    sensor = _sensor(db, "end value: battery")
+    battery = _battery(sensor, **{"soc-at-start": "0 kWh"})
+    assert _reported(_scheduler([battery], morning_load)) == [
+        {
+            "asset": sensor.generic_asset.id,
+            "state-of-charge": None,
+            "values": [
+                {"from": "0 kWh", "to": "4 kWh", "value": "0.297 EUR/kWh"},
+                {"from": "4 kWh", "to": "8 kWh", "value": "0.099 EUR/kWh"},
+                {"from": "8 kWh", "to": "10 kWh", "value": "0 EUR/kWh"},
+            ],
+        }
+    ]
+
+
+def test_the_value_of_a_shared_stock_is_reported_once(app, db, morning_load):
+    """Two inverters share a battery, which is known by its state-of-charge sensor."""
+    soc = _sensor(db, "end value: soc", unit="kWh", resolution=timedelta(0))
+    stock = {"state-of-charge": {"sensor": soc.id}}
+    battery = _battery(_sensor(db, "end value: battery"))
+    inverters = [
+        {
+            "sensor": _sensor(db, f"end value: inverter {n}").id,
+            "power-capacity": "2.5 kW",
+            "roundtrip-efficiency": 1,
+            **stock,
+        }
+        for n in (1, 2)
+    ]
+    limits = {f: battery[f] for f in ("soc-at-start", "soc-min", "soc-max")}
+    (reported,) = _reported(_scheduler([*inverters, {**limits, **stock}], morning_load))
+    assert reported["state-of-charge"] == {"sensor": soc.id}
+
+
 def test_a_stock_that_cannot_change_gets_no_value(app, db):
     """The value of a car that is not connected cannot affect the schedule."""
     car = _battery(
@@ -406,6 +452,34 @@ def test_a_stock_that_cannot_change_gets_no_value(app, db):
     )
     scheduler = _scheduler([car], {"consumption-price": "100 EUR/MWh"})
     assert _values(scheduler) == {}
+    assert _reported(scheduler) == []
+
+
+@pytest.mark.parametrize("limit", ["power-capacity", "production-capacity"])
+@pytest.mark.parametrize("share, sold_at_the_peak", [("50%", 4), ("100%", 2)])
+def test_limits_of_a_group_count_each_device_for_its_share(
+    app, db, limit, share, sold_at_the_peak
+):
+    """After the schedule, power sells at 300 for two hours, and at 100 otherwise, through a feeder of 1 kW.
+
+    A battery with half its power on that feeder can sell at 2 kW, so 4 kWh of what it has left are worth the peak price, rather than 2 kWh.
+    That holds for a hard limit as well as for a breach-priced one, which is a commitment.
+    """
+    battery = _battery(_sensor(db, "end value: battery"))
+    feeder = _sensor(db, "end value: feeder")
+    battery["group"] = {"sensor": feeder.id, "share": share}
+    prices = _hourly([100] * 24 + [300] * 2 + [100] * 46)
+    scheduler = _scheduler(
+        [battery, {"sensor": feeder.id, limit: "1 kW"}],
+        {"consumption-price": prices, "production-price": prices},
+    )
+    (pieces,) = _values(scheduler).values()
+    keep = 1 - DISCOUNT
+    assert pieces == [
+        # Relative to the 5 kWh that the battery starts with.
+        (pytest.approx(sold_at_the_peak - 5), pytest.approx(300 * keep)),
+        (pytest.approx(10 - 5), pytest.approx(100 * keep)),
+    ]
 
 
 def _heat_buffer(sensor: Sensor, modes: list[tuple[float, float]], **extra) -> dict:

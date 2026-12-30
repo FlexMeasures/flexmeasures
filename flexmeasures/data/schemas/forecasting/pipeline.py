@@ -4,6 +4,7 @@ import os
 
 from datetime import timedelta
 from isodate.duration import Duration
+from timely_beliefs import NominalDuration
 
 from marshmallow import (
     fields,
@@ -33,6 +34,11 @@ from flexmeasures.data.schemas.times import (
     AwareDateTimeOrDateField,
     DurationField,
     PlanningDurationField,
+)
+from flexmeasures.data.models.forecasting.custom_models import (
+    DEFAULT_MODEL,
+    MODEL_REGISTRY,
+    unknown_model_message,
 )
 from flexmeasures.data.models.forecasting.utils import floor_to_resolution
 from flexmeasures.utils.bound_utils import bound_validation_errors
@@ -150,6 +156,15 @@ def _refuse_too_many_leaves(model_params: dict) -> list[str]:
     ]
 
 
+def validate_model_name(name: str) -> None:
+    """Refuse a model that is not registered.
+
+    The registry is read when validating rather than when the schema is defined, so that models registered later (e.g. by plugins) count.
+    """
+    if name not in MODEL_REGISTRY:
+        raise ValidationError(unknown_model_message(name))
+
+
 def validate_model_params_from_api(model_params) -> None:
     """Refuse model params from the API other than bounded numeric tuning knobs (see API_MODEL_PARAM_BOUNDS).
 
@@ -183,7 +198,14 @@ def validate_model_params_from_api(model_params) -> None:
 
 class TrainPredictPipelineConfigSchema(Schema):
 
-    model = fields.String(load_default="CustomLGBM")
+    model = fields.String(
+        load_default=DEFAULT_MODEL,
+        validate=validate_model_name,
+        metadata={
+            "description": "Which model to train and forecast with. Defaults to 'CustomLGBM' (LightGBM).",
+            "example": "CustomLGBM",
+        },
+    )
     future_regressors = fields.List(
         ForecastInputField(),
         data_key="future-regressors",
@@ -694,6 +716,12 @@ class ForecasterParametersSchema(Schema):
         max_forecast_horizon = data.get("max_forecast_horizon")
         forecast_frequency = data.get("forecast_frequency")
         sensor = data.get("sensor")
+
+        if sensor is not None and isinstance(sensor.event_resolution, NominalDuration):
+            raise ValidationError(
+                f"Forecasting is not supported for sensors that record values per calendar day, month or year, such as this one with a resolution of {sensor.event_resolution}.",
+                field_name="sensor",
+            )
 
         # todo: consider moving this to the run method in train_predict.py
         # if train_start is not None and end is not None and train_start >= end_date:

@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import io
+from datetime import timedelta
 
 import pandas as pd
 import pytest
-from flask import url_for
+from flask import current_app, url_for
 from timely_beliefs.tests.utils import equal_lists
 from sqlalchemy import select
 
 from flexmeasures import Source
 from flexmeasures.api.v3_0.tests.utils import make_sensor_data_request_for_gas_sensor
-from flexmeasures.data.models.time_series import TimedBelief
+from flexmeasures.data.models.time_series import Sensor, TimedBelief
+from flexmeasures.utils.job_utils import work_on_rq
 
 
 @pytest.mark.parametrize(
@@ -255,6 +257,52 @@ def test_upload_sensor_data_with_prior(
 
 
 @pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+@pytest.mark.parametrize(
+    "written_in", ["UTC", "local time with UTC offset", "local time"]
+)
+def test_upload_sensor_data_through_repeated_hour(
+    client,
+    setup_api_fresh_test_data,
+    requesting_user,
+    db,
+    written_in: str,
+):
+    """A file covering the night the clocks go back can be uploaded to a sensor in a region's timezone."""
+    sensor = setup_api_fresh_test_data["some gas sensor"]
+    sensor.timezone = "Europe/Amsterdam"
+    db.session.commit()
+    event_starts = pd.date_range("2026-10-24T23:00Z", "2026-10-25T03:00Z", freq="10min")
+    # The file's times are a few seconds off, so they are floored
+    written_starts = event_starts + pd.Timedelta(seconds=5)
+    if written_in != "UTC":
+        written_starts = written_starts.tz_convert(sensor.timezone)
+    if written_in == "local time":
+        written_starts = written_starts.tz_localize(None)
+    rows = [
+        f"{written_start.isoformat()},{i}"
+        for i, written_start in enumerate(written_starts)
+    ]
+    csv_content = "\n".join(["event_start,event_value", *rows])
+
+    response = client.post(
+        url_for("SensorAPI:upload_data", id=sensor.id),
+        data={
+            "uploaded-files": (io.BytesIO(csv_content.encode("utf-8")), "test.csv"),
+            "prior": "2026-10-24T12:00:00+02:00",
+        },
+        content_type="multipart/form-data",
+    )
+    assert response.status_code == 200, response.json
+
+    bdf = sensor.search_beliefs(
+        event_starts_after=event_starts[0],
+        event_ends_before=event_starts[-1] + sensor.event_resolution,
+    )
+    assert list(bdf.event_starts) == list(event_starts)
+    assert bdf["event_value"].tolist() == list(range(len(event_starts)))
+
+
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
 def test_upload_sensor_data_refuses_replacement(
     client,
     setup_api_fresh_test_data,
@@ -294,6 +342,126 @@ def test_post_sensor_data_refuses_an_unknown_cell_method(
     response = client.post(url_for("SensorAPI:post_data", id=sensor.id), json=post_data)
     assert response.status_code == 422
     assert "cell-method" in str(response.json)
+
+
+@pytest.mark.parametrize(
+    "cell_method, values, expected",
+    [
+        ("sum", [1, 2, 3, 4] + [None] * 4 + [1] * 4, [10, None, 4]),
+        ("sum", [None] * 4 + [1, None, 1, 1] + [None] * 4, [None, 3, None]),
+        ("sum", [0] * 4 + [None] * 8, [0, None, None]),  # a posted zero stays
+        ("sum", [None] * 12, [None] * 3),
+        ("mean", [1, 2, 3, 4] + [None] * 4 + [1] * 4, [2.5, None, 1]),
+        ("mean", [None] * 12, [None] * 3),
+    ],
+)
+@pytest.mark.parametrize("timing", [{}, {"horizon": "PT0H"}])
+@pytest.mark.parametrize(
+    "requesting_user", ["test_supplier_user_4@seita.nl"], indirect=True
+)
+def test_post_nulls_at_a_finer_resolution(
+    client,
+    setup_api_fresh_test_data,
+    requesting_user,
+    fresh_db,
+    cell_method,
+    values,
+    expected,
+    timing,
+):
+    """Hours for which only nulls are posted are not recorded, rather than recorded as a total of zero."""
+    sensor = Sensor(
+        name="hourly meter",
+        unit="kWh",
+        event_resolution=timedelta(hours=1),
+        timezone="Europe/Amsterdam",
+        attributes={"cell-method": cell_method},
+        generic_asset=setup_api_fresh_test_data["some gas sensor"].generic_asset,
+    )
+    fresh_db.session.add(sensor)
+    fresh_db.session.commit()
+    start = pd.Timestamp("2026-01-01T10:00:00+01:00")
+    response = client.post(
+        url_for("SensorAPI:post_data", id=sensor.id),
+        json=dict(
+            start=start.isoformat(),
+            duration="PT3H",
+            values=values,
+            unit="kWh",
+            **timing,
+        ),
+    )
+    assert response.status_code == 200, response.json
+    beliefs = fresh_db.session.scalars(
+        select(TimedBelief)
+        .filter(TimedBelief.sensor_id == sensor.id)
+        .order_by(TimedBelief.event_start)
+    ).all()
+    assert [(b.event_start, b.event_value) for b in beliefs] == [
+        (start + pd.Timedelta(hours=i), value)
+        for i, value in enumerate(expected)
+        if value is not None
+    ]
+
+
+@pytest.mark.parametrize("leave_out_rows", [False, True])
+@pytest.mark.parametrize("measured_instantly", [False, True])
+@pytest.mark.parametrize(
+    "values, expected",
+    [
+        ([1, 2, 3, 4] + [None] * 4 + [1, None, 1, 1], [10, None, 3]),
+        ([0] * 4 + [None] * 4 + [1] * 4, [0, None, 4]),  # a zero in the file stays
+    ],
+)
+@pytest.mark.parametrize(
+    "requesting_user", ["test_supplier_user_4@seita.nl"], indirect=True
+)
+def test_upload_missing_values_at_a_finer_resolution(
+    client,
+    setup_api_fresh_test_data,
+    requesting_user,
+    fresh_db,
+    values,
+    expected,
+    measured_instantly,
+    leave_out_rows,
+):
+    """Hours for which a file has only empty cells, or no rows at all, are not recorded, rather than recorded as a total of zero."""
+    sensor = Sensor(
+        name="hourly meter",
+        unit="kWh",
+        event_resolution=timedelta(hours=1),
+        timezone="Europe/Amsterdam",
+        attributes={"cell-method": "sum"},
+        generic_asset=setup_api_fresh_test_data["some gas sensor"].generic_asset,
+    )
+    fresh_db.session.add(sensor)
+    fresh_db.session.commit()
+    start = pd.Timestamp("2026-01-01T10:00:00+01:00")
+    csv_content = "event_start,event_value\n" + "".join(
+        f"{(start + i * pd.Timedelta(minutes=15)).isoformat()},{'' if value is None else value}\n"
+        for i, value in enumerate(values)
+        if value is not None or not leave_out_rows
+    )
+    response = client.post(
+        url_for("SensorAPI:upload_data", id=sensor.id),
+        data={
+            "uploaded-files": (io.BytesIO(csv_content.encode("utf-8")), "test.csv"),
+            "belief-time-measured-instantly": measured_instantly,
+        },
+        content_type="multipart/form-data",
+    )
+    assert response.status_code == 200, response.json
+    beliefs = fresh_db.session.scalars(
+        select(TimedBelief)
+        .filter(TimedBelief.sensor_id == sensor.id)
+        .order_by(TimedBelief.event_start)
+    ).all()
+    assert [(b.event_start, b.event_value) for b in beliefs] == [
+        (start + pd.Timedelta(hours=i), value)
+        for i, value in enumerate(expected)
+        if value is not None
+    ]
 
 
 POSTED_START = "2021-06-07T00:00:00+02:00"
@@ -411,3 +579,122 @@ def test_get_sensor_data_tells_apart_what_a_user_posted_per_source_type(
         )
         assert response.status_code == 200, response.json
         assert response.json["values"] == [expected_value] * 6
+
+
+def count_beliefs(db, sensor: Sensor) -> int:
+    return len(
+        db.session.scalars(select(TimedBelief).filter_by(sensor_id=sensor.id)).all()
+    )
+
+
+INVALID_FILES = [
+    ("2022-12-16T05:00:00Z,4\n2022-12-16T05:10:00Z,four\n", "should be numeric"),
+    ("2022-12-16T05:00:00Z,4\nyesterday,2\n", 'time data "yesterday"'),
+]
+
+
+@pytest.mark.parametrize(
+    "csv_content, expected_reason",
+    [
+        *[
+            ("event_start,event_value\n" + rows, reason)
+            for rows, reason in INVALID_FILES
+        ],
+        ("event_start;event_value\n2022-12-16T05:00:00Z;4\n", "a column is missing"),
+        ("", "No columns"),
+    ],
+)
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_upload_sensor_data_says_what_is_wrong_with_a_file(
+    client, setup_api_fresh_test_data, requesting_user, db, csv_content, expected_reason
+):
+    """A file that cannot be read is refused by name, with the reason, and nothing is saved, not even from a valid file sent along."""
+    sensor = setup_api_fresh_test_data["some gas sensor"]
+    n_beliefs = count_beliefs(db, sensor)
+    valid_content = "event_start,event_value\n2022-12-16T05:00:00Z,4\n"
+
+    response = client.post(
+        url_for("SensorAPI:upload_data", id=sensor.id),
+        data={
+            "uploaded-files": [
+                (io.BytesIO(valid_content.encode()), "valid.csv"),
+                (io.BytesIO(csv_content.encode()), "invalid.csv"),
+            ]
+        },
+        content_type="multipart/form-data",
+    )
+    assert response.status_code == 422
+    assert response.json["status"] == "UNPROCESSABLE_ENTITY"
+    errors = response.json["message"]["combined_sensor_data_upload"]["uploaded-files"]
+    assert list(errors) == ["1"], "only the second file is invalid"
+    (message,) = errors["1"]
+    assert "invalid.csv" in message
+    assert expected_reason in message
+    assert "You might want to try" not in message
+    assert count_beliefs(db, sensor) == n_beliefs
+
+
+@pytest.mark.parametrize("rows, expected_reason", INVALID_FILES)
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_failed_upload_job_says_what_is_wrong_with_a_file(
+    client,
+    setup_api_fresh_test_data,
+    requesting_user,
+    monkeypatch,
+    rows,
+    expected_reason,
+):
+    """With a worker, the upload is accepted, and the status of the failed job names the file and the reason."""
+    from flexmeasures.cli.jobs import get_exception_handler  # needs the app
+
+    monkeypatch.setattr(
+        "flexmeasures.api.common.utils.api_utils.Worker.all",
+        lambda queue: [object()],
+    )
+    queue = current_app.queues["ingestion"]
+    queue.empty()
+    sensor = setup_api_fresh_test_data["some gas sensor"]
+    csv_content = "event_start,event_value\n" + rows
+    response = client.post(
+        url_for("SensorAPI:upload_data", id=sensor.id),
+        data={"uploaded-files": (io.BytesIO(csv_content.encode()), "invalid.csv")},
+        content_type="multipart/form-data",
+    )
+    assert response.status_code == 202
+    work_on_rq(queue, exc_handler=get_exception_handler("ingestion"))
+
+    status = client.get(url_for("JobAPI:get_job_status", uuid=response.json["job"]))
+    assert status.json["status"] == "FAILED"
+    assert "invalid.csv" in status.json["message"]
+    assert expected_reason in status.json["message"]
+
+
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_post_sensor_data_refused_after_request_validation(
+    client, setup_api_fresh_test_data, requesting_user, db
+):
+    """Posted data that turns out invalid only when it is processed is refused with the reason, too."""
+    sensor = Sensor(
+        name="power",
+        generic_asset=setup_api_fresh_test_data["some gas sensor"].generic_asset,
+        event_resolution=pd.Timedelta(minutes=10).to_pytimedelta(),
+        unit="MW",
+    )
+    db.session.add(sensor)
+    db.session.commit()
+
+    response = client.post(
+        url_for("SensorAPI:post_data", id=sensor.id),
+        json={
+            "type": "PostMeterDataRequest",
+            "values": [1, 2],
+            "start": "2099-01-01T00:00:00+00:00",
+            "duration": "PT20M",
+            "unit": "MW",
+        },
+    )
+    assert response.status_code == 422
+    assert response.json["message"]["combined_sensor_data_description"] == {
+        "_schema": ["Meter data must lie in the past."]
+    }
+    assert count_beliefs(db, sensor) == 0

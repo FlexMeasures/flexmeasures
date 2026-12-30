@@ -33,7 +33,21 @@ def test_primary_color_is_legible_on_dark(primary_color: str) -> None:
 
 
 def test_legible_color_is_left_alone_on_dark() -> None:
-    assert lighten_until_legible("#f1a122", DARK_SURFACE_COLOR) == "#f1a122"
+    assert lighten_until_legible("#ffe9c2", DARK_SURFACE_COLOR) == "#ffe9c2"
+
+
+def test_titles_stand_out_from_secondary_text_on_dark() -> None:
+    """Titles (in the primary colour) are about as bright as normal text, rather than as secondary text."""
+    css = Path(__file__).parents[1] / "static" / "css" / "flexmeasures.css"
+    dark_theme = css.read_text().split('[data-bs-theme="dark"] {')[1].split("}")[0]
+    text, muted = (
+        contrast_ratio(
+            re.search(rf"--fm-{name}: (#\w+);", dark_theme)[1], DARK_SURFACE_COLOR
+        )
+        for name in ("text", "muted")
+    )
+    assert MIN_TEXT_CONTRAST > 1.5 * muted
+    assert MIN_TEXT_CONTRAST == pytest.approx(text, rel=0.05)
 
 
 def test_dark_surface_color_matches_the_stylesheet() -> None:
