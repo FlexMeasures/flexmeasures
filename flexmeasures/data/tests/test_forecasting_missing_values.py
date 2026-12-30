@@ -298,6 +298,37 @@ def test_coarser_regressor_counts_the_rows_its_readings_span():
         _fill_one_sensor(hourly.drop(index=[10]), pd.Timedelta(hours=1), threshold=0.04)
 
 
+def test_coarser_readings_are_repeated_over_the_rows_they_span():
+    """An hourly reading holds for its four 15-minute rows, and only the rows of a missing reading are interpolated."""
+    hourly = pd.DataFrame(
+        {
+            "event_start": pd.date_range(START, periods=24, freq="h"),
+            "a": [float(i) for i in range(24)],
+        }
+    )
+    filled = _values(_fill_one_sensor(hourly, pd.Timedelta(hours=1), threshold=0.0))
+    np.testing.assert_array_equal(filled, np.repeat(np.arange(24.0), 4))
+
+    filled = _values(
+        _fill_one_sensor(hourly.drop(index=[10]), pd.Timedelta(hours=1), threshold=1.0)
+    )
+    np.testing.assert_array_equal(filled[36:40], 9.0)
+    np.testing.assert_allclose(filled[40:44], [9.4, 9.8, 10.2, 10.6])
+    np.testing.assert_array_equal(filled[44:48], 11.0)
+
+
+def test_instantaneous_readings_are_interpolated():
+    """An instantaneous reading says nothing about the rows after it, so those are interpolated towards the next one."""
+    hourly = pd.DataFrame(
+        {
+            "event_start": pd.date_range(START, periods=24, freq="h"),
+            "a": [float(i) for i in range(24)],
+        }
+    )
+    filled = _values(_fill_one_sensor(hourly, pd.Timedelta(0), threshold=1.0))
+    np.testing.assert_allclose(filled[:5], [0.0, 0.25, 0.5, 0.75, 1.0])
+
+
 def test_instantaneous_regressor_counts_its_missing_rows():
     """A regressor with a zero resolution has its missing rows counted at the target resolution, rather than dividing by zero."""
     df = pd.DataFrame(
