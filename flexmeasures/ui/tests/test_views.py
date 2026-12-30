@@ -266,3 +266,32 @@ def test_dashboard_offers_no_organisations_to_who_sees_only_their_own(
     assert 'data-grouping="type"' in page
     assert 'data-grouping="organisation"' not in page
     assert "data-grouping-choice=" not in page
+
+
+def test_menu_order(app, client, as_admin, monkeypatch):
+    """The items that show their title come first, with support last, and then those with only an icon."""
+
+    monkeypatch.setitem(
+        app.jinja_env.globals,
+        "FLEXMEASURES_MENU_LISTED_VIEWS",
+        ["dashboard", "support", "demo"],
+    )
+    monkeypatch.setitem(app.config, "FLEXMEASURES_SUPPORT_PAGE", "/support")
+    monkeypatch.setitem(
+        app.config, "FLEXMEASURES_CONNECTOR_LINK_ORIGIN", "https://example.com"
+    )
+    page = client.get(url_for("flexmeasures_ui.dashboard_view")).data.decode()
+    menu = page[page.index('id="navbarSupportedContent"') : page.index("themeDropdown")]
+    paths = re.findall(r'href="/([^"]*)"', menu)
+    expected = (
+        "dashboard demo accounts assets users support tasks/ connectors logged-in-user"
+    )
+    assert paths[: len(expected.split())] == expected.split()
+    # A divider sets apart what does not lead away from the current page
+    before, after = menu.split("fm-menu-divider")
+    assert 'href="/logged-in-user"' in before and 'target="_blank"' not in before
+    assert re.findall(r'href="/([^"]*)"', after) == paths[len(expected.split()) :]
+    assert after.count('target="_blank"') == len(paths) - len(expected.split())
+    for title, is_shown in (("Support", True), ("Tasks", False), ("Connectors", False)):
+        # An item with only an icon has its title as hover text (and shows it when a small screen collapses the menu)
+        assert (f'title="{title}"' not in menu) == is_shown

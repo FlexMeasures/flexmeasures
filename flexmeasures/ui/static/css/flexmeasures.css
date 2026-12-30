@@ -3116,3 +3116,19 @@ body .dataTables_wrapper .dataTables_paginate .paginate_button.disabled:hover {
 .fm-asset-counts li:hover .fm-label {
     color: var(--fm-text);
 }
+
+/* In the menu, between the items that lead to another page and those that leave the current page open. */
+.fm-menu-divider {
+    align-self: center;
+    width: 1px;
+    height: 1.25rem;
+    margin: 0 4px;
+    background-color: var(--nav-default-color);
+    opacity: 0.3;
+}
+/* A small screen collapses the menu into a list, where a vertical line means nothing. */
+@media (max-width: 991.98px) {
+    .fm-menu-divider {
+        display: none;
+    }
+}
