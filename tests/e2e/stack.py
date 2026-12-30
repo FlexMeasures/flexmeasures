@@ -50,6 +50,9 @@ class Stack:
         redis_host, redis_port, redis_password, redis_db = os.environ[
             "FM_E2E_REDIS"
         ].split(":")
+        # A released version is also served with these two files of the checkout, as installing it from PyPI does not bring them.
+        # Should one of them start to use something that a release does not have yet, the release fails to start,
+        # which is a problem of this test's setup, not of the upgrade.
         for name in ("wsgi.py", "gunicorn.conf.py"):
             shutil.copy(REPO / name, self.home / name)
         self.processes = []
